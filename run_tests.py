@@ -30,7 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 TESTS = ROOT / "c_test_files"
 RUNNER = ROOT / "run.py"
-BIN = ROOT / "target" / "debug" / "chells-c-compiler"
+BIN = ROOT / "target" / "debug" / "chellsey"
 
 # One-line reason per run.py failure exit code (see run.py's header).
 REASONS = {
