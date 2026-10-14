@@ -256,6 +256,31 @@ fn cc_of(pred: IPred) -> Cc {
     }
 }
 
+/// An addressable local object or a pointer held in a register.
+#[derive(Debug, Clone, Copy)]
+enum Mem {
+    Frame(i32),
+    Indirect(Gpr),
+}
+
+impl Mem {
+    fn base(self) -> Gpr {
+        match self {
+            Self::Frame(_) => Gpr::Rbp,
+            Self::Indirect(reg) => reg,
+        }
+    }
+}
+
+impl std::fmt::Display for Mem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Frame(disp) => write!(f, "[rbp{disp:+}]"),
+            Self::Indirect(reg) => write!(f, "[{}]", reg.name()),
+        }
+    }
+}
+
 // Not `Copy`: `Call` carries the callee name. Selected instructions are always
 // consumed by value (encoded or printed once), so move semantics suffice.
 #[derive(Debug, Clone)]
@@ -267,16 +292,12 @@ enum MInst {
     Ret,
     // `mov r64, imm`
     MovRImm { dst: Gpr, imm: i64 },
-    // `mov r64, [rbp+disp]` (load a spill slot)
-    Load { dst: Gpr, disp: i32 },
-    // `mov [rbp+disp], r64` (store a spill slot)
-    Store { disp: i32, src: Gpr },
+    // Load the specified width and extend it to a canonical 64-bit value.
+    Load { dst: Gpr, addr: Mem, size: usize, signed: bool },
+    // Store only the specified width; temporary spills always use 8 bytes.
+    Store { addr: Mem, src: Gpr, size: usize },
     // `lea dst, [rbp+disp]` — materialize a frame address.
     Lea { dst: Gpr, disp: i32 },
-    // `mov dst, [addr]` — load through a register-held address.
-    LoadInd { dst: Gpr, addr: Gpr },
-    // `mov [addr], src` — store through a register-held address.
-    StoreInd { addr: Gpr, src: Gpr },
     // `<op> dst, src` — reg/reg ALU.
     Alu { op: AluOp, dst: Gpr, src: Gpr },
     // `imul dst, src` (0F AF)
@@ -321,8 +342,8 @@ enum MInst {
 
 struct FuncSel<'a> {
     func: &'a ir::Function,
-    /// Number of SSA values; the locals' stack slots sit below their spills.
-    n_values: u32,
+    /// Precomputed local displacements below the canonical 8-byte value spills.
+    locals: Vec<i32>,
     /// 16-byte-aligned frame size reserved by the prologue.
     frame: i32,
 }
@@ -339,16 +360,23 @@ impl<'a> FuncSel<'a> {
             .map(|d| d + 1)
             .max()
             .unwrap_or(0);
-        // The frame: spill slots first, then one 8-byte slot per local. Every
-        // slot is 8 bytes so an `int` local holds its canonical sign-extended
-        // form, like any other value.
-        let frame = align_to((n_values as i32 + func.slots.len() as i32) * 8, 16);
-        Self { func, n_values, frame }
+        let mut used = n_values as i32 * 8;
+        let locals = func
+            .slots
+            .iter()
+            .map(|ty| {
+                let size = ty.size() as i32;
+                used = align_to(used + size, size);
+                -used
+            })
+            .collect();
+        let frame = align_to(used, 16);
+        Self { func, locals, frame }
     }
 
     /// The byte displacement of local stack slot `$s`, below the spill area.
     fn local(&self, s: SlotId) -> i32 {
-        -8 * (self.n_values as i32 + s.0 as i32 + 1)
+        self.locals[s.0 as usize]
     }
 
     fn select(&self) -> Result<Vec<MInst>> {
@@ -356,13 +384,15 @@ impl<'a> FuncSel<'a> {
         if self.frame > 0 {
             code.push(MInst::SubRspImm(self.frame));
         }
-        // Spill the incoming arguments (SysV: rdi..r9) to their parameter
-        // slots, raw. Canonicalizing the unspecified upper bits of sub-64-bit
-        // arguments is the IR's job now: hir-gen emits an explicit `Convert`
-        // re-extension per parameter, so this backend stays signedness-blind.
-        for (i, _) in self.func.params.iter().enumerate() {
+        // Save only the parameter object's bytes. Typed loads canonicalize
+        // narrow values without depending on the argument register's high bits.
+        for (i, ty) in self.func.params.iter().enumerate() {
             let reg = ARG_REGS[i];
-            code.push(MInst::Store { disp: self.local(SlotId(i as u32)), src: reg });
+            code.push(MInst::Store {
+                addr: Mem::Frame(self.local(SlotId(i as u32))),
+                src: reg,
+                size: ty.size(),
+            });
         }
         for block in &self.func.blocks {
             code.push(MInst::Label(block.id.0));
@@ -379,7 +409,12 @@ impl<'a> FuncSel<'a> {
     fn load(&self, v: &Value, reg: Gpr, code: &mut Vec<MInst>) -> Result<()> {
         match v {
             Value::Const(c) => code.push(MInst::MovRImm { dst: reg, imm: *c }),
-            Value::Reg(n) => code.push(MInst::Load { dst: reg, disp: spill(*n) }),
+            Value::Reg(n) => code.push(MInst::Load {
+                dst: reg,
+                addr: Mem::Frame(spill(*n)),
+                size: 8,
+                signed: false,
+            }),
             Value::FConst(_) => {
                 return Err(
                     self.err("floating-point operands are not yet supported in codegen (TBD)")
@@ -458,7 +493,7 @@ impl<'a> FuncSel<'a> {
                         Gpr::Rax
                     }
                 };
-                code.push(MInst::Store { disp: spill(*dst), src: result });
+                code.push(MInst::Store { addr: Mem::Frame(spill(*dst)), src: result, size: 8 });
                 Ok(())
             }
             // Compare operands in rax/rcx, materialize the 0/1 result: the flag
@@ -469,7 +504,7 @@ impl<'a> FuncSel<'a> {
                 code.push(MInst::Alu { op: AluOp::Cmp, dst: Gpr::Rax, src: Gpr::Rcx });
                 code.push(MInst::SetCC { cc: cc_of(*pred), dst: Gpr::Rax });
                 code.push(MInst::Movzx8 { dst: Gpr::Rax });
-                code.push(MInst::Store { disp: spill(*dst), src: Gpr::Rax });
+                code.push(MInst::Store { addr: Mem::Frame(spill(*dst)), src: Gpr::Rax, size: 8 });
                 Ok(())
             }
             // A re-extension of rax's low bits (ME-4 / BE-5): one sign- or
@@ -484,41 +519,55 @@ impl<'a> FuncSel<'a> {
                     ir::CastKind::Sext32 => MInst::Movsxd { dst: Gpr::Rax, src: Gpr::Rax },
                     ir::CastKind::Zext32 => MInst::MovR32 { dst: Gpr::Rax, src: Gpr::Rax },
                 });
-                code.push(MInst::Store { disp: spill(*dst), src: Gpr::Rax });
+                code.push(MInst::Store { addr: Mem::Frame(spill(*dst)), src: Gpr::Rax, size: 8 });
                 Ok(())
             }
-            // A local read: copy the stack slot to the value's spill via rax.
-            InstKind::Load { dst, slot, .. } => {
-                code.push(MInst::Load { dst: Gpr::Rax, disp: self.local(*slot) });
-                code.push(MInst::Store { disp: spill(*dst), src: Gpr::Rax });
+            // A local read extends the object's bytes into the value's spill.
+            InstKind::Load { dst, slot, ty, signed } => {
+                code.push(MInst::Load {
+                    dst: Gpr::Rax,
+                    addr: Mem::Frame(self.local(*slot)),
+                    size: ty.size(),
+                    signed: *signed,
+                });
+                code.push(MInst::Store { addr: Mem::Frame(spill(*dst)), src: Gpr::Rax, size: 8 });
                 Ok(())
             }
             // A local write: the value reaches the stack slot via rax.
-            InstKind::Store { slot, val, .. } => {
+            InstKind::Store { slot, val, ty } => {
                 self.load(val, Gpr::Rax, code)?;
-                code.push(MInst::Store { disp: self.local(*slot), src: Gpr::Rax });
+                code.push(MInst::Store {
+                    addr: Mem::Frame(self.local(*slot)),
+                    src: Gpr::Rax,
+                    size: ty.size(),
+                });
                 Ok(())
             }
             // A slot's address (the LeaRbp arm ME-8 reserved).
             InstKind::SlotAddr { dst, slot } => {
                 code.push(MInst::Lea { dst: Gpr::Rax, disp: self.local(*slot) });
-                code.push(MInst::Store { disp: spill(*dst), src: Gpr::Rax });
+                code.push(MInst::Store { addr: Mem::Frame(spill(*dst)), src: Gpr::Rax, size: 8 });
                 Ok(())
             }
-            // Access through a pointer is a full 8-byte access: every
-            // addressable object in this subset is a scalar local whose slot
-            // holds its canonical 64-bit form, so the width is the slot's,
-            // not the pointee's. Sized accesses arrive with arrays/globals.
-            InstKind::LoadPtr { dst, addr, .. } => {
+            InstKind::LoadPtr { dst, addr, ty, signed } => {
                 self.load(addr, Gpr::Rcx, code)?;
-                code.push(MInst::LoadInd { dst: Gpr::Rax, addr: Gpr::Rcx });
-                code.push(MInst::Store { disp: spill(*dst), src: Gpr::Rax });
+                code.push(MInst::Load {
+                    dst: Gpr::Rax,
+                    addr: Mem::Indirect(Gpr::Rcx),
+                    size: ty.size(),
+                    signed: *signed,
+                });
+                code.push(MInst::Store { addr: Mem::Frame(spill(*dst)), src: Gpr::Rax, size: 8 });
                 Ok(())
             }
-            InstKind::StorePtr { addr, val, .. } => {
+            InstKind::StorePtr { addr, val, ty } => {
                 self.load(val, Gpr::Rax, code)?;
                 self.load(addr, Gpr::Rcx, code)?;
-                code.push(MInst::StoreInd { addr: Gpr::Rcx, src: Gpr::Rax });
+                code.push(MInst::Store {
+                    addr: Mem::Indirect(Gpr::Rcx),
+                    src: Gpr::Rax,
+                    size: ty.size(),
+                });
                 Ok(())
             }
             // A direct call (SysV): materialize each argument into its argument
@@ -531,7 +580,7 @@ impl<'a> FuncSel<'a> {
                     self.load(arg, reg, code)?;
                 }
                 code.push(MInst::Call { callee: callee.clone() });
-                code.push(MInst::Store { disp: spill(*dst), src: Gpr::Rax });
+                code.push(MInst::Store { addr: Mem::Frame(spill(*dst)), src: Gpr::Rax, size: 8 });
                 Ok(())
             }
         }
@@ -596,17 +645,16 @@ impl Encoder {
         self.out.extend_from_slice(&v.to_le_bytes());
     }
 
-    /// A REX prefix with W set (64-bit operand), promoting the high bits of the
-    /// `reg` and `rm` fields for r8..r15 (unused by the current register set).
+    /// Emit REX when width, extended registers, or a low-byte register needs it.
+    fn rex(&mut self, wide: bool, reg: u8, rm: u8, force: bool) {
+        let rex = 0x40 | ((wide as u8) << 3) | ((reg >> 3) << 2) | (rm >> 3);
+        if rex != 0x40 || force {
+            self.b(rex);
+        }
+    }
+
     fn rex_w(&mut self, reg: u8, rm: u8) {
-        let mut rex = 0x48; // 0100 1000 = REX.W
-        if reg >= 8 {
-            rex |= 0x04; // REX.R
-        }
-        if rm >= 8 {
-            rex |= 0x01; // REX.B
-        }
-        self.b(rex);
+        self.rex(true, reg, rm, false);
     }
 
     fn modrm(&mut self, mode: u8, reg: u8, rm: u8) {
@@ -618,6 +666,21 @@ impl Encoder {
     fn mem_rbp(&mut self, reg: u8, disp: i32) {
         self.modrm(0b10, reg, Gpr::Rbp.code());
         self.le32(disp);
+    }
+
+    fn mem(&mut self, reg: u8, addr: Mem) {
+        match addr {
+            Mem::Frame(disp) => self.mem_rbp(reg, disp),
+            Mem::Indirect(base) => {
+                // The selector holds pointer addresses in rcx, avoiding the
+                // SIB/RIP escape forms of plain register-indirect addressing.
+                assert!(
+                    base.code() & 7 != 4 && base.code() & 7 != 5,
+                    "plain [reg] operand"
+                );
+                self.modrm(0b00, reg, base.code());
+            }
+        }
     }
 
     fn encode(&mut self, inst: MInst) {
@@ -652,44 +715,44 @@ impl Encoder {
                     self.out.extend_from_slice(&imm.to_le_bytes());
                 }
             }
-            MInst::Load { dst, disp } => {
-                // mov r64, [rbp+disp] : 48 8B /r
-                self.rex_w(dst.code(), Gpr::Rbp.code());
-                self.b(0x8B);
-                self.mem_rbp(dst.code(), disp);
+            MInst::Load { dst, addr, size, signed } => {
+                // Only unsigned dword loads use a 32-bit destination: that
+                // register write itself zero-extends the result to 64 bits.
+                self.rex(size != 4 || signed, dst.code(), addr.base().code(), false);
+                match (size, signed) {
+                    (1, false) => self.out.extend_from_slice(&[0x0F, 0xB6]),
+                    (1, true) => self.out.extend_from_slice(&[0x0F, 0xBE]),
+                    (2, false) => self.out.extend_from_slice(&[0x0F, 0xB7]),
+                    (2, true) => self.out.extend_from_slice(&[0x0F, 0xBF]),
+                    (4, true) => self.b(0x63),
+                    (4, false) | (8, _) => self.b(0x8B),
+                    _ => unreachable!("unsupported scalar load width"),
+                }
+                self.mem(dst.code(), addr);
             }
-            MInst::Store { disp, src } => {
-                // mov [rbp+disp], r64 : 48 89 /r
-                self.rex_w(src.code(), Gpr::Rbp.code());
-                self.b(0x89);
-                self.mem_rbp(src.code(), disp);
+            MInst::Store { addr, src, size } => {
+                assert!(
+                    matches!(size, 1 | 2 | 4 | 8),
+                    "unsupported scalar store width"
+                );
+                // Legacy operand-size prefixes must precede REX.
+                if size == 2 {
+                    self.b(0x66);
+                }
+                self.rex(
+                    size == 8,
+                    src.code(),
+                    addr.base().code(),
+                    size == 1 && src.code() >= 4,
+                );
+                self.b(if size == 1 { 0x88 } else { 0x89 });
+                self.mem(src.code(), addr);
             }
             MInst::Lea { dst, disp } => {
                 // lea r64, [rbp+disp] : 48 8D /r
                 self.rex_w(dst.code(), Gpr::Rbp.code());
                 self.b(0x8D);
                 self.mem_rbp(dst.code(), disp);
-            }
-            MInst::LoadInd { dst, addr } => {
-                // mov r64, [addr] : 48 8B /r, mod=00. rm=100/101 escape to the
-                // SIB/RIP forms; the selector only holds addresses in rcx.
-                assert!(
-                    addr.code() & 7 != 4 && addr.code() & 7 != 5,
-                    "plain [reg] operand"
-                );
-                self.rex_w(dst.code(), addr.code());
-                self.b(0x8B);
-                self.modrm(0b00, dst.code(), addr.code());
-            }
-            MInst::StoreInd { addr, src } => {
-                // mov [addr], r64 : 48 89 /r, mod=00 (same rm caveat as LoadInd).
-                assert!(
-                    addr.code() & 7 != 4 && addr.code() & 7 != 5,
-                    "plain [reg] operand"
-                );
-                self.rex_w(src.code(), addr.code());
-                self.b(0x89);
-                self.modrm(0b00, src.code(), addr.code());
             }
             MInst::Alu { op, dst, src } => {
                 // OP r/m64, r64 : 48 <op> /r, reg=src, rm=dst, mod=11
@@ -831,11 +894,30 @@ fn asm(inst: MInst) -> String {
         MInst::Leave => "leave".to_string(),
         MInst::Ret => "ret".to_string(),
         MInst::MovRImm { dst, imm } => format!("mov {}, {imm}", dst.name()),
-        MInst::Load { dst, disp } => format!("mov {}, [rbp{disp:+}]", dst.name()),
-        MInst::Store { disp, src } => format!("mov [rbp{disp:+}], {}", src.name()),
+        MInst::Load { dst, addr, size, signed } => {
+            let (op, width, reg) = match (size, signed) {
+                (1, false) => ("movzx", "byte", dst.name()),
+                (1, true) => ("movsx", "byte", dst.name()),
+                (2, false) => ("movzx", "word", dst.name()),
+                (2, true) => ("movsx", "word", dst.name()),
+                (4, false) => ("mov", "dword", dst.name32()),
+                (4, true) => ("movsxd", "dword", dst.name()),
+                (8, _) => ("mov", "qword", dst.name()),
+                _ => unreachable!("unsupported scalar load width"),
+            };
+            format!("{op} {reg}, {width} ptr {addr}")
+        }
+        MInst::Store { addr, src, size } => {
+            let (width, reg) = match size {
+                1 => ("byte", src.name8()),
+                2 => ("word", src.name16()),
+                4 => ("dword", src.name32()),
+                8 => ("qword", src.name()),
+                _ => unreachable!("unsupported scalar store width"),
+            };
+            format!("mov {width} ptr {addr}, {reg}")
+        }
         MInst::Lea { dst, disp } => format!("lea {}, [rbp{disp:+}]", dst.name()),
-        MInst::LoadInd { dst, addr } => format!("mov {}, [{}]", dst.name(), addr.name()),
-        MInst::StoreInd { addr, src } => format!("mov [{}], {}", addr.name(), src.name()),
         MInst::Alu { op, dst, src } => format!("{} {}, {}", op.name(), dst.name(), src.name()),
         MInst::IMul { dst, src } => format!("imul {}, {}", dst.name(), src.name()),
         MInst::Cqo => "cqo".to_string(),

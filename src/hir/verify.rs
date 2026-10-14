@@ -298,6 +298,7 @@ mod tests {
             dst: TempId(0),
             local: LocalId(0),
             ty: Type::I32,
+            signed: true,
             volatile: false,
         };
         let body = block(
@@ -376,6 +377,7 @@ mod tests {
             dst: TempId(1),
             addr: Value::Temp(TempId(0)),
             ty: Type::I32,
+            signed: true,
             volatile: false,
         };
         let body = block(
@@ -396,6 +398,7 @@ mod tests {
             dst: TempId(0),
             addr: Value::Temp(TempId(3)),
             ty: Type::I32,
+            signed: true,
             volatile: false,
         };
         let body = block(0, vec![Item::Inst(Inst { kind: load, span: span() })]);

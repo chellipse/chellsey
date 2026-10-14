@@ -75,20 +75,9 @@ fn function(
     // A label may be a forward `goto` target, so number every one up front.
     g.collect_labels(body);
 
-    // Canonicalize the incoming parameters (§2.3): the ABI only promises the
-    // low bits of a sub-64-bit argument register, so re-extend each into the
-    // canonical form every consumer assumes. Explicit here — the backend's
-    // spill stores the raw registers and knows nothing about signedness.
+    // Incoming parameters occupy sized objects; typed loads canonicalize their
+    // low bits, so no entry load/convert/store sequence is needed.
     let mut items = Vec::new();
-    for (i, p) in params.iter().enumerate() {
-        if p.ty.size() < 8 {
-            let local = LocalId(i as u32);
-            let raw = g.load(&mut items, local, machine_ty(&p.ty), &p.span);
-            let tv = TV { val: Value::Temp(raw), ty: p.ty.clone() };
-            let canon = g.recanon(&mut items, tv, &p.span);
-            g.store(&mut items, local, canon.val, machine_ty(&p.ty), &p.span);
-        }
-    }
 
     // The body is a compound statement (parser-guaranteed); its items become
     // the root region directly rather than a block nested in a block.
@@ -224,12 +213,18 @@ impl<'a> FnGen<'a> {
         items.push(Item::Inst(Inst { kind, span: span.clone() }));
     }
 
-    /// Load a local into a fresh temp.
-    fn load(&mut self, items: &mut Vec<Item>, local: LocalId, ty: Type, span: &Span) -> TempId {
+    /// Load a sized local into a fresh canonical 64-bit temp.
+    fn load(&mut self, items: &mut Vec<Item>, local: LocalId, ty: &CType, span: &Span) -> TempId {
         let dst = self.new_temp();
         self.emit(
             items,
-            InstKind::LoadLocal { dst, local, ty, volatile: false },
+            InstKind::LoadLocal {
+                dst,
+                local,
+                ty: machine_ty(ty),
+                signed: ty.is_signed(),
+                volatile: false,
+            },
             span,
         );
         dst
@@ -257,7 +252,7 @@ impl<'a> FnGen<'a> {
         &mut self,
         items: &mut Vec<Item>,
         place: &Place,
-        ty: Type,
+        ty: &CType,
         span: &Span,
     ) -> TempId {
         match place {
@@ -266,7 +261,13 @@ impl<'a> FnGen<'a> {
                 let dst = self.new_temp();
                 self.emit(
                     items,
-                    InstKind::LoadPtr { dst, addr: *addr, ty, volatile: false },
+                    InstKind::LoadPtr {
+                        dst,
+                        addr: *addr,
+                        ty: machine_ty(ty),
+                        signed: ty.is_signed(),
+                        volatile: false,
+                    },
                     span,
                 );
                 dst
@@ -710,8 +711,8 @@ impl<'a> FnGen<'a> {
 
     /// Re-extend a possibly-dirty value back into its type's canonical form —
     /// after an arithmetic result narrower than the register (a 64-bit `add`
-    /// of two canonical `int`s can carry into bit 32), or for an incoming
-    /// ABI value whose upper bits are unspecified (parameters, call results).
+    /// of two canonical `int`s can carry into bit 32), or for an ABI call
+    /// result whose upper bits are unspecified.
     /// Some emissions are redundant (bitwise ops preserve canonical form);
     /// uniformity is chosen over cleverness, the graph folds them later.
     fn recanon(&mut self, items: &mut Vec<Item>, tv: TV, span: &Span) -> TV {
@@ -799,7 +800,7 @@ impl<'a> FnGen<'a> {
             span: span.clone(),
         }));
 
-        let dst = self.load(items, join, machine_ty(&ty), span);
+        let dst = self.load(items, join, &ty, span);
         Ok(TV { val: Value::Temp(dst), ty })
     }
 
@@ -822,7 +823,7 @@ impl<'a> FnGen<'a> {
             // a variable read: an explicit lvalue-to-rvalue load (HIR-EXP-2)
             ExprKind::Ident { name } => {
                 let local = self.lookup(name);
-                let dst = self.load(items, local, machine_ty(&ty), &e.span);
+                let dst = self.load(items, local, &ty, &e.span);
                 Ok(TV { val: Value::Temp(dst), ty })
             }
             // `c ? a : b` through a join local, like `&&`/`||` but storing the
@@ -849,7 +850,7 @@ impl<'a> FnGen<'a> {
                     span: e.span.clone(),
                 }));
 
-                let dst = self.load(items, join, machine_ty(&ty), &e.span);
+                let dst = self.load(items, join, &ty, &e.span);
                 Ok(TV { val: Value::Temp(dst), ty })
             }
             // `lhs = rhs`: evaluate the rhs, store it through the lvalue; the
@@ -881,19 +882,11 @@ impl<'a> FnGen<'a> {
                     "internal: non-lvalue `&` operand past sema",
                 )),
             },
-            // `*p` as an rvalue: evaluate the pointer, load through it. The
-            // load is full-width and needs no re-extension: every addressable
-            // object in this subset is a scalar local whose 8-byte slot holds
-            // the canonical form (§2.3), so what comes back is already
-            // canonical for `ty`. Sized accesses arrive with arrays/globals.
+            // `*p` as an rvalue: read the pointee's width, extending according
+            // to its C signedness into the temp's canonical 64-bit value.
             ExprKind::Deref { expr: p } => {
                 let addr = self.expr(items, p)?;
-                let dst = self.new_temp();
-                self.emit(
-                    items,
-                    InstKind::LoadPtr { dst, addr: addr.val, ty: machine_ty(&ty), volatile: false },
-                    &e.span,
-                );
+                let dst = self.read_place(items, &Place::Mem(addr.val), &ty, &e.span);
                 Ok(TV { val: Value::Temp(dst), ty })
             }
             // `lhs op= rhs` (6.5.16.2): resolve the lvalue once, load it,
@@ -902,7 +895,7 @@ impl<'a> FnGen<'a> {
             // and yield it.
             ExprKind::CompoundAssign { op, lhs, rhs } => {
                 let place = self.place(items, lhs)?;
-                let cur = self.read_place(items, &place, machine_ty(&ty), &e.span);
+                let cur = self.read_place(items, &place, &ty, &e.span);
                 let r = self.expr(items, rhs)?;
                 // `p += n` / `p -= n` step by whole elements (6.5.6); the
                 // loaded pointer and the result are full-register values, so
@@ -967,7 +960,7 @@ impl<'a> FnGen<'a> {
             // the updated one; postfix's the one loaded before the update.
             ExprKind::IncDec { pre, inc, expr } => {
                 let place = self.place(items, expr)?;
-                let cur = self.read_place(items, &place, machine_ty(&ty), &e.span);
+                let cur = self.read_place(items, &place, &ty, &e.span);
                 if ty.is_pointer() {
                     let size = ty.pointee().expect("just matched").size() as i64;
                     let next = self.new_temp();

@@ -76,11 +76,14 @@ pub enum InstKind {
         kind: CastKind,
         val: Value,
     },
-    // `%dst = load <ty> $slot` — read a stack slot (MIR-STR-4 memory form).
+    // `%dst = load [sext|zext] <ty> $slot` — read a stack object (MIR-STR-4).
+    // `ty` is the access width; `signed` chooses extension to a canonical
+    // 64-bit result and is ignored for full-width loads.
     Load {
         dst: u32,
         slot: SlotId,
         ty: Type,
+        signed: bool,
     },
     // `store <ty> val, $slot` — write a stack slot; defines no register.
     Store {
@@ -94,11 +97,13 @@ pub enum InstKind {
         dst: u32,
         slot: SlotId,
     },
-    // `%dst = load <ty> [addr]` — a read through a pointer value.
+    // `%dst = load [sext|zext] <ty> [addr]` — a pointer read, with the same
+    // access-width and canonical-extension semantics as `Load`.
     LoadPtr {
         dst: u32,
         addr: Value,
         ty: Type,
+        signed: bool,
     },
     // `store <ty> val, [addr]` — a write through a pointer value.
     StorePtr {
@@ -137,7 +142,8 @@ pub struct Function {
     pub name: String,
     pub params: Vec<Type>,
     pub ret_ty: Type,
-    // the stack-slot table: one entry (the slot's type) per local (MIR-STR-4)
+    // One scalar object per local: its type supplies size and alignment.
+    // These sized slots are distinct from canonical 8-byte register spills.
     pub slots: Vec<Type>,
     pub blocks: Vec<Block>,
 }
@@ -232,10 +238,28 @@ impl fmt::Display for InstKind {
                 write!(f, "%{dst} = icmp {pred} {ty} {lhs}, {rhs}")
             }
             InstKind::Convert { dst, kind, val } => write!(f, "%{dst} = {kind} {val}"),
-            InstKind::Load { dst, slot, ty } => write!(f, "%{dst} = load {ty} {slot}"),
+            InstKind::Load { dst, slot, ty, signed } => {
+                let ext = if ty.size() == 8 {
+                    ""
+                } else if *signed {
+                    "sext "
+                } else {
+                    "zext "
+                };
+                write!(f, "%{dst} = load {ext}{ty} {slot}")
+            }
             InstKind::Store { slot, val, ty } => write!(f, "store {ty} {val}, {slot}"),
             InstKind::SlotAddr { dst, slot } => write!(f, "%{dst} = addr {slot}"),
-            InstKind::LoadPtr { dst, addr, ty } => write!(f, "%{dst} = load {ty} [{addr}]"),
+            InstKind::LoadPtr { dst, addr, ty, signed } => {
+                let ext = if ty.size() == 8 {
+                    ""
+                } else if *signed {
+                    "sext "
+                } else {
+                    "zext "
+                };
+                write!(f, "%{dst} = load {ext}{ty} [{addr}]")
+            }
             InstKind::StorePtr { addr, val, ty } => write!(f, "store {ty} {val}, [{addr}]"),
             InstKind::Call { dst, callee, args, ty } => {
                 write!(f, "%{dst} = call {ty} @{callee}(")?;

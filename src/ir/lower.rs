@@ -329,8 +329,8 @@ impl Elab {
             hir::InstKind::Convert { dst, kind, val } => {
                 InstKind::Convert { dst: dst.0, kind: *kind, val: value(val) }
             }
-            hir::InstKind::LoadLocal { dst, local, ty, .. } => {
-                InstKind::Load { dst: dst.0, slot: SlotId(local.0), ty: *ty }
+            hir::InstKind::LoadLocal { dst, local, ty, signed, .. } => {
+                InstKind::Load { dst: dst.0, slot: SlotId(local.0), ty: *ty, signed: *signed }
             }
             hir::InstKind::StoreLocal { local, val, ty, .. } => {
                 InstKind::Store { slot: SlotId(local.0), val: value(val), ty: *ty }
@@ -338,8 +338,8 @@ impl Elab {
             hir::InstKind::AddrLocal { dst, local } => {
                 InstKind::SlotAddr { dst: dst.0, slot: SlotId(local.0) }
             }
-            hir::InstKind::LoadPtr { dst, addr, ty, .. } => {
-                InstKind::LoadPtr { dst: dst.0, addr: value(addr), ty: *ty }
+            hir::InstKind::LoadPtr { dst, addr, ty, signed, .. } => {
+                InstKind::LoadPtr { dst: dst.0, addr: value(addr), ty: *ty, signed: *signed }
             }
             hir::InstKind::StorePtr { addr, val, ty, .. } => {
                 InstKind::StorePtr { addr: value(addr), val: value(val), ty: *ty }

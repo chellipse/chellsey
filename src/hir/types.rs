@@ -4,10 +4,12 @@
 //!
 //! * *Temps* (`%n`) — single-assignment, and forbidden from crossing a
 //!   control-flow join or loop back-edge (the verifier enforces both). They
-//!   map 1:1 onto value-graph nodes later.
+//!   map 1:1 onto value-graph nodes later and spill as canonical 8-byte values.
 //! * *Locals* (`$n`) — explicit storage: every C object and every
 //!   compiler-materialized slot (the `?:`/`&&` join slots). Anything that must
 //!   cross control flow lives in a local, so HIR is phi-free by construction.
+//!   A local's machine type supplies its scalar size and alignment; object
+//!   storage is distinct from temporary spills.
 
 use std::fmt;
 
@@ -123,12 +125,15 @@ pub enum InstKind {
         kind: CastKind,
         val: Value,
     },
-    // `%dst = load <ty> $local` — an explicit lvalue-to-rvalue read
-    // (HIR-EXP-2). Volatility is a property of the access (HIR-TY-2).
+    // `%dst = load [sext|zext] <ty> $local` — an explicit lvalue-to-rvalue
+    // read (HIR-EXP-2). `ty` is the access width; `signed` chooses extension
+    // to the canonical 64-bit result and is ignored for full-width loads.
+    // Volatility is a property of the access (HIR-TY-2).
     LoadLocal {
         dst: TempId,
         local: LocalId,
         ty: Type,
+        signed: bool,
         volatile: bool,
     },
     // `store <ty> val, $local` — every store is explicit; defines no temp.
@@ -144,11 +149,13 @@ pub enum InstKind {
         dst: TempId,
         local: LocalId,
     },
-    // `%dst = load <ty> [addr]` — a read through a pointer value.
+    // `%dst = load [sext|zext] <ty> [addr]` — a pointer read, with the same
+    // access-width and canonical-extension semantics as `LoadLocal`.
     LoadPtr {
         dst: TempId,
         addr: Value,
         ty: Type,
+        signed: bool,
         volatile: bool,
     },
     // `store <ty> val, [addr]` — a write through a pointer value.
@@ -367,18 +374,32 @@ impl fmt::Display for InstKind {
                 write!(f, "{dst} = icmp {pred} {ty} {lhs}, {rhs}")
             }
             InstKind::Convert { dst, kind, val } => write!(f, "{dst} = {kind} {val}"),
-            InstKind::LoadLocal { dst, local, ty, volatile } => {
+            InstKind::LoadLocal { dst, local, ty, signed, volatile } => {
                 let v = if *volatile { "volatile " } else { "" };
-                write!(f, "{dst} = load {v}{ty} {local}")
+                let ext = if ty.size() == 8 {
+                    ""
+                } else if *signed {
+                    "sext "
+                } else {
+                    "zext "
+                };
+                write!(f, "{dst} = load {v}{ext}{ty} {local}")
             }
             InstKind::StoreLocal { local, val, ty, volatile } => {
                 let v = if *volatile { "volatile " } else { "" };
                 write!(f, "store {v}{ty} {val}, {local}")
             }
             InstKind::AddrLocal { dst, local } => write!(f, "{dst} = addr {local}"),
-            InstKind::LoadPtr { dst, addr, ty, volatile } => {
+            InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
                 let v = if *volatile { "volatile " } else { "" };
-                write!(f, "{dst} = load {v}{ty} [{addr}]")
+                let ext = if ty.size() == 8 {
+                    ""
+                } else if *signed {
+                    "sext "
+                } else {
+                    "zext "
+                };
+                write!(f, "{dst} = load {v}{ext}{ty} [{addr}]")
             }
             InstKind::StorePtr { addr, val, ty, volatile } => {
                 let v = if *volatile { "volatile " } else { "" };

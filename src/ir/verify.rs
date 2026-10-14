@@ -207,7 +207,7 @@ mod tests {
                 span: span.clone(),
             },
             Inst {
-                kind: InstKind::Load { dst: 0, slot: SlotId(0), ty: Type::I32 },
+                kind: InstKind::Load { dst: 0, slot: SlotId(0), ty: Type::I32, signed: true },
                 span,
             },
         ];
