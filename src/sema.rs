@@ -251,6 +251,7 @@ impl Sema {
                     self.check_expr(init)?;
                     // initialization converts as assignment does (6.7.10p12)
                     check_assign(ty, init)?;
+                    convert(init, ty);
                 }
                 Ok(())
             }
@@ -309,11 +310,11 @@ impl Sema {
                         .clone()
                         .into_error(anyhow!("switch quantity is not an integer")));
                 }
-                self.switches.push(SwitchAcc {
-                    ty: ty.promote(),
-                    values: HashSet::new(),
-                    has_default: false,
-                });
+                // it undergoes the integer promotions (6.8.4.2p5)
+                let ty = ty.promote();
+                convert(disc, &ty);
+                self.switches
+                    .push(SwitchAcc { ty, values: HashSet::new(), has_default: false });
                 self.check_stmt(body, ret)?;
                 self.switches.pop();
                 Ok(())
@@ -325,18 +326,19 @@ impl Sema {
                         .clone()
                         .into_error(anyhow!("`case` label not within a switch")));
                 }
-                // The label must be an integer constant expression (6.8.4.2).
+                // The label converts to the promoted controlling type, the
+                // type it dispatches in (6.8.4.2p5), and must be an integer
+                // constant expression (p3).
+                self.check_expr(value)?;
+                let acc = self.switches.last_mut().unwrap();
+                convert(value, &acc.ty);
                 let Some(v) = const_eval_int(value)? else {
                     return Err(value
                         .span
                         .clone()
                         .into_error(anyhow!("case label is not an integer constant expression")));
                 };
-                self.check_expr(value)?;
-                // labels are distinct after conversion to the promoted
-                // controlling type (6.8.4.2p3), the type they dispatch in
-                let acc = self.switches.last_mut().unwrap();
-                let v = convert_const(v, &acc.ty);
+                // labels are distinct after that conversion (p3)
                 if !acc.values.insert(v) {
                     return Err(value
                         .span
@@ -396,7 +398,9 @@ impl Sema {
                 self.check_expr(expr)?;
                 // the value converts to the return type as if by assignment
                 // (6.8.6.4p3), so the same constraint applies
-                check_assign(ret, expr)
+                check_assign(ret, expr)?;
+                convert(expr, ret);
+                Ok(())
             }
             StmtKind::Return(None) => {
                 // Every modelled function returns `int`, so a bare `return;` has
@@ -413,8 +417,10 @@ impl Sema {
         }
     }
 
-    /// Compute and store an expression's type. Everything in this subset is
-    /// `int`; the walk exists so the slot/annotation design is in place (FE-21).
+    /// Compute and store an expression's type, and make each implicit
+    /// conversion of its operands an explicit `Convert` node (design.org:
+    /// everything implicit is explicit before HIR), so later stages read the
+    /// conversions off the tree instead of re-deriving them.
     fn check_expr(&self, expr: &mut Expr) -> Result<()> {
         let span = expr.span.clone();
         let ty = match &mut expr.kind {
@@ -440,8 +446,9 @@ impl Sema {
                 );
                 // Pointer arms take the one pointer type, with a null pointer
                 // constant absorbed into it; arithmetic arms balance under the
-                // usual arithmetic conversions (6.5.15p5).
-                if t.is_pointer() || v.is_pointer() {
+                // usual arithmetic conversions (6.5.15p5). Both arms convert
+                // to the result.
+                let ty = if t.is_pointer() || v.is_pointer() {
                     if t == v || (t.is_pointer() && is_npc(els)) {
                         t.clone()
                     } else if v.is_pointer() && is_npc(then) {
@@ -453,7 +460,10 @@ impl Sema {
                     }
                 } else {
                     CType::usual_arith(t, v)
-                }
+                };
+                convert(then, &ty);
+                convert(els, &ty);
+                ty
             }
             ExprKind::Call { callee, args } => {
                 // A name in scope is an object, not a function — it can't be
@@ -481,6 +491,7 @@ impl Sema {
                     // each argument converts to its parameter's type as if by
                     // assignment (6.5.2.2p4), so the same constraint applies
                     check_assign(pty, arg)?;
+                    convert(arg, pty);
                 }
                 ret
             }
@@ -495,9 +506,10 @@ impl Sema {
                 // it as 6.5.16.1p1 permits
                 let lt = lhs.ty.clone().expect("just annotated");
                 check_assign(&lt, rhs)?;
+                convert(rhs, &lt);
                 lt
             }
-            ExprKind::CompoundAssign { op, lhs, rhs } => {
+            ExprKind::CompoundAssign { op, lhs, rhs, comp_ty } => {
                 // The same modifiable-lvalue rule as `=` (6.5.16.2). A pointer
                 // lhs is valid only under `+=`/`-=` with an integer rhs
                 // (stepping by element); a pointer rhs never converts into an
@@ -510,8 +522,8 @@ impl Sema {
                 self.check_expr(lhs)?;
                 self.check_expr(rhs)?;
                 let (l, r) = (
-                    lhs.ty.as_ref().expect("just annotated"),
-                    rhs.ty.as_ref().expect("just annotated"),
+                    lhs.ty.clone().expect("just annotated"),
+                    rhs.ty.clone().expect("just annotated"),
                 );
                 let ok = if l.is_pointer() {
                     matches!(op, BinOp::Add | BinOp::Sub) && r.is_integer()
@@ -523,20 +535,40 @@ impl Sema {
                         span.into_error(anyhow!("invalid operands to `{op}=` (`{l}` and `{r}`)"))
                     );
                 }
-                l.clone()
+                // `lhs op= rhs` computes as `lhs op rhs` would, so its operands
+                // convert as that operator's do (see `Binary`); a pointer
+                // steps by an unconverted index
+                *comp_ty = Some(if l.is_pointer() {
+                    l.clone()
+                } else if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    convert(rhs, &r.promote());
+                    l.promote()
+                } else {
+                    let common = CType::usual_arith(&l, &r);
+                    convert(rhs, &common);
+                    common
+                });
+                l
             }
-            ExprKind::IncDec { expr: inner, .. } => {
+            ExprKind::IncDec { expr: inner, comp_ty, .. } => {
                 // `++`/`--` need a modifiable lvalue (6.5.2.4/6.5.3.1); a
                 // pointer operand steps by one element (6.5.6). The result is
                 // the operand's type, whether prefix (new value) or postfix
-                // (old).
+                // (old); an integer computes `x + 1` in the common type of
+                // its type and `int`.
                 if !is_lvalue(&inner.kind) {
                     return Err(
                         span.into_error(anyhow!("operand of `++`/`--` is not a modifiable lvalue"))
                     );
                 }
                 self.check_expr(inner)?;
-                inner.ty.clone().expect("just annotated")
+                let ty = inner.ty.clone().expect("just annotated");
+                *comp_ty = Some(if ty.is_pointer() {
+                    ty.clone()
+                } else {
+                    CType::usual_arith(&ty, &CType::INT)
+                });
+                ty
             }
             ExprKind::Comma { lhs, rhs } => {
                 // `lhs` is evaluated and discarded; the result is `rhs` (6.5.17).
@@ -557,7 +589,9 @@ impl Sema {
                                 "wrong type argument (`{t}`) to unary `-`/`~`"
                             )));
                         }
-                        t.promote()
+                        let t = t.promote();
+                        convert(inner, &t);
+                        t
                     }
                     UnOp::Not => CType::INT,
                 }
@@ -600,32 +634,45 @@ impl Sema {
                 }
                 ty.clone()
             }
+            ExprKind::Convert { .. } => {
+                unreachable!("sema inserts conversions only into checked expressions")
+            }
             ExprKind::Binary { op, lhs, rhs } => {
                 self.check_expr(lhs)?;
                 self.check_expr(rhs)?;
                 let (l, r) = (
-                    lhs.ty.as_ref().expect("just annotated"),
-                    rhs.ty.as_ref().expect("just annotated"),
+                    lhs.ty.clone().expect("just annotated"),
+                    rhs.ty.clone().expect("just annotated"),
                 );
                 // Pointer operands: same-typed comparisons (equality also
-                // against a null pointer constant, 6.5.9p2), the truth-testing
-                // `&&`/`||`, and the additive operators (6.5.6) — pointer
-                // plus/minus integer yields the pointer's type, and the
-                // difference of two same-typed pointers is `ptrdiff_t`
-                // (`long` on this target). Everything else is invalid.
+                // against a null pointer constant, 6.5.9p2, which converts to
+                // the pointer's type), the truth-testing `&&`/`||`, and the
+                // additive operators (6.5.6) — pointer plus/minus integer
+                // yields the pointer's type, and the difference of two
+                // same-typed pointers is `ptrdiff_t` (`long` on this target).
+                // Everything else is invalid. The index of `p ± n` is not
+                // converted: it scales by the element size as it is.
                 if l.is_pointer() || r.is_pointer() {
                     let rty = match op {
                         BinOp::LogAnd | BinOp::LogOr => CType::INT,
-                        BinOp::Eq | BinOp::Ne if l == r || is_npc(lhs) || is_npc(rhs) => CType::INT,
+                        BinOp::Eq | BinOp::Ne if l == r => CType::INT,
+                        BinOp::Eq | BinOp::Ne if r.is_pointer() && is_npc(lhs) => {
+                            convert(lhs, &r);
+                            CType::INT
+                        }
+                        BinOp::Eq | BinOp::Ne if l.is_pointer() && is_npc(rhs) => {
+                            convert(rhs, &l);
+                            CType::INT
+                        }
                         BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge if l == r => CType::INT,
                         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
                             return Err(span.into_error(anyhow!(
                                 "comparison of incompatible types `{l}` and `{r}`"
                             )));
                         }
-                        BinOp::Add if l.is_pointer() && r.is_integer() => l.clone(),
-                        BinOp::Add if l.is_integer() && r.is_pointer() => r.clone(),
-                        BinOp::Sub if l.is_pointer() && r.is_integer() => l.clone(),
+                        BinOp::Add if l.is_pointer() && r.is_integer() => l,
+                        BinOp::Add if l.is_integer() && r.is_pointer() => r,
+                        BinOp::Sub if l.is_pointer() && r.is_integer() => l,
                         BinOp::Sub if l.is_pointer() && l == r => CType::LONG,
                         _ => {
                             return Err(span.into_error(anyhow!(
@@ -637,8 +684,9 @@ impl Sema {
                     return Ok(());
                 }
                 match op {
-                    // arithmetic and bitwise operators: the usual arithmetic
-                    // conversions produce the common (result) type (6.3.1.8)
+                    // arithmetic and bitwise operators: both operands convert
+                    // to the usual arithmetic conversions' common type, which
+                    // is also the result (6.3.1.8)
                     BinOp::Add
                     | BinOp::Sub
                     | BinOp::Mul
@@ -646,15 +694,29 @@ impl Sema {
                     | BinOp::Rem
                     | BinOp::BitAnd
                     | BinOp::BitOr
-                    | BinOp::BitXor => CType::usual_arith(l, r),
+                    | BinOp::BitXor => {
+                        let common = CType::usual_arith(&l, &r);
+                        convert(lhs, &common);
+                        convert(rhs, &common);
+                        common
+                    }
                     // shifts take each operand's *own* promotion; the result is
                     // the promoted left operand (6.5.7p3) — no UAC balancing
-                    BinOp::Shl | BinOp::Shr => l.promote(),
-                    // relational / equality operators yield a 0/1 `int`
+                    BinOp::Shl | BinOp::Shr => {
+                        convert(lhs, &l.promote());
+                        convert(rhs, &r.promote());
+                        l.promote()
+                    }
+                    // relational / equality operators compare in the common
+                    // type and yield a 0/1 `int`
                     BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::Eq | BinOp::Ne => {
+                        let common = CType::usual_arith(&l, &r);
+                        convert(lhs, &common);
+                        convert(rhs, &common);
                         CType::INT
                     }
-                    // short-circuit operators also yield a 0/1 `int` (6.5.13/14)
+                    // short-circuit operators test each operand against zero
+                    // without converting it, and yield a 0/1 `int` (6.5.13/14)
                     BinOp::LogAnd | BinOp::LogOr => CType::INT,
                 }
             }
@@ -712,20 +774,37 @@ fn check_assign(dst: &CType, src: &Expr) -> Result<()> {
     }
 }
 
+/// Wrap the checked expression `e` in an implicit conversion to `ty`, unless
+/// it already has that type.
+fn convert(e: &mut Expr, ty: &CType) {
+    if e.ty.as_ref() == Some(ty) {
+        return;
+    }
+    let span = e.span.clone();
+    let hole = Expr {
+        kind: ExprKind::IntLit { value: 0, ty: CType::INT },
+        ty: None,
+        span,
+    };
+    let inner = Box::new(std::mem::replace(e, hole));
+    e.kind = ExprKind::Convert { expr: inner };
+    e.ty = Some(ty.clone());
+}
+
 /// Fold an integer constant expression (6.6p6) to its value, or `Ok(None)` if
-/// `e` is not one. The seed of the HIR const-eval pass (HIR-CONST-1).
+/// `e` is not one. `e` must be checked: folding reads sema's types and
+/// `Convert` nodes rather than deciding any of its own, so an `unsigned`
+/// operand compares, divides, and shifts unsigned and wraps at its own width.
+/// The seed of the HIR const-eval pass (HIR-CONST-1).
 ///
-/// Folding types every subexpression as sema would (promotions, the usual
-/// arithmetic conversions, casts), so an `unsigned` operand compares, divides,
-/// and shifts unsigned and wraps at its own width. The value is canonical: the
-/// 64-bit extension of its type's bits, as `convert_const` produces. An
-/// evaluation with undefined behavior (signed overflow, division by zero, an
-/// out-of-range shift) breaks 6.6p4 and is an error, unless it sits in an
-/// operand that is never evaluated (6.6p3): the untaken `?:` arm, or a
-/// short-circuited `&&`/`||` operand.
+/// The value is canonical: the 64-bit extension of its type's bits, as
+/// `convert_const` produces. An evaluation with undefined behavior (signed
+/// overflow, division by zero, an out-of-range shift) breaks 6.6p4 and is an
+/// error, unless it sits in an operand that is never evaluated (6.6p3): the
+/// untaken `?:` arm, or a short-circuited `&&`/`||` operand.
 pub(crate) fn const_eval_int(e: &Expr) -> Result<Option<i64>> {
     match fold(e, true) {
-        Ok((v, _)) => Ok(Some(v)),
+        Ok(v) => Ok(Some(v)),
         Err(NoConst::NotIce) => Ok(None),
         Err(NoConst::Ub(err)) => Err(err),
     }
@@ -755,85 +834,78 @@ enum NoConst {
     Ub(Error),
 }
 
-/// Fold `e` to its canonical value and type. `live` is false inside an
-/// operand that is never evaluated: it must still be an integer constant
-/// expression, and its type still counts (a `?:` result balances both arms),
-/// but undefined behavior in it is not an error and its value is unused.
-fn fold(e: &Expr, live: bool) -> std::result::Result<(i64, CType), NoConst> {
+/// Fold `e` to its canonical value. `live` is false inside an operand that is
+/// never evaluated: it must still be an integer constant expression, but
+/// undefined behavior in it is not an error and its value is unused.
+fn fold(e: &Expr, live: bool) -> std::result::Result<i64, NoConst> {
+    let ty = e.ty.as_ref().expect("sema checked the folded expression");
     // An operation with undefined behavior: an error when evaluated, a
-    // placeholder value of the right type when not.
-    let ub = |msg: String, ty: CType| {
+    // placeholder value when not.
+    let ub = |msg: String| {
         if live {
             Err(NoConst::Ub(e.span.clone().into_error(anyhow!("{msg}"))))
         } else {
-            Ok((0, ty))
+            Ok(0)
         }
     };
     // A signed result computed exactly, or overflow if `ty` can't hold it.
-    let exact = |r: i128, ty: CType| {
-        if convert_const(r as i64, &ty) as i128 == r {
-            Ok((r as i64, ty))
+    let exact = |r: i128| {
+        if convert_const(r as i64, ty) as i128 == r {
+            Ok(r as i64)
         } else {
             let msg = format!("integer overflow in constant expression of type `{ty}`");
-            ub(msg, ty)
+            ub(msg)
         }
     };
     match &e.kind {
-        ExprKind::IntLit { value, ty } => Ok((convert_const(*value as i64, ty), ty.clone())),
-        // a cast to an integer type is permitted (6.6p6); the operand is
-        // already an integer here, since every leaf is one
-        ExprKind::Cast { ty, expr } if ty.is_integer() => {
-            let (v, _) = fold(expr, live)?;
-            Ok((convert_const(v, ty), ty.clone()))
+        ExprKind::IntLit { value, ty } => Ok(convert_const(*value as i64, ty)),
+        // a conversion, explicit or implicit, to an integer type is permitted
+        // (6.6p8); every leaf is an integer, so the operand is one too
+        ExprKind::Cast { expr, .. } | ExprKind::Convert { expr } if ty.is_integer() => {
+            Ok(convert_const(fold(expr, live)?, ty))
         }
+        // the operand is already promoted to `ty`
         ExprKind::Unary { op, expr } => {
-            let (v, vt) = fold(expr, live)?;
-            let t = vt.promote();
-            let v = convert_const(v, &t);
+            let v = fold(expr, live)?;
             match op {
-                UnOp::Neg if t.is_signed() => exact(-(v as i128), t),
-                UnOp::Neg => Ok((convert_const(v.wrapping_neg(), &t), t)),
-                UnOp::BitNot => Ok((convert_const(!v, &t), t)),
-                UnOp::Not => Ok(((v == 0) as i64, CType::INT)),
+                UnOp::Neg if ty.is_signed() => exact(-(v as i128)),
+                UnOp::Neg => Ok(convert_const(v.wrapping_neg(), ty)),
+                UnOp::BitNot => Ok(convert_const(!v, ty)),
+                UnOp::Not => Ok((v == 0) as i64),
             }
         }
         ExprKind::Binary { op: op @ (BinOp::LogAnd | BinOp::LogOr), lhs, rhs } => {
             // the right operand is evaluated only if the left doesn't decide
-            let (a, _) = fold(lhs, live)?;
+            let a = fold(lhs, live)?;
             let decided = (a != 0) == (*op == BinOp::LogOr);
-            let (b, _) = fold(rhs, live && !decided)?;
+            let b = fold(rhs, live && !decided)?;
             let r = if decided { a != 0 } else { b != 0 };
-            Ok((r as i64, CType::INT))
+            Ok(r as i64)
         }
         ExprKind::Binary { op: op @ (BinOp::Shl | BinOp::Shr), lhs, rhs } => {
-            // each operand is promoted on its own; the result has the
-            // promoted left type (6.5.7p3), and a count outside its width is
-            // undefined
-            let (a, at) = fold(lhs, live)?;
-            let (n, nt) = fold(rhs, live)?;
-            let t = at.promote();
-            let a = convert_const(a, &t);
-            let bits = 8 * t.size() as u64;
-            if (nt.is_signed() && n < 0) || n as u64 >= bits {
-                return ub(format!("shift count `{n}` is out of range for `{t}`"), t);
+            // each operand is already promoted on its own, the left one to
+            // `ty`; a count outside `ty`'s width is undefined (6.5.7p3)
+            let a = fold(lhs, live)?;
+            let n = fold(rhs, live)?;
+            let count_signed = rhs.ty.as_ref().is_some_and(CType::is_signed);
+            if (count_signed && n < 0) || n as u64 >= 8 * ty.size() as u64 {
+                return ub(format!("shift count `{n}` is out of range for `{ty}`"));
             }
             match op {
-                BinOp::Shl if !t.is_signed() => Ok((convert_const(a << n, &t), t)),
-                BinOp::Shl if a < 0 => ub(format!("left shift of negative value `{a}`"), t),
-                BinOp::Shl => exact((a as i128) << n, t),
-                _ if t.is_signed() => Ok((a >> n, t)),
-                _ => Ok((((a as u64) >> n) as i64, t)),
+                BinOp::Shl if !ty.is_signed() => Ok(convert_const(a << n, ty)),
+                BinOp::Shl if a < 0 => ub(format!("left shift of negative value `{a}`")),
+                BinOp::Shl => exact((a as i128) << n),
+                _ if ty.is_signed() => Ok(a >> n),
+                _ => Ok(((a as u64) >> n) as i64),
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
-            // both operands convert to their common type (6.3.1.8), which is
-            // also the result type of the arithmetic and bitwise operators
-            let (a, at) = fold(lhs, live)?;
-            let (b, bt) = fold(rhs, live)?;
-            let t = CType::usual_arith(&at, &bt);
-            let (a, b) = (convert_const(a, &t), convert_const(b, &t));
-            let signed = t.is_signed();
-            let cmp = |r: bool| Ok((r as i64, CType::INT));
+            // both operands are already converted to their common type, which
+            // is also `ty` for the arithmetic and bitwise operators
+            let a = fold(lhs, live)?;
+            let b = fold(rhs, live)?;
+            let signed = lhs.ty.as_ref().is_some_and(CType::is_signed);
+            let cmp = |r: bool| Ok(r as i64);
             match op {
                 BinOp::Lt if signed => cmp(a < b),
                 BinOp::Gt if signed => cmp(a > b),
@@ -845,17 +917,17 @@ fn fold(e: &Expr, live: bool) -> std::result::Result<(i64, CType), NoConst> {
                 BinOp::Ge => cmp((a as u64) >= (b as u64)),
                 BinOp::Eq => cmp(a == b),
                 BinOp::Ne => cmp(a != b),
-                BinOp::Div | BinOp::Rem if b == 0 => ub("division by zero".into(), t),
+                BinOp::Div | BinOp::Rem if b == 0 => ub("division by zero".into()),
                 // `a % b` is undefined exactly when `a / b` overflows (6.5.5p6)
                 BinOp::Div | BinOp::Rem if signed => {
                     let (a, b) = (a as i128, b as i128);
-                    let (_, t) = exact(a / b, t)?;
+                    exact(a / b)?;
                     let r = if *op == BinOp::Div { a / b } else { a % b };
-                    Ok((r as i64, t))
+                    Ok(r as i64)
                 }
-                BinOp::Add if signed => exact(a as i128 + b as i128, t),
-                BinOp::Sub if signed => exact(a as i128 - b as i128, t),
-                BinOp::Mul if signed => exact(a as i128 * b as i128, t),
+                BinOp::Add if signed => exact(a as i128 + b as i128),
+                BinOp::Sub if signed => exact(a as i128 - b as i128),
+                BinOp::Mul if signed => exact(a as i128 * b as i128),
                 _ => {
                     let (a, b) = (a as u64, b as u64);
                     let r = match op {
@@ -869,18 +941,16 @@ fn fold(e: &Expr, live: bool) -> std::result::Result<(i64, CType), NoConst> {
                         BinOp::BitXor => a ^ b,
                         _ => unreachable!("`{op}` is handled above"),
                     };
-                    Ok((convert_const(r as i64, &t), t))
+                    Ok(convert_const(r as i64, ty))
                 }
             }
         }
-        // only the taken arm is evaluated, but the result type balances both
-        // (6.5.15p5)
+        // only the taken arm is evaluated; both are already converted to `ty`
         ExprKind::Cond { cond, then, els } => {
-            let (c, _) = fold(cond, live)?;
-            let (tv, tt) = fold(then, live && c != 0)?;
-            let (ev, et) = fold(els, live && c == 0)?;
-            let t = CType::usual_arith(&tt, &et);
-            Ok((convert_const(if c != 0 { tv } else { ev }, &t), t))
+            let c = fold(cond, live)?;
+            let t = fold(then, live && c != 0)?;
+            let v = fold(els, live && c == 0)?;
+            Ok(if c != 0 { t } else { v })
         }
         // a comma operator may appear only where it is never evaluated (6.6p3)
         ExprKind::Comma { lhs, rhs } if !live => {

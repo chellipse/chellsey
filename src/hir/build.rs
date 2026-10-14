@@ -3,8 +3,9 @@
 //! `continue` becomes a `Break` of the block wrapping the loop body, `&&`/
 //! `||`/`?:` become `If` regions writing a join local, compound assignment and
 //! `++`/`--` become load-op-store with the lvalue evaluated once. Types come
-//! from sema's annotations; `CType` dies here, spent into machine types and
-//! per-op facts.
+//! from sema's annotations, and every conversion from its `Convert` nodes:
+//! nothing here applies a promotion or balances operands of its own. `CType`
+//! dies here, spent into machine types and per-op facts.
 //!
 //! `main` falling off the end returns 0 (§2.5) — made *explicit* here, so the
 //! language rule never leaks below the frontend.
@@ -18,7 +19,7 @@ use crate::ast::{
     BinOp, CType, Expr, ExprKind, ExtDeclKind, Stmt, StmtKind, TranslationUnit, UnOp,
 };
 use crate::diagnostic::{Error, Span};
-use crate::sema::{ProgramInfo, const_eval_int};
+use crate::sema::{ProgramInfo, const_eval_int, convert_const};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -109,9 +110,8 @@ fn function(
 // wrapping the nearest loop's body*, which re-enters the loop at its tail
 // (the condition re-test / the `for` step).
 enum CfTarget {
-    // a switch carries its discriminant's type: `case` values convert to it
     Loop { brk: RegionId, cont: RegionId },
-    Switch { brk: RegionId, disc: CType },
+    Switch { brk: RegionId },
 }
 
 struct FnGen<'a> {
@@ -428,9 +428,7 @@ impl<'a> FnGen<'a> {
                 let local = self.new_local(machine_ty(ty));
                 self.scopes.last_mut().unwrap().insert(name.clone(), local);
                 if let Some(init) = init {
-                    let v = self.expr(items, init)?;
-                    // initialization converts as assignment does (6.7.10p12)
-                    let v = self.convert(items, v, ty, &stmt.span);
+                    let v = self.expr_as(items, init, ty)?;
                     self.store(items, local, v.val, machine_ty(ty), &stmt.span);
                 }
                 Ok(())
@@ -441,13 +439,11 @@ impl<'a> FnGen<'a> {
                 Ok(())
             }
             StmtKind::Return(expr) => {
-                // ME-12: the value converts to the declared return type as if
-                // by assignment (6.8.6.4p3).
+                // ME-12: sema converted the value to the declared return type
                 let val = match expr {
                     Some(e) => {
-                        let v = self.expr(items, e)?;
                         let ret = self.ret.clone();
-                        Some(self.convert(items, v, &ret, &stmt.span).val)
+                        Some(self.expr_as(items, e, &ret)?.val)
                     }
                     None => None,
                 };
@@ -573,43 +569,27 @@ impl<'a> FnGen<'a> {
                 Ok(())
             }
             StmtKind::Switch { disc, body } => {
-                // Evaluate the controlling expression once (it undergoes the
-                // integer promotions, 6.8.4.2p5) before the region; the
-                // case/default markers inside dispatch against it.
+                // Evaluate the (sema-promoted) controlling expression once
+                // before the region; the case/default markers inside dispatch
+                // against it.
                 let d = self.expr(items, disc)?;
-                let disc_ty = d.ty.promote();
-                let d = self.convert(items, d, &disc_ty, &disc.span);
                 let switch_id = self.new_region_id();
-                self.cf
-                    .push(CfTarget::Switch { brk: switch_id, disc: disc_ty.clone() });
+                self.cf.push(CfTarget::Switch { brk: switch_id });
                 let mut bi = Vec::new();
                 self.stmt(&mut bi, body)?;
                 self.cf.pop();
                 items.push(Item::Region(Region {
                     id: switch_id,
-                    kind: RegionKind::Switch { ty: machine_ty(&disc_ty), scrut: d.val, body: bi },
+                    kind: RegionKind::Switch { ty: machine_ty(&d.ty), scrut: d.val, body: bi },
                     span: stmt.span.clone(),
                 }));
                 Ok(())
             }
             StmtKind::Case { value, body } => {
+                // sema converted the label to the promoted controlling type,
+                // so its folded value compares canonically
                 let value =
                     const_eval_int(value)?.expect("sema validated the case label is constant");
-                // the label converts to the promoted discriminant type
-                // (6.8.4.2p5), folded here so the dispatch compares canonically
-                let disc = self
-                    .cf
-                    .iter()
-                    .rev()
-                    .find_map(|f| match f {
-                        CfTarget::Switch { disc, .. } => Some(disc.clone()),
-                        CfTarget::Loop { .. } => None,
-                    })
-                    .expect("sema kept `case` inside a switch");
-                let value = match cast_kind(&disc) {
-                    Some(kind) => fold_cast(kind, value),
-                    None => value,
-                };
                 items.push(Item::Case { value });
                 self.stmt(items, body)
             }
@@ -726,10 +706,13 @@ impl<'a> FnGen<'a> {
     /// Emit the `Convert` that re-extends `val`'s low bits per `target`'s width
     /// and signedness (folded in place for a constant).
     fn emit_cast(&mut self, items: &mut Vec<Item>, val: Value, target: &CType, span: &Span) -> TV {
-        let kind = cast_kind(target).expect("a full-register value needs no re-extension");
         if let Value::Const(c) = val {
-            return TV { val: Value::Const(fold_cast(kind, c)), ty: target.clone() };
+            return TV {
+                val: Value::Const(convert_const(c, target)),
+                ty: target.clone(),
+            };
         }
+        let kind = cast_kind(target).expect("a full-register value needs no re-extension");
         let dst = self.new_temp();
         self.emit(items, InstKind::Convert { dst, kind, val }, span);
         TV { val: Value::Temp(dst), ty: target.clone() }
@@ -804,6 +787,18 @@ impl<'a> FnGen<'a> {
         Ok(TV { val: Value::Temp(dst), ty })
     }
 
+    /// `expr` for an operand sema has already converted to `ty`. A mismatch
+    /// means a conversion was left implicit — an internal error here rather
+    /// than a silent miscompile below.
+    fn expr_as(&mut self, items: &mut Vec<Item>, e: &Expr, ty: &CType) -> Result<TV> {
+        let tv = self.expr(items, e)?;
+        if tv.ty != *ty {
+            let msg = format!("internal: `{}` operand left unconverted to `{ty}`", tv.ty);
+            return Err(err(&e.span, &msg));
+        }
+        Ok(tv)
+    }
+
     /// Desugar an expression to a typed value, emitting the instructions it
     /// needs into `items`. `TV.ty` is read from sema's annotation.
     fn expr(&mut self, items: &mut Vec<Item>, e: &Expr) -> Result<TV> {
@@ -815,10 +810,10 @@ impl<'a> FnGen<'a> {
             ExprKind::IntLit { value, ty: lit_ty } => {
                 Ok(TV { val: Value::Const(*value as i64), ty: lit_ty.clone() })
             }
-            // an explicit conversion is the implicit machinery, spelled out
-            ExprKind::Cast { ty: target, expr: inner } => {
+            // explicit casts and sema's implicit conversions lower alike
+            ExprKind::Cast { expr: inner, .. } | ExprKind::Convert { expr: inner } => {
                 let tv = self.expr(items, inner)?;
-                Ok(self.convert(items, tv, target, &e.span))
+                Ok(self.convert(items, tv, &ty, &e.span))
             }
             // a variable read: an explicit lvalue-to-rvalue load (HIR-EXP-2)
             ExprKind::Ident { name } => {
@@ -832,15 +827,13 @@ impl<'a> FnGen<'a> {
                 let join = self.new_local(machine_ty(&ty));
                 let c = self.expr(items, cond)?;
 
-                // each arm converts to the common result type (6.5.15p5)
+                // sema converted each arm to the result type (6.5.15p5)
                 let mut then_items = Vec::new();
-                let t = self.expr(&mut then_items, then)?;
-                let t = self.convert(&mut then_items, t, &ty, &e.span);
+                let t = self.expr_as(&mut then_items, then, &ty)?;
                 self.store(&mut then_items, join, t.val, machine_ty(&ty), &e.span);
 
                 let mut els_items = Vec::new();
-                let v = self.expr(&mut els_items, els)?;
-                let v = self.convert(&mut els_items, v, &ty, &e.span);
+                let v = self.expr_as(&mut els_items, els, &ty)?;
                 self.store(&mut els_items, join, v.val, machine_ty(&ty), &e.span);
 
                 let id = self.new_region_id();
@@ -857,8 +850,7 @@ impl<'a> FnGen<'a> {
             // assignment's own value is the *converted* value stored, not the
             // rhs (6.5.16.1p2).
             ExprKind::Assign { lhs, rhs } => {
-                let v = self.expr(items, rhs)?;
-                let v = self.convert(items, v, &ty, &e.span);
+                let v = self.expr_as(items, rhs, &ty)?;
                 let place = self.place(items, lhs)?;
                 self.write_place(items, &place, v.val, machine_ty(&ty), &e.span);
                 Ok(TV { val: v.val, ty })
@@ -890,10 +882,11 @@ impl<'a> FnGen<'a> {
                 Ok(TV { val: Value::Temp(dst), ty })
             }
             // `lhs op= rhs` (6.5.16.2): resolve the lvalue once, load it,
-            // combine it with the rhs under `op` *in the common computation
-            // type*, convert the result back to the lvalue's type, store it,
-            // and yield it.
-            ExprKind::CompoundAssign { op, lhs, rhs } => {
+            // combine it with the (sema-converted) rhs under `op` in sema's
+            // computation type, convert the result back to the lvalue's type,
+            // store it, and yield it.
+            ExprKind::CompoundAssign { op, lhs, rhs, comp_ty } => {
+                let comp = comp_ty.clone().expect("sema recorded the computation type");
                 let place = self.place(items, lhs)?;
                 let cur = self.read_place(items, &place, &ty, &e.span);
                 let r = self.expr(items, rhs)?;
@@ -922,43 +915,34 @@ impl<'a> FnGen<'a> {
                     self.write_place(items, &place, Value::Temp(dst), machine_ty(&ty), &e.span);
                     return Ok(TV { val: Value::Temp(dst), ty });
                 }
-                // shifts promote each operand alone (6.5.7); the rest balance
-                // under the usual arithmetic conversions
-                let (common, rt) = match op {
-                    BinOp::Shl | BinOp::Shr => (ty.promote(), r.ty.promote()),
-                    _ => {
-                        let common = CType::usual_arith(&ty, &r.ty);
-                        (common.clone(), common)
-                    }
-                };
                 let cur = TV { val: Value::Temp(cur), ty: ty.clone() };
-                let cur = self.convert(items, cur, &common, &e.span);
-                let r = self.convert(items, r, &rt, &e.span);
+                let cur = self.convert(items, cur, &comp, &e.span);
                 let dst = self.new_temp();
                 self.emit(
                     items,
                     InstKind::IBin {
                         dst,
-                        op: ibin_op(*op, common.is_signed())
+                        op: ibin_op(*op, comp.is_signed())
                             .expect("a compound-assignment operator is arithmetic"),
                         lhs: cur.val,
                         rhs: r.val,
-                        ty: machine_ty(&common),
+                        ty: machine_ty(&comp),
                         flags: UbFlags::default(),
                     },
                     &e.span,
                 );
-                let res = TV { val: Value::Temp(dst), ty: common };
+                let res = TV { val: Value::Temp(dst), ty: comp };
                 let res = self.recanon(items, res, &e.span);
                 let res = self.convert(items, res, &ty, &e.span);
                 self.write_place(items, &place, res.val, machine_ty(&ty), &e.span);
                 Ok(TV { val: res.val, ty })
             }
-            // `++x`/`x++` (6.5.3.1/6.5.2.4): `x += 1` / `x -= 1` in the common
-            // type of the lvalue and `int`, converted back on the store; a
-            // pointer steps by one element instead (6.5.6). Prefix's value is
-            // the updated one; postfix's the one loaded before the update.
-            ExprKind::IncDec { pre, inc, expr } => {
+            // `++x`/`x++` (6.5.3.1/6.5.2.4): `x += 1` / `x -= 1` in sema's
+            // computation type, converted back on the store; a pointer steps
+            // by one element instead (6.5.6). Prefix's value is the updated
+            // one; postfix's the one loaded before the update.
+            ExprKind::IncDec { pre, inc, expr, comp_ty } => {
+                let comp = comp_ty.clone().expect("sema recorded the computation type");
                 let place = self.place(items, expr)?;
                 let cur = self.read_place(items, &place, &ty, &e.span);
                 if ty.is_pointer() {
@@ -984,9 +968,8 @@ impl<'a> FnGen<'a> {
                     };
                     return Ok(TV { val, ty });
                 }
-                let common = CType::usual_arith(&ty, &CType::INT);
                 let cv = TV { val: Value::Temp(cur), ty: ty.clone() };
-                let cv = self.convert(items, cv, &common, &e.span);
+                let cv = self.convert(items, cv, &comp, &e.span);
                 let next = self.new_temp();
                 self.emit(
                     items,
@@ -995,12 +978,12 @@ impl<'a> FnGen<'a> {
                         op: if *inc { IBinOp::Add } else { IBinOp::Sub },
                         lhs: cv.val,
                         rhs: Value::Const(1),
-                        ty: machine_ty(&common),
+                        ty: machine_ty(&comp),
                         flags: UbFlags::default(),
                     },
                     &e.span,
                 );
-                let res = TV { val: Value::Temp(next), ty: common };
+                let res = TV { val: Value::Temp(next), ty: comp };
                 let res = self.recanon(items, res, &e.span);
                 let res = self.convert(items, res, &ty, &e.span);
                 self.write_place(items, &place, res.val, machine_ty(&ty), &e.span);
@@ -1014,7 +997,7 @@ impl<'a> FnGen<'a> {
                 self.expr(items, rhs)
             }
             // `f(args)`: evaluate every argument (left to right), each
-            // converted to its parameter's type as if by assignment
+            // converted by sema to its parameter's type as if by assignment
             // (6.5.2.2p4), then call.
             ExprKind::Call { callee, args } => {
                 let param_tys = self
@@ -1026,8 +1009,7 @@ impl<'a> FnGen<'a> {
                     .clone();
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for (a, pty) in args.iter().zip(&param_tys) {
-                    let v = self.expr(items, a)?;
-                    arg_vals.push(self.convert(items, v, pty, &a.span).val);
+                    arg_vals.push(self.expr_as(items, a, pty)?.val);
                 }
                 let dst = self.new_temp();
                 self.emit(
@@ -1047,12 +1029,11 @@ impl<'a> FnGen<'a> {
                 Ok(res)
             }
             ExprKind::Unary { op, expr } => {
-                let operand = self.expr(items, expr)?;
                 match op {
-                    // ME-5: unary minus lowers as `0 - x` on the promoted
-                    // operand (`ty` = its promotion, from sema).
+                    // ME-5: unary minus lowers as `0 - x` on the operand, which
+                    // sema promoted to `ty`.
                     UnOp::Neg => {
-                        let operand = self.convert(items, operand, &ty, &e.span);
+                        let operand = self.expr_as(items, expr, &ty)?;
                         let dst = self.new_temp();
                         self.emit(
                             items,
@@ -1075,7 +1056,7 @@ impl<'a> FnGen<'a> {
                     // stays canonical anyway; an unsigned one has its flipped
                     // upper bits cleared back to zero).
                     UnOp::BitNot => {
-                        let operand = self.convert(items, operand, &ty, &e.span);
+                        let operand = self.expr_as(items, expr, &ty)?;
                         let dst = self.new_temp();
                         self.emit(
                             items,
@@ -1094,6 +1075,7 @@ impl<'a> FnGen<'a> {
                     }
                     // `!x` is `x == 0` — an icmp yielding a 0/1 int.
                     UnOp::Not => {
+                        let operand = self.expr(items, expr)?;
                         let dst = self.new_temp();
                         self.emit(
                             items,
@@ -1116,37 +1098,19 @@ impl<'a> FnGen<'a> {
                 if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
                     return self.short_circuit(items, *op, lhs, rhs, &e.span, ty);
                 }
-                let l = self.expr(items, lhs)?;
-                let r = self.expr(items, rhs)?;
-                // Relational / equality operators balance their operands under
-                // the usual arithmetic conversions and yield a 0/1 `int` — an
-                // `icmp` whose predicate signedness is the *common* type's,
-                // not the result's (`ty` here is the outer int).
+                // Relational / equality operators yield a 0/1 `int` from an
+                // `icmp` in the operands' common type, to which sema converted
+                // both — its signedness picks the predicate, not the result's
+                // (`ty` here is the outer int). A pointer common type compares
+                // unsigned (`is_signed` is false on it).
                 if is_comparison(*op) {
-                    // Pointers don't balance under UAC: the common type is the
-                    // pointer type itself (the other side, if integer, is a
-                    // null pointer constant — sema checked), and `is_signed`
-                    // on a pointer is false, so the compare is unsigned.
-                    let common = if l.ty.is_pointer() {
-                        l.ty.clone()
-                    } else if r.ty.is_pointer() {
-                        r.ty.clone()
-                    } else {
-                        CType::usual_arith(&l.ty, &r.ty)
-                    };
-                    let l = self.convert(items, l, &common, &e.span);
-                    let r = self.convert(items, r, &common, &e.span);
-                    let pred = int_pred(*op, common.is_signed()).expect("just classified");
+                    let l = self.expr(items, lhs)?;
+                    let r = self.expr_as(items, rhs, &l.ty)?;
+                    let pred = int_pred(*op, l.ty.is_signed()).expect("just classified");
                     let dst = self.new_temp();
                     self.emit(
                         items,
-                        InstKind::ICmp {
-                            dst,
-                            pred,
-                            lhs: l.val,
-                            rhs: r.val,
-                            ty: machine_ty(&common),
-                        },
+                        InstKind::ICmp { dst, pred, lhs: l.val, rhs: r.val, ty: machine_ty(&l.ty) },
                         &e.span,
                     );
                     return Ok(TV { val: Value::Temp(dst), ty });
@@ -1154,18 +1118,19 @@ impl<'a> FnGen<'a> {
                 // Pointer `+`/`-` (6.5.6): scale the integer by the element
                 // size and add/sub full-width; `p - q` divides the byte
                 // distance back down to elements.
-                if l.ty.is_pointer() || r.ty.is_pointer() {
+                let is_ptr = |x: &Expr| x.ty.as_ref().is_some_and(CType::is_pointer);
+                if is_ptr(lhs) || is_ptr(rhs) {
+                    let l = self.expr(items, lhs)?;
+                    let r = self.expr(items, rhs)?;
                     return self.ptr_arith(items, *op, l, r, ty, &e.span);
                 }
-                // Arithmetic: `ty` (from sema) is the computation type — the
-                // UAC common type, or for shifts the promoted left operand,
-                // with the count promoted on its own axis (6.5.7p3).
-                let rt = match op {
-                    BinOp::Shl | BinOp::Shr => r.ty.promote(),
-                    _ => ty.clone(),
+                // Arithmetic in `ty`, to which sema converted the operands —
+                // except a shift count, promoted on its own axis (6.5.7p3).
+                let l = self.expr_as(items, lhs, &ty)?;
+                let r = match op {
+                    BinOp::Shl | BinOp::Shr => self.expr(items, rhs)?,
+                    _ => self.expr_as(items, rhs, &ty)?,
                 };
-                let l = self.convert(items, l, &ty, &e.span);
-                let r = self.convert(items, r, &rt, &e.span);
                 let op = ibin_op(*op, ty.is_signed())
                     .expect("comparisons and short-circuits are handled above");
                 let dst = self.new_temp();
@@ -1266,19 +1231,6 @@ fn cast_kind(ty: &CType) -> Option<CastKind> {
         (4, false) => CastKind::Zext32,
         _ => return None,
     })
-}
-
-/// Apply a re-extension to a constant. What `emit_cast` emits as an
-/// instruction, applied at build time so literals stay immediates.
-fn fold_cast(kind: CastKind, c: i64) -> i64 {
-    match kind {
-        CastKind::Sext8 => c as i8 as i64,
-        CastKind::Zext8 => c as u8 as i64,
-        CastKind::Sext16 => c as i16 as i64,
-        CastKind::Zext16 => c as u16 as i64,
-        CastKind::Sext32 => c as i32 as i64,
-        CastKind::Zext32 => c as u32 as i64,
-    }
 }
 
 fn err(span: &Span, msg: &str) -> Error {

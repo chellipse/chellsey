@@ -268,38 +268,91 @@ pub struct Expr {
 pub enum ExprKind {
     // The literal's own type (from its suffix) rides along in `ty`; the outer
     // `Expr.ty` slot is sema's annotation (identical here, distinct in general).
-    IntLit { value: u64, ty: CType },
+    IntLit {
+        value: u64,
+        ty: CType,
+    },
     // a use of a declared name; sema checks that it resolves
-    Ident { name: String },
-    Unary { op: UnOp, expr: Box<Expr> },
-    Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },
+    Ident {
+        name: String,
+    },
+    Unary {
+        op: UnOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
     // simple assignment `lhs = rhs`; compound assignment stays a surface node
     // of its own when it lands (HIR-EXP-3 desugars once, not the parser).
-    Assign { lhs: Box<Expr>, rhs: Box<Expr> },
+    Assign {
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
     // `lhs op= rhs` — modify-in-place carrying the underlying binary operator
     // `op` (6.5.16.2). Lowering desugars it to a load-op-store on the lvalue's
-    // slot, with `lhs` evaluated once.
-    CompoundAssign { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },
+    // slot, with `lhs` evaluated once. The lvalue can't be wrapped in a
+    // `Convert`, so sema records the computation type in `comp_ty` instead:
+    // the loaded value converts to it, `op` computes in it, and the result
+    // converts back to the lvalue's type. (`rhs` gets an ordinary `Convert`.)
+    CompoundAssign {
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        comp_ty: Option<CType>,
+    },
     // `++expr` / `expr++` (6.5.3.1 / 6.5.2.4): `pre` is prefix vs postfix,
-    // `inc` is `++` vs `--`. A load-op-store like compound assignment; prefix
-    // yields the new value, postfix the old.
-    IncDec { pre: bool, inc: bool, expr: Box<Expr> },
+    // `inc` is `++` vs `--`. A load-op-store like compound assignment, with
+    // the same sema-recorded `comp_ty`; prefix yields the new value, postfix
+    // the old.
+    IncDec {
+        pre: bool,
+        inc: bool,
+        expr: Box<Expr>,
+        comp_ty: Option<CType>,
+    },
     // `lhs , rhs` (6.5.17): evaluate `lhs` for its side effects and discard
     // it (a sequence point follows), then the result is `rhs`.
-    Comma { lhs: Box<Expr>, rhs: Box<Expr> },
+    Comma {
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
     // `cond ? then : els` — only the taken arm evaluates (6.5.15)
-    Cond { cond: Box<Expr>, then: Box<Expr>, els: Box<Expr> },
+    Cond {
+        cond: Box<Expr>,
+        then: Box<Expr>,
+        els: Box<Expr>,
+    },
     // `callee(args)` — a direct call to a named function (6.5.2.2); calls
     // through a function-pointer expression are a later item.
-    Call { callee: String, args: Vec<Expr> },
+    Call {
+        callee: String,
+        args: Vec<Expr>,
+    },
     // `(ty) expr` — an explicit conversion (6.5.4); lowering feeds it through
     // the same conversion engine as the implicit ones.
-    Cast { ty: CType, expr: Box<Expr> },
+    Cast {
+        ty: CType,
+        expr: Box<Expr>,
+    },
+    // an implicit conversion (6.3) of `expr` to this node's `Expr.ty`. Never
+    // parsed: sema inserts one wherever C converts a value without a cast
+    // (promotions, the usual arithmetic conversions, as-if-by-assignment, ...),
+    // so no later stage decides a conversion of its own.
+    Convert {
+        expr: Box<Expr>,
+    },
     // `&expr` — the address of an lvalue (6.5.3.2); typed pointer-to-operand.
-    AddrOf { expr: Box<Expr> },
+    AddrOf {
+        expr: Box<Expr>,
+    },
     // `*expr` — dereference (6.5.3.2): an lvalue designating the pointed-to
     // object; reads load through the pointer, assignment stores through it.
-    Deref { expr: Box<Expr> },
+    Deref {
+        expr: Box<Expr>,
+    },
 }
 
 /// Binary operators (FE-19). The full set is defined; only `+ - * / %` are

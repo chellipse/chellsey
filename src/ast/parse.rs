@@ -546,7 +546,8 @@ impl Parser {
             self.consume(1);
             let rhs = self.parse_assign()?;
             let span = lhs.span.union(&rhs.span);
-            let kind = ExprKind::CompoundAssign { op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+            let (lhs, rhs) = (Box::new(lhs), Box::new(rhs));
+            let kind = ExprKind::CompoundAssign { op, lhs, rhs, comp_ty: None };
             return Ok(Expr { kind, ty: None, span });
         }
         Ok(lhs)
@@ -623,8 +624,8 @@ impl Parser {
         {
             self.consume(1);
             let operand = self.parse_unary()?;
-            let kind =
-                ExprKind::IncDec { pre: true, inc: p == Punct::PlusPlus, expr: Box::new(operand) };
+            let (inc, expr) = (p == Punct::PlusPlus, Box::new(operand));
+            let kind = ExprKind::IncDec { pre: true, inc, expr, comp_ty: None };
             return Ok(Expr { kind, ty: None, span: self.spanned(lo) });
         }
         let op = match self.peek()?.kind.clone() {
@@ -695,7 +696,8 @@ impl Parser {
                 }
                 Some(TokenKind::Punct(p @ (Punct::PlusPlus | Punct::MinusMinus))) => {
                     self.consume(1);
-                    ExprKind::IncDec { pre: false, inc: p == Punct::PlusPlus, expr: Box::new(expr) }
+                    let (inc, expr) = (p == Punct::PlusPlus, Box::new(expr));
+                    ExprKind::IncDec { pre: false, inc, expr, comp_ty: None }
                 }
                 _ => return Ok(expr),
             };
