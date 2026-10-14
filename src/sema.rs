@@ -44,10 +44,11 @@ pub struct Sema {
     labels: HashSet<String>,
 }
 
-// Per-switch accumulator: the case values seen so far (for duplicate
-// detection) and whether a `default` label has appeared.
-#[derive(Default)]
+// Per-switch accumulator: the promoted controlling type the case labels
+// convert to, the converted case values seen so far (for duplicate
+// detection), and whether a `default` label has appeared.
 struct SwitchAcc {
+    ty: CType,
     values: HashSet<i64>,
     has_default: bool,
 }
@@ -301,13 +302,18 @@ impl Sema {
                 // The controlling expression must have integer type (6.8.4.2p1);
                 // `case`/`default` inside register against this switch.
                 self.check_expr(disc)?;
-                if !disc.ty.as_ref().expect("just annotated").is_integer() {
+                let ty = disc.ty.as_ref().expect("just annotated");
+                if !ty.is_integer() {
                     return Err(disc
                         .span
                         .clone()
                         .into_error(anyhow!("switch quantity is not an integer")));
                 }
-                self.switches.push(SwitchAcc::default());
+                self.switches.push(SwitchAcc {
+                    ty: ty.promote(),
+                    values: HashSet::new(),
+                    has_default: false,
+                });
                 self.check_stmt(body, ret)?;
                 self.switches.pop();
                 Ok(())
@@ -320,14 +326,18 @@ impl Sema {
                         .into_error(anyhow!("`case` label not within a switch")));
                 }
                 // The label must be an integer constant expression (6.8.4.2).
-                let Some(v) = const_eval_int(value) else {
+                let Some(v) = const_eval_int(value)? else {
                     return Err(value
                         .span
                         .clone()
                         .into_error(anyhow!("case label is not an integer constant expression")));
                 };
                 self.check_expr(value)?;
-                if !self.switches.last_mut().unwrap().values.insert(v) {
+                // labels are distinct after conversion to the promoted
+                // controlling type (6.8.4.2p3), the type they dispatch in
+                let acc = self.switches.last_mut().unwrap();
+                let v = convert_const(v, &acc.ty);
+                if !acc.values.insert(v) {
                     return Err(value
                         .span
                         .clone()
@@ -673,7 +683,7 @@ fn is_lvalue(kind: &ExprKind) -> bool {
 /// A null pointer constant (6.3.2.3p3): an integer constant expression with
 /// value 0. (The `(void *)0` spelling waits on `void *` itself.)
 fn is_npc(e: &Expr) -> bool {
-    e.ty.as_ref().is_some_and(CType::is_integer) && const_eval_int(e) == Some(0)
+    e.ty.as_ref().is_some_and(CType::is_integer) && matches!(const_eval_int(e), Ok(Some(0)))
 }
 
 /// The simple-assignment constraint (6.5.16.1p1) for the pointer-involving
@@ -702,53 +712,181 @@ fn check_assign(dst: &CType, src: &Expr) -> Result<()> {
     }
 }
 
-/// Fold an integer constant expression (6.6) to its value, or `None` if it is
-/// not a constant this subset evaluates. Used for `case` labels; the seed of
-/// the HIR const-eval pass (HIR-CONST-1). Division/shift/etc. use wrapping i64
-/// arithmetic, which agrees with `int` for the small values case labels hold.
-pub(crate) fn const_eval_int(e: &Expr) -> Option<i64> {
+/// Fold an integer constant expression (6.6p6) to its value, or `Ok(None)` if
+/// `e` is not one. The seed of the HIR const-eval pass (HIR-CONST-1).
+///
+/// Folding types every subexpression as sema would (promotions, the usual
+/// arithmetic conversions, casts), so an `unsigned` operand compares, divides,
+/// and shifts unsigned and wraps at its own width. The value is canonical: the
+/// 64-bit extension of its type's bits, as `convert_const` produces. An
+/// evaluation with undefined behavior (signed overflow, division by zero, an
+/// out-of-range shift) breaks 6.6p4 and is an error, unless it sits in an
+/// operand that is never evaluated (6.6p3): the untaken `?:` arm, or a
+/// short-circuited `&&`/`||` operand.
+pub(crate) fn const_eval_int(e: &Expr) -> Result<Option<i64>> {
+    match fold(e, true) {
+        Ok((v, _)) => Ok(Some(v)),
+        Err(NoConst::NotIce) => Ok(None),
+        Err(NoConst::Ub(err)) => Err(err),
+    }
+}
+
+/// Convert a canonical constant to the integer type `ty` (6.3.1.2/6.3.1.3):
+/// `bool` tests against zero; every other type keeps its low bits and
+/// re-extends them, which is modular for unsigned targets and, as in GCC, for
+/// signed ones.
+pub(crate) fn convert_const(v: i64, ty: &CType) -> i64 {
+    match (ty, ty.size()) {
+        (CType::Bool, _) => (v != 0) as i64,
+        (_, 1) if ty.is_signed() => v as i8 as i64,
+        (_, 1) => v as u8 as i64,
+        (_, 2) if ty.is_signed() => v as i16 as i64,
+        (_, 2) => v as u16 as i64,
+        (_, 4) if ty.is_signed() => v as i32 as i64,
+        (_, 4) => v as u32 as i64,
+        _ => v,
+    }
+}
+
+// Why a subexpression folds to no value: it is not an integer constant
+// expression, or evaluating it has undefined behavior (already diagnosed).
+enum NoConst {
+    NotIce,
+    Ub(Error),
+}
+
+/// Fold `e` to its canonical value and type. `live` is false inside an
+/// operand that is never evaluated: it must still be an integer constant
+/// expression, and its type still counts (a `?:` result balances both arms),
+/// but undefined behavior in it is not an error and its value is unused.
+fn fold(e: &Expr, live: bool) -> std::result::Result<(i64, CType), NoConst> {
+    // An operation with undefined behavior: an error when evaluated, a
+    // placeholder value of the right type when not.
+    let ub = |msg: String, ty: CType| {
+        if live {
+            Err(NoConst::Ub(e.span.clone().into_error(anyhow!("{msg}"))))
+        } else {
+            Ok((0, ty))
+        }
+    };
+    // A signed result computed exactly, or overflow if `ty` can't hold it.
+    let exact = |r: i128, ty: CType| {
+        if convert_const(r as i64, &ty) as i128 == r {
+            Ok((r as i64, ty))
+        } else {
+            let msg = format!("integer overflow in constant expression of type `{ty}`");
+            ub(msg, ty)
+        }
+    };
     match &e.kind {
-        ExprKind::IntLit { value, .. } => Some(*value as i64),
+        ExprKind::IntLit { value, ty } => Ok((convert_const(*value as i64, ty), ty.clone())),
+        // a cast to an integer type is permitted (6.6p6); the operand is
+        // already an integer here, since every leaf is one
+        ExprKind::Cast { ty, expr } if ty.is_integer() => {
+            let (v, _) = fold(expr, live)?;
+            Ok((convert_const(v, ty), ty.clone()))
+        }
         ExprKind::Unary { op, expr } => {
-            let v = const_eval_int(expr)?;
-            Some(match op {
-                UnOp::Neg => v.wrapping_neg(),
-                UnOp::BitNot => !v,
-                UnOp::Not => (v == 0) as i64,
-            })
-        }
-        ExprKind::Binary { op, lhs, rhs } => {
-            let a = const_eval_int(lhs)?;
-            let b = const_eval_int(rhs)?;
-            Some(match op {
-                BinOp::Add => a.wrapping_add(b),
-                BinOp::Sub => a.wrapping_sub(b),
-                BinOp::Mul => a.wrapping_mul(b),
-                BinOp::Div => (b != 0).then(|| a.wrapping_div(b))?,
-                BinOp::Rem => (b != 0).then(|| a.wrapping_rem(b))?,
-                BinOp::BitAnd => a & b,
-                BinOp::BitOr => a | b,
-                BinOp::BitXor => a ^ b,
-                BinOp::Shl => a.wrapping_shl(b as u32),
-                BinOp::Shr => a.wrapping_shr(b as u32),
-                BinOp::Lt => (a < b) as i64,
-                BinOp::Gt => (a > b) as i64,
-                BinOp::Le => (a <= b) as i64,
-                BinOp::Ge => (a >= b) as i64,
-                BinOp::Eq => (a == b) as i64,
-                BinOp::Ne => (a != b) as i64,
-                BinOp::LogAnd => ((a != 0) && (b != 0)) as i64,
-                BinOp::LogOr => ((a != 0) || (b != 0)) as i64,
-            })
-        }
-        // `?:` is permitted in a constant expression; only the taken arm counts.
-        ExprKind::Cond { cond, then, els } => {
-            if const_eval_int(cond)? != 0 {
-                const_eval_int(then)
-            } else {
-                const_eval_int(els)
+            let (v, vt) = fold(expr, live)?;
+            let t = vt.promote();
+            let v = convert_const(v, &t);
+            match op {
+                UnOp::Neg if t.is_signed() => exact(-(v as i128), t),
+                UnOp::Neg => Ok((convert_const(v.wrapping_neg(), &t), t)),
+                UnOp::BitNot => Ok((convert_const(!v, &t), t)),
+                UnOp::Not => Ok(((v == 0) as i64, CType::INT)),
             }
         }
-        _ => None,
+        ExprKind::Binary { op: op @ (BinOp::LogAnd | BinOp::LogOr), lhs, rhs } => {
+            // the right operand is evaluated only if the left doesn't decide
+            let (a, _) = fold(lhs, live)?;
+            let decided = (a != 0) == (*op == BinOp::LogOr);
+            let (b, _) = fold(rhs, live && !decided)?;
+            let r = if decided { a != 0 } else { b != 0 };
+            Ok((r as i64, CType::INT))
+        }
+        ExprKind::Binary { op: op @ (BinOp::Shl | BinOp::Shr), lhs, rhs } => {
+            // each operand is promoted on its own; the result has the
+            // promoted left type (6.5.7p3), and a count outside its width is
+            // undefined
+            let (a, at) = fold(lhs, live)?;
+            let (n, nt) = fold(rhs, live)?;
+            let t = at.promote();
+            let a = convert_const(a, &t);
+            let bits = 8 * t.size() as u64;
+            if (nt.is_signed() && n < 0) || n as u64 >= bits {
+                return ub(format!("shift count `{n}` is out of range for `{t}`"), t);
+            }
+            match op {
+                BinOp::Shl if !t.is_signed() => Ok((convert_const(a << n, &t), t)),
+                BinOp::Shl if a < 0 => ub(format!("left shift of negative value `{a}`"), t),
+                BinOp::Shl => exact((a as i128) << n, t),
+                _ if t.is_signed() => Ok((a >> n, t)),
+                _ => Ok((((a as u64) >> n) as i64, t)),
+            }
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            // both operands convert to their common type (6.3.1.8), which is
+            // also the result type of the arithmetic and bitwise operators
+            let (a, at) = fold(lhs, live)?;
+            let (b, bt) = fold(rhs, live)?;
+            let t = CType::usual_arith(&at, &bt);
+            let (a, b) = (convert_const(a, &t), convert_const(b, &t));
+            let signed = t.is_signed();
+            let cmp = |r: bool| Ok((r as i64, CType::INT));
+            match op {
+                BinOp::Lt if signed => cmp(a < b),
+                BinOp::Gt if signed => cmp(a > b),
+                BinOp::Le if signed => cmp(a <= b),
+                BinOp::Ge if signed => cmp(a >= b),
+                BinOp::Lt => cmp((a as u64) < (b as u64)),
+                BinOp::Gt => cmp((a as u64) > (b as u64)),
+                BinOp::Le => cmp((a as u64) <= (b as u64)),
+                BinOp::Ge => cmp((a as u64) >= (b as u64)),
+                BinOp::Eq => cmp(a == b),
+                BinOp::Ne => cmp(a != b),
+                BinOp::Div | BinOp::Rem if b == 0 => ub("division by zero".into(), t),
+                // `a % b` is undefined exactly when `a / b` overflows (6.5.5p6)
+                BinOp::Div | BinOp::Rem if signed => {
+                    let (a, b) = (a as i128, b as i128);
+                    let (_, t) = exact(a / b, t)?;
+                    let r = if *op == BinOp::Div { a / b } else { a % b };
+                    Ok((r as i64, t))
+                }
+                BinOp::Add if signed => exact(a as i128 + b as i128, t),
+                BinOp::Sub if signed => exact(a as i128 - b as i128, t),
+                BinOp::Mul if signed => exact(a as i128 * b as i128, t),
+                _ => {
+                    let (a, b) = (a as u64, b as u64);
+                    let r = match op {
+                        BinOp::Add => a.wrapping_add(b),
+                        BinOp::Sub => a.wrapping_sub(b),
+                        BinOp::Mul => a.wrapping_mul(b),
+                        BinOp::Div => a / b,
+                        BinOp::Rem => a % b,
+                        BinOp::BitAnd => a & b,
+                        BinOp::BitOr => a | b,
+                        BinOp::BitXor => a ^ b,
+                        _ => unreachable!("`{op}` is handled above"),
+                    };
+                    Ok((convert_const(r as i64, &t), t))
+                }
+            }
+        }
+        // only the taken arm is evaluated, but the result type balances both
+        // (6.5.15p5)
+        ExprKind::Cond { cond, then, els } => {
+            let (c, _) = fold(cond, live)?;
+            let (tv, tt) = fold(then, live && c != 0)?;
+            let (ev, et) = fold(els, live && c == 0)?;
+            let t = CType::usual_arith(&tt, &et);
+            Ok((convert_const(if c != 0 { tv } else { ev }, &t), t))
+        }
+        // a comma operator may appear only where it is never evaluated (6.6p3)
+        ExprKind::Comma { lhs, rhs } if !live => {
+            fold(lhs, false)?;
+            fold(rhs, false)
+        }
+        _ => Err(NoConst::NotIce),
     }
 }

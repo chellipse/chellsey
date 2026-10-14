@@ -594,7 +594,7 @@ impl<'a> FnGen<'a> {
             }
             StmtKind::Case { value, body } => {
                 let value =
-                    const_eval_int(value).expect("sema validated the case label is constant");
+                    const_eval_int(value)?.expect("sema validated the case label is constant");
                 // the label converts to the promoted discriminant type
                 // (6.8.4.2p5), folded here so the dispatch compares canonically
                 let disc = self
