@@ -9,7 +9,8 @@
 //! the "temps never cross joins or back-edges" rule from hir_design.org §3);
 //! `break` targets an enclosing region; `case`/`default` sit inside a switch,
 //! with no duplicate values and at most one default per switch; every local
-//! reference is in range.
+//! reference is in range, and no aggregate local is loaded or stored as a
+//! scalar.
 
 use std::collections::HashSet;
 
@@ -171,6 +172,12 @@ impl Checker<'_> {
             && local.0 as usize >= self.func.locals.len()
         {
             return Err(format!("access to nonexistent local {local}"));
+        }
+        // an aggregate is storage only: reached by address, never as a value
+        if let InstKind::LoadLocal { local, .. } | InstKind::StoreLocal { local, .. } = kind
+            && self.func.locals[local.0 as usize].ty.is_agg()
+        {
+            return Err(format!("scalar access to aggregate local {local}"));
         }
         match kind {
             InstKind::IBin { dst, .. }

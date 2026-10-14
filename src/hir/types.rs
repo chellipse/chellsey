@@ -8,8 +8,9 @@
 //! * *Locals* (`$n`) — explicit storage: every C object and every
 //!   compiler-materialized slot (the `?:`/`&&` join slots). Anything that must
 //!   cross control flow lives in a local, so HIR is phi-free by construction.
-//!   A local's machine type supplies its scalar size and alignment; object
-//!   storage is distinct from temporary spills.
+//!   A local's machine type supplies its size and alignment: a scalar, or an
+//!   `Agg` blob (an array) that is only ever reached through `AddrLocal`.
+//!   Object storage is distinct from temporary spills.
 
 use std::fmt;
 

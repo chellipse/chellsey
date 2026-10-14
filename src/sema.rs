@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use anyhow::anyhow;
 
 use crate::ast::{
-    BinOp, CType, Expr, ExprKind, ExtDecl, ExtDeclKind, Param, Stmt, StmtKind, TranslationUnit,
-    UnOp,
+    ArrayDim, BinOp, CType, Expr, ExprKind, ExtDecl, ExtDeclKind, Param, Stmt, StmtKind,
+    TranslationUnit, UnOp,
 };
 use crate::diagnostic::Error;
 
@@ -65,7 +65,7 @@ impl Sema {
     ///
     /// Pass 2 mutates the AST's `ty` slots, so `unit` is taken by `&mut`.
     pub fn analyze(mut self, unit: &mut TranslationUnit) -> Result<ProgramInfo> {
-        for decl in &unit.decls {
+        for decl in &mut unit.decls {
             self.collect(decl)?;
         }
         for decl in &mut unit.decls {
@@ -88,8 +88,8 @@ impl Sema {
 
     // ----- pass 1: signature collection ------------------------------------
 
-    fn collect(&mut self, decl: &ExtDecl) -> Result<()> {
-        let (ret, ident, params, varargs, defined) = match &decl.kind {
+    fn collect(&mut self, decl: &mut ExtDecl) -> Result<()> {
+        let (ret, ident, params, varargs, defined) = match &mut decl.kind {
             ExtDeclKind::FuncDef { ret, ident, params, varargs, .. } => {
                 (ret, ident, params, *varargs, true)
             }
@@ -106,7 +106,16 @@ impl Sema {
                 .clone()
                 .into_error(anyhow!("`{ret}` functions are not yet supported (TBD)")));
         }
-        for p in params {
+        // A parameter's array sizes may name the parameters before it (its
+        // scope begins after its declarator, 6.2.1p7), so they are entered
+        // into a prototype scope as they complete.
+        self.scopes.push(HashMap::new());
+        for p in params.iter_mut() {
+            self.complete_type(&mut p.ty, &mut p.dims, true)?;
+            if let Some(name) = &p.name {
+                let scope = self.scopes.last_mut().unwrap();
+                scope.insert(name.clone(), p.ty.clone());
+            }
             if !supported_scalar(&p.ty) {
                 return Err(p
                     .span
@@ -114,6 +123,7 @@ impl Sema {
                     .into_error(anyhow!("`{}` parameters are not yet supported (TBD)", p.ty)));
             }
         }
+        self.scopes.pop();
         // v1 passes every argument in a register (SysV: rdi..r9).
         if params.len() > 6 {
             return Err(decl.span.clone().into_error(anyhow!(
@@ -177,6 +187,62 @@ impl Sema {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
+    /// Fold a declarator's array suffixes into its type (6.7.6.2): `ty` holds
+    /// their element type and becomes the complete type, the first suffix
+    /// outermost; `dims` is emptied. Each size must be a positive integer
+    /// constant expression — a runtime size would make a VLA (TBD). In a
+    /// parameter (`param`), the outermost array adjusts to a pointer to its
+    /// element (6.7.6.3p7), so its size, if any, is checked but unused.
+    fn complete_type(&self, ty: &mut CType, dims: &mut Vec<ArrayDim>, param: bool) -> Result<()> {
+        let mut sizes = Vec::with_capacity(dims.len());
+        for dim in dims.iter_mut() {
+            let Some(size) = &mut dim.size else {
+                sizes.push((0, dim.span.clone())); // `[]`, adjusted away below
+                continue;
+            };
+            self.check_expr(size)?;
+            let err = |msg: &str| size.span.clone().into_error(anyhow!("{msg}"));
+            let sty = size.ty.clone().expect("just annotated");
+            if !sty.is_integer() {
+                return Err(err(&format!("size of array has non-integer type `{sty}`")));
+            }
+            let n = match const_eval_int(size)? {
+                Some(n) if sty.is_signed() && n < 0 => {
+                    return Err(err("size of array is negative"));
+                }
+                Some(0) => return Err(err("zero-length arrays are not yet supported (TBD)")),
+                // canonical, so an unsigned size reads back as `u64`
+                Some(n) => n as u64,
+                None => {
+                    return Err(err("array size is not an integer constant expression \
+                         (variable-length arrays are TBD)"));
+                }
+            };
+            sizes.push((n, dim.span.clone()));
+        }
+
+        let adjust = param && !sizes.is_empty();
+        for (n, span) in sizes[adjust as usize..].iter().rev() {
+            // an object's size must fit `ptrdiff_t` (`size_t` arithmetic on
+            // it would otherwise wrap)
+            let fits = usize::try_from(*n)
+                .ok()
+                .and_then(|n| ty.size().checked_mul(n))
+                .is_some_and(|s| s <= isize::MAX as usize);
+            if !fits {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("size of array is too large")));
+            }
+            *ty = CType::Array(Box::new(ty.clone()), *n as usize);
+        }
+        if adjust {
+            *ty = CType::Ptr(Box::new(ty.clone()));
+        }
+        dims.clear();
+        Ok(())
+    }
+
     /// Gather every label in a function body (labels have function scope, not
     /// block scope — 6.2.1p3), erroring on a redefinition. Run before the body
     /// walk so a `goto` to a not-yet-seen label resolves.
@@ -230,13 +296,22 @@ impl Sema {
                 self.scopes.pop();
                 Ok(())
             }
-            StmtKind::Decl { ty, name, init } => {
-                // Current subset: the integer family and pointers into it.
-                if !supported_scalar(ty) {
+            StmtKind::Decl { ty, dims, name, init } => {
+                // The declarator completes before the name enters scope
+                // (6.2.1p7), so its array sizes can't refer to it.
+                self.complete_type(ty, dims, false)?;
+                // Current subset: the integer family, pointers, and arrays.
+                if !supported_object(ty) {
                     return Err(stmt
                         .span
                         .clone()
                         .into_error(anyhow!("`{ty}` locals are not yet supported (TBD)")));
+                }
+                if matches!(ty, CType::Array(..)) && init.is_some() {
+                    return Err(stmt
+                        .span
+                        .clone()
+                        .into_error(anyhow!("array initializers are not yet supported (TBD)")));
                 }
                 let scope = self.scopes.last_mut().unwrap();
                 if scope.insert(name.clone(), ty.clone()).is_some() {
@@ -417,11 +492,25 @@ impl Sema {
         }
     }
 
+    /// Check an expression whose value is used — every context except the
+    /// few `check_object` serves. An array result decays to a pointer to its
+    /// first element (6.3.2.1p3), as an explicit `Convert`.
+    fn check_expr(&self, expr: &mut Expr) -> Result<()> {
+        self.check_object(expr)?;
+        if let Some(ty @ CType::Array(..)) = &expr.ty {
+            let ptr = ty.decay();
+            convert(expr, &ptr);
+        }
+        Ok(())
+    }
+
     /// Compute and store an expression's type, and make each implicit
     /// conversion of its operands an explicit `Convert` node (design.org:
     /// everything implicit is explicit before HIR), so later stages read the
-    /// conversions off the tree instead of re-deriving them.
-    fn check_expr(&self, expr: &mut Expr) -> Result<()> {
+    /// conversions off the tree instead of re-deriving them. An array result
+    /// keeps its type: this entry point is for the operand of `&` and the
+    /// target of an assignment, which designate the array object itself.
+    fn check_object(&self, expr: &mut Expr) -> Result<()> {
         let span = expr.span.clone();
         let ty = match &mut expr.kind {
             ExprKind::IntLit { ty, .. } => ty.clone(),
@@ -500,8 +589,9 @@ impl Sema {
                 if !is_lvalue(&lhs.kind) {
                     return Err(span.into_error(anyhow!("left operand of `=` is not assignable")));
                 }
-                self.check_expr(lhs)?;
+                self.check_object(lhs)?;
                 self.check_expr(rhs)?;
+                check_modifiable(lhs)?;
                 // the assignment's type is the lhs's; the rhs must convert to
                 // it as 6.5.16.1p1 permits
                 let lt = lhs.ty.clone().expect("just annotated");
@@ -519,8 +609,9 @@ impl Sema {
                         "left operand of compound assignment is not assignable"
                     )));
                 }
-                self.check_expr(lhs)?;
+                self.check_object(lhs)?;
                 self.check_expr(rhs)?;
+                check_modifiable(lhs)?;
                 let (l, r) = (
                     lhs.ty.clone().expect("just annotated"),
                     rhs.ty.clone().expect("just annotated"),
@@ -561,7 +652,8 @@ impl Sema {
                         span.into_error(anyhow!("operand of `++`/`--` is not a modifiable lvalue"))
                     );
                 }
-                self.check_expr(inner)?;
+                self.check_object(inner)?;
+                check_modifiable(inner)?;
                 let ty = inner.ty.clone().expect("just annotated");
                 *comp_ty = Some(if ty.is_pointer() {
                     ty.clone()
@@ -598,14 +690,16 @@ impl Sema {
             }
             ExprKind::AddrOf { expr: inner } => {
                 // `&` needs an lvalue (6.5.3.2p1). `&*p` is fine — the `&`/`*`
-                // pair cancels without an access (p4).
+                // pair cancels without an access (p4). An array operand does
+                // not decay: `&a` points to the whole array.
                 if !is_lvalue(&inner.kind) {
                     return Err(span.into_error(anyhow!("lvalue required as unary `&` operand")));
                 }
-                self.check_expr(inner)?;
+                self.check_object(inner)?;
                 CType::Ptr(Box::new(inner.ty.clone().expect("just annotated")))
             }
             ExprKind::Deref { expr: inner } => {
+                // `*a` on an array is `*&a[0]`: the operand has decayed
                 self.check_expr(inner)?;
                 match inner.ty.as_ref().expect("just annotated") {
                     CType::Ptr(pointee) => (**pointee).clone(),
@@ -726,13 +820,33 @@ impl Sema {
     }
 }
 
-/// Is this type in the currently-modelled subset? The full integer family
-/// (`bool`..`long`, both signednesses) and pointers into it, at any depth;
-/// floats and `void *` are the next widenings.
+/// Is this scalar type in the currently-modelled subset? The full integer
+/// family (`bool`..`long`, both signednesses) and pointers to any supported
+/// object; floats and `void *` are the next widenings.
 fn supported_scalar(ty: &CType) -> bool {
     match ty {
-        CType::Ptr(inner) => supported_scalar(inner),
+        CType::Ptr(inner) => supported_object(inner),
         _ => ty.is_integer(),
+    }
+}
+
+/// A supported scalar, or an array (of any rank) of one.
+fn supported_object(ty: &CType) -> bool {
+    match ty {
+        CType::Array(elem, _) => supported_object(elem),
+        _ => supported_scalar(ty),
+    }
+}
+
+/// An lvalue of array type is not *modifiable* (6.3.2.1p1), so it can't be
+/// assigned, compound-assigned, or stepped.
+fn check_modifiable(lv: &Expr) -> Result<()> {
+    match lv.ty.as_ref().expect("operand annotated before use") {
+        ty @ CType::Array(..) => Err(lv
+            .span
+            .clone()
+            .into_error(anyhow!("array type `{ty}` is not assignable"))),
+        _ => Ok(()),
     }
 }
 

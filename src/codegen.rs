@@ -115,10 +115,6 @@ fn spill(v: u32) -> i32 {
     -8 * (v as i32 + 1)
 }
 
-fn align_to(n: i32, a: i32) -> i32 {
-    (n + a - 1) / a * a
-}
-
 // ----- machine instructions (BE-1 / BE-3) ----------------------------------
 
 /// x86-64 ALU operations sharing the reg/reg `OP r/m64, r64` encoding form.
@@ -349,7 +345,7 @@ struct FuncSel<'a> {
 }
 
 impl<'a> FuncSel<'a> {
-    fn new(func: &'a ir::Function) -> Self {
+    fn new(func: &'a ir::Function) -> Result<Self> {
         // One 8-byte slot per SSA value. Values are numbered densely from 0, so
         // the highest `dst` + 1 is the count.
         let n_values = func
@@ -360,18 +356,17 @@ impl<'a> FuncSel<'a> {
             .map(|d| d + 1)
             .max()
             .unwrap_or(0);
-        let mut used = n_values as i32 * 8;
-        let locals = func
-            .slots
-            .iter()
-            .map(|ty| {
-                let size = ty.size() as i32;
-                used = align_to(used + size, size);
-                -used
-            })
-            .collect();
-        let frame = align_to(used, 16);
-        Self { func, locals, frame }
+        // Every frame access is a disp32 below rbp, so the frame must fit in
+        // an i32; laid out in `usize` so a huge array can't wrap past the check.
+        let too_large = || err(func, "stack frame too large (over 2 GiB)");
+        let mut used = n_values as usize * 8;
+        let mut locals = Vec::with_capacity(func.slots.len());
+        for ty in &func.slots {
+            used = (used + ty.size()).next_multiple_of(ty.align());
+            locals.push(-i32::try_from(used).map_err(|_| too_large())?);
+        }
+        let frame = i32::try_from(used.next_multiple_of(16)).map_err(|_| too_large())?;
+        Ok(Self { func, locals, frame })
     }
 
     /// The byte displacement of local stack slot `$s`, below the spill area.
@@ -609,17 +604,13 @@ impl<'a> FuncSel<'a> {
     }
 
     fn err(&self, msg: &str) -> Error {
-        // Anchor at the function's first instruction if there is one.
-        let span = self
-            .func
-            .blocks
-            .iter()
-            .flat_map(|b| b.insts.iter())
-            .map(|i| i.span.clone())
-            .next()
-            .expect("codegen error only reachable with instructions present");
-        span.into_error(anyhow!("{msg}"))
+        err(self.func, msg)
     }
+}
+
+/// A codegen diagnostic, anchored at the function's body.
+fn err(func: &ir::Function, msg: &str) -> Error {
+    func.span.clone().into_error(anyhow!("{msg}"))
 }
 
 // ----- encoding (BE-1) ------------------------------------------------------
@@ -943,7 +934,7 @@ pub fn assembly(program: &ir::Program) -> Result<String> {
     let mut s = String::new();
     for func in &program.funcs {
         s.push_str(&format!("{}:\n", func.name));
-        for inst in FuncSel::new(func).select()? {
+        for inst in FuncSel::new(func)?.select()? {
             match inst {
                 // Labels sit at the margin; everything else is indented.
                 MInst::Label(n) => s.push_str(&format!("bb{n}:\n")),
@@ -967,7 +958,7 @@ pub fn emit_object(program: &ir::Program) -> anyhow::Result<Vec<u8>> {
     let mut call_sites: Vec<(u64, Vec<(usize, String)>)> = Vec::new();
     for func in &program.funcs {
         let mut enc = Encoder::default();
-        for inst in FuncSel::new(func).select()? {
+        for inst in FuncSel::new(func)?.select()? {
             enc.encode(inst);
         }
         enc.resolve();

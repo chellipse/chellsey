@@ -97,6 +97,17 @@ impl CType {
         }
     }
 
+    /// The type an expression of this type has as a *value* (6.3.2.1p3): an
+    /// array decays to a pointer to its first element; anything else is
+    /// itself. Sema converts every operand read to this type — only the
+    /// operand of `&` (and later `sizeof`) keeps the array.
+    pub fn decay(&self) -> CType {
+        match self {
+            CType::Array(elem, _) => CType::Ptr(elem.clone()),
+            other => other.clone(),
+        }
+    }
+
     /// The integer promotions (6.3.1.1p2): types of rank below `int` promote
     /// to `int` (every value of `bool`/`char`/`short` fits). Applied to each
     /// operand of arithmetic, and alone for `~`/unary `-` and shift operands.
@@ -128,23 +139,48 @@ impl CType {
     }
 }
 
+/// C's inside-out declarator spelling: derived types wrap the declarator
+/// around the base type's name, so `int[2][3]`, `int **`, and `int (*)[3]`
+/// (a pointer to an array needs the parentheses) all print as C writes them.
 impl fmt::Display for CType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CType::Void => f.write_str("void"),
-            CType::Bool => f.write_str("bool"),
-            CType::Char { signed: true } => f.write_str("char"),
-            CType::Char { signed: false } => f.write_str("unsigned char"),
-            CType::Short { signed: true } => f.write_str("short"),
-            CType::Short { signed: false } => f.write_str("unsigned short"),
-            CType::Int { signed: true } => f.write_str("int"),
-            CType::Int { signed: false } => f.write_str("unsigned int"),
-            CType::Long { signed: true } => f.write_str("long"),
-            CType::Long { signed: false } => f.write_str("unsigned long"),
-            CType::Float => f.write_str("float"),
-            CType::Double => f.write_str("double"),
-            CType::Ptr(inner) => write!(f, "{inner} *"),
-            CType::Array(inner, n) => write!(f, "{inner}[{n}]"),
+        let mut decl = String::new();
+        let mut ty = self;
+        loop {
+            match ty {
+                CType::Ptr(inner) => {
+                    decl.insert(0, '*');
+                    if matches!(**inner, CType::Array(..)) {
+                        decl = format!("({decl})");
+                    }
+                    ty = inner;
+                }
+                CType::Array(inner, n) => {
+                    decl.push_str(&format!("[{n}]"));
+                    ty = inner;
+                }
+                _ => break,
+            }
+        }
+        f.write_str(match ty {
+            CType::Void => "void",
+            CType::Bool => "bool",
+            CType::Char { signed: true } => "char",
+            CType::Char { signed: false } => "unsigned char",
+            CType::Short { signed: true } => "short",
+            CType::Short { signed: false } => "unsigned short",
+            CType::Int { signed: true } => "int",
+            CType::Int { signed: false } => "unsigned int",
+            CType::Long { signed: true } => "long",
+            CType::Long { signed: false } => "unsigned long",
+            CType::Float => "float",
+            CType::Double => "double",
+            CType::Ptr(_) | CType::Array(..) => unreachable!("peeled above"),
+        })?;
+        match decl.chars().next() {
+            None => Ok(()),
+            Some('[') => f.write_str(&decl),
+            Some(_) => write!(f, " {decl}"),
         }
     }
 }
@@ -160,10 +196,21 @@ pub struct ExtDecl {
 }
 
 /// One formal parameter of a function declarator. The name is optional in a
-/// prototype (`int f(int);`); sema requires it in a definition.
+/// prototype (`int f(int);`); sema requires it in a definition. `ty` and
+/// `dims` are a declarator's type as `StmtKind::Decl` holds them.
 pub struct Param {
     pub ty: CType,
+    pub dims: Vec<ArrayDim>,
     pub name: Option<String>,
+    pub span: Span,
+}
+
+/// One array suffix `[size]` of a declarator (6.7.6.2), outermost first. The
+/// size is an expression until sema folds it: whether it is an integer
+/// constant expression, and its value, need sema's types. `None` is the `[]`
+/// that only a parameter's outermost suffix may have.
+pub struct ArrayDim {
+    pub size: Option<Expr>,
     pub span: Span,
 }
 
@@ -245,9 +292,13 @@ pub enum StmtKind {
         body: Box<Stmt>,
     },
     // `ty name [= init];` — one declarator per declaration in this subset
-    // (FE-16's declarator lists widen this to a `Vec` later).
+    // (FE-16's declarator lists widen this to a `Vec` later). The parser
+    // leaves any array suffixes unfolded in `dims`, with `ty` their element
+    // type; sema folds them into `ty`, the complete declared type from then
+    // on, and empties `dims`.
     Decl {
         ty: CType,
+        dims: Vec<ArrayDim>,
         name: String,
         init: Option<Expr>,
     },
@@ -434,7 +485,16 @@ impl fmt::Debug for Param {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Param")
             .field("ty", &self.ty)
+            .field("dims", &self.dims)
             .field("name", &self.name)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ArrayDim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ArrayDim")
+            .field("size", &self.size)
             .finish()
     }
 }

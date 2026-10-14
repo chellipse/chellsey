@@ -223,6 +223,31 @@ impl Parser {
         ty
     }
 
+    /// The array suffixes of a declarator (6.7.6.2), outermost first: `a[2][3]`
+    /// is an array of 2 arrays of 3. The sizes stay unfolded for sema. Only a
+    /// parameter's (`param`) outermost suffix may omit its size (`int a[]`):
+    /// that array is adjusted to a pointer (6.7.6.3p7), so it needs none.
+    fn parse_array_suffixes(&mut self, param: bool) -> Result<Vec<ArrayDim>> {
+        let mut dims = Vec::new();
+        loop {
+            let lo = self.cursor;
+            if !self.eat(TokenKind::Punct(Punct::LBracket)) {
+                return Ok(dims);
+            }
+            let size = if self.at(TokenKind::Punct(Punct::RBracket)) {
+                if !(param && dims.is_empty()) {
+                    // sized by an initializer, or an incomplete element type
+                    return Err(self.error("arrays of unknown size are not yet supported (TBD)"));
+                }
+                None
+            } else {
+                Some(self.parse_assign()?)
+            };
+            self.consume_expect(TokenKind::Punct(Punct::RBracket))?;
+            dims.push(ArrayDim { size, span: self.spanned(lo) });
+        }
+    }
+
     fn parse_ident(&mut self) -> Result<String> {
         let tok = self.peek()?;
         let TokenKind::Ident { value } = &tok.kind else {
@@ -235,8 +260,8 @@ impl Parser {
 
     /// A parameter list: `()`, `(void)`, or comma-separated `type [ident]`
     /// declarations (the name is optional in a prototype; sema requires it in
-    /// a definition). Varargs `...` and array declarators are TBD.
-    /// Returns `(params, varargs)`.
+    /// a definition), each with optional array suffixes adjusted to a
+    /// pointer. Varargs `...` is TBD. Returns `(params, varargs)`.
     fn parse_params(&mut self) -> Result<(Vec<Param>, bool)> {
         self.consume_expect(TokenKind::Punct(Punct::LParen))?;
 
@@ -268,7 +293,8 @@ impl Parser {
             } else {
                 None
             };
-            params.push(Param { ty, name, span: self.spanned(lo) });
+            let dims = self.parse_array_suffixes(true)?;
+            params.push(Param { ty, dims, name, span: self.spanned(lo) });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
                 break;
             }
@@ -289,14 +315,15 @@ impl Parser {
         self.parse_stmt()
     }
 
-    /// `ty ident [= init] ;` — a single declarator with an optional
-    /// initializer. Declarator lists (`int a, b;`), array declarators, and
-    /// local function declarations are FE-16's widening and TBD here.
+    /// `ty ident [= init] ;` — a single declarator, possibly an array, with an
+    /// optional initializer. Declarator lists (`int a, b;`) and local function
+    /// declarations are FE-16's widening and TBD here.
     fn parse_decl(&mut self) -> Result<Stmt> {
         let lo = self.cursor;
         let ty = self.parse_type_specifiers()?;
         let ty = self.eat_ptr_stars(ty);
         let name = self.parse_ident()?;
+        let dims = self.parse_array_suffixes(false)?;
         // an initializer is an assignment-expression (6.7.10) — `,` stays out
         let init = if self.eat(TokenKind::Punct(Punct::Eq)) {
             Some(self.parse_assign()?)
@@ -308,7 +335,7 @@ impl Parser {
         }
         self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
         Ok(Stmt {
-            kind: StmtKind::Decl { ty, name, init },
+            kind: StmtKind::Decl { ty, dims, name, init },
             span: self.spanned(lo),
         })
     }

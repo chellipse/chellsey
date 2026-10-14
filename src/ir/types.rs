@@ -142,10 +142,13 @@ pub struct Function {
     pub name: String,
     pub params: Vec<Type>,
     pub ret_ty: Type,
-    // One scalar object per local: its type supplies size and alignment.
-    // These sized slots are distinct from canonical 8-byte register spills.
+    // One object per local (a scalar, or an `Agg` blob reached only by
+    // address): its type supplies size and alignment. These sized slots are
+    // distinct from canonical 8-byte register spills.
     pub slots: Vec<Type>,
     pub blocks: Vec<Block>,
+    // the definition's body, for function-level diagnostics (e.g. frame size)
+    pub span: Span,
 }
 
 /// A file-scope datum (global / string literal). Populated by ME-11; defined

@@ -42,6 +42,7 @@ fn function(func: &hir::Function) -> Function {
         ret_ty: func.ret_ty,
         slots: func.locals.iter().map(|l| l.ty).collect(),
         blocks: e.blocks,
+        span: func.body.span.clone(),
     }
 }
 

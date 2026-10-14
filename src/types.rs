@@ -11,6 +11,10 @@ use std::fmt;
 /// *open* set (ME-1 design update, MIR-TY-1): additions like `f80`, `_BitInt`
 /// widths, or aggregate blobs belong here and to their introducing lowering,
 /// and no pass elsewhere should assume it is closed.
+///
+/// `Agg` is an opaque blob (hir_design.org §4): aggregates exist only as
+/// storage, reached through their address — they never flow as values and are
+/// never the width of a load or store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Type {
@@ -22,6 +26,7 @@ pub enum Type {
     F32,
     F64,
     Ptr,
+    Agg { size: usize, align: usize },
 }
 
 #[allow(dead_code)]
@@ -33,7 +38,20 @@ impl Type {
             Type::I16 => 2,
             Type::I32 | Type::F32 => 4,
             Type::I64 | Type::F64 | Type::Ptr => 8,
+            Type::Agg { size, .. } => *size,
         }
+    }
+
+    /// Alignment in bytes: a scalar aligns to its size; a blob carries its own.
+    pub fn align(&self) -> usize {
+        match self {
+            Type::Agg { align, .. } => *align,
+            other => other.size().max(1),
+        }
+    }
+
+    pub fn is_agg(&self) -> bool {
+        matches!(self, Type::Agg { .. })
     }
 
     pub fn is_float(&self) -> bool {
@@ -119,6 +137,7 @@ impl fmt::Display for Type {
             Type::F32 => "f32",
             Type::F64 => "f64",
             Type::Ptr => "ptr",
+            Type::Agg { size, align } => return write!(f, "agg({size}, align {align})"),
         })
     }
 }

@@ -248,6 +248,20 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    /// The address a place designates: a local's slot address (which makes it
+    /// address-taken), or the already-evaluated pointer.
+    fn place_addr(&mut self, items: &mut Vec<Item>, place: &Place, span: &Span) -> Value {
+        match place {
+            Place::Slot(local) => {
+                self.locals[local.0 as usize].addr_taken = true;
+                let dst = self.new_temp();
+                self.emit(items, InstKind::AddrLocal { dst, local: *local }, span);
+                Value::Temp(dst)
+            }
+            Place::Mem(addr) => *addr,
+        }
+    }
+
     fn read_place(
         &mut self,
         items: &mut Vec<Item>,
@@ -422,10 +436,10 @@ impl<'a> FnGen<'a> {
                 }));
                 Ok(())
             }
-            StmtKind::Decl { ty, name, init } => {
+            StmtKind::Decl { ty, name, init, .. } => {
                 // The name enters scope before its initializer (6.2.1p7,
                 // matching sema); the initializer is just a store to the local.
-                let local = self.new_local(machine_ty(ty));
+                let local = self.new_local(object_ty(ty));
                 self.scopes.last_mut().unwrap().insert(name.clone(), local);
                 if let Some(init) = init {
                     let v = self.expr_as(items, init, ty)?;
@@ -810,7 +824,15 @@ impl<'a> FnGen<'a> {
             ExprKind::IntLit { value, ty: lit_ty } => {
                 Ok(TV { val: Value::Const(*value as i64), ty: lit_ty.clone() })
             }
-            // explicit casts and sema's implicit conversions lower alike
+            // Array-to-pointer decay (6.3.2.1p3), the one conversion from an
+            // array type: the array is never loaded — its value is the
+            // address of its first element, which is its own address retyped.
+            ExprKind::Convert { expr: inner } if matches!(inner.ty, Some(CType::Array(..))) => {
+                let place = self.place(items, inner)?;
+                let val = self.place_addr(items, &place, &e.span);
+                Ok(TV { val, ty })
+            }
+            // explicit casts and sema's other implicit conversions lower alike
             ExprKind::Cast { expr: inner, .. } | ExprKind::Convert { expr: inner } => {
                 let tv = self.expr(items, inner)?;
                 Ok(self.convert(items, tv, &ty, &e.span))
@@ -857,23 +879,11 @@ impl<'a> FnGen<'a> {
             }
             // `&x` (6.5.3.2): the address of the named object's slot. `&*p`
             // cancels to evaluating `p` itself — no access occurs (p4).
-            ExprKind::AddrOf { expr: inner } => match &inner.kind {
-                ExprKind::Ident { name } => {
-                    let local = self.lookup(name);
-                    self.locals[local.0 as usize].addr_taken = true;
-                    let dst = self.new_temp();
-                    self.emit(items, InstKind::AddrLocal { dst, local }, &e.span);
-                    Ok(TV { val: Value::Temp(dst), ty })
-                }
-                ExprKind::Deref { expr: p } => {
-                    let tv = self.expr(items, p)?;
-                    Ok(TV { val: tv.val, ty })
-                }
-                _ => Err(err(
-                    &inner.span,
-                    "internal: non-lvalue `&` operand past sema",
-                )),
-            },
+            ExprKind::AddrOf { expr: inner } => {
+                let place = self.place(items, inner)?;
+                let val = self.place_addr(items, &place, &e.span);
+                Ok(TV { val, ty })
+            }
             // `*p` as an rvalue: read the pointee's width, extending according
             // to its C signedness into the temp's canonical 64-bit value.
             ExprKind::Deref { expr: p } => {
@@ -1164,8 +1174,20 @@ fn machine_ty(ct: &CType) -> Type {
         CType::Long { .. } => Type::I64,
         CType::Float => Type::F32,
         CType::Double => Type::F64,
-        // arrays decay to a pointer (their own objects are a later ME-8 batch)
-        CType::Ptr(_) | CType::Array(..) => Type::Ptr,
+        CType::Ptr(_) => Type::Ptr,
+        // arrays are storage only: never a value, so never a load width
+        CType::Array(..) => Type::Agg { size: ct.size(), align: ct.align() },
+    }
+}
+
+/// The storage type of a declared object. Its type's layout, except that the
+/// SysV psABI (§3.1.2) gives a local or global array of 16+ bytes at least
+/// 16-byte alignment — a property of the variable, not of `sizeof`/`alignof`
+/// its type, which is why it lives here and not in `machine_ty`.
+fn object_ty(ct: &CType) -> Type {
+    match machine_ty(ct) {
+        Type::Agg { size, align } if size >= 16 => Type::Agg { size, align: align.max(16) },
+        ty => ty,
     }
 }
 

@@ -7,7 +7,8 @@
 //! Checked so far: block ids match their position, every branch target is a
 //! real block, every register is assigned exactly once (SSA), no register is
 //! used without a definition, and every load/store touches a slot the function
-//! declared. Full dominance (a use is dominated by its def) needs a dominator
+//! declared, as a scalar (an aggregate slot is reached only by address). Full
+//! dominance (a use is dominated by its def) needs a dominator
 //! tree and is left for when value-carrying joins arrive.
 
 use std::collections::HashSet;
@@ -60,6 +61,11 @@ fn verify_fn(func: &Function) -> Result<(), String> {
                 && s.0 as usize >= func.slots.len()
             {
                 return Err(format!("access to nonexistent stack slot {s}"));
+            }
+            if let InstKind::Load { slot, .. } | InstKind::Store { slot, .. } = &inst.kind
+                && func.slots[slot.0 as usize].is_agg()
+            {
+                return Err(format!("scalar access to aggregate slot {slot}"));
             }
         }
         for bb in term_targets(&block.term) {
@@ -151,6 +157,7 @@ mod tests {
             ret_ty: Type::I32,
             slots,
             blocks,
+            span: Span { start: 0, end: 0, src: 0 },
         };
         Program { funcs: vec![f], data: vec![] }
     }
