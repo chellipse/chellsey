@@ -1,4 +1,5 @@
 edition = "2024"
+hard_tabs = false
 struct_lit_width = 62
 unstable_features = true
 struct_variant_width = 62

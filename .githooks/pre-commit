@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(git rev-parse --show-toplevel)
+snapshot=$(mktemp -d "${TMPDIR:-/tmp}/chellsey-fmt.XXXXXX")
+trap 'rm -rf -- "$snapshot"' EXIT
+
+# Check the index, including partially staged files, without modifying it.
+git checkout-index --all --prefix="$snapshot/"
+
+check_format() {
+    if [[ -n "${IN_NIX_SHELL:-}" ]]; then
+        cargo fmt --manifest-path "$snapshot/Cargo.toml" --all -- --check
+    else
+        nix develop "$repo_root" --command \
+            cargo fmt --manifest-path "$snapshot/Cargo.toml" --all -- --check
+    fi
+}
+
+if ! check_format; then
+    printf '\nFormatting check failed. Run nix develop --command cargo fmt, then stage the formatted changes.\n' >&2
+    exit 1
+fi
