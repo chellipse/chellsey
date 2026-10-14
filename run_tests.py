@@ -15,7 +15,10 @@ silently regress later, and tbd/ cases graduate to a feature directory once
 they pass.
 
 The compiler is built once up front, then files are tested in parallel (`-j`,
-default: CPU count).
+default: CPU count). Positional filters narrow paths relative to c_test_files/
+by case-insensitive substring matching: `./run_tests.py arrays bound` selects
+paths containing both "arrays" and "bound". Without filters, all C files are
+selected.
 
 Exit status is 0 iff every file passed.
 """
@@ -65,6 +68,10 @@ def run_one(f: Path):
 def main() -> int:
     ap = argparse.ArgumentParser(description="run the C integration suite")
     ap.add_argument(
+        "filters", nargs="*",
+        help="case-insensitive path substrings; every filter must match (default: all files)",
+    )
+    ap.add_argument(
         "-j", "--jobs", type=int, default=os.cpu_count() or 1,
         help="number of files to test in parallel (default: CPU count)",
     )
@@ -73,6 +80,12 @@ def main() -> int:
     files = sorted(TESTS.rglob("*.c"))
     if not files:
         print(f"no test files under {TESTS}", file=sys.stderr)
+        return 1
+
+    for pattern in args.filters:
+        files = [f for f in files if pattern.casefold() in f.relative_to(TESTS).as_posix().casefold()]
+    if not files:
+        print(f"no test files match filters {args.filters!r} under {TESTS}", file=sys.stderr)
         return 1
 
     # Build the compiler once, up front, so the parallel workers invoke the
