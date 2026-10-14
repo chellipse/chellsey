@@ -5,7 +5,7 @@ and print one green PASS / red FAIL per file, plus a summary.
 Every file is run the same way — a test passes iff our compiler's output
 matches gcc. Programs that use a not-yet-supported feature live under tbd/ and
 naturally FAIL (our compiler rejects them); the directory and the one-line
-reason ("our compiler rejected it") make it obvious that's an unimplemented
+rejection reason make it obvious that's an unimplemented
 feature, not a regression. A real regression shows a different reason
 ("behaviour differs from gcc").
 
@@ -28,19 +28,22 @@ import concurrent.futures
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+with (ROOT / "Cargo.toml").open("rb") as manifest:
+    CRATE_NAME = tomllib.load(manifest)["package"]["name"]
 TESTS = ROOT / "c_test_files"
 RUNNER = ROOT / "run.py"
-BIN = ROOT / "target" / "debug" / "chellsey"
+BIN = ROOT / "target" / "debug" / CRATE_NAME
 
 # One-line reason per run.py failure exit code (see run.py's header).
 REASONS = {
     1: "runner usage error",
     2: "gcc rejected the reference program",
-    3: "our compiler rejected it",
-    4: "linking our object failed",
+    3: f"{CRATE_NAME} rejected it",
+    4: f"linking {CRATE_NAME} object failed",
     5: "behaviour differs from gcc",
 }
 
@@ -81,7 +84,6 @@ def main() -> int:
     if not files:
         print(f"no test files under {TESTS}", file=sys.stderr)
         return 1
-
     for pattern in args.filters:
         files = [f for f in files if pattern.casefold() in f.relative_to(TESTS).as_posix().casefold()]
     if not files:
@@ -91,9 +93,9 @@ def main() -> int:
     # Build the compiler once, up front, so the parallel workers invoke the
     # finished binary directly (via CC_BIN) instead of each racing `cargo run`
     # on the shared target/ build lock.
-    print("building compiler ...")
+    print(f"building {CRATE_NAME} ...")
     if subprocess.run(["cargo", "build", "--quiet"]).returncode != 0 or not BIN.is_file():
-        print("compiler build failed", file=sys.stderr)
+        print(f"{CRATE_NAME} build failed", file=sys.stderr)
         return 1
     os.environ["CC_BIN"] = str(BIN)
 

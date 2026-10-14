@@ -26,7 +26,12 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+with (ROOT / "Cargo.toml").open("rb") as manifest:
+    CRATE_NAME = tomllib.load(manifest)["package"]["name"]
 
 TIMEOUT = 5  # seconds each compiled binary gets to run
 
@@ -101,7 +106,7 @@ def show_diff(label: str, ref: bytes, ours: bytes):
         ref.decode(errors="replace").splitlines(),
         ours.decode(errors="replace").splitlines(),
         fromfile=f"ref {label}",
-        tofile=f"ours {label}",
+        tofile=f"{CRATE_NAME} {label}",
         lineterm="",
     )
     for line in lines:
@@ -139,11 +144,11 @@ def main() -> int:
             [cc, str(src), "-o", str(obj)] if cc
             else ["cargo", "run", "--quiet", "--", str(src), "-o", str(obj)]
         )
-        stage(3, "our compile", our_compile)
+        stage(3, f"{CRATE_NAME} compile", our_compile)
         # The temp dir is empty, so a compiler that exits 0 without writing the
         # object can't slip through by linking something else — make it explicit.
         if not obj.is_file():
-            bad("our compile succeeded but produced no object")
+            bad(f"{CRATE_NAME} compile succeeded but produced no object")
             return 3
         stage(4, f"link {obj}", [
             refcc, *refcc_flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj), "-o", str(our_bin),
@@ -152,12 +157,12 @@ def main() -> int:
 
         hdr("run both binaries")
         ref_st, ref_out, ref_err = run_binary("ref", ref_bin)
-        our_st, our_out, our_err = run_binary("ours", our_bin)
+        our_st, our_out, our_err = run_binary(CRATE_NAME, our_bin)
 
     hdr("compare behaviour")
     match = True
     if ref_st != our_st:
-        bad(f"exit status: ref={ref_st} ours={our_st}")
+        bad(f"exit status: ref={ref_st} {CRATE_NAME}={our_st}")
         match = False
     if ref_out != our_out:
         show_diff("stdout", ref_out, our_out)
