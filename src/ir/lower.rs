@@ -346,7 +346,7 @@ impl Elab {
                 InstKind::StorePtr { addr: value(addr), val: value(val), ty: *ty }
             }
             hir::InstKind::Call { dst, callee, args, ty } => InstKind::Call {
-                dst: dst.0,
+                dst: dst.map(|d| d.0),
                 callee: callee.clone(),
                 args: args.iter().map(value).collect(),
                 ty: *ty,

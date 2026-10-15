@@ -86,7 +86,7 @@ fn function(
         StmtKind::Compound(stmts) => items.extend(g.block_items(stmts)?),
         _ => unreachable!("a function body is a compound statement"),
     };
-    if name == "main" && !matches!(items.last(), Some(Item::Ret(_))) {
+    if name == "main" && sig.ret != CType::Void && !matches!(items.last(), Some(Item::Ret(_))) {
         items.push(Item::Ret(Some(Value::Const(0))));
     }
     let root = Region {
@@ -447,11 +447,8 @@ impl<'a> FnGen<'a> {
                 }
                 Ok(())
             }
-            StmtKind::Expr(expr) => {
-                // evaluated for its side effects; the value is discarded
-                self.expr(items, expr)?;
-                Ok(())
-            }
+            // evaluated for its side effects; the value is discarded
+            StmtKind::Expr(expr) => self.effect(items, expr),
             StmtKind::Return(expr) => {
                 // ME-12: sema converted the value to the declared return type
                 let val = match expr {
@@ -565,7 +562,7 @@ impl<'a> FnGen<'a> {
                 }));
 
                 if let Some(step) = step {
-                    self.expr(&mut li, step)?;
+                    self.effect(&mut li, step)?;
                 }
                 oi.push(Item::Region(Region {
                     id: loop_id,
@@ -801,6 +798,86 @@ impl<'a> FnGen<'a> {
         Ok(TV { val: Value::Temp(dst), ty })
     }
 
+    /// Evaluate `e` only for its side effects, discarding any value — the
+    /// only way a `void` expression (6.3.2.2) is lowered, since it has no
+    /// value for `expr` to return. Sema admits one only where its value is
+    /// discarded or is itself `void`: statements, comma operands, `?:` arms
+    /// of a `void` conditional, and the operand of a cast to `void`.
+    fn effect(&mut self, items: &mut Vec<Item>, e: &Expr) -> Result<()> {
+        if e.ty != Some(CType::Void) {
+            self.expr(items, e)?;
+            return Ok(());
+        }
+        match &e.kind {
+            ExprKind::Call { callee, args } => {
+                self.call(items, callee, args, &CType::Void, &e.span)?;
+            }
+            ExprKind::Cast { expr, .. } => self.effect(items, expr)?,
+            ExprKind::Comma { lhs, rhs } => {
+                self.effect(items, lhs)?;
+                self.effect(items, rhs)?;
+            }
+            // only the taken arm runs (6.5.15p4); with no value there is no
+            // join local
+            ExprKind::Cond { cond, then, els } => {
+                let c = self.expr(items, cond)?;
+                let mut then_items = Vec::new();
+                self.effect(&mut then_items, then)?;
+                let mut els_items = Vec::new();
+                self.effect(&mut els_items, els)?;
+                let id = self.new_region_id();
+                items.push(Item::Region(Region {
+                    id,
+                    kind: RegionKind::If { cond: c.val, then: then_items, els: els_items },
+                    span: e.span.clone(),
+                }));
+            }
+            // `*v` of a `void *` designates no object to read: only the
+            // pointer is evaluated
+            ExprKind::Deref { expr } => {
+                self.expr(items, expr)?;
+            }
+            _ => return Err(err(&e.span, "internal: unexpected `void` expression")),
+        }
+        Ok(())
+    }
+
+    /// `f(args)`: evaluate every argument (left to right), each converted by
+    /// sema to its parameter's type as if by assignment (6.5.2.2p4), then
+    /// call. Yields the result temp, which a `void` call doesn't define.
+    fn call(
+        &mut self,
+        items: &mut Vec<Item>,
+        callee: &str,
+        args: &[Expr],
+        ty: &CType,
+        span: &Span,
+    ) -> Result<Option<TempId>> {
+        let param_tys = self
+            .info
+            .funcs
+            .get(callee)
+            .expect("sema checked the callee")
+            .params
+            .clone();
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for (a, pty) in args.iter().zip(&param_tys) {
+            arg_vals.push(self.expr_as(items, a, pty)?.val);
+        }
+        let dst = (*ty != CType::Void).then(|| self.new_temp());
+        self.emit(
+            items,
+            InstKind::Call {
+                dst,
+                callee: callee.to_string(),
+                args: arg_vals,
+                ty: machine_ty(ty),
+            },
+            span,
+        );
+        Ok(dst)
+    }
+
     /// `expr` for an operand sema has already converted to `ty`. A mismatch
     /// means a conversion was left implicit — an internal error here rather
     /// than a silent miscompile below.
@@ -819,6 +896,9 @@ impl<'a> FnGen<'a> {
         let ty =
             e.ty.clone()
                 .ok_or_else(|| err(&e.span, "internal: expression left untyped by sema"))?;
+        if ty == CType::Void {
+            return Err(err(&e.span, "internal: `void` expression used as a value"));
+        }
 
         match &e.kind {
             ExprKind::IntLit { value, ty: lit_ty } => {
@@ -1003,35 +1083,13 @@ impl<'a> FnGen<'a> {
             // `lhs , rhs` (6.5.17): evaluate the left for its side effects and
             // discard the value, then the whole expression is the right.
             ExprKind::Comma { lhs, rhs } => {
-                self.expr(items, lhs)?;
+                self.effect(items, lhs)?;
                 self.expr(items, rhs)
             }
-            // `f(args)`: evaluate every argument (left to right), each
-            // converted by sema to its parameter's type as if by assignment
-            // (6.5.2.2p4), then call.
             ExprKind::Call { callee, args } => {
-                let param_tys = self
-                    .info
-                    .funcs
-                    .get(callee.as_str())
-                    .expect("sema checked the callee")
-                    .params
-                    .clone();
-                let mut arg_vals = Vec::with_capacity(args.len());
-                for (a, pty) in args.iter().zip(&param_tys) {
-                    arg_vals.push(self.expr_as(items, a, pty)?.val);
-                }
-                let dst = self.new_temp();
-                self.emit(
-                    items,
-                    InstKind::Call {
-                        dst,
-                        callee: callee.clone(),
-                        args: arg_vals,
-                        ty: machine_ty(&ty),
-                    },
-                    &e.span,
-                );
+                let dst = self
+                    .call(items, callee, args, &ty, &e.span)?
+                    .expect("a call with a value returns non-void");
                 // The ABI specifies only the return type's low bits in rax
                 // (a gcc-compiled callee leaves the rest undefined), so
                 // re-extend the result into canonical form.

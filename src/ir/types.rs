@@ -43,8 +43,8 @@ impl Inst {
             | InstKind::Convert { dst, .. }
             | InstKind::Load { dst, .. }
             | InstKind::SlotAddr { dst, .. }
-            | InstKind::LoadPtr { dst, .. }
-            | InstKind::Call { dst, .. } => Some(*dst),
+            | InstKind::LoadPtr { dst, .. } => Some(*dst),
+            InstKind::Call { dst, .. } => *dst,
             InstKind::Store { .. } | InstKind::StorePtr { .. } => None,
         }
     }
@@ -112,9 +112,9 @@ pub enum InstKind {
         ty: Type,
     },
     // `%dst = call <ty> @callee(args...)` — a direct call; `ty` is the
-    // return type. Every call in this subset returns a value.
+    // return type. A `void` call defines no register.
     Call {
-        dst: u32,
+        dst: Option<u32>,
         callee: String,
         args: Vec<Value>,
         ty: Type,
@@ -265,7 +265,10 @@ impl fmt::Display for InstKind {
             }
             InstKind::StorePtr { addr, val, ty } => write!(f, "store {ty} {val}, [{addr}]"),
             InstKind::Call { dst, callee, args, ty } => {
-                write!(f, "%{dst} = call {ty} @{callee}(")?;
+                if let Some(dst) = dst {
+                    write!(f, "%{dst} = ")?;
+                }
+                write!(f, "call {ty} @{callee}(")?;
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;

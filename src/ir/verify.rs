@@ -7,7 +7,9 @@
 //! Checked so far: block ids match their position, every branch target is a
 //! real block, every register is assigned exactly once (SSA), no register is
 //! used without a definition, and every load/store touches a slot the function
-//! declared, as a scalar (an aggregate slot is reached only by address). Full
+//! declared, as a scalar (an aggregate slot is reached only by address); a
+//! call defines a register exactly when it returns non-`void`, and a `void`
+//! function returns no value. Full
 //! dominance (a use is dominated by its def) needs a dominator
 //! tree and is left for when value-carrying joins arrive.
 
@@ -67,6 +69,16 @@ fn verify_fn(func: &Function) -> Result<(), String> {
             {
                 return Err(format!("scalar access to aggregate slot {slot}"));
             }
+            if let InstKind::Call { dst, ty, .. } = &inst.kind
+                && dst.is_some() == matches!(ty, Type::Void)
+            {
+                return Err("call result does not match its return type".into());
+            }
+        }
+        if let Terminator::Ret(Some(_)) = &block.term
+            && matches!(func.ret_ty, Type::Void)
+        {
+            return Err(format!("{} returns a value from a void function", block.id));
         }
         for bb in term_targets(&block.term) {
             if bb.0 as usize >= n {

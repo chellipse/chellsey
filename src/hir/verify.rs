@@ -10,7 +10,8 @@
 //! `break` targets an enclosing region; `case`/`default` sit inside a switch,
 //! with no duplicate values and at most one default per switch; every local
 //! reference is in range, and no aggregate local is loaded or stored as a
-//! scalar.
+//! scalar; a call defines a result exactly when it returns non-`void`, and a
+//! `void` function's `ret` carries no value.
 
 use std::collections::HashSet;
 
@@ -161,7 +162,12 @@ impl Checker<'_> {
                 frame.default_seen = true;
                 Ok(())
             }
-            Item::Ret(v) => self.uses(&v.iter().collect::<Vec<_>>()),
+            Item::Ret(v) => {
+                if v.is_some() && matches!(self.func.ret_ty, Type::Void) {
+                    return Err("ret with a value in a void function".into());
+                }
+                self.uses(&v.iter().collect::<Vec<_>>())
+            }
         }
     }
 
@@ -185,8 +191,13 @@ impl Checker<'_> {
             | InstKind::Convert { dst, .. }
             | InstKind::LoadLocal { dst, .. }
             | InstKind::AddrLocal { dst, .. }
-            | InstKind::LoadPtr { dst, .. }
-            | InstKind::Call { dst, .. } => self.define(*dst),
+            | InstKind::LoadPtr { dst, .. } => self.define(*dst),
+            // a call defines a result exactly when it returns one
+            InstKind::Call { dst, ty, .. } => match (dst, ty) {
+                (None, Type::Void) => Ok(()),
+                (Some(dst), ty) if !matches!(ty, Type::Void) => self.define(*dst),
+                _ => Err("call result does not match its return type".into()),
+            },
             InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } => Ok(()),
         }
     }

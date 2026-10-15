@@ -77,8 +77,8 @@ impl Inst {
             | InstKind::Convert { dst, .. }
             | InstKind::LoadLocal { dst, .. }
             | InstKind::AddrLocal { dst, .. }
-            | InstKind::LoadPtr { dst, .. }
-            | InstKind::Call { dst, .. } => Some(*dst),
+            | InstKind::LoadPtr { dst, .. } => Some(*dst),
+            InstKind::Call { dst, .. } => *dst,
             InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } => None,
         }
     }
@@ -168,8 +168,9 @@ pub enum InstKind {
     },
     // `%dst = call <ty> @callee(args...)` — language-level (hir_design.org
     // §9): args already explicitly converted; ABI slots come at the cliff.
+    // A `void` call defines no temp: `dst` is present iff `ty` isn't `void`.
     Call {
-        dst: TempId,
+        dst: Option<TempId>,
         callee: String,
         args: Vec<Value>,
         ty: Type,
@@ -407,7 +408,10 @@ impl fmt::Display for InstKind {
                 write!(f, "store {v}{ty} {val}, [{addr}]")
             }
             InstKind::Call { dst, callee, args, ty } => {
-                write!(f, "{dst} = call {ty} @{callee}(")?;
+                if let Some(dst) = dst {
+                    write!(f, "{dst} = ")?;
+                }
+                write!(f, "call {ty} @{callee}(")?;
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;

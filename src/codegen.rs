@@ -570,12 +570,19 @@ impl<'a> FuncSel<'a> {
             // 16-byte aligned (FuncSel::new), so rsp is aligned at the call as
             // the ABI requires — no extra adjustment. Argument count is <= 6
             // (sema bounds parameters at 6), so every argument is in a register.
+            // A `void` call leaves nothing in rax to keep.
             InstKind::Call { dst, callee, args, .. } => {
                 for (arg, reg) in args.iter().zip(ARG_REGS) {
                     self.load(arg, reg, code)?;
                 }
                 code.push(MInst::Call { callee: callee.clone() });
-                code.push(MInst::Store { addr: Mem::Frame(spill(*dst)), src: Gpr::Rax, size: 8 });
+                if let Some(dst) = dst {
+                    code.push(MInst::Store {
+                        addr: Mem::Frame(spill(*dst)),
+                        src: Gpr::Rax,
+                        size: 8,
+                    });
+                }
                 Ok(())
             }
         }

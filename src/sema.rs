@@ -98,9 +98,9 @@ impl Sema {
             }
         };
 
-        // Current subset: the integer family. Floats are the next widening
-        // (TBD).
-        if !supported_scalar(ret) {
+        // Current subset: `void`, the integer family, and pointers. Floats
+        // are the next widening (TBD).
+        if *ret != CType::Void && !supported_scalar(ret) {
             return Err(decl
                 .span
                 .clone()
@@ -115,6 +115,14 @@ impl Sema {
             if let Some(name) = &p.name {
                 let scope = self.scopes.last_mut().unwrap();
                 scope.insert(name.clone(), p.ty.clone());
+            }
+            // an unnamed lone `void` is the empty list, parsed as no params;
+            // any other `void` parameter has an incomplete type (6.7.6.3p4)
+            if p.ty == CType::Void {
+                return Err(p
+                    .span
+                    .clone()
+                    .into_error(anyhow!("parameter has `void` type")));
             }
             if !supported_scalar(&p.ty) {
                 return Err(p
@@ -308,6 +316,13 @@ impl Sema {
                 // The declarator completes before the name enters scope
                 // (6.2.1p7), so its array sizes can't refer to it.
                 self.complete_type(ty, dims, false)?;
+                // an object needs a complete type (6.7p7); `void` never is
+                if *ty == CType::Void {
+                    return Err(stmt
+                        .span
+                        .clone()
+                        .into_error(anyhow!("variable `{name}` declared `void`")));
+                }
                 // Current subset: the integer family, pointers, and arrays.
                 if !supported_object(ty) {
                     return Err(stmt
@@ -338,7 +353,7 @@ impl Sema {
                 }
                 Ok(())
             }
-            StmtKind::Expr(expr) => self.check_expr(expr),
+            StmtKind::Expr(expr) => self.check_maybe_void(expr),
             StmtKind::If { cond, then, els } => {
                 self.check_expr(cond)?;
                 self.check_stmt(then, ret)?;
@@ -374,7 +389,7 @@ impl Sema {
                     self.check_expr(cond)?;
                 }
                 if let Some(step) = step {
-                    self.check_expr(step)?;
+                    self.check_maybe_void(step)?;
                 }
                 self.loop_depth += 1;
                 self.check_stmt(body, ret)?;
@@ -477,6 +492,17 @@ impl Sema {
                 // The label name was gathered in the pre-pass; check its statement.
                 self.check_stmt(body, ret)
             }
+            StmtKind::Return(Some(expr)) if *ret == CType::Void => {
+                // ISO C forbids it outright (6.8.6.4p1); GNU C accepts a
+                // `void` operand
+                self.check_maybe_void(expr)?;
+                let msg = if expr.ty == Some(CType::Void) {
+                    "`return` of a `void` expression is not yet supported (TBD)"
+                } else {
+                    "`return` with a value in a function returning `void`"
+                };
+                Err(expr.span.clone().into_error(anyhow!("{msg}")))
+            }
             StmtKind::Return(Some(expr)) => {
                 self.check_expr(expr)?;
                 // the value converts to the return type as if by assignment
@@ -486,8 +512,8 @@ impl Sema {
                 Ok(())
             }
             StmtKind::Return(None) => {
-                // Every modelled function returns `int`, so a bare `return;` has
-                // no value to hand back — diagnose rather than miscompile.
+                // A bare `return;` has no value for a non-`void` function to
+                // hand back — an error since C99 (6.8.6.4p1).
                 if *ret == CType::Void {
                     Ok(())
                 } else {
@@ -501,9 +527,25 @@ impl Sema {
     }
 
     /// Check an expression whose value is used — every context except the
-    /// few `check_object` serves. An array result decays to a pointer to its
-    /// first element (6.3.2.1p3), as an explicit `Convert`.
+    /// few `check_object` and `check_maybe_void` serve. A `void` expression
+    /// has no value to use (6.3.2.2).
     fn check_expr(&self, expr: &mut Expr) -> Result<()> {
+        self.check_maybe_void(expr)?;
+        if expr.ty == Some(CType::Void) {
+            return Err(expr
+                .span
+                .clone()
+                .into_error(anyhow!("void value not ignored as it ought to be")));
+        }
+        Ok(())
+    }
+
+    /// Check an expression that may be `void` (6.3.2.2): one evaluated only
+    /// for its side effects — an expression statement, a `for` step, either
+    /// comma operand, a cast-to-`void` operand — or a `?:` arm, which can be
+    /// `void` if the other is. An array result decays to a pointer to its
+    /// first element (6.3.2.1p3), as an explicit `Convert`.
+    fn check_maybe_void(&self, expr: &mut Expr) -> Result<()> {
         self.check_object(expr)?;
         if let Some(ty @ CType::Array(..)) = &expr.ty {
             let ptr = ty.decay();
@@ -535,18 +577,26 @@ impl Sema {
             },
             ExprKind::Cond { cond, then, els } => {
                 self.check_expr(cond)?;
-                self.check_expr(then)?;
-                self.check_expr(els)?;
+                self.check_maybe_void(then)?;
+                self.check_maybe_void(els)?;
                 let (t, v) = (
                     then.ty.as_ref().expect("just annotated"),
                     els.ty.as_ref().expect("just annotated"),
                 );
-                // Pointer arms take the one pointer type, with a null pointer
+                // Two `void` arms make a `void` result (6.5.15p5). Pointer
+                // arms take the one pointer type, with a null pointer
                 // constant absorbed into it, or else `void *` if either arm
-                // is one (6.5.15p6); arithmetic arms balance under the usual
+                // is one (p6); arithmetic arms balance under the usual
                 // arithmetic conversions (p5). Both arms convert to the
                 // result.
-                let ty = if t.is_pointer() || v.is_pointer() {
+                let ty = if *t == CType::Void || *v == CType::Void {
+                    if t != v {
+                        return Err(span.into_error(anyhow!(
+                            "type mismatch in conditional expression (`{t}` vs `{v}`)"
+                        )));
+                    }
+                    CType::Void
+                } else if t.is_pointer() || v.is_pointer() {
                     if t == v || (t.is_pointer() && is_npc(els)) {
                         t.clone()
                     } else if v.is_pointer() && is_npc(then) {
@@ -677,9 +727,10 @@ impl Sema {
                 ty
             }
             ExprKind::Comma { lhs, rhs } => {
-                // `lhs` is evaluated and discarded; the result is `rhs` (6.5.17).
-                self.check_expr(lhs)?;
-                self.check_expr(rhs)?;
+                // `lhs` is evaluated and discarded; the result is `rhs`
+                // (6.5.17), which may be `void` itself
+                self.check_maybe_void(lhs)?;
+                self.check_maybe_void(rhs)?;
                 rhs.ty.clone().expect("just annotated")
             }
             ExprKind::Unary { op, expr: inner } => {
@@ -716,14 +767,8 @@ impl Sema {
                 // `*a` on an array is `*&a[0]`: the operand has decayed
                 self.check_expr(inner)?;
                 match inner.ty.as_ref().expect("just annotated") {
-                    // `*p` of a `void *` is a `void` expression (6.5.3.2p4),
-                    // which exists only to be discarded or have its address
-                    // taken
-                    CType::Ptr(pointee) if **pointee == CType::Void => {
-                        return Err(span.into_error(anyhow!(
-                            "dereferencing `void *` is not yet supported (TBD: void expressions)"
-                        )));
-                    }
+                    // `*v` of a `void *` is a `void` expression (6.5.3.2p4),
+                    // good only to be discarded or have its address taken
                     CType::Ptr(pointee) => (**pointee).clone(),
                     other => {
                         return Err(span.into_error(anyhow!(
@@ -731,6 +776,11 @@ impl Sema {
                         )));
                     }
                 }
+            }
+            // a cast to `void` discards its operand's value, if any (6.3.2.2)
+            ExprKind::Cast { ty: CType::Void, expr: inner } => {
+                self.check_maybe_void(inner)?;
+                CType::Void
             }
             ExprKind::Cast { ty, expr: inner } => {
                 self.check_expr(inner)?;
@@ -889,13 +939,18 @@ fn supported_object(ty: &CType) -> bool {
 }
 
 /// An lvalue of array type is not *modifiable* (6.3.2.1p1), so it can't be
-/// assigned, compound-assigned, or stepped.
+/// assigned, compound-assigned, or stepped; `*v` of a `void *` designates no
+/// object at all.
 fn check_modifiable(lv: &Expr) -> Result<()> {
     match lv.ty.as_ref().expect("operand annotated before use") {
         ty @ CType::Array(..) => Err(lv
             .span
             .clone()
             .into_error(anyhow!("array type `{ty}` is not assignable"))),
+        CType::Void => Err(lv
+            .span
+            .clone()
+            .into_error(anyhow!("invalid use of void expression"))),
         _ => Ok(()),
     }
 }

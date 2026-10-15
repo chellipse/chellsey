@@ -3,11 +3,11 @@
 // initialization, arguments, and returns — and it compares against any
 // object pointer (6.5.9p5). `(void *)0` is a null pointer constant
 // (6.3.2.3p3), and a `?:` with a `void *` arm yields `void *` (6.5.15p6).
-// libc's allocator hands out `void *` (no `free` yet: `void` functions are
-// still TBD). Returns 0.
+// libc's allocator hands out `void *`. Returns 0.
 
 void *malloc(unsigned long size);
 void *memset(void *s, int c, unsigned long n);
+void free(void *p);
 
 void *identity(void *p) {
     return p;
@@ -86,6 +86,7 @@ int main(void) {
     for (int i = 0; i < 8; i++)
         sum += buf[i];
     if (sum != 14) return 26;
+    free(buf);
 
     return 0;
 }
