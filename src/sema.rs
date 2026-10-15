@@ -6,7 +6,7 @@ use crate::ast::{
     ArrayDim, BinOp, CType, Expr, ExprKind, ExtDecl, ExtDeclKind, Param, Stmt, StmtKind,
     TranslationUnit, UnOp,
 };
-use crate::diagnostic::Error;
+use crate::diagnostic::{Error, Span};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -194,6 +194,14 @@ impl Sema {
     /// parameter (`param`), the outermost array adjusts to a pointer to its
     /// element (6.7.6.3p7), so its size, if any, is checked but unused.
     fn complete_type(&self, ty: &mut CType, dims: &mut Vec<ArrayDim>, param: bool) -> Result<()> {
+        // an element type must be complete (p1), even where the parameter
+        // adjustment would discard the array
+        if let (CType::Void, Some(dim)) = (&*ty, dims.first()) {
+            return Err(dim
+                .span
+                .clone()
+                .into_error(anyhow!("declaration of an array of `void`")));
+        }
         let mut sizes = Vec::with_capacity(dims.len());
         for dim in dims.iter_mut() {
             let Some(size) = &mut dim.size else {
@@ -534,14 +542,18 @@ impl Sema {
                     els.ty.as_ref().expect("just annotated"),
                 );
                 // Pointer arms take the one pointer type, with a null pointer
-                // constant absorbed into it; arithmetic arms balance under the
-                // usual arithmetic conversions (6.5.15p5). Both arms convert
-                // to the result.
+                // constant absorbed into it, or else `void *` if either arm
+                // is one (6.5.15p6); arithmetic arms balance under the usual
+                // arithmetic conversions (p5). Both arms convert to the
+                // result.
                 let ty = if t.is_pointer() || v.is_pointer() {
                     if t == v || (t.is_pointer() && is_npc(els)) {
                         t.clone()
                     } else if v.is_pointer() && is_npc(then) {
                         v.clone()
+                    } else if t.is_pointer() && v.is_pointer() && (is_void_ptr(t) || is_void_ptr(v))
+                    {
+                        CType::Ptr(Box::new(CType::Void))
                     } else {
                         return Err(span.into_error(anyhow!(
                             "type mismatch in conditional expression (`{t}` vs `{v}`)"
@@ -626,6 +638,7 @@ impl Sema {
                         span.into_error(anyhow!("invalid operands to `{op}=` (`{l}` and `{r}`)"))
                     );
                 }
+                check_steppable(&l, &span)?;
                 // `lhs op= rhs` computes as `lhs op rhs` would, so its operands
                 // convert as that operator's do (see `Binary`); a pointer
                 // steps by an unconverted index
@@ -655,6 +668,7 @@ impl Sema {
                 self.check_object(inner)?;
                 check_modifiable(inner)?;
                 let ty = inner.ty.clone().expect("just annotated");
+                check_steppable(&ty, &span)?;
                 *comp_ty = Some(if ty.is_pointer() {
                     ty.clone()
                 } else {
@@ -702,6 +716,14 @@ impl Sema {
                 // `*a` on an array is `*&a[0]`: the operand has decayed
                 self.check_expr(inner)?;
                 match inner.ty.as_ref().expect("just annotated") {
+                    // `*p` of a `void *` is a `void` expression (6.5.3.2p4),
+                    // which exists only to be discarded or have its address
+                    // taken
+                    CType::Ptr(pointee) if **pointee == CType::Void => {
+                        return Err(span.into_error(anyhow!(
+                            "dereferencing `void *` is not yet supported (TBD: void expressions)"
+                        )));
+                    }
                     CType::Ptr(pointee) => (**pointee).clone(),
                     other => {
                         return Err(span.into_error(anyhow!(
@@ -712,15 +734,12 @@ impl Sema {
             }
             ExprKind::Cast { ty, expr: inner } => {
                 self.check_expr(inner)?;
-                // 6.5.4 allows `void` or scalar targets. Casts *to* a pointer
-                // type stay TBD: a type-punned pointer would break the
-                // 8-byte-slot access model (see hir/build). A pointer *source*
-                // converting to an integer is exact and fine.
-                if ty.is_pointer() {
-                    return Err(span.into_error(anyhow!(
-                        "casts to pointer types are not yet supported (TBD)"
-                    )));
-                }
+                // 6.5.4 allows `void` or scalar targets from a scalar operand
+                // (every operand is, after decay). Between integers and
+                // pointers, in either direction or pointer to pointer, the
+                // canonical 64-bit form already is the converted value
+                // (6.3.2.3p5/p6, as GCC maps them); a narrower integer
+                // target keeps the pointer's low bits.
                 if !supported_scalar(ty) {
                     return Err(
                         span.into_error(anyhow!("cast to `{ty}` is not yet supported (TBD)"))
@@ -739,14 +758,16 @@ impl Sema {
                     rhs.ty.clone().expect("just annotated"),
                 );
                 // Pointer operands: same-typed comparisons (equality also
-                // against a null pointer constant, 6.5.9p2, which converts to
-                // the pointer's type), the truth-testing `&&`/`||`, and the
-                // additive operators (6.5.6) — pointer plus/minus integer
-                // yields the pointer's type, and the difference of two
-                // same-typed pointers is `ptrdiff_t` (`long` on this target).
-                // Everything else is invalid. The index of `p ± n` is not
-                // converted: it scales by the element size as it is.
+                // against a null pointer constant or a `void *`, 6.5.9p2, the
+                // other operand converting to that type, p5), the
+                // truth-testing `&&`/`||`, and the additive operators (6.5.6)
+                // — pointer plus/minus integer yields the pointer's type, and
+                // the difference of two same-typed pointers is `ptrdiff_t`
+                // (`long` on this target). Everything else is invalid. The
+                // index of `p ± n` is not converted: it scales by the element
+                // size as it is.
                 if l.is_pointer() || r.is_pointer() {
+                    let ptr = if l.is_pointer() { l.clone() } else { r.clone() };
                     let rty = match op {
                         BinOp::LogAnd | BinOp::LogOr => CType::INT,
                         BinOp::Eq | BinOp::Ne if l == r => CType::INT,
@@ -756,6 +777,14 @@ impl Sema {
                         }
                         BinOp::Eq | BinOp::Ne if l.is_pointer() && is_npc(rhs) => {
                             convert(rhs, &l);
+                            CType::INT
+                        }
+                        BinOp::Eq | BinOp::Ne if is_void_ptr(&l) && r.is_pointer() => {
+                            convert(rhs, &l);
+                            CType::INT
+                        }
+                        BinOp::Eq | BinOp::Ne if l.is_pointer() && is_void_ptr(&r) => {
+                            convert(lhs, &r);
                             CType::INT
                         }
                         BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge if l == r => CType::INT,
@@ -774,6 +803,9 @@ impl Sema {
                             )));
                         }
                     };
+                    if matches!(op, BinOp::Add | BinOp::Sub) {
+                        check_steppable(&ptr, &span)?;
+                    }
                     expr.ty = Some(rty);
                     return Ok(());
                 }
@@ -821,13 +853,31 @@ impl Sema {
 }
 
 /// Is this scalar type in the currently-modelled subset? The full integer
-/// family (`bool`..`long`, both signednesses) and pointers to any supported
-/// object; floats and `void *` are the next widenings.
+/// family (`bool`..`long`, both signednesses) and pointers to `void` or to
+/// any supported object; floats are the next widening.
 fn supported_scalar(ty: &CType) -> bool {
     match ty {
-        CType::Ptr(inner) => supported_object(inner),
+        CType::Ptr(inner) => **inner == CType::Void || supported_object(inner),
         _ => ty.is_integer(),
     }
+}
+
+/// `void *`, the generic object pointer (6.2.5p28): any object pointer
+/// converts to and from it implicitly (6.3.2.3p1).
+fn is_void_ptr(ty: &CType) -> bool {
+    matches!(ty, CType::Ptr(inner) if **inner == CType::Void)
+}
+
+/// Pointer arithmetic steps by the pointee's size, so it needs a complete
+/// object type (6.5.6p2); `void` has no size. GNU C's byte-stepping `void *`
+/// arithmetic is an extension still to come.
+fn check_steppable(ty: &CType, span: &Span) -> Result<()> {
+    if is_void_ptr(ty) {
+        return Err(span
+            .clone()
+            .into_error(anyhow!("arithmetic on `void *` is not yet supported (TBD)")));
+    }
+    Ok(())
 }
 
 /// A supported scalar, or an array (of any rank) of one.
@@ -857,9 +907,15 @@ fn is_lvalue(kind: &ExprKind) -> bool {
 }
 
 /// A null pointer constant (6.3.2.3p3): an integer constant expression with
-/// value 0. (The `(void *)0` spelling waits on `void *` itself.)
+/// value 0, or one cast to `void *`.
 fn is_npc(e: &Expr) -> bool {
-    e.ty.as_ref().is_some_and(CType::is_integer) && matches!(const_eval_int(e), Ok(Some(0)))
+    let zero = |e: &Expr| {
+        e.ty.as_ref().is_some_and(CType::is_integer) && matches!(const_eval_int(e), Ok(Some(0)))
+    };
+    match &e.kind {
+        ExprKind::Cast { ty, expr } if is_void_ptr(ty) => zero(expr),
+        _ => zero(e),
+    }
 }
 
 /// The simple-assignment constraint (6.5.16.1p1) for the pointer-involving
@@ -870,7 +926,9 @@ fn is_npc(e: &Expr) -> bool {
 fn check_assign(dst: &CType, src: &Expr) -> Result<()> {
     let sty = src.ty.as_ref().expect("operand checked before conversion");
     let ok = match (dst, sty) {
-        (CType::Ptr(_), CType::Ptr(_)) => dst == sty,
+        // the same pointer type, or either side `void *` (every pointee here
+        // is an object type)
+        (CType::Ptr(_), CType::Ptr(_)) => dst == sty || is_void_ptr(dst) || is_void_ptr(sty),
         // a null pointer constant converts to any pointer type (6.3.2.3p3)
         (CType::Ptr(_), _) => is_npc(src),
         // a pointer assigns to `bool` (the `!= 0` test) but no other integer
