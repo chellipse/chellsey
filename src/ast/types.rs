@@ -3,67 +3,223 @@ use std::fmt;
 use crate::diagnostic::Span;
 use crate::lexer::{IntLen, IntSuf};
 
-/// The sema-level C type model (x86-64 System V layout). Kept *language-level*
-/// and closed/small for v1: qualifiers, `typeof`, etc. are resolved before a
-/// `CType` is formed. This is deliberately *not* the IR type — the extensible
-/// machine-type lattice lives in `ir::types` (FE-1 design update).
+/// The sema-level C type model. Kept *language-level* and closed/small for
+/// v1: qualifiers, `typeof`, etc. are resolved before a `CType` is formed.
+/// This is deliberately *not* the IR type — the extensible machine-type
+/// lattice lives in `ir::types` (FE-1 design update). The target's part —
+/// integer widths, layout — is answered by `IntTy::bits` and
+/// `CType::layout`, not by the variants.
 ///
-/// The full base-type set is defined up front; the parser only builds the
-/// variants it can lower today (`int`/`void`, plus the integer variants the
-/// literal-suffix machinery produces), and the rest are wired incrementally.
+/// The full base-type set is defined up front; floats are wired later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum CType {
     Void,
-    Bool,
-    Char { signed: bool },
-    Short { signed: bool },
-    // `long` == `long long` == 8 bytes in this model.
-    Int { signed: bool },
-    Long { signed: bool },
+    Int(IntTy),
     Float,
     Double,
     Ptr(Box<CType>),
-    Array(Box<CType>, usize),
+    Array(Box<CType>, u64),
+}
+
+/// The standard integer types (6.2.5p4–p8), `bool` included. Each is its own
+/// type even where two share a representation: `long` and `long long`, or
+/// `char` and `signed char`, are distinct (and their pointers incompatible).
+/// Rank (6.3.1.1p1) belongs to the type; width to the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntTy {
+    Bool,
+    Char,
+    SChar,
+    UChar,
+    Short,
+    UShort,
+    Int,
+    UInt,
+    Long,
+    ULong,
+    LongLong,
+    ULongLong,
+}
+
+// The target's data model, x86-64 System V (LP64): every target-dependent
+// fact about the C types derives from these, `IntTy::bits`, and
+// `CType::layout`.
+const PLAIN_CHAR_SIGNED: bool = true;
+/// `ptrdiff_t`, the type of a pointer difference (7.21).
+pub const PTRDIFF: IntTy = IntTy::Long;
+/// The largest object size: `ptrdiff_t` must span any object (6.5.7p10).
+pub const MAX_OBJECT_SIZE: u64 = i64::MAX as u64;
+
+impl IntTy {
+    /// The integer conversion rank (6.3.1.1p1), independent of width.
+    pub fn rank(self) -> u8 {
+        match self {
+            IntTy::Bool => 0,
+            IntTy::Char | IntTy::SChar | IntTy::UChar => 1,
+            IntTy::Short | IntTy::UShort => 2,
+            IntTy::Int | IntTy::UInt => 3,
+            IntTy::Long | IntTy::ULong => 4,
+            IntTy::LongLong | IntTy::ULongLong => 5,
+        }
+    }
+
+    pub fn is_signed(self) -> bool {
+        match self {
+            IntTy::Char => PLAIN_CHAR_SIGNED,
+            IntTy::SChar | IntTy::Short | IntTy::Int | IntTy::Long | IntTy::LongLong => true,
+            _ => false,
+        }
+    }
+
+    /// The width of the type's representation in bits (`bool` stores its one
+    /// value bit in a byte).
+    pub fn bits(self) -> u32 {
+        match self.rank() {
+            0 | 1 => 8,
+            2 => 16,
+            3 => 32,
+            _ => 64,
+        }
+    }
+
+    /// The unsigned type of the same rank.
+    pub fn to_unsigned(self) -> IntTy {
+        match self {
+            IntTy::Char | IntTy::SChar => IntTy::UChar,
+            IntTy::Short => IntTy::UShort,
+            IntTy::Int => IntTy::UInt,
+            IntTy::Long => IntTy::ULong,
+            IntTy::LongLong => IntTy::ULongLong,
+            unsigned => unsigned,
+        }
+    }
+
+    /// The smallest and largest values of the type.
+    pub fn range(self) -> (i128, i128) {
+        match (self, self.is_signed()) {
+            (IntTy::Bool, _) => (0, 1),
+            (_, true) => (-(1 << (self.bits() - 1)), (1 << (self.bits() - 1)) - 1),
+            (_, false) => (0, (1 << self.bits()) - 1),
+        }
+    }
+
+    /// Can this type represent every value of `other`?
+    pub fn holds(self, other: IntTy) -> bool {
+        let ((lo, hi), (olo, ohi)) = (self.range(), other.range());
+        lo <= olo && ohi <= hi
+    }
+
+    /// The integer promotions (6.3.1.1p2): a type of rank below `int`
+    /// becomes `int` if that holds all its values, else `unsigned int`.
+    pub fn promote(self) -> IntTy {
+        match self {
+            _ if self.rank() >= IntTy::Int.rank() => self,
+            _ if IntTy::Int.holds(self) => IntTy::Int,
+            _ => IntTy::UInt,
+        }
+    }
+
+    /// The usual arithmetic conversions (6.3.1.8p1) for two integer
+    /// operands: promote both; then the higher rank wins between equal
+    /// signedness, and otherwise the unsigned type unless it has the lower
+    /// rank and the signed type holds all its values — falling back to the
+    /// signed type's unsigned counterpart (`long long` with `unsigned long`
+    /// is `unsigned long long`).
+    pub fn usual_arith(a: IntTy, b: IntTy) -> IntTy {
+        let (a, b) = (a.promote(), b.promote());
+        if a.is_signed() == b.is_signed() {
+            return if a.rank() >= b.rank() { a } else { b };
+        }
+        let (s, u) = if a.is_signed() { (a, b) } else { (b, a) };
+        if u.rank() >= s.rank() {
+            u
+        } else if s.holds(u) {
+            s
+        } else {
+            s.to_unsigned()
+        }
+    }
+
+    /// The reduction of any 64-bit form to this type's width: what an
+    /// arithmetic result computed wider, or a register whose upper bits are
+    /// unspecified, needs to become a value of this type. (A `bool`'s low
+    /// byte must already be 0 or 1 — an ABI guarantee — as nothing computes
+    /// in `bool`.)
+    pub fn wrap(self) -> Conv {
+        match self.bits() {
+            64 => Conv::Keep,
+            bits => Conv::Wrap { bits, signed: self.is_signed() },
+        }
+    }
+}
+
+/// What converting a scalar value to another type does to its 64-bit
+/// two's-complement form — the way constants are held, and integers live in
+/// registers (6.3.1.2, 6.3.1.3, 6.3.2.3). `CType::conversion` decides it
+/// once; runtime lowering and constant evaluation both consume it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conv {
+    // the converted value has the same form
+    Keep,
+    // to `bool`: 1 if the value is nonzero, else 0
+    Test,
+    // keep the low `bits` bits, extended per `signed`: modular for an
+    // unsigned target and, as GCC defines it, for a signed one
+    Wrap { bits: u32, signed: bool },
+}
+
+impl Conv {
+    pub fn apply(self, v: i64) -> i64 {
+        match self {
+            Conv::Keep => v,
+            Conv::Test => (v != 0) as i64,
+            Conv::Wrap { bits, signed: true } => (v << (64 - bits)) >> (64 - bits),
+            Conv::Wrap { bits, signed: false } => ((v as u64) << (64 - bits) >> (64 - bits)) as i64,
+        }
+    }
+}
+
+/// An object's size and alignment in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    pub size: u64,
+    pub align: u64,
 }
 
 #[allow(dead_code)]
 impl CType {
-    pub const INT: CType = CType::Int { signed: true };
-    pub const CHAR: CType = CType::Char { signed: true };
-    pub const LONG: CType = CType::Long { signed: true };
-    pub const ULONG: CType = CType::Long { signed: false };
+    pub const INT: CType = CType::Int(IntTy::Int);
+    pub const BOOL: CType = CType::Int(IntTy::Bool);
 
-    /// Size in bytes (System V x86-64).
-    pub fn size(&self) -> usize {
+    /// The object layout, or `None` for a type that has none: `void` is
+    /// incomplete (6.2.5p19). Array sizes were bounded by
+    /// `MAX_OBJECT_SIZE` when the array type was formed, so this can't
+    /// overflow.
+    pub fn layout(&self) -> Option<Layout> {
+        let scalar = |size| Some(Layout { size, align: size });
         match self {
-            CType::Void => 0,
-            CType::Bool | CType::Char { .. } => 1,
-            CType::Short { .. } => 2,
-            CType::Int { .. } | CType::Float => 4,
-            CType::Long { .. } | CType::Double | CType::Ptr(_) => 8,
-            CType::Array(elem, n) => elem.size() * n,
+            CType::Void => None,
+            CType::Int(i) => scalar(u64::from(i.bits() / 8)),
+            CType::Float => scalar(4),
+            CType::Double | CType::Ptr(_) => scalar(8),
+            CType::Array(elem, n) => {
+                let elem = elem.layout()?;
+                Some(Layout { size: elem.size * n, align: elem.align })
+            }
         }
     }
 
-    /// Alignment in bytes: a scalar aligns to its size; an array aligns to its
-    /// element's alignment.
-    pub fn align(&self) -> usize {
+    /// The integer type, if this is one.
+    pub fn int(&self) -> Option<IntTy> {
         match self {
-            CType::Array(elem, _) => elem.align(),
-            other => other.size().max(1),
+            CType::Int(i) => Some(*i),
+            _ => None,
         }
     }
 
     pub fn is_integer(&self) -> bool {
-        matches!(
-            self,
-            CType::Bool
-                | CType::Char { .. }
-                | CType::Short { .. }
-                | CType::Int { .. }
-                | CType::Long { .. }
-        )
+        matches!(self, CType::Int(_))
     }
 
     pub fn is_float(&self) -> bool {
@@ -78,14 +234,24 @@ impl CType {
         self.is_integer() || self.is_float()
     }
 
-    /// Signedness of an integer type; non-integers (and `bool`) report `false`.
-    pub fn is_signed(&self) -> bool {
-        match self {
-            CType::Char { signed }
-            | CType::Short { signed }
-            | CType::Int { signed }
-            | CType::Long { signed } => *signed,
-            _ => false,
+    /// The conversion of a value of this type to `to`, for the pairs that
+    /// have one today: integers and pointers, either way. A pointer converts
+    /// as its address, an unsigned 64-bit integer; an integer converts to a
+    /// pointer as its value extended to 64 bits, as GCC defines it. A
+    /// conversion keeps the form exactly when `to` can represent every value
+    /// of the source, or is 64 bits wide.
+    pub fn conversion(&self, to: &CType) -> Option<Conv> {
+        let from = match self {
+            CType::Int(i) => *i,
+            CType::Ptr(_) => IntTy::ULong,
+            _ => return None,
+        };
+        match to {
+            CType::Ptr(_) => Some(Conv::Keep),
+            CType::Int(to) if to.holds(from) => Some(Conv::Keep),
+            CType::Int(IntTy::Bool) => Some(Conv::Test),
+            CType::Int(to) => Some(to.wrap()),
+            _ => None,
         }
     }
 
@@ -108,34 +274,42 @@ impl CType {
         }
     }
 
-    /// The integer promotions (6.3.1.1p2): types of rank below `int` promote
-    /// to `int` (every value of `bool`/`char`/`short` fits). Applied to each
-    /// operand of arithmetic, and alone for `~`/unary `-` and shift operands.
+    /// The integer promotions (`IntTy::promote`) on an integer type; any
+    /// other type is unchanged. Applied to each operand of arithmetic, and
+    /// alone for `~`/unary `-` and shift operands.
     pub fn promote(&self) -> CType {
         match self {
-            CType::Bool | CType::Char { .. } | CType::Short { .. } => CType::INT,
+            CType::Int(i) => CType::Int(i.promote()),
             other => other.clone(),
         }
     }
 
-    /// The usual arithmetic conversions (6.3.1.8) for two integer operands:
-    /// promote both, then the common type is the higher rank; at equal rank
-    /// with mixed signedness the unsigned type wins. (`long` is 8 bytes and
-    /// `int` 4 in this model, so a signed `long` represents every `unsigned
-    /// int` — the mixed-rank case never needs the unsigned-of-higher fallback.)
+    /// The usual arithmetic conversions (`IntTy::usual_arith`) of two
+    /// integer types — the only arithmetic types with values so far.
     pub fn usual_arith(a: &CType, b: &CType) -> CType {
-        let (a, b) = (a.promote(), b.promote());
-        if a == b {
-            return a;
+        match (a, b) {
+            (CType::Int(a), CType::Int(b)) => CType::Int(IntTy::usual_arith(*a, *b)),
+            _ => unreachable!("arithmetic on `{a}` and `{b}`: only integers have values"),
         }
-        let long = |t: &CType| matches!(t, CType::Long { .. });
-        match (long(&a), long(&b)) {
-            (true, false) => a,
-            (false, true) => b,
-            // equal rank, signedness differs (equal types returned above)
-            (false, false) => CType::Int { signed: false },
-            (true, true) => CType::Long { signed: false },
-        }
+    }
+}
+
+impl fmt::Display for IntTy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            IntTy::Bool => "bool",
+            IntTy::Char => "char",
+            IntTy::SChar => "signed char",
+            IntTy::UChar => "unsigned char",
+            IntTy::Short => "short",
+            IntTy::UShort => "unsigned short",
+            IntTy::Int => "int",
+            IntTy::UInt => "unsigned int",
+            IntTy::Long => "long",
+            IntTy::ULong => "unsigned long",
+            IntTy::LongLong => "long long",
+            IntTy::ULongLong => "unsigned long long",
+        })
     }
 }
 
@@ -162,21 +336,13 @@ impl fmt::Display for CType {
                 _ => break,
             }
         }
-        f.write_str(match ty {
-            CType::Void => "void",
-            CType::Bool => "bool",
-            CType::Char { signed: true } => "char",
-            CType::Char { signed: false } => "unsigned char",
-            CType::Short { signed: true } => "short",
-            CType::Short { signed: false } => "unsigned short",
-            CType::Int { signed: true } => "int",
-            CType::Int { signed: false } => "unsigned int",
-            CType::Long { signed: true } => "long",
-            CType::Long { signed: false } => "unsigned long",
-            CType::Float => "float",
-            CType::Double => "double",
+        match ty {
+            CType::Void => f.write_str("void")?,
+            CType::Int(i) => write!(f, "{i}")?,
+            CType::Float => f.write_str("float")?,
+            CType::Double => f.write_str("double")?,
             CType::Ptr(_) | CType::Array(..) => unreachable!("peeled above"),
-        })?;
+        }
         match decl.chars().next() {
             None => Ok(()),
             Some('[') => f.write_str(&decl),
@@ -554,53 +720,92 @@ impl fmt::Debug for Expr {
 }
 
 /// Pick the type of an integer literal from its value, suffix, and base
-/// (6.4.4.1): the constant takes the first type in a candidate list that can
-/// represent it. The list begins at the suffixed rank; a decimal constant
-/// holds only signed types, while octal/hex/binary constants also admit the
-/// unsigned types once the value overflows the signed one. `long` and `long
-/// long` share one 8-byte model, so each rank contributes a single candidate.
-pub fn int_lit(value: u64, suf: IntSuf, decimal: bool) -> ExprKind {
-    const INT_MAX: u64 = i32::MAX as u64;
-    const UINT_MAX: u64 = u32::MAX as u64;
-    const LONG_MAX: u64 = i64::MAX as u64;
+/// (6.4.4.1p6): the constant takes the first type in a candidate list that
+/// can represent it. The list starts at the suffixed rank; an unsuffixed
+/// decimal constant tries only signed types, while octal/hex/binary
+/// constants try each rank's unsigned type after its signed one, and a `u`
+/// suffix only unsigned types. `None` when no candidate fits — a decimal
+/// constant past `LLONG_MAX`, which GCC types as its `__int128` extension.
+pub fn int_lit(value: u64, suf: IntSuf, decimal: bool) -> Option<ExprKind> {
+    let ranks: &[(IntTy, IntTy)] = match suf.len {
+        IntLen::Int => &[
+            (IntTy::Int, IntTy::UInt),
+            (IntTy::Long, IntTy::ULong),
+            (IntTy::LongLong, IntTy::ULongLong),
+        ],
+        IntLen::Long => &[
+            (IntTy::Long, IntTy::ULong),
+            (IntTy::LongLong, IntTy::ULongLong),
+        ],
+        IntLen::LongLong => &[(IntTy::LongLong, IntTy::ULongLong)],
+    };
+    let mut cands = ranks
+        .iter()
+        .flat_map(|&(s, u)| match (suf.unsigned, decimal) {
+            (true, _) => vec![u],
+            (false, true) => vec![s],
+            (false, false) => vec![s, u],
+        });
+    let ty = cands.find(|t| value as i128 <= t.range().1)?;
+    Some(ExprKind::IntLit { value, ty: CType::Int(ty) })
+}
 
-    let int = CType::Int { signed: true };
-    let uint = CType::Int { signed: false };
-    let long = CType::Long { signed: true };
-    let ulong = CType::Long { signed: false };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use IntTy::*;
 
-    // (type, largest value it represents), in ascending preference order.
-    let mut cands: Vec<(CType, u64)> = Vec::new();
-    match (suf.unsigned, suf.len) {
-        (true, IntLen::Int) => {
-            cands.push((uint, UINT_MAX));
-            cands.push((ulong, u64::MAX));
-        }
-        (true, _) => cands.push((ulong, u64::MAX)),
-        (false, IntLen::Int) => {
-            cands.push((int, INT_MAX));
-            if !decimal {
-                cands.push((uint, UINT_MAX));
-            }
-            cands.push((long, LONG_MAX));
-            if !decimal {
-                cands.push((ulong, u64::MAX));
-            }
-        }
-        (false, _) => {
-            cands.push((long, LONG_MAX));
-            if !decimal {
-                cands.push((ulong, u64::MAX));
-            }
-        }
+    #[test]
+    fn usual_arith_follows_rank_then_representability() {
+        assert_eq!(IntTy::usual_arith(Char, UChar), Int);
+        assert_eq!(IntTy::usual_arith(Int, UInt), UInt);
+        assert_eq!(IntTy::usual_arith(Long, UInt), Long);
+        assert_eq!(IntTy::usual_arith(Long, ULong), ULong);
+        assert_eq!(IntTy::usual_arith(Long, LongLong), LongLong);
+        // `long long` can't hold every `unsigned long`, though ranked higher
+        assert_eq!(IntTy::usual_arith(LongLong, ULong), ULongLong);
+        assert_eq!(IntTy::usual_arith(ULongLong, Long), ULongLong);
     }
 
-    // A decimal constant past LONG_MAX exhausts its signed-only list; C leaves
-    // it untyped, and like gcc we take unsigned long.
-    let ty = cands
-        .into_iter()
-        .find(|(_, max)| value <= *max)
-        .map(|(t, _)| t)
-        .unwrap_or(CType::Long { signed: false });
-    ExprKind::IntLit { value, ty }
+    #[test]
+    fn conversions_keep_only_representable_values() {
+        let conv = |a: IntTy, b: IntTy| CType::Int(a).conversion(&CType::Int(b)).unwrap();
+        assert_eq!(conv(UInt, Long), Conv::Keep);
+        assert_eq!(conv(SChar, Int), Conv::Keep);
+        // a signed source widening to an unsigned target still changes value
+        assert_eq!(conv(SChar, UShort), Conv::Wrap { bits: 16, signed: false });
+        assert_eq!(conv(Int, UInt), Conv::Wrap { bits: 32, signed: false });
+        assert_eq!(conv(Int, ULong), Conv::Keep);
+        assert_eq!(conv(Long, Int), Conv::Wrap { bits: 32, signed: true });
+        assert_eq!(conv(Int, Bool), Conv::Test);
+        assert_eq!(conv(SChar, UShort).apply(-1), 65535);
+        assert_eq!(conv(Long, Int).apply(1 << 32 | 7), 7);
+
+        let ptr = CType::Ptr(Box::new(CType::INT));
+        assert_eq!(ptr.conversion(&CType::BOOL), Some(Conv::Test));
+        assert_eq!(ptr.conversion(&CType::Int(Int)), Some(Int.wrap()));
+        assert_eq!(CType::Int(Int).conversion(&ptr), Some(Conv::Keep));
+        assert_eq!(CType::Void.conversion(&CType::INT), None);
+    }
+
+    #[test]
+    fn literals_take_the_first_fitting_candidate() {
+        let ty = |value, unsigned, len, decimal| {
+            let lit = int_lit(value, IntSuf { unsigned, len }, decimal);
+            match lit {
+                Some(ExprKind::IntLit { ty, .. }) => ty.int(),
+                _ => None,
+            }
+        };
+        assert_eq!(ty(1, false, IntLen::Int, true), Some(Int));
+        assert_eq!(ty(0xFFFF_FFFF, false, IntLen::Int, false), Some(UInt));
+        assert_eq!(ty(0xFFFF_FFFF, false, IntLen::Int, true), Some(Long));
+        assert_eq!(ty(1, false, IntLen::LongLong, true), Some(LongLong));
+        assert_eq!(ty(1, true, IntLen::Long, true), Some(ULong));
+        assert_eq!(ty(1, true, IntLen::LongLong, true), Some(ULongLong));
+        assert_eq!(ty(u64::MAX, false, IntLen::Int, false), Some(ULong));
+        let max = u64::MAX;
+        assert_eq!(ty(max, false, IntLen::LongLong, false), Some(ULongLong));
+        assert_eq!(ty(u64::MAX, false, IntLen::Int, true), None);
+    }
 }

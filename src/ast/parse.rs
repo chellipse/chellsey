@@ -179,15 +179,16 @@ impl Parser {
 
         // Validate the combination and canonicalize. `signed` is the default
         // wherever the axis applies; `short`/`long` modify only `int` (alone or
-        // spelled out); `char` keeps its own signedness axis.
-        let is_signed = signed.unwrap_or(true);
+        // spelled out); plain `char` is a third type beside `signed char` and
+        // `unsigned char` (6.2.5p15).
+        let int = |s, u| CType::Int(if signed.unwrap_or(true) { s } else { u });
         let modified = short || longs > 0 || signed.is_some();
         let ty = match base {
             Some(Kw::void) | Some(Kw::bool) | Some(Kw::float) if modified => {
                 return Err(self.error("invalid type specifier combination"));
             }
             Some(Kw::void) => CType::Void,
-            Some(Kw::bool) => CType::Bool,
+            Some(Kw::bool) => CType::BOOL,
             Some(Kw::float) => CType::Float,
             Some(Kw::double) if short || signed.is_some() || longs > 1 => {
                 return Err(self.error("invalid type specifier combination"));
@@ -200,16 +201,17 @@ impl Parser {
             Some(Kw::char) if short || longs > 0 => {
                 return Err(self.error("invalid type specifier combination"));
             }
-            Some(Kw::char) => CType::Char { signed: is_signed },
+            Some(Kw::char) if signed.is_none() => CType::Int(IntTy::Char),
+            Some(Kw::char) => int(IntTy::SChar, IntTy::UChar),
             Some(Kw::int) | None if short && longs > 0 => {
                 return Err(self.error("both `short` and `long` in one specifier run"));
             }
-            Some(Kw::int) | None if short => CType::Short { signed: is_signed },
-            // `long` == `long long` == 8 bytes in this model.
-            Some(Kw::int) | None if longs > 0 => CType::Long { signed: is_signed },
-            Some(Kw::int) => CType::Int { signed: is_signed },
+            Some(Kw::int) | None if short => int(IntTy::Short, IntTy::UShort),
+            Some(Kw::int) | None if longs == 1 => int(IntTy::Long, IntTy::ULong),
+            Some(Kw::int) | None if longs == 2 => int(IntTy::LongLong, IntTy::ULongLong),
+            Some(Kw::int) => int(IntTy::Int, IntTy::UInt),
             // a bare `signed`/`unsigned` means `int`
-            None if signed.is_some() => CType::Int { signed: is_signed },
+            None if signed.is_some() => int(IntTy::Int, IntTy::UInt),
             None => return Err(self.error("expected a type specifier")),
             Some(_) => unreachable!("base is only set to a base-type keyword"),
         };
@@ -796,12 +798,13 @@ impl Parser {
         let lo = self.cursor;
         match self.peek()?.kind.clone() {
             TokenKind::IntConst { value, suf, decimal } => {
+                let Some(kind) = int_lit(value, suf, decimal) else {
+                    return Err(self.error(
+                        "integer constant is too large for `long long` (`__int128` is TBD)",
+                    ));
+                };
                 self.consume(1);
-                Ok(Expr {
-                    kind: int_lit(value, suf, decimal),
-                    ty: None,
-                    span: self.spanned(lo),
-                })
+                Ok(Expr { kind, ty: None, span: self.spanned(lo) })
             }
             // parentheses don't create a node — the inner expression's own span
             // stands in for the group.
@@ -840,7 +843,7 @@ impl Parser {
             TokenKind::Kw(kw @ (Kw::_true | Kw::_false)) => {
                 self.consume(1);
                 Ok(Expr {
-                    kind: ExprKind::IntLit { value: (kw == Kw::_true) as u64, ty: CType::Bool },
+                    kind: ExprKind::IntLit { value: (kw == Kw::_true) as u64, ty: CType::BOOL },
                     ty: None,
                     span: self.spanned(lo),
                 })

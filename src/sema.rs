@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use anyhow::anyhow;
 
 use crate::ast::{
-    ArrayDim, BinOp, CType, Derived, Expr, ExprKind, ExtDecl, ExtDeclKind, Param, Stmt, StmtKind,
-    TranslationUnit, UnOp,
+    ArrayDim, BinOp, CType, Derived, Expr, ExprKind, ExtDecl, ExtDeclKind, IntTy, MAX_OBJECT_SIZE,
+    PTRDIFF, Param, Stmt, StmtKind, TranslationUnit, UnOp,
 };
 use crate::diagnostic::{Error, Span};
 
@@ -254,18 +254,19 @@ impl Sema {
                 continue;
             }
             // an object's size must fit `ptrdiff_t` (`size_t` arithmetic on
-            // it would otherwise wrap)
-            let fits = usize::try_from(n)
-                .ok()
-                .and_then(|n| ty.size().checked_mul(n))
-                .is_some_and(|s| s <= isize::MAX as usize);
+            // it would otherwise wrap); the element is complete, as checked
+            let elem = ty.layout().expect("array element type is complete");
+            let fits = elem
+                .size
+                .checked_mul(n)
+                .is_some_and(|s| s <= MAX_OBJECT_SIZE);
             if !fits {
                 return Err(dim
                     .span
                     .clone()
                     .into_error(anyhow!("size of array is too large")));
             }
-            *ty = CType::Array(Box::new(ty.clone()), n as usize);
+            *ty = CType::Array(Box::new(ty.clone()), n);
         }
         derived.clear();
         Ok(())
@@ -287,11 +288,11 @@ impl Sema {
         self.check_expr(size)?;
         let err = |msg: &str| size.span.clone().into_error(anyhow!("{msg}"));
         let sty = size.ty.clone().expect("just annotated");
-        if !sty.is_integer() {
+        let Some(ity) = sty.int() else {
             return Err(err(&format!("size of array has non-integer type `{sty}`")));
-        }
+        };
         match const_eval_int(size)? {
-            Some(n) if sty.is_signed() && n < 0 => Err(err("size of array is negative")),
+            Some(n) if ity.is_signed() && n < 0 => Err(err("size of array is negative")),
             Some(0) => Err(err("zero-length arrays are not yet supported (TBD)")),
             // canonical, so an unsigned size reads back as `u64`
             Some(n) => Ok(n as u64),
@@ -905,7 +906,7 @@ impl Sema {
                         BinOp::Add if l.is_pointer() && r.is_integer() => l,
                         BinOp::Add if l.is_integer() && r.is_pointer() => r,
                         BinOp::Sub if l.is_pointer() && r.is_integer() => l,
-                        BinOp::Sub if l.is_pointer() && l == r => CType::LONG,
+                        BinOp::Sub if l.is_pointer() && l == r => CType::Int(PTRDIFF),
                         _ => {
                             return Err(span.into_error(anyhow!(
                                 "invalid operands to binary `{op}` (`{l}` and `{r}`)"
@@ -1046,7 +1047,7 @@ fn check_assign(dst: &CType, src: &Expr) -> Result<()> {
         // a null pointer constant converts to any pointer type (6.3.2.3p3)
         (CType::Ptr(_), _) => is_npc(src),
         // a pointer assigns to `bool` (the `!= 0` test) but no other integer
-        (CType::Bool, CType::Ptr(_)) => true,
+        (&CType::BOOL, CType::Ptr(_)) => true,
         (_, CType::Ptr(_)) => false,
         _ => true,
     };
@@ -1083,8 +1084,8 @@ fn convert(e: &mut Expr, ty: &CType) {
 /// operand compares, divides, and shifts unsigned and wraps at its own width.
 /// The seed of the HIR const-eval pass (HIR-CONST-1).
 ///
-/// The value is canonical: the 64-bit extension of its type's bits, as
-/// `convert_const` produces. An evaluation with undefined behavior (signed
+/// The value is the 64-bit two's-complement form `Conv` works on: the
+/// extension of its type's bits. An evaluation with undefined behavior (signed
 /// overflow, division by zero, an out-of-range shift) breaks 6.6p4 and is an
 /// error, unless it sits in an operand that is never evaluated (6.6p3): the
 /// untaken `?:` arm, or a short-circuited `&&`/`||` operand.
@@ -1096,21 +1097,11 @@ pub(crate) fn const_eval_int(e: &Expr) -> Result<Option<i64>> {
     }
 }
 
-/// Convert a canonical constant to the integer type `ty` (6.3.1.2/6.3.1.3):
-/// `bool` tests against zero; every other type keeps its low bits and
-/// re-extends them, which is modular for unsigned targets and, as in GCC, for
-/// signed ones.
-pub(crate) fn convert_const(v: i64, ty: &CType) -> i64 {
-    match (ty, ty.size()) {
-        (CType::Bool, _) => (v != 0) as i64,
-        (_, 1) if ty.is_signed() => v as i8 as i64,
-        (_, 1) => v as u8 as i64,
-        (_, 2) if ty.is_signed() => v as i16 as i64,
-        (_, 2) => v as u16 as i64,
-        (_, 4) if ty.is_signed() => v as i32 as i64,
-        (_, 4) => v as u32 as i64,
-        _ => v,
-    }
+/// Is `e` of a signed integer type?
+fn signed_int(e: &Expr) -> bool {
+    e.ty.as_ref()
+        .and_then(CType::int)
+        .is_some_and(IntTy::is_signed)
 }
 
 // Why a subexpression folds to no value: it is not an integer constant
@@ -1125,6 +1116,11 @@ enum NoConst {
 /// undefined behavior in it is not an error and its value is unused.
 fn fold(e: &Expr, live: bool) -> std::result::Result<i64, NoConst> {
     let ty = e.ty.as_ref().expect("sema checked the folded expression");
+    // an integer constant expression has integer type (6.6p8)
+    let Some(ity) = ty.int() else {
+        return Err(NoConst::NotIce);
+    };
+    let wrap = |v: i64| ity.wrap().apply(v);
     // An operation with undefined behavior: an error when evaluated, a
     // placeholder value when not.
     let ub = |msg: String| {
@@ -1136,7 +1132,7 @@ fn fold(e: &Expr, live: bool) -> std::result::Result<i64, NoConst> {
     };
     // A signed result computed exactly, or overflow if `ty` can't hold it.
     let exact = |r: i128| {
-        if convert_const(r as i64, ty) as i128 == r {
+        if wrap(r as i64) as i128 == r {
             Ok(r as i64)
         } else {
             let msg = format!("integer overflow in constant expression of type `{ty}`");
@@ -1144,19 +1140,22 @@ fn fold(e: &Expr, live: bool) -> std::result::Result<i64, NoConst> {
         }
     };
     match &e.kind {
-        ExprKind::IntLit { value, ty } => Ok(convert_const(*value as i64, ty)),
+        // the value fits its literal type, so its form is its bits
+        ExprKind::IntLit { value, .. } => Ok(*value as i64),
         // a conversion, explicit or implicit, to an integer type is permitted
-        // (6.6p8); every leaf is an integer, so the operand is one too
-        ExprKind::Cast { expr, .. } | ExprKind::Convert { expr } if ty.is_integer() => {
-            Ok(convert_const(fold(expr, live)?, ty))
+        // (6.6p8); a non-integer operand doesn't fold
+        ExprKind::Cast { expr, .. } | ExprKind::Convert { expr } => {
+            let from = expr.ty.as_ref().expect("sema checked it");
+            let conv = from.conversion(ty).ok_or(NoConst::NotIce)?;
+            Ok(conv.apply(fold(expr, live)?))
         }
         // the operand is already promoted to `ty`
         ExprKind::Unary { op, expr } => {
             let v = fold(expr, live)?;
             match op {
-                UnOp::Neg if ty.is_signed() => exact(-(v as i128)),
-                UnOp::Neg => Ok(convert_const(v.wrapping_neg(), ty)),
-                UnOp::BitNot => Ok(convert_const(!v, ty)),
+                UnOp::Neg if ity.is_signed() => exact(-(v as i128)),
+                UnOp::Neg => Ok(wrap(v.wrapping_neg())),
+                UnOp::BitNot => Ok(wrap(!v)),
                 UnOp::Not => Ok((v == 0) as i64),
             }
         }
@@ -1173,15 +1172,14 @@ fn fold(e: &Expr, live: bool) -> std::result::Result<i64, NoConst> {
             // `ty`; a count outside `ty`'s width is undefined (6.5.7p3)
             let a = fold(lhs, live)?;
             let n = fold(rhs, live)?;
-            let count_signed = rhs.ty.as_ref().is_some_and(CType::is_signed);
-            if (count_signed && n < 0) || n as u64 >= 8 * ty.size() as u64 {
+            if (signed_int(rhs) && n < 0) || n as u64 >= u64::from(ity.bits()) {
                 return ub(format!("shift count `{n}` is out of range for `{ty}`"));
             }
             match op {
-                BinOp::Shl if !ty.is_signed() => Ok(convert_const(a << n, ty)),
+                BinOp::Shl if !ity.is_signed() => Ok(wrap(a << n)),
                 BinOp::Shl if a < 0 => ub(format!("left shift of negative value `{a}`")),
                 BinOp::Shl => exact((a as i128) << n),
-                _ if ty.is_signed() => Ok(a >> n),
+                _ if ity.is_signed() => Ok(a >> n),
                 _ => Ok(((a as u64) >> n) as i64),
             }
         }
@@ -1190,7 +1188,7 @@ fn fold(e: &Expr, live: bool) -> std::result::Result<i64, NoConst> {
             // is also `ty` for the arithmetic and bitwise operators
             let a = fold(lhs, live)?;
             let b = fold(rhs, live)?;
-            let signed = lhs.ty.as_ref().is_some_and(CType::is_signed);
+            let signed = signed_int(lhs);
             let cmp = |r: bool| Ok(r as i64);
             match op {
                 BinOp::Lt if signed => cmp(a < b),
@@ -1227,7 +1225,7 @@ fn fold(e: &Expr, live: bool) -> std::result::Result<i64, NoConst> {
                         BinOp::BitXor => a ^ b,
                         _ => unreachable!("`{op}` is handled above"),
                     };
-                    Ok(convert_const(r as i64, ty))
+                    Ok(wrap(r as i64))
                 }
             }
         }

@@ -16,10 +16,10 @@ use anyhow::anyhow;
 
 use super::types::*;
 use crate::ast::{
-    BinOp, CType, Expr, ExprKind, ExtDeclKind, Stmt, StmtKind, TranslationUnit, UnOp,
+    BinOp, CType, Conv, Expr, ExprKind, ExtDeclKind, IntTy, Stmt, StmtKind, TranslationUnit, UnOp,
 };
 use crate::diagnostic::{Error, Span};
-use crate::sema::{ProgramInfo, const_eval_int, convert_const};
+use crate::sema::{ProgramInfo, const_eval_int};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -222,7 +222,7 @@ impl<'a> FnGen<'a> {
                 dst,
                 local,
                 ty: machine_ty(ty),
-                signed: ty.is_signed(),
+                signed: loads_signed(ty),
                 volatile: false,
             },
             span,
@@ -279,7 +279,7 @@ impl<'a> FnGen<'a> {
                         dst,
                         addr: *addr,
                         ty: machine_ty(ty),
-                        signed: ty.is_signed(),
+                        signed: loads_signed(ty),
                         volatile: false,
                     },
                     span,
@@ -318,10 +318,7 @@ impl<'a> FnGen<'a> {
         ptr_ty: &CType,
         span: &Span,
     ) -> Value {
-        let size = ptr_ty
-            .pointee()
-            .expect("pointer arithmetic on a pointer")
-            .size() as i64;
+        let size = elem_size(ptr_ty);
         if size == 1 {
             return idx;
         }
@@ -360,7 +357,7 @@ impl<'a> FnGen<'a> {
         // operands satisfy the same-object constraint — by the element size.
         // `ptrdiff_t` is signed, hence the signed division.
         if l.ty.is_pointer() && r.ty.is_pointer() {
-            let size = l.ty.pointee().expect("just matched").size() as i64;
+            let size = elem_size(&l.ty);
             let diff = self.new_temp();
             self.emit(
                 items,
@@ -661,72 +658,74 @@ impl<'a> FnGen<'a> {
     }
 
     /// The conversion engine (ME-4): the single place a value's type changes,
-    /// maintaining the canonical-64-bit invariant (§2.3). Under it a widening
-    /// integer conversion is the identity — the canonical form already extends
-    /// per the source's signedness, which is exactly C's value conversion into
-    /// any wider type (6.3.1.3p1/p2) — so only narrowing, or re-signing at the
-    /// same width, re-extends the target's low bits. Constants fold in place.
-    fn convert(&mut self, items: &mut Vec<Item>, tv: TV, target: &CType, span: &Span) -> TV {
-        // Free: the same type, any widening, or any 64-bit target (the
-        // canonical bits are the converted value). A narrowing — or a
-        // same-width signedness flip, whose canonical upper bits differ —
-        // re-extends.
-        if tv.ty == *target || target.size() > tv.ty.size() || target.size() == 8 {
-            return TV { val: tv.val, ty: target.clone() };
-        }
-        // To `bool` is not a truncation but a test (6.3.1.2): the result is
-        // `value != 0` — 256 converts to 1, though its low byte is zero. An
-        // `ICmp` result is 0/1 in the full register, already canonical.
-        // (`recanon` bypasses this: an incoming ABI `bool` is re-extended with
-        // `Zext8`, since SysV already guarantees its low byte is 0 or 1.)
-        if *target == CType::Bool {
-            if let Value::Const(c) = tv.val {
-                return TV { val: Value::Const((c != 0) as i64), ty: target.clone() };
-            }
-            let dst = self.new_temp();
-            self.emit(
-                items,
-                InstKind::ICmp {
-                    dst,
-                    pred: IPred::Ne,
-                    lhs: tv.val,
-                    rhs: Value::Const(0),
-                    ty: machine_ty(&tv.ty),
-                },
-                span,
-            );
-            return TV { val: Value::Temp(dst), ty: target.clone() };
-        }
-        self.emit_cast(items, tv.val, target, span)
+    /// carrying out the `Conv` the type pair decides. Under the canonical
+    /// 64-bit invariant (§2.3) a value's register form is the form `Conv`
+    /// describes, so `Keep` is free and `Wrap` re-extends the target's low
+    /// bits.
+    fn convert(
+        &mut self,
+        items: &mut Vec<Item>,
+        tv: TV,
+        target: &CType,
+        span: &Span,
+    ) -> Result<TV> {
+        let Some(conv) = tv.ty.conversion(target) else {
+            let msg = format!("internal: no conversion from `{}` to `{target}`", tv.ty);
+            return Err(err(span, &msg));
+        };
+        Ok(self.apply(items, tv, conv, target, span))
     }
 
     /// Re-extend a possibly-dirty value back into its type's canonical form —
     /// after an arithmetic result narrower than the register (a 64-bit `add`
     /// of two canonical `int`s can carry into bit 32), or for an ABI call
-    /// result whose upper bits are unspecified.
+    /// result whose upper bits are unspecified. A pointer fills the register.
     /// Some emissions are redundant (bitwise ops preserve canonical form);
     /// uniformity is chosen over cleverness, the graph folds them later.
     fn recanon(&mut self, items: &mut Vec<Item>, tv: TV, span: &Span) -> TV {
-        if tv.ty.size() >= 8 {
-            return tv; // full-register results are canonical by construction
+        match tv.ty.int() {
+            Some(i) => {
+                let ty = tv.ty.clone();
+                self.apply(items, tv, i.wrap(), &ty, span)
+            }
+            None => tv,
         }
-        let target = tv.ty.clone();
-        self.emit_cast(items, tv.val, &target, span)
     }
 
-    /// Emit the `Convert` that re-extends `val`'s low bits per `target`'s width
-    /// and signedness (folded in place for a constant).
-    fn emit_cast(&mut self, items: &mut Vec<Item>, val: Value, target: &CType, span: &Span) -> TV {
-        if let Value::Const(c) = val {
-            return TV {
-                val: Value::Const(convert_const(c, target)),
-                ty: target.clone(),
-            };
+    /// Carry out `conv`, yielding a value of type `target` (folded in place
+    /// for a constant). To `bool` is not a truncation but a test (6.3.1.2):
+    /// 256 converts to 1, though its low byte is zero; the `ICmp` result is
+    /// 0/1 in the full register, already canonical.
+    fn apply(
+        &mut self,
+        items: &mut Vec<Item>,
+        tv: TV,
+        conv: Conv,
+        target: &CType,
+        span: &Span,
+    ) -> TV {
+        let ty = target.clone();
+        match (tv.val, conv) {
+            (Value::Const(c), _) => return TV { val: Value::Const(conv.apply(c)), ty },
+            (val, Conv::Keep) => return TV { val, ty },
+            _ => {}
         }
-        let kind = cast_kind(target).expect("a full-register value needs no re-extension");
         let dst = self.new_temp();
-        self.emit(items, InstKind::Convert { dst, kind, val }, span);
-        TV { val: Value::Temp(dst), ty: target.clone() }
+        let kind = match conv {
+            Conv::Keep => unreachable!("returned above"),
+            Conv::Test => InstKind::ICmp {
+                dst,
+                pred: IPred::Ne,
+                lhs: tv.val,
+                rhs: Value::Const(0),
+                ty: machine_ty(&tv.ty),
+            },
+            Conv::Wrap { bits, signed } => {
+                InstKind::Convert { dst, kind: cast_kind(bits, signed), val: tv.val }
+            }
+        };
+        self.emit(items, kind, span);
+        TV { val: Value::Temp(dst), ty }
     }
 
     /// `a && b` / `a || b` (6.5.13/14) through a join local — the phi-free
@@ -915,7 +914,7 @@ impl<'a> FnGen<'a> {
             // explicit casts and sema's other implicit conversions lower alike
             ExprKind::Cast { expr: inner, .. } | ExprKind::Convert { expr: inner } => {
                 let tv = self.expr(items, inner)?;
-                Ok(self.convert(items, tv, &ty, &e.span))
+                self.convert(items, tv, &ty, &e.span)
             }
             // a variable read: an explicit lvalue-to-rvalue load (HIR-EXP-2)
             ExprKind::Ident { name } => {
@@ -1006,13 +1005,14 @@ impl<'a> FnGen<'a> {
                     return Ok(TV { val: Value::Temp(dst), ty });
                 }
                 let cur = TV { val: Value::Temp(cur), ty: ty.clone() };
-                let cur = self.convert(items, cur, &comp, &e.span);
+                let cur = self.convert(items, cur, &comp, &e.span)?;
+                let signed = int_ty(&comp, &e.span)?.is_signed();
                 let dst = self.new_temp();
                 self.emit(
                     items,
                     InstKind::IBin {
                         dst,
-                        op: ibin_op(*op, comp.is_signed())
+                        op: ibin_op(*op, signed)
                             .expect("a compound-assignment operator is arithmetic"),
                         lhs: cur.val,
                         rhs: r.val,
@@ -1023,7 +1023,7 @@ impl<'a> FnGen<'a> {
                 );
                 let res = TV { val: Value::Temp(dst), ty: comp };
                 let res = self.recanon(items, res, &e.span);
-                let res = self.convert(items, res, &ty, &e.span);
+                let res = self.convert(items, res, &ty, &e.span)?;
                 self.write_place(items, &place, res.val, machine_ty(&ty), &e.span);
                 Ok(TV { val: res.val, ty })
             }
@@ -1036,7 +1036,7 @@ impl<'a> FnGen<'a> {
                 let place = self.place(items, expr)?;
                 let cur = self.read_place(items, &place, &ty, &e.span);
                 if ty.is_pointer() {
-                    let size = ty.pointee().expect("just matched").size() as i64;
+                    let size = elem_size(&ty);
                     let next = self.new_temp();
                     self.emit(
                         items,
@@ -1059,7 +1059,7 @@ impl<'a> FnGen<'a> {
                     return Ok(TV { val, ty });
                 }
                 let cv = TV { val: Value::Temp(cur), ty: ty.clone() };
-                let cv = self.convert(items, cv, &comp, &e.span);
+                let cv = self.convert(items, cv, &comp, &e.span)?;
                 let next = self.new_temp();
                 self.emit(
                     items,
@@ -1075,7 +1075,7 @@ impl<'a> FnGen<'a> {
                 );
                 let res = TV { val: Value::Temp(next), ty: comp };
                 let res = self.recanon(items, res, &e.span);
-                let res = self.convert(items, res, &ty, &e.span);
+                let res = self.convert(items, res, &ty, &e.span)?;
                 self.write_place(items, &place, res.val, machine_ty(&ty), &e.span);
                 let val = if *pre { res.val } else { Value::Temp(cur) };
                 Ok(TV { val, ty })
@@ -1169,12 +1169,13 @@ impl<'a> FnGen<'a> {
                 // Relational / equality operators yield a 0/1 `int` from an
                 // `icmp` in the operands' common type, to which sema converted
                 // both — its signedness picks the predicate, not the result's
-                // (`ty` here is the outer int). A pointer common type compares
-                // unsigned (`is_signed` is false on it).
+                // (`ty` here is the outer int). Pointers compare as addresses,
+                // unsigned.
                 if is_comparison(*op) {
                     let l = self.expr(items, lhs)?;
                     let r = self.expr_as(items, rhs, &l.ty)?;
-                    let pred = int_pred(*op, l.ty.is_signed()).expect("just classified");
+                    let signed = !l.ty.is_pointer() && int_ty(&l.ty, &e.span)?.is_signed();
+                    let pred = int_pred(*op, signed).expect("just classified");
                     let dst = self.new_temp();
                     self.emit(
                         items,
@@ -1199,7 +1200,7 @@ impl<'a> FnGen<'a> {
                     BinOp::Shl | BinOp::Shr => self.expr(items, rhs)?,
                     _ => self.expr_as(items, rhs, &ty)?,
                 };
-                let op = ibin_op(*op, ty.is_signed())
+                let op = ibin_op(*op, int_ty(&ty, &e.span)?.is_signed())
                     .expect("comparisons and short-circuits are handled above");
                 let dst = self.new_temp();
                 self.emit(
@@ -1226,16 +1227,40 @@ impl<'a> FnGen<'a> {
 fn machine_ty(ct: &CType) -> Type {
     match ct {
         CType::Void => Type::Void,
-        CType::Bool | CType::Char { .. } => Type::I8,
-        CType::Short { .. } => Type::I16,
-        CType::Int { .. } => Type::I32,
-        CType::Long { .. } => Type::I64,
+        CType::Int(i) => match i.bits() {
+            8 => Type::I8,
+            16 => Type::I16,
+            32 => Type::I32,
+            _ => Type::I64,
+        },
         CType::Float => Type::F32,
         CType::Double => Type::F64,
         CType::Ptr(_) => Type::Ptr,
         // arrays are storage only: never a value, so never a load width
-        CType::Array(..) => Type::Agg { size: ct.size(), align: ct.align() },
+        CType::Array(..) => {
+            let layout = ct.layout().expect("an array type is complete");
+            Type::Agg { size: layout.size as usize, align: layout.align as usize }
+        }
     }
+}
+
+/// Does a load of `ty` sign-extend? An integer's signedness decides; a
+/// pointer fills the register, so has nothing to extend.
+fn loads_signed(ty: &CType) -> bool {
+    ty.int().is_some_and(IntTy::is_signed)
+}
+
+/// The size of the element a pointer steps over; sema admits pointer
+/// arithmetic only on pointers to complete object types.
+fn elem_size(ptr_ty: &CType) -> i64 {
+    let elem = ptr_ty.pointee().and_then(CType::layout);
+    elem.expect("a complete pointee").size as i64
+}
+
+/// The integer type an integer operation computes in, which sema guarantees.
+fn int_ty(ty: &CType, span: &Span) -> Result<IntTy> {
+    ty.int()
+        .ok_or_else(|| err(span, &format!("internal: integer operation in `{ty}`")))
 }
 
 /// The storage type of a declared object. Its type's layout, except that the
@@ -1298,19 +1323,18 @@ fn int_pred(op: BinOp, signed: bool) -> Option<IPred> {
     })
 }
 
-/// The re-extension that makes a value canonical for `ty` — its width and
-/// signedness as a `CastKind` — or `None` for full-register types, which are
-/// canonical as-is.
-fn cast_kind(ty: &CType) -> Option<CastKind> {
-    Some(match (ty.size(), ty.is_signed()) {
-        (1, true) => CastKind::Sext8,
-        (1, false) => CastKind::Zext8,
-        (2, true) => CastKind::Sext16,
-        (2, false) => CastKind::Zext16,
-        (4, true) => CastKind::Sext32,
-        (4, false) => CastKind::Zext32,
-        _ => return None,
-    })
+/// The re-extension instruction for a `Conv::Wrap`, which is always
+/// narrower than the register.
+fn cast_kind(bits: u32, signed: bool) -> CastKind {
+    match (bits, signed) {
+        (8, true) => CastKind::Sext8,
+        (8, false) => CastKind::Zext8,
+        (16, true) => CastKind::Sext16,
+        (16, false) => CastKind::Zext16,
+        (32, true) => CastKind::Sext32,
+        (32, false) => CastKind::Zext32,
+        _ => unreachable!("no {bits}-bit re-extension"),
+    }
 }
 
 fn err(span: &Span, msg: &str) -> Error {
