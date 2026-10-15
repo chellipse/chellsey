@@ -100,29 +100,33 @@ impl Parser {
     // ----- external declarations (FE-15) -----------------------------------
 
     /// A function definition (`ret f(params) { ... }`) or a function prototype
-    /// (`ret f(params);`). File-scope variables and array declarators are
-    /// later items and diagnose as TBD here.
+    /// (`ret f(params);`). File-scope variables are a later item and diagnose
+    /// as TBD here.
     fn parse_ext_decl(&mut self) -> Result<ExtDecl> {
         let lo = self.cursor;
 
         let ret = self.parse_type_specifiers()?;
-        let ret = self.eat_ptr_stars(ret);
-        let ident = self.parse_ident()?;
+        let (ident, mut ret_derived) = self.parse_declarator(Naming::Required)?;
+        let ident = ident.expect("a required name was parsed");
 
-        // The v1 declarator is just `ident (params)`. Anything not immediately
-        // opening a parameter list is a file-scope object declaration.
-        if !self.at(TokenKind::Punct(Punct::LParen)) {
-            return Err(self.error("file-scope variable declarations are not yet supported (TBD)"));
+        // A function's declarator derives a function first; what it derives
+        // after that is the return type's. Anything else declares an object.
+        if !matches!(ret_derived.first(), Some(Derived::Func { .. })) {
+            return Err(self.spanned(lo).into_error(anyhow!(
+                "file-scope variable declarations are not yet supported (TBD)"
+            )));
         }
-        let (params, varargs) = self.parse_params()?;
+        let Derived::Func { params, varargs, .. } = ret_derived.remove(0) else {
+            unreachable!("just matched");
+        };
 
         // '{' opens a body (definition); ';' ends a prototype.
         let kind = if self.at(TokenKind::Punct(Punct::LBrace)) {
             let body = self.parse_comp_stmt()?;
-            ExtDeclKind::FuncDef { ret, ident, params, varargs, body }
+            ExtDeclKind::FuncDef { ret, ret_derived, ident, params, varargs, body }
         } else {
             self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
-            ExtDeclKind::FuncDecl { ret, ident, params, varargs }
+            ExtDeclKind::FuncDecl { ret, ret_derived, ident, params, varargs }
         };
 
         Ok(ExtDecl { kind, span: self.spanned(lo) })
@@ -212,40 +216,79 @@ impl Parser {
         Ok(ty)
     }
 
-    /// Wrap `ty` in one `Ptr` per `*` — the pointer part of a declarator
-    /// (6.7.6.1). The `*`s belong to each declarator, not the specifiers
-    /// (`int *a, b` makes one pointer); with declarator lists TBD, calling
-    /// this where each single declarator parses draws the same line.
-    fn eat_ptr_stars(&mut self, mut ty: CType) -> CType {
+    /// A declarator (6.7.6) — or, under `Naming::Abstract`, an abstract one
+    /// (6.7.7) — as its name and its derivations, outermost first. The
+    /// grammar nests inside out: a declarator is `*`s, then a name or a
+    /// parenthesized declarator, then `[size]`/`(params)` suffixes. The
+    /// suffixes bind tighter than the `*`s and the parenthesized part binds
+    /// tightest, so the derivations read: the inner declarator's, then the
+    /// suffixes left to right, then one `Ptr` per `*`.
+    fn parse_declarator(&mut self, naming: Naming) -> Result<(Option<String>, Vec<Derived>)> {
+        let mut ptrs = 0;
         while self.eat(TokenKind::Punct(Punct::Star)) {
-            ty = CType::Ptr(Box::new(ty));
+            ptrs += 1;
         }
-        ty
-    }
-
-    /// The array suffixes of a declarator (6.7.6.2), outermost first: `a[2][3]`
-    /// is an array of 2 arrays of 3. The sizes stay unfolded for sema. Only a
-    /// parameter's (`param`) outermost suffix may omit its size (`int a[]`):
-    /// that array is adjusted to a pointer (6.7.6.3p7), so it needs none.
-    fn parse_array_suffixes(&mut self, param: bool) -> Result<Vec<ArrayDim>> {
-        let mut dims = Vec::new();
+        let (name, mut derived) = if self.nested_declarator(naming) {
+            self.consume(1);
+            let inner = self.parse_declarator(naming)?;
+            self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+            inner
+        } else if naming != Naming::Abstract && matches!(self.peek()?.kind, TokenKind::Ident { .. })
+        {
+            (Some(self.parse_ident()?), Vec::new())
+        } else if naming == Naming::Required {
+            return Err(self.error("expected an identifier"));
+        } else {
+            (None, Vec::new())
+        };
         loop {
             let lo = self.cursor;
-            if !self.eat(TokenKind::Punct(Punct::LBracket)) {
-                return Ok(dims);
-            }
-            let size = if self.at(TokenKind::Punct(Punct::RBracket)) {
-                if !(param && dims.is_empty()) {
-                    // sized by an initializer, or an incomplete element type
-                    return Err(self.error("arrays of unknown size are not yet supported (TBD)"));
-                }
-                None
+            if self.eat(TokenKind::Punct(Punct::LBracket)) {
+                // the sizes stay unfolded for sema, which also decides where
+                // a size may be omitted
+                let size = if self.at(TokenKind::Punct(Punct::RBracket)) {
+                    None
+                } else {
+                    Some(self.parse_assign()?)
+                };
+                self.consume_expect(TokenKind::Punct(Punct::RBracket))?;
+                derived.push(Derived::Array(ArrayDim { size, span: self.spanned(lo) }));
+            } else if self.at(TokenKind::Punct(Punct::LParen)) {
+                let (params, varargs) = self.parse_params()?;
+                derived.push(Derived::Func { params, varargs, span: self.spanned(lo) });
             } else {
-                Some(self.parse_assign()?)
-            };
-            self.consume_expect(TokenKind::Punct(Punct::RBracket))?;
-            dims.push(ArrayDim { size, span: self.spanned(lo) });
+                break;
+            }
         }
+        derived.extend((0..ptrs).map(|_| Derived::Ptr));
+        Ok((name, derived))
+    }
+
+    /// Does a `(` here open a parenthesized declarator rather than a
+    /// function suffix? Where a name is required it must; elsewhere it does
+    /// iff what follows can only begin a declarator — a `*`, a nested `(` or
+    /// a `[`, or (where names are allowed) an identifier. Anything else, such
+    /// as a type specifier or `)`, is a parameter list: `int (int)`.
+    fn nested_declarator(&self, naming: Naming) -> bool {
+        if !self.at(TokenKind::Punct(Punct::LParen)) {
+            return false;
+        }
+        if naming == Naming::Required {
+            return true;
+        }
+        match self.peek2().map(|t| &t.kind) {
+            Some(TokenKind::Punct(Punct::Star | Punct::LParen | Punct::LBracket)) => true,
+            Some(TokenKind::Ident { .. }) => naming == Naming::Optional,
+            _ => false,
+        }
+    }
+
+    /// A type name (6.7.7) — specifiers and an abstract declarator, as in a
+    /// cast — returned as a base type and its derivations.
+    fn parse_type_name(&mut self) -> Result<(CType, Vec<Derived>)> {
+        let ty = self.parse_type_specifiers()?;
+        let (_, derived) = self.parse_declarator(Naming::Abstract)?;
+        Ok((ty, derived))
     }
 
     fn parse_ident(&mut self) -> Result<String> {
@@ -258,10 +301,9 @@ impl Parser {
         Ok(value)
     }
 
-    /// A parameter list: `()`, `(void)`, or comma-separated `type [ident]`
+    /// A parameter list: `()`, `(void)`, or comma-separated parameter
     /// declarations (the name is optional in a prototype; sema requires it in
-    /// a definition), each with optional array suffixes adjusted to a
-    /// pointer. Varargs `...` is TBD. Returns `(params, varargs)`.
+    /// a definition). Varargs `...` is TBD. Returns `(params, varargs)`.
     fn parse_params(&mut self) -> Result<(Vec<Param>, bool)> {
         self.consume_expect(TokenKind::Punct(Punct::LParen))?;
 
@@ -287,14 +329,8 @@ impl Parser {
             }
             let lo = self.cursor;
             let ty = self.parse_type_specifiers()?;
-            let ty = self.eat_ptr_stars(ty);
-            let name = if matches!(self.peek()?.kind, TokenKind::Ident { .. }) {
-                Some(self.parse_ident()?)
-            } else {
-                None
-            };
-            let dims = self.parse_array_suffixes(true)?;
-            params.push(Param { ty, dims, name, span: self.spanned(lo) });
+            let (name, derived) = self.parse_declarator(Naming::Optional)?;
+            params.push(Param { ty, derived, name, span: self.spanned(lo) });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
                 break;
             }
@@ -315,15 +351,19 @@ impl Parser {
         self.parse_stmt()
     }
 
-    /// `ty ident [= init] ;` — a single declarator, possibly an array, with an
-    /// optional initializer. Declarator lists (`int a, b;`) and local function
+    /// `ty declarator [= init] ;` — a single declarator with an optional
+    /// initializer. Declarator lists (`int a, b;`) and local function
     /// declarations are FE-16's widening and TBD here.
     fn parse_decl(&mut self) -> Result<Stmt> {
         let lo = self.cursor;
         let ty = self.parse_type_specifiers()?;
-        let ty = self.eat_ptr_stars(ty);
-        let name = self.parse_ident()?;
-        let dims = self.parse_array_suffixes(false)?;
+        let (name, derived) = self.parse_declarator(Naming::Required)?;
+        let name = name.expect("a required name was parsed");
+        if let Some(Derived::Func { .. }) = derived.first() {
+            return Err(self.spanned(lo).into_error(anyhow!(
+                "local function declarations are not yet supported (TBD)"
+            )));
+        }
         // an initializer is an assignment-expression (6.7.10) — `,` stays out
         let init = if self.eat(TokenKind::Punct(Punct::Eq)) {
             Some(self.parse_assign()?)
@@ -335,7 +375,7 @@ impl Parser {
         }
         self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
         Ok(Stmt {
-            kind: StmtKind::Decl { ty, dims, name, init },
+            kind: StmtKind::Decl { ty, derived, name, init },
             span: self.spanned(lo),
         })
     }
@@ -626,12 +666,11 @@ impl Parser {
         {
             let lo = self.cursor;
             self.consume(1);
-            let ty = self.parse_type_specifiers()?;
-            let ty = self.eat_ptr_stars(ty);
+            let (ty, derived) = self.parse_type_name()?;
             self.consume_expect(TokenKind::Punct(Punct::RParen))?;
             let expr = self.parse_cast_expr()?;
             return Ok(Expr {
-                kind: ExprKind::Cast { ty, expr: Box::new(expr) },
+                kind: ExprKind::Cast { ty, derived, expr: Box::new(expr) },
                 ty: None,
                 span: self.spanned(lo),
             });
@@ -886,6 +925,15 @@ fn is_type_kw(kw: &Kw) -> bool {
             | Kw::_BitInt
             | Kw::_Complex
     )
+}
+
+/// Whether a declarator names what it declares: always in a declaration,
+/// optionally in a parameter, never in a type name (6.7.7).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    Required,
+    Optional,
+    Abstract,
 }
 
 fn is_type_start(kind: &TokenKind) -> bool {

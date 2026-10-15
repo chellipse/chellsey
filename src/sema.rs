@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::anyhow;
 
 use crate::ast::{
-    ArrayDim, BinOp, CType, Expr, ExprKind, ExtDecl, ExtDeclKind, Param, Stmt, StmtKind,
+    ArrayDim, BinOp, CType, Derived, Expr, ExprKind, ExtDecl, ExtDeclKind, Param, Stmt, StmtKind,
     TranslationUnit, UnOp,
 };
 use crate::diagnostic::{Error, Span};
@@ -89,15 +89,22 @@ impl Sema {
     // ----- pass 1: signature collection ------------------------------------
 
     fn collect(&mut self, decl: &mut ExtDecl) -> Result<()> {
-        let (ret, ident, params, varargs, defined) = match &mut decl.kind {
-            ExtDeclKind::FuncDef { ret, ident, params, varargs, .. } => {
-                (ret, ident, params, *varargs, true)
+        let (ret, ret_derived, ident, params, varargs, defined) = match &mut decl.kind {
+            ExtDeclKind::FuncDef { ret, ret_derived, ident, params, varargs, .. } => {
+                (ret, ret_derived, ident, params, *varargs, true)
             }
-            ExtDeclKind::FuncDecl { ret, ident, params, varargs } => {
-                (ret, ident, params, *varargs, false)
+            ExtDeclKind::FuncDecl { ret, ret_derived, ident, params, varargs } => {
+                (ret, ret_derived, ident, params, *varargs, false)
             }
         };
 
+        self.complete_type(ret, ret_derived, false)?;
+        // a function returns neither an array nor a function (6.7.6.3p1)
+        if let CType::Array(..) = ret {
+            return Err(decl.span.clone().into_error(anyhow!(
+                "`{ident}` declared as a function returning an array"
+            )));
+        }
         // Current subset: `void`, the integer family, and pointers. Floats
         // are the next widening (TBD).
         if *ret != CType::Void && !supported_scalar(ret) {
@@ -111,7 +118,7 @@ impl Sema {
         // into a prototype scope as they complete.
         self.scopes.push(HashMap::new());
         for p in params.iter_mut() {
-            self.complete_type(&mut p.ty, &mut p.dims, true)?;
+            self.complete_type(&mut p.ty, &mut p.derived, true)?;
             if let Some(name) = &p.name {
                 let scope = self.scopes.last_mut().unwrap();
                 scope.insert(name.clone(), p.ty.clone());
@@ -195,68 +202,88 @@ impl Sema {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
-    /// Fold a declarator's array suffixes into its type (6.7.6.2): `ty` holds
-    /// their element type and becomes the complete type, the first suffix
-    /// outermost; `dims` is emptied. Each size must be a positive integer
+    /// Complete a declared type (6.7.6): apply `derived` to the base type
+    /// `ty`, innermost derivation first, leaving the declared type in `ty`
+    /// and emptying `derived`. Each array size must be a positive integer
     /// constant expression — a runtime size would make a VLA (TBD). In a
-    /// parameter (`param`), the outermost array adjusts to a pointer to its
-    /// element (6.7.6.3p7), so its size, if any, is checked but unused.
-    fn complete_type(&self, ty: &mut CType, dims: &mut Vec<ArrayDim>, param: bool) -> Result<()> {
-        // an element type must be complete (p1), even where the parameter
-        // adjustment would discard the array
-        if let (CType::Void, Some(dim)) = (&*ty, dims.first()) {
-            return Err(dim
-                .span
-                .clone()
-                .into_error(anyhow!("declaration of an array of `void`")));
-        }
-        let mut sizes = Vec::with_capacity(dims.len());
-        for dim in dims.iter_mut() {
-            let Some(size) = &mut dim.size else {
-                sizes.push((0, dim.span.clone())); // `[]`, adjusted away below
-                continue;
+    /// parameter (`param`), an outermost array adjusts to a pointer to its
+    /// element (6.7.6.3p7), so its size, if any, is checked but unused, and
+    /// may be omitted.
+    fn complete_type(&self, ty: &mut CType, derived: &mut Vec<Derived>, param: bool) -> Result<()> {
+        for (i, d) in derived.iter_mut().enumerate().rev() {
+            let adjust = param && i == 0;
+            let dim = match d {
+                Derived::Ptr => {
+                    *ty = CType::Ptr(Box::new(ty.clone()));
+                    continue;
+                }
+                // a function type anywhere but outermost in a function's own
+                // declarator: a function pointer, or a parameter adjusted to
+                // one (6.7.6.3p8)
+                Derived::Func { span, .. } => {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("function pointers are not yet supported (TBD)")));
+                }
+                Derived::Array(dim) => dim,
             };
-            self.check_expr(size)?;
-            let err = |msg: &str| size.span.clone().into_error(anyhow!("{msg}"));
-            let sty = size.ty.clone().expect("just annotated");
-            if !sty.is_integer() {
-                return Err(err(&format!("size of array has non-integer type `{sty}`")));
+            // an element type must be complete (p1), even where the
+            // parameter adjustment would discard the array
+            if *ty == CType::Void {
+                return Err(dim
+                    .span
+                    .clone()
+                    .into_error(anyhow!("declaration of an array of `void`")));
             }
-            let n = match const_eval_int(size)? {
-                Some(n) if sty.is_signed() && n < 0 => {
-                    return Err(err("size of array is negative"));
-                }
-                Some(0) => return Err(err("zero-length arrays are not yet supported (TBD)")),
-                // canonical, so an unsigned size reads back as `u64`
-                Some(n) => n as u64,
-                None => {
-                    return Err(err("array size is not an integer constant expression \
-                         (variable-length arrays are TBD)"));
-                }
-            };
-            sizes.push((n, dim.span.clone()));
-        }
-
-        let adjust = param && !sizes.is_empty();
-        for (n, span) in sizes[adjust as usize..].iter().rev() {
+            let n = self.array_size(dim, adjust)?;
+            if adjust {
+                *ty = CType::Ptr(Box::new(ty.clone()));
+                continue;
+            }
             // an object's size must fit `ptrdiff_t` (`size_t` arithmetic on
             // it would otherwise wrap)
-            let fits = usize::try_from(*n)
+            let fits = usize::try_from(n)
                 .ok()
                 .and_then(|n| ty.size().checked_mul(n))
                 .is_some_and(|s| s <= isize::MAX as usize);
             if !fits {
-                return Err(span
+                return Err(dim
+                    .span
                     .clone()
                     .into_error(anyhow!("size of array is too large")));
             }
-            *ty = CType::Array(Box::new(ty.clone()), *n as usize);
+            *ty = CType::Array(Box::new(ty.clone()), n as usize);
         }
-        if adjust {
-            *ty = CType::Ptr(Box::new(ty.clone()));
-        }
-        dims.clear();
+        derived.clear();
         Ok(())
+    }
+
+    /// Check and fold one array suffix's size. Only a suffix the parameter
+    /// adjustment discards (`unused`) may omit it — elsewhere a `[]` would
+    /// need an initializer or a later declaration to complete it (TBD).
+    fn array_size(&self, dim: &mut ArrayDim, unused: bool) -> Result<u64> {
+        let Some(size) = &mut dim.size else {
+            if unused {
+                return Ok(0);
+            }
+            return Err(dim.span.clone().into_error(anyhow!(
+                "arrays of unknown size are not yet supported (TBD)"
+            )));
+        };
+        self.check_expr(size)?;
+        let err = |msg: &str| size.span.clone().into_error(anyhow!("{msg}"));
+        let sty = size.ty.clone().expect("just annotated");
+        if !sty.is_integer() {
+            return Err(err(&format!("size of array has non-integer type `{sty}`")));
+        }
+        match const_eval_int(size)? {
+            Some(n) if sty.is_signed() && n < 0 => Err(err("size of array is negative")),
+            Some(0) => Err(err("zero-length arrays are not yet supported (TBD)")),
+            // canonical, so an unsigned size reads back as `u64`
+            Some(n) => Ok(n as u64),
+            None => Err(err("array size is not an integer constant expression \
+                 (variable-length arrays are TBD)")),
+        }
     }
 
     /// Gather every label in a function body (labels have function scope, not
@@ -312,10 +339,10 @@ impl Sema {
                 self.scopes.pop();
                 Ok(())
             }
-            StmtKind::Decl { ty, dims, name, init } => {
+            StmtKind::Decl { ty, derived, name, init } => {
                 // The declarator completes before the name enters scope
                 // (6.2.1p7), so its array sizes can't refer to it.
-                self.complete_type(ty, dims, false)?;
+                self.complete_type(ty, derived, false)?;
                 // an object needs a complete type (6.7p7); `void` never is
                 if *ty == CType::Void {
                     return Err(stmt
@@ -777,12 +804,15 @@ impl Sema {
                     }
                 }
             }
-            // a cast to `void` discards its operand's value, if any (6.3.2.2)
-            ExprKind::Cast { ty: CType::Void, expr: inner } => {
-                self.check_maybe_void(inner)?;
-                CType::Void
-            }
-            ExprKind::Cast { ty, expr: inner } => {
+            ExprKind::Cast { ty, derived, expr: inner } => {
+                self.complete_type(ty, derived, false)?;
+                // a cast to `void` discards its operand's value, if any
+                // (6.3.2.2)
+                if *ty == CType::Void {
+                    self.check_maybe_void(inner)?;
+                    expr.ty = Some(CType::Void);
+                    return Ok(());
+                }
                 self.check_expr(inner)?;
                 // 6.5.4 allows `void` or scalar targets from a scalar operand
                 // (every operand is, after decay). Between integers and
@@ -790,6 +820,9 @@ impl Sema {
                 // canonical 64-bit form already is the converted value
                 // (6.3.2.3p5/p6, as GCC maps them); a narrower integer
                 // target keeps the pointer's low bits.
+                if let CType::Array(..) = ty {
+                    return Err(span.into_error(anyhow!("cast specifies array type `{ty}`")));
+                }
                 if !supported_scalar(ty) {
                     return Err(
                         span.into_error(anyhow!("cast to `{ty}` is not yet supported (TBD)"))
@@ -968,7 +1001,7 @@ fn is_npc(e: &Expr) -> bool {
         e.ty.as_ref().is_some_and(CType::is_integer) && matches!(const_eval_int(e), Ok(Some(0)))
     };
     match &e.kind {
-        ExprKind::Cast { ty, expr } if is_void_ptr(ty) => zero(expr),
+        ExprKind::Cast { ty, expr, .. } if is_void_ptr(ty) => zero(expr),
         _ => zero(e),
     }
 }

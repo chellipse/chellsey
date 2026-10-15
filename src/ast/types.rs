@@ -197,35 +197,58 @@ pub struct ExtDecl {
 
 /// One formal parameter of a function declarator. The name is optional in a
 /// prototype (`int f(int);`); sema requires it in a definition. `ty` and
-/// `dims` are a declarator's type as `StmtKind::Decl` holds them.
+/// `derived` are a declared type as `StmtKind::Decl` holds them.
 pub struct Param {
     pub ty: CType,
-    pub dims: Vec<ArrayDim>,
+    pub derived: Vec<Derived>,
     pub name: Option<String>,
     pub span: Span,
 }
 
-/// One array suffix `[size]` of a declarator (6.7.6.2), outermost first. The
-/// size is an expression until sema folds it: whether it is an integer
-/// constant expression, and its value, need sema's types. `None` is the `[]`
-/// that only a parameter's outermost suffix may have.
+/// One derivation a declarator applies to its base type (6.7.6), listed
+/// outermost first — the order the type reads aloud: `int *a[3]` is
+/// `[Array(3), Ptr]` ("array of 3 pointers to int"), `int (*p)[3]` is
+/// `[Ptr, Array(3)]` ("pointer to array of 3 int"). Wherever one is parsed,
+/// the base type sits beside it and sema completes the pair into one
+/// `CType`: array sizes need sema's types to fold.
+pub enum Derived {
+    Ptr,
+    Array(ArrayDim),
+    // a function declarator's parameter list `(params)`
+    Func { params: Vec<Param>, varargs: bool, span: Span },
+}
+
+/// One array suffix `[size]` of a declarator (6.7.6.2). The size is an
+/// expression until sema folds it: whether it is an integer constant
+/// expression, and its value, need sema's types. `None` is the `[]` that only
+/// a parameter's outermost derivation may have.
 pub struct ArrayDim {
     pub size: Option<Expr>,
     pub span: Span,
 }
 
+/// A function's return type is held as a declared type is: `ret` is the base
+/// type plus `ret_derived` until sema completes it (`int (*f(void))[3]`
+/// returns a pointer to an array).
 #[derive(Debug)]
 pub enum ExtDeclKind {
     /// `ret ident(params) { body }`
     FuncDef {
         ret: CType,
+        ret_derived: Vec<Derived>,
         ident: String,
         params: Vec<Param>,
         varargs: bool,
         body: Stmt,
     },
     /// `ret ident(params);`
-    FuncDecl { ret: CType, ident: String, params: Vec<Param>, varargs: bool },
+    FuncDecl {
+        ret: CType,
+        ret_derived: Vec<Derived>,
+        ident: String,
+        params: Vec<Param>,
+        varargs: bool,
+    },
 }
 
 pub struct Stmt {
@@ -293,12 +316,12 @@ pub enum StmtKind {
     },
     // `ty name [= init];` — one declarator per declaration in this subset
     // (FE-16's declarator lists widen this to a `Vec` later). The parser
-    // leaves any array suffixes unfolded in `dims`, with `ty` their element
-    // type; sema folds them into `ty`, the complete declared type from then
-    // on, and empties `dims`.
+    // leaves `ty` the specifiers' base type and the declarator's derivations
+    // in `derived`; sema completes them into `ty`, the declared type from
+    // then on, and empties `derived`.
     Decl {
         ty: CType,
-        dims: Vec<ArrayDim>,
+        derived: Vec<Derived>,
         name: String,
         init: Option<Expr>,
     },
@@ -383,9 +406,11 @@ pub enum ExprKind {
         args: Vec<Expr>,
     },
     // `(ty) expr` — an explicit conversion (6.5.4); lowering feeds it through
-    // the same conversion engine as the implicit ones.
+    // the same conversion engine as the implicit ones. The type name is held
+    // as a declared type is (`ty` + `derived`, completed by sema).
     Cast {
         ty: CType,
+        derived: Vec<Derived>,
         expr: Box<Expr>,
     },
     // an implicit conversion (6.3) of `expr` to this node's `Expr.ty`. Never
@@ -485,9 +510,23 @@ impl fmt::Debug for Param {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Param")
             .field("ty", &self.ty)
-            .field("dims", &self.dims)
+            .field("derived", &self.derived)
             .field("name", &self.name)
             .finish()
+    }
+}
+
+impl fmt::Debug for Derived {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Derived::Ptr => f.write_str("Ptr"),
+            Derived::Array(dim) => f.debug_tuple("Array").field(dim).finish(),
+            Derived::Func { params, varargs, .. } => f
+                .debug_struct("Func")
+                .field("params", params)
+                .field("varargs", varargs)
+                .finish(),
+        }
     }
 }
 
