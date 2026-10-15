@@ -210,6 +210,12 @@ impl Sema {
     /// element (6.7.6.3p7), so its size, if any, is checked but unused, and
     /// may be omitted.
     fn complete_type(&self, ty: &mut CType, derived: &mut Vec<Derived>, param: bool) -> Result<()> {
+        // which derivations are arrays, to tell an omitted size apart from
+        // an array of incomplete arrays
+        let arrays: Vec<bool> = derived
+            .iter()
+            .map(|d| matches!(d, Derived::Array(_)))
+            .collect();
         for (i, d) in derived.iter_mut().enumerate().rev() {
             let adjust = param && i == 0;
             let dim = match d {
@@ -235,6 +241,13 @@ impl Sema {
                     .clone()
                     .into_error(anyhow!("declaration of an array of `void`")));
             }
+            // likewise a `[]` array as the element of another array
+            if dim.size.is_none() && i > 0 && arrays[i - 1] {
+                return Err(dim
+                    .span
+                    .clone()
+                    .into_error(anyhow!("array type has incomplete element type")));
+            }
             let n = self.array_size(dim, adjust)?;
             if adjust {
                 *ty = CType::Ptr(Box::new(ty.clone()));
@@ -259,8 +272,9 @@ impl Sema {
     }
 
     /// Check and fold one array suffix's size. Only a suffix the parameter
-    /// adjustment discards (`unused`) may omit it — elsewhere a `[]` would
-    /// need an initializer or a later declaration to complete it (TBD).
+    /// adjustment discards (`unused`) may omit it — elsewhere a `[]` is an
+    /// incomplete array type, which needs an initializer or a later
+    /// declaration to complete it (TBD).
     fn array_size(&self, dim: &mut ArrayDim, unused: bool) -> Result<u64> {
         let Some(size) = &mut dim.size else {
             if unused {
@@ -340,6 +354,15 @@ impl Sema {
                 Ok(())
             }
             StmtKind::Decl { ty, derived, name, init } => {
+                // `T a[]` is an incomplete type; only an initializer could
+                // complete it (6.7.10p22) — without one there's no object
+                if let (Some(Derived::Array(ArrayDim { size: None, span })), None) =
+                    (derived.first(), &init)
+                {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("array size missing in `{name}`")));
+                }
                 // The declarator completes before the name enters scope
                 // (6.2.1p7), so its array sizes can't refer to it.
                 self.complete_type(ty, derived, false)?;
@@ -805,6 +828,9 @@ impl Sema {
                 }
             }
             ExprKind::Cast { ty, derived, expr: inner } => {
+                if let Some(Derived::Func { .. }) = derived.first() {
+                    return Err(span.into_error(anyhow!("cast specifies function type")));
+                }
                 self.complete_type(ty, derived, false)?;
                 // a cast to `void` discards its operand's value, if any
                 // (6.3.2.2)

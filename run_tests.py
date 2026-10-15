@@ -45,6 +45,9 @@ REASONS = {
     3: f"{CRATE_NAME} rejected it",
     4: f"linking {CRATE_NAME} object failed",
     5: "behaviour differs from gcc",
+    6: "a diagnostic case failed",
+    7: "the test has undefined behavior (sanitizer report)",
+    8: "-O0 and -O2 references disagree (UB or unstable)",
 }
 
 # Enter the dev shell once for the whole suite; run.py then inherits REFCC and

@@ -1,10 +1,12 @@
 // ME-8 batch 2: element-scaled pointer arithmetic and subscripts. Every
 // observable value is an offset between pointers sharing a base, so the
-// result is layout-independent. Returns 70.
+// result is layout-independent; the int pointers all point into one 4-element
+// array, the only range arithmetic may cover (6.5.6p8). Returns 70.
 
 int main(void) {
-    int x = 5;
-    int *p = &x;
+    int xs[4];
+    xs[0] = 5;
+    int *p = xs;
 
     // byte scaling, observed through exact ptr->int casts: +1 element
     // moves 4 bytes for int*, 1 for char*, 8 for long* and int**
@@ -37,7 +39,7 @@ int main(void) {
     // subscripting is *(p + i): reads, writes, i[p], &p[i]
     if (p[0] != 5) return 9;
     p[0] = 11;
-    if (x != 11) return 10;
+    if (xs[0] != 11) return 10;
     if (0[p] != 11) return 11;
     if (&p[3] - p != 3) return 12;
     if (&3[p] != p + 3) return 13;
@@ -60,5 +62,5 @@ int main(void) {
 
     // the moved-and-restored pointer still reaches the object
     *r = 70;
-    return x;
+    return xs[0];
 }
