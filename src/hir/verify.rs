@@ -253,8 +253,15 @@ impl Checker<'_> {
             return Err(format!("scalar access to aggregate local {local}"));
         }
         match kind {
-            InstKind::IBin { dst, ty, lhs, rhs, .. } => {
-                self.check_int_operands(&[lhs, rhs], *ty, "ibin operand")?;
+            InstKind::IBin { dst, op, ty, lhs, rhs, .. } => {
+                // A shift count keeps its own promoted type (N3220 6.5.8p3),
+                // so it may be wider than the value being shifted.
+                if matches!(op, IBinOp::Shl | IBinOp::AShr | IBinOp::LShr) {
+                    self.check_int_operands(&[lhs], *ty, "ibin operand")?;
+                    self.check_value_shape(rhs, Type::I64, "shift count")?;
+                } else {
+                    self.check_int_operands(&[lhs, rhs], *ty, "ibin operand")?;
+                }
                 self.define(*dst, ValShape::of_type(*ty)?)
             }
             InstKind::ICmp { dst, ty, lhs, rhs, .. } => {
