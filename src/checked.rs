@@ -1,98 +1,50 @@
 //! Checked-program stage boundary between semantic analysis and HIR generation.
 //!
-//! Only sema constructs a `Program`, and HIR generation accepts nothing else:
-//! every name is a typed id, every object type is complete, value categories
-//! (`Place`, `ValExpr`, `VoidExpr`) are distinct types with explicit reads and
-//! array decay (N3220 6.3.2.1), every operator and conversion is resolved, and
-//! every required constant expression (`case` labels, array bounds) is folded.
+//! Enforced by the Rust type system (unrepresentable):
+//! - Namespace separation of `DeclId`, `ObjId`, `FuncId`, `LabelId`, `LoopId`,
+//!   and `SwitchId`.
+//! - `PlaceKind::Local(ObjId)` cannot name a function or prototype-only
+//!   parameter (only storage-bearing objects receive an `ObjId`).
+//! - `StmtKind::Continue(LoopId)` cannot target a `switch`; `BreakTarget` can
+//!   target only a loop or switch.
+//! - `ScalarTy` and `ScalarCType` exclude `void`, arrays, and functions;
+//!   `ObjectTy` excludes `void`, functions, and incomplete arrays.
+//! - `CheckedFuncTy` parameters are scalars and its return type is `void`
+//!   (`None`) or a scalar (`Some`).
+//! - Value categories (`Place`, `ValExpr`, `VoidExpr`) are distinct types with
+//!   explicit reads (`Load`), address-taking (`AddrOf`), and array decay
+//!   (`ArrayDecay`, N3220 6.3.2.1).
+//! - Checked node structs keep private fields readable through getters and
+//!   constructible only through `pub(crate)` constructors.
+//!
+//! Enforced by node constructors (runtime assertions at construction):
+//! - `Place::deref` requires a pointer operand.
+//! - `ValExpr::int_un` requires an integer operand and derives its type from it.
+//! - `ValExpr::int_bin` and `ValExpr::int_update` require integer operands,
+//!   matching operand types for non-shifts, and operator signedness matching
+//!   the computation type.
+//! - `ValExpr::cmp` requires matching operand types and predicate signedness
+//!   matching the operand signedness.
+//! - `ValExpr::ptr_step`, `ValExpr::ptr_update`, and `ValExpr::ptr_diff`
+//!   require pointer/integer operands and positive element stride.
+//! - `ValExpr::cond` requires both arms to share one `ScalarTy`.
+//! - `LocalDecl::scalar` requires any initializer to match the local's type.
+//! - `Stmt::switch` requires an integer controlling expression.
+//!
+//! Enforced by sema construction discipline:
+//! - Only `sema` calls the `pub(crate)` constructors.
+//! - Referenced `ObjId`, `FuncId`, `LabelId`, `LoopId`, and `SwitchId` values
+//!   refer to declarations, labels, or enclosing statements in scope.
+//! - `Load`, `Assign`, `Update`, and `ArrayDecay` place types match the storage
+//!   or pointed-to object type; `Call` arguments and return form match the
+//!   callee's `CheckedFuncTy`; `Return` matches the enclosing function's return
+//!   type; `case`/`default` labels sit inside a `Switch` with distinct values.
 
-use crate::ast::{CType, Conv, FuncTy, IntTy, Layout};
+use crate::ast::{CType, Conv, FuncTy, IntTy, Layout, PTRDIFF};
 use crate::diagnostic::Span;
-use crate::types::{DeclId, FuncId, IBinOp, IPred, IdTable, LabelId, Type};
-
-/// A function entity with linkage (N3220 6.2.2p5, 6.2.7p4), indexed by `FuncId`.
-/// Compatible redeclarations across the translation unit denote one entity
-/// whose `ty` is the composite of the declarations seen so far.
-#[derive(Debug)]
-pub struct FuncSig {
-    pub decl: DeclId,
-    pub name: String,
-    pub ty: FuncTy,
-    pub defined: bool,
-    pub span: Span,
-}
-
-/// Category of an ordinary-namespace declaration (N3220 6.2.3). Separating
-/// storage-bearing objects from functions and prototype-only parameters
-/// prevents non-storage symbols from being treated as local slots.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeclKind {
-    Func(FuncId),
-    Param { func: FuncId, index: usize, ty: CType },
-    ProtoParam { ty: CType },
-    Local { func: FuncId, ty: CType },
-}
-
-/// One ordinary-namespace declaration (N3220 6.2.3), indexed by `DeclId`.
-/// Function types live exclusively in `FuncSig` so composite updates have one
-/// owner.
-#[derive(Debug)]
-pub struct DeclInfo {
-    pub name: Option<String>,
-    pub kind: DeclKind,
-    pub span: Span,
-}
-
-impl DeclInfo {
-    /// Declared type of a storage-bearing object (`Param` or `Local`), or
-    /// `None` for non-storage symbols (functions and prototype-only parameters).
-    pub fn object_ty(&self) -> Option<&CType> {
-        match &self.kind {
-            DeclKind::Param { ty, .. } | DeclKind::Local { ty, .. } => Some(ty),
-            DeclKind::Func(_) | DeclKind::ProtoParam { .. } => None,
-        }
-    }
-}
-
-/// A function-scoped `goto` label (N3220 6.2.1p3, 6.2.3), indexed by
-/// `LabelId`. Only defined labels enter this table.
-#[derive(Debug)]
-pub struct LabelInfo {
-    pub name: String,
-    pub func: FuncId,
-    pub span: Span,
-}
-
-/// Resolved symbol tables owned by a checked `Program`: ordinary declarations,
-/// function entities, and labels indexed by namespace-typed ids.
-#[derive(Debug, Default)]
-pub struct ProgramInfo {
-    pub decls: IdTable<DeclId, DeclInfo>,
-    pub funcs: IdTable<FuncId, FuncSig>,
-    pub labels: IdTable<LabelId, LabelInfo>,
-}
-
-impl ProgramInfo {
-    pub(crate) fn insert_func(
-        &mut self,
-        name: String,
-        ty: FuncTy,
-        defined: bool,
-        span: Span,
-    ) -> (DeclId, FuncId) {
-        let func_id = self.funcs.next_id();
-        let decl_id = self.decls.push(DeclInfo {
-            name: Some(name.clone()),
-            kind: DeclKind::Func(func_id),
-            span: span.clone(),
-        });
-        let pushed = self
-            .funcs
-            .push(FuncSig { decl: decl_id, name, ty, defined, span });
-        debug_assert_eq!(pushed, func_id);
-        (decl_id, func_id)
-    }
-}
+use crate::types::{
+    DeclId, FuncId, IBinOp, IPred, IdTable, LabelId, LoopId, ObjId, SwitchId, Type,
+};
 
 /// A scalar value type that can flow through a checked expression
 /// (N3220 6.2.5p21). `void`, arrays, and functions are unrepresentable here.
@@ -103,14 +55,6 @@ pub enum ScalarTy {
 }
 
 impl ScalarTy {
-    pub fn from_ctype(ty: &CType) -> Option<Self> {
-        match ty {
-            CType::Int(i) => Some(Self::Int(*i)),
-            CType::Ptr(_) => Some(Self::Ptr),
-            _ => None,
-        }
-    }
-
     pub fn int(self) -> Option<IntTy> {
         match self {
             Self::Int(i) => Some(i),
@@ -135,6 +79,14 @@ impl ScalarTy {
         }
     }
 
+    /// Canonical 64-bit reduction for arithmetic computed at this scalar type.
+    pub fn wrap(self) -> Conv {
+        match self {
+            Self::Int(i) => i.wrap(),
+            Self::Ptr => Conv::Keep,
+        }
+    }
+
     /// Value conversion between any two scalars (N3220 6.3.1.2, 6.3.1.3, 6.3.2.3).
     pub fn conversion(self, to: Self) -> Conv {
         let from = match self {
@@ -150,28 +102,430 @@ impl ScalarTy {
     }
 }
 
+/// A validated C scalar type (N3220 6.2.5p21) retaining pointer pointee types
+/// for C compatibility and composite-type rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScalarCType {
+    Int(IntTy),
+    Ptr(Box<CType>),
+}
+
+impl ScalarCType {
+    pub fn scalar_ty(&self) -> ScalarTy {
+        match self {
+            Self::Int(i) => ScalarTy::Int(*i),
+            Self::Ptr(_) => ScalarTy::Ptr,
+        }
+    }
+
+    pub fn is_void_ptr(&self) -> bool {
+        matches!(self, Self::Ptr(inner) if **inner == CType::Void)
+    }
+
+    pub fn to_ctype(&self) -> CType {
+        match self {
+            Self::Int(i) => CType::Int(*i),
+            Self::Ptr(inner) => CType::Ptr(inner.clone()),
+        }
+    }
+
+    pub fn into_ctype(self) -> CType {
+        match self {
+            Self::Int(i) => CType::Int(i),
+            Self::Ptr(inner) => CType::Ptr(inner),
+        }
+    }
+
+    pub fn composite(&self, other: &Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) if a == b => Some(Self::Int(*a)),
+            (Self::Ptr(a), Self::Ptr(b)) => Some(Self::Ptr(Box::new(a.composite(b)?))),
+            _ => None,
+        }
+    }
+}
+
+/// A validated complete object type (N3220 6.2.5): either a supported scalar
+/// or a known-bound array carrying its pre-validated layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectTy {
+    Scalar(ScalarCType),
+    Array { elem: Box<CType>, len: u64, layout: Layout },
+}
+
+impl ObjectTy {
+    pub fn to_ctype(&self) -> CType {
+        match self {
+            Self::Scalar(s) => s.to_ctype(),
+            Self::Array { elem, len, .. } => CType::Array(elem.clone(), Some(*len)),
+        }
+    }
+}
+
+/// A validated function signature with adjusted scalar parameter types
+/// (N3220 6.7.6.3p7) and optional scalar return type (`None` for `void`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedFuncTy {
+    ret: Option<ScalarCType>,
+    params: Vec<ScalarCType>,
+    varargs: bool,
+}
+
+impl CheckedFuncTy {
+    pub(crate) fn new(ret: Option<ScalarCType>, params: Vec<ScalarCType>, varargs: bool) -> Self {
+        Self { ret, params, varargs }
+    }
+
+    pub fn ret(&self) -> Option<&ScalarCType> {
+        self.ret.as_ref()
+    }
+
+    pub fn params(&self) -> &[ScalarCType] {
+        &self.params
+    }
+
+    pub fn varargs(&self) -> bool {
+        self.varargs
+    }
+
+    pub fn composite(&self, other: &Self) -> Option<Self> {
+        if self.varargs != other.varargs || self.params.len() != other.params.len() {
+            return None;
+        }
+        let ret = match (&self.ret, &other.ret) {
+            (None, None) => None,
+            (Some(a), Some(b)) => Some(a.composite(b)?),
+            _ => return None,
+        };
+        let params = self
+            .params
+            .iter()
+            .zip(&other.params)
+            .map(|(a, b)| a.composite(b))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { ret, params, varargs: self.varargs })
+    }
+
+    pub fn to_func_ty(&self) -> FuncTy {
+        FuncTy {
+            ret: self.ret.as_ref().map_or(CType::Void, ScalarCType::to_ctype),
+            params: self.params.iter().map(ScalarCType::to_ctype).collect(),
+            varargs: self.varargs,
+        }
+    }
+}
+
+/// A function entity with linkage (N3220 6.2.2p5, 6.2.7p4), indexed by `FuncId`.
+/// Compatible redeclarations across the translation unit denote one entity
+/// whose `ty` is the composite of the declarations seen so far.
+#[derive(Debug)]
+pub struct FuncSig {
+    decl: DeclId,
+    name: String,
+    ty: CheckedFuncTy,
+    defined: bool,
+    span: Span,
+}
+
+impl FuncSig {
+    pub fn decl(&self) -> DeclId {
+        self.decl
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn ty(&self) -> &CheckedFuncTy {
+        &self.ty
+    }
+
+    pub fn defined(&self) -> bool {
+        self.defined
+    }
+
+    pub fn span(&self) -> &Span {
+        &self.span
+    }
+
+    pub(crate) fn set_ty(&mut self, ty: CheckedFuncTy) {
+        self.ty = ty;
+    }
+
+    pub(crate) fn mark_defined(&mut self) {
+        self.defined = true;
+    }
+}
+
+/// Category of an ordinary-namespace declaration (N3220 6.2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeclKind {
+    Func(FuncId),
+    Obj(ObjId),
+    ProtoParam { ty: ScalarCType },
+}
+
+/// One ordinary-namespace declaration (N3220 6.2.3), indexed by `DeclId`.
+#[derive(Debug)]
+pub struct DeclInfo {
+    name: Option<String>,
+    kind: DeclKind,
+    span: Span,
+}
+
+impl DeclInfo {
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub fn kind(&self) -> &DeclKind {
+        &self.kind
+    }
+
+    pub fn span(&self) -> &Span {
+        &self.span
+    }
+}
+
+/// Storage category of a checked object (defined parameter or local variable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjKind {
+    Param { func: FuncId, index: usize },
+    Local { func: FuncId },
+}
+
+/// One storage-bearing object, indexed by `ObjId`.
+#[derive(Debug)]
+pub struct ObjInfo {
+    decl: DeclId,
+    name: Option<String>,
+    kind: ObjKind,
+    ty: ObjectTy,
+    span: Span,
+}
+
+impl ObjInfo {
+    pub fn decl(&self) -> DeclId {
+        self.decl
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub fn kind(&self) -> ObjKind {
+        self.kind
+    }
+
+    pub fn ty(&self) -> &ObjectTy {
+        &self.ty
+    }
+
+    pub fn span(&self) -> &Span {
+        &self.span
+    }
+}
+
+/// A function-scoped `goto` label (N3220 6.2.1p3, 6.2.3), indexed by `LabelId`.
+#[derive(Debug)]
+pub struct LabelInfo {
+    name: String,
+    func: FuncId,
+    span: Span,
+}
+
+impl LabelInfo {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn func(&self) -> FuncId {
+        self.func
+    }
+
+    pub fn span(&self) -> &Span {
+        &self.span
+    }
+}
+
+/// Resolved symbol tables owned by a checked `Program`.
+#[derive(Debug, Default)]
+pub struct ProgramInfo {
+    decls: IdTable<DeclId, DeclInfo>,
+    objs: IdTable<ObjId, ObjInfo>,
+    funcs: IdTable<FuncId, FuncSig>,
+    labels: IdTable<LabelId, LabelInfo>,
+}
+
+impl ProgramInfo {
+    pub fn decls(&self) -> &IdTable<DeclId, DeclInfo> {
+        &self.decls
+    }
+
+    pub fn objs(&self) -> &IdTable<ObjId, ObjInfo> {
+        &self.objs
+    }
+
+    pub fn funcs(&self) -> &IdTable<FuncId, FuncSig> {
+        &self.funcs
+    }
+
+    pub fn labels(&self) -> &IdTable<LabelId, LabelInfo> {
+        &self.labels
+    }
+
+    pub(crate) fn insert_func(
+        &mut self,
+        name: String,
+        ty: CheckedFuncTy,
+        defined: bool,
+        span: Span,
+    ) -> (DeclId, FuncId) {
+        let func_id = self.funcs.next_id();
+        let decl_id = self.decls.push(DeclInfo {
+            name: Some(name.clone()),
+            kind: DeclKind::Func(func_id),
+            span: span.clone(),
+        });
+        let pushed = self
+            .funcs
+            .push(FuncSig { decl: decl_id, name, ty, defined, span });
+        debug_assert_eq!(pushed, func_id);
+        (decl_id, func_id)
+    }
+
+    pub(crate) fn func_mut(&mut self, id: FuncId) -> &mut FuncSig {
+        &mut self.funcs[id]
+    }
+
+    pub(crate) fn insert_proto_param(
+        &mut self,
+        name: Option<String>,
+        ty: ScalarCType,
+        span: Span,
+    ) -> DeclId {
+        self.decls
+            .push(DeclInfo { name, kind: DeclKind::ProtoParam { ty }, span })
+    }
+
+    /// Promote a prototype parameter declaration into a storage-bearing
+    /// function-definition parameter (N3220 6.2.1p4, 6.9.2p6).
+    pub(crate) fn promote_param(&mut self, decl: DeclId, func: FuncId, index: usize) -> ObjId {
+        let info = &mut self.decls[decl];
+        let DeclKind::ProtoParam { ty } = &info.kind else {
+            panic!("promote_param requires a prototype parameter declaration");
+        };
+        let obj = self.objs.push(ObjInfo {
+            decl,
+            name: info.name.clone(),
+            kind: ObjKind::Param { func, index },
+            ty: ObjectTy::Scalar(ty.clone()),
+            span: info.span.clone(),
+        });
+        info.kind = DeclKind::Obj(obj);
+        obj
+    }
+
+    pub(crate) fn insert_local(
+        &mut self,
+        func: FuncId,
+        name: String,
+        ty: ObjectTy,
+        span: Span,
+    ) -> ObjId {
+        let obj = self.objs.next_id();
+        let decl = self.decls.push(DeclInfo {
+            name: Some(name.clone()),
+            kind: DeclKind::Obj(obj),
+            span: span.clone(),
+        });
+        let pushed = self.objs.push(ObjInfo {
+            decl,
+            name: Some(name),
+            kind: ObjKind::Local { func },
+            ty,
+            span,
+        });
+        debug_assert_eq!(pushed, obj);
+        obj
+    }
+
+    pub(crate) fn insert_label(&mut self, name: String, func: FuncId, span: Span) -> LabelId {
+        self.labels.push(LabelInfo { name, func, span })
+    }
+}
+
 /// Output of semantic analysis and sole input to HIR generation.
 #[derive(Debug)]
 pub struct Program {
-    pub info: ProgramInfo,
-    pub funcs: Vec<Function>,
+    info: ProgramInfo,
+    funcs: Vec<Function>,
 }
 
-/// One defined function body with resolved return type and parameters.
+impl Program {
+    pub(crate) fn new(info: ProgramInfo, funcs: Vec<Function>) -> Self {
+        Self { info, funcs }
+    }
+
+    pub fn info(&self) -> &ProgramInfo {
+        &self.info
+    }
+
+    pub fn funcs(&self) -> &[Function] {
+        &self.funcs
+    }
+}
+
+/// One defined function body with resolved parameter storage.
 #[derive(Debug)]
 pub struct Function {
-    pub id: FuncId,
-    pub ret: Option<ScalarTy>,
-    pub params: Vec<Param>,
-    pub body: Vec<Stmt>,
-    pub body_span: Span,
+    id: FuncId,
+    params: Vec<Param>,
+    body: Vec<Stmt>,
+    body_span: Span,
+}
+
+impl Function {
+    pub(crate) fn new(id: FuncId, params: Vec<Param>, body: Vec<Stmt>, body_span: Span) -> Self {
+        Self { id, params, body, body_span }
+    }
+
+    pub fn id(&self) -> FuncId {
+        self.id
+    }
+
+    pub fn params(&self) -> &[Param] {
+        &self.params
+    }
+
+    pub fn body(&self) -> &[Stmt] {
+        &self.body
+    }
+
+    pub fn body_span(&self) -> &Span {
+        &self.body_span
+    }
 }
 
 /// One defined function parameter after parameter adjustment (N3220 6.7.6.3p7).
 #[derive(Debug)]
 pub struct Param {
-    pub decl: DeclId,
-    pub ty: ScalarTy,
+    obj: ObjId,
+    ty: ScalarTy,
+}
+
+impl Param {
+    pub(crate) fn new(obj: ObjId, ty: ScalarTy) -> Self {
+        Self { obj, ty }
+    }
+
+    pub fn obj(&self) -> ObjId {
+        self.obj
+    }
+
+    pub fn ty(&self) -> ScalarTy {
+        self.ty
+    }
 }
 
 /// Storage shape of a checked local declaration (N3220 6.2.5): scalar with
@@ -184,9 +538,41 @@ pub enum LocalKind {
 
 #[derive(Debug)]
 pub struct LocalDecl {
-    pub decl: DeclId,
-    pub kind: LocalKind,
-    pub span: Span,
+    obj: ObjId,
+    kind: LocalKind,
+    span: Span,
+}
+
+impl LocalDecl {
+    pub(crate) fn scalar(obj: ObjId, ty: ScalarTy, init: Option<ValExpr>, span: Span) -> Self {
+        if let Some(ref expr) = init {
+            assert_eq!(expr.ty(), ty, "local initializer must match scalar type");
+        }
+        Self { obj, kind: LocalKind::Scalar { ty, init }, span }
+    }
+
+    pub(crate) fn array(obj: ObjId, layout: Layout, span: Span) -> Self {
+        Self { obj, kind: LocalKind::Array(layout), span }
+    }
+
+    pub fn obj(&self) -> ObjId {
+        self.obj
+    }
+
+    pub fn kind(&self) -> &LocalKind {
+        &self.kind
+    }
+
+    pub fn span(&self) -> &Span {
+        &self.span
+    }
+}
+
+/// Resolved enclosing target of a `break` statement (N3220 6.8.6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BreakTarget {
+    Loop(LoopId),
+    Switch(SwitchId),
 }
 
 /// The init clause of a `for` statement (N3220 6.8.5.3).
@@ -197,7 +583,7 @@ pub enum ForInit {
 }
 
 /// A resolved statement label: named `goto` target, folded `case` value
-/// converted to the switch's promoted type (6.8.4.2p5), or `default`.
+/// converted to the switch's promoted type (N3220 6.8.4.2p5), or `default`.
 #[derive(Debug)]
 pub enum LabelKind {
     Named(LabelId),
@@ -207,8 +593,97 @@ pub enum LabelKind {
 
 #[derive(Debug)]
 pub struct Stmt {
-    pub kind: StmtKind,
-    pub span: Span,
+    kind: StmtKind,
+    span: Span,
+}
+
+impl Stmt {
+    pub(crate) fn compound(stmts: Vec<Stmt>, span: Span) -> Self {
+        Self { kind: StmtKind::Compound(stmts), span }
+    }
+
+    pub(crate) fn decls(decls: Vec<LocalDecl>, span: Span) -> Self {
+        Self { kind: StmtKind::Decls(decls), span }
+    }
+
+    pub(crate) fn expr(expr: VoidExpr, span: Span) -> Self {
+        Self { kind: StmtKind::Expr(expr), span }
+    }
+
+    pub(crate) fn ret(expr: Option<ValExpr>, span: Span) -> Self {
+        Self { kind: StmtKind::Return(expr), span }
+    }
+
+    pub(crate) fn if_(cond: ValExpr, then: Stmt, els: Option<Stmt>, span: Span) -> Self {
+        Self {
+            kind: StmtKind::If { cond, then: Box::new(then), els: els.map(Box::new) },
+            span,
+        }
+    }
+
+    pub(crate) fn while_(id: LoopId, cond: ValExpr, body: Stmt, span: Span) -> Self {
+        Self { kind: StmtKind::While { id, cond, body: Box::new(body) }, span }
+    }
+
+    pub(crate) fn do_while(id: LoopId, body: Stmt, cond: ValExpr, span: Span) -> Self {
+        Self {
+            kind: StmtKind::DoWhile { id, body: Box::new(body), cond },
+            span,
+        }
+    }
+
+    pub(crate) fn for_(
+        id: LoopId,
+        init: Option<ForInit>,
+        cond: Option<ValExpr>,
+        step: Option<VoidExpr>,
+        body: Stmt,
+        span: Span,
+    ) -> Self {
+        Self {
+            kind: StmtKind::For { id, init, cond, step, body: Box::new(body) },
+            span,
+        }
+    }
+
+    pub(crate) fn switch(id: SwitchId, disc: ValExpr, body: Stmt, span: Span) -> Self {
+        assert!(
+            disc.ty().int().is_some(),
+            "switch controlling expression must have integer type"
+        );
+        Self {
+            kind: StmtKind::Switch { id, disc, body: Box::new(body) },
+            span,
+        }
+    }
+
+    pub(crate) fn break_(target: BreakTarget, span: Span) -> Self {
+        Self { kind: StmtKind::Break(target), span }
+    }
+
+    pub(crate) fn continue_(target: LoopId, span: Span) -> Self {
+        Self { kind: StmtKind::Continue(target), span }
+    }
+
+    pub(crate) fn goto(label: LabelId, span: Span) -> Self {
+        Self { kind: StmtKind::Goto(label), span }
+    }
+
+    pub(crate) fn label(kind: LabelKind, body: Option<Stmt>, span: Span) -> Self {
+        Self { kind: StmtKind::Label { kind, body: body.map(Box::new) }, span }
+    }
+
+    pub(crate) fn empty(span: Span) -> Self {
+        Self { kind: StmtKind::Empty, span }
+    }
+
+    pub fn kind(&self) -> &StmtKind {
+        &self.kind
+    }
+
+    pub fn span(&self) -> &Span {
+        &self.span
+    }
 }
 
 #[derive(Debug)]
@@ -223,26 +698,29 @@ pub enum StmtKind {
         els: Option<Box<Stmt>>,
     },
     While {
+        id: LoopId,
         cond: ValExpr,
         body: Box<Stmt>,
     },
     DoWhile {
+        id: LoopId,
         body: Box<Stmt>,
         cond: ValExpr,
     },
     For {
+        id: LoopId,
         init: Option<ForInit>,
         cond: Option<ValExpr>,
         step: Option<VoidExpr>,
         body: Box<Stmt>,
     },
     Switch {
+        id: SwitchId,
         disc: ValExpr,
-        disc_ty: IntTy,
         body: Box<Stmt>,
     },
-    Break,
-    Continue,
+    Break(BreakTarget),
+    Continue(LoopId),
     Goto(LabelId),
     Label {
         kind: LabelKind,
@@ -251,13 +729,44 @@ pub enum StmtKind {
     Empty,
 }
 
-/// A checked lvalue designating storage (N3220 6.3.2.1): a local object or a
-/// pointer dereference. Never produces a value directly; reads, array decay,
-/// and address-taking are explicit `ValExprKind` nodes.
+/// A checked lvalue designating storage (N3220 6.3.2.1): a storage-bearing
+/// object or a pointer dereference. Never produces a value directly; reads,
+/// array decay, and address-taking are explicit `ValExprKind` nodes.
 #[derive(Debug)]
-pub enum Place {
-    Local(DeclId),
+pub struct Place {
+    kind: PlaceKind,
+}
+
+#[derive(Debug)]
+pub enum PlaceKind {
+    Local(ObjId),
     Deref(Box<ValExpr>),
+}
+
+impl Place {
+    pub(crate) fn local(obj: ObjId) -> Self {
+        Self { kind: PlaceKind::Local(obj) }
+    }
+
+    pub(crate) fn deref(ptr: ValExpr) -> Self {
+        assert_eq!(
+            ptr.ty(),
+            ScalarTy::Ptr,
+            "Place::deref requires a pointer operand"
+        );
+        Self { kind: PlaceKind::Deref(Box::new(ptr)) }
+    }
+
+    pub(crate) fn into_deref_ptr(self) -> ValExpr {
+        match self.kind {
+            PlaceKind::Deref(ptr) => *ptr,
+            PlaceKind::Local(_) => panic!("into_deref_ptr requires PlaceKind::Deref"),
+        }
+    }
+
+    pub fn kind(&self) -> &PlaceKind {
+        &self.kind
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,61 +787,310 @@ pub enum PtrStepDir {
     Sub,
 }
 
+/// Whether a read-modify-write update yields the pre-update value (postfix
+/// `++`/`--`, N3220 6.5.2.4) or the stored value (prefix `++`/`--` and `op=`,
+/// N3220 6.5.3.1, 6.5.16.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateYield {
+    Old,
+    New,
+}
+
 /// Resolved computation for a read-modify-write update (`lhs op= rhs`,
 /// `++lhs`, `--lhs`, `lhs++`, `lhs--`; N3220 6.5.2.4, 6.5.3.1, 6.5.16.2).
 #[derive(Debug)]
 pub enum UpdateOp {
-    Int {
-        op: IBinOp,
-        comp_ty: IntTy,
-        to_comp: Conv,
-        to_place: Conv,
-        rhs: Box<ValExpr>,
-    },
-    PtrStep {
-        dir: PtrStepDir,
-        elem_size: i64,
-        index: Box<ValExpr>,
-    },
+    Int { op: IBinOp, comp_ty: IntTy, rhs: Box<ValExpr> },
+    PtrStep { dir: PtrStepDir, elem_size: i64, index: Box<ValExpr> },
+}
+
+fn assert_int_op_signedness(op: IBinOp, ty: IntTy) {
+    match op {
+        IBinOp::SDiv | IBinOp::SRem | IBinOp::AShr => {
+            assert!(
+                ty.is_signed(),
+                "signed integer op `{op}` requires signed type `{ty}`"
+            );
+        }
+        IBinOp::UDiv | IBinOp::URem | IBinOp::LShr => {
+            assert!(
+                !ty.is_signed(),
+                "unsigned integer op `{op}` requires unsigned type `{ty}`"
+            );
+        }
+        _ => {}
+    }
 }
 
 /// A checked value expression: always produces a scalar of type `ty`.
 #[derive(Debug)]
 pub struct ValExpr {
-    pub kind: ValExprKind,
-    pub ty: ScalarTy,
-    pub span: Span,
+    kind: ValExprKind,
+    ty: ScalarTy,
+    span: Span,
+}
+
+impl ValExpr {
+    pub(crate) fn int_lit(value: i64, ty: IntTy, span: Span) -> Self {
+        Self { kind: ValExprKind::IntLit(value), ty: ScalarTy::Int(ty), span }
+    }
+
+    pub(crate) fn load(place: Place, ty: ScalarTy, span: Span) -> Self {
+        Self { kind: ValExprKind::Load(place), ty, span }
+    }
+
+    pub(crate) fn addr_of(place: Place, span: Span) -> Self {
+        Self { kind: ValExprKind::AddrOf(place), ty: ScalarTy::Ptr, span }
+    }
+
+    pub(crate) fn array_decay(place: Place, span: Span) -> Self {
+        Self { kind: ValExprKind::ArrayDecay(place), ty: ScalarTy::Ptr, span }
+    }
+
+    pub(crate) fn convert(expr: ValExpr, to: ScalarTy, span: Span) -> Self {
+        Self { kind: ValExprKind::Convert(Box::new(expr)), ty: to, span }
+    }
+
+    pub(crate) fn int_un(op: IntUnOp, expr: ValExpr, span: Span) -> Self {
+        let ty = expr.ty();
+        assert!(ty.int().is_some(), "IntUn requires an integer operand");
+        Self {
+            kind: ValExprKind::IntUn { op, expr: Box::new(expr) },
+            ty,
+            span,
+        }
+    }
+
+    pub(crate) fn log_not(expr: ValExpr, span: Span) -> Self {
+        Self {
+            kind: ValExprKind::LogNot(Box::new(expr)),
+            ty: ScalarTy::Int(IntTy::Int),
+            span,
+        }
+    }
+
+    pub(crate) fn int_bin(op: IBinOp, lhs: ValExpr, rhs: ValExpr, span: Span) -> Self {
+        let l_ty = lhs.ty().int().expect("IntBin lhs must have integer type");
+        let r_ty = rhs.ty().int().expect("IntBin rhs must have integer type");
+        if !matches!(op, IBinOp::Shl | IBinOp::AShr | IBinOp::LShr) {
+            assert_eq!(
+                l_ty, r_ty,
+                "non-shift IntBin operands must have equal types"
+            );
+        }
+        assert_int_op_signedness(op, l_ty);
+        Self {
+            kind: ValExprKind::IntBin { op, lhs: Box::new(lhs), rhs: Box::new(rhs) },
+            ty: ScalarTy::Int(l_ty),
+            span,
+        }
+    }
+
+    pub(crate) fn cmp(pred: IPred, lhs: ValExpr, rhs: ValExpr, span: Span) -> Self {
+        assert_eq!(lhs.ty(), rhs.ty(), "Cmp operands must have equal types");
+        match pred {
+            IPred::SLt | IPred::SLe | IPred::SGt | IPred::SGe => {
+                assert!(
+                    lhs.ty().is_signed(),
+                    "signed Cmp predicate requires signed operands"
+                );
+            }
+            IPred::ULt | IPred::ULe | IPred::UGt | IPred::UGe => {
+                assert!(
+                    !lhs.ty().is_signed(),
+                    "unsigned Cmp predicate requires unsigned/ptr operands"
+                );
+            }
+            IPred::Eq | IPred::Ne => {}
+        }
+        Self {
+            kind: ValExprKind::Cmp { pred, lhs: Box::new(lhs), rhs: Box::new(rhs) },
+            ty: ScalarTy::Int(IntTy::Int),
+            span,
+        }
+    }
+
+    pub(crate) fn logic(op: LogicOp, lhs: ValExpr, rhs: ValExpr, span: Span) -> Self {
+        Self {
+            kind: ValExprKind::Logic { op, lhs: Box::new(lhs), rhs: Box::new(rhs) },
+            ty: ScalarTy::Int(IntTy::Int),
+            span,
+        }
+    }
+
+    pub(crate) fn ptr_step(
+        ptr: ValExpr,
+        index: ValExpr,
+        dir: PtrStepDir,
+        elem_size: i64,
+        index_first: bool,
+        span: Span,
+    ) -> Self {
+        assert_eq!(
+            ptr.ty(),
+            ScalarTy::Ptr,
+            "PtrStep requires a pointer operand"
+        );
+        assert!(
+            index.ty().int().is_some(),
+            "PtrStep requires an integer index"
+        );
+        assert!(elem_size > 0, "PtrStep requires a positive element stride");
+        Self {
+            kind: ValExprKind::PtrStep {
+                ptr: Box::new(ptr),
+                index: Box::new(index),
+                dir,
+                elem_size,
+                index_first,
+            },
+            ty: ScalarTy::Ptr,
+            span,
+        }
+    }
+
+    pub(crate) fn ptr_diff(lhs: ValExpr, rhs: ValExpr, elem_size: i64, span: Span) -> Self {
+        assert_eq!(lhs.ty(), ScalarTy::Ptr, "PtrDiff lhs must be a pointer");
+        assert_eq!(rhs.ty(), ScalarTy::Ptr, "PtrDiff rhs must be a pointer");
+        assert!(elem_size > 0, "PtrDiff requires a positive element stride");
+        Self {
+            kind: ValExprKind::PtrDiff { lhs: Box::new(lhs), rhs: Box::new(rhs), elem_size },
+            ty: ScalarTy::Int(PTRDIFF),
+            span,
+        }
+    }
+
+    pub(crate) fn assign(lhs: Place, rhs: ValExpr, span: Span) -> Self {
+        let ty = rhs.ty();
+        Self {
+            kind: ValExprKind::Assign { lhs, rhs: Box::new(rhs) },
+            ty,
+            span,
+        }
+    }
+
+    pub(crate) fn int_update(
+        lhs: Place,
+        place_ty: IntTy,
+        op: IBinOp,
+        comp_ty: IntTy,
+        rhs: ValExpr,
+        yield_val: UpdateYield,
+        span: Span,
+    ) -> Self {
+        let r_ty = rhs
+            .ty()
+            .int()
+            .expect("integer Update rhs must have integer type");
+        if !matches!(op, IBinOp::Shl | IBinOp::AShr | IBinOp::LShr) {
+            assert_eq!(
+                r_ty, comp_ty,
+                "non-shift integer Update rhs must match comp_ty"
+            );
+        }
+        assert_int_op_signedness(op, comp_ty);
+        Self {
+            kind: ValExprKind::Update {
+                lhs,
+                op: UpdateOp::Int { op, comp_ty, rhs: Box::new(rhs) },
+                yield_val,
+            },
+            ty: ScalarTy::Int(place_ty),
+            span,
+        }
+    }
+
+    pub(crate) fn ptr_update(
+        lhs: Place,
+        dir: PtrStepDir,
+        elem_size: i64,
+        index: ValExpr,
+        yield_val: UpdateYield,
+        span: Span,
+    ) -> Self {
+        assert!(
+            index.ty().int().is_some(),
+            "pointer Update index must have integer type"
+        );
+        assert!(
+            elem_size > 0,
+            "pointer Update requires a positive element stride"
+        );
+        Self {
+            kind: ValExprKind::Update {
+                lhs,
+                op: UpdateOp::PtrStep { dir, elem_size, index: Box::new(index) },
+                yield_val,
+            },
+            ty: ScalarTy::Ptr,
+            span,
+        }
+    }
+
+    pub(crate) fn comma(lhs: VoidExpr, rhs: ValExpr, span: Span) -> Self {
+        let ty = rhs.ty();
+        Self {
+            kind: ValExprKind::Comma { lhs: Box::new(lhs), rhs: Box::new(rhs) },
+            ty,
+            span,
+        }
+    }
+
+    pub(crate) fn cond(cond: ValExpr, then: ValExpr, els: ValExpr, span: Span) -> Self {
+        let ty = then.ty();
+        assert_eq!(ty, els.ty(), "Cond arms must have equal types");
+        Self {
+            kind: ValExprKind::Cond {
+                cond: Box::new(cond),
+                then: Box::new(then),
+                els: Box::new(els),
+            },
+            ty,
+            span,
+        }
+    }
+
+    pub(crate) fn call(callee: FuncId, args: Vec<ValExpr>, ret: ScalarTy, span: Span) -> Self {
+        Self { kind: ValExprKind::Call { callee, args }, ty: ret, span }
+    }
+
+    pub(crate) fn with_span(mut self, span: Span) -> Self {
+        self.span = span;
+        self
+    }
+
+    pub fn kind(&self) -> &ValExprKind {
+        &self.kind
+    }
+
+    pub fn ty(&self) -> ScalarTy {
+        self.ty
+    }
+
+    pub fn span(&self) -> &Span {
+        &self.span
+    }
 }
 
 #[derive(Debug)]
 pub enum ValExprKind {
     IntLit(i64),
-    // Explicit lvalue-to-rvalue conversion (N3220 6.3.2.1p2).
     Load(Place),
-    // Explicit address-of (`&place`, N3220 6.5.3.2).
     AddrOf(Place),
-    // Explicit array-to-pointer decay (N3220 6.3.2.1p3).
     ArrayDecay(Place),
-    // Explicit or implicit scalar conversion (N3220 6.3, 6.5.4).
-    Convert {
-        expr: Box<ValExpr>,
-        conv: Conv,
-    },
+    Convert(Box<ValExpr>),
     IntUn {
         op: IntUnOp,
-        ty: IntTy,
         expr: Box<ValExpr>,
     },
     LogNot(Box<ValExpr>),
     IntBin {
         op: IBinOp,
-        ty: IntTy,
         lhs: Box<ValExpr>,
         rhs: Box<ValExpr>,
     },
     Cmp {
         pred: IPred,
-        operand_ty: ScalarTy,
         lhs: Box<ValExpr>,
         rhs: Box<ValExpr>,
     },
@@ -360,7 +1118,7 @@ pub enum ValExprKind {
     Update {
         lhs: Place,
         op: UpdateOp,
-        yield_old: bool,
+        yield_val: UpdateYield,
     },
     Comma {
         lhs: Box<VoidExpr>,
@@ -371,7 +1129,6 @@ pub enum ValExprKind {
         then: Box<ValExpr>,
         els: Box<ValExpr>,
     },
-    // Direct call to a scalar-returning function (always yields a value).
     Call {
         callee: FuncId,
         args: Vec<ValExpr>,
@@ -382,17 +1139,50 @@ pub enum ValExprKind {
 /// (N3220 6.3.2.2).
 #[derive(Debug)]
 pub struct VoidExpr {
-    pub kind: VoidExprKind,
-    pub span: Span,
+    kind: VoidExprKind,
+    span: Span,
+}
+
+impl VoidExpr {
+    pub(crate) fn discard(val: ValExpr, span: Span) -> Self {
+        Self { kind: VoidExprKind::Discard(val), span }
+    }
+
+    pub(crate) fn cast(inner: VoidExpr, span: Span) -> Self {
+        Self { kind: VoidExprKind::Cast(Box::new(inner)), span }
+    }
+
+    pub(crate) fn call(callee: FuncId, args: Vec<ValExpr>, span: Span) -> Self {
+        Self { kind: VoidExprKind::Call { callee, args }, span }
+    }
+
+    pub(crate) fn comma(lhs: VoidExpr, rhs: VoidExpr, span: Span) -> Self {
+        Self {
+            kind: VoidExprKind::Comma { lhs: Box::new(lhs), rhs: Box::new(rhs) },
+            span,
+        }
+    }
+
+    pub(crate) fn cond(cond: ValExpr, then: VoidExpr, els: VoidExpr, span: Span) -> Self {
+        Self {
+            kind: VoidExprKind::Cond { cond, then: Box::new(then), els: Box::new(els) },
+            span,
+        }
+    }
+
+    pub fn kind(&self) -> &VoidExprKind {
+        &self.kind
+    }
+
+    pub fn span(&self) -> &Span {
+        &self.span
+    }
 }
 
 #[derive(Debug)]
 pub enum VoidExprKind {
-    // Discard the scalar result of an evaluated value expression.
     Discard(ValExpr),
-    // Explicit `(void) expr` cast (kept distinct for ICE admissibility, 6.6p8).
     Cast(Box<VoidExpr>),
-    // Direct call to a `void`-returning function.
     Call { callee: FuncId, args: Vec<ValExpr> },
     Comma { lhs: Box<VoidExpr>, rhs: Box<VoidExpr> },
     Cond { cond: ValExpr, then: Box<VoidExpr>, els: Box<VoidExpr> },
@@ -401,16 +1191,15 @@ pub enum VoidExprKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::CastKind;
+    use crate::types::{CastKind, Id};
     use IntTy::*;
+
+    fn dummy_span() -> Span {
+        Span { start: 0, end: 0, src: 0 }
+    }
 
     #[test]
     fn scalar_ty_maps_to_machine_ty_and_total_conversions() {
-        assert_eq!(ScalarTy::from_ctype(&CType::Void), None);
-        assert_eq!(
-            ScalarTy::from_ctype(&CType::Array(Box::new(CType::INT), Some(2))),
-            None
-        );
         assert_eq!(ScalarTy::Int(Bool).machine_ty(), Type::I8);
         assert_eq!(ScalarTy::Int(Short).machine_ty(), Type::I16);
         assert_eq!(ScalarTy::Int(UInt).machine_ty(), Type::I32);
@@ -420,7 +1209,6 @@ mod tests {
         let conv = |a: IntTy, b: IntTy| ScalarTy::Int(a).conversion(ScalarTy::Int(b));
         assert_eq!(conv(UInt, Long), Conv::Keep);
         assert_eq!(conv(SChar, Int), Conv::Keep);
-        // a signed source widening to an unsigned target still changes value
         assert_eq!(conv(SChar, UShort), Conv::Wrap(CastKind::Zext16));
         assert_eq!(conv(Int, UInt), Conv::Wrap(CastKind::Zext32));
         assert_eq!(conv(Int, ULong), Conv::Keep);
@@ -433,5 +1221,84 @@ mod tests {
         assert_eq!(ScalarTy::Ptr.conversion(ScalarTy::Int(Int)), Int.wrap());
         assert_eq!(ScalarTy::Int(Int).conversion(ScalarTy::Ptr), Conv::Keep);
         assert_eq!(ScalarTy::Ptr.conversion(ScalarTy::Ptr), Conv::Keep);
+    }
+
+    #[test]
+    #[should_panic(expected = "Place::deref requires a pointer operand")]
+    fn deref_rejects_integer_operand() {
+        let _ = Place::deref(ValExpr::int_lit(0, Int, dummy_span()));
+    }
+
+    #[test]
+    #[should_panic(expected = "non-shift IntBin operands must have equal types")]
+    fn int_bin_rejects_mismatched_non_shift_operands() {
+        let a = ValExpr::int_lit(1, Int, dummy_span());
+        let b = ValExpr::int_lit(2, Long, dummy_span());
+        let _ = ValExpr::int_bin(IBinOp::Add, a, b, dummy_span());
+    }
+
+    #[test]
+    #[should_panic(expected = "signed integer op")]
+    fn int_bin_rejects_signed_op_on_unsigned_type() {
+        let a = ValExpr::int_lit(1, UInt, dummy_span());
+        let b = ValExpr::int_lit(2, UInt, dummy_span());
+        let _ = ValExpr::int_bin(IBinOp::SDiv, a, b, dummy_span());
+    }
+
+    #[test]
+    fn int_bin_allows_shift_with_distinct_rhs_integer_type() {
+        let a = ValExpr::int_lit(1, Long, dummy_span());
+        let b = ValExpr::int_lit(2, Int, dummy_span());
+        let shift = ValExpr::int_bin(IBinOp::Shl, a, b, dummy_span());
+        assert_eq!(shift.ty(), ScalarTy::Int(Long));
+    }
+
+    #[test]
+    #[should_panic(expected = "signed Cmp predicate requires signed operands")]
+    fn cmp_rejects_signed_predicate_on_pointers() {
+        let p = ValExpr::convert(
+            ValExpr::int_lit(0, Int, dummy_span()),
+            ScalarTy::Ptr,
+            dummy_span(),
+        );
+        let q = ValExpr::convert(
+            ValExpr::int_lit(0, Int, dummy_span()),
+            ScalarTy::Ptr,
+            dummy_span(),
+        );
+        let _ = ValExpr::cmp(IPred::SLt, p, q, dummy_span());
+    }
+
+    #[test]
+    #[should_panic(expected = "Cond arms must have equal types")]
+    fn cond_rejects_mismatched_arm_types() {
+        let c = ValExpr::int_lit(1, Int, dummy_span());
+        let t = ValExpr::int_lit(2, Int, dummy_span());
+        let e = ValExpr::int_lit(3, Long, dummy_span());
+        let _ = ValExpr::cond(c, t, e, dummy_span());
+    }
+
+    #[test]
+    #[should_panic(expected = "switch controlling expression must have integer type")]
+    fn switch_rejects_pointer_discriminant() {
+        let p = ValExpr::convert(
+            ValExpr::int_lit(0, Int, dummy_span()),
+            ScalarTy::Ptr,
+            dummy_span(),
+        );
+        let body = Stmt::empty(dummy_span());
+        let _ = Stmt::switch(SwitchId::from_index(0), p, body, dummy_span());
+    }
+
+    #[test]
+    #[should_panic(expected = "local initializer must match scalar type")]
+    fn local_decl_rejects_mismatched_initializer() {
+        let init = ValExpr::int_lit(1, Long, dummy_span());
+        let _ = LocalDecl::scalar(
+            ObjId::from_index(0),
+            ScalarTy::Int(Int),
+            Some(init),
+            dummy_span(),
+        );
     }
 }

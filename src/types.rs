@@ -20,6 +20,12 @@ pub trait Id: Copy + Eq + Hash {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DeclId(u32);
 
+/// A storage-bearing object identity (defined function parameters and local
+/// variables). Distinct from `DeclId` so functions and prototype-only
+/// parameters cannot name storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObjId(u32);
+
 /// A file-scope function entity identity: compatible redeclarations denote one
 /// entity (N3220 6.2.7p4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,9 +35,29 @@ pub struct FuncId(u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LabelId(pub u32);
 
+/// An iteration statement (`while`, `do-while`, `for`) identity within a
+/// function: the target of `continue` and loop `break` (N3220 6.8.6.2, 6.8.6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LoopId(u32);
+
+/// A `switch` statement identity within a function: the target of switch
+/// `break` (N3220 6.8.4.2, 6.8.6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SwitchId(u32);
+
 impl Id for DeclId {
     fn from_index(index: usize) -> Self {
         Self(u32::try_from(index).expect("declaration table exceeded u32::MAX"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Id for ObjId {
+    fn from_index(index: usize) -> Self {
+        Self(u32::try_from(index).expect("object table exceeded u32::MAX"))
     }
 
     fn index(self) -> usize {
@@ -52,6 +78,26 @@ impl Id for FuncId {
 impl Id for LabelId {
     fn from_index(index: usize) -> Self {
         Self(u32::try_from(index).expect("label table exceeded u32::MAX"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Id for LoopId {
+    fn from_index(index: usize) -> Self {
+        Self(u32::try_from(index).expect("loop table exceeded u32::MAX"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Id for SwitchId {
+    fn from_index(index: usize) -> Self {
+        Self(u32::try_from(index).expect("switch table exceeded u32::MAX"))
     }
 
     fn index(self) -> usize {
@@ -422,6 +468,12 @@ impl fmt::Display for DeclId {
     }
 }
 
+impl fmt::Display for ObjId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "o{}", self.0)
+    }
+}
+
 impl fmt::Display for FuncId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "f{}", self.0)
@@ -431,6 +483,18 @@ impl fmt::Display for FuncId {
 impl fmt::Display for LabelId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "L{}", self.0)
+    }
+}
+
+impl fmt::Display for LoopId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "loop{}", self.0)
+    }
+}
+
+impl fmt::Display for SwitchId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "sw{}", self.0)
     }
 }
 
@@ -568,6 +632,13 @@ mod tests {
         let mut labels: IdTable<LabelId, &str> = IdTable::new();
         let l0 = labels.push("done");
         assert_eq!(l0.to_string(), "L0");
+
+        let mut objs: IdTable<ObjId, &str> = IdTable::new();
+        let o0 = objs.push("x");
+        assert_eq!(o0.to_string(), "o0");
+
+        assert_eq!(LoopId::from_index(0).to_string(), "loop0");
+        assert_eq!(SwitchId::from_index(0).to_string(), "sw0");
     }
 
     #[test]

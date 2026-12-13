@@ -701,7 +701,9 @@ impl Parser {
 
     /// `parse_unary` — prefix `+ - ! ~` fold into `Unary`; prefix `++`/`--`
     /// build an `IncDec`; `*`/`&` build `Deref`/`AddrOf` (their operand is a
-    /// cast-expression, 6.5.4); `sizeof` is TBD here.
+    /// cast-expression, 6.5.4); `sizeof` accepts a parenthesized type name or
+    /// a unary-expression, and `alignof`/`_Alignof` accepts a parenthesized
+    /// type name (6.5.4.5).
     fn parse_unary(&mut self) -> Result<Expr> {
         let lo = self.cursor;
         // prefix `++`/`--`: the operand is a unary-expression (6.5.4), and the
@@ -733,7 +735,27 @@ impl Parser {
                 return Ok(Expr { kind, span: self.spanned(lo) });
             }
             TokenKind::Kw(Kw::sizeof) => {
-                return Err(self.error("`sizeof` is not yet supported (TBD)"));
+                self.consume(1);
+                if self.at(TokenKind::Punct(Punct::LParen))
+                    && self.peek2().is_some_and(|tok| is_type_start(&tok.kind))
+                {
+                    self.consume(1);
+                    let ty = self.parse_type_name()?;
+                    self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                    let kind = ExprKind::SizeofType { ty };
+                    return Ok(Expr { kind, span: self.spanned(lo) });
+                }
+                let expr = self.parse_unary()?;
+                let kind = ExprKind::SizeofExpr { expr: Box::new(expr) };
+                return Ok(Expr { kind, span: self.spanned(lo) });
+            }
+            TokenKind::Kw(Kw::alignof) => {
+                self.consume(1);
+                self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+                let ty = self.parse_type_name()?;
+                self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                let kind = ExprKind::Alignof { ty };
+                return Ok(Expr { kind, span: self.spanned(lo) });
             }
             _ => return self.parse_postfix(),
         };

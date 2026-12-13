@@ -76,6 +76,8 @@ pub enum IntTy {
 const PLAIN_CHAR_SIGNED: bool = true;
 /// `ptrdiff_t`, the type of a pointer difference (7.21).
 pub const PTRDIFF: IntTy = IntTy::Long;
+/// `size_t`, the result type of `sizeof` and `alignof` (7.21, 6.5.4.5p6).
+pub const SIZE_T: IntTy = IntTy::ULong;
 /// The largest object size: `ptrdiff_t` must span any object (6.5.7p10).
 pub const MAX_OBJECT_SIZE: u64 = i64::MAX as u64;
 
@@ -516,6 +518,12 @@ pub enum ExprKind {
     AddrOf { expr: Box<Expr> },
     // `*expr` (6.5.3.2)
     Deref { expr: Box<Expr> },
+    // `sizeof unary-expression` (6.5.4.5)
+    SizeofExpr { expr: Box<Expr> },
+    // `sizeof ( type-name )` (6.5.4.5)
+    SizeofType { ty: ParsedType },
+    // `alignof ( type-name )` / `_Alignof ( type-name )` (6.5.4.5)
+    Alignof { ty: ParsedType },
 }
 
 /// Binary operators (FE-19). The full set is defined; only `+ - * / %` are
