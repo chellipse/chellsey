@@ -66,3 +66,15 @@ int main(void) { return 0; }
 // tbd: more than 6 parameters are not yet supported
 int f(int a, int b, int c, int d, int e, int g, int h);
 int main(void) { return 0; }
+// ---
+// error: redeclaration of `x`
+void f(int x) { int x; }
+int main(void) { return 0; }
+// ---
+// error: redeclaration of parameter `x`
+int f(int x, int x);
+int main(void) { return 0; }
+// ---
+// error: redeclaration of parameter `x`
+int f(int (*g)(int x, int x));
+int main(void) { return 0; }

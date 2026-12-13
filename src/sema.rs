@@ -74,7 +74,14 @@ impl Sema {
                 self.loop_depth = 0;
                 self.labels.clear();
                 self.collect_labels(body)?;
-                self.check_stmt(body, &ret)?;
+                // The body's block is that same scope, not one nested in it
+                // (6.2.1p4), so its items are checked without entering one.
+                let StmtKind::Compound(stmts) = &mut body.kind else {
+                    unreachable!("a function body is a compound statement");
+                };
+                for stmt in stmts {
+                    self.check_stmt(stmt, &ret)?;
+                }
             }
         }
         Ok(self.info)
@@ -150,13 +157,9 @@ impl Sema {
                     .clone()
                     .into_error(anyhow!("parameter name omitted in a function definition")));
             };
+            // duplicates were rejected when the declarator's type was built
             let scope = self.scopes.last_mut().unwrap();
-            if scope.insert(name.clone(), p.ty.clone()).is_some() {
-                return Err(p
-                    .span
-                    .clone()
-                    .into_error(anyhow!("redeclaration of parameter `{name}`")));
-            }
+            scope.insert(name.clone(), p.ty.clone());
         }
         Ok(())
     }
@@ -241,11 +244,16 @@ impl Sema {
                     .clone()
                     .into_error(anyhow!("`{}` parameters are not yet supported (TBD)", p.ty)));
             }
+            // one prototype scope per parameter list (6.2.1p4), where a name
+            // is declared once (6.7p3)
             if let Some(name) = &p.name {
-                self.scopes
-                    .last_mut()
-                    .unwrap()
-                    .insert(name.clone(), p.ty.clone());
+                let scope = self.scopes.last_mut().unwrap();
+                if scope.insert(name.clone(), p.ty.clone()).is_some() {
+                    return Err(p
+                        .span
+                        .clone()
+                        .into_error(anyhow!("redeclaration of parameter `{name}`")));
+                }
             }
         }
         self.scopes.pop();
