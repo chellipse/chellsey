@@ -6,8 +6,9 @@
 //! operator meanings, loop/switch targets, and constant expressions were
 //! resolved by sema; this stage is infallible and emits machine types only.
 //!
-//! `main` falling off the end returns 0 (N3220 5.1.2.2.3) — made explicit here
-//! so the language rule never leaks below the frontend.
+//! A non-void function falling off the end returns 0 — `main` by N3220
+//! 5.1.2.2.3, any other because its result is then unusable (C17 6.9.1p12) —
+//! made explicit here so the language rule never leaks below the frontend.
 
 use super::types::*;
 use crate::ast::{Conv, Layout};
@@ -81,9 +82,12 @@ fn function(decl: &FuncDecl, func: &checked::Function) -> Function {
 
     // Incoming parameters occupy sized objects; typed loads canonicalize their
     // low bits, so no entry load/convert/store sequence is needed.
+    // Control reaching the closing `}` of a non-void function returns a value:
+    // 0 from `main` (N3220 5.1.2.2.3); from any other function, using the
+    // result is undefined (C17 6.9.1p12), but falling off is valid, so it
+    // returns the same fixed 0 (a null pointer for a pointer return type).
     let mut items = g.block_items(func.body());
-    if decl.name == "main" && decl.sig.ret.is_some() && !matches!(items.last(), Some(Item::Ret(_)))
-    {
+    if decl.sig.ret.is_some() && !matches!(items.last(), Some(Item::Ret(_))) {
         items.push(Item::Ret(Some(Value::Const(0))));
     }
     let root = Region {
