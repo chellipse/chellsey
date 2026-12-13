@@ -4,12 +4,55 @@ use crate::diagnostic::Span;
 use crate::lexer::{IntLen, IntSuf};
 use crate::types::CastKind;
 
+/// Type qualifiers (N3220 6.7.4) as a bitset: a type carries one `Quals` at
+/// each derivation level instead of a bool per qualifier, so adding
+/// qualifiers (`6.5.16.1`) and combining them (`6.5.15`) are set operations
+/// that cannot forget a member.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Quals(u8);
+
+impl Quals {
+    pub const NONE: Quals = Quals(0);
+    pub const CONST: Quals = Quals(0b001);
+    pub const VOLATILE: Quals = Quals(0b010);
+    pub const RESTRICT: Quals = Quals(0b100);
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn contains(self, other: Quals) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn is_subset_of(self, other: Quals) -> bool {
+        self.0 & !other.0 == 0
+    }
+}
+
+impl std::ops::BitOr for Quals {
+    type Output = Quals;
+
+    fn bitor(self, rhs: Quals) -> Quals {
+        Quals(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for Quals {
+    fn bitor_assign(&mut self, rhs: Quals) {
+        self.0 |= rhs.0;
+    }
+}
+
 /// The sema-level C type model. Kept *language-level* and closed/small for
-/// v1: qualifiers, `typeof`, etc. are resolved before a `CType` is formed.
-/// This is deliberately *not* the IR type — the extensible machine-type
-/// lattice lives in `ir::types` (FE-1 design update). The target's part —
-/// integer widths, layout — is answered by `IntTy::bits` and
-/// `CType::layout`, not by the variants.
+/// v1. Qualifiers (6.7.4) ride as a `Qual` wrapper at the derivation level
+/// they qualify — `const int *` is `Ptr(Qual(const, int))` and `int *const`
+/// is `Qual(const, Ptr(int))` — so every level's qualifiers are part of its
+/// type and compatibility at that level is equality of `Quals`. This is
+/// deliberately *not* the IR type — the extensible machine-type lattice
+/// lives in `ir::types` (FE-1 design update). The target's part — integer
+/// widths, layout — is answered by `IntTy::bits` and `CType::layout`, not
+/// by the variants.
 ///
 /// The full base-type set is defined up front; floats are wired later.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +64,7 @@ pub enum CType {
     Ptr(Box<CType>),
     Array(Box<CType>, Option<u64>),
     Func(Box<FuncTy>),
+    Qual(Quals, Box<CType>),
 }
 
 // Parameter types are stored adjusted, which is what function compatibility
@@ -232,7 +276,7 @@ impl CType {
     /// overflow.
     pub fn layout(&self) -> Option<Layout> {
         let scalar = |size| Some(Layout { size, align: size });
-        match self {
+        match self.unqual_top() {
             CType::Void | CType::Func(_) | CType::Array(_, None) => None,
             CType::Int(i) => scalar(u64::from(i.bits() / 8)),
             CType::Float => scalar(4),
@@ -241,18 +285,75 @@ impl CType {
                 let elem = elem.layout()?;
                 Some(Layout { size: elem.size * n, align: elem.align })
             }
+            CType::Qual(..) => unreachable!("unqual_top peels the wrapper"),
+        }
+    }
+
+    /// Wrap `ty` in its top-level qualifiers, or return it bare if none.
+    pub fn qualified(quals: Quals, ty: CType) -> CType {
+        if quals.is_empty() {
+            ty
+        } else {
+            CType::Qual(quals, Box::new(ty))
+        }
+    }
+
+    /// This type's own (outermost) qualifiers.
+    pub fn quals(&self) -> Quals {
+        match self {
+            CType::Qual(q, _) => *q,
+            _ => Quals::NONE,
+        }
+    }
+
+    /// This type without its outermost qualifiers.
+    pub fn unqual_top(&self) -> &CType {
+        match self {
+            CType::Qual(_, inner) => inner,
+            other => other,
+        }
+    }
+
+    /// This type without its outermost qualifiers, owned.
+    pub fn without_top_quals(&self) -> CType {
+        self.unqual_top().clone()
+    }
+
+    /// An object type (6.2.5p21), as opposed to `void` or a function.
+    pub fn is_object(&self) -> bool {
+        matches!(
+            self.unqual_top(),
+            CType::Int(_) | CType::Float | CType::Double | CType::Ptr(_) | CType::Array(..)
+        )
+    }
+
+    /// This type with every derivation level's qualifiers removed.
+    pub fn erase_quals(&self) -> CType {
+        match self.unqual_top() {
+            CType::Ptr(inner) => CType::Ptr(Box::new(inner.erase_quals())),
+            CType::Array(elem, n) => CType::Array(Box::new(elem.erase_quals()), *n),
+            CType::Func(sig) => CType::Func(Box::new(FuncTy {
+                ret: sig.ret.erase_quals(),
+                params: sig.params.iter().map(CType::erase_quals).collect(),
+                varargs: sig.varargs,
+            })),
+            other => other.clone(),
         }
     }
 
     // N3220 6.2.7: compatible arrays may differ in completeness; the
-    // composite retains a known bound. Qualifiers will attach per derivation
-    // level, and compatibility will require equal qualifiers at each level.
+    // composite retains a known bound. Compatibility requires equal
+    // qualifiers at every derivation level.
     pub fn compatible(&self, other: &Self) -> bool {
         self.composite(other).is_some()
     }
 
     pub fn composite(&self, other: &Self) -> Option<Self> {
         match (self, other) {
+            (Self::Qual(q, a), Self::Qual(r, b)) if q == r => {
+                Some(Self::qualified(*q, a.composite(b)?))
+            }
+            (Self::Qual(..), _) | (_, Self::Qual(..)) => None,
             (Self::Ptr(a), Self::Ptr(b)) => Some(Self::Ptr(Box::new(a.composite(b)?))),
             (Self::Array(a, n), Self::Array(b, m)) if n.is_none() || m.is_none() || n == m => {
                 Some(Self::Array(Box::new(a.composite(b)?), n.or(*m)))
@@ -263,25 +364,49 @@ impl CType {
         }
     }
 
+    /// The common type of two compatible types under qualification union
+    /// (N3220 6.5.15p7): this level's qualifiers combined, everything
+    /// beneath it compatible as written. Unlike `composite` (6.2.7), this
+    /// is where `int *` and `const int *` meet — but `int **` and
+    /// `const int **` still do not. An array's qualifiers are its
+    /// element's (6.7.4.1p10), so the union reaches through array levels.
+    pub fn common(&self, other: &Self) -> Option<Self> {
+        let quals = self.quals() | other.quals();
+        let inner = match (self.unqual_top(), other.unqual_top()) {
+            (Self::Array(a, n), Self::Array(b, m)) if n.is_none() || m.is_none() || n == m => {
+                Self::Array(Box::new(a.common(b)?), n.or(*m))
+            }
+            (a, b) => a.composite(b)?,
+        };
+        Some(Self::qualified(quals, inner))
+    }
+
+    /// Compatible once qualifiers are ignored at every level: the test for
+    /// comparing or subtracting pointers, whose operands need only point to
+    /// compatible types (6.5.8, 6.5.9), qualified or not.
+    pub fn compatible_ignoring_quals(&self, other: &Self) -> bool {
+        self.erase_quals().compatible(&other.erase_quals())
+    }
+
     /// The integer type, if this is one.
     pub fn int(&self) -> Option<IntTy> {
-        match self {
+        match self.unqual_top() {
             CType::Int(i) => Some(*i),
             _ => None,
         }
     }
 
     pub fn is_integer(&self) -> bool {
-        matches!(self, CType::Int(_))
+        matches!(self.unqual_top(), CType::Int(_))
     }
 
     pub fn is_pointer(&self) -> bool {
-        matches!(self, CType::Ptr(_))
+        matches!(self.unqual_top(), CType::Ptr(_))
     }
 
     /// The referenced element type of a pointer or array, if any.
     pub fn pointee(&self) -> Option<&CType> {
-        match self {
+        match self.unqual_top() {
             CType::Ptr(inner) | CType::Array(inner, _) => Some(inner),
             _ => None,
         }
@@ -310,15 +435,48 @@ impl fmt::Display for IntTy {
 /// C's inside-out declarator spelling: derived types wrap the declarator
 /// around the base type's name, so `int[2][3]`, `int **`, and `int (*)[3]`
 /// (a pointer to an array needs the parentheses) all print as C writes them.
+impl fmt::Display for Quals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for (q, name) in [
+            (Quals::CONST, "const"),
+            (Quals::VOLATILE, "volatile"),
+            (Quals::RESTRICT, "restrict"),
+        ] {
+            if self.contains(q) {
+                if !first {
+                    f.write_str(" ")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Display for CType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut decl = String::new();
         let mut ty = self;
+        // Qualifiers seen at the current level, applied to the `*` or base
+        // type that level turns out to be next.
+        let mut quals = Quals::NONE;
         loop {
             match ty {
+                CType::Qual(q, inner) => {
+                    quals |= *q;
+                    ty = inner;
+                }
                 CType::Ptr(inner) => {
-                    decl.insert(0, '*');
-                    if matches!(**inner, CType::Array(..)) {
+                    let star = if quals.is_empty() {
+                        "*".to_string()
+                    } else {
+                        format!("*{quals} ")
+                    };
+                    quals = Quals::NONE;
+                    decl.insert_str(0, &star);
+                    if matches!(inner.unqual_top(), CType::Array(..)) {
                         decl = format!("({decl})");
                     }
                     ty = inner;
@@ -333,18 +491,21 @@ impl fmt::Display for CType {
                 _ => break,
             }
         }
+        if !quals.is_empty() {
+            write!(f, "{quals} ")?;
+        }
         match ty {
             CType::Void => f.write_str("void")?,
             CType::Int(i) => write!(f, "{i}")?,
             CType::Float => f.write_str("float")?,
             CType::Double => f.write_str("double")?,
             CType::Func(sig) => return write!(f, "{} (function)", sig.ret),
-            CType::Ptr(_) | CType::Array(..) => unreachable!("peeled above"),
+            CType::Ptr(_) | CType::Array(..) | CType::Qual(..) => unreachable!("peeled above"),
         }
         match decl.chars().next() {
             None => Ok(()),
             Some('[') => f.write_str(&decl),
-            Some(_) => write!(f, " {decl}"),
+            Some(_) => write!(f, " {}", decl.trim_end()),
         }
     }
 }
@@ -380,7 +541,7 @@ pub struct Param {
 /// `[Array(3), Ptr]` ("array of 3 pointers to int"), `int (*p)[3]` is
 /// `[Ptr, Array(3)]` ("pointer to array of 3 int").
 pub enum Derived {
-    Ptr,
+    Ptr(Quals),
     Array(ArrayDim),
     // a function declarator's parameter list `(params)`
     Func { params: Vec<Param>, varargs: bool, span: Span },
@@ -614,7 +775,7 @@ impl fmt::Debug for Param {
 impl fmt::Debug for Derived {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Derived::Ptr => f.write_str("Ptr"),
+            Derived::Ptr(q) => write!(f, "Ptr({q})"),
             Derived::Array(dim) => f.debug_tuple("Array").field(dim).finish(),
             Derived::Func { params, varargs, .. } => f
                 .debug_struct("Func")
@@ -705,6 +866,27 @@ mod tests {
         assert_eq!(c.params, vec![ptr(Some(3))]);
         assert_eq!(a.composite(&b), b.composite(&a));
         assert!(c.composite(&FuncTy { ret: ptr(Some(5)), ..b }).is_none());
+    }
+
+    #[test]
+    fn qualifiers_attach_per_level_and_combine_by_union() {
+        let q = CType::qualified;
+        let c_int = q(Quals::CONST, CType::INT);
+        let volatile_ptr = q(Quals::VOLATILE, CType::Ptr(Box::new(c_int.clone())));
+        let const_ptr = q(Quals::CONST, CType::Ptr(Box::new(CType::INT)));
+        assert_eq!(volatile_ptr.to_string(), "const int *volatile");
+        assert_eq!(const_ptr.to_string(), "int *const");
+        // compatibility is exact at every level; the common type unions them
+        assert!(!c_int.compatible(&CType::INT));
+        assert!(c_int.compatible(&c_int.clone()));
+        let plain = CType::Ptr(Box::new(CType::INT));
+        let to_const = CType::Ptr(Box::new(c_int.clone()));
+        assert_eq!(CType::INT.common(&c_int), Some(c_int.clone()));
+        // only one level: `int **` and `const int **` have no common pointee
+        assert_eq!(plain.common(&to_const), None);
+        assert_eq!(c_int.without_top_quals(), CType::INT);
+        assert_eq!(c_int.erase_quals(), CType::INT);
+        assert_eq!(c_int.layout(), CType::INT.layout());
     }
 
     #[test]

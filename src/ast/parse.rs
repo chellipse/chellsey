@@ -123,7 +123,8 @@ impl Parser {
     /// Parse `declaration-specifiers` and the first declarator (6.7.1), shared
     /// by external declarations, function definitions, and block declarations.
     fn parse_decl_head(&mut self) -> Result<(CType, usize, String, Vec<Derived>)> {
-        let base = self.parse_type_specifiers()?;
+        let (base_ty, quals) = self.parse_type_specifiers()?;
+        let base = CType::qualified(quals, base_ty);
         if self.at(TokenKind::Punct(Punct::SemiColon)) {
             return Err(self.error("declaration must declare an identifier"));
         }
@@ -171,9 +172,11 @@ impl Parser {
     /// canonical `CType` (FE-13). Order is free (6.7.2p2: `int long unsigned`
     /// is legal), so the run is gathered into counts first and validated as a
     /// combination. `struct`/`union`/`enum`/`_BitInt`/`_Complex` are TBD.
-    fn parse_type_specifiers(&mut self) -> Result<CType> {
+    fn parse_type_specifiers(&mut self) -> Result<(CType, Quals)> {
         // the base-type keyword, at most one of: void bool char int float double
         let mut base: Option<Kw> = None;
+        // type qualifiers (6.7.4), in any position and any number of times
+        let mut quals = Quals::NONE;
         let mut signed: Option<bool> = None;
         let mut longs = 0u8;
         let mut short = false;
@@ -204,6 +207,9 @@ impl Parser {
                     }
                     short = true;
                 }
+                Kw::_const => quals |= Quals::CONST,
+                Kw::volatile => quals |= Quals::VOLATILE,
+                Kw::restrict => quals |= Quals::RESTRICT,
                 kw if is_type_kw(kw) => {
                     return Err(self.error("this type specifier is not yet supported (TBD)"));
                 }
@@ -250,7 +256,7 @@ impl Parser {
             None => return Err(self.error("expected a type specifier")),
             Some(_) => unreachable!("base is only set to a base-type keyword"),
         };
-        Ok(ty)
+        Ok((ty, quals))
     }
 
     /// A declarator (6.7.6) — or, under `Naming::Abstract`, an abstract one
@@ -261,9 +267,9 @@ impl Parser {
     /// tightest, so the derivations read: the inner declarator's, then the
     /// suffixes left to right, then one `Ptr` per `*`.
     fn parse_declarator(&mut self, naming: Naming) -> Result<(Option<String>, Vec<Derived>)> {
-        let mut ptrs = 0;
+        let mut ptrs = Vec::new();
         while self.eat(TokenKind::Punct(Punct::Star)) {
-            ptrs += 1;
+            ptrs.push(self.parse_quals());
         }
         let (name, mut derived) = if self.nested_declarator(naming) {
             self.consume(1);
@@ -297,8 +303,27 @@ impl Parser {
                 break;
             }
         }
-        derived.extend((0..ptrs).map(|_| Derived::Ptr));
+        // The `*` nearest the name is outermost, so the stars, written
+        // left-to-right, become derivations right-to-left: in
+        // `*const *volatile p` the volatile pointer is `p` itself.
+        derived.extend(ptrs.into_iter().rev().map(Derived::Ptr));
         Ok((name, derived))
+    }
+
+    /// A run of type qualifiers after a `*` (6.7.4): any of
+    /// `const`/`volatile`/`restrict`, in any order, repeated.
+    fn parse_quals(&mut self) -> Quals {
+        let mut quals = Quals::NONE;
+        loop {
+            match self.peek().map(|t| &t.kind) {
+                Ok(TokenKind::Kw(Kw::_const)) => quals |= Quals::CONST,
+                Ok(TokenKind::Kw(Kw::volatile)) => quals |= Quals::VOLATILE,
+                Ok(TokenKind::Kw(Kw::restrict)) => quals |= Quals::RESTRICT,
+                _ => break,
+            }
+            self.consume(1);
+        }
+        quals
     }
 
     /// Does a `(` here open a parenthesized declarator rather than a
@@ -323,7 +348,8 @@ impl Parser {
     /// A type name (6.7.7) — specifiers and an abstract declarator, as in a
     /// cast — returned as a `ParsedType`.
     fn parse_type_name(&mut self) -> Result<ParsedType> {
-        let base = self.parse_type_specifiers()?;
+        let (base_ty, quals) = self.parse_type_specifiers()?;
+        let base = CType::qualified(quals, base_ty);
         let (_, derived) = self.parse_declarator(Naming::Abstract)?;
         Ok(ParsedType { base, derived })
     }
@@ -364,7 +390,8 @@ impl Parser {
                 return Err(self.error("variadic functions are not yet supported (TBD)"));
             }
             let lo = self.cursor;
-            let base = self.parse_type_specifiers()?;
+            let (base_ty, quals) = self.parse_type_specifiers()?;
+            let base = CType::qualified(quals, base_ty);
             let (name, derived) = self.parse_declarator(Naming::Optional)?;
             params.push(Param { ty: ParsedType { base, derived }, name, span: self.spanned(lo) });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
@@ -952,6 +979,9 @@ fn is_type_kw(kw: &Kw) -> bool {
             | Kw::unsigned
             | Kw::float
             | Kw::double
+            | Kw::_const
+            | Kw::volatile
+            | Kw::restrict
             | Kw::_struct
             | Kw::union
             | Kw::_enum

@@ -4,13 +4,12 @@ use anyhow::anyhow;
 
 use crate::ast::{
     self, ArrayDim, BinOp, CType, Derived, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncTy,
-    InitDeclarator, IntTy, Layout, MAX_OBJECT_SIZE, PTRDIFF, ParsedType, SIZE_T, Stmt, StmtKind,
-    TranslationUnit, UnOp,
+    InitDeclarator, IntTy, Layout, MAX_OBJECT_SIZE, PTRDIFF, ParsedType, Quals, SIZE_T, Stmt,
+    StmtKind, TranslationUnit, UnOp,
 };
 use crate::checked::{
-    self, BreakTarget, CheckedFuncTy, DeclKind, ForInit, IntUnOp, LabelKind, LocalDecl, LogicOp,
-    ObjectTy, Place, Program, ProgramInfo, PtrStepDir, ScalarCType, ScalarTy, UpdateYield, ValExpr,
-    VoidExpr,
+    self, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy,
+    Place, Program, ProgramInfo, PtrStepDir, ScalarCType, ScalarTy, UpdateYield, ValExpr, VoidExpr,
 };
 use crate::diagnostic::{Error, Span};
 use crate::types::{DeclId, FuncId, IBinOp, IPred, Id, LabelId, LoopId, ObjId, SwitchId};
@@ -24,7 +23,38 @@ type Result<T> = std::result::Result<T, Error>;
 enum ScopeEntry {
     Obj(ObjId),
     ProtoParam(DeclId),
-    Func { id: FuncId, ty: CheckedFuncTy },
+    Func { id: FuncId, ty: QFuncTy },
+}
+
+// A function type with qualifiers intact (N3220 6.7.4), as sema checks it;
+// `CheckedFuncTy` is its erased form. Parameter types have their top-level
+// qualifiers stripped (6.7.7.4p14), so compatibility here is exact at every
+// pointee level.
+#[derive(Clone, PartialEq, Eq)]
+struct QFuncTy {
+    ret: Option<CType>,
+    params: Vec<CType>,
+    varargs: bool,
+}
+
+impl QFuncTy {
+    fn composite(&self, other: &Self) -> Option<Self> {
+        if self.varargs != other.varargs || self.params.len() != other.params.len() {
+            return None;
+        }
+        let ret = match (&self.ret, &other.ret) {
+            (None, None) => None,
+            (Some(a), Some(b)) => Some(a.composite(b)?),
+            _ => return None,
+        };
+        let params = self
+            .params
+            .iter()
+            .zip(&other.params)
+            .map(|(a, b)| a.composite(b))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { ret, params, varargs: self.varargs })
+    }
 }
 
 // Lexical scope stack for C's ordinary identifier name space (N3220 6.2.3):
@@ -64,7 +94,7 @@ impl OrdinaryScopes {
         );
     }
 
-    fn bind_func(&mut self, name: String, id: FuncId, ty: CheckedFuncTy) {
+    fn bind_func(&mut self, name: String, id: FuncId, ty: QFuncTy) {
         self.scopes
             .last_mut()
             .unwrap()
@@ -645,13 +675,16 @@ enum ValTy<'a> {
 struct CheckedVal<S: ExprSink> {
     val: S::Val,
     ptr: Option<PtrMeta>,
+    // top-level qualifiers of this value's type (a cast may produce them;
+    // lvalue conversion drops them, so ordinary loads have none)
+    quals: Quals,
     const_val: ConstVal,
 }
 
 impl<S: ExprSink> CheckedVal<S> {
     fn int(val: S::Val, const_val: ConstVal) -> Self {
         debug_assert!(S::val_ty(&val).int().is_some());
-        Self { val, ptr: None, const_val }
+        Self { val, ptr: None, quals: Quals::NONE, const_val }
     }
 
     fn ptr(val: S::Val, pointee: CType, is_void_ptr_npc: bool) -> Self {
@@ -660,15 +693,30 @@ impl<S: ExprSink> CheckedVal<S> {
         Self {
             val,
             ptr: Some(PtrMeta { pointee, is_void_ptr_npc }),
+            quals: Quals::NONE,
             const_val: ConstVal::NotIce,
         }
     }
 
-    fn from_scalar(val: S::Val, ty: ScalarCType, const_val: ConstVal) -> Self {
-        match ty {
-            ScalarCType::Int(_) => Self::int(val, const_val),
-            ScalarCType::Ptr(pointee) => Self::ptr(val, *pointee, false),
+    fn from_scalar(val: S::Val, ty: CType, const_val: ConstVal) -> Self {
+        let quals = ty.quals();
+        match ty.without_top_quals() {
+            CType::Int(_) => Self { val, ptr: None, quals, const_val },
+            CType::Ptr(pointee) => Self {
+                val,
+                ptr: Some(PtrMeta { pointee: *pointee, is_void_ptr_npc: false }),
+                quals,
+                const_val,
+            },
+            other => unreachable!("from_scalar takes a scalar type, not `{other}`"),
         }
+    }
+
+    fn with_void_ptr_npc(mut self, npc: bool) -> Self {
+        if let Some(meta) = &mut self.ptr {
+            meta.is_void_ptr_npc = npc;
+        }
+        self
     }
 
     fn scalar_ty(&self) -> ScalarTy {
@@ -687,19 +735,16 @@ impl<S: ExprSink> CheckedVal<S> {
         }
     }
 
-    fn to_scalar_ctype(&self) -> ScalarCType {
-        match self.val_ty() {
-            ValTy::Int(i) => ScalarCType::Int(i),
-            ValTy::Ptr(p) => ScalarCType::Ptr(Box::new(p.clone())),
-        }
-    }
-
     fn to_ctype(&self) -> CType {
-        self.to_scalar_ctype().into_ctype()
+        let base = match self.val_ty() {
+            ValTy::Int(i) => CType::Int(i),
+            ValTy::Ptr(p) => CType::Ptr(Box::new(p.clone())),
+        };
+        CType::qualified(self.quals, base)
     }
 
     fn is_void_ptr(&self) -> bool {
-        matches!(&self.ptr, Some(p) if p.pointee == CType::Void)
+        matches!(&self.ptr, Some(p) if *p.pointee.unqual_top() == CType::Void)
     }
 
     /// A null pointer constant (N3220 6.3.2.3p3): an integer constant
@@ -719,36 +764,35 @@ impl<S: ExprSink> CheckedVal<S> {
 
 // Type of an lvalue before lvalue conversion or array decay (N3220 6.3.2.1).
 enum PlaceTy {
-    Scalar(ScalarCType),
+    Scalar(CType),
     Array { elem: Box<CType>, len: Option<u64> },
     Void,
 }
 
 impl PlaceTy {
-    fn from_object(ty: &ObjectTy) -> Self {
-        match ty {
-            ObjectTy::Scalar(s) => Self::Scalar(s.clone()),
-            ObjectTy::Array { elem, len, .. } => {
-                Self::Array { elem: elem.clone(), len: Some(*len) }
-            }
+    fn from_object(ty: &CType) -> Self {
+        match ty.unqual_top() {
+            CType::Array(elem, len) => Self::Array { elem: elem.clone(), len: *len },
+            CType::Void => Self::Void,
+            _ => Self::Scalar(ty.clone()),
         }
     }
 
     fn from_pointee(ty: CType) -> Self {
-        match ty {
+        match ty.unqual_top() {
             CType::Void => Self::Void,
-            CType::Array(elem, len) => Self::Array { elem, len },
-            CType::Int(i) => Self::Scalar(ScalarCType::Int(i)),
-            CType::Ptr(inner) => Self::Scalar(ScalarCType::Ptr(inner)),
+            CType::Array(elem, len) => Self::Array { elem: elem.clone(), len: *len },
+            CType::Int(_) | CType::Ptr(_) => Self::Scalar(ty),
             CType::Float | CType::Double | CType::Func(_) => {
                 unreachable!("validated pointers only point to void, arrays, or supported scalars")
             }
+            CType::Qual(..) => unreachable!("unqual_top peels the wrapper"),
         }
     }
 
     fn into_ctype(self) -> CType {
         match self {
-            Self::Scalar(s) => s.into_ctype(),
+            Self::Scalar(s) => s,
             Self::Array { elem, len } => CType::Array(elem, len),
             Self::Void => CType::Void,
         }
@@ -778,7 +822,7 @@ enum ExtItem {
 
 enum CastTarget {
     Void,
-    Scalar(ScalarCType),
+    Scalar(CType),
 }
 
 struct ProtoParam {
@@ -801,6 +845,12 @@ pub struct Sema {
     // Label name space for the current function (6.2.1p3, 6.2.3), gathered
     // before the body walk so forward `goto`s resolve.
     labels: HashMap<String, LabelId>,
+    // Qualified object and prototype-parameter types (6.7.4), kept beside
+    // the erased types in `info` so the checked program never carries them.
+    qual_objs: HashMap<ObjId, CType>,
+    qual_decls: HashMap<DeclId, CType>,
+    // The qualified composite type of each known function entity (6.2.7p4).
+    qual_funcs: HashMap<FuncId, QFuncTy>,
 }
 
 impl Default for Sema {
@@ -813,6 +863,9 @@ impl Default for Sema {
             next_loop: 0,
             next_switch: 0,
             labels: HashMap::new(),
+            qual_objs: HashMap::new(),
+            qual_decls: HashMap::new(),
+            qual_funcs: HashMap::new(),
         }
     }
 }
@@ -846,7 +899,7 @@ impl Sema {
                 ExtDeclKind::FuncDef { header, body } => {
                     let (id, visible_ty, proto_params) = self.declare_func(header, true, &span)?;
                     let (params, checked_body, body_span) =
-                        self.check_func_body(id, visible_ty.ret(), &proto_params, body)?;
+                        self.check_func_body(id, visible_ty.ret.as_ref(), &proto_params, body)?;
                     funcs.push(checked::Function::new(id, params, checked_body, body_span));
                 }
             }
@@ -876,7 +929,7 @@ impl Sema {
     fn check_func_body(
         &mut self,
         func: FuncId,
-        ret: Option<&ScalarCType>,
+        ret: Option<&CType>,
         proto_params: &[ProtoParam],
         body: Stmt,
     ) -> Result<(Vec<checked::Param>, Vec<checked::Stmt>, Span)> {
@@ -918,15 +971,15 @@ impl Sema {
         header: FuncHeader,
         defined: bool,
         span: &Span,
-    ) -> Result<(FuncId, CheckedFuncTy, Vec<ProtoParam>)> {
-        let ret = self.resolve_type(header.ret)?;
-        if matches!(ret, CType::Array(..)) {
+    ) -> Result<(FuncId, QFuncTy, Vec<ProtoParam>)> {
+        let ret = self.resolve_type(header.ret, span)?;
+        if matches!(ret.unqual_top(), CType::Array(..)) {
             return Err(span.clone().into_error(anyhow!(
                 "`{}` declared as a function returning an array",
                 header.name
             )));
         }
-        if matches!(ret, CType::Func(_)) {
+        if matches!(ret.unqual_top(), CType::Func(_)) {
             return Err(span.clone().into_error(anyhow!(
                 "`{}` declared as a function returning a function",
                 header.name
@@ -935,7 +988,7 @@ impl Sema {
         let (param_tys, proto_params) = self.resolve_func_params(header.params)?;
         check_function_pointer(&ret, span)?;
         let ret_scalar = resolve_return_type(ret, span)?;
-        let ty = CheckedFuncTy::new(ret_scalar, param_tys, header.varargs);
+        let ty = QFuncTy { ret: ret_scalar, params: param_tys, varargs: header.varargs };
 
         let name = header.name;
         if matches!(
@@ -951,18 +1004,21 @@ impl Sema {
             None => {
                 let (_, func_id) =
                     self.info
-                        .insert_func(name.clone(), ty.clone(), defined, span.clone());
+                        .insert_func(name.clone(), erase_func_ty(&ty), defined, span.clone());
                 self.extern_funcs.insert(name.clone(), func_id);
+                self.qual_funcs.insert(func_id, ty.clone());
                 (func_id, ty)
             }
             Some(func_id) => {
-                let prev = self.info.func_mut(func_id);
-                let Some(entity_comp) = prev.ty().composite(&ty) else {
+                let prev = self.qual_funcs[&func_id].clone();
+                let Some(entity_comp) = prev.composite(&ty) else {
                     return Err(span
                         .clone()
                         .into_error(anyhow!("conflicting declaration of `{name}`")));
                 };
-                prev.set_ty(entity_comp);
+                self.qual_funcs.insert(func_id, entity_comp.clone());
+                let prev = self.info.func_mut(func_id);
+                prev.set_ty(erase_func_ty(&entity_comp));
                 if defined {
                     if prev.defined() {
                         return Err(span.clone().into_error(anyhow!("redefinition of `{name}`")));
@@ -994,6 +1050,7 @@ impl Sema {
         let mut params = Vec::with_capacity(proto_params.len());
         for (index, p) in proto_params.iter().enumerate() {
             let obj = self.info.promote_param(p.decl, func, index);
+            self.qual_objs.insert(obj, self.qual_decls[&p.decl].clone());
             if let Some(name) = self.info.objs()[obj].name() {
                 self.scopes.bind(name.to_owned(), ScopeEntry::Obj(obj));
             }
@@ -1005,41 +1062,39 @@ impl Sema {
     // N3220 6.7.6: construct a `CType` from parsed specifiers and derivations.
     // Callers impose context-specific constraints (complete object, scalar,
     // return type, cast target) through the typed validators below.
-    fn resolve_type(&mut self, parsed: ParsedType) -> Result<CType> {
+    fn resolve_type(&mut self, parsed: ParsedType, span: &Span) -> Result<CType> {
         let mut ty = parsed.base;
         for d in parsed.derived.into_iter().rev() {
             ty = match d {
-                Derived::Ptr => CType::Ptr(Box::new(ty)),
+                Derived::Ptr(quals) => CType::qualified(quals, CType::Ptr(Box::new(ty))),
                 Derived::Array(dim) => self.array_of(ty, dim)?,
                 Derived::Func { params, varargs, span } => {
-                    if matches!(ty, CType::Array(..) | CType::Func(_)) {
+                    if matches!(ty.unqual_top(), CType::Array(..) | CType::Func(_)) {
                         return Err(
                             span.into_error(anyhow!("function returning an array or function"))
                         );
                     }
                     let (param_tys, _) = self.resolve_func_params(params)?;
-                    CType::Func(Box::new(FuncTy {
-                        ret: ty,
-                        params: param_tys.into_iter().map(ScalarCType::into_ctype).collect(),
-                        varargs,
-                    }))
+                    CType::Func(Box::new(FuncTy { ret: ty, params: param_tys, varargs }))
                 }
             };
         }
+        check_restrict(&ty, span)?;
         Ok(ty)
     }
 
-    // Validate a local object declaration's type once into a complete `ObjectTy`
-    // carrying its `Layout` (for arrays) or `ScalarCType` (N3220 6.7p7).
+    // Validate a local object declaration's type once into its qualified
+    // sema type and the complete erased `ObjectTy` for the checked program
+    // (N3220 6.7p7).
     fn resolve_complete_object(
         &mut self,
         parsed: ParsedType,
         name: &str,
         span: &Span,
-    ) -> Result<ObjectTy> {
-        let ty = self.resolve_type(parsed)?;
+    ) -> Result<(CType, ObjectTy)> {
+        let ty = self.resolve_type(parsed, span)?;
         check_function_pointer(&ty, span)?;
-        match ty {
+        match ty.unqual_top().clone() {
             CType::Array(_, None) => Err(span
                 .clone()
                 .into_error(anyhow!("array size missing in `{name}`"))),
@@ -1048,22 +1103,20 @@ impl Sema {
                 .into_error(anyhow!("variable `{name}` declared `void`"))),
             CType::Array(elem, Some(len)) => {
                 if !supported_object(&elem) {
-                    let full = CType::Array(elem, Some(len));
                     return Err(span
                         .clone()
-                        .into_error(anyhow!("`{full}` locals are not yet supported (TBD)")));
+                        .into_error(anyhow!("`{ty}` locals are not yet supported (TBD)")));
                 }
-                let full = CType::Array(elem, Some(len));
-                let Some(layout) = full.layout() else {
+                let Some(layout) = ty.layout() else {
                     unreachable!("array_of validates complete element layout");
                 };
-                let CType::Array(elem, Some(len)) = full else {
-                    unreachable!();
-                };
-                Ok(ObjectTy::Array { elem, len, layout })
+                Ok((
+                    ty,
+                    ObjectTy::Array { elem: Box::new(elem.erase_quals()), len, layout },
+                ))
             }
-            other => match into_supported_scalar(other) {
-                Ok(scalar) => Ok(ObjectTy::Scalar(scalar)),
+            _ => match into_supported_scalar(ty.clone()) {
+                Ok(scalar) => Ok((ty, ObjectTy::Scalar(erase_scalar(&scalar)))),
                 Err(ty) => Err(span
                     .clone()
                     .into_error(anyhow!("`{ty}` locals are not yet supported (TBD)"))),
@@ -1074,7 +1127,7 @@ impl Sema {
     fn array_of(&mut self, elem: CType, dim: ArrayDim) -> Result<CType> {
         let span = dim.span;
         let err = |msg: &str| span.clone().into_error(anyhow!("{msg}"));
-        if elem == CType::Void {
+        if *elem.unqual_top() == CType::Void {
             return Err(err("declaration of an array of `void`"));
         }
         let Some(layout) = elem.layout() else {
@@ -1095,23 +1148,23 @@ impl Sema {
     fn resolve_func_params(
         &mut self,
         params: Vec<ast::Param>,
-    ) -> Result<(Vec<ScalarCType>, Vec<ProtoParam>)> {
+    ) -> Result<(Vec<CType>, Vec<ProtoParam>)> {
         self.in_scope(|this| {
             let mut param_tys = Vec::with_capacity(params.len());
             let mut proto_params = Vec::with_capacity(params.len());
             for p in params {
-                let raw_ty = this.resolve_type(p.ty)?;
+                let raw_ty = this.resolve_type(p.ty, &p.span)?;
                 // Parameter adjustment (N3220 6.7.6.3p7–p8).
-                let ty = match raw_ty {
+                let ty = match raw_ty.unqual_top().clone() {
                     CType::Array(elem, _) => CType::Ptr(elem),
-                    CType::Func(_) => CType::Ptr(Box::new(raw_ty)),
-                    other => other,
+                    CType::Func(_) => CType::Ptr(Box::new(raw_ty.clone())),
+                    _ => raw_ty.clone(),
                 };
-                if ty == CType::Void {
+                if *ty.unqual_top() == CType::Void {
                     return Err(p.span.into_error(anyhow!("parameter has `void` type")));
                 }
                 check_function_pointer(&ty, &p.span)?;
-                let scalar_cty = match into_supported_scalar(ty) {
+                let scalar_cty = match into_supported_scalar(ty.clone()) {
                     Ok(s) => s,
                     Err(ty) => {
                         return Err(p
@@ -1119,7 +1172,12 @@ impl Sema {
                             .into_error(anyhow!("`{ty}` parameters are not yet supported (TBD)")));
                     }
                 };
-                let scalar = scalar_cty.scalar_ty();
+                let scalar = scalar_ty_of(&scalar_cty);
+                // Top-level qualifiers on a parameter do not affect function
+                // type compatibility (6.7.7.4p14): the adjusted type used for
+                // compatibility and calls drops them, while `scalar_cty`
+                // keeps them for the definition's own parameter object.
+                let compat_ty = scalar_cty.without_top_quals();
                 // One prototype scope per parameter list (6.2.1p4), where a
                 // name is declared once (6.7p3). Unnamed parameters still
                 // receive an identity and argument slot (6.9.1p6).
@@ -1130,13 +1188,14 @@ impl Sema {
                         .span
                         .into_error(anyhow!("redeclaration of parameter `{name}`")));
                 }
-                let decl = this
-                    .info
-                    .insert_proto_param(p.name.clone(), scalar_cty.clone(), p.span);
+                let decl =
+                    this.info
+                        .insert_proto_param(p.name.clone(), erase_scalar(&scalar_cty), p.span);
+                this.qual_decls.insert(decl, scalar_cty);
                 if let Some(name) = p.name {
                     this.scopes.bind(name, ScopeEntry::ProtoParam(decl));
                 }
-                param_tys.push(scalar_cty);
+                param_tys.push(compat_ty);
                 proto_params.push(ProtoParam { decl, ty: scalar });
             }
             Ok((param_tys, proto_params))
@@ -1239,7 +1298,7 @@ impl Sema {
 
     fn declare_local(&mut self, func: FuncId, item: InitDeclarator) -> Result<LocalDecl> {
         let name = item.name;
-        let obj_ty = self.resolve_complete_object(item.ty, &name, &item.span)?;
+        let (qual_ty, obj_ty) = self.resolve_complete_object(item.ty, &name, &item.span)?;
         if matches!(obj_ty, ObjectTy::Array { .. }) && item.init.is_some() {
             return Err(item
                 .span
@@ -1253,6 +1312,7 @@ impl Sema {
         let obj = self
             .info
             .insert_local(func, name.clone(), obj_ty.clone(), item.span.clone());
+        self.qual_objs.insert(obj, qual_ty.clone());
         self.scopes.bind(name, ScopeEntry::Obj(obj));
 
         match obj_ty {
@@ -1262,7 +1322,7 @@ impl Sema {
                     Some(init) => {
                         let v = self.check_val::<Emit>(init)?;
                         // initialization converts as assignment does (6.7.10p12)
-                        Some(convert_assign(&scalar, v)?.val)
+                        Some(convert_assign(&qual_ty, v)?.val)
                     }
                     None => None,
                 };
@@ -1326,7 +1386,7 @@ impl Sema {
         &mut self,
         stmt: Stmt,
         func: FuncId,
-        ret: Option<&ScalarCType>,
+        ret: Option<&CType>,
     ) -> Result<checked::Stmt> {
         let span = stmt.span;
         match stmt.kind {
@@ -1424,7 +1484,7 @@ impl Sema {
         id: LoopId,
         body: Stmt,
         func: FuncId,
-        ret: Option<&ScalarCType>,
+        ret: Option<&CType>,
     ) -> Result<checked::Stmt> {
         self.cf.push(CfEntry::Loop(id));
         let res = self.check_stmt(body, func, ret);
@@ -1440,7 +1500,7 @@ impl Sema {
         step: Option<Expr>,
         body: Stmt,
         func: FuncId,
-        ret: Option<&ScalarCType>,
+        ret: Option<&CType>,
         span: Span,
     ) -> Result<checked::Stmt> {
         let id = self.next_loop_id();
@@ -1482,7 +1542,7 @@ impl Sema {
         disc: Expr,
         body: Stmt,
         func: FuncId,
-        ret: Option<&ScalarCType>,
+        ret: Option<&CType>,
         span: Span,
     ) -> Result<checked::Stmt> {
         // The controlling expression must have integer type (6.8.4.2p1);
@@ -1496,7 +1556,7 @@ impl Sema {
         };
         // it undergoes the integer promotions (6.8.4.2p5)
         let promoted = ity.promote();
-        let disc = convert_val(checked, ScalarCType::Int(promoted)).val;
+        let disc = convert_val(checked, CType::Int(promoted)).val;
         let id = self.next_switch_id();
         self.cf.push(CfEntry::Switch(SwitchAcc {
             id,
@@ -1512,7 +1572,7 @@ impl Sema {
     fn check_return(
         &mut self,
         expr: Option<Expr>,
-        ret: Option<&ScalarCType>,
+        ret: Option<&CType>,
         span: Span,
     ) -> Result<checked::Stmt> {
         match (expr, ret) {
@@ -1537,8 +1597,7 @@ impl Sema {
             }
             (None, None) => Ok(checked::Stmt::ret(None, span)),
             (None, Some(ret)) => Err(span.into_error(anyhow!(
-                "`return;` with no value in a function returning `{}`",
-                ret.to_ctype()
+                "`return;` with no value in a function returning `{ret}`",
             ))),
         }
     }
@@ -1605,19 +1664,14 @@ impl Sema {
                 Err(span.into_error(anyhow!("function designators are not yet supported (TBD)")))
             }
             ScopeEntry::Obj(obj_id) => {
-                let ty = PlaceTy::from_object(self.info.objs()[obj_id].ty());
+                let ty = PlaceTy::from_object(&self.qual_objs[&obj_id]);
                 Ok(CheckedPlace { place: S::place_local(obj_id), ty, span })
             }
-            ScopeEntry::ProtoParam(decl_id) => {
-                let DeclKind::ProtoParam { ty } = self.info.decls()[decl_id].kind() else {
-                    unreachable!("ProtoParam scope entries always refer to ProtoParam decls");
-                };
-                Ok(CheckedPlace {
-                    place: S::place_proto_param(),
-                    ty: PlaceTy::Scalar(ty.clone()),
-                    span,
-                })
-            }
+            ScopeEntry::ProtoParam(decl_id) => Ok(CheckedPlace {
+                place: S::place_proto_param(),
+                ty: PlaceTy::Scalar(self.qual_decls[&decl_id].clone()),
+                span,
+            }),
         }
     }
 
@@ -1687,8 +1741,14 @@ impl Sema {
                     CheckedOptVal::Val(rhs) => {
                         let const_val = ConstVal::comma(lhs.const_void, rhs.const_val);
                         let ptr = rhs.ptr;
+                        let quals = rhs.quals;
                         let val = S::comma(lhs.expr, rhs.val, span);
-                        Ok(CheckedOptVal::Val(CheckedVal { val, ptr, const_val }))
+                        Ok(CheckedOptVal::Val(CheckedVal {
+                            val,
+                            ptr,
+                            quals,
+                            const_val,
+                        }))
                     }
                 }
             }
@@ -1731,14 +1791,13 @@ impl Sema {
         match expr.kind {
             ExprKind::Ident { name } => match self.scopes.lookup(&name) {
                 None => Err(span.into_error(anyhow!("use of undeclared identifier `{name}`"))),
-                Some(ScopeEntry::Func { ty, .. }) => Ok(CType::Func(Box::new(ty.to_func_ty()))),
-                Some(ScopeEntry::Obj(obj_id)) => Ok(self.info.objs()[*obj_id].ty().to_ctype()),
-                Some(ScopeEntry::ProtoParam(decl_id)) => {
-                    let DeclKind::ProtoParam { ty } = self.info.decls()[*decl_id].kind() else {
-                        unreachable!("ProtoParam scope entries always refer to ProtoParam decls");
-                    };
-                    Ok(ty.to_ctype())
-                }
+                Some(ScopeEntry::Func { ty, .. }) => Ok(CType::Func(Box::new(FuncTy {
+                    ret: ty.ret.clone().unwrap_or(CType::Void),
+                    params: ty.params.clone(),
+                    varargs: ty.varargs,
+                }))),
+                Some(ScopeEntry::Obj(obj_id)) => Ok(self.qual_objs[obj_id].clone()),
+                Some(ScopeEntry::ProtoParam(decl_id)) => Ok(self.qual_decls[decl_id].clone()),
             },
             ExprKind::Deref { expr: inner } => {
                 Ok(self.check_deref::<DryRun>(*inner, span)?.ty.into_ctype())
@@ -1771,8 +1830,8 @@ impl Sema {
         span: Span,
     ) -> Result<CheckedOptVal<S>> {
         let op = if align { "alignof" } else { "sizeof" };
-        let ty = self.resolve_type(parsed)?;
-        if matches!(ty, CType::Func(_)) {
+        let ty = self.resolve_type(parsed, &span)?;
+        if matches!(ty.unqual_top(), CType::Func(_)) {
             return Err(
                 span.into_error(anyhow!("invalid application of `{op}` to a function type"))
             );
@@ -1794,7 +1853,7 @@ impl Sema {
     ) -> Result<CheckedOptVal<S>> {
         let (func_id, param_tys, varargs, ret) = match self.scopes.lookup(name) {
             Some(ScopeEntry::Func { id, ty }) => {
-                (*id, ty.params().to_vec(), ty.varargs(), ty.ret().cloned())
+                (*id, ty.params.clone(), ty.varargs, ty.ret.clone())
             }
             Some(ScopeEntry::Obj(_) | ScopeEntry::ProtoParam(_)) => {
                 return Err(span.into_error(anyhow!("called object `{name}` is not a function")));
@@ -1822,7 +1881,7 @@ impl Sema {
                 const_void: ConstVoid::NotIce,
             })),
             Some(ret) => {
-                let val = S::call_val(func_id, checked_args, ret.scalar_ty(), span);
+                let val = S::call_val(func_id, checked_args, scalar_ty_of(&ret), span);
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                     val,
                     ret,
@@ -1862,18 +1921,17 @@ impl Sema {
                 // constant absorbed into the other, or `void *` (6.5.15p6);
                 // arithmetic arms balance under UAC (p5).
                 let result_ty = match (t.val_ty(), v.val_ty()) {
-                    (ValTy::Int(lt), ValTy::Int(rt)) => {
-                        ScalarCType::Int(IntTy::usual_arith(lt, rt))
-                    }
+                    (ValTy::Int(lt), ValTy::Int(rt)) => CType::Int(IntTy::usual_arith(lt, rt)),
                     (ValTy::Ptr(lp), ValTy::Ptr(rp)) => {
-                        if let Some(common) = lp.composite(rp) {
-                            ScalarCType::Ptr(Box::new(common))
+                        if let Some(common) = lp.common(rp) {
+                            CType::Ptr(Box::new(common))
                         } else if t.is_npc() {
-                            ScalarCType::Ptr(Box::new(rp.clone()))
+                            CType::Ptr(Box::new(rp.clone()))
                         } else if v.is_npc() {
-                            ScalarCType::Ptr(Box::new(lp.clone()))
+                            CType::Ptr(Box::new(lp.clone()))
                         } else if t.is_void_ptr() || v.is_void_ptr() {
-                            ScalarCType::Ptr(Box::new(CType::Void))
+                            let quals = lp.quals() | rp.quals();
+                            CType::Ptr(Box::new(CType::qualified(quals, CType::Void)))
                         } else {
                             return Err(span.into_error(anyhow!(
                                 "type mismatch in conditional expression (`{}` vs `{}`)",
@@ -1883,10 +1941,10 @@ impl Sema {
                         }
                     }
                     (ValTy::Ptr(lp), ValTy::Int(_)) if v.is_npc() => {
-                        ScalarCType::Ptr(Box::new(lp.clone()))
+                        CType::Ptr(Box::new(lp.clone()))
                     }
                     (ValTy::Int(_), ValTy::Ptr(rp)) if t.is_npc() => {
-                        ScalarCType::Ptr(Box::new(rp.clone()))
+                        CType::Ptr(Box::new(rp.clone()))
                     }
                     _ => {
                         return Err(span.into_error(anyhow!(
@@ -1958,8 +2016,8 @@ impl Sema {
         span: Span,
     ) -> Result<CheckedOptVal<S>> {
         let place_ty = check_modifiable(&target)?;
-        match (&place_ty, rhs.val_ty()) {
-            (ScalarCType::Ptr(pointee), ValTy::Int(_)) if matches!(op, BinOp::Add | BinOp::Sub) => {
+        match (place_ty.unqual_top(), rhs.val_ty()) {
+            (CType::Ptr(pointee), ValTy::Int(_)) if matches!(op, BinOp::Add | BinOp::Sub) => {
                 let elem_size = resolve_ptr_step(pointee, &span)?;
                 let dir = if op == BinOp::Add {
                     PtrStepDir::Add
@@ -1973,9 +2031,9 @@ impl Sema {
                     ConstVal::NotIce,
                 )))
             }
-            (ScalarCType::Int(l_ity), ValTy::Int(r_ity)) => {
+            (CType::Int(l_ity), ValTy::Int(r_ity)) => {
                 let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, *l_ity, r_ity);
-                let rhs = convert_val(rhs, ScalarCType::Int(rhs_ty));
+                let rhs = convert_val(rhs, CType::Int(rhs_ty));
                 let val = S::int_update(
                     target.place,
                     *l_ity,
@@ -1988,8 +2046,7 @@ impl Sema {
                 Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)))
             }
             _ => Err(span.into_error(anyhow!(
-                "invalid operands to `{op}=` (`{}` and `{}`)",
-                place_ty.to_ctype(),
+                "invalid operands to `{op}=` (`{place_ty}` and `{}`)",
                 rhs.to_ctype()
             ))),
         }
@@ -2022,7 +2079,7 @@ impl Sema {
                     return Err(span.into_error(anyhow!("{msg}")));
                 };
                 let promoted = ity.promote();
-                let operand = convert_val(operand, ScalarCType::Int(promoted));
+                let operand = convert_val(operand, CType::Int(promoted));
                 let (val, const_val) = match op {
                     UnOp::Plus => (S::with_span(operand.val, span), operand.const_val),
                     UnOp::Neg => {
@@ -2052,13 +2109,13 @@ impl Sema {
         inner: Expr,
         span: Span,
     ) -> Result<CheckedOptVal<S>> {
-        let ty = self.resolve_type(parsed)?;
-        if matches!(ty, CType::Func(_)) {
+        let ty = self.resolve_type(parsed, &span)?;
+        if matches!(ty.unqual_top(), CType::Func(_)) {
             return Err(span.into_error(anyhow!("cast specifies function type")));
         }
         check_function_pointer(&ty, &span)?;
         // a cast to `void` discards its operand's value, if any (6.3.2.2)
-        if ty == CType::Void {
+        if *ty.unqual_top() == CType::Void {
             let inner = self.check_void::<S>(inner)?;
             return Ok(CheckedOptVal::Void(CheckedVoid {
                 expr: S::void_cast(inner.expr, span),
@@ -2070,15 +2127,16 @@ impl Sema {
             unreachable!("void cast handled above");
         };
         let from_ty = operand.scalar_ty();
-        let is_void_ptr_npc =
-            target.is_void_ptr() && from_ty.int().is_some() && operand.const_val.is_zero();
-        let target_sty = target.scalar_ty();
+        let is_void_ptr_npc = matches!(target.unqual_top(), CType::Ptr(inner) if *inner.unqual_top() == CType::Void)
+            && from_ty.int().is_some()
+            && operand.const_val.is_zero();
+        let target_sty = scalar_ty_of(&target);
         let const_val = operand.const_val.convert(from_ty, target_sty);
         let val = S::convert(operand.val, target_sty, span);
-        let checked = match target {
-            ScalarCType::Int(_) => CheckedVal::int(val, const_val),
-            ScalarCType::Ptr(pointee) => CheckedVal::ptr(val, *pointee, is_void_ptr_npc),
-        };
+        // a cast converts without qualification constraints (6.5.4p4): the
+        // target's qualifiers, added or dropped, are the result's
+        let checked =
+            CheckedVal::from_scalar(val, target, const_val).with_void_ptr_npc(is_void_ptr_npc);
         Ok(CheckedOptVal::Val(checked))
     }
 
@@ -2111,16 +2169,16 @@ impl Sema {
         if is_comparison(op) {
             let common = IntTy::usual_arith(l_ity, r_ity);
             let pred = resolve_cmp_pred(op, common.is_signed());
-            let l = convert_val(l, ScalarCType::Int(common));
-            let r = convert_val(r, ScalarCType::Int(common));
+            let l = convert_val(l, CType::Int(common));
+            let r = convert_val(r, CType::Int(common));
             let const_val = l.const_val.cmp(r.const_val, pred);
             let val = S::cmp(pred, l.val, r.val, span);
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, const_val)));
         }
 
         let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, l_ity, r_ity);
-        let l = convert_val(l, ScalarCType::Int(comp_ty));
-        let r = convert_val(r, ScalarCType::Int(rhs_ty));
+        let l = convert_val(l, CType::Int(comp_ty));
+        let r = convert_val(r, CType::Int(rhs_ty));
         let const_val = l
             .const_val
             .int_bin(r.const_val, ibin, comp_ty, rhs_ty, &span);
@@ -2138,20 +2196,20 @@ impl Sema {
         if is_comparison(op) {
             let (lhs, rhs) = match (op, l.val_ty(), r.val_ty()) {
                 (BinOp::Eq | BinOp::Ne, ValTy::Ptr(lp), ValTy::Ptr(rp))
-                    if lp.compatible(rp) || l.is_void_ptr() || r.is_void_ptr() =>
+                    if lp.compatible_ignoring_quals(rp) || l.is_void_ptr() || r.is_void_ptr() =>
                 {
                     (l.val, r.val)
                 }
                 (BinOp::Eq | BinOp::Ne, ValTy::Int(_), ValTy::Ptr(rp)) if l.is_npc() => {
                     let rp = rp.clone();
-                    (convert_val(l, ScalarCType::Ptr(Box::new(rp))).val, r.val)
+                    (convert_val(l, CType::Ptr(Box::new(rp))).val, r.val)
                 }
                 (BinOp::Eq | BinOp::Ne, ValTy::Ptr(lp), ValTy::Int(_)) if r.is_npc() => {
                     let lp = lp.clone();
-                    (l.val, convert_val(r, ScalarCType::Ptr(Box::new(lp))).val)
+                    (l.val, convert_val(r, CType::Ptr(Box::new(lp))).val)
                 }
                 (BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge, ValTy::Ptr(lp), ValTy::Ptr(rp))
-                    if lp.compatible(rp) =>
+                    if lp.compatible_ignoring_quals(rp) =>
                 {
                     (l.val, r.val)
                 }
@@ -2188,7 +2246,7 @@ impl Sema {
                 let val = S::ptr_step(ptr, r.val, PtrStepDir::Sub, elem_size, false, span);
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, pointee, false)))
             }
-            (BinOp::Sub, ValTy::Ptr(lp), ValTy::Ptr(rp)) if lp.compatible(rp) => {
+            (BinOp::Sub, ValTy::Ptr(lp), ValTy::Ptr(rp)) if lp.compatible_ignoring_quals(rp) => {
                 // Both sides must point to complete types even when compatible
                 // (e.g. `int (*)[3]` minus `int (*)[]`).
                 let elem_size = resolve_ptr_step(lp, &span)?;
@@ -2228,12 +2286,14 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
     ))
 }
 
-fn resolve_return_type(ty: CType, span: &Span) -> Result<Option<ScalarCType>> {
-    if ty == CType::Void {
+fn resolve_return_type(ty: CType, span: &Span) -> Result<Option<CType>> {
+    if *ty.unqual_top() == CType::Void {
         return Ok(None);
     }
     match into_supported_scalar(ty) {
-        Ok(scalar) => Ok(Some(scalar)),
+        // top-level qualifiers on the return type do not affect the
+        // function type either (6.7.7.4p14 has the parameter case)
+        Ok(scalar) => Ok(Some(scalar.without_top_quals())),
         Err(ty) => Err(span
             .clone()
             .into_error(anyhow!("`{ty}` functions are not yet supported (TBD)"))),
@@ -2241,10 +2301,10 @@ fn resolve_return_type(ty: CType, span: &Span) -> Result<Option<ScalarCType>> {
 }
 
 fn resolve_cast_target(ty: CType, span: &Span) -> Result<CastTarget> {
-    if ty == CType::Void {
+    if *ty.unqual_top() == CType::Void {
         return Ok(CastTarget::Void);
     }
-    if matches!(ty, CType::Array(..)) {
+    if matches!(ty.unqual_top(), CType::Array(..)) {
         return Err(span
             .clone()
             .into_error(anyhow!("cast specifies array type `{ty}`")));
@@ -2260,7 +2320,9 @@ fn resolve_cast_target(ty: CType, span: &Span) -> Result<CastTarget> {
 /// Explicit value-category conversion of an lvalue (N3220 6.3.2.1):
 /// scalar lvalues undergo lvalue conversion (`Load`), arrays decay to a
 /// pointer to their first element (`ArrayDecay`), and `*v` of a `void *`
-/// evaluates only the pointer (`Discard`).
+/// evaluates only the pointer (`Discard`). Lvalue conversion drops the
+/// lvalue type's top-level qualifiers (6.3.2.1p2), while a pointee's
+/// qualifiers (`const int *`) survive in the resulting pointer type.
 fn rvalue_conversion<S: ExprSink>(target: CheckedPlace<S>) -> CheckedOptVal<S> {
     let span = target.span;
     match target.ty {
@@ -2273,17 +2335,21 @@ fn rvalue_conversion<S: ExprSink>(target: CheckedPlace<S>) -> CheckedOptVal<S> {
             CheckedOptVal::Val(CheckedVal::ptr(val, *elem, false))
         }
         PlaceTy::Scalar(scalar) => {
-            let val = S::load(target.place, scalar.scalar_ty(), span);
-            CheckedOptVal::Val(CheckedVal::from_scalar(val, scalar, ConstVal::NotIce))
+            let val = S::load(target.place, scalar_ty_of(&scalar), span);
+            CheckedOptVal::Val(CheckedVal::from_scalar(
+                val,
+                scalar.without_top_quals(),
+                ConstVal::NotIce,
+            ))
         }
     }
 }
 
 /// Convert a checked scalar value to `to`, inserting an explicit `Convert` node
 /// whenever its `ScalarTy` changes.
-fn convert_val<S: ExprSink>(src: CheckedVal<S>, to: ScalarCType) -> CheckedVal<S> {
+fn convert_val<S: ExprSink>(src: CheckedVal<S>, to: CType) -> CheckedVal<S> {
     let from_sty = src.scalar_ty();
-    let to_sty = to.scalar_ty();
+    let to_sty = scalar_ty_of(&to);
     let const_val = src.const_val.convert(from_sty, to_sty);
     let val = if from_sty == to_sty {
         src.val
@@ -2294,26 +2360,58 @@ fn convert_val<S: ExprSink>(src: CheckedVal<S>, to: ScalarCType) -> CheckedVal<S
     CheckedVal::from_scalar(val, to, const_val)
 }
 
+/// Can a pointer to `src` be assigned to a pointer to `dst` (N3220 6.5.16.1p2)?
+/// Qualifiers may be added at the pointed-to level — `int *` assigns to
+/// `const int *` and to `const void *` — but deeper levels must match
+/// exactly, so `int **` does not assign to `const int **`.
+fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool) -> bool {
+    let (dq, sq) = (dst.quals(), src.quals());
+    if add_quals {
+        if !sq.is_subset_of(dq) {
+            return false;
+        }
+    } else if dq != sq {
+        return false;
+    }
+    match (dst.unqual_top(), src.unqual_top()) {
+        // a `void` pointee matches any object type, but only at the level
+        // being assigned: `int **` does not assign to `void **`.
+        (CType::Void, _) | (_, CType::Void) if add_quals => true,
+        (CType::Void, CType::Void) => true,
+        (CType::Ptr(a), CType::Ptr(b)) => pointee_assignable(a, b, false),
+        (CType::Array(a, n), CType::Array(b, m)) => {
+            (n.is_none() || m.is_none() || n == m) && pointee_assignable(a, b, add_quals)
+        }
+        (CType::Int(a), CType::Int(b)) => a == b,
+        (CType::Func(a), CType::Func(b)) => {
+            a.ret.erase_quals() == b.ret.erase_quals()
+                && a.params.iter().map(CType::erase_quals).collect::<Vec<_>>()
+                    == b.params.iter().map(CType::erase_quals).collect::<Vec<_>>()
+                && a.varargs == b.varargs
+        }
+        _ => false,
+    }
+}
+
 /// The simple-assignment constraint and conversion (N3220 6.5.16.1p1), shared
 /// by `=`, initializers, `return`, and call arguments. Erroring (not warning)
 /// on pointer mismatches matches GCC 14+, where C23 hardened these.
-fn convert_assign<S: ExprSink>(dst: &ScalarCType, src: CheckedVal<S>) -> Result<CheckedVal<S>> {
-    let ok = match (dst, src.val_ty()) {
-        (ScalarCType::Ptr(dp), ValTy::Ptr(sp)) => {
-            dp.compatible(sp) || dst.is_void_ptr() || src.is_void_ptr()
-        }
+fn convert_assign<S: ExprSink>(dst: &CType, src: CheckedVal<S>) -> Result<CheckedVal<S>> {
+    let ok = match (dst.unqual_top(), src.val_ty()) {
+        (CType::Ptr(dp), ValTy::Ptr(sp)) => pointee_assignable(dp, sp, true),
         // a null pointer constant converts to any pointer type (6.3.2.3p3)
-        (ScalarCType::Ptr(_), ValTy::Int(_)) => src.is_npc(),
+        (CType::Ptr(_), ValTy::Int(_)) => src.is_npc(),
         // a pointer assigns to `bool` (the `!= 0` test) but no other integer
-        (ScalarCType::Int(IntTy::Bool), ValTy::Ptr(_)) => true,
-        (ScalarCType::Int(_), ValTy::Ptr(_)) => false,
-        (ScalarCType::Int(_), ValTy::Int(_)) => true,
+        (CType::Int(IntTy::Bool), ValTy::Ptr(_)) => true,
+        (CType::Int(_), ValTy::Ptr(_)) => false,
+        (CType::Int(_), ValTy::Int(_)) => true,
+        _ => false,
     };
     if !ok {
         return Err(src.span().clone().into_error(anyhow!(
             "incompatible types assigning `{}` to `{}`",
             src.to_ctype(),
-            dst.to_ctype()
+            dst
         )));
     }
     Ok(convert_val(src, dst.clone()))
@@ -2409,7 +2507,7 @@ fn resolve_ptr_step(pointee: &CType, span: &Span) -> Result<i64> {
 // Function types are represented for declarator constraints and compatibility;
 // calling through their pointers remains outside the supported subset.
 fn check_function_pointer(ty: &CType, span: &Span) -> Result<()> {
-    match ty {
+    match ty.unqual_top() {
         CType::Func(_) => Err(span
             .clone()
             .into_error(anyhow!("function pointers are not yet supported (TBD)"))),
@@ -2418,24 +2516,73 @@ fn check_function_pointer(ty: &CType, span: &Span) -> Result<()> {
     }
 }
 
+/// The constraint of 6.7.4.2p2: `restrict` qualifies only a pointer to an
+/// object type (the `void *` case GCC also accepts), never the type in a
+/// declaration specifier run (`restrict int`) and never a function pointer.
+fn check_restrict(ty: &CType, span: &Span) -> Result<()> {
+    if ty.quals().contains(Quals::RESTRICT) {
+        let ok = matches!(ty.unqual_top(), CType::Ptr(inner) if inner.is_object() || *inner.unqual_top() == CType::Void);
+        if !ok {
+            return Err(span.clone().into_error(anyhow!(
+                "invalid use of `restrict` (only a pointer to an object type)"
+            )));
+        }
+    }
+    match ty.unqual_top() {
+        CType::Ptr(inner) | CType::Array(inner, _) => check_restrict(inner, span),
+        CType::Func(sig) => {
+            check_restrict(&sig.ret, span)?;
+            sig.params.iter().try_for_each(|p| check_restrict(p, span))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The machine scalar type of a qualified sema scalar type.
+fn scalar_ty_of(ty: &CType) -> ScalarTy {
+    match ty.unqual_top() {
+        CType::Int(i) => ScalarTy::Int(*i),
+        CType::Ptr(_) => ScalarTy::Ptr,
+        other => unreachable!("scalar_ty_of takes a scalar type, not `{other}`"),
+    }
+}
+
+// Qualifiers are erased here, the one point where qualified sema types
+// become checked types: they have no code generation effect in this
+// spill-everything backend (volatile included), so nothing downstream of
+// the checked program needs them.
+fn erase_scalar(ty: &CType) -> ScalarCType {
+    match ty.erase_quals().unqual_top().clone() {
+        CType::Int(i) => ScalarCType::Int(i),
+        CType::Ptr(inner) => ScalarCType::Ptr(inner),
+        other => unreachable!("erase_scalar takes a scalar type, not `{other}`"),
+    }
+}
+
+fn erase_func_ty(ty: &QFuncTy) -> CheckedFuncTy {
+    let ret = ty.ret.as_ref().map(erase_scalar);
+    let params = ty.params.iter().map(erase_scalar).collect();
+    CheckedFuncTy::new(ret, params, ty.varargs)
+}
+
 /// Validate a `CType` as a scalar in the currently supported subset: integer
 /// types (`bool`..`long long`, both signednesses) and pointers to `void` or
 /// any supported object.
-fn into_supported_scalar(ty: CType) -> std::result::Result<ScalarCType, CType> {
-    match ty {
-        CType::Int(i) => Ok(ScalarCType::Int(i)),
-        CType::Ptr(inner) if *inner == CType::Void || supported_object(&inner) => {
-            Ok(ScalarCType::Ptr(inner))
+fn into_supported_scalar(ty: CType) -> std::result::Result<CType, CType> {
+    match ty.unqual_top() {
+        CType::Int(_) => Ok(ty),
+        CType::Ptr(inner) if *inner.unqual_top() == CType::Void || supported_object(inner) => {
+            Ok(ty)
         }
-        other => Err(other),
+        _ => Err(ty),
     }
 }
 
 /// A supported scalar, or an array (of any rank) of one.
 fn supported_object(ty: &CType) -> bool {
-    match ty {
+    match ty.unqual_top() {
         CType::Array(elem, _) => supported_object(elem),
-        CType::Ptr(inner) => **inner == CType::Void || supported_object(inner),
+        CType::Ptr(inner) => *inner.unqual_top() == CType::Void || supported_object(inner),
         CType::Int(_) => true,
         _ => false,
     }
@@ -2444,7 +2591,7 @@ fn supported_object(ty: &CType) -> bool {
 /// An lvalue of array type is not *modifiable* (N3220 6.3.2.1p1), so it cannot
 /// be assigned, compound-assigned, or stepped; `*v` of a `void *` designates
 /// no object at all.
-fn check_modifiable<S: ExprSink>(lv: &CheckedPlace<S>) -> Result<ScalarCType> {
+fn check_modifiable<S: ExprSink>(lv: &CheckedPlace<S>) -> Result<CType> {
     match &lv.ty {
         PlaceTy::Array { elem, len } => {
             let ty = CType::Array(elem.clone(), *len);
@@ -2457,6 +2604,11 @@ fn check_modifiable<S: ExprSink>(lv: &CheckedPlace<S>) -> Result<ScalarCType> {
             .span
             .clone()
             .into_error(anyhow!("invalid use of void expression"))),
+        // a modifiable lvalue is neither an array nor const-qualified (6.3.2.1p1)
+        PlaceTy::Scalar(scalar) if scalar.quals().contains(Quals::CONST) => Err(lv
+            .span
+            .clone()
+            .into_error(anyhow!("assignment of read-only lvalue of type `{scalar}`"))),
         PlaceTy::Scalar(scalar) => Ok(scalar.clone()),
     }
 }
@@ -2465,7 +2617,9 @@ fn check_modifiable<S: ExprSink>(lv: &CheckedPlace<S>) -> Result<ScalarCType> {
 mod tests {
     use super::*;
     use crate::ast::Conv;
-    use crate::checked::{LocalKind, ObjKind, PlaceKind, UpdateOp, ValExprKind, VoidExprKind};
+    use crate::checked::{
+        DeclKind, LocalKind, ObjKind, PlaceKind, UpdateOp, ValExprKind, VoidExprKind,
+    };
     use crate::types::CastKind;
     use crate::{ast::Parser, diagnostic::SourceManager, lexer::Lexer};
 
