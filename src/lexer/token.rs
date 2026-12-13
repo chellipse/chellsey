@@ -123,7 +123,7 @@ pub enum StrEnc {
     Plain,
 }
 
-#[derive(Debug, Clone, PartialEq, EnumString, AsRefStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, AsRefStr)]
 pub enum Punct {
     #[strum(serialize = "<:", to_string = "[")]
     LBracket,
@@ -408,6 +408,17 @@ impl PartialEq for PPToken {
 }
 
 impl PPToken {
+    /// 6.4.6p3: canonical punctuator, mapping digraphs (`<:`, `:>`, `<%`, `%>`,
+    /// `%:`, `%:%:`) to the same variant as their primary spelling.
+    pub(crate) fn punct(&self) -> Option<Punct> {
+        (self.kind == PPKind::Punct)
+            .then(|| Punct::from_str(&self.text).expect("PPToken invariant bug"))
+    }
+
+    pub(crate) fn is_punct(&self, p: Punct) -> bool {
+        self.punct() == Some(p)
+    }
+
     pub fn promote(&self) -> Result<Token, Error> {
         let kind = match self.kind {
             PPKind::Header => unreachable!(),
@@ -418,10 +429,11 @@ impl PPToken {
             PPKind::PPNumber => self.convert_pp_number()?,
             PPKind::CharConst => self.convert_char_const()?,
             PPKind::StrLit => self.convert_str_lit()?,
-            PPKind::Punct => {
-                TokenKind::Punct(Punct::from_str(&self.text).expect("PPToken invariant bug'"))
+            PPKind::Punct => TokenKind::Punct(self.punct().expect("PPToken invariant bug")),
+            PPKind::UCN => {
+                return Err(self.err("invalid universal character name"));
             }
-            PPKind::UCN | PPKind::Other => {
+            PPKind::Other => {
                 return Err(self.err("unhandled preprocessing token"));
             }
         };
@@ -433,10 +445,34 @@ impl PPToken {
         self.span.clone().into_error(anyhow!("{msg}"))
     }
 
+    /// Phase 7 (6.4.4.1 / 6.4.4.2): promote a pp-number into an integer or
+    /// floating constant token. `_BitInt` (`wb`) constants are rejected here
+    /// until downstream types model them.
+    fn convert_pp_number(&self) -> Result<TokenKind, Error> {
+        match self.parse_pp_number()? {
+            ParsedPPNumber::Int { value, unsigned, len: ParsedIntLen::Std(len), decimal } => {
+                Ok(TokenKind::IntConst { value, suf: IntSuf { unsigned, len }, decimal })
+            }
+            ParsedPPNumber::Int { len: ParsedIntLen::BitInt, .. } => {
+                Err(self.err("`wb` (`_BitInt`) integer constants are TBD"))
+            }
+            ParsedPPNumber::Float { value, suf } => Ok(TokenKind::FloatConst { value, suf }),
+        }
+    }
+
+    /// Phase 4 (6.10.2p6): evaluate a pp-number in a `#if` or `#embed limit`
+    /// constant expression, where every integer constant has type `intmax_t`
+    /// or `uintmax_t` regardless of length suffix (including `wb`/`uwb`).
+    pub(crate) fn convert_pp_int(&self) -> Result<(u64, bool), Error> {
+        match self.parse_pp_number()? {
+            ParsedPPNumber::Int { value, unsigned, .. } => Ok((value, unsigned)),
+            ParsedPPNumber::Float { .. } => Err(self.err("floating constant in `#if` expression")),
+        }
+    }
+
     /// 6.4.4.1 / 6.4.4.2: dispatch a pp-number to integer vs floating
     /// conversion by shape. Digit separators (`'`) are stripped up front.
-    /// `pub(crate)` for the `#if` evaluator's `atom()`.
-    pub(crate) fn convert_pp_number(&self) -> Result<TokenKind, Error> {
+    fn parse_pp_number(&self) -> Result<ParsedPPNumber, Error> {
         let bytes = self.text.as_bytes();
         let hex = self.text.starts_with("0x") || self.text.starts_with("0X");
         for (i, &byte) in bytes.iter().enumerate() {
@@ -483,7 +519,7 @@ impl PPToken {
     }
 
     /// `s` is digits-then-suffix, radix prefix already stripped.
-    fn convert_int(&self, s: &str, radix: u32) -> Result<TokenKind, Error> {
+    fn convert_int(&self, s: &str, radix: u32) -> Result<ParsedPPNumber, Error> {
         let mut value: u64 = 0;
         let mut end = 0;
         for (i, c) in s.char_indices() {
@@ -499,11 +535,11 @@ impl PPToken {
         if end == 0 && radix != 8 {
             return Err(self.err("integer constant needs digits"));
         }
-        let suf = self.parse_int_suf(&s[end..])?;
-        Ok(TokenKind::IntConst { value, suf, decimal: radix == 10 })
+        let (unsigned, len) = self.parse_int_suf(&s[end..])?;
+        Ok(ParsedPPNumber::Int { value, unsigned, len, decimal: radix == 10 })
     }
 
-    fn convert_float(&self, t: &str, hex: bool) -> Result<TokenKind, Error> {
+    fn convert_float(&self, t: &str, hex: bool) -> Result<ParsedPPNumber, Error> {
         // suffix chars can't occur in a valid body: decimal bodies hold
         // digits/./e/±, and a hex mantissa `f` only appears in constants that
         // are missing their (required) `p` exponent and error anyway
@@ -521,7 +557,7 @@ impl PPToken {
             body.parse::<f64>()
                 .map_err(|_| self.err("invalid floating constant"))?
         };
-        Ok(TokenKind::FloatConst { value, suf })
+        Ok(ParsedPPNumber::Float { value, suf })
     }
 
     /// `0x h.h p±d` (6.4.4.2): mantissa hex digits accumulate into a u128
@@ -708,23 +744,29 @@ impl PPToken {
     /// which bounds the table, and mixed case then falls out as invalid
     /// with no casing logic at all.
     #[rustfmt::skip]
-    fn parse_int_suf(&self, s: &str) -> Result<IntSuf, Error> {
-        let (unsigned, len) = match s {
-            ""                                                        => (false, IntLen::Int),
-            "u" | "U"                                                 => (true,  IntLen::Int),
-            "l" | "L"                                                 => (false, IntLen::Long),
-            "ul" | "uL" | "Ul" | "UL" | "lu" | "lU" | "Lu" | "LU"     => (true,  IntLen::Long),
-            "ll" | "LL"                                               => (false, IntLen::LongLong),
-            "ull" | "uLL" | "Ull" | "ULL" | "llu" | "llU" | "LLu" | "LLU" => (true, IntLen::LongLong),
-            // valid C23, distinct from a junk suffix — but nothing downstream
-            // models `_BitInt`, so a clear error beats a silently-wrong `int`
-            "wb" | "WB" | "uwb" | "uWB" | "Uwb" | "UWB" | "wbu" | "wbU" | "WBu" | "WBU" => {
-                return Err(self.err("`wb` (`_BitInt`) integer constants are TBD"));
-            }
+    fn parse_int_suf(&self, s: &str) -> Result<(bool, ParsedIntLen), Error> {
+        Ok(match s {
+            ""                                                            => (false, ParsedIntLen::Std(IntLen::Int)),
+            "u" | "U"                                                     => (true,  ParsedIntLen::Std(IntLen::Int)),
+            "l" | "L"                                                     => (false, ParsedIntLen::Std(IntLen::Long)),
+            "ul" | "uL" | "Ul" | "UL" | "lu" | "lU" | "Lu" | "LU"         => (true,  ParsedIntLen::Std(IntLen::Long)),
+            "ll" | "LL"                                                   => (false, ParsedIntLen::Std(IntLen::LongLong)),
+            "ull" | "uLL" | "Ull" | "ULL" | "llu" | "llU" | "LLu" | "LLU" => (true,  ParsedIntLen::Std(IntLen::LongLong)),
+            "wb" | "WB"                                                   => (false, ParsedIntLen::BitInt),
+            "uwb" | "uWB" | "Uwb" | "UWB" | "wbu" | "wbU" | "WBu" | "WBU" => (true,  ParsedIntLen::BitInt),
             _ => return Err(self.err(format!("invalid integer constant suffix `{s}`"))),
-        };
-        Ok(IntSuf { unsigned, len })
+        })
     }
+}
+
+enum ParsedIntLen {
+    Std(IntLen),
+    BitInt,
+}
+
+enum ParsedPPNumber {
+    Int { value: u64, unsigned: bool, len: ParsedIntLen, decimal: bool },
+    Float { value: f64, suf: FloatSuf },
 }
 
 /// One decoded element of a char constant or string literal.

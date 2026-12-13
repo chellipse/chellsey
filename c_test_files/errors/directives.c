@@ -88,3 +88,23 @@ int main(void) { return
 // error: predefined macro
 #define __FILE__ "fake.c"
 int main(void) { return 0; }
+// ---
+// error: predefined macro
+#define __DATE__ "Jan  1 2000"
+int main(void) { return 0; }
+// ---
+// error: predefined macro
+#define __TIME__ "00:00:00"
+int main(void) { return 0; }
+// ---
+// error: predefined macro
+#define __STDC__ 1
+int main(void) { return 0; }
+// ---
+// error: unbalanced embed parameter
+#embed "/dev/null" if_empty(a[0%>)
+int main(void) { return 0; }
+// ---
+// error: unbalanced embed parameter
+#embed "/dev/null" if_empty(<% 1 :>)
+int main(void) { return 0; }

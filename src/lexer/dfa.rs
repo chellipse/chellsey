@@ -57,14 +57,26 @@ pub fn dfa_pp_number<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
     const SIGN_LETTERS: &[char] = &['e', 'E', 'p', 'P'];
     const SIGNS: &[char] = &['-', '+'];
 
-    for (i, c) in s.iter().enumerate() {
-        st = match (&st, c.borrow()) {
+    let mut i = 0;
+    while i < s.len() {
+        let mut step = 1;
+        st = match (&st, s[i].borrow()) {
             (St::Ent, x) if DIGIT.contains(x) => St::Cont,
             (St::Ent, '.') => St::Period,
             (St::Period, x) if DIGIT.contains(x) => St::Cont,
             (St::Cont | St::SignLetter, x) if SIGN_LETTERS.contains(x) => St::SignLetter,
             (St::SignLetter, x) if SIGNS.contains(x) => St::Cont,
-            (St::Cont | St::SignLetter, x) if IDENT_CONT.contains(x) => St::Cont,
+            (St::Cont | St::SignLetter, '\\') => {
+                let Some((ch, len)) = decode_ucn(&s[i..]) else {
+                    break;
+                };
+                if !is_ucn_ident_char(ch) || !is_ident_continue(ch) {
+                    break;
+                }
+                step = len;
+                St::Cont
+            }
+            (St::Cont | St::SignLetter, &x) if is_ident_continue(x) => St::Cont,
             (St::Cont | St::SignLetter, '\'') => St::Apostrophe,
             (St::Apostrophe, x) if SIGN_LETTERS.contains(x) => St::SignLetter,
             (St::Apostrophe, x) if DIGIT_AND_NON_DIGIT.contains(x) => St::Cont,
@@ -72,11 +84,13 @@ pub fn dfa_pp_number<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
             _ => break,
         };
 
+        let end = i + step - 1;
         if matches!(st, St::Cont | St::SignLetter) {
-            result = Some(i)
+            result = Some(end);
         }
 
-        last = Some(i);
+        last = Some(end);
+        i += step;
     }
 
     result.map(|x| x + 1).ok_or(format!("{st:?}:{last:?}"))
@@ -225,31 +239,88 @@ pub fn dfa_other<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
 
 // tokens: 7..=8
 
-pub fn dfa_identifier<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
-    #[derive(Debug)]
-    enum St {
-        Ent,
-        Cont,
+/// Decode a `\uXXXX` or `\UXXXXXXXX` universal character name at the start of
+/// `s` (N3220 6.4.3), returning its Unicode scalar value (excluding surrogates
+/// and values above `0x10FFFF`, 6.4.3p2) and the consumed char count.
+pub(crate) fn decode_ucn<T: Borrow<char>>(s: &[T]) -> Option<(char, usize)> {
+    if *s.first()?.borrow() != '\\' {
+        return None;
     }
-    let mut st = St::Ent;
-    let mut result = None;
-    let mut last = None;
+    let digits = match *s.get(1)?.borrow() {
+        'u' => 4,
+        'U' => 8,
+        _ => return None,
+    };
+    let hex = s.get(2..2 + digits)?;
+    let mut cp: u32 = 0;
+    for c in hex {
+        let d = c.borrow().to_digit(16)?;
+        cp = cp * 16 + d;
+    }
+    let ch = char::from_u32(cp)?;
+    Some((ch, 2 + digits))
+}
 
-    for (i, c) in s.iter().enumerate() {
-        st = match (&st, c.borrow()) {
-            (St::Ent, x) if NON_DIGIT.contains(x) => St::Cont,
-            (St::Cont, x) if DIGIT_AND_NON_DIGIT.contains(x) => St::Cont,
-            _ => break,
-        };
+// N3220 6.4.3p2: a UCN below 0x00A0 may only name $, @, or `, none of which
+// are valid identifier characters.
+fn is_ucn_ident_char(ch: char) -> bool {
+    (ch as u32) >= 0xA0
+}
 
-        if matches!(st, St::Cont) {
-            result = Some(i)
+// N3220 6.4.2.1: approximates XID_Start/XID_Continue with std's Unicode
+// Alphabetic/Alphanumeric properties so no external Unicode table is needed.
+fn is_ident_start(ch: char) -> bool {
+    ch == '_' || ch.is_alphabetic()
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
+}
+
+/// Normalize an identifier's spelling by decoding UCNs to their Unicode scalar
+/// values (N3220 6.4.3.1), so `\u00e9`, `\U000000e9`, and `é` are identical.
+pub(crate) fn normalize_ident(slice: &[char]) -> String {
+    let mut out = String::with_capacity(slice.len());
+    let mut i = 0;
+    while i < slice.len() {
+        if let Some((ch, len)) = decode_ucn(&slice[i..]) {
+            out.push(ch);
+            i += len;
+        } else {
+            out.push(slice[i]);
+            i += 1;
         }
+    }
+    out
+}
 
-        last = Some(i)
+pub fn dfa_identifier<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
+    let mut i = 0;
+    while i < s.len() {
+        let (ch, step, from_ucn) = if let Some((ch, len)) = decode_ucn(&s[i..]) {
+            (ch, len, true)
+        } else {
+            (*s[i].borrow(), 1, false)
+        };
+        if from_ucn && !is_ucn_ident_char(ch) {
+            break;
+        }
+        let ok = if i == 0 {
+            is_ident_start(ch)
+        } else {
+            is_ident_continue(ch)
+        };
+        if !ok {
+            break;
+        }
+        i += step;
     }
 
-    result.map(|x| x + 1).ok_or(format!("{st:?}:{last:?}"))
+    if i > 0 {
+        Ok(i)
+    } else {
+        Err("not an identifier".to_string())
+    }
 }
 
 pub fn dfa_string_literal<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
@@ -610,6 +681,16 @@ mod tests {
 
         assert_eq("", None);
         assert_eq(" main", None);
+
+        // UCNs and Unicode identifiers (6.4.2.1, 6.4.3)
+        assert_eq("\\u00e9", Some("\\u00e9"));
+        assert_eq("\\U000000e9", Some("\\U000000e9"));
+        assert_eq("é", Some("é"));
+        assert_eq("a\\u00e91", Some("a\\u00e91"));
+        assert_eq("\\u0041", None);
+        assert_eq("\\u0024", None);
+        assert_eq("\\uD800", None);
+        assert_eq("\\u00a9", None);
     }
 
     #[test]

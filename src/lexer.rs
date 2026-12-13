@@ -31,9 +31,6 @@ const DIGIT: &[char] = &['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
 const DIGIT_AND_NON_DIGIT: &[char] = concat_slices!([char]: NON_DIGIT, DIGIT);
 
-// TODO: Missing XID_Continue and UCN of class XID_Continue
-const IDENT_CONT: &[char] = DIGIT_AND_NON_DIGIT;
-
 const SIMPLE_ESCAPES: &[char] = &['\'', '"', '?', '\\', 'a', 'b', 'f', 'n', 'r', 't', 'v'];
 const OCTAL: &[char] = &['0', '1', '2', '3', '4', '5', '6', '7'];
 // TODO: compare asm from HEX.contains(x) with is_ascii_hexdigit, is_digit, etc
@@ -44,9 +41,6 @@ const HEX: &[char] = &[
 
 const VA_ARGS: &str = "__VA_ARGS__";
 const VA_OPT: &str = "__VA_OPT__";
-const LPAREN: &str = "(";
-const RPAREN: &str = ")";
-const COMMA: &str = ",";
 
 #[derive(Debug)]
 pub struct TokenStream {
@@ -96,11 +90,6 @@ fn promote_all(tokens: Vec<PPToken>) -> Result<Vec<Token>> {
     Ok(result)
 }
 
-// N3220 6.4.6p3: `%:` behaves as `#` except for spelling.
-pub(crate) fn is_hash(tok: &PPToken) -> bool {
-    tok.kind == PPKind::Punct && matches!(tok.text.as_str(), "#" | "%:")
-}
-
 /// Source text after translation phases 1 and 2 (N3220 5.1.1.2): CRLF endings
 /// are normalized to `\n` and backslash-newline pairs are spliced out. Each
 /// logical character retains its physical offset so spans are computed in O(1).
@@ -138,10 +127,6 @@ impl TokenizedSource {
             tokens: &self.tokens[range.start..range.end],
             eol_phys: range.eol_phys,
         })
-    }
-
-    pub(crate) fn first_span(&self) -> Option<&Span> {
-        self.tokens.first().map(|t| &t.span)
     }
 
     #[cfg(test)]
@@ -233,7 +218,7 @@ impl LogicalSource {
             if matches!(
                 &tokens[line_start..],
                 [hash, dir]
-                    if is_hash(hash)
+                    if hash.is_punct(Punct::Hash)
                         && dir.kind == PPKind::Ident
                         && matches!(dir.text.as_str(), "include" | "embed")
             ) {
@@ -250,7 +235,11 @@ impl LogicalSource {
 
             if let Some((len, kind)) = best {
                 let span = self.span(i, len);
-                let text: String = slice[..len].iter().collect();
+                let text = if kind == PPKind::Ident {
+                    dfa::normalize_ident(&slice[..len])
+                } else {
+                    slice[..len].iter().collect()
+                };
                 i += len;
                 tokens.push(PPToken { text, kind, nl, ws, span, hs: HideSet::default() });
                 nl = false;

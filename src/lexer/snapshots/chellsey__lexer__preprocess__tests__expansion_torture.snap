@@ -1,8 +1,9 @@
 ---
 source: src/lexer/preprocess.rs
+assertion_line: 1497
 expression: "format!(\"{}\\n\\n{}\", rendered.trim_start(), listing.join(\"\\n\"))"
 ---
-f( 2 * (y+1)) + f( 2 * ( f( 2 * ( z[0])))) % f( 2 * (0)) + t(1); f( 2 * ( 2+(3,4)- 0,1)) | f( 2 * (~ 5)) & f( 2 * ( 0,1))^m( 0,1);
+f(2 * (y+1)) + f(2 * (f(2 * (z[0])))) % f(2 * (0)) + t(1); f(2 * (2+(3,4)-0,1)) | f(2 * (~ 5)) & f(2 * (0,1))^m(0,1);
 
 {f:Ident:{"f"}}
 {(:Punct:{"f"}}

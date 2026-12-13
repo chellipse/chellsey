@@ -8,12 +8,13 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, anyhow};
 
 use super::{
-    HideSet, LogicalSource, PPKind, PPToken, TokenKind, TokenizedSource, directive, is_hash,
+    HideSet, LogicalSource, PPKind, PPToken, Punct, TokenKind, TokenizedSource, directive,
 };
 use crate::diagnostic::{SourceId, SourceManager, Span};
 
@@ -21,7 +22,6 @@ const MAX_INCLUDE_DEPTH: usize = 200;
 const MAX_IF_EXPR_DEPTH: usize = 256;
 
 // N3220 6.10.10.2. This compiler supplies a freestanding environment.
-// String-valued __DATE__ and __TIME__ remain unsupported.
 const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
     ("__STDC__", "1"),
     ("__STDC_VERSION__", "202311L"),
@@ -33,21 +33,37 @@ const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
     ("__STDC_UTF_32__", "1"),
 ];
 
-// N3220 6.10.10.1p2: predefined macro names shall not be defined or undefined.
-fn is_predefined_macro(name: &str) -> bool {
-    matches!(name, "__LINE__" | "__FILE__")
-        || PREDEFINED_NUMBERS.iter().any(|&(pre, _)| pre == name)
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+// Howard Hinnant's civil-from-days algorithm: days since 1970-01-01 to (y, m, d).
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
 }
 
-fn reject_predefined_target(rest: &[PPToken]) -> Result<()> {
-    if let Some(target) = rest.first()
-        && is_predefined_macro(&target.text)
-    {
-        return Err(target
-            .err("predefined macro cannot be defined or undefined")
-            .into());
-    }
-    Ok(())
+// N3220 6.10.10.2p1: `__DATE__` ("Mmm dd yyyy") and `__TIME__` ("hh:mm:ss"),
+// fixed once per translation unit.
+fn format_date_time(secs_since_epoch: u64) -> (String, String) {
+    let days = (secs_since_epoch / 86_400) as i64;
+    let secs_of_day = secs_since_epoch % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+    let date = format!("\"{} {:2} {:04}\"", MONTHS[(month - 1) as usize], day, year);
+    let time = format!("\"{hour:02}:{min:02}:{sec:02}\"");
+    (date, time)
 }
 
 fn format_diagnostic(name: &PPToken, rest: &[PPToken]) -> String {
@@ -102,7 +118,7 @@ impl<'t> LineCursor<'t> {
             .tokens
             .split_first()
             .expect("TokenizedSource only records non-empty logical lines");
-        Some(if is_hash(first) {
+        Some(if first.is_punct(Punct::Hash) {
             Line::Directive { tokens: tail, eol_phys: logical.eol_phys }
         } else {
             Line::Text(logical.tokens)
@@ -308,34 +324,35 @@ impl CondStack {
 
 // Per-file presumed line and file name for `#line`, `__LINE__`, and `__FILE__`
 // (N3220 6.10.6, 6.10.10.1). Physical locations stay owned by `SourceManager`.
-struct PresumedLocation {
+struct PresumedLocation<'a> {
+    sm: &'a SourceManager,
     src: SourceId,
     line_offset: i64,
     file: String,
 }
 
-impl PresumedLocation {
-    fn for_source(sm: &SourceManager, src: SourceId) -> Self {
-        Self { src, line_offset: 0, file: quote_file_name(sm.path(src)) }
+impl<'a> PresumedLocation<'a> {
+    fn for_source(sm: &'a SourceManager, src: SourceId) -> Self {
+        Self { sm, src, line_offset: 0, file: quote_file_name(sm.path(src)) }
     }
 
-    fn line(&self, sm: &SourceManager, span: &Span) -> u64 {
-        let phys = sm.line_of_start(span) as i64;
-        u64::try_from(phys + self.line_offset).unwrap_or(1)
-    }
-
-    fn apply_line(
-        &mut self,
-        sm: &SourceManager,
-        eol_phys: usize,
-        new_line: u32,
-        new_file: Option<String>,
-    ) {
-        let next_phys = sm.line_of_offset(self.src, eol_phys) as i64 + 1;
+    fn apply_line(&mut self, eol_phys: usize, new_line: u32, new_file: Option<String>) {
+        let next_phys = self.sm.line_of_offset(self.src, eol_phys) as i64 + 1;
         self.line_offset = new_line as i64 - next_phys;
         if let Some(file) = new_file {
             self.file = file;
         }
+    }
+}
+
+impl directive::ExpansionLoc for PresumedLocation<'_> {
+    fn line(&self, span: &Span) -> u64 {
+        let phys = self.sm.line_of_start(span) as i64;
+        u64::try_from(phys + self.line_offset).unwrap_or(1)
+    }
+
+    fn file(&self) -> &str {
+        &self.file
     }
 }
 
@@ -350,7 +367,7 @@ fn fill_invocation(buf: &mut Vec<PPToken>, lines: &mut LineCursor<'_>) {
     let Some(lparen) = buf.get(1) else {
         return;
     };
-    if !(lparen.kind == PPKind::Punct && lparen.text == "(") {
+    if !lparen.is_punct(Punct::LParen) {
         return;
     }
     let mut depth: usize = 0;
@@ -358,15 +375,15 @@ fn fill_invocation(buf: &mut Vec<PPToken>, lines: &mut LineCursor<'_>) {
     loop {
         while let Some(tok) = buf.get(scan) {
             scan += 1;
-            if tok.kind == PPKind::Punct {
-                if tok.text == "(" {
-                    depth += 1;
-                } else if tok.text == ")" {
+            match tok.punct() {
+                Some(Punct::LParen) => depth += 1,
+                Some(Punct::RParen) => {
                     depth -= 1;
                     if depth == 0 {
                         return;
                     }
                 }
+                _ => {}
             }
         }
         let Some(more) = lines.next_text() else {
@@ -385,11 +402,35 @@ pub struct Preprocessor<'a> {
 
 impl<'a> Preprocessor<'a> {
     pub fn new(sm: &'a SourceManager) -> Self {
-        Self {
-            sm,
-            macros: directive::Macros::default(),
-            loaded: HashMap::new(),
+        let mut macros = directive::Macros::default();
+        for &(name, value) in PREDEFINED_NUMBERS {
+            macros.insert(
+                name.to_owned(),
+                directive::MacroDef::predefined_token(PPKind::PPNumber, value.to_owned()),
+            );
         }
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let (date, time) = format_date_time(secs);
+        macros.insert(
+            "__DATE__".to_owned(),
+            directive::MacroDef::predefined_token(PPKind::StrLit, date),
+        );
+        macros.insert(
+            "__TIME__".to_owned(),
+            directive::MacroDef::predefined_token(PPKind::StrLit, time),
+        );
+        macros.insert(
+            "__LINE__".to_owned(),
+            directive::MacroDef::predefined_line(),
+        );
+        macros.insert(
+            "__FILE__".to_owned(),
+            directive::MacroDef::predefined_file(),
+        );
+        Self { sm, macros, loaded: HashMap::new() }
     }
 
     /// Preprocess `path` and everything it includes into one pp-token stream.
@@ -419,15 +460,6 @@ impl<'a> Preprocessor<'a> {
     fn run_file(&mut self, src: SourceId, depth: usize, out: &mut Vec<PPToken>) -> Result<()> {
         let tokenized = LogicalSource::from_physical(src, self.sm.chars(src)).tokenize()?;
         let mut presumed = PresumedLocation::for_source(self.sm, src);
-        let anchor = tokenized
-            .first_span()
-            .cloned()
-            .unwrap_or_else(|| self.sm.eof_span(src));
-        if depth == 0 {
-            self.init_predefined(&anchor);
-        }
-        self.sync_location(&presumed, &anchor);
-
         let mut conds = CondStack::new();
         let mut lines = LineCursor::new(&tokenized);
 
@@ -446,20 +478,18 @@ impl<'a> Preprocessor<'a> {
                                 .into());
                         }
                         Directive::Conditional { kind, name, rest } => {
-                            self.sync_location(&presumed, &name.span);
-                            conds.step(kind, name, rest, |c| self.branch_value(c, name, rest))?;
+                            conds.step(kind, name, rest, |c| {
+                                self.branch_value(c, name, rest, &presumed)
+                            })?;
                         }
                         Directive::Define { name, rest } => {
-                            reject_predefined_target(rest)?;
                             directive::define(&mut self.macros, name, rest)?;
                         }
                         Directive::Undef { name, rest } => {
-                            reject_predefined_target(rest)?;
                             directive::undef(&mut self.macros, name, rest)?;
                         }
                         Directive::Pragma { name, rest } => self.pragma(name, rest)?,
                         Directive::Line { name, rest, eol_phys } => {
-                            self.sync_location(&presumed, &name.span);
                             self.line_directive(&mut presumed, name, rest, eol_phys)?;
                         }
                         Directive::Error { name, rest } => {
@@ -473,12 +503,10 @@ impl<'a> Preprocessor<'a> {
                             );
                         }
                         Directive::Embed { name, rest } => {
-                            self.sync_location(&presumed, &name.span);
-                            out.extend(self.embed(src, name, rest)?);
+                            out.extend(self.embed(src, name, rest, &presumed)?);
                         }
                         Directive::Include { name, rest } => {
-                            self.sync_location(&presumed, &name.span);
-                            self.include(src, depth, name, rest, out)?;
+                            self.include(src, depth, name, rest, &presumed, out)?;
                         }
                     }
                 }
@@ -494,10 +522,10 @@ impl<'a> Preprocessor<'a> {
     }
 
     fn expand_text(
-        &mut self,
+        &self,
         first_line: &[PPToken],
         lines: &mut LineCursor<'_>,
-        presumed: &PresumedLocation,
+        presumed: &PresumedLocation<'_>,
         out: &mut Vec<PPToken>,
     ) -> Result<()> {
         let mut buf = first_line.to_vec();
@@ -520,12 +548,16 @@ impl<'a> Preprocessor<'a> {
 
             fill_invocation(&mut buf, lines);
 
-            if buf[0].hs.is_empty() {
-                self.sync_location(presumed, &buf[0].span);
-            }
-
-            if !directive::try_expand_at(&mut buf, 0, &self.macros)? {
-                pos = 1;
+            match directive::try_expand_at(&mut buf, 0, &self.macros, presumed)? {
+                directive::ExpandOutcome::Expanded => {}
+                directive::ExpandOutcome::Skipped => pos = 1,
+                directive::ExpandOutcome::Unterminated => {
+                    if matches!(lines.peek(), Some(Line::Directive { .. })) {
+                        pos = 1;
+                    } else {
+                        return Err(directive::unterminated_invocation(&buf[0]));
+                    }
+                }
             }
         }
 
@@ -533,9 +565,15 @@ impl<'a> Preprocessor<'a> {
         Ok(())
     }
 
-    fn branch_value(&self, condition: Condition, name: &PPToken, rest: &[PPToken]) -> Result<bool> {
+    fn branch_value(
+        &self,
+        condition: Condition,
+        name: &PPToken,
+        rest: &[PPToken],
+        presumed: &PresumedLocation<'_>,
+    ) -> Result<bool> {
         match condition {
-            Condition::Expression => self.eval_condition(name, rest),
+            Condition::Expression => self.eval_condition(name, rest, presumed),
             Condition::Defined | Condition::NotDefined => {
                 let [PPToken { text, kind: PPKind::Ident, .. }] = rest else {
                     return Err(name
@@ -548,30 +586,6 @@ impl<'a> Preprocessor<'a> {
                 Ok(self.macros.contains_key(text) != matches!(condition, Condition::NotDefined))
             }
         }
-    }
-
-    fn init_predefined(&mut self, anchor: &Span) {
-        for &(name, value) in PREDEFINED_NUMBERS {
-            self.set_predefined(name, PPKind::PPNumber, value.to_owned(), anchor.clone());
-        }
-    }
-
-    fn set_predefined(&mut self, name: &str, kind: PPKind, text: String, span: Span) {
-        let token = PPToken { text, kind, nl: false, ws: true, span, hs: HideSet::default() };
-        let def = directive::MacroDef::parse(&[token])
-            .expect("single-token predefined macro definition is valid");
-        self.macros.insert(name.to_owned(), def);
-    }
-
-    fn sync_location(&mut self, presumed: &PresumedLocation, span: &Span) {
-        let line = presumed.line(self.sm, span);
-        self.set_predefined("__LINE__", PPKind::PPNumber, line.to_string(), span.clone());
-        self.set_predefined(
-            "__FILE__",
-            PPKind::StrLit,
-            presumed.file.clone(),
-            span.clone(),
-        );
     }
 
     fn pragma(&self, name: &PPToken, rest: &[PPToken]) -> Result<()> {
@@ -621,13 +635,13 @@ impl<'a> Preprocessor<'a> {
     // N3220 6.10.6: update the current file's presumed line and optional file name.
     fn line_directive(
         &self,
-        presumed: &mut PresumedLocation,
+        presumed: &mut PresumedLocation<'_>,
         name: &PPToken,
         rest: &[PPToken],
         eol_phys: usize,
     ) -> Result<()> {
         let mut line = rest.to_vec();
-        directive::expand(&mut line, &self.macros)?;
+        directive::expand(&mut line, &self.macros, presumed)?;
         let Some(number) = line.first() else {
             return Err(name.err("expected line number in `#line` directive").into());
         };
@@ -657,25 +671,27 @@ impl<'a> Preprocessor<'a> {
         if let Some(extra) = line.get(2) {
             return Err(extra.err("extra tokens in `#line` directive").into());
         }
-        presumed.apply_line(self.sm, eol_phys, new_line, new_file);
+        presumed.apply_line(eol_phys, new_line, new_file);
         Ok(())
     }
 
+    // N3220 6.10.3, 6.10.4.1: expand the directive line exactly once (a literal
+    // `PPKind::Header` token is unaffected by expansion, while macro-given
+    // resource names and parameter clauses are each expanded once).
     fn resource_operand(
         &self,
         current_src: SourceId,
         name: &PPToken,
         rest: &[PPToken],
+        presumed: &PresumedLocation<'_>,
     ) -> Result<(PathBuf, Vec<PPToken>)> {
         let mut operand = rest.to_vec();
-        if !matches!(operand.first(), Some(PPToken { kind: PPKind::Header, .. })) {
-            directive::expand(&mut operand, &self.macros)?;
-        }
+        directive::expand(&mut operand, &self.macros, presumed)?;
         let anchor = operand.first().unwrap_or(name);
         let (spelling, used) = match operand.first() {
             Some(t) if matches!(t.kind, PPKind::Header | PPKind::StrLit) => (t.text.clone(), 1),
-            Some(t) if t.text == "<" => {
-                let Some(end) = operand.iter().position(|t| t.text == ">") else {
+            Some(t) if t.is_punct(Punct::Lt) => {
+                let Some(end) = operand.iter().position(|t| t.is_punct(Punct::Gt)) else {
                     return Err(anchor
                         .err("expected header name in preprocessing directive")
                         .into());
@@ -723,14 +739,18 @@ impl<'a> Preprocessor<'a> {
         current_src: SourceId,
         name: &PPToken,
         rest: &[PPToken],
+        presumed: &PresumedLocation<'_>,
     ) -> Result<Vec<PPToken>> {
-        let (path, parameters) = self.resource_operand(current_src, name, rest)?;
+        let (path, parameters) = self.resource_operand(current_src, name, rest, presumed)?;
         let mut limit = None;
         let mut prefix = None;
         let mut suffix = None;
         let mut if_empty = None;
         let mut at = 0;
         while let Some(parameter) = parameters.get(at) {
+            if parameter.kind != PPKind::Ident {
+                return Err(parameter.err("unsupported embed parameter").into());
+            }
             let slot = match parameter.text.as_str() {
                 "limit" | "__limit__" => &mut limit,
                 "prefix" | "__prefix__" => &mut prefix,
@@ -741,21 +761,24 @@ impl<'a> Preprocessor<'a> {
             if slot.is_some() {
                 return Err(parameter.err("duplicate embed parameter").into());
             }
-            if parameters.get(at + 1).is_none_or(|t| t.text != "(") {
+            if parameters
+                .get(at + 1)
+                .is_none_or(|t| !t.is_punct(Punct::LParen))
+            {
                 return Err(parameter
                     .err("expected parenthesized embed parameter")
                     .into());
             }
             let start = at + 2;
             at = start;
-            let mut closers = vec![")"];
+            let mut closers = vec![Punct::RParen];
             while let Some(token) = parameters.get(at) {
-                match token.text.as_str() {
-                    "(" => closers.push(")"),
-                    "[" => closers.push("]"),
-                    "{" => closers.push("}"),
-                    ")" | "]" | "}" => {
-                        if closers.pop() != Some(token.text.as_str()) {
+                match token.punct() {
+                    Some(Punct::LParen) => closers.push(Punct::RParen),
+                    Some(Punct::LBracket) => closers.push(Punct::RBracket),
+                    Some(Punct::LBrace) => closers.push(Punct::RBrace),
+                    Some(p @ (Punct::RParen | Punct::RBracket | Punct::RBrace)) => {
+                        if closers.pop() != Some(p) {
                             return Err(token.err("unbalanced embed parameter").into());
                         }
                     }
@@ -772,11 +795,13 @@ impl<'a> Preprocessor<'a> {
             *slot = Some(parameters[start..at].to_vec());
             at += 1;
         }
-        let max = if let Some(mut tokens) = limit {
-            if let Some(t) = tokens.iter().find(|t| t.text == "defined") {
+        let max = if let Some(tokens) = limit {
+            if let Some(t) = tokens
+                .iter()
+                .find(|t| t.kind == PPKind::Ident && t.text == "defined")
+            {
                 return Err(t.err("`defined` is not permitted in embed limit").into());
             }
-            directive::expand(&mut tokens, &self.macros)?;
             let value = Eval { tokens: &tokens, pos: 0, anchor: name, depth: 0 }.parse()?;
             if !value.is_unsigned() && (value.bits() as i64) < 0 {
                 return Err(tokens
@@ -795,9 +820,7 @@ impl<'a> Preprocessor<'a> {
             .and_then(|file| file.take(max as u64).read_to_end(&mut bytes))
             .map_err(|e| name.err(format!("cannot read embed resource: {e}")))?;
         if bytes.is_empty() {
-            let mut result = if_empty.unwrap_or_default();
-            directive::expand(&mut result, &self.macros)?;
-            return Ok(result);
+            return Ok(if_empty.unwrap_or_default());
         }
         let mut result = prefix.unwrap_or_default();
         for (i, byte) in bytes.into_iter().enumerate() {
@@ -815,7 +838,6 @@ impl<'a> Preprocessor<'a> {
             result.push(value);
         }
         result.extend(suffix.unwrap_or_default());
-        directive::expand(&mut result, &self.macros)?;
         Ok(result)
     }
 
@@ -825,12 +847,13 @@ impl<'a> Preprocessor<'a> {
         depth: usize,
         name: &PPToken,
         rest: &[PPToken],
+        presumed: &PresumedLocation<'_>,
         out: &mut Vec<PPToken>,
     ) -> Result<()> {
         if depth >= MAX_INCLUDE_DEPTH {
             return Err(name.err("include nesting exceeds 200").into());
         }
-        let (path, trailing) = self.resource_operand(current_src, name, rest)?;
+        let (path, trailing) = self.resource_operand(current_src, name, rest, presumed)?;
         if let Some(extra) = trailing.first() {
             return Err(extra.err("extra tokens in `#include` directive").into());
         }
@@ -845,14 +868,19 @@ impl<'a> Preprocessor<'a> {
     }
 
     // N3220 6.10.2p13 protects defined operands before ordinary replacement.
-    fn eval_condition(&self, name: &PPToken, rest: &[PPToken]) -> Result<bool> {
+    fn eval_condition(
+        &self,
+        name: &PPToken,
+        rest: &[PPToken],
+        presumed: &PresumedLocation<'_>,
+    ) -> Result<bool> {
         if rest.is_empty() {
             return Err(name
                 .err(format!("`#{}` with no expression", name.text))
                 .into());
         }
         let mut line = self.resolve_defined(rest);
-        directive::expand(&mut line, &self.macros)?;
+        directive::expand(&mut line, &self.macros, presumed)?;
         let value = Eval { tokens: &line, pos: 0, anchor: name, depth: 0 }.parse()?;
         Ok(value.truthy())
     }
@@ -867,12 +895,11 @@ impl<'a> Preprocessor<'a> {
             if tokens[i].kind == PPKind::Ident && tokens[i].text == "defined" {
                 let matched = match &tokens[i + 1..] {
                     [PPToken { text, kind: PPKind::Ident, .. }, ..] => Some((text, 2)),
-                    [
-                        PPToken { text: l, kind: PPKind::Punct, .. },
-                        PPToken { text, kind: PPKind::Ident, .. },
-                        PPToken { text: r, kind: PPKind::Punct, .. },
-                        ..,
-                    ] if l == "(" && r == ")" => Some((text, 4)),
+                    [l, PPToken { text, kind: PPKind::Ident, .. }, r, ..]
+                        if l.is_punct(Punct::LParen) && r.is_punct(Punct::RParen) =>
+                    {
+                        Some((text, 4))
+                    }
                     _ => None,
                 };
                 if let Some((name, used)) = matched {
@@ -1095,15 +1122,13 @@ impl<'t> Eval<'t> {
         }
 
         match t.kind {
-            PPKind::PPNumber => match t.convert_pp_number()? {
-                TokenKind::IntConst { value, suf, .. } => {
-                    // an unsuffixed constant above intmax range lives as
-                    // uintmax: exact for hex/octal (6.4.4.1's ladder); for
-                    // decimal C calls it untypable, and we take gcc's reading
-                    Ok(PPInt::of(suf.unsigned || value > i64::MAX as u64, value))
-                }
-                _ => Err(t.err("floating constant in `#if` expression").into()),
-            },
+            PPKind::PPNumber => {
+                let (value, unsigned) = t.convert_pp_int()?;
+                // an unsuffixed constant above intmax range lives as uintmax:
+                // exact for hex/octal (6.4.4.1's ladder); for decimal C calls
+                // it untypable, and we take gcc's reading
+                Ok(PPInt::of(unsigned || value > i64::MAX as u64, value))
+            }
             PPKind::CharConst => match t.convert_char_const()? {
                 TokenKind::CharConst { value, .. } => Ok(PPInt::Signed(value as i64)),
                 _ => unreachable!("convert_char_const yields CharConst"),
@@ -1686,5 +1711,100 @@ X
                     .contains("unterminated conditional directive")
             );
         });
+    }
+
+    #[test]
+    fn civil_date_and_predefined_date_time_shape() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(59), (1970, 3, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(11_017), (2000, 3, 1));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(
+            format_date_time(0),
+            ("\"Jan  1 1970\"".to_owned(), "\"00:00:00\"".to_owned())
+        );
+        assert_eq!(
+            format_date_time(11_016 * 86_400 + 23 * 3600 + 59 * 60 + 59),
+            ("\"Feb 29 2000\"".to_owned(), "\"23:59:59\"".to_owned())
+        );
+
+        let toks = preprocess_str(
+            "#ifdef __FILE__\n#ifdef __DATE__\n#ifdef __TIME__\n__DATE__ __TIME__ __DATE__ __TIME__\n#endif\n#endif\n#endif\n",
+        );
+        assert_eq!(toks.len(), 4);
+        assert_eq!(toks[0].kind, PPKind::StrLit);
+        assert_eq!(toks[1].kind, PPKind::StrLit);
+        assert_eq!(toks[0].text, toks[2].text);
+        assert_eq!(toks[1].text, toks[3].text);
+
+        let date_inner = &toks[0].text[1..toks[0].text.len() - 1];
+        assert_eq!(date_inner.len(), 11, "unexpected __DATE__: {date_inner:?}");
+        assert!(MONTHS.contains(&&date_inner[0..3]));
+        assert_eq!(&date_inner[3..4], " ");
+        let day: u32 = date_inner[4..6].trim_start().parse().unwrap();
+        assert!((1..=31).contains(&day));
+        assert_eq!(&date_inner[6..7], " ");
+        let year: u32 = date_inner[7..11].parse().unwrap();
+        assert!(year >= 1970);
+
+        let time_inner = &toks[1].text[1..toks[1].text.len() - 1];
+        assert_eq!(time_inner.len(), 8, "unexpected __TIME__: {time_inner:?}");
+        assert_eq!(&time_inner[2..3], ":");
+        assert_eq!(&time_inner[5..6], ":");
+        let hour: u32 = time_inner[0..2].parse().unwrap();
+        let min: u32 = time_inner[3..5].parse().unwrap();
+        let sec: u32 = time_inner[6..8].parse().unwrap();
+        assert!(hour < 24 && min < 60 && sec < 60);
+
+        // Verify both promote to valid StrLit tokens.
+        let promoted = super::super::promote_all(vec![toks[0].clone()]).unwrap();
+        assert!(matches!(&promoted[0].kind, TokenKind::StrLit { value, .. } if value.len() == 11));
+        let promoted = super::super::promote_all(vec![toks[1].clone()]).unwrap();
+        assert!(matches!(&promoted[0].kind, TokenKind::StrLit { value, .. } if value.len() == 8));
+
+        for bad in [
+            "#define __DATE__ \"x\"\n",
+            "#undef __DATE__\n",
+            "#define __TIME__ \"x\"\n",
+            "#undef __TIME__\n",
+        ] {
+            let err = try_preprocess_str(bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("predefined macro cannot be defined or undefined"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn line_in_multiline_args_and_spliced_if() {
+        let src = "\
+#define ADD(a, b) ((a) + (b))
+#define L __LINE__
+ADD(
+    __LINE__,
+    L
+)
+#if 1 && \\
+    __LINE__ == 8
+ok
+#endif
+";
+        assert_eq!(
+            texts(&preprocess_str(src)),
+            ["(", "(", "4", ")", "+", "(", "5", ")", ")", "ok"]
+        );
+    }
+
+    #[test]
+    fn if_wb_suffixes() {
+        let src = "\
+#if 1wb + 2uwb == 3 && -1wb < 0 && -1uwb > 0 && 0x1Fwb == 31 && 0b101uwb == 5
+ok
+#endif
+";
+        assert_eq!(texts(&preprocess_str(src)), ["ok"]);
     }
 }

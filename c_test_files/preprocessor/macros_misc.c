@@ -24,6 +24,10 @@
 #define SPACED_OPT(...) (0 __VA_OPT__ (+ 3))
 #define NESTED_PARENS(a, ...) (0 __VA_OPT__(+ ((a) + (__VA_ARGS__))))
 #define EMPTY_OPT(...) (1 __VA_OPT__())
+#define ID(x) x
+#define INC(x) ((x) + 1)
+#define LP (
+#define OPEN INC(
 
 int main(void) {
     /* self-referential macro must terminate via hide sets */
@@ -41,10 +45,14 @@ int main(void) {
           + EXPAND_THEN_DROP(OSTR(1, 2))
           + EXPAND_THEN_DROP(OSTR(1))
           + EXPAND_THEN_DROP(WIDE(hi))
-          + DROP(HASH);
+          + DROP(HASH)
+          + DROP(OPEN 41);
 
     /* F(,) has a comma token in __VA_ARGS__, so __VA_OPT__ IS active */
     int v = COMMA_OPT(,) + SPACED_OPT(1) + NESTED_PARENS(2, 3) + EMPTY_OPT(1);
 
-    return A + ADD(B, s) + d + v;
+    /* bare function-like macro name completed by enclosing tokens (6.10.5.1) */
+    int c = ID(INC)(4) + ID(INC LP 5));
+
+    return A + ADD(B, s) + d + v + c;
 }

@@ -190,3 +190,25 @@ int main(void) { return BAD(a   +   b, 'c'); }
 // error: pasting `"a + 1, 2"` and `"1, 2"` does not give a valid preprocessing token
 #define BAD_OPT(...) #__VA_OPT__(a + __VA_ARGS__) ## #__VA_ARGS__
 int main(void) { return BAD_OPT(1, 2); }
+// ---
+// error: unterminated
+#define F(x) ((x) + 1)
+#define OPEN F(
+#define ID(x) x
+int main(void) { return ID(OPEN 41)); }
+// ---
+// error: unterminated
+#define F(x) ((x) + 1)
+#define G(x) F(x
+#define ID(x) x
+int main(void) { return ID(G(1))); }
+// ---
+// error: unterminated
+#define F(x) ((x) + 1)
+#if F(1
+int main(void) { return 0; }
+#endif
+// ---
+// error: unterminated
+#define F(x) ((x) + 1)
+int main(void) { return F(1

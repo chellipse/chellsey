@@ -2,24 +2,48 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 
-use super::{COMMA, HideSet, LPAREN, PPKind, PPToken, RPAREN, VA_ARGS, VA_OPT, dfa};
+use super::{HideSet, PPKind, PPToken, Punct, VA_ARGS, VA_OPT, dfa};
 use crate::diagnostic::Span;
 
 const DEFINED: &str = "defined";
-const ELLIPSIS: &str = "...";
 
 /// The macro table, keyed by macro name. Threaded through preprocessing so
 /// definitions from an included file apply to its includer.
 pub type Macros = HashMap<String, MacroDef>;
 
-/// Validated macro definition (6.10.5). Every definition-time constraint
-/// (6.10.5, 6.10.5.1, 6.10.5.2, 6.10.5.3) is enforced during construction so
-/// expansion is a total function over a well-formed definition and checked
-/// arguments.
+/// Presumed line and file provider for `__LINE__` and `__FILE__` expansion
+/// (N3220 6.10.10.2).
+pub trait ExpansionLoc {
+    fn line(&self, span: &Span) -> u64;
+    fn file(&self) -> &str;
+}
+
+/// Outcome of attempting one macro expansion at a token position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpandOutcome {
+    Skipped,
+    Expanded,
+    Unterminated,
+}
+
+/// Validated macro definition (6.10.5) or immutable predefined macro
+/// (6.10.10.1). Every definition-time constraint (6.10.5, 6.10.5.1, 6.10.5.2,
+/// 6.10.5.3) is enforced during construction so expansion is a total function
+/// over a well-formed definition and checked arguments.
 #[derive(Debug)]
-pub struct MacroDef {
-    kind: MacroKind,
-    identity: Vec<IdentityToken>,
+pub struct MacroDef(MacroBody);
+
+#[derive(Debug)]
+enum MacroBody {
+    User { kind: UserKind, identity: Vec<IdentityToken> },
+    Predefined(Predefined),
+}
+
+#[derive(Debug)]
+enum Predefined {
+    Fixed { kind: PPKind, text: String },
+    Line,
+    File,
 }
 
 /// Canonical token for 6.10.5p2 redefinition equivalence: spelling, kind, and
@@ -32,7 +56,7 @@ struct IdentityToken {
 }
 
 #[derive(Debug)]
-enum MacroKind {
+enum UserKind {
     Object(Vec<Item<PPToken>>),
     Fixed { params: Vec<String>, body: Vec<Item<BaseAtom<ParamIdx>>> },
     Variadic { fixed_params: Vec<String>, body: Vec<Item<VarAtom>> },
@@ -49,20 +73,26 @@ enum VaParam {
     VaArgs,
 }
 
-/// One replacement-list unit: either a standalone atom or a `##` paste chain
-/// of at least two atoms. Leading, trailing, and consecutive `##` (6.10.5.3p1)
-/// are unrepresentable.
+/// One replacement-list unit, owning the white-space separation before it in
+/// its enclosing sequence (always `false` on index 0, so replacement lists and
+/// `__VA_OPT__` bodies never carry definition-site leading white space).
 #[derive(Debug)]
-enum Item<A> {
+struct Item<A> {
+    ws: bool,
+    kind: ItemKind<A>,
+}
+
+/// Standalone atom or `##` paste chain of at least two atoms. Leading,
+/// trailing, and consecutive `##` (6.10.5.3p1) are unrepresentable.
+#[derive(Debug)]
+enum ItemKind<A> {
     Single(A),
     Paste(PasteChain<A>),
 }
 
-/// Two or more atoms joined by `##`, carrying each operator's span and whether
-/// white space preceded the chain in the replacement list.
+/// Two or more atoms joined by `##`, carrying each operator's span.
 #[derive(Debug)]
 struct PasteChain<A> {
-    ws: bool,
     first: A,
     second: (Span, A),
     rest: Vec<(Span, A)>,
@@ -70,12 +100,13 @@ struct PasteChain<A> {
 
 /// Function-like replacement atom without `__VA_OPT__`, parameterized by the
 /// legal parameter reference type (`ParamIdx` in fixed macros, `VaParam` in
-/// variadic macros and `__VA_OPT__` bodies).
+/// variadic macros and `__VA_OPT__` bodies). Literal tokens have `ws = false`;
+/// enclosing `Item.ws` is the single owner of leading white space.
 #[derive(Debug)]
 enum BaseAtom<P> {
     Literal(PPToken),
-    Param { param: P, ws: bool },
-    Stringize { param: P, ws: bool, span: Span },
+    Param(P),
+    Stringize { param: P, span: Span },
 }
 
 /// Top-level atom of a variadic function-like macro. `__VA_OPT__` holds
@@ -85,7 +116,7 @@ enum BaseAtom<P> {
 enum VarAtom {
     Base(BaseAtom<VaParam>),
     VaOpt(Vec<Item<BaseAtom<VaParam>>>),
-    StringizeVaOpt { body: Vec<Item<BaseAtom<VaParam>>>, ws: bool, span: Span },
+    StringizeVaOpt { body: Vec<Item<BaseAtom<VaParam>>>, span: Span },
 }
 
 /// Zero-index slice cursor for parsing directive lines without raw indexing.
@@ -122,9 +153,9 @@ impl<'a> Cursor<'a> {
     fn take_balanced(&mut self, lparen: &PPToken, err_msg: &str) -> Result<&'a [PPToken]> {
         let mut depth: usize = 1;
         for (idx, tok) in self.tokens.iter().enumerate() {
-            if is_punct(tok, LPAREN) {
+            if tok.is_punct(Punct::LParen) {
                 depth += 1;
-            } else if is_punct(tok, RPAREN) {
+            } else if tok.is_punct(Punct::RParen) {
                 depth -= 1;
                 if depth == 0 {
                     let (inner, after) = self.tokens.split_at(idx);
@@ -137,18 +168,10 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn is_punct(tok: &PPToken, s: &str) -> bool {
-    tok.kind == PPKind::Punct && tok.text == s
-}
-
-/// 6.4.6p3: `%:` behaves as `#` except for spelling.
-fn is_hash(tok: &PPToken) -> bool {
-    tok.kind == PPKind::Punct && matches!(tok.text.as_str(), "#" | "%:")
-}
-
-/// 6.4.6p3: `%:%:` behaves as `##` except for spelling.
-fn is_hash_hash(tok: &PPToken) -> bool {
-    tok.kind == PPKind::Punct && matches!(tok.text.as_str(), "##" | "%:%:")
+fn strip_ws(tok: &PPToken) -> PPToken {
+    let mut t = tok.clone();
+    t.ws = false;
+    t
 }
 
 /// Parse and validate the macro identifier for `#define` or `#undef`.
@@ -184,6 +207,15 @@ fn parse_macro_name<'a>(cur: &mut Cursor<'a>, dir_tok: &PPToken) -> Result<&'a P
 pub fn define(macros: &mut Macros, directive: &PPToken, operands: &[PPToken]) -> Result<()> {
     let mut cur = Cursor::new(operands);
     let name_tok = parse_macro_name(&mut cur, directive)?;
+    // 6.10.10.1p4: predefined macro names shall not be defined or undefined.
+    if macros
+        .get(&name_tok.text)
+        .is_some_and(MacroDef::is_predefined)
+    {
+        return Err(name_tok
+            .err("predefined macro cannot be defined or undefined")
+            .into());
+    }
 
     let def = MacroDef::parse(cur.rest())?;
     if let Some(prev) = macros.get(&name_tok.text) {
@@ -203,6 +235,14 @@ pub fn define(macros: &mut Macros, directive: &PPToken, operands: &[PPToken]) ->
 pub fn undef(macros: &mut Macros, directive: &PPToken, operands: &[PPToken]) -> Result<()> {
     let mut cur = Cursor::new(operands);
     let name_tok = parse_macro_name(&mut cur, directive)?;
+    if macros
+        .get(&name_tok.text)
+        .is_some_and(MacroDef::is_predefined)
+    {
+        return Err(name_tok
+            .err("predefined macro cannot be defined or undefined")
+            .into());
+    }
     if let Some(extra) = cur.next() {
         return Err(extra.err("extra tokens after `#undef`").into());
     }
@@ -211,26 +251,45 @@ pub fn undef(macros: &mut Macros, directive: &PPToken, operands: &[PPToken]) -> 
 }
 
 impl MacroDef {
+    pub fn predefined_token(kind: PPKind, text: String) -> Self {
+        Self(MacroBody::Predefined(Predefined::Fixed { kind, text }))
+    }
+
+    pub fn predefined_line() -> Self {
+        Self(MacroBody::Predefined(Predefined::Line))
+    }
+
+    pub fn predefined_file() -> Self {
+        Self(MacroBody::Predefined(Predefined::File))
+    }
+
+    pub fn is_predefined(&self) -> bool {
+        matches!(self.0, MacroBody::Predefined(_))
+    }
+
     /// Parse and validate everything after the macro name on a `#define` line.
     pub fn parse(rest: &[PPToken]) -> Result<Self> {
         let mut cur = Cursor::new(rest);
         // 6.10.5: an immediately-adjacent `(` opens a function-like macro.
-        if let Some(lparen) = cur.next_if(|t| is_punct(t, LPAREN) && !t.ws) {
+        if let Some(lparen) = cur.next_if(|t| t.is_punct(Punct::LParen) && !t.ws) {
             let (params, variadic) = parse_param_list(&mut cur, lparen)?;
             let body_tokens = cur.rest();
             let identity = build_identity(body_tokens);
             let kind = if variadic {
                 let body = parse_var_body(body_tokens, &params)?;
-                MacroKind::Variadic { fixed_params: params, body }
+                UserKind::Variadic { fixed_params: params, body }
             } else {
                 let body = parse_fixed_body(body_tokens, &params)?;
-                MacroKind::Fixed { params, body }
+                UserKind::Fixed { params, body }
             };
-            return Ok(Self { kind, identity });
+            return Ok(Self(MacroBody::User { kind, identity }));
         }
 
         let Some(first) = cur.peek() else {
-            return Ok(Self { kind: MacroKind::Object(Vec::new()), identity: Vec::new() });
+            return Ok(Self(MacroBody::User {
+                kind: UserKind::Object(Vec::new()),
+                identity: Vec::new(),
+            }));
         };
         // 6.10.5p3: white space is required between the identifier and a
         // non-empty replacement list of an object-like macro.
@@ -241,20 +300,30 @@ impl MacroDef {
         }
         let identity = build_identity(rest);
         let body = parse_object_body(rest)?;
-        Ok(Self { kind: MacroKind::Object(body), identity })
+        Ok(Self(MacroBody::User {
+            kind: UserKind::Object(body),
+            identity,
+        }))
     }
 
     /// 6.10.5p2: identical kind, parameter count/spellings, and replacement list.
     pub fn is_identical_to(&self, other: &Self) -> bool {
-        if self.identity != other.identity {
+        let (
+            MacroBody::User { kind: a_kind, identity: a_id },
+            MacroBody::User { kind: b_kind, identity: b_id },
+        ) = (&self.0, &other.0)
+        else {
+            return false;
+        };
+        if a_id != b_id {
             return false;
         }
-        match (&self.kind, &other.kind) {
-            (MacroKind::Object(_), MacroKind::Object(_)) => true,
-            (MacroKind::Fixed { params: a, .. }, MacroKind::Fixed { params: b, .. }) => a == b,
+        match (a_kind, b_kind) {
+            (UserKind::Object(_), UserKind::Object(_)) => true,
+            (UserKind::Fixed { params: a, .. }, UserKind::Fixed { params: b, .. }) => a == b,
             (
-                MacroKind::Variadic { fixed_params: a, .. },
-                MacroKind::Variadic { fixed_params: b, .. },
+                UserKind::Variadic { fixed_params: a, .. },
+                UserKind::Variadic { fixed_params: b, .. },
             ) => a == b,
             _ => false,
         }
@@ -281,11 +350,11 @@ fn parse_param_list(cur: &mut Cursor<'_>, lparen: &PPToken) -> Result<(Vec<Strin
     let mut params: Vec<String> = Vec::new();
     match cur.peek() {
         None => return Err(lparen.err("unterminated macro parameter list").into()),
-        Some(tok) if is_punct(tok, RPAREN) => {
+        Some(tok) if tok.is_punct(Punct::RParen) => {
             cur.next();
             return Ok((params, false));
         }
-        Some(tok) if is_punct(tok, ELLIPSIS) => {
+        Some(tok) if tok.is_punct(Punct::Ellipsis) => {
             cur.next();
             expect_param_rparen(cur, tok)?;
             return Ok((params, true));
@@ -318,16 +387,16 @@ fn parse_param_list(cur: &mut Cursor<'_>, lparen: &PPToken) -> Result<(Vec<Strin
         let Some(sep) = cur.next() else {
             return Err(lparen.err("unterminated macro parameter list").into());
         };
-        if is_punct(sep, RPAREN) {
+        if sep.is_punct(Punct::RParen) {
             return Ok((params, false));
         }
-        if !is_punct(sep, COMMA) {
+        if !sep.is_punct(Punct::Comma) {
             return Err(sep
                 .err("expected `,` or `)` in macro parameter list")
                 .into());
         }
         // After `,`, expect either `...` followed by `)` or another parameter.
-        if let Some(dots) = cur.next_if(|t| is_punct(t, ELLIPSIS)) {
+        if let Some(dots) = cur.next_if(|t| t.is_punct(Punct::Ellipsis)) {
             expect_param_rparen(cur, dots)?;
             return Ok((params, true));
         }
@@ -336,7 +405,7 @@ fn parse_param_list(cur: &mut Cursor<'_>, lparen: &PPToken) -> Result<(Vec<Strin
 
 fn expect_param_rparen(cur: &mut Cursor<'_>, dots: &PPToken) -> Result<()> {
     match cur.next() {
-        Some(tok) if is_punct(tok, RPAREN) => Ok(()),
+        Some(tok) if tok.is_punct(Punct::RParen) => Ok(()),
         Some(tok) => Err(tok
             .err("expected `)` after `...` in macro parameter list")
             .into()),
@@ -345,42 +414,43 @@ fn expect_param_rparen(cur: &mut Cursor<'_>, dots: &PPToken) -> Result<()> {
 }
 
 /// Parse a sequence of `Item<A>`, enforcing 6.10.5.3p1 (no leading, trailing,
-/// or consecutive `##`) in one place for every replacement-list context.
+/// or consecutive `##`) and recording each item's leading white space in one
+/// place for every replacement-list context.
 fn parse_items<A>(
     tokens: &[PPToken],
     context: &str,
-    mut parse_atom: impl FnMut(&PPToken, &mut Cursor<'_>, bool) -> Result<A>,
+    mut parse_atom: impl FnMut(&PPToken, &mut Cursor<'_>) -> Result<A>,
 ) -> Result<Vec<Item<A>>> {
     let mut cur = Cursor::new(tokens);
     let mut items = Vec::new();
     let mut is_first = true;
 
     while let Some(tok) = cur.next() {
-        if is_hash_hash(tok) {
+        if tok.is_punct(Punct::HashHash) {
             return Err(tok
                 .err(format!("`##` cannot appear at either end of {context}"))
                 .into());
         }
-        let chain_ws = !is_first && tok.ws;
-        let first = parse_atom(tok, &mut cur, is_first)?;
+        let ws = !is_first && tok.ws;
         is_first = false;
+        let first = parse_atom(tok, &mut cur)?;
 
-        if let Some(first_op) = cur.next_if(is_hash_hash) {
+        let kind = if let Some(first_op) = cur.next_if(|t| t.is_punct(Punct::HashHash)) {
             let second_atom = parse_paste_rhs(&mut cur, first_op, context, &mut parse_atom)?;
             let mut rest = Vec::new();
-            while let Some(next_op) = cur.next_if(is_hash_hash) {
+            while let Some(next_op) = cur.next_if(|t| t.is_punct(Punct::HashHash)) {
                 let atom = parse_paste_rhs(&mut cur, next_op, context, &mut parse_atom)?;
                 rest.push((next_op.span.clone(), atom));
             }
-            items.push(Item::Paste(PasteChain {
-                ws: chain_ws,
+            ItemKind::Paste(PasteChain {
                 first,
                 second: (first_op.span.clone(), second_atom),
                 rest,
-            }));
+            })
         } else {
-            items.push(Item::Single(first));
-        }
+            ItemKind::Single(first)
+        };
+        items.push(Item { ws, kind });
     }
     Ok(items)
 }
@@ -389,22 +459,23 @@ fn parse_paste_rhs<A>(
     cur: &mut Cursor<'_>,
     op: &PPToken,
     context: &str,
-    parse_atom: &mut impl FnMut(&PPToken, &mut Cursor<'_>, bool) -> Result<A>,
+    parse_atom: &mut impl FnMut(&PPToken, &mut Cursor<'_>) -> Result<A>,
 ) -> Result<A> {
     match cur.next() {
         None => Err(op
             .err(format!("`##` cannot appear at either end of {context}"))
             .into()),
-        Some(tok) if is_hash_hash(tok) => Err(tok.err("unexpected `##` after `##`").into()),
-        // Whitespace after `##` separates the operator from its operand, not output tokens.
-        Some(tok) => parse_atom(tok, cur, true),
+        Some(tok) if tok.is_punct(Punct::HashHash) => {
+            Err(tok.err("unexpected `##` after `##`").into())
+        }
+        Some(tok) => parse_atom(tok, cur),
     }
 }
 
 fn parse_object_body(tokens: &[PPToken]) -> Result<Vec<Item<PPToken>>> {
-    parse_items(tokens, "a replacement list", |tok, _, _| {
+    parse_items(tokens, "a replacement list", |tok, _| {
         reject_variadic_idents(tok)?;
-        Ok(tok.clone())
+        Ok(strip_ws(tok))
     })
 }
 
@@ -425,8 +496,8 @@ fn parse_fixed_body(
     tokens: &[PPToken],
     params: &[String],
 ) -> Result<Vec<Item<BaseAtom<ParamIdx>>>> {
-    parse_items(tokens, "a replacement list", |tok, cur, is_first| {
-        parse_base_atom(tok, cur, is_first, |t| {
+    parse_items(tokens, "a replacement list", |tok, cur| {
+        parse_base_atom(tok, cur, |t| {
             reject_variadic_idents(t)?;
             Ok(find_fixed_param(params, t))
         })
@@ -434,16 +505,15 @@ fn parse_fixed_body(
 }
 
 fn parse_var_body(tokens: &[PPToken], fixed_params: &[String]) -> Result<Vec<Item<VarAtom>>> {
-    parse_items(tokens, "a replacement list", |tok, cur, is_first| {
+    parse_items(tokens, "a replacement list", |tok, cur| {
         // 6.10.5.2p1: `#` may stringize a parameter, `__VA_ARGS__`, or `__VA_OPT__(...)`.
-        if is_hash(tok) {
-            let ws = !is_first && tok.ws;
+        if tok.is_punct(Punct::Hash) {
             let Some(target) = cur.next() else {
                 return Err(tok.err("`#` must be followed by a macro parameter").into());
             };
             if target.kind == PPKind::Ident && target.text == VA_OPT {
                 let body = parse_va_opt_body(cur, target, fixed_params)?;
-                return Ok(VarAtom::StringizeVaOpt { body, ws, span: tok.span.clone() });
+                return Ok(VarAtom::StringizeVaOpt { body, span: tok.span.clone() });
             }
             let Some(param) = resolve_var_param(fixed_params, target) else {
                 return Err(target
@@ -452,7 +522,6 @@ fn parse_var_body(tokens: &[PPToken], fixed_params: &[String]) -> Result<Vec<Ite
             };
             return Ok(VarAtom::Base(BaseAtom::Stringize {
                 param,
-                ws,
                 span: tok.span.clone(),
             }));
         }
@@ -460,9 +529,7 @@ fn parse_var_body(tokens: &[PPToken], fixed_params: &[String]) -> Result<Vec<Ite
             let body = parse_va_opt_body(cur, tok, fixed_params)?;
             return Ok(VarAtom::VaOpt(body));
         }
-        let atom = parse_base_atom(tok, cur, is_first, |t| {
-            Ok(resolve_var_param(fixed_params, t))
-        })?;
+        let atom = parse_base_atom(tok, cur, |t| Ok(resolve_var_param(fixed_params, t)))?;
         Ok(VarAtom::Base(atom))
     })
 }
@@ -473,13 +540,13 @@ fn parse_va_opt_body(
     fixed_params: &[String],
 ) -> Result<Vec<Item<BaseAtom<VaParam>>>> {
     let lparen = match cur.next() {
-        Some(tok) if is_punct(tok, LPAREN) => tok,
+        Some(tok) if tok.is_punct(Punct::LParen) => tok,
         Some(tok) => return Err(tok.err("`__VA_OPT__` must be followed by `(`").into()),
         None => return Err(va_opt.err("`__VA_OPT__` must be followed by `(`").into()),
     };
     let inner = cur.take_balanced(lparen, "unterminated `__VA_OPT__`")?;
-    parse_items(inner, "`__VA_OPT__`", |tok, inner_cur, is_first| {
-        parse_base_atom(tok, inner_cur, is_first, |t| {
+    parse_items(inner, "`__VA_OPT__`", |tok, inner_cur| {
+        parse_base_atom(tok, inner_cur, |t| {
             // 6.10.5.1p3: `__VA_OPT__` shall not appear inside `__VA_OPT__`.
             if t.kind == PPKind::Ident && t.text == VA_OPT {
                 return Err(t
@@ -495,10 +562,9 @@ fn parse_va_opt_body(
 fn parse_base_atom<P>(
     tok: &PPToken,
     cur: &mut Cursor<'_>,
-    is_first: bool,
     mut resolve_param: impl FnMut(&PPToken) -> Result<Option<P>>,
 ) -> Result<BaseAtom<P>> {
-    if is_hash(tok) {
+    if tok.is_punct(Punct::Hash) {
         let Some(target) = cur.next() else {
             return Err(tok.err("`#` must be followed by a macro parameter").into());
         };
@@ -507,12 +573,12 @@ fn parse_base_atom<P>(
                 .err("`#` must be followed by a macro parameter")
                 .into());
         };
-        return Ok(BaseAtom::Stringize { param, ws: !is_first && tok.ws, span: tok.span.clone() });
+        return Ok(BaseAtom::Stringize { param, span: tok.span.clone() });
     }
     if let Some(param) = resolve_param(tok)? {
-        return Ok(BaseAtom::Param { param, ws: !is_first && tok.ws });
+        return Ok(BaseAtom::Param(param));
     }
-    Ok(BaseAtom::Literal(tok.clone()))
+    Ok(BaseAtom::Literal(strip_ws(tok)))
 }
 
 fn find_fixed_param(params: &[String], tok: &PPToken) -> Option<ParamIdx> {
@@ -532,11 +598,65 @@ fn resolve_var_param(fixed_params: &[String], tok: &PPToken) -> Option<VaParam> 
     find_fixed_param(fixed_params, tok).map(VaParam::Fixed)
 }
 
+/// Output of macro substitution or expansion: tokens together with any
+/// pending trailing white space left behind when a spaced item or invocation
+/// expanded to zero tokens (N3220 6.10.5.1, 6.10.5.2p2).
+#[derive(Clone, Default)]
+struct TokenSeq {
+    tokens: Vec<PPToken>,
+    trailing_ws: bool,
+}
+
+impl TokenSeq {
+    fn single(tok: PPToken) -> Self {
+        Self { tokens: vec![tok], trailing_ws: false }
+    }
+
+    fn push(&mut self, leading_ws: bool, mut seq: TokenSeq) {
+        let ws = self.trailing_ws || leading_ws;
+        if let Some(first) = seq.tokens.first_mut() {
+            first.ws |= ws;
+            self.tokens.extend(seq.tokens);
+            self.trailing_ws = seq.trailing_ws;
+        } else {
+            self.trailing_ws = ws || seq.trailing_ws;
+        }
+    }
+}
+
+/// Splice a macro expansion into `tokens[i..i + consumed]`, transferring the
+/// invocation's leading white space and any trailing white space from
+/// `produced` to the next token (or into `trailing_ws` at the end of `tokens`).
+fn splice_expansion(
+    tokens: &mut Vec<PPToken>,
+    trailing_ws: &mut bool,
+    i: usize,
+    consumed: usize,
+    leading_ws: bool,
+    mut produced: TokenSeq,
+) {
+    let carry_ws = if let Some(first) = produced.tokens.first_mut() {
+        first.ws |= leading_ws;
+        produced.trailing_ws
+    } else {
+        leading_ws || produced.trailing_ws
+    };
+    let next_idx = i + produced.tokens.len();
+    tokens.splice(i..i + consumed, produced.tokens);
+    if carry_ws {
+        if let Some(next) = tokens.get_mut(next_idx) {
+            next.ws = true;
+        } else {
+            *trailing_ws = true;
+        }
+    }
+}
+
 /// One invocation argument, lazily prescanned on first normal-substitution use
 /// so unused, stringized, and pasted arguments are never prescanned (6.10.5.1p1).
 struct ArgSlot {
     raw: Vec<PPToken>,
-    expanded: Option<Vec<PPToken>>,
+    expanded: Option<TokenSeq>,
 }
 
 impl ArgSlot {
@@ -553,13 +673,12 @@ impl ArgSlot {
         &self.raw
     }
 
-    fn expanded(&mut self, macros: &Macros) -> Result<&[PPToken]> {
-        if let Some(ref toks) = self.expanded {
-            return Ok(toks);
+    fn expanded(&mut self, macros: &Macros, loc: &dyn ExpansionLoc) -> Result<&TokenSeq> {
+        if let Some(ref seq) = self.expanded {
+            return Ok(seq);
         }
-        let mut copy = self.raw.clone();
-        expand(&mut copy, macros)?;
-        Ok(self.expanded.insert(copy))
+        let seq = expand_seq(self.raw.clone(), macros, loc)?;
+        Ok(self.expanded.insert(seq))
     }
 }
 
@@ -611,13 +730,13 @@ fn collect_fixed_args(inner: &[PPToken], expected: usize, name_tok: &PPToken) ->
     let mut cur = Vec::new();
     let mut depth: usize = 0;
     for tok in inner {
-        if is_punct(tok, LPAREN) {
+        if tok.is_punct(Punct::LParen) {
             depth += 1;
             cur.push(tok.clone());
-        } else if is_punct(tok, RPAREN) {
+        } else if tok.is_punct(Punct::RParen) {
             depth = depth.saturating_sub(1);
             cur.push(tok.clone());
-        } else if depth == 0 && is_punct(tok, COMMA) {
+        } else if depth == 0 && tok.is_punct(Punct::Comma) {
             slots.push(ArgSlot::new(std::mem::take(&mut cur)));
         } else {
             cur.push(tok.clone());
@@ -657,13 +776,13 @@ fn collect_var_args(inner: &[PPToken], fixed_count: usize, name_tok: &PPToken) -
             va_tokens.push(tok.clone());
             continue;
         }
-        if is_punct(tok, LPAREN) {
+        if tok.is_punct(Punct::LParen) {
             depth += 1;
             cur.push(tok.clone());
-        } else if is_punct(tok, RPAREN) {
+        } else if tok.is_punct(Punct::RParen) {
             depth = depth.saturating_sub(1);
             cur.push(tok.clone());
-        } else if depth == 0 && is_punct(tok, COMMA) {
+        } else if depth == 0 && tok.is_punct(Punct::Comma) {
             fixed.push(ArgSlot::new(std::mem::take(&mut cur)));
         } else {
             cur.push(tok.clone());
@@ -705,28 +824,27 @@ enum EvalMode {
 }
 
 /// Evaluate a sequence of `Item<A>`, applying `##` left-to-right on every
-/// `PasteChain` and handling placemarkers (empty token lists).
+/// `PasteChain`, handling placemarkers (empty token lists), and transferring
+/// white space through `TokenSeq::push`.
 fn eval_items<A>(
     items: &[Item<A>],
-    eval_atom: &mut impl FnMut(&A, EvalMode) -> Result<Vec<PPToken>>,
-) -> Result<Vec<PPToken>> {
-    let mut out = Vec::new();
+    call_span: &Span,
+    eval_atom: &mut impl FnMut(&A, EvalMode) -> Result<TokenSeq>,
+) -> Result<TokenSeq> {
+    let mut out = TokenSeq::default();
     for item in items {
-        match item {
-            Item::Single(atom) => out.extend(eval_atom(atom, EvalMode::Normal)?),
-            Item::Paste(chain) => {
+        let produced = match &item.kind {
+            ItemKind::Single(atom) => eval_atom(atom, EvalMode::Normal)?,
+            ItemKind::Paste(chain) => {
                 let mut acc = eval_atom(&chain.first, EvalMode::Paste)?;
-                let first_empty = acc.is_empty();
                 for (op_span, rhs_atom) in std::iter::once(&chain.second).chain(&chain.rest) {
                     let rhs = eval_atom(rhs_atom, EvalMode::Paste)?;
-                    acc = paste_sequences(acc, op_span, rhs)?;
+                    acc = paste_sequences(acc, op_span, call_span, rhs)?;
                 }
-                if first_empty && let Some(first) = acc.first_mut() {
-                    first.ws = chain.ws;
-                }
-                out.extend(acc);
+                acc
             }
-        }
+        };
+        out.push(item.ws, produced);
     }
     Ok(out)
 }
@@ -736,22 +854,24 @@ fn eval_base_atom<P: Copy>(
     mode: EvalMode,
     args: &mut impl ArgLookup<P>,
     macros: &Macros,
-) -> Result<Vec<PPToken>> {
+    loc: &dyn ExpansionLoc,
+    call_span: &Span,
+) -> Result<TokenSeq> {
     match atom {
-        BaseAtom::Literal(tok) => Ok(vec![tok.clone()]),
-        BaseAtom::Param { param, ws } => {
-            let mut toks = match mode {
-                EvalMode::Paste => args.slot(*param).raw().to_vec(),
-                EvalMode::Normal => args.slot(*param).expanded(macros)?.to_vec(),
-            };
-            if let Some(first) = toks.first_mut() {
-                first.ws |= *ws;
-            }
-            Ok(toks)
+        BaseAtom::Literal(tok) => {
+            let mut tok = tok.clone();
+            tok.span = call_span.clone();
+            Ok(TokenSeq::single(tok))
         }
-        BaseAtom::Stringize { param, ws, span } => {
+        BaseAtom::Param(param) => match mode {
+            EvalMode::Paste => {
+                Ok(TokenSeq { tokens: args.slot(*param).raw().to_vec(), trailing_ws: false })
+            }
+            EvalMode::Normal => Ok(args.slot(*param).expanded(macros, loc)?.clone()),
+        },
+        BaseAtom::Stringize { param, span } => {
             let raw = args.slot(*param).raw();
-            Ok(vec![stringize_tokens(raw, *ws, span)?])
+            Ok(TokenSeq::single(stringize_tokens(raw, span, call_span)?))
         }
     }
 }
@@ -761,13 +881,19 @@ fn eval_var_atom(
     mode: EvalMode,
     args: &mut VarArgs,
     macros: &Macros,
-) -> Result<Vec<PPToken>> {
+    loc: &dyn ExpansionLoc,
+    call_span: &Span,
+) -> Result<TokenSeq> {
     match atom {
-        VarAtom::Base(base) => eval_base_atom(base, mode, args, macros),
-        VarAtom::VaOpt(body) => eval_va_opt(body, args, macros),
-        VarAtom::StringizeVaOpt { body, ws, span } => {
-            let toks = eval_va_opt(body, args, macros)?;
-            Ok(vec![stringize_tokens(&toks, *ws, span)?])
+        VarAtom::Base(base) => eval_base_atom(base, mode, args, macros, loc, call_span),
+        VarAtom::VaOpt(body) => eval_va_opt(body, args, macros, loc, call_span),
+        VarAtom::StringizeVaOpt { body, span } => {
+            let seq = eval_va_opt(body, args, macros, loc, call_span)?;
+            Ok(TokenSeq::single(stringize_tokens(
+                &seq.tokens,
+                span,
+                call_span,
+            )?))
         }
     }
 }
@@ -779,15 +905,19 @@ fn eval_va_opt(
     body: &[Item<BaseAtom<VaParam>>],
     args: &mut VarArgs,
     macros: &Macros,
-) -> Result<Vec<PPToken>> {
-    if args.va.expanded(macros)?.is_empty() {
-        return Ok(Vec::new());
+    loc: &dyn ExpansionLoc,
+    call_span: &Span,
+) -> Result<TokenSeq> {
+    if args.va.expanded(macros, loc)?.tokens.is_empty() {
+        return Ok(TokenSeq::default());
     }
-    eval_items(body, &mut |a, mode| eval_base_atom(a, mode, args, macros))
+    eval_items(body, call_span, &mut |a, mode| {
+        eval_base_atom(a, mode, args, macros, loc, call_span)
+    })
 }
 
 /// 6.10.5.2p2: turn a token sequence into a string literal preprocessing token.
-fn stringize_tokens(tokens: &[PPToken], ws: bool, span: &Span) -> Result<PPToken> {
+fn stringize_tokens(tokens: &[PPToken], op_span: &Span, call_span: &Span) -> Result<PPToken> {
     let mut text =
         String::with_capacity(2 + tokens.iter().map(|t| t.text.len() + 1).sum::<usize>());
     text.push('"');
@@ -810,7 +940,7 @@ fn stringize_tokens(tokens: &[PPToken], ws: bool, span: &Span) -> Result<PPToken
 
     let chars: Vec<char> = text.chars().collect();
     if dfa::dfa_string_literal(&chars).ok() != Some(chars.len()) {
-        return Err(span
+        return Err(op_span
             .clone()
             .into_error(anyhow::anyhow!(
                 "stringizing produced an invalid string literal"
@@ -822,8 +952,8 @@ fn stringize_tokens(tokens: &[PPToken], ws: bool, span: &Span) -> Result<PPToken
         text,
         kind: PPKind::StrLit,
         nl: false,
-        ws,
-        span: span.clone(),
+        ws: false,
+        span: call_span.clone(),
         hs: HideSet::default(),
     })
 }
@@ -831,28 +961,35 @@ fn stringize_tokens(tokens: &[PPToken], ws: bool, span: &Span) -> Result<PPToken
 /// 6.10.5.3p3: concatenate the last token of `lhs` with the first token of
 /// `rhs`. Either empty side acts as a placemarker identity element.
 fn paste_sequences(
-    mut lhs: Vec<PPToken>,
+    mut lhs: TokenSeq,
     op_span: &Span,
-    rhs: Vec<PPToken>,
-) -> Result<Vec<PPToken>> {
-    let Some(left) = lhs.pop() else {
+    call_span: &Span,
+    rhs: TokenSeq,
+) -> Result<TokenSeq> {
+    let Some(left) = lhs.tokens.pop() else {
         return Ok(rhs);
     };
-    let mut rhs_iter = rhs.into_iter();
+    let mut rhs_iter = rhs.tokens.into_iter();
     let Some(right) = rhs_iter.next() else {
-        lhs.push(left);
+        lhs.tokens.push(left);
         return Ok(lhs);
     };
 
-    let pasted = paste_pair(&left, &right, op_span)?;
-    lhs.push(pasted);
-    lhs.extend(rhs_iter);
+    let pasted = paste_pair(&left, &right, op_span, call_span)?;
+    lhs.tokens.push(pasted);
+    lhs.tokens.extend(rhs_iter);
+    lhs.trailing_ws = rhs.trailing_ws;
     Ok(lhs)
 }
 
 /// Re-lex `left.text + right.text` and require it to form exactly one valid
 /// preprocessing token (6.10.5.3p3).
-fn paste_pair(left: &PPToken, right: &PPToken, op_span: &Span) -> Result<PPToken> {
+fn paste_pair(
+    left: &PPToken,
+    right: &PPToken,
+    op_span: &Span,
+    call_span: &Span,
+) -> Result<PPToken> {
     let combined = format!("{}{}", left.text, right.text);
     let chars: Vec<char> = combined.chars().collect();
     let len = chars.len();
@@ -865,12 +1002,18 @@ fn paste_pair(left: &PPToken, right: &PPToken, op_span: &Span) -> Result<PPToken
         ))
     })?;
 
+    let text = if kind == PPKind::Ident {
+        dfa::normalize_ident(&chars)
+    } else {
+        combined
+    };
+
     Ok(PPToken {
-        text: combined,
+        text,
         kind,
         nl: false,
         ws: left.ws,
-        span: op_span.clone(),
+        span: call_span.clone(),
         hs: left.hs.intersect(&right.hs),
     })
 }
@@ -892,63 +1035,139 @@ fn lex_single_pp_token(chars: &[char], len: usize) -> Option<PPKind> {
     None
 }
 
+pub fn unterminated_invocation(name_tok: &PPToken) -> anyhow::Error {
+    name_tok
+        .err(format!(
+            "unterminated argument list invoking macro `{}`",
+            name_tok.text
+        ))
+        .into()
+}
+
 /// Rescan `tokens` until no expandable macro invocation remains. Terminates
-/// because every expansion paints its output: hide sets only grow.
-pub fn expand(tokens: &mut Vec<PPToken>, macros: &Macros) -> Result<()> {
+/// because every expansion paints its output: hide sets only grow. Diagnoses
+/// any function-like invocation left without its closing `)` (6.10.5p11).
+pub fn expand(tokens: &mut Vec<PPToken>, macros: &Macros, loc: &dyn ExpansionLoc) -> Result<()> {
+    let mut trailing_ws = false;
+    expand_in_place(tokens, &mut trailing_ws, macros, loc)
+}
+
+fn expand_seq(
+    mut tokens: Vec<PPToken>,
+    macros: &Macros,
+    loc: &dyn ExpansionLoc,
+) -> Result<TokenSeq> {
+    let mut trailing_ws = false;
+    expand_in_place(&mut tokens, &mut trailing_ws, macros, loc)?;
+    Ok(TokenSeq { tokens, trailing_ws })
+}
+
+fn expand_in_place(
+    tokens: &mut Vec<PPToken>,
+    trailing_ws: &mut bool,
+    macros: &Macros,
+    loc: &dyn ExpansionLoc,
+) -> Result<()> {
     let mut i = 0;
     while i < tokens.len() {
-        if !try_expand_at(tokens, i, macros)? {
-            i += 1;
+        match try_expand_at_inner(tokens, trailing_ws, i, macros, loc)? {
+            ExpandOutcome::Expanded => {}
+            ExpandOutcome::Skipped => i += 1,
+            ExpandOutcome::Unterminated => return Err(unterminated_invocation(&tokens[i])),
         }
     }
     Ok(())
 }
 
 /// Expand the macro invocation starting at `tokens[i]`, if there is one.
-/// Returns whether an expansion happened — the caller should rescan from `i`
-/// (not advance) when it did.
-pub fn try_expand_at(tokens: &mut Vec<PPToken>, i: usize, macros: &Macros) -> Result<bool> {
+/// Returns `Expanded` when a replacement was spliced (caller rescans from `i`),
+/// `Skipped` when `tokens[i]` is not an expandable invocation, or `Unterminated`
+/// when a function-like macro is followed by `(` with no matching `)` in `tokens`.
+pub fn try_expand_at(
+    tokens: &mut Vec<PPToken>,
+    i: usize,
+    macros: &Macros,
+    loc: &dyn ExpansionLoc,
+) -> Result<ExpandOutcome> {
+    let mut trailing_ws = false;
+    try_expand_at_inner(tokens, &mut trailing_ws, i, macros, loc)
+}
+
+fn try_expand_at_inner(
+    tokens: &mut Vec<PPToken>,
+    trailing_ws: &mut bool,
+    i: usize,
+    macros: &Macros,
+    loc: &dyn ExpansionLoc,
+) -> Result<ExpandOutcome> {
     let Some(name_tok) = tokens.get(i) else {
-        return Ok(false);
+        return Ok(ExpandOutcome::Skipped);
     };
     if name_tok.kind != PPKind::Ident || name_tok.hs.hides(&name_tok.text) {
-        return Ok(false);
+        return Ok(ExpandOutcome::Skipped);
     }
     let Some(def) = macros.get(&name_tok.text) else {
-        return Ok(false);
+        return Ok(ExpandOutcome::Skipped);
     };
+    let leading_ws = name_tok.ws;
+    let call_span = name_tok.span.clone();
 
-    let (consumed, hs, mut produced) = match &def.kind {
-        MacroKind::Object(body) => {
+    let (consumed, hs, mut produced) = match &def.0 {
+        MacroBody::Predefined(pre) => {
+            let (kind, text) = match pre {
+                Predefined::Fixed { kind, text } => (*kind, text.clone()),
+                Predefined::Line => (PPKind::PPNumber, loc.line(&call_span).to_string()),
+                Predefined::File => (PPKind::StrLit, loc.file().to_owned()),
+            };
             let hs = name_tok.hs.with(&name_tok.text);
-            let produced = eval_items(body, &mut |t, _| Ok(vec![t.clone()]))?;
+            let tok = PPToken {
+                text,
+                kind,
+                nl: false,
+                ws: false,
+                span: call_span,
+                hs: HideSet::default(),
+            };
+            (1, hs, TokenSeq::single(tok))
+        }
+        MacroBody::User { kind: UserKind::Object(body), .. } => {
+            let hs = name_tok.hs.with(&name_tok.text);
+            let produced = eval_items(body, &call_span, &mut |t, _| {
+                let mut tok = t.clone();
+                tok.span = call_span.clone();
+                Ok(TokenSeq::single(tok))
+            })?;
             (1, hs, produced)
         }
-        MacroKind::Fixed { params, body } => {
-            let Some((inner_len, rparen_hs)) = find_invocation_parens(tokens, i) else {
-                return Ok(false);
+        MacroBody::User { kind: UserKind::Fixed { params, body }, .. } => {
+            let (inner_len, rparen_hs) = match find_invocation_parens(tokens, i) {
+                Invocation::NotACall => return Ok(ExpandOutcome::Skipped),
+                Invocation::Unterminated => return Ok(ExpandOutcome::Unterminated),
+                Invocation::Complete { inner_len, rparen_hs } => (inner_len, rparen_hs),
             };
             let hs = name_tok.hs.intersect(&rparen_hs).with(&name_tok.text);
             let inner = tokens
                 .get(i + 2..i + 2 + inner_len)
                 .expect("bounds verified by find_invocation_parens");
             let mut args = collect_fixed_args(inner, params.len(), name_tok)?;
-            let produced = eval_items(body, &mut |a, mode| {
-                eval_base_atom(a, mode, &mut args, macros)
+            let produced = eval_items(body, &call_span, &mut |a, mode| {
+                eval_base_atom(a, mode, &mut args, macros, loc, &call_span)
             })?;
             (inner_len + 3, hs, produced)
         }
-        MacroKind::Variadic { fixed_params, body } => {
-            let Some((inner_len, rparen_hs)) = find_invocation_parens(tokens, i) else {
-                return Ok(false);
+        MacroBody::User { kind: UserKind::Variadic { fixed_params, body }, .. } => {
+            let (inner_len, rparen_hs) = match find_invocation_parens(tokens, i) {
+                Invocation::NotACall => return Ok(ExpandOutcome::Skipped),
+                Invocation::Unterminated => return Ok(ExpandOutcome::Unterminated),
+                Invocation::Complete { inner_len, rparen_hs } => (inner_len, rparen_hs),
             };
             let hs = name_tok.hs.intersect(&rparen_hs).with(&name_tok.text);
             let inner = tokens
                 .get(i + 2..i + 2 + inner_len)
                 .expect("bounds verified by find_invocation_parens");
             let mut args = collect_var_args(inner, fixed_params.len(), name_tok)?;
-            let produced = eval_items(body, &mut |a, mode| {
-                eval_var_atom(a, mode, &mut args, macros)
+            let produced = eval_items(body, &call_span, &mut |a, mode| {
+                eval_var_atom(a, mode, &mut args, macros, loc, &call_span)
             })?;
             (inner_len + 3, hs, produced)
         }
@@ -956,35 +1175,45 @@ pub fn try_expand_at(tokens: &mut Vec<PPToken>, i: usize, macros: &Macros) -> Re
 
     // 6.10.5.4: paint every produced token with the invocation hide set, and
     // clear `nl` so macro output can never be mistaken for a directive start.
-    for token in &mut produced {
+    for token in &mut produced.tokens {
         token.nl = false;
         token.hs = token.hs.union(&hs);
     }
 
-    tokens.splice(i..i + consumed, produced);
-    Ok(true)
+    splice_expansion(tokens, trailing_ws, i, consumed, leading_ws, produced);
+    Ok(ExpandOutcome::Expanded)
 }
 
-/// If `tokens[i + 1]` is `(` and has a matching `)` in `tokens`, return the
-/// number of tokens strictly between `(` and `)` and the `)`'s hide set.
-fn find_invocation_parens(tokens: &[PPToken], i: usize) -> Option<(usize, HideSet)> {
-    let lparen = tokens.get(i + 1)?;
-    if !is_punct(lparen, LPAREN) {
-        return None;
+enum Invocation {
+    NotACall,
+    Complete { inner_len: usize, rparen_hs: HideSet },
+    Unterminated,
+}
+
+/// Inspect the tokens after a function-like macro name at `tokens[i]`: distinguish
+/// a bare name (no `(`), a balanced `( ... )`, and an unterminated `( ...`.
+fn find_invocation_parens(tokens: &[PPToken], i: usize) -> Invocation {
+    let Some(lparen) = tokens.get(i + 1) else {
+        return Invocation::NotACall;
+    };
+    if !lparen.is_punct(Punct::LParen) {
+        return Invocation::NotACall;
     }
-    let after_lparen = tokens.get(i + 2..)?;
+    let Some(after_lparen) = tokens.get(i + 2..) else {
+        return Invocation::Unterminated;
+    };
     let mut depth: usize = 1;
     for (idx, tok) in after_lparen.iter().enumerate() {
-        if is_punct(tok, LPAREN) {
+        if tok.is_punct(Punct::LParen) {
             depth += 1;
-        } else if is_punct(tok, RPAREN) {
+        } else if tok.is_punct(Punct::RParen) {
             depth -= 1;
             if depth == 0 {
-                return Some((idx, tok.hs.clone()));
+                return Invocation::Complete { inner_len: idx, rparen_hs: tok.hs.clone() };
             }
         }
     }
-    None
+    Invocation::Unterminated
 }
 
 #[cfg(test)]
@@ -1020,16 +1249,26 @@ mod tests {
         macros
     }
 
+    struct DummyLoc;
+    impl ExpansionLoc for DummyLoc {
+        fn line(&self, _: &Span) -> u64 {
+            1
+        }
+        fn file(&self) -> &str {
+            "\"<test>\""
+        }
+    }
+
     fn expand_str(src: &str, macros: &Macros) -> String {
         let mut tokens = tokenize(src);
-        expand(&mut tokens, macros).unwrap();
+        expand(&mut tokens, macros, &DummyLoc).unwrap();
         let texts: Vec<_> = tokens.iter().map(|t| t.text.as_str()).collect();
         texts.join(" ")
     }
 
     fn try_expand_str(src: &str, macros: &Macros) -> Result<String> {
         let mut tokens = tokenize(src);
-        expand(&mut tokens, macros)?;
+        expand(&mut tokens, macros, &DummyLoc)?;
         let texts: Vec<_> = tokens.iter().map(|t| t.text.as_str()).collect();
         Ok(texts.join(" "))
     }
@@ -1136,7 +1375,7 @@ mod tests {
 
         // Verify stringized tokens promote cleanly to phase-6 StrLit bytes.
         let mut toks = tokenize(r#"S("a\nb") S('\'') S(  x   y  )"#);
-        expand(&mut toks, &m).unwrap();
+        expand(&mut toks, &m, &DummyLoc).unwrap();
         let promoted = super::super::promote_all(toks).unwrap();
         assert_eq!(promoted.len(), 1);
         assert!(matches!(
@@ -1274,5 +1513,59 @@ mod tests {
         assert!(try_expand_str("VAR2(1)", &m).is_err());
         assert_eq!(expand_str("ONE()", &m), "( )");
         assert_eq!(expand_str("VAR2(1, 2)", &m), "( 1 )");
+    }
+
+    #[test]
+    fn expansion_whitespace_preservation() {
+        let m = macros_of(&[
+            ("S", "(x) #x"),
+            ("XS", "(x) S(x)"),
+            ("N", "null"),
+            ("E", ""),
+            ("F", "(a) x a+1"),
+            ("G", "(a) x a"),
+            ("H", "(a) a +1"),
+            ("M", "(a) x+a+1"),
+            ("V1", "(...) /dev/__VA_OPT__( null )"),
+            ("V2", "(...) x __VA_OPT__( y )+1"),
+            ("V3", "(a, ...) /dev/__VA_OPT__(x a)+1"),
+            ("P", "(a, b) x a ## b+1"),
+        ]);
+        assert_eq!(expand_str("XS(/dev/N)", &m), r#""/dev/null""#);
+        assert_eq!(expand_str("XS(/dev/ N)", &m), r#""/dev/ null""#);
+        assert_eq!(expand_str("XS(F())", &m), r#""x +1""#);
+        assert_eq!(expand_str("XS(F(y))", &m), r#""x y+1""#);
+        assert_eq!(expand_str("XS(G()+1)", &m), r#""x +1""#);
+        assert_eq!(expand_str("XS(x E+1)", &m), r#""x +1""#);
+        assert_eq!(expand_str("XS(x+H())", &m), r#""x+ +1""#);
+        assert_eq!(expand_str("XS(M(y E))", &m), r#""x+y +1""#);
+        assert_eq!(expand_str("XS(M(E y))", &m), r#""x+ y+1""#);
+        assert_eq!(expand_str("XS(M( E ))", &m), r#""x++1""#);
+        assert_eq!(expand_str("XS(V1(1))", &m), r#""/dev/null""#);
+        assert_eq!(expand_str("XS(V2())", &m), r#""x +1""#);
+        assert_eq!(expand_str("XS(V2(1))", &m), r#""x y+1""#);
+        assert_eq!(expand_str("XS(V3(, 1))", &m), r#""/dev/x +1""#);
+        assert_eq!(expand_str("XS(P(,))", &m), r#""x +1""#);
+        assert_eq!(expand_str("XS(P(, y))", &m), r#""x y+1""#);
+    }
+
+    #[test]
+    fn unterminated_invocation_vs_deferred_completion() {
+        let m = macros_of(&[
+            ("F", "(x) ((x) + 1)"),
+            ("OPEN", "F("),
+            ("G", "(x) F(x"),
+            ("LP", " ("),
+            ("ID", "(x) x"),
+            ("DROP", "(x) 7"),
+        ]);
+        assert!(try_expand_str("ID(OPEN 41))", &m).is_err());
+        assert!(try_expand_str("ID(G(1)))", &m).is_err());
+        assert!(try_expand_str("F(1", &m).is_err());
+        assert_eq!(expand_str("ID(F)(41)", &m), "( ( 41 ) + 1 )");
+        assert_eq!(expand_str("ID(F LP 41))", &m), "( ( 41 ) + 1 )");
+        assert_eq!(expand_str("DROP(OPEN 41)", &m), "7");
+        assert_eq!(expand_str("ID(F)", &m), "F");
+        assert_eq!(expand_str("F", &m), "F");
     }
 }
