@@ -87,32 +87,6 @@ impl ScalarWidth {
     }
 }
 
-/// Validated non-zero power-of-two stack alignment in bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct StackAlign(u32);
-
-impl StackAlign {
-    pub const fn new(bytes: u32) -> Self {
-        assert!(
-            bytes.is_power_of_two(),
-            "stack alignment must be a power of two"
-        );
-        Self(bytes)
-    }
-
-    pub const fn try_new(bytes: u32) -> Option<Self> {
-        if bytes.is_power_of_two() {
-            Some(Self(bytes))
-        } else {
-            None
-        }
-    }
-
-    pub const fn bytes(self) -> u32 {
-        self.0
-    }
-}
-
 /// Width and optional caller-side extension of a scalar crossing an ABI
 /// boundary. Full-width (64-bit) values cannot carry an extension, and narrow
 /// values can only extend at their own width.
@@ -205,7 +179,6 @@ pub enum PlanError {
 pub struct TransportPlan<R> {
     args: Vec<ArgLoc<R>>,
     ret: RetLoc<R>,
-    stack_align: StackAlign,
     stack_arg_bytes: u32,
 }
 
@@ -213,7 +186,6 @@ impl<R: Copy + Eq> TransportPlan<R> {
     pub fn try_new(
         args: Vec<ArgLoc<R>>,
         ret: RetLoc<R>,
-        stack_align: StackAlign,
         stack_arg_bytes: u32,
     ) -> Result<Self, PlanError> {
         if i32::try_from(stack_arg_bytes).is_err() {
@@ -245,7 +217,7 @@ impl<R: Copy + Eq> TransportPlan<R> {
                 }
             }
         }
-        Ok(Self { args, ret, stack_align, stack_arg_bytes })
+        Ok(Self { args, ret, stack_arg_bytes })
     }
 
     pub fn args(&self) -> &[ArgLoc<R>] {
@@ -254,10 +226,6 @@ impl<R: Copy + Eq> TransportPlan<R> {
 
     pub fn ret(&self) -> RetLoc<R> {
         self.ret
-    }
-
-    pub fn stack_align(&self) -> StackAlign {
-        self.stack_align
     }
 
     pub fn stack_arg_bytes(&self) -> u32 {
@@ -317,10 +285,6 @@ impl fmt::Display for AbiError {
 pub trait CallConv {
     type Reg: Copy + Eq;
 
-    fn stack_align(&self) -> StackAlign;
-    fn incoming_arg_base(&self) -> u32;
-    fn caller_saved(&self) -> &'static [Self::Reg];
-    fn callee_saved(&self) -> &'static [Self::Reg];
     fn classify(&self, sig: &Signature) -> Result<TransportPlan<Self::Reg>, AbiError>;
 }
 
@@ -334,14 +298,10 @@ impl SysV64 {
     const INT_RET_REG: Reg = Reg::Rax;
     // System V AMD64 psABI §3.2.2: 16-byte stack alignment at call sites and
     // 16 bytes of saved `rbp` + return address below the first incoming stack arg.
-    const STACK_ALIGN: StackAlign = StackAlign::new(16);
-    const INCOMING_ARG_BASE: u32 = 16;
+    pub const STACK_ALIGN: usize = 16;
+    pub const INCOMING_ARG_BASE: u32 = 16;
     // System V AMD64 psABI §3.2.3: stack arguments are rounded up to eightbytes.
     const STACK_SLOT_WIDTH: ScalarWidth = ScalarWidth::B8;
-    // Every register in `Reg::ALL` is caller-saved under System V AMD64.
-    const CALLER_SAVED: [Reg; 7] = Reg::ALL;
-    const CALLEE_SAVED: [Reg; 0] = [];
-
     // psABI §3.2.3 leaves upper bits of narrow integer arguments unspecified
     // (except `_Bool` bits 1..7 = 0), while GCC (`TARGET_PROMOTE_PROTOTYPES`)
     // and Clang extend sub-`int` (`i8`/`i16`) arguments to 32 bits in the
@@ -376,22 +336,6 @@ impl SysV64 {
 impl CallConv for SysV64 {
     type Reg = Reg;
 
-    fn stack_align(&self) -> StackAlign {
-        Self::STACK_ALIGN
-    }
-
-    fn incoming_arg_base(&self) -> u32 {
-        Self::INCOMING_ARG_BASE
-    }
-
-    fn caller_saved(&self) -> &'static [Reg] {
-        &Self::CALLER_SAVED
-    }
-
-    fn callee_saved(&self) -> &'static [Reg] {
-        &Self::CALLEE_SAVED
-    }
-
     fn classify(&self, sig: &Signature) -> Result<TransportPlan<Reg>, AbiError> {
         let mut args = Vec::with_capacity(sig.params.len());
         let mut next_int = 0usize;
@@ -417,7 +361,7 @@ impl CallConv for SysV64 {
                 RetLoc::Reg { reg: Self::INT_RET_REG, pass }
             }
         };
-        let plan = TransportPlan::try_new(args, ret, Self::STACK_ALIGN, stack_bytes)
+        let plan = TransportPlan::try_new(args, ret, stack_bytes)
             .expect("SysV64 classifier produces non-aliasing transport plans");
         Ok(plan)
     }
@@ -441,7 +385,6 @@ mod tests {
             ret: Some(AbiParam::signed(NarrowInt::I16)),
         };
         let plan = SysV64.classify(&sig).unwrap();
-        assert_eq!(plan.stack_align().bytes(), 16);
         assert_eq!(plan.stack_arg_bytes(), 0);
         assert_eq!(
             plan.args(),
@@ -527,7 +470,6 @@ mod tests {
             };
             let plan = SysV64.classify(&sig).unwrap();
             let stack_count = (count - 6) as u32;
-            assert_eq!(plan.stack_align().bytes(), 16);
             assert_eq!(plan.stack_arg_bytes(), stack_count * 8);
             assert_eq!(plan.args().len(), count);
             for (k, loc) in plan.args()[6..].iter().enumerate() {
@@ -619,11 +561,6 @@ mod tests {
 
     #[test]
     fn transport_plan_rejects_clobbering_and_malformed_layouts() {
-        let align16 = StackAlign::new(16);
-        assert_eq!(StackAlign::try_new(0), None);
-        assert_eq!(StackAlign::try_new(12), None);
-        assert_eq!(StackAlign::try_new(16), Some(align16));
-
         // Duplicate destination register would clobber an earlier argument.
         assert_eq!(
             TransportPlan::try_new(
@@ -632,7 +569,6 @@ mod tests {
                     ArgLoc::Reg { reg: Reg::Rdi, pass: ScalarPass::Wide },
                 ],
                 RetLoc::Void,
-                align16,
                 0,
             ),
             Err(PlanError::DuplicateArgReg)
@@ -652,7 +588,6 @@ mod tests {
                     },
                 ],
                 RetLoc::Void,
-                align16,
                 16,
             ),
             Err(PlanError::OverlappingStackSlots)
@@ -666,7 +601,6 @@ mod tests {
                     pass: ScalarPass::Wide,
                 }],
                 RetLoc::Void,
-                align16,
                 8,
             ),
             Err(PlanError::SlotNarrowerThanValue)
@@ -680,7 +614,6 @@ mod tests {
                     pass: ScalarPass::Wide,
                 }],
                 RetLoc::Void,
-                align16,
                 8,
             ),
             Err(PlanError::StackAreaTooSmall)
@@ -688,21 +621,8 @@ mod tests {
 
         // Stack area exceeding i32::MAX.
         assert_eq!(
-            TransportPlan::<Reg>::try_new(vec![], RetLoc::Void, align16, i32::MAX as u32 + 1),
+            TransportPlan::<Reg>::try_new(vec![], RetLoc::Void, i32::MAX as u32 + 1),
             Err(PlanError::StackAreaTooLarge)
         );
-    }
-
-    #[test]
-    fn sysv_register_sets_are_consistent() {
-        let caller = SysV64.caller_saved();
-        let callee = SysV64.callee_saved();
-        for r in SysV64::INT_ARG_REGS {
-            assert!(caller.contains(&r));
-            assert!(!callee.contains(&r));
-        }
-        assert!(caller.contains(&SysV64::INT_RET_REG));
-        assert!(!callee.contains(&SysV64::INT_RET_REG));
-        assert_eq!(SysV64.incoming_arg_base(), 16);
     }
 }

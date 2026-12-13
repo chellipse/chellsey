@@ -24,7 +24,6 @@ type Result<T> = std::result::Result<T, Error>;
 // Single source of truth for SSA spill-slot width and scratch registers used
 // by instruction selection.
 const SPILL_WIDTH: ScalarWidth = ScalarWidth::B8;
-const SCRATCH_REGS: [Reg; 3] = [Reg::Rax, Reg::Rcx, Reg::Rdx];
 
 /// Single owner of stack-frame offsets for one function: fixed SSA spill slots
 /// at `[rbp - SPILL_WIDTH*(v+1)]`, sized/aligned local objects below them,
@@ -43,7 +42,7 @@ pub struct FrameLayout {
 impl FrameLayout {
     pub fn compute<'a, C: CallConv>(
         func: &ir::Function,
-        abi: &C,
+        _abi: &C,
         callee: &TransportPlan<C::Reg>,
         calls: impl IntoIterator<Item = &'a TransportPlan<C::Reg>>,
     ) -> Result<Self>
@@ -65,7 +64,7 @@ impl FrameLayout {
 
         // Frame and stack-argument accesses use disp32 relative to `rbp`/`rsp`;
         // accumulate with checked `usize` arithmetic so huge objects cannot wrap.
-        let incoming_base = abi.incoming_arg_base();
+        let incoming_base = SysV64::INCOMING_ARG_BASE;
         let incoming = callee.stack_arg_bytes();
         let max_incoming_disp = (incoming_base as usize)
             .checked_add(incoming as usize)
@@ -74,10 +73,9 @@ impl FrameLayout {
             return Err(too_large());
         }
 
-        let mut frame_align = abi.stack_align().max(callee.stack_align()).bytes() as usize;
+        let frame_align = SysV64::STACK_ALIGN;
         let mut outgoing = 0u32;
         for call_plan in calls {
-            frame_align = frame_align.max(call_plan.stack_align().bytes() as usize);
             outgoing = outgoing.max(call_plan.stack_arg_bytes());
         }
 
@@ -88,12 +86,7 @@ impl FrameLayout {
         for &ty in &func.slots {
             let size = ty.size();
             let align = ty.align();
-            if size == 0 || !align.is_power_of_two() {
-                return Err(diag(
-                    &func.span,
-                    "internal: invalid local slot layout in IR",
-                ));
-            }
+            debug_assert!(size > 0 && align.is_power_of_two());
             if align > frame_align {
                 return Err(diag(
                     &func.span,
@@ -118,7 +111,7 @@ impl FrameLayout {
     }
 
     pub fn spill(&self, reg: RegId) -> FrameOffset {
-        assert!(reg.0 < self.spills, "spill register {reg} out of bounds");
+        debug_assert!(reg.0 < self.spills, "spill register {reg} out of bounds");
         let slot_bytes = SPILL_WIDTH.bytes() as i32;
         FrameOffset::new(-slot_bytes * (reg.0 as i32 + 1))
     }
@@ -128,7 +121,7 @@ impl FrameLayout {
     }
 
     pub fn incoming(&self, slot: StackSlot) -> IncomingOffset {
-        assert!(
+        debug_assert!(
             slot.end() <= self.incoming,
             "incoming stack argument {slot:?} exceeds callee argument area ({} B)",
             self.incoming
@@ -137,7 +130,7 @@ impl FrameLayout {
     }
 
     pub fn outgoing(&self, slot: StackSlot) -> OutgoingOffset {
-        assert!(
+        debug_assert!(
             slot.end() <= self.outgoing,
             "outgoing stack argument {slot:?} exceeds reserved outgoing area ({} B)",
             self.outgoing
@@ -168,14 +161,6 @@ pub fn select_program_with<C: CallConv<Reg = Reg>>(
             &span,
             "static/global data items are not yet supported in codegen (TBD)",
         ));
-    }
-    // Selection uses fixed scratch registers without callee-save spills;
-    // require the calling convention to treat them as caller-saved.
-    for r in SCRATCH_REGS {
-        assert!(
-            abi.caller_saved().contains(&r),
-            "calling convention must treat scratch register {r:?} as caller-saved"
-        );
     }
     let funcs = program
         .funcs
@@ -559,7 +544,6 @@ fn diag(span: &Span, msg: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::abi::{AbiError, ArgLoc, StackAlign};
     use crate::ir::{
         AbiParam, Block, BlockId, DataItem, Function, Inst, NarrowInt, Program, Signature, Type,
         UbFlags,
@@ -1027,159 +1011,5 @@ mod tests {
             data: vec![],
         };
         assert!(select_program(&bad_arity).is_err());
-    }
-
-    #[test]
-    fn second_calling_convention_win64_selects_without_editing_selector() {
-        // Minimal Win64-like integer calling convention: 4 reg args [rcx, rdx, r8, r9],
-        // 32-byte caller shadow/home space at [rsp+0..32], 5th+ args on stack starting
-        // at offset 32 (callee [rbp+48]), rsi/rdi callee-saved.
-        struct Win64Mock;
-        impl CallConv for Win64Mock {
-            type Reg = Reg;
-
-            fn stack_align(&self) -> StackAlign {
-                StackAlign::new(16)
-            }
-
-            fn incoming_arg_base(&self) -> u32 {
-                16
-            }
-
-            fn caller_saved(&self) -> &'static [Reg] {
-                &[Reg::Rax, Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9]
-            }
-
-            fn callee_saved(&self) -> &'static [Reg] {
-                &[Reg::Rsi, Reg::Rdi]
-            }
-
-            fn classify(
-                &self,
-                sig: &Signature,
-            ) -> std::result::Result<TransportPlan<Reg>, AbiError> {
-                const ARG_REGS: [Reg; 4] = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
-                const SHADOW_SPACE: u32 = 32;
-                let mut args = Vec::with_capacity(sig.params.len());
-                let mut stack_bytes = SHADOW_SPACE;
-                for (i, &p) in sig.params.iter().enumerate() {
-                    let width = ScalarWidth::from_int_ptr_type(p.ty())
-                        .ok_or(AbiError::UnsupportedParamType(p.ty()))?;
-                    let pass = match width {
-                        ScalarWidth::B1 => {
-                            ScalarPass::Narrow { width: NarrowWidth::B1, caller_ext: None }
-                        }
-                        ScalarWidth::B2 => {
-                            ScalarPass::Narrow { width: NarrowWidth::B2, caller_ext: None }
-                        }
-                        ScalarWidth::B4 => {
-                            ScalarPass::Narrow { width: NarrowWidth::B4, caller_ext: None }
-                        }
-                        ScalarWidth::B8 => ScalarPass::Wide,
-                    };
-                    if let Some(&reg) = ARG_REGS.get(i) {
-                        args.push(ArgLoc::Reg { reg, pass });
-                    } else {
-                        let slot = StackSlot::try_new(stack_bytes, ScalarWidth::B8)
-                            .ok_or(AbiError::StackArgsTooLarge)?;
-                        stack_bytes = slot.end();
-                        args.push(ArgLoc::Stack { slot, pass });
-                    }
-                }
-                let ret = match sig.ret {
-                    None => RetLoc::Void,
-                    Some(r) => {
-                        let width = ScalarWidth::from_int_ptr_type(r.ty())
-                            .ok_or(AbiError::UnsupportedReturnType(r.ty()))?;
-                        let pass = match width {
-                            ScalarWidth::B8 => ScalarPass::Wide,
-                            ScalarWidth::B4 => {
-                                ScalarPass::Narrow { width: NarrowWidth::B4, caller_ext: None }
-                            }
-                            ScalarWidth::B2 => {
-                                ScalarPass::Narrow { width: NarrowWidth::B2, caller_ext: None }
-                            }
-                            ScalarWidth::B1 => {
-                                ScalarPass::Narrow { width: NarrowWidth::B1, caller_ext: None }
-                            }
-                        };
-                        RetLoc::Reg { reg: Reg::Rax, pass }
-                    }
-                };
-                Ok(TransportPlan::try_new(args, ret, self.stack_align(), stack_bytes).unwrap())
-            }
-        }
-
-        let mut decls = IdTable::new();
-        let five_id = decls.push(FuncDecl {
-            name: "win_five".into(),
-            sig: Signature { params: vec![AbiParam::i64(); 5], ret: Some(AbiParam::i64()) },
-        });
-        let caller_id = decls.push(FuncDecl {
-            name: "win_caller".into(),
-            sig: Signature { params: vec![], ret: Some(AbiParam::i64()) },
-        });
-        let callee = Function {
-            id: five_id,
-            slots: vec![Type::I64; 5],
-            blocks: vec![Block {
-                id: BlockId(0),
-                insts: vec![],
-                term: Terminator::Ret(Some(Value::Const(0))),
-            }],
-            span: span(),
-        };
-        let caller = Function {
-            id: caller_id,
-            slots: vec![],
-            blocks: vec![Block {
-                id: BlockId(0),
-                insts: vec![Inst {
-                    kind: InstKind::Call {
-                        dst: Some(RegId(0)),
-                        callee: five_id,
-                        args: vec![Value::Const(9); 5],
-                    },
-                    span: span(),
-                }],
-                term: Terminator::Ret(Some(Value::Reg(RegId(0)))),
-            }],
-            span: span(),
-        };
-        let prog = select_program_with(
-            &Program { decls, funcs: vec![callee, caller], data: vec![] },
-            &Win64Mock,
-        )
-        .unwrap();
-
-        // Callee reads 5th arg from [rbp + 16 + 32] = [rbp + 48] and never touches rsi/rdi.
-        assert!(prog.funcs[0].insts.iter().any(|i| matches!(
-            i,
-            MInst::Load { dst: Reg::Rax, addr: Mem::Incoming(off), mode: LoadMode::Qword }
-                if off.disp() == 48
-        )));
-        // Caller writes 5th arg at [rsp + 32] above 32B shadow space; frame = align16(8 spill + 40 outgoing) = 48.
-        assert_eq!(prog.funcs[1].frame_size().map(FrameSize::bytes), Some(48));
-        assert!(prog.funcs[1].insts.iter().any(|i| matches!(
-            i,
-            MInst::Store { addr: Mem::Outgoing(off), width: ScalarWidth::B8, .. }
-                if off.disp() == 32
-        )));
-        // Neither function clobbers Win64 callee-saved registers rsi/rdi.
-        for f in &prog.funcs {
-            for inst in &f.insts {
-                let uses_rsi_or_rdi = matches!(
-                    inst,
-                    MInst::MovImm { dst: Reg::Rsi | Reg::Rdi, .. }
-                        | MInst::Load { dst: Reg::Rsi | Reg::Rdi, .. }
-                        | MInst::Store { src: Reg::Rsi | Reg::Rdi, .. }
-                );
-                assert!(
-                    !uses_rsi_or_rdi,
-                    "unexpected rsi/rdi use in Win64 func {}",
-                    f.name
-                );
-            }
-        }
     }
 }

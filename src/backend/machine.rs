@@ -255,25 +255,14 @@ pub enum AluOp {
 }
 
 impl AluOp {
-    fn opcode(self) -> u8 {
+    fn encoding(self) -> (u8, &'static str) {
         match self {
-            AluOp::Add => 0x01,
-            AluOp::Sub => 0x29,
-            AluOp::And => 0x21,
-            AluOp::Or => 0x09,
-            AluOp::Xor => 0x31,
-            AluOp::Cmp => 0x39,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            AluOp::Add => "add",
-            AluOp::Sub => "sub",
-            AluOp::And => "and",
-            AluOp::Or => "or",
-            AluOp::Xor => "xor",
-            AluOp::Cmp => "cmp",
+            AluOp::Add => (0x01, "add"),
+            AluOp::Sub => (0x29, "sub"),
+            AluOp::And => (0x21, "and"),
+            AluOp::Or => (0x09, "or"),
+            AluOp::Xor => (0x31, "xor"),
+            AluOp::Cmp => (0x39, "cmp"),
         }
     }
 }
@@ -287,19 +276,11 @@ pub enum ShiftOp {
 }
 
 impl ShiftOp {
-    fn ext(self) -> u8 {
+    fn encoding(self) -> (u8, &'static str) {
         match self {
-            ShiftOp::Shl => 4,
-            ShiftOp::Shr => 5,
-            ShiftOp::Sar => 7,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            ShiftOp::Shl => "shl",
-            ShiftOp::Shr => "shr",
-            ShiftOp::Sar => "sar",
+            ShiftOp::Shl => (4, "shl"),
+            ShiftOp::Shr => (5, "shr"),
+            ShiftOp::Sar => (7, "sar"),
         }
     }
 }
@@ -320,33 +301,18 @@ pub enum Cc {
 }
 
 impl Cc {
-    fn code(self) -> u8 {
+    fn encoding(self) -> (u8, &'static str) {
         match self {
-            Cc::E => 0x4,
-            Cc::Ne => 0x5,
-            Cc::B => 0x2,
-            Cc::Ae => 0x3,
-            Cc::Be => 0x6,
-            Cc::A => 0x7,
-            Cc::L => 0xC,
-            Cc::Ge => 0xD,
-            Cc::Le => 0xE,
-            Cc::G => 0xF,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Cc::E => "e",
-            Cc::Ne => "ne",
-            Cc::L => "l",
-            Cc::Ge => "ge",
-            Cc::Le => "le",
-            Cc::G => "g",
-            Cc::B => "b",
-            Cc::Ae => "ae",
-            Cc::Be => "be",
-            Cc::A => "a",
+            Cc::E => (0x4, "e"),
+            Cc::Ne => (0x5, "ne"),
+            Cc::B => (0x2, "b"),
+            Cc::Ae => (0x3, "ae"),
+            Cc::Be => (0x6, "be"),
+            Cc::A => (0x7, "a"),
+            Cc::L => (0xC, "l"),
+            Cc::Ge => (0xD, "ge"),
+            Cc::Le => (0xE, "le"),
+            Cc::G => (0xF, "g"),
         }
     }
 }
@@ -615,7 +581,7 @@ impl InstSink for Encoder {
             }
             MInst::Alu { op, dst, src } => {
                 self.rex_w(src.code(), dst.code());
-                self.b(op.opcode());
+                self.b(op.encoding().0);
                 self.modrm(0b11, src.code(), dst.code());
             }
             MInst::IMul { dst, src } => {
@@ -641,12 +607,12 @@ impl InstSink for Encoder {
             MInst::Shift { op, dst } => {
                 self.rex_w(0, dst.code());
                 self.b(0xD3);
-                self.modrm(0b11, op.ext(), dst.code());
+                self.modrm(0b11, op.encoding().0, dst.code());
             }
             MInst::SetCc { cc, dst } => {
                 self.rex(false, 0, dst.code(), dst.code() >= 4);
                 self.b(0x0F);
-                self.b(0x90 + cc.code());
+                self.b(0x90 + cc.encoding().0);
                 self.modrm(0b11, 0, dst.code());
             }
             MInst::Extend { dst, src, width, ext } => match (width, ext) {
@@ -681,7 +647,7 @@ impl InstSink for Encoder {
             }
             MInst::JmpCc { cc, target } => {
                 self.b(0x0F);
-                self.b(0x80 + cc.code());
+                self.b(0x80 + cc.encoding().0);
                 self.fixups.push((self.out.len(), target));
                 self.le32(0);
             }
@@ -800,7 +766,13 @@ impl InstSink for AsmRenderer {
                 let _ = write!(self.out, "lea {}, [rbp{:+}]", dst.name64(), offset.disp());
             }
             MInst::Alu { op, dst, src } => {
-                let _ = write!(self.out, "{} {}, {}", op.name(), dst.name64(), src.name64());
+                let _ = write!(
+                    self.out,
+                    "{} {}, {}",
+                    op.encoding().1,
+                    dst.name64(),
+                    src.name64()
+                );
             }
             MInst::IMul { dst, src } => {
                 let _ = write!(self.out, "imul {}, {}", dst.name64(), src.name64());
@@ -813,10 +785,10 @@ impl InstSink for AsmRenderer {
                 let _ = write!(self.out, "div {}", src.name64());
             }
             MInst::Shift { op, dst } => {
-                let _ = write!(self.out, "{} {}, cl", op.name(), dst.name64());
+                let _ = write!(self.out, "{} {}, cl", op.encoding().1, dst.name64());
             }
             MInst::SetCc { cc, dst } => {
-                let _ = write!(self.out, "set{} {}", cc.name(), dst.name8());
+                let _ = write!(self.out, "set{} {}", cc.encoding().1, dst.name8());
             }
             MInst::Extend { dst, src, width, ext } => match (width, ext) {
                 (NarrowWidth::B1, Extend::Zero) => {
@@ -843,7 +815,7 @@ impl InstSink for AsmRenderer {
                 let _ = write!(self.out, "jmp bb{n}");
             }
             MInst::JmpCc { cc, target: LabelId(n) } => {
-                let _ = write!(self.out, "j{} bb{n}", cc.name());
+                let _ = write!(self.out, "j{} bb{n}", cc.encoding().1);
             }
             MInst::Test { a, b } => {
                 let _ = write!(self.out, "test {}, {}", a.name64(), b.name64());

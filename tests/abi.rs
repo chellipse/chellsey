@@ -15,6 +15,22 @@ impl Drop for Scratch {
     }
 }
 
+impl Scratch {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "{}-abi-{}-{nonce}",
+            env!("CARGO_PKG_NAME"),
+            std::process::id()
+        )));
+        fs::create_dir(&scratch.0).unwrap();
+        scratch
+    }
+}
+
 fn run(command: &mut Command) -> Output {
     let output = command.output().expect("execute compiler or ABI probe");
     assert!(
@@ -29,16 +45,7 @@ fn run(command: &mut Command) -> Output {
 
 #[test]
 fn sysv_integer_abi_matches_gcc_in_both_directions() {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let scratch = Scratch(std::env::temp_dir().join(format!(
-        "{}-abi-{}-{nonce}",
-        env!("CARGO_PKG_NAME"),
-        std::process::id()
-    )));
-    fs::create_dir(&scratch.0).unwrap();
+    let scratch = Scratch::new();
 
     let chellsey_src = scratch.0.join("unit.c");
     let driver_src = scratch.0.join("driver.c");
@@ -174,16 +181,7 @@ int main(void) {
 
 #[test]
 fn sysv_stack_args_match_gcc_in_both_directions() {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let scratch = Scratch(std::env::temp_dir().join(format!(
-        "{}-abi-stack-{}-{nonce}",
-        env!("CARGO_PKG_NAME"),
-        std::process::id()
-    )));
-    fs::create_dir(&scratch.0).unwrap();
+    let scratch = Scratch::new();
 
     let chellsey_src = scratch.0.join("unit.c");
     let driver_src = scratch.0.join("driver.c");
@@ -340,16 +338,7 @@ int main(void) {
 
 #[test]
 fn sysv_narrow_int_normalization_matches_gcc_in_both_directions() {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let scratch = Scratch(std::env::temp_dir().join(format!(
-        "{}-abi-narrow-{}-{nonce}",
-        env!("CARGO_PKG_NAME"),
-        std::process::id()
-    )));
-    fs::create_dir(&scratch.0).unwrap();
+    let scratch = Scratch::new();
 
     let chellsey_src = scratch.0.join("unit.c");
     let driver_src = scratch.0.join("driver.c");
@@ -665,16 +654,7 @@ int main(void) {
 
 #[test]
 fn sysv_adversarial_parity_r8_r9_bool_dirty_zero_and_libc() {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let scratch = Scratch(std::env::temp_dir().join(format!(
-        "{}-abi-adv-{}-{nonce}",
-        env!("CARGO_PKG_NAME"),
-        std::process::id()
-    )));
-    fs::create_dir(&scratch.0).unwrap();
+    let scratch = Scratch::new();
 
     let chellsey_src = scratch.0.join("unit.c");
     let driver_src = scratch.0.join("driver.c");
