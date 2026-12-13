@@ -663,6 +663,11 @@ impl ExprSink for DryRun {
 struct PtrMeta {
     pointee: CType,
     is_void_ptr_npc: bool,
+    // `nullptr` rides the `void *` NPC path (pointee `void`) but keeps this
+    // flag: `nullptr_t` converts like a null pointer constant, yet is not a
+    // pointer type, so arithmetic, ordered comparison, dereference, and
+    // conversion to a non-`bool` integer type all reject it.
+    is_nullptr: bool,
 }
 
 enum ValTy<'a> {
@@ -692,9 +697,22 @@ impl<S: ExprSink> CheckedVal<S> {
         debug_assert!(!is_void_ptr_npc || pointee == CType::Void);
         Self {
             val,
-            ptr: Some(PtrMeta { pointee, is_void_ptr_npc }),
+            ptr: Some(PtrMeta { pointee, is_void_ptr_npc, is_nullptr: false }),
             quals: Quals::NONE,
             const_val: ConstVal::NotIce,
+        }
+    }
+
+    // The `nullptr` constant: a known zero, so `!nullptr` folds as an integer
+    // constant expression (6.6) while `nullptr` itself stays pointer-typed and
+    // fails every integer-typed ICE context on its type.
+    fn nullptr(val: S::Val) -> Self {
+        debug_assert_eq!(S::val_ty(&val), ScalarTy::Ptr);
+        Self {
+            val,
+            ptr: Some(PtrMeta { pointee: CType::Void, is_void_ptr_npc: false, is_nullptr: true }),
+            quals: Quals::NONE,
+            const_val: ConstVal::Known(0),
         }
     }
 
@@ -704,7 +722,7 @@ impl<S: ExprSink> CheckedVal<S> {
             CType::Int(_) => Self { val, ptr: None, quals, const_val },
             CType::Ptr(pointee) => Self {
                 val,
-                ptr: Some(PtrMeta { pointee: *pointee, is_void_ptr_npc: false }),
+                ptr: Some(PtrMeta { pointee: *pointee, is_void_ptr_npc: false, is_nullptr: false }),
                 quals,
                 const_val,
             },
@@ -736,6 +754,9 @@ impl<S: ExprSink> CheckedVal<S> {
     }
 
     fn to_ctype(&self) -> CType {
+        if self.is_nullptr() {
+            return CType::Nullptr;
+        }
         let base = match self.val_ty() {
             ValTy::Int(i) => CType::Int(i),
             ValTy::Ptr(p) => CType::Ptr(Box::new(p.clone())),
@@ -743,14 +764,18 @@ impl<S: ExprSink> CheckedVal<S> {
         CType::qualified(self.quals, base)
     }
 
+    fn is_nullptr(&self) -> bool {
+        matches!(&self.ptr, Some(p) if p.is_nullptr)
+    }
+
     fn is_void_ptr(&self) -> bool {
         matches!(&self.ptr, Some(p) if *p.pointee.unqual_top() == CType::Void)
     }
 
-    /// A null pointer constant (N3220 6.3.2.3p3): an integer constant
-    /// expression with value 0, or one cast to `void *`.
+    /// A null pointer constant (N3220 6.3.2.3p3, 6.4.4.6): an integer
+    /// constant expression with value 0, one cast to `void *`, or `nullptr`.
     fn is_npc(&self) -> bool {
-        matches!(&self.ptr, Some(p) if p.is_void_ptr_npc)
+        matches!(&self.ptr, Some(p) if p.is_void_ptr_npc || p.is_nullptr)
             || (self.scalar_ty().int().is_some() && self.const_val.is_zero())
     }
 
@@ -783,7 +808,7 @@ impl PlaceTy {
             CType::Void => Self::Void,
             CType::Array(elem, len) => Self::Array { elem: elem.clone(), len: *len },
             CType::Int(_) | CType::Ptr(_) => Self::Scalar(ty),
-            CType::Float | CType::Double | CType::Func(_) => {
+            CType::Float | CType::Double | CType::Func(_) | CType::Nullptr => {
                 unreachable!("validated pointers only point to void, arrays, or supported scalars")
             }
             CType::Qual(..) => unreachable!("unqual_top peels the wrapper"),
@@ -882,6 +907,9 @@ impl Sema {
         for decl in unit.decls {
             let span = decl.span;
             match decl.kind {
+                ExtDeclKind::StaticAssert { expr, message } => {
+                    self.check_static_assert(expr, message, &span)?;
+                }
                 ExtDeclKind::Decl(items) => {
                     for item in items {
                         match split_func_declarator(item)? {
@@ -991,6 +1019,11 @@ impl Sema {
         let ty = QFuncTy { ret: ret_scalar, params: param_tys, varargs: header.varargs };
 
         let name = header.name;
+        // 5.1.2.3.2 constrains the definition; gcc accepts a mismatched
+        // declaration alone, and a later definition must agree with it anyway
+        if name == "main" && defined {
+            check_main_signature(&erase_func_ty(&ty), header.varargs, span)?;
+        }
         if matches!(
             self.scopes.lookup_current(&name),
             Some(ScopeEntry::Obj(_) | ScopeEntry::ProtoParam(_))
@@ -1202,6 +1235,36 @@ impl Sema {
         })
     }
 
+    // `_Static_assert` (N3220 6.7.12): the expression must be an integer
+    // constant expression, folded by a dry run as in `array_size`/`case`.
+    fn check_static_assert(
+        &mut self,
+        expr: Expr,
+        message: Option<String>,
+        span: &Span,
+    ) -> Result<()> {
+        let checked = self.check_val::<DryRun>(expr)?;
+        if checked.scalar_ty().int().is_none() {
+            return Err(span.clone().into_error(anyhow!(
+                "expression in static assertion has non-integer type `{}`",
+                checked.to_ctype()
+            )));
+        }
+        match checked.const_val.into_ice()? {
+            Some(v) if v != 0 => Ok(()),
+            Some(_) => Err(span.clone().into_error(anyhow!(
+                "{}",
+                match &message {
+                    Some(msg) => format!("static assertion failed: \"{msg}\""),
+                    None => "static assertion failed".to_string(),
+                }
+            ))),
+            None => Err(span.clone().into_error(anyhow!(
+                "expression in static assertion is not an integer constant expression"
+            ))),
+        }
+    }
+
     // N3220 6.7.6.2: an omitted bound is incomplete, not a zero bound.
     fn array_size(&mut self, size: Option<Expr>) -> Result<Option<u64>> {
         let Some(size) = size else {
@@ -1351,6 +1414,10 @@ impl Sema {
                 // constant expression (p3).
                 let checked = self.check_val::<DryRun>(value)?;
                 let span = checked.span().clone();
+                if checked.scalar_ty().int().is_none() {
+                    return Err(span
+                        .into_error(anyhow!("case label is not an integer constant expression")));
+                }
                 let from_ty = checked.scalar_ty();
                 let converted = checked.const_val.convert(from_ty, ScalarTy::Int(switch_ty));
                 let Some(v) = converted.into_ice()? else {
@@ -1399,6 +1466,10 @@ impl Sema {
                         .collect::<Result<Vec<_>>>()
                 })?;
                 Ok(checked::Stmt::compound(checked, span))
+            }
+            StmtKind::StaticAssert { expr, message } => {
+                self.check_static_assert(expr, message, &span)?;
+                Ok(checked::Stmt::empty(span))
             }
             StmtKind::Decl(decls) => {
                 let locals = self.declare_locals(func, decls)?;
@@ -1678,6 +1749,13 @@ impl Sema {
     fn check_deref<S: ExprSink>(&mut self, inner: Expr, span: Span) -> Result<CheckedPlace<S>> {
         // `*a` on an array is `*&a[0]`: the operand has decayed
         let ptr = self.check_val::<S>(inner)?;
+        // `nullptr_t` is not a pointer type, so `*nullptr` is invalid (6.5.3.2)
+        if ptr.is_nullptr() {
+            return Err(span.into_error(anyhow!(
+                "invalid type argument of unary `*` (have `{}`)",
+                ptr.to_ctype()
+            )));
+        }
         match ptr.into_ptr() {
             // `*v` of a `void *` is a `void` designator (6.5.3.2p4),
             // good only to be discarded or have its address taken
@@ -1698,6 +1776,10 @@ impl Sema {
     fn check_maybe_void<S: ExprSink>(&mut self, expr: Expr) -> Result<CheckedOptVal<S>> {
         let span = expr.span;
         match expr.kind {
+            ExprKind::Nullptr => {
+                let val = S::convert(S::int_lit(0, IntTy::Int, span.clone()), ScalarTy::Ptr, span);
+                Ok(CheckedOptVal::Val(CheckedVal::nullptr(val)))
+            }
             ExprKind::IntLit { value, ty } => {
                 let v = value as i64;
                 Ok(CheckedOptVal::Val(CheckedVal::int(
@@ -1940,6 +2022,21 @@ impl Sema {
                             )));
                         }
                     }
+                    // `nullptr_t` pairs only with a pointer type, never an integer arm (6.5.15p6)
+                    (ValTy::Ptr(_), ValTy::Int(_)) if t.is_nullptr() => {
+                        return Err(span.into_error(anyhow!(
+                            "type mismatch in conditional expression (`{}` vs `{}`)",
+                            t.to_ctype(),
+                            v.to_ctype()
+                        )));
+                    }
+                    (ValTy::Int(_), ValTy::Ptr(_)) if v.is_nullptr() => {
+                        return Err(span.into_error(anyhow!(
+                            "type mismatch in conditional expression (`{}` vs `{}`)",
+                            t.to_ctype(),
+                            v.to_ctype()
+                        )));
+                    }
                     (ValTy::Ptr(lp), ValTy::Int(_)) if v.is_npc() => {
                         CType::Ptr(Box::new(lp.clone()))
                     }
@@ -2123,6 +2220,13 @@ impl Sema {
             }));
         }
         let operand = self.check_val::<S>(inner)?;
+        // `nullptr` casts to a pointer type or `bool`, never to another integer (6.3.1.2)
+        if operand.is_nullptr()
+            && let CType::Int(to) = ty
+            && to != IntTy::Bool
+        {
+            return Err(span.into_error(anyhow!("cannot convert `nullptr` to `{to}`")));
+        }
         let CastTarget::Scalar(target) = resolve_cast_target(ty, &span)? else {
             unreachable!("void cast handled above");
         };
@@ -2208,8 +2312,9 @@ impl Sema {
                     let lp = lp.clone();
                     (l.val, convert_val(r, CType::Ptr(Box::new(lp))).val)
                 }
+                // ordered comparison needs two genuine pointers (6.5.8p4); `nullptr_t` is not one
                 (BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge, ValTy::Ptr(lp), ValTy::Ptr(rp))
-                    if lp.compatible_ignoring_quals(rp) =>
+                    if lp.compatible_ignoring_quals(rp) && !l.is_nullptr() && !r.is_nullptr() =>
                 {
                     (l.val, r.val)
                 }
@@ -2227,6 +2332,14 @@ impl Sema {
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
         }
 
+        // `nullptr_t` takes no arithmetic operator (6.5.5–6.5.7)
+        if l.is_nullptr() || r.is_nullptr() {
+            return Err(span.into_error(anyhow!(
+                "invalid operands to binary `{op}` (`{}` and `{}`)",
+                l.to_ctype(),
+                r.to_ctype()
+            )));
+        }
         match (op, l.val_ty(), r.val_ty()) {
             (BinOp::Add, ValTy::Ptr(lp), ValTy::Int(_)) => {
                 let elem_size = resolve_ptr_step(lp, &span)?;
@@ -2284,6 +2397,36 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
         FuncHeader { ret: item.ty, name: item.name, params, varargs },
         item.span,
     ))
+}
+
+// The hosted startup function (N3220 5.1.2.3.2): `int` return, and no
+// parameters, or `int` plus `char **` (plus an optional third `char **`).
+fn check_main_signature(ty: &CheckedFuncTy, varargs: bool, span: &Span) -> Result<()> {
+    let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
+    if ty.ret() != Some(&ScalarCType::Int(IntTy::Int)) {
+        return Err(err("return type of `main` is not `int`".into()));
+    }
+    let params = ty.params();
+    let char_ptr_ptr = ScalarCType::Ptr(Box::new(CType::Ptr(Box::new(CType::Int(IntTy::Char)))));
+    if let Some(first) = params.first()
+        && *first != ScalarCType::Int(IntTy::Int)
+    {
+        return Err(err("first argument of `main` should be `int`".into()));
+    }
+    if varargs || !matches!(params.len(), 0 | 2 | 3) {
+        return Err(err("`main` takes only zero, two, or three arguments".into()));
+    }
+    if let Some(second) = params.get(1)
+        && *second != char_ptr_ptr
+    {
+        return Err(err("second argument of `main` should be `char **`".into()));
+    }
+    if let Some(third) = params.get(2)
+        && *third != char_ptr_ptr
+    {
+        return Err(err("third argument of `main` should be `char **`".into()));
+    }
+    Ok(())
 }
 
 fn resolve_return_type(ty: CType, span: &Span) -> Result<Option<CType>> {

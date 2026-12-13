@@ -244,7 +244,8 @@ pub enum TokenKind {
     },
     CharConst {
         // the constant's `int` value (6.4.4.4p13): a numeric escape is taken
-        // through `char` (signed here), so `'\xff'` is -1
+        // through `char` (signed here), so `'\xff'` is -1; multiple characters
+        // pack big-endian instead (6.4.5.5p13), so `'ab'` is 0x6162
         value: i32,
         enc: CharEnc,
     },
@@ -734,18 +735,34 @@ impl PPToken {
     pub(crate) fn convert_char_const_value(&self) -> Result<i32, Error> {
         let body = self.literal_body('\'')?;
         let decoded = self.decode_escapes(body)?;
-        let [c] = decoded.as_slice() else {
-            return Err(self.err("character constant must hold exactly one character (TBD)"));
+        let byte = |c: &CChar| -> Result<u32, Error> {
+            match c {
+                CChar::Byte(b) => Ok(u32::from(*b)),
+                CChar::Char(c) if c.is_ascii() => Ok(*c as u32),
+                // gcc packs a non-ASCII character's multibyte UTF-8 encoding into
+                // the `int` (with -Wmultichar); not modelled
+                CChar::Char(_) => Err(self.err("non-ASCII character constants are TBD")),
+            }
         };
-        match c {
-            // a numeric escape is a raw byte; the constant's value is that
-            // byte taken through `char` (signed) into `int` (6.4.4.4p13)
-            CChar::Byte(b) => Ok(*b as i8 as i32),
-            CChar::Char(c) if c.is_ascii() => Ok(*c as i32),
-            // gcc packs a non-ASCII character's multibyte UTF-8 encoding into
-            // the `int` (with -Wmultichar); not modelled
-            CChar::Char(_) => Err(self.err("non-ASCII character constants are TBD")),
-        }
+        // a single character is taken through `char` (signed) into `int`
+        // (6.4.4.4p13); a multi-character constant packs its bytes big-endian
+        // into the `int`, wrapping past four (6.4.5.5p13, gcc's definition)
+        let value = match decoded.as_slice() {
+            [] => return Err(self.err("empty character constant")),
+            [c] => match c {
+                // a numeric escape is a raw byte, taken through signed `char`
+                CChar::Byte(b) => *b as i8 as i32,
+                CChar::Char(_) => byte(c)? as i32,
+            },
+            many => {
+                let mut v: u32 = 0;
+                for c in many {
+                    v = v.wrapping_mul(256).wrapping_add(byte(c)?);
+                }
+                v as i32
+            }
+        };
+        Ok(value)
     }
 
     fn convert_char_const(&self) -> Result<TokenKind, Error> {

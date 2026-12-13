@@ -16,10 +16,10 @@ _Bool main(void) { return 1; }
 // error: return type of `main` is not `int`
 int *main(void) { return 0; }
 // ---
-// error: `main` takes only zero or two arguments
+// error: `main` takes only zero, two, or three arguments
 int main(int argc) { return argc; }
 // ---
-// error: `main` takes only zero or two arguments
+// error: `main` takes only zero, two, or three arguments
 int main(int argc, char **argv, char **envp, char **extra) { return 0; }
 // ---
 // error: first argument of `main` should be `int`
@@ -42,3 +42,6 @@ int main(int argc, long argv) { return 0; }
 // ---
 // error: return type of `main` is not `int`
 void main(int argc) {}
+// ---
+// error: third argument of `main` should be `char **`
+int main(int argc, char **argv, long **envp) { return 0; }

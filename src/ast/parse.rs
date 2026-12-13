@@ -95,8 +95,47 @@ impl Parser {
 
     /// An external declaration (6.9): a function definition (`ret f(params) { ... }`)
     /// or a declaration (`specifiers init-declarator-list ;`).
+    /// `_Static_assert ( conditional-expression [, string-literal] ) ;`
+    /// (6.7.12): the message is kept as its decoded spelling, for sema's diagnostic.
+    fn parse_static_assert(&mut self) -> Result<(Expr, Option<String>)> {
+        self.consume(1); // `static_assert`
+        self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+        let expr = self.parse_cond()?;
+        let message = if self.eat(TokenKind::Punct(Punct::Comma)) {
+            Some(self.parse_string_literal()?)
+        } else {
+            None
+        };
+        self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+        self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
+        Ok((expr, message))
+    }
+
+    /// One or more adjacent string literals, concatenated (6.4.5p3) into the
+    /// decoded message text.
+    fn parse_string_literal(&mut self) -> Result<String> {
+        let mut value = Vec::new();
+        let mut seen = false;
+        while let TokenKind::StrLit { value: part, .. } = &self.peek()?.kind {
+            value.extend(part.iter().copied());
+            seen = true;
+            self.consume(1);
+        }
+        if !seen {
+            return Err(self.error("expected a string literal"));
+        }
+        Ok(String::from_utf8_lossy(&value).into_owned())
+    }
+
     fn parse_ext_decl(&mut self) -> Result<ExtDecl> {
         let lo = self.cursor;
+        if self.at(TokenKind::Kw(Kw::static_assert)) {
+            let (expr, message) = self.parse_static_assert()?;
+            return Ok(ExtDecl {
+                kind: ExtDeclKind::StaticAssert { expr, message },
+                span: self.spanned(lo),
+            });
+        }
         let (base, item_lo, name, mut derived) = self.parse_decl_head()?;
 
         // `{` opens a function definition when the sole declarator derives a
@@ -408,6 +447,14 @@ impl Parser {
     /// statement bodies contain declarations; a branch/loop body is a plain
     /// statement, which is why `parse_stmt` itself rejects them.
     fn parse_block_item(&mut self) -> Result<Stmt> {
+        if self.at(TokenKind::Kw(Kw::static_assert)) {
+            let lo = self.cursor;
+            let (expr, message) = self.parse_static_assert()?;
+            return Ok(Stmt {
+                kind: StmtKind::StaticAssert { expr, message },
+                span: self.spanned(lo),
+            });
+        }
         if is_type_start(&self.peek()?.kind) {
             return self.parse_decl();
         }
@@ -905,7 +952,11 @@ impl Parser {
                     span: self.spanned(lo),
                 })
             }
-            TokenKind::Kw(Kw::nullptr) => Err(self.error("`nullptr` is not yet supported (TBD)")),
+            // `nullptr` is the predefined constant of type `nullptr_t` (6.4.4.6).
+            TokenKind::Kw(Kw::nullptr) => {
+                self.consume(1);
+                Ok(Expr { kind: ExprKind::Nullptr, span: self.spanned(lo) })
+            }
             _ => Err(self.error("expected an expression")),
         }
     }

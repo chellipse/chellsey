@@ -58,6 +58,8 @@ impl std::ops::BitOrAssign for Quals {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CType {
     Void,
+    // `nullptr_t`, the type of `nullptr` (N3220 7.21.3); it has no declarator syntax here, so it never names a declared object.
+    Nullptr,
     Int(IntTy),
     Float,
     Double,
@@ -278,6 +280,7 @@ impl CType {
         let scalar = |size| Some(Layout { size, align: size });
         match self.unqual_top() {
             CType::Void | CType::Func(_) | CType::Array(_, None) => None,
+            CType::Nullptr => scalar(8),
             CType::Int(i) => scalar(u64::from(i.bits() / 8)),
             CType::Float => scalar(4),
             CType::Double | CType::Ptr(_) => scalar(8),
@@ -496,6 +499,7 @@ impl fmt::Display for CType {
         }
         match ty {
             CType::Void => f.write_str("void")?,
+            CType::Nullptr => f.write_str("nullptr_t")?,
             CType::Int(i) => write!(f, "{i}")?,
             CType::Float => f.write_str("float")?,
             CType::Double => f.write_str("double")?,
@@ -567,6 +571,8 @@ pub struct FuncHeader {
 
 #[derive(Debug)]
 pub enum ExtDeclKind {
+    // `_Static_assert ( constant-expression , string-literal? ) ;` (N3220 6.7.12)
+    StaticAssert { expr: Expr, message: Option<String> },
     // `ret ident(params) { body }` (N3220 6.9.2)
     FuncDef { header: FuncHeader, body: Stmt },
     // `specifiers init-declarator-list ;` (N3220 6.7.1, 6.9)
@@ -645,6 +651,11 @@ pub enum StmtKind {
         body: Option<Box<Stmt>>,
     },
     Decl(Vec<InitDeclarator>),
+    // a block-scope `_Static_assert` declaration (6.7.12); checked in sema, emits no code
+    StaticAssert {
+        expr: Expr,
+        message: Option<String>,
+    },
     // an expression evaluated for its side effects (`x = 5;`)
     Expr(Expr),
     Empty,
@@ -657,6 +668,8 @@ pub struct Expr {
 
 #[derive(Debug)]
 pub enum ExprKind {
+    // the `nullptr` constant (N3220 6.4.4.6), of type `nullptr_t`
+    Nullptr,
     IntLit { value: u64, ty: IntTy },
     Ident { name: String },
     Unary { op: UnOp, expr: Box<Expr> },

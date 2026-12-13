@@ -577,7 +577,6 @@ mod tests {
             "1wb2",
             "1uwbu",
             "18446744073709551616",
-            "'ab'",
             r"'\777'",
             // valid C23, but `_BitInt` is TBD — must error, not demote to int
             "1wb",
