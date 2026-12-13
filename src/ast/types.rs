@@ -19,7 +19,35 @@ pub enum CType {
     Float,
     Double,
     Ptr(Box<CType>),
-    Array(Box<CType>, u64),
+    Array(Box<CType>, Option<u64>),
+    Func(Box<FuncTy>),
+}
+
+// Parameter types are stored adjusted, which is what function compatibility
+// compares (6.7.6.3p14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuncTy {
+    pub ret: CType,
+    pub params: Vec<CType>,
+    pub varargs: bool,
+}
+
+impl FuncTy {
+    pub fn composite(&self, other: &Self) -> Option<Self> {
+        if self.varargs != other.varargs || self.params.len() != other.params.len() {
+            return None;
+        }
+        let params = self
+            .params
+            .iter()
+            .zip(&other.params)
+            .map(|(a, b)| a.composite(b));
+        Some(Self {
+            ret: self.ret.composite(&other.ret)?,
+            params: params.collect::<Option<_>>()?,
+            varargs: self.varargs,
+        })
+    }
 }
 
 /// The standard integer types (6.2.5p4–p8), `bool` included. Each is its own
@@ -193,20 +221,40 @@ impl CType {
     pub const BOOL: CType = CType::Int(IntTy::Bool);
 
     /// The object layout, or `None` for a type that has none: `void` is
-    /// incomplete (6.2.5p19). Array sizes were bounded by
+    /// incomplete, unknown-bound arrays are incomplete, and functions are
+    /// not objects (N3220 6.2.5). Array sizes were bounded by
     /// `MAX_OBJECT_SIZE` when the array type was formed, so this can't
     /// overflow.
     pub fn layout(&self) -> Option<Layout> {
         let scalar = |size| Some(Layout { size, align: size });
         match self {
-            CType::Void => None,
+            CType::Void | CType::Func(_) | CType::Array(_, None) => None,
             CType::Int(i) => scalar(u64::from(i.bits() / 8)),
             CType::Float => scalar(4),
             CType::Double | CType::Ptr(_) => scalar(8),
-            CType::Array(elem, n) => {
+            CType::Array(elem, Some(n)) => {
                 let elem = elem.layout()?;
                 Some(Layout { size: elem.size * n, align: elem.align })
             }
+        }
+    }
+
+    // N3220 6.2.7: compatible arrays may differ in completeness; the
+    // composite retains a known bound. Qualifiers will attach per derivation
+    // level, and compatibility will require equal qualifiers at each level.
+    pub fn compatible(&self, other: &Self) -> bool {
+        self.composite(other).is_some()
+    }
+
+    pub fn composite(&self, other: &Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Ptr(a), Self::Ptr(b)) => Some(Self::Ptr(Box::new(a.composite(b)?))),
+            (Self::Array(a, n), Self::Array(b, m)) if n.is_none() || m.is_none() || n == m => {
+                Some(Self::Array(Box::new(a.composite(b)?), n.or(*m)))
+            }
+            (Self::Func(a), Self::Func(b)) => Some(Self::Func(Box::new(a.composite(b)?))),
+            _ if self == other => Some(self.clone()),
+            _ => None,
         }
     }
 
@@ -330,7 +378,10 @@ impl fmt::Display for CType {
                     ty = inner;
                 }
                 CType::Array(inner, n) => {
-                    decl.push_str(&format!("[{n}]"));
+                    decl.push_str(&match n {
+                        Some(n) => format!("[{n}]"),
+                        None => "[]".into(),
+                    });
                     ty = inner;
                 }
                 _ => break,
@@ -341,6 +392,7 @@ impl fmt::Display for CType {
             CType::Int(i) => write!(f, "{i}")?,
             CType::Float => f.write_str("float")?,
             CType::Double => f.write_str("double")?,
+            CType::Func(sig) => return write!(f, "{} (function)", sig.ret),
             CType::Ptr(_) | CType::Array(..) => unreachable!("peeled above"),
         }
         match decl.chars().next() {
@@ -386,8 +438,8 @@ pub enum Derived {
 
 /// One array suffix `[size]` of a declarator (6.7.6.2). The size is an
 /// expression until sema folds it: whether it is an integer constant
-/// expression, and its value, need sema's types. `None` is the `[]` that only
-/// a parameter's outermost derivation may have.
+/// expression, and its value, need sema's types. `None` is an unknown bound,
+/// producing an incomplete array type (6.7.6.2).
 pub struct ArrayDim {
     pub size: Option<Expr>,
     pub span: Span,
@@ -754,6 +806,32 @@ pub fn int_lit(value: u64, suf: IntSuf, decimal: bool) -> Option<ExprKind> {
 mod tests {
     use super::*;
     use IntTy::*;
+
+    #[test]
+    fn array_composites_preserve_bounds_and_element_identity() {
+        let array = |n| CType::Array(Box::new(CType::INT), n);
+        assert!(array(None).layout().is_none());
+        assert_eq!(array(None).composite(&array(Some(3))), Some(array(Some(3))));
+        assert_eq!(array(Some(3)).composite(&array(None)), Some(array(Some(3))));
+        assert!(!array(Some(3)).compatible(&array(Some(4))));
+        let chars = CType::Array(Box::new(CType::Int(Char)), None);
+        let signed_chars = CType::Array(Box::new(CType::Int(SChar)), None);
+        assert!(!chars.compatible(&signed_chars));
+        let ptr = |n| CType::Ptr(Box::new(array(n)));
+        assert_eq!(ptr(None).composite(&ptr(Some(3))), Some(ptr(Some(3))));
+    }
+
+    #[test]
+    fn function_composites_merge_returns_and_parameters() {
+        let ptr = |n| CType::Ptr(Box::new(CType::Array(Box::new(CType::INT), n)));
+        let a = FuncTy { ret: ptr(None), params: vec![ptr(Some(3))], varargs: false };
+        let b = FuncTy { ret: ptr(Some(4)), params: vec![ptr(None)], varargs: false };
+        let c = a.composite(&b).unwrap();
+        assert_eq!(c.ret, ptr(Some(4)));
+        assert_eq!(c.params, vec![ptr(Some(3))]);
+        assert_eq!(a.composite(&b), b.composite(&a));
+        assert!(c.composite(&FuncTy { ret: ptr(Some(5)), ..b }).is_none());
+    }
 
     #[test]
     fn usual_arith_follows_rank_then_representability() {

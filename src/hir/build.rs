@@ -63,7 +63,7 @@ fn function(
         .get(name)
         .expect("sema collected every defined function's signature");
 
-    let mut g = FnGen::new(info, sig.ret.clone());
+    let mut g = FnGen::new(info, sig.ty.ret.clone());
     // The function scope: parameters are the first locals, in order.
     for p in params {
         let pname = p
@@ -86,7 +86,7 @@ fn function(
         StmtKind::Compound(stmts) => items.extend(g.block_items(stmts)?),
         _ => unreachable!("a function body is a compound statement"),
     };
-    if name == "main" && sig.ret != CType::Void && !matches!(items.last(), Some(Item::Ret(_))) {
+    if name == "main" && sig.ty.ret != CType::Void && !matches!(items.last(), Some(Item::Ret(_))) {
         items.push(Item::Ret(Some(Value::Const(0))));
     }
     let root = Region {
@@ -98,7 +98,7 @@ fn function(
     Ok(Function {
         name: name.to_string(),
         params: params.len(),
-        ret_ty: machine_ty(&sig.ret),
+        ret_ty: machine_ty(&sig.ty.ret),
         locals: g.locals,
         temps: g.next_temp,
         body: root,
@@ -857,6 +857,7 @@ impl<'a> FnGen<'a> {
             .funcs
             .get(callee)
             .expect("sema checked the callee")
+            .ty
             .params
             .clone();
         let mut arg_vals = Vec::with_capacity(args.len());
@@ -878,11 +879,12 @@ impl<'a> FnGen<'a> {
     }
 
     /// `expr` for an operand sema has already converted to `ty`. A mismatch
-    /// means a conversion was left implicit — an internal error here rather
-    /// than a silent miscompile below.
+    /// means a conversion was left implicit. A later declaration can refine
+    /// a signature's array bounds; compatible types share a representation
+    /// (N3220 6.2.5p28).
     fn expr_as(&mut self, items: &mut Vec<Item>, e: &Expr, ty: &CType) -> Result<TV> {
         let tv = self.expr(items, e)?;
-        if tv.ty != *ty {
+        if !tv.ty.compatible(ty) {
             let msg = format!("internal: `{}` operand left unconverted to `{ty}`", tv.ty);
             return Err(err(&e.span, &msg));
         }
@@ -1227,6 +1229,7 @@ impl<'a> FnGen<'a> {
 fn machine_ty(ct: &CType) -> Type {
     match ct {
         CType::Void => Type::Void,
+        CType::Func(_) => unreachable!("sema rejects function values"),
         CType::Int(i) => match i.bits() {
             8 => Type::I8,
             16 => Type::I16,

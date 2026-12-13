@@ -61,3 +61,37 @@ int main(void) { void a[3]; return 0; }
 // error: declaration of an array of `void`
 int f(void a[]);
 int main(void) { return 0; }
+// ---
+// error: array type has incomplete element type
+int main(void) { int a[][]; return 0; }
+// ---
+// error: array type has incomplete element type
+int main(void) { int (*p)[3][]; return 0; }
+// ---
+// error: arithmetic on pointer to incomplete type
+int main(void) { int (*p)[] = 0; p + 1; return 0; }
+// ---
+// error: arithmetic on pointer to incomplete type
+int main(void) { int (*p)[] = 0; p[1]; return 0; }
+// ---
+// error: incompatible types assigning
+int main(void) { int a[3]; int (*p)[4] = &a; return 0; }
+// ---
+// error: conflicting declaration of `f`
+int f(int (*)[3]);
+int f(int (*)[4]);
+int main(void) { return 0; }
+// ---
+// error: arithmetic on pointer to incomplete type
+int main(void) { int a[3]; int (*p)[] = &a; return &a - p; }
+// ---
+// error: arithmetic on pointer to incomplete type
+int main(void) { int (*p)[] = 0; p++; return 0; }
+// ---
+// error: arithmetic on pointer to incomplete type
+int main(void) { int (*p)[] = 0; p += 1; return 0; }
+// ---
+// error: arithmetic on pointer to incomplete type
+int sum(int (*row)[4]);
+int sum(int (*row)[]) { return (*(row + 0))[0]; }
+int main(void) { int a[4]; a[0] = 3; return sum(&a); }

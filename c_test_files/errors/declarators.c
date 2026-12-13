@@ -35,13 +35,6 @@ int main(void) { int (x; return 0; }
 // error: expected an identifier
 int main(void) { int *; return 0; }
 // ---
-// tbd: arrays of unknown size are not yet supported
-int main(void) { int (*p)[]; return 0; }
-// ---
-// tbd: arrays of unknown size are not yet supported
-int f(int (*a)[]);
-int main(void) { return 0; }
-// ---
 // error: declaration of an array of `void`
 int main(void) { void (*p)[3]; return 0; }
 // ---
