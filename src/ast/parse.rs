@@ -6,15 +6,23 @@ use crate::lexer::{CharEnc, Kw, Punct, Token, TokenKind, TokenStream};
 
 type Result<T> = std::result::Result<T, Error>;
 
+// How deeply constructs may nest: statements, expression operands and
+// parentheses, declarators and their derivations. Every stage after the
+// parser recurses over what it builds, so this bound is what keeps them all
+// within the compiler thread's stack (main.rs).
+pub const MAX_NESTING_DEPTH: usize = 16_384;
+
 pub struct Parser {
     tokens: Vec<Token>,
     cursor: usize,
     eof: Span,
+    // nesting levels open at the cursor, bounded by MAX_NESTING_DEPTH
+    depth: usize,
 }
 
 impl Parser {
     pub fn new(stream: TokenStream) -> Self {
-        Self { tokens: stream.tokens, eof: stream.eof, cursor: 0 }
+        Self { tokens: stream.tokens, eof: stream.eof, cursor: 0, depth: 0 }
     }
 
     pub fn parse(mut self) -> Result<TranslationUnit> {
@@ -70,6 +78,45 @@ impl Parser {
 
     fn consume(&mut self, n: usize) {
         self.cursor += n;
+    }
+
+    /// Open `n` more nesting levels of `what`. Callers restore `depth` once
+    /// the levels close; on an error the whole parse is abandoned anyway.
+    fn deepen(&mut self, what: &str, n: usize) -> Result<()> {
+        self.depth += n;
+        if self.depth > MAX_NESTING_DEPTH {
+            return Err(self.error(&format!("{what} nesting exceeds {MAX_NESTING_DEPTH}")));
+        }
+        Ok(())
+    }
+
+    /// Reject the not-yet-supported constructs that can start at the cursor
+    /// wherever a declaration, declarator, or expression may continue:
+    /// attributes and `asm`. (Two consecutive `[` tokens only ever begin an
+    /// attribute, N3220 6.7.13.1.)
+    fn reject_tbd_syntax(&self) -> Result<()> {
+        let msg = match self.peek().map(|t| &t.kind) {
+            Ok(TokenKind::Punct(Punct::LBracket))
+                if matches!(
+                    self.peek2().map(|t| &t.kind),
+                    Some(TokenKind::Punct(Punct::LBracket))
+                ) =>
+            {
+                "attributes `[[...]]` are not yet supported (TBD)"
+            }
+            Ok(TokenKind::Kw(Kw::attribute)) => "`__attribute__` is not yet supported (TBD)",
+            Ok(TokenKind::Kw(Kw::asm)) => "`asm` is not yet supported (TBD)",
+            _ => return Ok(()),
+        };
+        Err(self.error(msg))
+    }
+
+    /// Parse one nesting level deeper.
+    fn nested<T>(&mut self, what: &str, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.deepen(what, 1)?;
+        let result = parse(self);
+        self.depth -= 1;
+        result
     }
 
     fn spanned(&self, lo: usize) -> Span {
@@ -200,6 +247,9 @@ impl Parser {
         let mut declarators = Vec::new();
         loop {
             let init = if self.eat(TokenKind::Punct(Punct::Eq)) {
+                if self.at(TokenKind::Punct(Punct::LBrace)) {
+                    return Err(self.error("brace initializers are not yet supported (TBD)"));
+                }
                 Some(self.parse_assign()?)
             } else {
                 None
@@ -242,6 +292,7 @@ impl Parser {
         // type names (casts, `sizeof`) carry none (6.7.7.4)
         let mut storage: Option<StorageClass> = None;
 
+        self.reject_tbd_syntax()?;
         while let Ok(Token { kind: TokenKind::Kw(kw), .. }) = self.peek() {
             match kw {
                 Kw::void | Kw::bool | Kw::char | Kw::int | Kw::float | Kw::double => {
@@ -298,6 +349,9 @@ impl Parser {
                 Kw::inline | Kw::_Noreturn => {
                     return Err(self.error("function specifiers are not yet supported (TBD)"));
                 }
+                Kw::alignas => {
+                    return Err(self.error("`alignas` is not yet supported (TBD)"));
+                }
                 kw if is_type_kw(kw) => {
                     return Err(self.error("this type specifier is not yet supported (TBD)"));
                 }
@@ -305,6 +359,7 @@ impl Parser {
             }
             self.consume(1);
         }
+        self.reject_tbd_syntax()?;
 
         // Validate the combination and canonicalize. `signed` is the default
         // wherever the axis applies; `short`/`long` modify only `int` (alone or
@@ -341,6 +396,10 @@ impl Parser {
             Some(Kw::int) => int(IntTy::Int, IntTy::UInt),
             // a bare `signed`/`unsigned` means `int`
             None if signed.is_some() => int(IntTy::Int, IntTy::UInt),
+            // C23 infers the type of an `auto` object from its initializer
+            None if storage == Some(StorageClass::Auto) => {
+                return Err(self.error("`auto` type inference is not yet supported (TBD)"));
+            }
             None => return Err(self.error("expected a type specifier")),
             Some(_) => unreachable!("base is only set to a base-type keyword"),
         };
@@ -355,11 +414,23 @@ impl Parser {
     /// tightest, so the derivations read: the inner declarator's, then the
     /// suffixes left to right, then one `Ptr` per `*`.
     fn parse_declarator(&mut self, naming: Naming) -> Result<(Option<String>, Vec<Derived>)> {
+        // Each derivation is one level of the declared type, so it counts as a
+        // nesting level, and the levels stay open while anything nested in
+        // them (an inner declarator, a parameter's) is parsed. A parenthesized
+        // declarator is a level of its own only when no `*` already counted
+        // one: `(*(*p))` nests as deep as `**p`.
+        let base = self.depth;
         let mut ptrs = Vec::new();
-        while self.eat(TokenKind::Punct(Punct::Star)) {
+        while self.at(TokenKind::Punct(Punct::Star)) {
+            self.deepen("declarator", 1)?;
+            self.consume(1);
             ptrs.push(self.parse_quals());
         }
+        self.reject_tbd_syntax()?;
         let (name, mut derived) = if self.nested_declarator(naming) {
+            if ptrs.is_empty() {
+                self.deepen("declarator", 1)?;
+            }
             self.consume(1);
             let inner = self.parse_declarator(naming)?;
             self.consume_expect(TokenKind::Punct(Punct::RParen))?;
@@ -372,9 +443,27 @@ impl Parser {
         } else {
             (None, Vec::new())
         };
+        self.deepen("declarator", derived.len())?;
         loop {
+            self.reject_tbd_syntax()?;
             let lo = self.cursor;
-            if self.eat(TokenKind::Punct(Punct::LBracket)) {
+            if self.at(TokenKind::Punct(Punct::LBracket)) {
+                self.deepen("declarator", 1)?;
+                self.consume(1);
+                // `[static 3]`, `[const]`: only in a parameter's array declarator
+                if let Ok(Token {
+                    kind:
+                        TokenKind::Kw(
+                            Kw::_static | Kw::_const | Kw::volatile | Kw::restrict | Kw::_Atomic,
+                        ),
+                    ..
+                }) = self.peek()
+                {
+                    return Err(self.error(
+                        "`static` and type qualifiers in array declarators are not yet \
+                         supported (TBD)",
+                    ));
+                }
                 // the sizes stay unfolded for sema, which also decides where
                 // a size may be omitted
                 let size = if self.at(TokenKind::Punct(Punct::RBracket)) {
@@ -385,6 +474,7 @@ impl Parser {
                 self.consume_expect(TokenKind::Punct(Punct::RBracket))?;
                 derived.push(Derived::Array(ArrayDim { size, span: self.spanned(lo) }));
             } else if self.at(TokenKind::Punct(Punct::LParen)) {
+                self.deepen("declarator", 1)?;
                 let (params, varargs) = self.parse_params()?;
                 // `( )`: nothing between the parentheses
                 let empty_parens = self.cursor - lo == 2;
@@ -402,6 +492,7 @@ impl Parser {
         // left-to-right, become derivations right-to-left: in
         // `*const *volatile p` the volatile pointer is `p` itself.
         derived.extend(ptrs.into_iter().rev().map(Derived::Ptr));
+        self.depth = base;
         Ok((name, derived))
     }
 
@@ -544,7 +635,7 @@ impl Parser {
         if is_type_start(&self.peek()?.kind) {
             return self.parse_decl();
         }
-        self.parse_stmt_context(true)
+        self.nested("statement", |p| p.parse_stmt_context(true))
     }
 
     fn parse_decl(&mut self) -> Result<Stmt> {
@@ -555,7 +646,7 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt> {
-        self.parse_stmt_context(false)
+        self.nested("statement", |p| p.parse_stmt_context(false))
     }
 
     fn parse_label(&mut self, kind: LabelKind, block_item: bool) -> Result<StmtKind> {
@@ -597,6 +688,9 @@ impl Parser {
             TokenKind::Kw(Kw::case) => {
                 self.consume(1);
                 let value = self.parse_cond()?;
+                if self.at(TokenKind::Punct(Punct::Ellipsis)) {
+                    return Err(self.error("case ranges are not yet supported (TBD)"));
+                }
                 self.parse_label(LabelKind::Case(value), block_item)?
             }
             TokenKind::Kw(Kw::default) => {
@@ -615,6 +709,9 @@ impl Parser {
             }
             TokenKind::Kw(Kw::goto) => {
                 self.consume(1);
+                if self.at(TokenKind::Punct(Punct::Star)) {
+                    return Err(self.error("computed `goto` is not yet supported (TBD)"));
+                }
                 let label = self.parse_ident()?;
                 self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
                 StmtKind::Goto { label }
@@ -774,13 +871,18 @@ impl Parser {
     /// precedence, so their `,`s stay separators; only a full-expression
     /// context (a `for` clause, `return`, an expression statement) folds here.
     fn parse_expr(&mut self) -> Result<Expr> {
+        // a left-nested fold: each operator nests the whole chain one deeper
+        let base = self.depth;
         let mut lhs = self.parse_assign()?;
-        while self.eat(TokenKind::Punct(Punct::Comma)) {
+        while self.at(TokenKind::Punct(Punct::Comma)) {
+            self.deepen("expression", 1)?;
+            self.consume(1);
             let rhs = self.parse_assign()?;
             let span = lhs.span.union(&rhs.span);
             let kind = ExprKind::Comma { lhs: Box::new(lhs), rhs: Box::new(rhs) };
             lhs = Expr { kind, span };
         }
+        self.depth = base;
         Ok(lhs)
     }
 
@@ -791,7 +893,7 @@ impl Parser {
     fn parse_assign(&mut self) -> Result<Expr> {
         let lhs = self.parse_cond()?;
         if self.eat(TokenKind::Punct(Punct::Eq)) {
-            let rhs = self.parse_assign()?;
+            let rhs = self.nested("expression", Self::parse_assign)?;
             let span = lhs.span.union(&rhs.span);
             let kind = ExprKind::Assign { lhs: Box::new(lhs), rhs: Box::new(rhs) };
             return Ok(Expr { kind, span });
@@ -802,7 +904,7 @@ impl Parser {
             .and_then(|tok| compound_assign_op(&tok.kind))
         {
             self.consume(1);
-            let rhs = self.parse_assign()?;
+            let rhs = self.nested("expression", Self::parse_assign)?;
             let span = lhs.span.union(&rhs.span);
             let (lhs, rhs) = (Box::new(lhs), Box::new(rhs));
             let kind = ExprKind::CompoundAssign { op, lhs, rhs };
@@ -819,7 +921,7 @@ impl Parser {
         if self.eat(TokenKind::Punct(Punct::Question)) {
             let then = self.parse_expr()?;
             self.consume_expect(TokenKind::Punct(Punct::Colon))?;
-            let els = self.parse_cond()?;
+            let els = self.nested("expression", Self::parse_cond)?;
             let span = cond.span.union(&els.span);
             let kind =
                 ExprKind::Cond { cond: Box::new(cond), then: Box::new(then), els: Box::new(els) };
@@ -832,11 +934,14 @@ impl Parser {
     /// `Binary` nodes with their proper precedence; the unwired ones
     /// (comparisons, shifts, bitwise, logical) are rejected as TBD in sema.
     fn parse_binary(&mut self, min_bp: u8) -> Result<Expr> {
+        // a left-nested fold, like the comma operator's
+        let base = self.depth;
         let mut lhs = self.parse_cast_expr()?;
         while let Some((op, bp)) = self.peek().ok().and_then(|tok| bin_op(&tok.kind)) {
             if bp < min_bp {
                 break;
             }
+            self.deepen("expression", 1)?;
             self.consume(1);
             // left-associative: the right operand binds strictly tighter.
             let rhs = self.parse_binary(bp + 1)?;
@@ -844,6 +949,7 @@ impl Parser {
             let kind = ExprKind::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
             lhs = Expr { kind, span };
         }
+        self.depth = base;
         Ok(lhs)
     }
 
@@ -859,13 +965,18 @@ impl Parser {
             self.consume(1);
             let ty = self.parse_type_name()?;
             self.consume_expect(TokenKind::Punct(Punct::RParen))?;
-            let expr = self.parse_cast_expr()?;
+            if self.at(TokenKind::Punct(Punct::LBrace)) {
+                return Err(self.error("compound literals are not yet supported (TBD)"));
+            }
+            let expr = self.nested("expression", Self::parse_cast_expr)?;
             return Ok(Expr {
                 kind: ExprKind::Cast { ty, expr: Box::new(expr) },
                 span: self.spanned(lo),
             });
         }
-        self.parse_unary()
+        // one level per operand: a parenthesized, prefixed, subscripted, or
+        // argument expression recurses back through here
+        self.nested("expression", Self::parse_unary)
     }
 
     /// `parse_unary` — prefix `+ - ! ~` fold into `Unary`; prefix `++`/`--`
@@ -881,7 +992,7 @@ impl Parser {
             self.peek().ok().map(|t| t.kind.clone())
         {
             self.consume(1);
-            let operand = self.parse_unary()?;
+            let operand = self.nested("expression", Self::parse_unary)?;
             let (inc, expr) = (p == Punct::PlusPlus, Box::new(operand));
             let kind = ExprKind::IncDec { pre: true, inc, expr };
             return Ok(Expr { kind, span: self.spanned(lo) });
@@ -914,7 +1025,7 @@ impl Parser {
                     let kind = ExprKind::SizeofType { ty };
                     return Ok(Expr { kind, span: self.spanned(lo) });
                 }
-                let expr = self.parse_unary()?;
+                let expr = self.nested("expression", Self::parse_unary)?;
                 let kind = ExprKind::SizeofExpr { expr: Box::new(expr) };
                 return Ok(Expr { kind, span: self.spanned(lo) });
             }
@@ -940,6 +1051,8 @@ impl Parser {
     /// and is built as exactly that pair of nodes.
     fn parse_postfix(&mut self) -> Result<Expr> {
         let lo = self.cursor;
+        // a left-nested fold, like the comma operator's
+        let base = self.depth;
         let mut expr = self.parse_primary()?;
         loop {
             let kind = match self.peek().ok().map(|t| t.kind.clone()) {
@@ -954,6 +1067,7 @@ impl Parser {
                     ExprKind::Call { callee: name, args }
                 }
                 Some(TokenKind::Punct(Punct::LBracket)) => {
+                    self.deepen("expression", 2)?;
                     self.consume(1);
                     let index = self.parse_expr()?;
                     self.consume_expect(TokenKind::Punct(Punct::RBracket))?;
@@ -968,11 +1082,15 @@ impl Parser {
                     ExprKind::Deref { expr: Box::new(sum) }
                 }
                 Some(TokenKind::Punct(p @ (Punct::PlusPlus | Punct::MinusMinus))) => {
+                    self.deepen("expression", 1)?;
                     self.consume(1);
                     let (inc, expr) = (p == Punct::PlusPlus, Box::new(expr));
                     ExprKind::IncDec { pre: false, inc, expr }
                 }
-                _ => return Ok(expr),
+                _ => {
+                    self.depth = base;
+                    return Ok(expr);
+                }
             };
             expr = Expr { kind, span: self.spanned(lo) };
         }
@@ -1014,6 +1132,12 @@ impl Parser {
             // parentheses don't create a node — the inner expression's own span
             // stands in for the group.
             TokenKind::Punct(Punct::LParen) => {
+                if matches!(
+                    self.peek2().map(|t| &t.kind),
+                    Some(TokenKind::Punct(Punct::LBrace))
+                ) {
+                    return Err(self.error("statement expressions are not yet supported (TBD)"));
+                }
                 self.consume(1);
                 let inner = self.parse_expr()?;
                 self.consume_expect(TokenKind::Punct(Punct::RParen))?;
@@ -1052,7 +1176,19 @@ impl Parser {
                 self.consume(1);
                 Ok(Expr { kind: ExprKind::Nullptr, span: self.spanned(lo) })
             }
-            _ => Err(self.error("expected an expression")),
+            TokenKind::Kw(Kw::_Generic) => {
+                Err(self.error("`_Generic` selections are not yet supported (TBD)"))
+            }
+            // GNU's unary `&&` takes a label's address
+            TokenKind::Punct(Punct::AmpAmp)
+                if matches!(self.peek2().map(|t| &t.kind), Some(TokenKind::Ident { .. })) =>
+            {
+                Err(self.error("labels as values are not yet supported (TBD)"))
+            }
+            _ => {
+                self.reject_tbd_syntax()?;
+                Err(self.error("expected an expression"))
+            }
         }
     }
 }
@@ -1133,6 +1269,8 @@ fn is_type_kw(kw: &Kw) -> bool {
             | Kw::_enum
             | Kw::_BitInt
             | Kw::_Complex
+            | Kw::_Atomic
+            | Kw::alignas
             | Kw::_typeof
             | Kw::typeof_unqual
             | Kw::auto

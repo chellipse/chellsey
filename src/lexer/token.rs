@@ -12,6 +12,10 @@ pub enum Kw {
     alignas,
     #[strum(serialize = "_Alignof", to_string = "alignof")]
     alignof,
+    #[strum(serialize = "__asm", serialize = "__asm__", to_string = "asm")]
+    asm,
+    #[strum(serialize = "__attribute", to_string = "__attribute__")]
+    attribute,
     auto,
     #[strum(serialize = "_Bool", to_string = "bool")]
     bool,
@@ -65,7 +69,7 @@ pub enum Kw {
     #[strum(serialize = "true")]
     _true,
     typedef,
-    #[strum(serialize = "typeof")]
+    #[strum(serialize = "__typeof", serialize = "__typeof__", to_string = "typeof")]
     _typeof,
     typeof_unqual,
     union,
@@ -88,8 +92,12 @@ pub enum Kw {
 // The keyword `text` spells in `mode`. C23 made these spellings keywords
 // (N3220 6.4.1); before it they are ordinary identifiers, except that gcc's
 // GNU modes already reserve `typeof`. The `_Bool`-style spellings are
-// keywords in every mode.
+// keywords in every mode, as are the reserved GNU spellings (`__asm__`,
+// `__attribute__`, `__typeof__`); plain `asm` is one in GNU modes only.
 fn keyword(text: &str, mode: LangMode) -> Option<Kw> {
+    if text == "asm" && !mode.gnu {
+        return None;
+    }
     let c23_spelling = match text {
         "alignas" | "alignof" | "bool" | "constexpr" | "false" | "nullptr" | "static_assert"
         | "thread_local" | "true" | "typeof_unqual" => true,

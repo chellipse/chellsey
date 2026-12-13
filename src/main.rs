@@ -45,7 +45,25 @@ struct Cli {
     no_line_markers: bool,
 }
 
+// The compiler's stages recurse over the syntax tree, whose nesting the
+// parser bounds (ast::MAX_NESTING_DEPTH); this stack holds that many levels in
+// every stage of a debug build. It is reserved, not committed: only the depth
+// a program actually reaches costs memory.
+const COMPILER_STACK_SIZE: usize = 1 << 30;
+
 fn main() {
+    let compiler = std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(COMPILER_STACK_SIZE)
+        .spawn(run)
+        .expect("failed to spawn the compiler thread");
+    // A panic has already reported itself; exit as an unwound main would.
+    if compiler.join().is_err() {
+        std::process::exit(101);
+    }
+}
+
+fn run() {
     // gcc spells it `-std=c11`, a single-dash long option clap cannot declare.
     let args = std::env::args_os().map(|arg| match arg.to_str() {
         Some(s) if s.starts_with("-std=") => format!("-{s}").into(),

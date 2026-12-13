@@ -249,6 +249,12 @@ pub struct Program {
 
 const INDENT: usize = 4;
 
+// The indentation of a region `depth` levels deep, capped below the largest
+// width a format string accepts (`u16::MAX`): nesting may run that deep.
+fn indent(depth: usize) -> usize {
+    (depth * INDENT).min(usize::from(u16::MAX) - INDENT)
+}
+
 impl fmt::Display for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut defined: IdMap<FuncId, ()> = IdMap::new();
@@ -313,7 +319,7 @@ fn fmt_region(
     region: &Region,
     depth: usize,
 ) -> fmt::Result {
-    let pad = depth * INDENT;
+    let pad = indent(depth);
     write!(f, "{:pad$}{}: ", "", region.id)?;
     match &region.kind {
         RegionKind::Block { body } => {
@@ -346,7 +352,7 @@ fn fmt_items(
     items: &[Item],
     depth: usize,
 ) -> fmt::Result {
-    let pad = depth * INDENT;
+    let pad = indent(depth);
     for item in items {
         match item {
             Item::Inst(inst) => {

@@ -632,6 +632,24 @@ mod tests {
         assert!(lex("1'0'", LangMode::default()).is_err());
     }
 
+    #[test]
+    fn gnu_keyword_spellings() {
+        // plain `asm` only in GNU modes (c_test_files/std/c17_asm_is_an_identifier.c)
+        let toks = lex_str("asm __asm __asm__ __attribute__ __attribute __typeof __typeof__");
+        assert!(matches!(
+            kinds(&toks)[..],
+            [
+                TokenKind::Kw(Kw::asm),
+                TokenKind::Kw(Kw::asm),
+                TokenKind::Kw(Kw::asm),
+                TokenKind::Kw(Kw::attribute),
+                TokenKind::Kw(Kw::attribute),
+                TokenKind::Kw(Kw::_typeof),
+                TokenKind::Kw(Kw::_typeof),
+            ]
+        ));
+    }
+
     fn lex_str(s: &str) -> Vec<Token> {
         promote_all(tokenize(s), LangMode::default()).unwrap()
     }
