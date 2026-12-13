@@ -295,7 +295,6 @@ pub struct UbFlags {
 /// Signedness lives here, in the operation; the machine types stay signless.
 /// The float kinds (`IToF`/`FToI`/`RoundF32`) arrive with ME-6.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum CastKind {
     Sext8,
     Sext16,
@@ -303,6 +302,22 @@ pub enum CastKind {
     Zext8,
     Zext16,
     Zext32,
+}
+
+impl CastKind {
+    /// Reduce a 64-bit two's-complement value to this cast's width and
+    /// signedness — the exact semantics shared by runtime lowering and
+    /// constant evaluation (N3220 6.3.1.3).
+    pub fn apply(self, v: i64) -> i64 {
+        match self {
+            CastKind::Sext8 => v as i8 as i64,
+            CastKind::Sext16 => v as i16 as i64,
+            CastKind::Sext32 => v as i32 as i64,
+            CastKind::Zext8 => v as u8 as i64,
+            CastKind::Zext16 => v as u16 as i64,
+            CastKind::Zext32 => v as u32 as i64,
+        }
+    }
 }
 
 impl fmt::Display for DeclId {

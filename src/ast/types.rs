@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::diagnostic::Span;
 use crate::lexer::{IntLen, IntSuf};
-use crate::types::{DeclId, FuncId, LabelId};
+use crate::types::CastKind;
 
 /// The sema-level C type model. Kept *language-level* and closed/small for
 /// v1: qualifiers, `typeof`, etc. are resolved before a `CType` is formed.
@@ -13,7 +13,6 @@ use crate::types::{DeclId, FuncId, LabelId};
 ///
 /// The full base-type set is defined up front; floats are wired later.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum CType {
     Void,
     Int(IntTy),
@@ -176,9 +175,14 @@ impl IntTy {
     /// byte must already be 0 or 1 — an ABI guarantee — as nothing computes
     /// in `bool`.)
     pub fn wrap(self) -> Conv {
-        match self.bits() {
-            64 => Conv::Keep,
-            bits => Conv::Wrap { bits, signed: self.is_signed() },
+        match (self.bits(), self.is_signed()) {
+            (8, true) => Conv::Wrap(CastKind::Sext8),
+            (8, false) => Conv::Wrap(CastKind::Zext8),
+            (16, true) => Conv::Wrap(CastKind::Sext16),
+            (16, false) => Conv::Wrap(CastKind::Zext16),
+            (32, true) => Conv::Wrap(CastKind::Sext32),
+            (32, false) => Conv::Wrap(CastKind::Zext32),
+            _ => Conv::Keep,
         }
     }
 }
@@ -193,9 +197,9 @@ pub enum Conv {
     Keep,
     // to `bool`: 1 if the value is nonzero, else 0
     Test,
-    // keep the low `bits` bits, extended per `signed`: modular for an
+    // keep the low bits, extended per the target's signedness: modular for an
     // unsigned target and, as GCC defines it, for a signed one
-    Wrap { bits: u32, signed: bool },
+    Wrap(CastKind),
 }
 
 impl Conv {
@@ -203,8 +207,7 @@ impl Conv {
         match self {
             Conv::Keep => v,
             Conv::Test => (v != 0) as i64,
-            Conv::Wrap { bits, signed: true } => (v << (64 - bits)) >> (64 - bits),
-            Conv::Wrap { bits, signed: false } => ((v as u64) << (64 - bits) >> (64 - bits)) as i64,
+            Conv::Wrap(kind) => kind.apply(v),
         }
     }
 }
@@ -216,7 +219,6 @@ pub struct Layout {
     pub align: u64,
 }
 
-#[allow(dead_code)]
 impl CType {
     pub const INT: CType = CType::Int(IntTy::Int);
     pub const BOOL: CType = CType::Int(IntTy::Bool);
@@ -271,37 +273,8 @@ impl CType {
         matches!(self, CType::Int(_))
     }
 
-    pub fn is_float(&self) -> bool {
-        matches!(self, CType::Float | CType::Double)
-    }
-
     pub fn is_pointer(&self) -> bool {
         matches!(self, CType::Ptr(_))
-    }
-
-    pub fn is_arith(&self) -> bool {
-        self.is_integer() || self.is_float()
-    }
-
-    /// The conversion of a value of this type to `to`, for the pairs that
-    /// have one today: integers and pointers, either way. A pointer converts
-    /// as its address, an unsigned 64-bit integer; an integer converts to a
-    /// pointer as its value extended to 64 bits, as GCC defines it. A
-    /// conversion keeps the form exactly when `to` can represent every value
-    /// of the source, or is 64 bits wide.
-    pub fn conversion(&self, to: &CType) -> Option<Conv> {
-        let from = match self {
-            CType::Int(i) => *i,
-            CType::Ptr(_) => IntTy::ULong,
-            _ => return None,
-        };
-        match to {
-            CType::Ptr(_) => Some(Conv::Keep),
-            CType::Int(to) if to.holds(from) => Some(Conv::Keep),
-            CType::Int(IntTy::Bool) => Some(Conv::Test),
-            CType::Int(to) => Some(to.wrap()),
-            _ => None,
-        }
     }
 
     /// The referenced element type of a pointer or array, if any.
@@ -309,36 +282,6 @@ impl CType {
         match self {
             CType::Ptr(inner) | CType::Array(inner, _) => Some(inner),
             _ => None,
-        }
-    }
-
-    /// The type an expression of this type has as a *value* (6.3.2.1p3): an
-    /// array decays to a pointer to its first element; anything else is
-    /// itself. Sema converts every operand read to this type — only the
-    /// operand of `&` (and later `sizeof`) keeps the array.
-    pub fn decay(&self) -> CType {
-        match self {
-            CType::Array(elem, _) => CType::Ptr(elem.clone()),
-            other => other.clone(),
-        }
-    }
-
-    /// The integer promotions (`IntTy::promote`) on an integer type; any
-    /// other type is unchanged. Applied to each operand of arithmetic, and
-    /// alone for `~`/unary `-` and shift operands.
-    pub fn promote(&self) -> CType {
-        match self {
-            CType::Int(i) => CType::Int(i.promote()),
-            other => other.clone(),
-        }
-    }
-
-    /// The usual arithmetic conversions (`IntTy::usual_arith`) of two
-    /// integer types — the only arithmetic types with values so far.
-    pub fn usual_arith(a: &CType, b: &CType) -> CType {
-        match (a, b) {
-            (CType::Int(a), CType::Int(b)) => CType::Int(IntTy::usual_arith(*a, *b)),
-            _ => unreachable!("arithmetic on `{a}` and `{b}`: only integers have values"),
         }
     }
 }
@@ -414,66 +357,26 @@ pub struct ExtDecl {
     pub span: Span,
 }
 
-/// A name-carrying AST slot across the parser -> sema boundary. The parser
-/// records the source spelling (`Parsed`); sema resolves it in place to its
-/// typed identity (`Resolved`) and moves the spelling into `ProgramInfo`, so
-/// later stages cannot fall back to string lookup.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Name<K, S = String> {
-    Parsed(S),
-    Resolved(K),
-}
-
-impl<K: Copy, S> Name<K, S> {
-    pub fn resolved(&self) -> K {
-        match self {
-            Self::Resolved(id) => *id,
-            Self::Parsed(_) => panic!("sema must resolve names before HIR generation"),
-        }
-    }
-
-    pub fn resolve(&mut self, id: K) -> S {
-        match std::mem::replace(self, Self::Resolved(id)) {
-            Self::Parsed(name) => name,
-            Self::Resolved(_) => panic!("name already resolved by sema"),
-        }
-    }
-}
-
-impl<K: Copy> Name<K, String> {
-    pub fn parsed(&self) -> &str {
-        match self {
-            Self::Parsed(name) => name,
-            Self::Resolved(_) => panic!("name already resolved by sema"),
-        }
-    }
-}
-
-impl<K: Copy> Name<K, Option<String>> {
-    pub fn parsed(&self) -> Option<&str> {
-        match self {
-            Self::Parsed(name) => name.as_deref(),
-            Self::Resolved(_) => panic!("name already resolved by sema"),
-        }
-    }
+/// A parsed C type: base specifiers paired with outermost-first declarator
+/// derivations (N3220 6.7.6–6.7.7). Sema resolves this into a `CType`.
+#[derive(Debug)]
+pub struct ParsedType {
+    pub base: CType,
+    pub derived: Vec<Derived>,
 }
 
 /// One formal parameter of a function declarator. The name is optional in both
-/// prototypes and definitions (N3220 6.9.1p6); every parameter still receives a
-/// `DeclId` when resolved.
+/// prototypes and definitions (N3220 6.9.1p6).
 pub struct Param {
-    pub ty: CType,
-    pub derived: Vec<Derived>,
-    pub name: Name<DeclId, Option<String>>,
+    pub ty: ParsedType,
+    pub name: Option<String>,
     pub span: Span,
 }
 
 /// One derivation a declarator applies to its base type (6.7.6), listed
 /// outermost first — the order the type reads aloud: `int *a[3]` is
 /// `[Array(3), Ptr]` ("array of 3 pointers to int"), `int (*p)[3]` is
-/// `[Ptr, Array(3)]` ("pointer to array of 3 int"). Wherever one is parsed,
-/// the base type sits beside it and sema completes the pair into one
-/// `CType`: array sizes need sema's types to fold.
+/// `[Ptr, Array(3)]` ("pointer to array of 3 int").
 pub enum Derived {
     Ptr,
     Array(ArrayDim),
@@ -490,55 +393,36 @@ pub struct ArrayDim {
     pub span: Span,
 }
 
-/// A function's return type is held as a declared type is: `ret` is the base
-/// type plus `ret_derived` until sema completes it (`int (*f(void))[3]`
-/// returns a pointer to an array).
+/// Shared signature syntax for function declarations and definitions (6.9.1).
 #[derive(Debug)]
-pub enum ExtDeclKind {
-    // `ret ident(params) { body }`
-    FuncDef {
-        ret: CType,
-        ret_derived: Vec<Derived>,
-        ident: Name<FuncId>,
-        params: Vec<Param>,
-        varargs: bool,
-        body: Stmt,
-    },
-    // `ret ident(params);`
-    FuncDecl {
-        ret: CType,
-        ret_derived: Vec<Derived>,
-        ident: Name<FuncId>,
-        params: Vec<Param>,
-        varargs: bool,
-    },
+pub struct FuncHeader {
+    pub ret: ParsedType,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub varargs: bool,
 }
 
 #[derive(Debug)]
-pub struct Declaration {
-    pub specifiers: CType,
-    pub declarators: Vec<InitDeclarator>,
+pub enum ExtDeclKind {
+    // `ret ident(params) { body }`
+    FuncDef { header: FuncHeader, body: Stmt },
+    // `ret ident(params);`
+    FuncDecl(FuncHeader),
 }
 
 #[derive(Debug)]
 pub struct InitDeclarator {
     pub span: Span,
-    pub name: Name<DeclId>,
-    pub ty: DeclaredType,
+    pub name: String,
+    pub ty: ParsedType,
     pub init: Option<Expr>,
-}
-
-#[derive(Debug)]
-pub enum DeclaredType {
-    Parsed(Vec<Derived>),
-    Resolved(CType),
 }
 
 // Case values are integer constant expressions (6.8.4.2p3). Statements
 // following a block label are siblings reached by fallthrough (6.8.2).
 #[derive(Debug)]
 pub enum LabelKind {
-    Named(Name<LabelId>),
+    Named(String),
     Case(Expr),
     Default,
 }
@@ -588,7 +472,7 @@ pub enum StmtKind {
     Continue,
     // `goto label;` — an unconditional jump to a function-scoped label (6.8.6.1).
     Goto {
-        label: Name<LabelId>,
+        label: String,
     },
     // N3220 6.8.1–6.8.2: block labels stand alone; a labeled statement
     // outside a block owns its following statement. Named labels have
@@ -597,7 +481,7 @@ pub enum StmtKind {
         kind: LabelKind,
         body: Option<Box<Stmt>>,
     },
-    Decl(Declaration),
+    Decl(Vec<InitDeclarator>),
     // an expression evaluated for its side effects (`x = 5;`)
     Expr(Expr),
     Empty,
@@ -605,103 +489,33 @@ pub enum StmtKind {
 
 pub struct Expr {
     pub kind: ExprKind,
-    /// The expression's type, computed and filled in by sema's pass 2 (§2.7:
-    /// sema annotates, the middle-end consumes). `None` until then.
-    pub ty: Option<CType>,
     pub span: Span,
 }
 
 #[derive(Debug)]
 pub enum ExprKind {
-    // The literal's own type (from its suffix) rides along in `ty`; the outer
-    // `Expr.ty` slot is sema's annotation (identical here, distinct in general).
-    IntLit {
-        value: u64,
-        ty: CType,
-    },
-    // a use of a declared name; sema resolves it to its ordinary-namespace id
-    Ident {
-        name: Name<DeclId>,
-    },
-    Unary {
-        op: UnOp,
-        expr: Box<Expr>,
-    },
-    Binary {
-        op: BinOp,
-        lhs: Box<Expr>,
-        rhs: Box<Expr>,
-    },
-    // simple assignment `lhs = rhs`; compound assignment stays a surface node
-    // of its own when it lands (HIR-EXP-3 desugars once, not the parser).
-    Assign {
-        lhs: Box<Expr>,
-        rhs: Box<Expr>,
-    },
-    // `lhs op= rhs` — modify-in-place carrying the underlying binary operator
-    // `op` (6.5.16.2). Lowering desugars it to a load-op-store on the lvalue's
-    // slot, with `lhs` evaluated once. The lvalue can't be wrapped in a
-    // `Convert`, so sema records the computation type in `comp_ty` instead:
-    // the loaded value converts to it, `op` computes in it, and the result
-    // converts back to the lvalue's type. (`rhs` gets an ordinary `Convert`.)
-    CompoundAssign {
-        op: BinOp,
-        lhs: Box<Expr>,
-        rhs: Box<Expr>,
-        comp_ty: Option<CType>,
-    },
+    IntLit { value: u64, ty: IntTy },
+    Ident { name: String },
+    Unary { op: UnOp, expr: Box<Expr> },
+    Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },
+    Assign { lhs: Box<Expr>, rhs: Box<Expr> },
+    // `lhs op= rhs` (6.5.16.2)
+    CompoundAssign { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },
     // `++expr` / `expr++` (6.5.3.1 / 6.5.2.4): `pre` is prefix vs postfix,
-    // `inc` is `++` vs `--`. A load-op-store like compound assignment, with
-    // the same sema-recorded `comp_ty`; prefix yields the new value, postfix
-    // the old.
-    IncDec {
-        pre: bool,
-        inc: bool,
-        expr: Box<Expr>,
-        comp_ty: Option<CType>,
-    },
-    // `lhs , rhs` (6.5.17): evaluate `lhs` for its side effects and discard
-    // it (a sequence point follows), then the result is `rhs`.
-    Comma {
-        lhs: Box<Expr>,
-        rhs: Box<Expr>,
-    },
-    // `cond ? then : els` — only the taken arm evaluates (6.5.15)
-    Cond {
-        cond: Box<Expr>,
-        then: Box<Expr>,
-        els: Box<Expr>,
-    },
-    // `callee(args)` — a direct call to a named function (6.5.2.2); calls
-    // through a function-pointer expression are a later item.
-    Call {
-        callee: Name<FuncId>,
-        args: Vec<Expr>,
-    },
-    // `(ty) expr` — an explicit conversion (6.5.4); lowering feeds it through
-    // the same conversion engine as the implicit ones. The type name is held
-    // as a declared type is (`ty` + `derived`, completed by sema).
-    Cast {
-        ty: CType,
-        derived: Vec<Derived>,
-        expr: Box<Expr>,
-    },
-    // an implicit conversion (6.3) of `expr` to this node's `Expr.ty`. Never
-    // parsed: sema inserts one wherever C converts a value without a cast
-    // (promotions, the usual arithmetic conversions, as-if-by-assignment, ...),
-    // so no later stage decides a conversion of its own.
-    Convert {
-        expr: Box<Expr>,
-    },
-    // `&expr` — the address of an lvalue (6.5.3.2); typed pointer-to-operand.
-    AddrOf {
-        expr: Box<Expr>,
-    },
-    // `*expr` — dereference (6.5.3.2): an lvalue designating the pointed-to
-    // object; reads load through the pointer, assignment stores through it.
-    Deref {
-        expr: Box<Expr>,
-    },
+    // `inc` is `++` vs `--`.
+    IncDec { pre: bool, inc: bool, expr: Box<Expr> },
+    // `lhs , rhs` (6.5.17)
+    Comma { lhs: Box<Expr>, rhs: Box<Expr> },
+    // `cond ? then : els` (6.5.15)
+    Cond { cond: Box<Expr>, then: Box<Expr>, els: Box<Expr> },
+    // `callee(args)` — a direct call to a named function (6.5.2.2)
+    Call { callee: String, args: Vec<Expr> },
+    // `(ty) expr` (6.5.4)
+    Cast { ty: ParsedType, expr: Box<Expr> },
+    // `&expr` (6.5.3.2)
+    AddrOf { expr: Box<Expr> },
+    // `*expr` (6.5.3.2)
+    Deref { expr: Box<Expr> },
 }
 
 /// Binary operators (FE-19). The full set is defined; only `+ - * / %` are
@@ -783,7 +597,6 @@ impl fmt::Debug for Param {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Param")
             .field("ty", &self.ty)
-            .field("derived", &self.derived)
             .field("name", &self.name)
             .finish()
     }
@@ -819,10 +632,7 @@ impl fmt::Debug for Stmt {
 
 impl fmt::Debug for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Expr")
-            .field("kind", &self.kind)
-            .field("ty", &self.ty)
-            .finish()
+        f.debug_struct("Expr").field("kind", &self.kind).finish()
     }
 }
 
@@ -854,7 +664,7 @@ pub fn int_lit(value: u64, suf: IntSuf, decimal: bool) -> Option<ExprKind> {
             (false, false) => vec![s, u],
         });
     let ty = cands.find(|t| value as i128 <= t.range().1)?;
-    Some(ExprKind::IntLit { value, ty: CType::Int(ty) })
+    Some(ExprKind::IntLit { value, ty })
 }
 
 #[cfg(test)]
@@ -901,32 +711,11 @@ mod tests {
     }
 
     #[test]
-    fn conversions_keep_only_representable_values() {
-        let conv = |a: IntTy, b: IntTy| CType::Int(a).conversion(&CType::Int(b)).unwrap();
-        assert_eq!(conv(UInt, Long), Conv::Keep);
-        assert_eq!(conv(SChar, Int), Conv::Keep);
-        // a signed source widening to an unsigned target still changes value
-        assert_eq!(conv(SChar, UShort), Conv::Wrap { bits: 16, signed: false });
-        assert_eq!(conv(Int, UInt), Conv::Wrap { bits: 32, signed: false });
-        assert_eq!(conv(Int, ULong), Conv::Keep);
-        assert_eq!(conv(Long, Int), Conv::Wrap { bits: 32, signed: true });
-        assert_eq!(conv(Int, Bool), Conv::Test);
-        assert_eq!(conv(SChar, UShort).apply(-1), 65535);
-        assert_eq!(conv(Long, Int).apply(1 << 32 | 7), 7);
-
-        let ptr = CType::Ptr(Box::new(CType::INT));
-        assert_eq!(ptr.conversion(&CType::BOOL), Some(Conv::Test));
-        assert_eq!(ptr.conversion(&CType::Int(Int)), Some(Int.wrap()));
-        assert_eq!(CType::Int(Int).conversion(&ptr), Some(Conv::Keep));
-        assert_eq!(CType::Void.conversion(&CType::INT), None);
-    }
-
-    #[test]
     fn literals_take_the_first_fitting_candidate() {
         let ty = |value, unsigned, len, decimal| {
             let lit = int_lit(value, IntSuf { unsigned, len }, decimal);
             match lit {
-                Some(ExprKind::IntLit { ty, .. }) => ty.int(),
+                Some(ExprKind::IntLit { ty, .. }) => Some(ty),
                 _ => None,
             }
         };

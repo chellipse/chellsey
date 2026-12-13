@@ -4,6 +4,7 @@ use clap::{Parser, ValueEnum};
 
 pub mod ast;
 pub mod backend;
+pub mod checked;
 pub mod diagnostic;
 pub mod hir;
 pub mod ir;
@@ -74,17 +75,17 @@ fn compile(
         println!("Tokens:\n{tokens:?}\n");
     }
 
-    let mut ast = ast::Parser::new(tokens).parse()?;
+    let ast = ast::Parser::new(tokens).parse()?;
     if dump(DumpStage::Ast) {
         println!("AST:\n{ast:?}\n");
     }
 
-    // Sema annotates the AST (pass 2 fills each expression's type) and hands
-    // hir-gen a `ProgramInfo`; the AST is frozen afterwards.
-    let info = sema::Sema::new().analyze(&mut ast)?;
+    // Sema consumes the syntactic AST and returns a checked program; HIR
+    // generation accepts nothing else.
+    let checked = sema::Sema::new().analyze(ast)?;
 
     // The frontend's terminal form: fully desugared and explicit (hir_design.org).
-    let hir = hir::build(&ast, &info)?;
+    let hir = hir::build(&checked);
     if dump(DumpStage::Hir) {
         println!("HIR:\n{hir}\n");
     }

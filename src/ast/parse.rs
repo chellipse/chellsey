@@ -117,20 +117,20 @@ impl Parser {
             unreachable!("just matched");
         };
 
+        let header = FuncHeader {
+            ret: ParsedType { base: ret, derived: ret_derived },
+            name: ident,
+            params,
+            varargs,
+        };
+
         // '{' opens a body (definition); ';' ends a prototype.
         let kind = if self.at(TokenKind::Punct(Punct::LBrace)) {
             let body = self.parse_comp_stmt()?;
-            ExtDeclKind::FuncDef {
-                ret,
-                ret_derived,
-                ident: Name::Parsed(ident),
-                params,
-                varargs,
-                body,
-            }
+            ExtDeclKind::FuncDef { header, body }
         } else {
             self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
-            ExtDeclKind::FuncDecl { ret, ret_derived, ident: Name::Parsed(ident), params, varargs }
+            ExtDeclKind::FuncDecl(header)
         };
 
         Ok(ExtDecl { kind, span: self.spanned(lo) })
@@ -290,11 +290,11 @@ impl Parser {
     }
 
     /// A type name (6.7.7) — specifiers and an abstract declarator, as in a
-    /// cast — returned as a base type and its derivations.
-    fn parse_type_name(&mut self) -> Result<(CType, Vec<Derived>)> {
-        let ty = self.parse_type_specifiers()?;
+    /// cast — returned as a `ParsedType`.
+    fn parse_type_name(&mut self) -> Result<ParsedType> {
+        let base = self.parse_type_specifiers()?;
         let (_, derived) = self.parse_declarator(Naming::Abstract)?;
-        Ok((ty, derived))
+        Ok(ParsedType { base, derived })
     }
 
     fn parse_ident(&mut self) -> Result<String> {
@@ -333,9 +333,9 @@ impl Parser {
                 return Err(self.error("variadic functions are not yet supported (TBD)"));
             }
             let lo = self.cursor;
-            let ty = self.parse_type_specifiers()?;
+            let base = self.parse_type_specifiers()?;
             let (name, derived) = self.parse_declarator(Naming::Optional)?;
-            params.push(Param { ty, derived, name: Name::Parsed(name), span: self.spanned(lo) });
+            params.push(Param { ty: ParsedType { base, derived }, name, span: self.spanned(lo) });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
                 break;
             }
@@ -376,8 +376,8 @@ impl Parser {
                 None
             };
             declarators.push(InitDeclarator {
-                name: Name::Parsed(name),
-                ty: DeclaredType::Parsed(derived),
+                name,
+                ty: ParsedType { base: specifiers.clone(), derived },
                 init,
                 span: self.spanned(item_lo),
             });
@@ -386,10 +386,7 @@ impl Parser {
             }
         }
         self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
-        Ok(Stmt {
-            kind: StmtKind::Decl(Declaration { specifiers, declarators }),
-            span: self.spanned(lo),
-        })
+        Ok(Stmt { kind: StmtKind::Decl(declarators), span: self.spanned(lo) })
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt> {
@@ -455,7 +452,7 @@ impl Parser {
                 self.consume(1);
                 let label = self.parse_ident()?;
                 self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
-                StmtKind::Goto { label: Name::Parsed(label) }
+                StmtKind::Goto { label }
             }
             // a labeled statement `ident : stmt`, told apart from an expression
             // statement by the `:` that follows the identifier (6.8.1).
@@ -466,7 +463,7 @@ impl Parser {
                 ) =>
             {
                 let name = self.parse_ident()?;
-                self.parse_label(LabelKind::Named(Name::Parsed(name)), block_item)?
+                self.parse_label(LabelKind::Named(name), block_item)?
             }
             // a declaration is a block item, not a statement (6.8.2), so it
             // cannot be the branch of an `if` — C requires the braces.
@@ -608,7 +605,7 @@ impl Parser {
             let rhs = self.parse_assign()?;
             let span = lhs.span.union(&rhs.span);
             let kind = ExprKind::Comma { lhs: Box::new(lhs), rhs: Box::new(rhs) };
-            lhs = Expr { kind, ty: None, span };
+            lhs = Expr { kind, span };
         }
         Ok(lhs)
     }
@@ -623,7 +620,7 @@ impl Parser {
             let rhs = self.parse_assign()?;
             let span = lhs.span.union(&rhs.span);
             let kind = ExprKind::Assign { lhs: Box::new(lhs), rhs: Box::new(rhs) };
-            return Ok(Expr { kind, ty: None, span });
+            return Ok(Expr { kind, span });
         }
         if let Some(op) = self
             .peek()
@@ -634,8 +631,8 @@ impl Parser {
             let rhs = self.parse_assign()?;
             let span = lhs.span.union(&rhs.span);
             let (lhs, rhs) = (Box::new(lhs), Box::new(rhs));
-            let kind = ExprKind::CompoundAssign { op, lhs, rhs, comp_ty: None };
-            return Ok(Expr { kind, ty: None, span });
+            let kind = ExprKind::CompoundAssign { op, lhs, rhs };
+            return Ok(Expr { kind, span });
         }
         Ok(lhs)
     }
@@ -652,7 +649,7 @@ impl Parser {
             let span = cond.span.union(&els.span);
             let kind =
                 ExprKind::Cond { cond: Box::new(cond), then: Box::new(then), els: Box::new(els) };
-            return Ok(Expr { kind, ty: None, span });
+            return Ok(Expr { kind, span });
         }
         Ok(cond)
     }
@@ -671,7 +668,7 @@ impl Parser {
             let rhs = self.parse_binary(bp + 1)?;
             let span = lhs.span.union(&rhs.span);
             let kind = ExprKind::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
-            lhs = Expr { kind, ty: None, span };
+            lhs = Expr { kind, span };
         }
         Ok(lhs)
     }
@@ -686,12 +683,11 @@ impl Parser {
         {
             let lo = self.cursor;
             self.consume(1);
-            let (ty, derived) = self.parse_type_name()?;
+            let ty = self.parse_type_name()?;
             self.consume_expect(TokenKind::Punct(Punct::RParen))?;
             let expr = self.parse_cast_expr()?;
             return Ok(Expr {
-                kind: ExprKind::Cast { ty, derived, expr: Box::new(expr) },
-                ty: None,
+                kind: ExprKind::Cast { ty, expr: Box::new(expr) },
                 span: self.spanned(lo),
             });
         }
@@ -711,8 +707,8 @@ impl Parser {
             self.consume(1);
             let operand = self.parse_unary()?;
             let (inc, expr) = (p == Punct::PlusPlus, Box::new(operand));
-            let kind = ExprKind::IncDec { pre: true, inc, expr, comp_ty: None };
-            return Ok(Expr { kind, ty: None, span: self.spanned(lo) });
+            let kind = ExprKind::IncDec { pre: true, inc, expr };
+            return Ok(Expr { kind, span: self.spanned(lo) });
         }
         let op = match self.peek()?.kind.clone() {
             TokenKind::Punct(Punct::Minus) => UnOp::Neg,
@@ -727,13 +723,13 @@ impl Parser {
                 self.consume(1);
                 let expr = self.parse_cast_expr()?;
                 let kind = ExprKind::Deref { expr: Box::new(expr) };
-                return Ok(Expr { kind, ty: None, span: self.spanned(lo) });
+                return Ok(Expr { kind, span: self.spanned(lo) });
             }
             TokenKind::Punct(Punct::Amp) => {
                 self.consume(1);
                 let expr = self.parse_cast_expr()?;
                 let kind = ExprKind::AddrOf { expr: Box::new(expr) };
-                return Ok(Expr { kind, ty: None, span: self.spanned(lo) });
+                return Ok(Expr { kind, span: self.spanned(lo) });
             }
             TokenKind::Kw(Kw::sizeof) => {
                 return Err(self.error("`sizeof` is not yet supported (TBD)"));
@@ -743,7 +739,7 @@ impl Parser {
         self.consume(1);
         let expr = self.parse_cast_expr()?;
         let kind = ExprKind::Unary { op, expr: Box::new(expr) };
-        Ok(Expr { kind, ty: None, span: self.spanned(lo) })
+        Ok(Expr { kind, span: self.spanned(lo) })
     }
 
     /// `parse_postfix` — a chain of postfix operators on a primary: a direct
@@ -759,11 +755,11 @@ impl Parser {
                     // The callee is a bare name in this subset — calling
                     // through an arbitrary expression (a function pointer) is
                     // a later item.
-                    let ExprKind::Ident { name: Name::Parsed(name) } = expr.kind else {
+                    let ExprKind::Ident { name } = expr.kind else {
                         return Err(self.error("only named functions can be called (TBD)"));
                     };
                     let args = self.parse_args()?;
-                    ExprKind::Call { callee: Name::Parsed(name), args }
+                    ExprKind::Call { callee: name, args }
                 }
                 Some(TokenKind::Punct(Punct::LBracket)) => {
                     self.consume(1);
@@ -775,7 +771,6 @@ impl Parser {
                             lhs: Box::new(expr),
                             rhs: Box::new(index),
                         },
-                        ty: None,
                         span: self.spanned(lo),
                     };
                     ExprKind::Deref { expr: Box::new(sum) }
@@ -783,11 +778,11 @@ impl Parser {
                 Some(TokenKind::Punct(p @ (Punct::PlusPlus | Punct::MinusMinus))) => {
                     self.consume(1);
                     let (inc, expr) = (p == Punct::PlusPlus, Box::new(expr));
-                    ExprKind::IncDec { pre: false, inc, expr, comp_ty: None }
+                    ExprKind::IncDec { pre: false, inc, expr }
                 }
                 _ => return Ok(expr),
             };
-            expr = Expr { kind, ty: None, span: self.spanned(lo) };
+            expr = Expr { kind, span: self.spanned(lo) };
         }
     }
 
@@ -822,7 +817,7 @@ impl Parser {
                     ));
                 };
                 self.consume(1);
-                Ok(Expr { kind, ty: None, span: self.spanned(lo) })
+                Ok(Expr { kind, span: self.spanned(lo) })
             }
             // parentheses don't create a node — the inner expression's own span
             // stands in for the group.
@@ -834,11 +829,7 @@ impl Parser {
             }
             TokenKind::Ident { value } => {
                 self.consume(1);
-                Ok(Expr {
-                    kind: ExprKind::Ident { name: Name::Parsed(value) },
-                    ty: None,
-                    span: self.spanned(lo),
-                })
+                Ok(Expr { kind: ExprKind::Ident { name: value }, span: self.spanned(lo) })
             }
             TokenKind::FloatConst { .. } => {
                 Err(self.error("floating-point literals are not yet supported (TBD)"))
@@ -849,8 +840,7 @@ impl Parser {
             TokenKind::CharConst { value, enc: CharEnc::Plain } => {
                 self.consume(1);
                 Ok(Expr {
-                    kind: ExprKind::IntLit { value: value as i64 as u64, ty: CType::INT },
-                    ty: None,
+                    kind: ExprKind::IntLit { value: value as i64 as u64, ty: IntTy::Int },
                     span: self.spanned(lo),
                 })
             }
@@ -861,8 +851,7 @@ impl Parser {
             TokenKind::Kw(kw @ (Kw::_true | Kw::_false)) => {
                 self.consume(1);
                 Ok(Expr {
-                    kind: ExprKind::IntLit { value: (kw == Kw::_true) as u64, ty: CType::BOOL },
-                    ty: None,
+                    kind: ExprKind::IntLit { value: (kw == Kw::_true) as u64, ty: IntTy::Bool },
                     span: self.spanned(lo),
                 })
             }
@@ -1009,8 +998,8 @@ mod tests {
             ("int main(void) { int a = 1, b[]; }", "b[]"),
             ("int main(void) { void *a, b; }", "b"),
         ] {
-            let mut unit = parse(source).unwrap();
-            let error = Sema::new().analyze(&mut unit).unwrap_err();
+            let unit = parse(source).unwrap();
+            let error = Sema::new().analyze(unit).unwrap_err();
             let start = source.rfind(declarator).unwrap();
             assert_eq!(
                 (error.span.start, error.span.end),

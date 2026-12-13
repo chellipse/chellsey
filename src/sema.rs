@@ -3,105 +3,19 @@ use std::collections::{HashMap, HashSet};
 use anyhow::anyhow;
 
 use crate::ast::{
-    ArrayDim, BinOp, CType, DeclaredType, Derived, Expr, ExprKind, ExtDecl, ExtDeclKind, FuncTy,
-    InitDeclarator, IntTy, LabelKind, MAX_OBJECT_SIZE, Name, PTRDIFF, Param, Stmt, StmtKind,
-    TranslationUnit, UnOp,
+    self, ArrayDim, BinOp, CType, Derived, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncTy,
+    InitDeclarator, IntTy, MAX_OBJECT_SIZE, PTRDIFF, ParsedType, Stmt, StmtKind, TranslationUnit,
+    UnOp,
+};
+use crate::checked::{
+    self, DeclInfo, DeclKind, ForInit, IntUnOp, LabelInfo, LabelKind, LocalDecl, LocalKind,
+    LogicOp, Place, Program, ProgramInfo, PtrStepDir, ScalarTy, UpdateOp, ValExpr, ValExprKind,
+    VoidExpr, VoidExprKind,
 };
 use crate::diagnostic::{Error, Span};
-use crate::types::{DeclId, FuncId, IdTable, LabelId};
+use crate::types::{DeclId, FuncId, IBinOp, IPred, LabelId};
 
 type Result<T> = std::result::Result<T, Error>;
-
-/// A file-scope function entity (N3220 6.2.7p4), indexed by `FuncId`.
-/// Compatible redeclarations denote one entity whose `ty` is the composite of
-/// the declarations seen so far.
-#[derive(Debug)]
-pub struct FuncSig {
-    pub decl: DeclId,
-    pub name: String,
-    pub ty: FuncTy,
-    pub defined: bool,
-    pub span: Span,
-}
-
-/// Category of an ordinary-namespace declaration (N3220 6.2.3). Separating
-/// storage-bearing objects from functions (and later globals, static locals,
-/// typedefs, and enum constants) prevents non-storage symbols from being
-/// treated as local slots.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeclKind {
-    Func(FuncId),
-    Param { func: FuncId, index: usize, ty: CType },
-    ProtoParam { ty: CType },
-    Local { func: FuncId, ty: CType },
-}
-
-/// One ordinary-namespace declaration (N3220 6.2.3), indexed by `DeclId`.
-/// Function types live exclusively in `FuncSig` so composite updates have one
-/// owner.
-#[derive(Debug)]
-pub struct DeclInfo {
-    pub name: Option<String>,
-    pub kind: DeclKind,
-    pub span: Span,
-}
-
-impl DeclInfo {
-    /// Declared type of a storage-bearing object (`Param` or `Local`), or
-    /// `None` for non-storage symbols (functions and prototype-only parameters).
-    pub fn object_ty(&self) -> Option<&CType> {
-        match &self.kind {
-            DeclKind::Param { ty, .. } | DeclKind::Local { ty, .. } => Some(ty),
-            DeclKind::Func(_) | DeclKind::ProtoParam { .. } => None,
-        }
-    }
-}
-
-/// A function-scoped `goto` label (N3220 6.2.1p3, 6.2.3), indexed by
-/// `LabelId`. Only defined labels enter this table.
-#[derive(Debug)]
-pub struct LabelInfo {
-    pub name: String,
-    pub func: FuncId,
-    pub span: Span,
-}
-
-/// The resolved symbol tables sema hands to HIR generation: all ordinary
-/// declarations, function entities, and labels indexed by namespace-typed ids.
-#[derive(Debug, Default)]
-pub struct ProgramInfo {
-    pub decls: IdTable<DeclId, DeclInfo>,
-    pub funcs: IdTable<FuncId, FuncSig>,
-    pub labels: IdTable<LabelId, LabelInfo>,
-}
-
-impl ProgramInfo {
-    fn insert_func(
-        &mut self,
-        name: String,
-        ty: FuncTy,
-        defined: bool,
-        span: Span,
-    ) -> (DeclId, FuncId) {
-        let func_id = self.funcs.next_id();
-        let decl_id = self.decls.push(DeclInfo {
-            name: Some(name.clone()),
-            kind: DeclKind::Func(func_id),
-            span: span.clone(),
-        });
-        let pushed = self
-            .funcs
-            .push(FuncSig { decl: decl_id, name, ty, defined, span });
-        debug_assert_eq!(pushed, func_id);
-        (decl_id, func_id)
-    }
-
-    pub fn object_ty(&self, id: DeclId) -> &CType {
-        self.decls[id]
-            .object_ty()
-            .expect("declaration is not an object")
-    }
-}
 
 // Lexical scope stack for C's ordinary identifier name space (N3220 6.2.3):
 // scope 0 is file scope and persists across the translation unit; prototype,
@@ -150,6 +64,49 @@ impl OrdinaryScopes {
     }
 }
 
+// Per-switch accumulator: the promoted controlling type the case labels
+// convert to, the converted case values seen so far (for duplicate
+// detection), and whether a `default` label has appeared.
+struct SwitchAcc {
+    ty: IntTy,
+    values: HashSet<i64>,
+    has_default: bool,
+}
+
+// A checked scalar value paired with its full C type while sema still needs
+// C-level type relations (compatibility, composite types, pointee layouts).
+struct CheckedVal {
+    expr: ValExpr,
+    cty: CType,
+    // Set for `(void *) expr` where `expr` is an integer constant 0 (6.3.2.3p3).
+    is_void_ptr_npc: bool,
+}
+
+impl CheckedVal {
+    fn plain(expr: ValExpr, cty: CType) -> Self {
+        Self { expr, cty, is_void_ptr_npc: false }
+    }
+
+    /// A null pointer constant (6.3.2.3p3): an integer constant expression
+    /// with value 0, or one cast to `void *`.
+    fn is_npc(&self) -> bool {
+        self.is_void_ptr_npc
+            || (self.cty.is_integer() && matches!(const_eval_int(&self.expr), Ok(Some(0))))
+    }
+}
+
+// A checked lvalue paired with its C type before lvalue conversion or decay.
+struct CheckedPlace {
+    place: Place,
+    cty: CType,
+    span: Span,
+}
+
+enum CheckedOptVal {
+    Val(CheckedVal),
+    Void(VoidExpr),
+}
+
 pub struct Sema {
     info: ProgramInfo,
     scopes: OrdinaryScopes,
@@ -176,15 +133,6 @@ impl Default for Sema {
     }
 }
 
-// Per-switch accumulator: the promoted controlling type the case labels
-// convert to, the converted case values seen so far (for duplicate
-// detection), and whether a `default` label has appeared.
-struct SwitchAcc {
-    ty: CType,
-    values: HashSet<i64>,
-    has_default: bool,
-}
-
 impl Sema {
     pub fn new() -> Self {
         Self::default()
@@ -192,15 +140,29 @@ impl Sema {
 
     // N3220 6.2.7p4: each body sees the composite of declarations visible
     // at that point, not declarations later in the translation unit.
-    pub fn analyze(mut self, unit: &mut TranslationUnit) -> Result<ProgramInfo> {
-        for decl in &mut unit.decls {
-            let func_id = self.collect(decl)?;
-            if let ExtDeclKind::FuncDef { ret, params, body, .. } = &mut decl.kind {
-                let ret = ret.clone();
-                self.check_func_body(func_id, &ret, params, body)?;
+    pub fn analyze(mut self, unit: TranslationUnit) -> Result<Program> {
+        let mut funcs = Vec::new();
+        for decl in unit.decls {
+            let span = decl.span;
+            match decl.kind {
+                ExtDeclKind::FuncDecl(header) => {
+                    self.collect_header(header, false, &span)?;
+                }
+                ExtDeclKind::FuncDef { header, body } => {
+                    let (id, ret_cty, params) = self.collect_header(header, true, &span)?;
+                    let (checked_body, body_span) =
+                        self.check_func_body(id, &ret_cty, &params, body)?;
+                    funcs.push(checked::Function {
+                        id,
+                        ret: ScalarTy::from_ctype(&ret_cty),
+                        params,
+                        body: checked_body,
+                        body_span,
+                    });
+                }
             }
         }
-        Ok(self.info)
+        Ok(Program { info: self.info, funcs })
     }
 
     fn in_scope<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -214,75 +176,69 @@ impl Sema {
         &mut self,
         func: FuncId,
         ret: &CType,
-        params: &[Param],
-        body: &mut Stmt,
-    ) -> Result<()> {
+        params: &[checked::Param],
+        body: Stmt,
+    ) -> Result<(Vec<checked::Stmt>, Span)> {
         // Parameters share the body's outermost scope (6.2.1p4), so its items
         // are checked in this scope rather than entering another.
         self.in_scope(|this| {
             this.bind_def_params(func, params);
             this.loop_depth = 0;
             this.labels.clear();
-            this.collect_labels(body, func)?;
-            let StmtKind::Compound(stmts) = &mut body.kind else {
+            this.collect_labels(&body, func)?;
+            let body_span = body.span;
+            let StmtKind::Compound(stmts) = body.kind else {
                 unreachable!("a function body is a compound statement");
             };
+            let mut checked = Vec::with_capacity(stmts.len());
             for stmt in stmts {
-                this.check_stmt(stmt, func, ret)?;
+                checked.push(this.check_stmt(stmt, func, ret)?);
             }
-            Ok(())
+            Ok((checked, body_span))
         })
     }
 
-    // ----- signature collection ------------------------------------
+    // ----- signature collection & type resolution (D-4) --------------------
 
-    fn collect(&mut self, decl: &mut ExtDecl) -> Result<FuncId> {
-        let (ret, ret_derived, ident, params, varargs, defined) = match &mut decl.kind {
-            ExtDeclKind::FuncDef { ret, ret_derived, ident, params, varargs, .. } => {
-                (ret, ret_derived, ident, params, *varargs, true)
-            }
-            ExtDeclKind::FuncDecl { ret, ret_derived, ident, params, varargs } => {
-                (ret, ret_derived, ident, params, *varargs, false)
-            }
-        };
-
-        (*ret, _) = self.resolve(ret.clone(), ret_derived)?;
+    fn collect_header(
+        &mut self,
+        header: FuncHeader,
+        defined: bool,
+        span: &Span,
+    ) -> Result<(FuncId, CType, Vec<checked::Param>)> {
+        let (ret, _) = self.resolve_type(header.ret)?;
         if matches!(ret, CType::Array(..)) {
-            let name = ident.parsed();
-            return Err(decl.span.clone().into_error(anyhow!(
-                "`{name}` declared as a function returning an array"
+            return Err(span.clone().into_error(anyhow!(
+                "`{}` declared as a function returning an array",
+                header.name
             )));
         }
-        let ty = self.func_of(ret.clone(), params, varargs, &decl.span)?;
-        check_function_pointer(ret, &decl.span)?;
-        if ret != &CType::Void && !supported_scalar(ret) {
-            return Err(decl
-                .span
+        let (ty, params) = self.func_of(ret.clone(), header.params, header.varargs, span)?;
+        check_function_pointer(&ret, span)?;
+        if ret != CType::Void && !supported_scalar(&ret) {
+            return Err(span
                 .clone()
                 .into_error(anyhow!("`{ret}` functions are not yet supported (TBD)")));
         }
 
-        let name = ident.parsed();
-        let func_id = match self.scopes.lookup_file(name) {
+        let name = header.name;
+        let func_id = match self.scopes.lookup_file(&name) {
             None => {
                 let (decl_id, func_id) =
                     self.info
-                        .insert_func(name.to_string(), ty, defined, decl.span.clone());
-                let owned = ident.resolve(func_id);
-                self.scopes.bind_file(owned, decl_id);
+                        .insert_func(name.clone(), ty, defined, span.clone());
+                self.scopes.bind_file(name, decl_id);
                 func_id
             }
             Some(decl_id) => {
                 let DeclKind::Func(func_id) = self.info.decls[decl_id].kind else {
-                    return Err(decl
-                        .span
+                    return Err(span
                         .clone()
                         .into_error(anyhow!("conflicting declaration of `{name}`")));
                 };
                 let prev = &mut self.info.funcs[func_id];
                 let Some(composite) = prev.ty.composite(&ty) else {
-                    return Err(decl
-                        .span
+                    return Err(span
                         .clone()
                         .into_error(anyhow!("conflicting declaration of `{name}`")));
                 };
@@ -293,34 +249,27 @@ impl Sema {
                 prev.ty = composite;
                 if defined {
                     if prev.defined {
-                        return Err(decl
-                            .span
-                            .clone()
-                            .into_error(anyhow!("redefinition of `{name}`")));
+                        return Err(span.clone().into_error(anyhow!("redefinition of `{name}`")));
                     }
                     prev.defined = true;
                 }
-                ident.resolve(func_id);
                 func_id
             }
         };
-        Ok(func_id)
+        Ok((func_id, ret, params))
     }
-
-    // ----- type annotation + subset legality -----------------------
 
     // Promote the definition's parameter declarations into body-owned
     // parameters and bind named ones in the outermost scope (6.2.1p4, 6.9.1p6).
-    fn bind_def_params(&mut self, func: FuncId, params: &[Param]) {
+    fn bind_def_params(&mut self, func: FuncId, params: &[checked::Param]) {
         for (index, p) in params.iter().enumerate() {
-            let id = p.name.resolved();
-            let decl = &mut self.info.decls[id];
+            let decl = &mut self.info.decls[p.decl];
             let DeclKind::ProtoParam { ty } = &decl.kind else {
                 unreachable!("func_of allocates prototype parameter declarations");
             };
             decl.kind = DeclKind::Param { func, index, ty: ty.clone() };
             if let Some(name) = decl.name.clone() {
-                self.scopes.bind(name, id);
+                self.scopes.bind(name, p.decl);
             }
         }
     }
@@ -328,41 +277,39 @@ impl Sema {
     // N3220 6.7.6: construction is independent of the declaration's context.
     // Completeness is explicit so objects and elements can impose their own
     // constraints while pointers can name incomplete types.
-    fn resolve(&mut self, mut ty: CType, derived: &mut Vec<Derived>) -> Result<(CType, bool)> {
-        for d in derived.iter_mut().rev() {
+    fn resolve_type(&mut self, parsed: ParsedType) -> Result<(CType, bool)> {
+        let mut ty = parsed.base;
+        for d in parsed.derived.into_iter().rev() {
             ty = match d {
                 Derived::Ptr => CType::Ptr(Box::new(ty)),
                 Derived::Array(dim) => self.array_of(ty, dim)?,
                 Derived::Func { params, varargs, span } => {
-                    CType::Func(Box::new(self.func_of(ty, params, *varargs, span)?))
+                    let (fty, _) = self.func_of(ty, params, varargs, &span)?;
+                    CType::Func(Box::new(fty))
                 }
             };
         }
-        derived.clear();
         let complete = ty.layout().is_some();
         Ok((ty, complete))
     }
 
-    fn array_of(&mut self, elem: CType, dim: &mut ArrayDim) -> Result<CType> {
-        let err = |msg: &str| dim.span.clone().into_error(anyhow!("{msg}"));
+    fn array_of(&mut self, elem: CType, dim: ArrayDim) -> Result<CType> {
+        let span = dim.span;
+        let err = |msg: &str| span.clone().into_error(anyhow!("{msg}"));
         if elem == CType::Void {
             return Err(err("declaration of an array of `void`"));
         }
         let Some(layout) = elem.layout() else {
             return Err(err("array type has incomplete element type"));
         };
-        let n = self.array_size(dim)?;
-        if let Some(n) = n {
-            if !layout
+        let n = self.array_size(dim.size)?;
+        if let Some(n) = n
+            && !layout
                 .size
                 .checked_mul(n)
                 .is_some_and(|s| s <= MAX_OBJECT_SIZE)
-            {
-                return Err(dim
-                    .span
-                    .clone()
-                    .into_error(anyhow!("size of array is too large")));
-            }
+        {
+            return Err(err("size of array is too large"));
         }
         Ok(CType::Array(Box::new(elem), n))
     }
@@ -370,76 +317,75 @@ impl Sema {
     fn func_of(
         &mut self,
         ret: CType,
-        params: &mut [Param],
+        params: Vec<ast::Param>,
         varargs: bool,
         span: &Span,
-    ) -> Result<FuncTy> {
+    ) -> Result<(FuncTy, Vec<checked::Param>)> {
         if matches!(ret, CType::Array(..) | CType::Func(_)) {
             return Err(span
                 .clone()
                 .into_error(anyhow!("function returning an array or function")));
         }
         self.in_scope(|this| {
-            for p in params.iter_mut() {
-                let (ty, _) = this.resolve(p.ty.clone(), &mut p.derived)?;
-                p.ty = match ty {
+            let mut param_tys = Vec::with_capacity(params.len());
+            let mut checked_params = Vec::with_capacity(params.len());
+            for p in params {
+                let (raw_ty, _) = this.resolve_type(p.ty)?;
+                // Parameter adjustment (N3220 6.7.6.3p7–p8).
+                let ty = match raw_ty {
                     CType::Array(elem, _) => CType::Ptr(elem),
-                    CType::Func(_) => CType::Ptr(Box::new(ty)),
-                    _ => ty,
+                    CType::Func(_) => CType::Ptr(Box::new(raw_ty)),
+                    other => other,
                 };
-                if p.ty == CType::Void {
+                if ty == CType::Void {
+                    return Err(p.span.into_error(anyhow!("parameter has `void` type")));
+                }
+                check_function_pointer(&ty, &p.span)?;
+                if !supported_scalar(&ty) {
                     return Err(p
                         .span
-                        .clone()
-                        .into_error(anyhow!("parameter has `void` type")));
+                        .into_error(anyhow!("`{ty}` parameters are not yet supported (TBD)")));
                 }
-                check_function_pointer(&p.ty, &p.span)?;
-                if !supported_scalar(&p.ty) {
-                    return Err(p
-                        .span
-                        .clone()
-                        .into_error(anyhow!("`{}` parameters are not yet supported (TBD)", p.ty)));
-                }
+                let scalar = ScalarTy::from_ctype(&ty).expect("supported_scalar is a scalar");
                 // One prototype scope per parameter list (6.2.1p4), where a
                 // name is declared once (6.7p3). Unnamed parameters still
                 // receive an identity and argument slot (6.9.1p6).
-                if let Some(name) = p.name.parsed()
+                if let Some(ref name) = p.name
                     && this.scopes.lookup_current(name).is_some()
                 {
                     return Err(p
                         .span
-                        .clone()
                         .into_error(anyhow!("redeclaration of parameter `{name}`")));
                 }
-                let decl_id = this.info.decls.push(DeclInfo {
-                    name: p.name.parsed().map(str::to_string),
-                    kind: DeclKind::ProtoParam { ty: p.ty.clone() },
-                    span: p.span.clone(),
+                let decl = this.info.decls.push(DeclInfo {
+                    name: p.name.clone(),
+                    kind: DeclKind::ProtoParam { ty: ty.clone() },
+                    span: p.span,
                 });
-                if let Some(name) = p.name.resolve(decl_id) {
-                    this.scopes.bind(name, decl_id);
+                if let Some(name) = p.name {
+                    this.scopes.bind(name, decl);
                 }
+                param_tys.push(ty);
+                checked_params.push(checked::Param { decl, ty: scalar });
             }
-            Ok(FuncTy {
-                ret,
-                params: params.iter().map(|p| p.ty.clone()).collect(),
-                varargs,
-            })
+            Ok((FuncTy { ret, params: param_tys, varargs }, checked_params))
         })
     }
 
     // N3220 6.7.6.2: an omitted bound is incomplete, not a zero bound.
-    fn array_size(&mut self, dim: &mut ArrayDim) -> Result<Option<u64>> {
-        let Some(size) = &mut dim.size else {
+    fn array_size(&mut self, size: Option<Expr>) -> Result<Option<u64>> {
+        let Some(size) = size else {
             return Ok(None);
         };
-        self.check_expr(size)?;
-        let err = |msg: &str| size.span.clone().into_error(anyhow!("{msg}"));
-        let sty = size.ty.clone().expect("just annotated");
-        let Some(ity) = sty.int() else {
-            return Err(err(&format!("size of array has non-integer type `{sty}`")));
+        let checked = self.check_val(size)?;
+        let err = |msg: &str| checked.expr.span.clone().into_error(anyhow!("{msg}"));
+        let Some(ity) = checked.cty.int() else {
+            return Err(err(&format!(
+                "size of array has non-integer type `{}`",
+                checked.cty
+            )));
         };
-        match const_eval_int(size)? {
+        match const_eval_int(&checked.expr)? {
             Some(n) if ity.is_signed() && n < 0 => Err(err("size of array is negative")),
             Some(0) => Err(err("zero-length arrays are not yet supported (TBD)")),
             // canonical, so an unsigned size reads back as `u64`
@@ -449,14 +395,15 @@ impl Sema {
         }
     }
 
+    // ----- label gathering & statements ------------------------------------
+
     /// Gather every named label in a function body (function scope, not block
     /// scope — 6.2.1p3), assigning each its `LabelId` and diagnosing
     /// redefinitions. Run before the body walk so forward `goto`s resolve.
-    fn collect_labels(&mut self, stmt: &mut Stmt, func: FuncId) -> Result<()> {
-        match &mut stmt.kind {
+    fn collect_labels(&mut self, stmt: &Stmt, func: FuncId) -> Result<()> {
+        match &stmt.kind {
             StmtKind::Label { kind, body } => {
-                if let LabelKind::Named(label) = kind {
-                    let name = label.parsed();
+                if let ast::LabelKind::Named(name) = kind {
                     if self.labels.contains_key(name) {
                         return Err(stmt
                             .span
@@ -464,12 +411,11 @@ impl Sema {
                             .into_error(anyhow!("redefinition of label `{name}`")));
                     }
                     let id = self.info.labels.push(LabelInfo {
-                        name: name.to_string(),
+                        name: name.clone(),
                         func,
                         span: stmt.span.clone(),
                     });
-                    let owned = label.resolve(id);
-                    self.labels.insert(owned, id);
+                    self.labels.insert(name.clone(), id);
                 }
                 if let Some(body) = body {
                     self.collect_labels(body, func)?;
@@ -502,73 +448,76 @@ impl Sema {
         }
     }
 
-    fn declare_local(
+    fn declare_locals(
         &mut self,
         func: FuncId,
-        specifiers: &CType,
-        item: &mut InitDeclarator,
-    ) -> Result<()> {
-        let DeclaredType::Parsed(derived) = &mut item.ty else {
-            unreachable!("declaration checked once")
-        };
-        let (resolved, complete) = self.resolve(specifiers.clone(), derived)?;
-        let name = item.name.parsed();
-        let ty = &resolved;
-        check_function_pointer(ty, &item.span)?;
+        declarators: Vec<InitDeclarator>,
+    ) -> Result<Vec<LocalDecl>> {
+        let mut out = Vec::with_capacity(declarators.len());
+        for item in declarators {
+            out.push(self.declare_local(func, item)?);
+        }
+        Ok(out)
+    }
+
+    fn declare_local(&mut self, func: FuncId, item: InitDeclarator) -> Result<LocalDecl> {
+        let (ty, complete) = self.resolve_type(item.ty)?;
+        let name = item.name;
+        check_function_pointer(&ty, &item.span)?;
         if !complete && matches!(ty, CType::Array(..)) {
             return Err(item
                 .span
-                .clone()
                 .into_error(anyhow!("array size missing in `{name}`")));
         }
         // an object needs a complete type (6.7p7); `void` never is
-        if *ty == CType::Void {
+        if ty == CType::Void {
             return Err(item
                 .span
-                .clone()
                 .into_error(anyhow!("variable `{name}` declared `void`")));
         }
-        // Current subset: the integer family, pointers, and arrays.
-        if !supported_object(ty) {
+        if !supported_object(&ty) {
             return Err(item
                 .span
-                .clone()
                 .into_error(anyhow!("`{ty}` locals are not yet supported (TBD)")));
         }
         if matches!(ty, CType::Array(..)) && item.init.is_some() {
             return Err(item
                 .span
-                .clone()
                 .into_error(anyhow!("array initializers are not yet supported (TBD)")));
         }
-        if self.scopes.lookup_current(name).is_some() {
-            return Err(item
-                .span
-                .clone()
-                .into_error(anyhow!("redeclaration of `{name}`")));
+        if self.scopes.lookup_current(&name).is_some() {
+            return Err(item.span.into_error(anyhow!("redeclaration of `{name}`")));
         }
         // The name enters scope after its declarator and before its initializer
         // (6.2.1p7), so `int x = x;` resolves to this declaration.
-        let decl_id = self.info.decls.push(DeclInfo {
-            name: Some(name.to_string()),
-            kind: DeclKind::Local { func, ty: resolved.clone() },
+        let decl = self.info.decls.push(DeclInfo {
+            name: Some(name.clone()),
+            kind: DeclKind::Local { func, ty: ty.clone() },
             span: item.span.clone(),
         });
-        let owned = item.name.resolve(decl_id);
-        self.scopes.bind(owned, decl_id);
-        if let Some(init) = &mut item.init {
-            self.check_expr(init)?;
-            // initialization converts as assignment does (6.7.10p12)
-            check_assign(ty, init)?;
-            convert(init, ty);
-        }
-        item.ty = DeclaredType::Resolved(resolved);
-        Ok(())
+        self.scopes.bind(name, decl);
+
+        let kind = match ty {
+            CType::Array(..) => LocalKind::Array(ty.layout().expect("complete array has layout")),
+            _ => {
+                let scalar = ScalarTy::from_ctype(&ty).expect("supported non-array is scalar");
+                let init = match item.init {
+                    Some(init) => {
+                        let v = self.check_val(init)?;
+                        // initialization converts as assignment does (6.7.10p12)
+                        Some(convert_assign(&ty, v)?)
+                    }
+                    None => None,
+                };
+                LocalKind::Scalar { ty: scalar, init }
+            }
+        };
+        Ok(LocalDecl { decl, kind, span: item.span })
     }
 
-    fn check_label(&mut self, kind: &mut LabelKind, span: &Span) -> Result<()> {
+    fn check_label(&mut self, kind: ast::LabelKind, span: &Span) -> Result<LabelKind> {
         match kind {
-            LabelKind::Case(value) => {
+            ast::LabelKind::Case(value) => {
                 if self.switches.is_empty() {
                     return Err(span
                         .clone()
@@ -577,25 +526,21 @@ impl Sema {
                 // The label converts to the promoted controlling type, the
                 // type it dispatches in (6.8.4.2p5), and must be an integer
                 // constant expression (p3).
-                self.check_expr(value)?;
+                let checked = self.check_val(value)?;
+                let span = checked.expr.span.clone();
                 let acc = self.switches.last_mut().unwrap();
-                convert(value, &acc.ty);
-                let Some(v) = const_eval_int(value)? else {
-                    return Err(value
-                        .span
-                        .clone()
+                let converted = convert_val(checked.expr, ScalarTy::Int(acc.ty));
+                let Some(v) = const_eval_int(&converted)? else {
+                    return Err(span
                         .into_error(anyhow!("case label is not an integer constant expression")));
                 };
                 // labels are distinct after that conversion (p3)
                 if !acc.values.insert(v) {
-                    return Err(value
-                        .span
-                        .clone()
-                        .into_error(anyhow!("duplicate case value `{v}`")));
+                    return Err(span.into_error(anyhow!("duplicate case value `{v}`")));
                 }
-                Ok(())
+                Ok(LabelKind::Case(v))
             }
-            LabelKind::Default => {
+            ast::LabelKind::Default => {
                 let Some(acc) = self.switches.last_mut() else {
                     return Err(span
                         .clone()
@@ -607,581 +552,976 @@ impl Sema {
                         .into_error(anyhow!("multiple `default` labels in one switch")));
                 }
                 acc.has_default = true;
-                Ok(())
+                Ok(LabelKind::Default)
             }
-            LabelKind::Named(_) => Ok(()),
+            ast::LabelKind::Named(name) => Ok(LabelKind::Named(self.labels[&name])),
         }
     }
 
-    fn check_stmt(&mut self, stmt: &mut Stmt, func: FuncId, ret: &CType) -> Result<()> {
-        match &mut stmt.kind {
+    fn check_stmt(&mut self, stmt: Stmt, func: FuncId, ret: &CType) -> Result<checked::Stmt> {
+        let span = stmt.span;
+        let kind = match stmt.kind {
             StmtKind::Compound(stmts) => {
                 // a block opens a scope; its declarations vanish at the `}`
-                self.in_scope(|this| {
-                    for s in stmts {
-                        this.check_stmt(s, func, ret)?;
-                    }
-                    Ok(())
-                })
+                let checked = self.in_scope(|this| {
+                    stmts
+                        .into_iter()
+                        .map(|s| this.check_stmt(s, func, ret))
+                        .collect::<Result<Vec<_>>>()
+                })?;
+                checked::StmtKind::Compound(checked)
             }
-            StmtKind::Decl(decl) => {
-                for item in &mut decl.declarators {
-                    self.declare_local(func, &decl.specifiers, item)?;
-                }
-                Ok(())
-            }
-            StmtKind::Expr(expr) => self.check_maybe_void(expr),
+            StmtKind::Decl(decls) => checked::StmtKind::Decls(self.declare_locals(func, decls)?),
+            StmtKind::Expr(expr) => checked::StmtKind::Expr(self.check_void(expr)?),
             StmtKind::If { cond, then, els } => {
-                self.check_expr(cond)?;
-                self.check_stmt(then, func, ret)?;
-                if let Some(els) = els {
-                    self.check_stmt(els, func, ret)?;
-                }
-                Ok(())
+                let cond = self.check_val(cond)?.expr;
+                let then = Box::new(self.check_stmt(*then, func, ret)?);
+                let els = match els {
+                    Some(e) => Some(Box::new(self.check_stmt(*e, func, ret)?)),
+                    None => None,
+                };
+                checked::StmtKind::If { cond, then, els }
             }
             StmtKind::While { cond, body } => {
-                self.check_expr(cond)?;
-                self.loop_depth += 1;
-                self.check_stmt(body, func, ret)?;
-                self.loop_depth -= 1;
-                Ok(())
+                let cond = self.check_val(cond)?.expr;
+                let body = Box::new(self.check_loop_body(*body, func, ret)?);
+                checked::StmtKind::While { cond, body }
             }
             StmtKind::DoWhile { body, cond } => {
                 // Body first (it always runs once), then the controlling
                 // expression, which lives in the enclosing scope.
-                self.loop_depth += 1;
-                self.check_stmt(body, func, ret)?;
-                self.loop_depth -= 1;
-                self.check_expr(cond)?;
-                Ok(())
+                let body = Box::new(self.check_loop_body(*body, func, ret)?);
+                let cond = self.check_val(cond)?.expr;
+                checked::StmtKind::DoWhile { body, cond }
             }
             StmtKind::For { init, cond, step, body } => {
-                // The for clause opens a scope enclosing cond, step, and body
-                // (6.8.5.3); the body's own block still nests inside it.
-                self.in_scope(|this| {
-                    if let Some(init) = init {
-                        this.check_stmt(init, func, ret)?;
-                    }
-                    if let Some(cond) = cond {
-                        this.check_expr(cond)?;
-                    }
-                    if let Some(step) = step {
-                        this.check_maybe_void(step)?;
-                    }
-                    this.loop_depth += 1;
-                    let res = this.check_stmt(body, func, ret);
-                    this.loop_depth -= 1;
-                    res
-                })
+                self.check_for(init, cond, step, *body, func, ret)?
             }
-            StmtKind::Switch { disc, body } => {
-                // The controlling expression must have integer type (6.8.4.2p1);
-                // `case`/`default` inside register against this switch.
-                self.check_expr(disc)?;
-                let ty = disc.ty.as_ref().expect("just annotated");
-                if !ty.is_integer() {
-                    return Err(disc
-                        .span
-                        .clone()
-                        .into_error(anyhow!("switch quantity is not an integer")));
-                }
-                // it undergoes the integer promotions (6.8.4.2p5)
-                let ty = ty.promote();
-                convert(disc, &ty);
-                self.switches
-                    .push(SwitchAcc { ty, values: HashSet::new(), has_default: false });
-                let res = self.check_stmt(body, func, ret);
-                self.switches.pop();
-                res
-            }
+            StmtKind::Switch { disc, body } => self.check_switch(disc, *body, func, ret)?,
             StmtKind::Break => {
                 if self.loop_depth == 0 && self.switches.is_empty() {
-                    return Err(stmt
-                        .span
-                        .clone()
-                        .into_error(anyhow!("`break` is not inside a loop or switch")));
+                    return Err(span.into_error(anyhow!("`break` is not inside a loop or switch")));
                 }
-                Ok(())
+                checked::StmtKind::Break
             }
             StmtKind::Continue => {
                 if self.loop_depth == 0 {
-                    return Err(stmt
-                        .span
-                        .clone()
-                        .into_error(anyhow!("`continue` is not inside a loop")));
+                    return Err(span.into_error(anyhow!("`continue` is not inside a loop")));
                 }
-                Ok(())
+                checked::StmtKind::Continue
             }
             StmtKind::Goto { label } => {
-                let name = label.parsed();
-                let Some(&id) = self.labels.get(name) else {
-                    return Err(stmt
-                        .span
-                        .clone()
-                        .into_error(anyhow!("use of undeclared label `{name}`")));
+                let Some(&id) = self.labels.get(&label) else {
+                    return Err(span.into_error(anyhow!("use of undeclared label `{label}`")));
                 };
-                label.resolve(id);
-                Ok(())
+                checked::StmtKind::Goto(id)
             }
             StmtKind::Label { kind, body } => {
-                self.check_label(kind, &stmt.span)?;
-                if let Some(body) = body {
-                    self.check_stmt(body, func, ret)?;
-                }
-                Ok(())
-            }
-            StmtKind::Return(Some(expr)) if *ret == CType::Void => {
-                // ISO C forbids it outright (6.8.6.4p1); GNU C accepts a
-                // `void` operand
-                self.check_maybe_void(expr)?;
-                let msg = if expr.ty == Some(CType::Void) {
-                    "`return` of a `void` expression is not yet supported (TBD)"
-                } else {
-                    "`return` with a value in a function returning `void`"
+                let kind = self.check_label(kind, &span)?;
+                let body = match body {
+                    Some(b) => Some(Box::new(self.check_stmt(*b, func, ret)?)),
+                    None => None,
                 };
-                Err(expr.span.clone().into_error(anyhow!("{msg}")))
+                checked::StmtKind::Label { kind, body }
             }
-            StmtKind::Return(Some(expr)) => {
-                self.check_expr(expr)?;
-                // the value converts to the return type as if by assignment
-                // (6.8.6.4p3), so the same constraint applies
-                check_assign(ret, expr)?;
-                convert(expr, ret);
-                Ok(())
-            }
-            StmtKind::Return(None) => {
-                // A bare `return;` has no value for a non-`void` function to
-                // hand back — an error since C99 (6.8.6.4p1).
-                if *ret == CType::Void {
-                    Ok(())
-                } else {
-                    Err(stmt.span.clone().into_error(anyhow!(
-                        "`return;` with no value in a function returning `{ret}`"
-                    )))
-                }
-            }
-            StmtKind::Empty => Ok(()),
-        }
+            StmtKind::Return(expr) => self.check_return(expr, ret, &span)?,
+            StmtKind::Empty => checked::StmtKind::Empty,
+        };
+        Ok(checked::Stmt { kind, span })
     }
 
-    /// Check an expression whose value is used — every context except the
-    /// few `check_object` and `check_maybe_void` serve. A `void` expression
-    /// has no value to use (6.3.2.2).
-    fn check_expr(&mut self, expr: &mut Expr) -> Result<()> {
-        self.check_maybe_void(expr)?;
-        if expr.ty == Some(CType::Void) {
-            return Err(expr
+    fn check_loop_body(&mut self, body: Stmt, func: FuncId, ret: &CType) -> Result<checked::Stmt> {
+        self.loop_depth += 1;
+        let res = self.check_stmt(body, func, ret);
+        self.loop_depth -= 1;
+        res
+    }
+
+    fn check_for(
+        &mut self,
+        init: Option<Box<Stmt>>,
+        cond: Option<Expr>,
+        step: Option<Expr>,
+        body: Stmt,
+        func: FuncId,
+        ret: &CType,
+    ) -> Result<checked::StmtKind> {
+        // The for clause opens a scope enclosing cond, step, and body
+        // (6.8.5.3); the body's own block still nests inside it.
+        self.in_scope(|this| {
+            let init = match init {
+                Some(init) => Some(match init.kind {
+                    StmtKind::Decl(decls) => ForInit::Decls(this.declare_locals(func, decls)?),
+                    StmtKind::Expr(expr) => ForInit::Expr(this.check_void(expr)?),
+                    _ => unreachable!("parser builds only decl or expr for `for` init"),
+                }),
+                None => None,
+            };
+            let cond = match cond {
+                Some(c) => Some(this.check_val(c)?.expr),
+                None => None,
+            };
+            let step = match step {
+                Some(s) => Some(this.check_void(s)?),
+                None => None,
+            };
+            let body = Box::new(this.check_loop_body(body, func, ret)?);
+            Ok(checked::StmtKind::For { init, cond, step, body })
+        })
+    }
+
+    fn check_switch(
+        &mut self,
+        disc: Expr,
+        body: Stmt,
+        func: FuncId,
+        ret: &CType,
+    ) -> Result<checked::StmtKind> {
+        // The controlling expression must have integer type (6.8.4.2p1);
+        // `case`/`default` inside register against this switch.
+        let checked = self.check_val(disc)?;
+        let Some(ity) = checked.cty.int() else {
+            return Err(checked
+                .expr
                 .span
-                .clone()
-                .into_error(anyhow!("void value not ignored as it ought to be")));
-        }
-        Ok(())
+                .into_error(anyhow!("switch quantity is not an integer")));
+        };
+        // it undergoes the integer promotions (6.8.4.2p5)
+        let promoted = ity.promote();
+        let disc = convert_val(checked.expr, ScalarTy::Int(promoted));
+        self.switches
+            .push(SwitchAcc { ty: promoted, values: HashSet::new(), has_default: false });
+        let body = self.check_stmt(body, func, ret);
+        self.switches.pop();
+        Ok(checked::StmtKind::Switch { disc, disc_ty: promoted, body: Box::new(body?) })
     }
 
-    /// Check an expression that may be `void` (6.3.2.2): one evaluated only
-    /// for its side effects — an expression statement, a `for` step, either
-    /// comma operand, a cast-to-`void` operand — or a `?:` arm, which can be
-    /// `void` if the other is. An array result decays to a pointer to its
-    /// first element (6.3.2.1p3), as an explicit `Convert`.
-    fn check_maybe_void(&mut self, expr: &mut Expr) -> Result<()> {
-        self.check_object(expr)?;
-        if let Some(ty @ CType::Array(..)) = &expr.ty {
-            let ptr = ty.decay();
-            convert(expr, &ptr);
+    fn check_return(
+        &mut self,
+        expr: Option<Expr>,
+        ret: &CType,
+        span: &Span,
+    ) -> Result<checked::StmtKind> {
+        match (expr, *ret == CType::Void) {
+            (Some(expr), true) => {
+                // ISO C forbids it outright (6.8.6.4p1); GNU C accepts a `void` operand
+                let expr_span = expr.span.clone();
+                let msg = match self.check_maybe_void(expr)? {
+                    CheckedOptVal::Void(_) => {
+                        "`return` of a `void` expression is not yet supported (TBD)"
+                    }
+                    CheckedOptVal::Val(_) => "`return` with a value in a function returning `void`",
+                };
+                Err(expr_span.into_error(anyhow!("{msg}")))
+            }
+            (Some(expr), false) => {
+                let checked = self.check_val(expr)?;
+                // converts to the return type as if by assignment (6.8.6.4p3)
+                Ok(checked::StmtKind::Return(Some(convert_assign(
+                    ret, checked,
+                )?)))
+            }
+            (None, true) => Ok(checked::StmtKind::Return(None)),
+            (None, false) => Err(span.clone().into_error(anyhow!(
+                "`return;` with no value in a function returning `{ret}`"
+            ))),
         }
-        Ok(())
     }
 
-    fn check_ident(&self, name: &mut Name<DeclId>, span: &Span) -> Result<CType> {
-        let ident = name.parsed();
+    // ----- expressions & value categories (D-6 / D-3) ----------------------
+
+    /// Check an expression whose scalar value is used (6.3.2.2).
+    fn check_val(&mut self, expr: Expr) -> Result<CheckedVal> {
+        let span = expr.span.clone();
+        match self.check_maybe_void(expr)? {
+            CheckedOptVal::Val(v) => Ok(v),
+            CheckedOptVal::Void(_) => {
+                Err(span.into_error(anyhow!("void value not ignored as it ought to be")))
+            }
+        }
+    }
+
+    /// Check an expression evaluated strictly for its side effects (6.3.2.2).
+    fn check_void(&mut self, expr: Expr) -> Result<VoidExpr> {
+        match self.check_maybe_void(expr)? {
+            CheckedOptVal::Void(v) => Ok(v),
+            CheckedOptVal::Val(v) => {
+                let span = v.expr.span.clone();
+                Ok(VoidExpr { kind: VoidExprKind::Discard(v.expr), span })
+            }
+        }
+    }
+
+    /// Check an expression that must designate an lvalue (6.3.2.1): the operand
+    /// of `&`, `=`, `op=`, or `++`/`--`. Does not perform lvalue conversion or
+    /// array decay.
+    fn check_place(
+        &mut self,
+        expr: Expr,
+        non_lvalue_msg: &str,
+        outer_span: &Span,
+    ) -> Result<CheckedPlace> {
+        let span = expr.span;
+        match expr.kind {
+            ExprKind::Ident { name } => self.check_ident(&name, span),
+            ExprKind::Deref { expr: inner } => self.check_deref(*inner, span),
+            _ => Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}"))),
+        }
+    }
+
+    fn check_ident(&self, ident: &str, span: Span) -> Result<CheckedPlace> {
         let Some(decl_id) = self.scopes.lookup(ident) else {
-            return Err(span
-                .clone()
-                .into_error(anyhow!("use of undeclared identifier `{ident}`")));
+            return Err(span.into_error(anyhow!("use of undeclared identifier `{ident}`")));
         };
         match &self.info.decls[decl_id].kind {
-            DeclKind::Func(_) => Err(span
-                .clone()
-                .into_error(anyhow!("function designators are not yet supported (TBD)"))),
+            DeclKind::Func(_) => {
+                Err(span.into_error(anyhow!("function designators are not yet supported (TBD)")))
+            }
             DeclKind::Param { ty, .. }
             | DeclKind::ProtoParam { ty }
             | DeclKind::Local { ty, .. } => {
-                let ty = ty.clone();
-                name.resolve(decl_id);
-                Ok(ty)
+                Ok(CheckedPlace { place: Place::Local(decl_id), cty: ty.clone(), span })
             }
         }
     }
 
-    fn check_call(
-        &mut self,
-        callee: &mut Name<FuncId>,
-        args: &mut [Expr],
-        span: &Span,
-    ) -> Result<CType> {
-        let name = callee.parsed();
+    fn check_deref(&mut self, inner: Expr, span: Span) -> Result<CheckedPlace> {
+        // `*a` on an array is `*&a[0]`: the operand has decayed
+        let ptr = self.check_val(inner)?;
+        match ptr.cty {
+            // `*v` of a `void *` is a `void` designator (6.5.3.2p4),
+            // good only to be discarded or have its address taken
+            CType::Ptr(pointee) => {
+                Ok(CheckedPlace { place: Place::Deref(Box::new(ptr.expr)), cty: *pointee, span })
+            }
+            other => Err(span.into_error(anyhow!(
+                "invalid type argument of unary `*` (have `{other}`)"
+            ))),
+        }
+    }
+
+    /// Check an expression that may yield either a scalar value or `void`
+    /// (6.3.2.2). Lvalues undergo explicit lvalue conversion or array decay
+    /// (6.3.2.1p2–p3) in one place here.
+    fn check_maybe_void(&mut self, expr: Expr) -> Result<CheckedOptVal> {
+        let span = expr.span;
+        match expr.kind {
+            ExprKind::IntLit { value, ty } => Ok(CheckedOptVal::Val(CheckedVal::plain(
+                ValExpr {
+                    kind: ValExprKind::IntLit(value as i64),
+                    ty: ScalarTy::Int(ty),
+                    span,
+                },
+                CType::Int(ty),
+            ))),
+            ExprKind::Ident { name } => Ok(rvalue_conversion(self.check_ident(&name, span)?)),
+            ExprKind::Deref { expr: inner } => {
+                Ok(rvalue_conversion(self.check_deref(*inner, span)?))
+            }
+            ExprKind::AddrOf { expr: inner } => {
+                // `&` needs an lvalue (6.5.3.2p1). `&*p` cancels without an
+                // access (p4); an array operand keeps its type.
+                let target =
+                    self.check_place(*inner, "lvalue required as unary `&` operand", &span)?;
+                let cty = CType::Ptr(Box::new(target.cty));
+                let expr = ValExpr {
+                    kind: ValExprKind::AddrOf(target.place),
+                    ty: ScalarTy::Ptr,
+                    span,
+                };
+                Ok(CheckedOptVal::Val(CheckedVal::plain(expr, cty)))
+            }
+            ExprKind::Call { callee, args } => self.check_call(&callee, args, span),
+            ExprKind::Cond { cond, then, els } => self.check_cond(*cond, *then, *els, span),
+            ExprKind::Comma { lhs, rhs } => {
+                // `lhs` is evaluated and discarded; the result is `rhs` (6.5.17)
+                let lhs = Box::new(self.check_void(*lhs)?);
+                match self.check_maybe_void(*rhs)? {
+                    CheckedOptVal::Void(rhs) => Ok(CheckedOptVal::Void(VoidExpr {
+                        kind: VoidExprKind::Comma { lhs, rhs: Box::new(rhs) },
+                        span,
+                    })),
+                    CheckedOptVal::Val(rhs) => {
+                        let ty = rhs.expr.ty;
+                        Ok(CheckedOptVal::Val(CheckedVal::plain(
+                            ValExpr {
+                                kind: ValExprKind::Comma { lhs, rhs: Box::new(rhs.expr) },
+                                ty,
+                                span,
+                            },
+                            rhs.cty,
+                        )))
+                    }
+                }
+            }
+            ExprKind::Assign { lhs, rhs } => {
+                let target =
+                    self.check_place(*lhs, "left operand of `=` is not assignable", &span)?;
+                let rhs = self.check_val(*rhs)?;
+                let ty = check_modifiable(&target)?;
+                let rhs = convert_assign(&target.cty, rhs)?;
+                Ok(CheckedOptVal::Val(CheckedVal::plain(
+                    ValExpr {
+                        kind: ValExprKind::Assign { lhs: target.place, rhs: Box::new(rhs) },
+                        ty,
+                        span,
+                    },
+                    target.cty,
+                )))
+            }
+            ExprKind::CompoundAssign { op, lhs, rhs } => {
+                self.check_compound_assign(op, *lhs, *rhs, span)
+            }
+            ExprKind::IncDec { pre, inc, expr: inner } => {
+                self.check_inc_dec(pre, inc, *inner, span)
+            }
+            ExprKind::Unary { op, expr: inner } => self.check_unary(op, *inner, span),
+            ExprKind::Cast { ty, expr: inner } => self.check_cast(ty, *inner, span),
+            ExprKind::Binary { op, lhs, rhs } => self.check_binary(op, *lhs, *rhs, span),
+        }
+    }
+
+    fn check_call(&mut self, name: &str, args: Vec<Expr>, span: Span) -> Result<CheckedOptVal> {
         let func_id = match self.scopes.lookup(name) {
             Some(decl_id) => match self.info.decls[decl_id].kind {
                 DeclKind::Func(func_id) => func_id,
                 _ => {
-                    return Err(span
-                        .clone()
-                        .into_error(anyhow!("called object `{name}` is not a function")));
+                    return Err(
+                        span.into_error(anyhow!("called object `{name}` is not a function"))
+                    );
                 }
             },
             None => {
-                return Err(span
-                    .clone()
-                    .into_error(anyhow!("call to undeclared function `{name}`")));
+                return Err(span.into_error(anyhow!("call to undeclared function `{name}`")));
             }
         };
-        // Arity: exact for a prototyped function; a variadic tail (once it
-        // exists) only relaxes the upper bound.
         let sig = &self.info.funcs[func_id];
         let (param_tys, varargs, ret) = (sig.ty.params.clone(), sig.ty.varargs, sig.ty.ret.clone());
         if args.len() < param_tys.len() || (!varargs && args.len() > param_tys.len()) {
-            return Err(span.clone().into_error(anyhow!(
+            return Err(span.into_error(anyhow!(
                 "`{name}` takes {} argument(s), but {} given",
                 param_tys.len(),
                 args.len()
             )));
         }
-        callee.resolve(func_id);
-        for (arg, pty) in args.iter_mut().zip(&param_tys) {
-            self.check_expr(arg)?;
-            // each argument converts to its parameter's type as if by
-            // assignment (6.5.2.2p4), so the same constraint applies
-            check_assign(pty, arg)?;
-            convert(arg, pty);
+        let mut checked_args = Vec::with_capacity(args.len());
+        for (arg, pty) in args.into_iter().zip(&param_tys) {
+            let v = self.check_val(arg)?;
+            // each argument converts to its parameter's type as if by assignment (6.5.2.2p4)
+            checked_args.push(convert_assign(pty, v)?);
         }
-        Ok(ret)
+        if ret == CType::Void {
+            Ok(CheckedOptVal::Void(VoidExpr {
+                kind: VoidExprKind::Call { callee: func_id, args: checked_args },
+                span,
+            }))
+        } else {
+            let ty = ScalarTy::from_ctype(&ret).expect("non-void function returns scalar");
+            Ok(CheckedOptVal::Val(CheckedVal::plain(
+                ValExpr {
+                    kind: ValExprKind::Call { callee: func_id, args: checked_args },
+                    ty,
+                    span,
+                },
+                ret,
+            )))
+        }
     }
 
-    /// Compute and store an expression's type, and make each implicit
-    /// conversion of its operands an explicit `Convert` node (design.org:
-    /// everything implicit is explicit before HIR), so later stages read the
-    /// conversions off the tree instead of re-deriving them. An array result
-    /// keeps its type: this entry point is for the operand of `&` and the
-    /// target of an assignment, which designate the array object itself.
-    fn check_object(&mut self, expr: &mut Expr) -> Result<()> {
-        let span = expr.span.clone();
-        let ty = match &mut expr.kind {
-            ExprKind::IntLit { ty, .. } => ty.clone(),
-            // an identifier's type and identity come from its declaration
-            ExprKind::Ident { name } => self.check_ident(name, &span)?,
-            ExprKind::Cond { cond, then, els } => {
-                self.check_expr(cond)?;
-                self.check_maybe_void(then)?;
-                self.check_maybe_void(els)?;
-                let (t, v) = (
-                    then.ty.as_ref().expect("just annotated"),
-                    els.ty.as_ref().expect("just annotated"),
-                );
-                // Two `void` arms make a `void` result (6.5.15p5). Pointer
-                // arms take the one pointer type, with a null pointer
-                // constant absorbed into it, or else `void *` if either arm
-                // is one (p6); arithmetic arms balance under the usual
-                // arithmetic conversions (p5). Both arms convert to the
-                // result.
-                let ty = if *t == CType::Void || *v == CType::Void {
-                    if t != v {
-                        return Err(span.into_error(anyhow!(
-                            "type mismatch in conditional expression (`{t}` vs `{v}`)"
-                        )));
-                    }
-                    CType::Void
-                } else if t.is_pointer() || v.is_pointer() {
-                    if let Some(common) = t.composite(v) {
+    fn check_cond(
+        &mut self,
+        cond: Expr,
+        then: Expr,
+        els: Expr,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        let cond = self.check_val(cond)?.expr;
+        let then = self.check_maybe_void(then)?;
+        let els = self.check_maybe_void(els)?;
+        match (then, els) {
+            (CheckedOptVal::Void(t), CheckedOptVal::Void(e)) => Ok(CheckedOptVal::Void(VoidExpr {
+                kind: VoidExprKind::Cond { cond, then: Box::new(t), els: Box::new(e) },
+                span,
+            })),
+            (CheckedOptVal::Void(_), CheckedOptVal::Val(v)) => Err(span.into_error(anyhow!(
+                "type mismatch in conditional expression (`void` vs `{}`)",
+                v.cty
+            ))),
+            (CheckedOptVal::Val(t), CheckedOptVal::Void(_)) => Err(span.into_error(anyhow!(
+                "type mismatch in conditional expression (`{}` vs `void`)",
+                t.cty
+            ))),
+            (CheckedOptVal::Val(t), CheckedOptVal::Val(v)) => {
+                // Pointer arms take the composite pointer type, a null pointer
+                // constant absorbed into the other, or `void *` (6.5.15p6);
+                // arithmetic arms balance under UAC (p5).
+                let cty = if t.cty.is_pointer() || v.cty.is_pointer() {
+                    if let Some(common) = t.cty.composite(&v.cty) {
                         common
-                    } else if t.is_pointer() && is_npc(els) {
-                        t.clone()
-                    } else if v.is_pointer() && is_npc(then) {
-                        v.clone()
-                    } else if t.is_pointer() && v.is_pointer() && (is_void_ptr(t) || is_void_ptr(v))
+                    } else if t.cty.is_pointer() && v.is_npc() {
+                        t.cty.clone()
+                    } else if v.cty.is_pointer() && t.is_npc() {
+                        v.cty.clone()
+                    } else if t.cty.is_pointer()
+                        && v.cty.is_pointer()
+                        && (is_void_ptr(&t.cty) || is_void_ptr(&v.cty))
                     {
                         CType::Ptr(Box::new(CType::Void))
                     } else {
                         return Err(span.into_error(anyhow!(
-                            "type mismatch in conditional expression (`{t}` vs `{v}`)"
+                            "type mismatch in conditional expression (`{}` vs `{}`)",
+                            t.cty,
+                            v.cty
                         )));
                     }
                 } else {
-                    CType::usual_arith(t, v)
+                    let (lt, rt) = (
+                        t.cty.int().expect("non-pointer value is integer"),
+                        v.cty.int().expect("non-pointer value is integer"),
+                    );
+                    CType::Int(IntTy::usual_arith(lt, rt))
                 };
-                convert(then, &ty);
-                convert(els, &ty);
-                ty
+                let ty = ScalarTy::from_ctype(&cty).expect("conditional result is scalar");
+                let then = Box::new(convert_val(t.expr, ty));
+                let els = Box::new(convert_val(v.expr, ty));
+                Ok(CheckedOptVal::Val(CheckedVal::plain(
+                    ValExpr {
+                        kind: ValExprKind::Cond { cond: Box::new(cond), then, els },
+                        ty,
+                        span,
+                    },
+                    cty,
+                )))
             }
-            ExprKind::Call { callee, args } => self.check_call(callee, args, &span)?,
-            ExprKind::Assign { lhs, rhs } => {
-                // the modifiable-lvalue check (6.5.16)
-                if !is_lvalue(&lhs.kind) {
-                    return Err(span.into_error(anyhow!("left operand of `=` is not assignable")));
-                }
-                self.check_object(lhs)?;
-                self.check_expr(rhs)?;
-                check_modifiable(lhs)?;
-                // the assignment's type is the lhs's; the rhs must convert to
-                // it as 6.5.16.1p1 permits
-                let lt = lhs.ty.clone().expect("just annotated");
-                check_assign(&lt, rhs)?;
-                convert(rhs, &lt);
-                lt
-            }
-            ExprKind::CompoundAssign { op, lhs, rhs, comp_ty } => {
-                // The same modifiable-lvalue rule as `=` (6.5.16.2). A pointer
-                // lhs is valid only under `+=`/`-=` with an integer rhs
-                // (stepping by element); a pointer rhs never converts into an
-                // arithmetic lhs.
-                if !is_lvalue(&lhs.kind) {
-                    return Err(span.into_error(anyhow!(
-                        "left operand of compound assignment is not assignable"
-                    )));
-                }
-                self.check_object(lhs)?;
-                self.check_expr(rhs)?;
-                check_modifiable(lhs)?;
-                let (l, r) = (
-                    lhs.ty.clone().expect("just annotated"),
-                    rhs.ty.clone().expect("just annotated"),
-                );
-                let ok = if l.is_pointer() {
-                    matches!(op, BinOp::Add | BinOp::Sub) && r.is_integer()
-                } else {
-                    !r.is_pointer()
-                };
-                if !ok {
-                    return Err(
-                        span.into_error(anyhow!("invalid operands to `{op}=` (`{l}` and `{r}`)"))
-                    );
-                }
-                check_steppable(&l, &span)?;
-                // `lhs op= rhs` computes as `lhs op rhs` would, so its operands
-                // convert as that operator's do (see `Binary`); a pointer
-                // steps by an unconverted index
-                *comp_ty = Some(if l.is_pointer() {
-                    l.clone()
-                } else if matches!(op, BinOp::Shl | BinOp::Shr) {
-                    convert(rhs, &r.promote());
-                    l.promote()
-                } else {
-                    let common = CType::usual_arith(&l, &r);
-                    convert(rhs, &common);
-                    common
-                });
-                l
-            }
-            ExprKind::IncDec { expr: inner, comp_ty, .. } => {
-                // `++`/`--` need a modifiable lvalue (6.5.2.4/6.5.3.1); a
-                // pointer operand steps by one element (6.5.6). The result is
-                // the operand's type, whether prefix (new value) or postfix
-                // (old); an integer computes `x + 1` in the common type of
-                // its type and `int`.
-                if !is_lvalue(&inner.kind) {
-                    return Err(
-                        span.into_error(anyhow!("operand of `++`/`--` is not a modifiable lvalue"))
-                    );
-                }
-                self.check_object(inner)?;
-                check_modifiable(inner)?;
-                let ty = inner.ty.clone().expect("just annotated");
-                check_steppable(&ty, &span)?;
-                *comp_ty = Some(if ty.is_pointer() {
-                    ty.clone()
-                } else {
-                    CType::usual_arith(&ty, &CType::INT)
-                });
-                ty
-            }
-            ExprKind::Comma { lhs, rhs } => {
-                // `lhs` is evaluated and discarded; the result is `rhs`
-                // (6.5.17), which may be `void` itself
-                self.check_maybe_void(lhs)?;
-                self.check_maybe_void(rhs)?;
-                rhs.ty.clone().expect("just annotated")
-            }
-            ExprKind::Unary { op, expr: inner } => {
-                self.check_expr(inner)?;
-                match op {
-                    // `-x`/`~x` need an arithmetic operand and yield its
-                    // promoted type (6.5.3.3); `!` accepts any scalar (a
-                    // pointer tests against null) and yields a 0/1 `int`
-                    UnOp::Neg | UnOp::BitNot => {
-                        let t = inner.ty.as_ref().expect("just annotated");
-                        if !t.is_integer() {
-                            return Err(span.into_error(anyhow!(
-                                "wrong type argument (`{t}`) to unary `-`/`~`"
-                            )));
-                        }
-                        let t = t.promote();
-                        convert(inner, &t);
-                        t
-                    }
-                    UnOp::Not => CType::INT,
-                }
-            }
-            ExprKind::AddrOf { expr: inner } => {
-                // `&` needs an lvalue (6.5.3.2p1). `&*p` is fine — the `&`/`*`
-                // pair cancels without an access (p4). An array operand does
-                // not decay: `&a` points to the whole array.
-                if !is_lvalue(&inner.kind) {
-                    return Err(span.into_error(anyhow!("lvalue required as unary `&` operand")));
-                }
-                self.check_object(inner)?;
-                CType::Ptr(Box::new(inner.ty.clone().expect("just annotated")))
-            }
-            ExprKind::Deref { expr: inner } => {
-                // `*a` on an array is `*&a[0]`: the operand has decayed
-                self.check_expr(inner)?;
-                match inner.ty.as_ref().expect("just annotated") {
-                    // `*v` of a `void *` is a `void` expression (6.5.3.2p4),
-                    // good only to be discarded or have its address taken
-                    CType::Ptr(pointee) => (**pointee).clone(),
-                    other => {
-                        return Err(span.into_error(anyhow!(
-                            "invalid type argument of unary `*` (have `{other}`)"
-                        )));
-                    }
-                }
-            }
-            ExprKind::Cast { ty, derived, expr: inner } => {
-                (*ty, _) = self.resolve(ty.clone(), derived)?;
-                if matches!(ty, CType::Func(_)) {
-                    return Err(span.into_error(anyhow!("cast specifies function type")));
-                }
-                check_function_pointer(ty, &span)?;
-                // a cast to `void` discards its operand's value, if any
-                // (6.3.2.2)
-                if *ty == CType::Void {
-                    self.check_maybe_void(inner)?;
-                    expr.ty = Some(CType::Void);
-                    return Ok(());
-                }
-                self.check_expr(inner)?;
-                // 6.5.4 allows `void` or scalar targets from a scalar operand
-                // (every operand is, after decay). Between integers and
-                // pointers, in either direction or pointer to pointer, the
-                // canonical 64-bit form already is the converted value
-                // (6.3.2.3p5/p6, as GCC maps them); a narrower integer
-                // target keeps the pointer's low bits.
-                if let CType::Array(..) = ty {
-                    return Err(span.into_error(anyhow!("cast specifies array type `{ty}`")));
-                }
-                if !supported_scalar(ty) {
-                    return Err(
-                        span.into_error(anyhow!("cast to `{ty}` is not yet supported (TBD)"))
-                    );
-                }
-                ty.clone()
-            }
-            ExprKind::Convert { .. } => {
-                unreachable!("sema inserts conversions only into checked expressions")
-            }
-            ExprKind::Binary { op, lhs, rhs } => {
-                self.check_expr(lhs)?;
-                self.check_expr(rhs)?;
-                let (l, r) = (
-                    lhs.ty.clone().expect("just annotated"),
-                    rhs.ty.clone().expect("just annotated"),
-                );
-                // Pointer operands: same-typed comparisons (equality also
-                // against a null pointer constant or a `void *`, 6.5.9p2, the
-                // other operand converting to that type, p5), the
-                // truth-testing `&&`/`||`, and the additive operators (6.5.6)
-                // — pointer plus/minus integer yields the pointer's type, and
-                // the difference of two same-typed pointers is `ptrdiff_t`
-                // (`long` on this target). Everything else is invalid. The
-                // index of `p ± n` is not converted: it scales by the element
-                // size as it is.
-                if l.is_pointer() || r.is_pointer() {
-                    let ptr = if l.is_pointer() { l.clone() } else { r.clone() };
-                    let rty = match op {
-                        BinOp::LogAnd | BinOp::LogOr => CType::INT,
-                        BinOp::Eq | BinOp::Ne if l.compatible(&r) => CType::INT,
-                        BinOp::Eq | BinOp::Ne if r.is_pointer() && is_npc(lhs) => {
-                            convert(lhs, &r);
-                            CType::INT
-                        }
-                        BinOp::Eq | BinOp::Ne if l.is_pointer() && is_npc(rhs) => {
-                            convert(rhs, &l);
-                            CType::INT
-                        }
-                        BinOp::Eq | BinOp::Ne if is_void_ptr(&l) && r.is_pointer() => {
-                            convert(rhs, &l);
-                            CType::INT
-                        }
-                        BinOp::Eq | BinOp::Ne if l.is_pointer() && is_void_ptr(&r) => {
-                            convert(lhs, &r);
-                            CType::INT
-                        }
-                        BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge if l.compatible(&r) => {
-                            CType::INT
-                        }
-                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
-                            return Err(span.into_error(anyhow!(
-                                "comparison of incompatible types `{l}` and `{r}`"
-                            )));
-                        }
-                        BinOp::Add if l.is_pointer() && r.is_integer() => l.clone(),
-                        BinOp::Add if l.is_integer() && r.is_pointer() => r.clone(),
-                        BinOp::Sub if l.is_pointer() && r.is_integer() => l.clone(),
-                        BinOp::Sub if l.is_pointer() && l.compatible(&r) => CType::Int(PTRDIFF),
-                        _ => {
-                            return Err(span.into_error(anyhow!(
-                                "invalid operands to binary `{op}` (`{l}` and `{r}`)"
-                            )));
-                        }
-                    };
-                    if matches!(op, BinOp::Add | BinOp::Sub) {
-                        check_steppable(&ptr, &span)?;
-                        if r.is_pointer() {
-                            check_steppable(&r, &span)?;
-                        }
-                    }
-                    expr.ty = Some(rty);
-                    return Ok(());
-                }
-                match op {
-                    // arithmetic and bitwise operators: both operands convert
-                    // to the usual arithmetic conversions' common type, which
-                    // is also the result (6.3.1.8)
-                    BinOp::Add
-                    | BinOp::Sub
-                    | BinOp::Mul
-                    | BinOp::Div
-                    | BinOp::Rem
-                    | BinOp::BitAnd
-                    | BinOp::BitOr
-                    | BinOp::BitXor => {
-                        let common = CType::usual_arith(&l, &r);
-                        convert(lhs, &common);
-                        convert(rhs, &common);
-                        common
-                    }
-                    // shifts take each operand's *own* promotion; the result is
-                    // the promoted left operand (6.5.7p3) — no UAC balancing
-                    BinOp::Shl | BinOp::Shr => {
-                        convert(lhs, &l.promote());
-                        convert(rhs, &r.promote());
-                        l.promote()
-                    }
-                    // relational / equality operators compare in the common
-                    // type and yield a 0/1 `int`
-                    BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::Eq | BinOp::Ne => {
-                        let common = CType::usual_arith(&l, &r);
-                        convert(lhs, &common);
-                        convert(rhs, &common);
-                        CType::INT
-                    }
-                    // short-circuit operators test each operand against zero
-                    // without converting it, and yield a 0/1 `int` (6.5.13/14)
-                    BinOp::LogAnd | BinOp::LogOr => CType::INT,
-                }
+        }
+    }
+
+    fn check_compound_assign(
+        &mut self,
+        op: BinOp,
+        lhs: Expr,
+        rhs: Expr,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        let target = self.check_place(
+            lhs,
+            "left operand of compound assignment is not assignable",
+            &span,
+        )?;
+        let rhs = self.check_val(rhs)?;
+        let place_ty = check_modifiable(&target)?;
+        let ok = if target.cty.is_pointer() {
+            matches!(op, BinOp::Add | BinOp::Sub) && rhs.cty.is_integer()
+        } else {
+            !rhs.cty.is_pointer()
+        };
+        if !ok {
+            return Err(span.into_error(anyhow!(
+                "invalid operands to `{op}=` (`{}` and `{}`)",
+                target.cty,
+                rhs.cty
+            )));
+        }
+        let update_op = if target.cty.is_pointer() {
+            let elem_size = resolve_ptr_step(&target.cty, &span)?;
+            let dir = if op == BinOp::Add {
+                PtrStepDir::Add
+            } else {
+                PtrStepDir::Sub
+            };
+            UpdateOp::PtrStep { dir, elem_size, index: Box::new(rhs.expr) }
+        } else {
+            let l_ity = target.cty.int().expect("non-pointer scalar is integer");
+            let r_ity = rhs.cty.int().expect("non-pointer scalar is integer");
+            let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, l_ity, r_ity);
+            let rhs_expr = convert_val(rhs.expr, ScalarTy::Int(rhs_ty));
+            UpdateOp::Int {
+                op: ibin,
+                comp_ty,
+                to_comp: place_ty.conversion(ScalarTy::Int(comp_ty)),
+                to_place: ScalarTy::Int(comp_ty).conversion(place_ty),
+                rhs: Box::new(rhs_expr),
             }
         };
-        expr.ty = Some(ty);
-        Ok(())
+        Ok(CheckedOptVal::Val(CheckedVal::plain(
+            ValExpr {
+                kind: ValExprKind::Update { lhs: target.place, op: update_op, yield_old: false },
+                ty: place_ty,
+                span,
+            },
+            target.cty,
+        )))
     }
+
+    fn check_inc_dec(
+        &mut self,
+        pre: bool,
+        inc: bool,
+        inner: Expr,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        let target = self.check_place(
+            inner,
+            "operand of `++`/`--` is not a modifiable lvalue",
+            &span,
+        )?;
+        let place_ty = check_modifiable(&target)?;
+        let bin_op = if inc { BinOp::Add } else { BinOp::Sub };
+        let update_op = if target.cty.is_pointer() {
+            let elem_size = resolve_ptr_step(&target.cty, &span)?;
+            let dir = if inc {
+                PtrStepDir::Add
+            } else {
+                PtrStepDir::Sub
+            };
+            let one = ValExpr {
+                kind: ValExprKind::IntLit(1),
+                ty: ScalarTy::Int(IntTy::Int),
+                span: span.clone(),
+            };
+            UpdateOp::PtrStep { dir, elem_size, index: Box::new(one) }
+        } else {
+            let l_ity = target.cty.int().expect("non-pointer scalar is integer");
+            let (ibin, comp_ty, _) = resolve_int_op(bin_op, l_ity, IntTy::Int);
+            let one = ValExpr {
+                kind: ValExprKind::IntLit(1),
+                ty: ScalarTy::Int(comp_ty),
+                span: span.clone(),
+            };
+            UpdateOp::Int {
+                op: ibin,
+                comp_ty,
+                to_comp: place_ty.conversion(ScalarTy::Int(comp_ty)),
+                to_place: ScalarTy::Int(comp_ty).conversion(place_ty),
+                rhs: Box::new(one),
+            }
+        };
+        Ok(CheckedOptVal::Val(CheckedVal::plain(
+            ValExpr {
+                kind: ValExprKind::Update { lhs: target.place, op: update_op, yield_old: !pre },
+                ty: place_ty,
+                span,
+            },
+            target.cty,
+        )))
+    }
+
+    fn check_unary(&mut self, op: UnOp, inner: Expr, span: Span) -> Result<CheckedOptVal> {
+        let operand = self.check_val(inner)?;
+        match op {
+            // `-x`/`~x` need an integer operand and yield its promoted type (6.5.3.3)
+            UnOp::Neg | UnOp::BitNot => {
+                let Some(ity) = operand.cty.int() else {
+                    return Err(span.into_error(anyhow!(
+                        "wrong type argument (`{}`) to unary `-`/`~`",
+                        operand.cty
+                    )));
+                };
+                let promoted = ity.promote();
+                let expr = convert_val(operand.expr, ScalarTy::Int(promoted));
+                let un_op = match op {
+                    UnOp::Neg => IntUnOp::Neg,
+                    UnOp::BitNot => IntUnOp::BitNot,
+                    UnOp::Not => unreachable!(),
+                };
+                Ok(CheckedOptVal::Val(CheckedVal::plain(
+                    ValExpr {
+                        kind: ValExprKind::IntUn { op: un_op, ty: promoted, expr: Box::new(expr) },
+                        ty: ScalarTy::Int(promoted),
+                        span,
+                    },
+                    CType::Int(promoted),
+                )))
+            }
+            // `!` accepts any scalar (a pointer tests against null) and yields a 0/1 `int`
+            UnOp::Not => Ok(CheckedOptVal::Val(CheckedVal::plain(
+                ValExpr {
+                    kind: ValExprKind::LogNot(Box::new(operand.expr)),
+                    ty: ScalarTy::Int(IntTy::Int),
+                    span,
+                },
+                CType::INT,
+            ))),
+        }
+    }
+
+    fn check_cast(&mut self, parsed: ParsedType, inner: Expr, span: Span) -> Result<CheckedOptVal> {
+        let (ty, _) = self.resolve_type(parsed)?;
+        if matches!(ty, CType::Func(_)) {
+            return Err(span.into_error(anyhow!("cast specifies function type")));
+        }
+        check_function_pointer(&ty, &span)?;
+        // a cast to `void` discards its operand's value, if any (6.3.2.2)
+        if ty == CType::Void {
+            let inner = self.check_void(inner)?;
+            return Ok(CheckedOptVal::Void(VoidExpr {
+                kind: VoidExprKind::Cast(Box::new(inner)),
+                span,
+            }));
+        }
+        let operand = self.check_val(inner)?;
+        if let CType::Array(..) = ty {
+            return Err(span.into_error(anyhow!("cast specifies array type `{ty}`")));
+        }
+        if !supported_scalar(&ty) {
+            return Err(span.into_error(anyhow!("cast to `{ty}` is not yet supported (TBD)")));
+        }
+        let is_void_ptr_npc = is_void_ptr(&ty)
+            && operand.cty.is_integer()
+            && matches!(const_eval_int(&operand.expr), Ok(Some(0)));
+        let target = ScalarTy::from_ctype(&ty).expect("supported_scalar is scalar");
+        let conv = operand.expr.ty.conversion(target);
+        let expr = ValExpr {
+            kind: ValExprKind::Convert { expr: Box::new(operand.expr), conv },
+            ty: target,
+            span,
+        };
+        Ok(CheckedOptVal::Val(CheckedVal {
+            expr,
+            cty: ty,
+            is_void_ptr_npc,
+        }))
+    }
+
+    fn check_binary(
+        &mut self,
+        op: BinOp,
+        lhs: Expr,
+        rhs: Expr,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        let l = self.check_val(lhs)?;
+        let r = self.check_val(rhs)?;
+
+        if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
+            let logic = if op == BinOp::LogAnd {
+                LogicOp::And
+            } else {
+                LogicOp::Or
+            };
+            return Ok(CheckedOptVal::Val(CheckedVal::plain(
+                ValExpr {
+                    kind: ValExprKind::Logic {
+                        op: logic,
+                        lhs: Box::new(l.expr),
+                        rhs: Box::new(r.expr),
+                    },
+                    ty: ScalarTy::Int(IntTy::Int),
+                    span,
+                },
+                CType::INT,
+            )));
+        }
+
+        if l.cty.is_pointer() || r.cty.is_pointer() {
+            return self.check_ptr_binary(op, l, r, span);
+        }
+
+        let (l_ity, r_ity) = (
+            l.cty.int().expect("non-pointer value is integer"),
+            r.cty.int().expect("non-pointer value is integer"),
+        );
+
+        if is_comparison(op) {
+            let common = IntTy::usual_arith(l_ity, r_ity);
+            let operand_ty = ScalarTy::Int(common);
+            let pred = resolve_cmp_pred(op, common.is_signed());
+            let lhs = Box::new(convert_val(l.expr, operand_ty));
+            let rhs = Box::new(convert_val(r.expr, operand_ty));
+            return Ok(CheckedOptVal::Val(CheckedVal::plain(
+                ValExpr {
+                    kind: ValExprKind::Cmp { pred, operand_ty, lhs, rhs },
+                    ty: ScalarTy::Int(IntTy::Int),
+                    span,
+                },
+                CType::INT,
+            )));
+        }
+
+        let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, l_ity, r_ity);
+        let lhs = Box::new(convert_val(l.expr, ScalarTy::Int(comp_ty)));
+        let rhs = Box::new(convert_val(r.expr, ScalarTy::Int(rhs_ty)));
+        Ok(CheckedOptVal::Val(CheckedVal::plain(
+            ValExpr {
+                kind: ValExprKind::IntBin { op: ibin, ty: comp_ty, lhs, rhs },
+                ty: ScalarTy::Int(comp_ty),
+                span,
+            },
+            CType::Int(comp_ty),
+        )))
+    }
+
+    fn check_ptr_binary(
+        &mut self,
+        op: BinOp,
+        l: CheckedVal,
+        r: CheckedVal,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        if is_comparison(op) {
+            let (lhs, rhs) = match op {
+                BinOp::Eq | BinOp::Ne if l.cty.compatible(&r.cty) => (l.expr, r.expr),
+                BinOp::Eq | BinOp::Ne if r.cty.is_pointer() && l.is_npc() => {
+                    (convert_val(l.expr, ScalarTy::Ptr), r.expr)
+                }
+                BinOp::Eq | BinOp::Ne if l.cty.is_pointer() && r.is_npc() => {
+                    (l.expr, convert_val(r.expr, ScalarTy::Ptr))
+                }
+                BinOp::Eq | BinOp::Ne
+                    if l.cty.is_pointer()
+                        && r.cty.is_pointer()
+                        && (is_void_ptr(&l.cty) || is_void_ptr(&r.cty)) =>
+                {
+                    (l.expr, r.expr)
+                }
+                BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge if l.cty.compatible(&r.cty) => {
+                    (l.expr, r.expr)
+                }
+                _ => {
+                    return Err(span.into_error(anyhow!(
+                        "comparison of incompatible types `{}` and `{}`",
+                        l.cty,
+                        r.cty
+                    )));
+                }
+            };
+            // Pointers compare as unsigned addresses (6.5.8, 6.5.9).
+            let pred = resolve_cmp_pred(op, false);
+            return Ok(CheckedOptVal::Val(CheckedVal::plain(
+                ValExpr {
+                    kind: ValExprKind::Cmp {
+                        pred,
+                        operand_ty: ScalarTy::Ptr,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    ty: ScalarTy::Int(IntTy::Int),
+                    span,
+                },
+                CType::INT,
+            )));
+        }
+
+        match op {
+            BinOp::Add if l.cty.is_pointer() && r.cty.is_integer() => {
+                let elem_size = resolve_ptr_step(&l.cty, &span)?;
+                Ok(CheckedOptVal::Val(CheckedVal::plain(
+                    ValExpr {
+                        kind: ValExprKind::PtrStep {
+                            ptr: Box::new(l.expr),
+                            index: Box::new(r.expr),
+                            dir: PtrStepDir::Add,
+                            elem_size,
+                            index_first: false,
+                        },
+                        ty: ScalarTy::Ptr,
+                        span,
+                    },
+                    l.cty,
+                )))
+            }
+            BinOp::Add if l.cty.is_integer() && r.cty.is_pointer() => {
+                let elem_size = resolve_ptr_step(&r.cty, &span)?;
+                Ok(CheckedOptVal::Val(CheckedVal::plain(
+                    ValExpr {
+                        kind: ValExprKind::PtrStep {
+                            ptr: Box::new(r.expr),
+                            index: Box::new(l.expr),
+                            dir: PtrStepDir::Add,
+                            elem_size,
+                            index_first: true,
+                        },
+                        ty: ScalarTy::Ptr,
+                        span,
+                    },
+                    r.cty,
+                )))
+            }
+            BinOp::Sub if l.cty.is_pointer() && r.cty.is_integer() => {
+                let elem_size = resolve_ptr_step(&l.cty, &span)?;
+                Ok(CheckedOptVal::Val(CheckedVal::plain(
+                    ValExpr {
+                        kind: ValExprKind::PtrStep {
+                            ptr: Box::new(l.expr),
+                            index: Box::new(r.expr),
+                            dir: PtrStepDir::Sub,
+                            elem_size,
+                            index_first: false,
+                        },
+                        ty: ScalarTy::Ptr,
+                        span,
+                    },
+                    l.cty,
+                )))
+            }
+            BinOp::Sub if l.cty.is_pointer() && l.cty.compatible(&r.cty) => {
+                // Both sides must point to complete types even when compatible
+                // (e.g. `int (*)[3]` minus `int (*)[]`).
+                let elem_size = resolve_ptr_step(&l.cty, &span)?;
+                resolve_ptr_step(&r.cty, &span)?;
+                Ok(CheckedOptVal::Val(CheckedVal::plain(
+                    ValExpr {
+                        kind: ValExprKind::PtrDiff {
+                            lhs: Box::new(l.expr),
+                            rhs: Box::new(r.expr),
+                            elem_size,
+                        },
+                        ty: ScalarTy::Int(PTRDIFF),
+                        span,
+                    },
+                    CType::Int(PTRDIFF),
+                )))
+            }
+            _ => Err(span.into_error(anyhow!(
+                "invalid operands to binary `{op}` (`{}` and `{}`)",
+                l.cty,
+                r.cty
+            ))),
+        }
+    }
+}
+
+// ----- semantic rules: single authoritative owners -------------------------
+
+/// Explicit value-category conversion of an lvalue (N3220 6.3.2.1):
+/// scalar lvalues undergo lvalue conversion (`Load`), arrays decay to a
+/// pointer to their first element (`ArrayDecay`), and `*v` of a `void *`
+/// evaluates only the pointer (`Discard`).
+fn rvalue_conversion(target: CheckedPlace) -> CheckedOptVal {
+    let span = target.span;
+    match target.cty {
+        CType::Void => {
+            let Place::Deref(ptr) = target.place else {
+                unreachable!("only dereference of `void *` designates `void`");
+            };
+            CheckedOptVal::Void(VoidExpr { kind: VoidExprKind::Discard(*ptr), span })
+        }
+        CType::Array(elem, _) => CheckedOptVal::Val(CheckedVal::plain(
+            ValExpr {
+                kind: ValExprKind::ArrayDecay(target.place),
+                ty: ScalarTy::Ptr,
+                span,
+            },
+            CType::Ptr(elem),
+        )),
+        cty => {
+            let ty = ScalarTy::from_ctype(&cty).expect("object lvalue is scalar");
+            CheckedOptVal::Val(CheckedVal::plain(
+                ValExpr { kind: ValExprKind::Load(target.place), ty, span },
+                cty,
+            ))
+        }
+    }
+}
+
+/// Convert a checked scalar expression to `to`, inserting an explicit
+/// `Convert` node whenever its scalar type changes.
+fn convert_val(expr: ValExpr, to: ScalarTy) -> ValExpr {
+    if expr.ty == to {
+        return expr;
+    }
+    let span = expr.span.clone();
+    let conv = expr.ty.conversion(to);
+    ValExpr {
+        kind: ValExprKind::Convert { expr: Box::new(expr), conv },
+        ty: to,
+        span,
+    }
+}
+
+/// The simple-assignment constraint and conversion (6.5.16.1p1), shared by
+/// `=`, initializers, `return`, and call arguments. Erroring (not warning) on
+/// pointer mismatches matches GCC 14+, where C23 hardened these.
+fn convert_assign(dst: &CType, src: CheckedVal) -> Result<ValExpr> {
+    let ok = match (dst, &src.cty) {
+        (CType::Ptr(_), CType::Ptr(_)) => {
+            dst.compatible(&src.cty) || is_void_ptr(dst) || is_void_ptr(&src.cty)
+        }
+        // a null pointer constant converts to any pointer type (6.3.2.3p3)
+        (CType::Ptr(_), _) => src.is_npc(),
+        // a pointer assigns to `bool` (the `!= 0` test) but no other integer
+        (&CType::BOOL, CType::Ptr(_)) => true,
+        (_, CType::Ptr(_)) => false,
+        _ => true,
+    };
+    if !ok {
+        return Err(src.expr.span.into_error(anyhow!(
+            "incompatible types assigning `{}` to `{dst}`",
+            src.cty
+        )));
+    }
+    let target = ScalarTy::from_ctype(dst).expect("assignment target is scalar");
+    Ok(convert_val(src.expr, target))
+}
+
+/// Resolve an integer arithmetic, bitwise, or shift operator once for both
+/// binary expressions and compound/inc-dec updates (6.3.1.8, 6.5.7p3).
+/// Returns `(resolved_op, computation_ty, rhs_target_ty)`.
+fn resolve_int_op(op: BinOp, l: IntTy, r: IntTy) -> (IBinOp, IntTy, IntTy) {
+    let (comp_ty, rhs_ty) = match op {
+        BinOp::Shl | BinOp::Shr => (l.promote(), r.promote()),
+        _ => {
+            let common = IntTy::usual_arith(l, r);
+            (common, common)
+        }
+    };
+    let signed = comp_ty.is_signed();
+    let ibin = match op {
+        BinOp::Add => IBinOp::Add,
+        BinOp::Sub => IBinOp::Sub,
+        BinOp::Mul => IBinOp::Mul,
+        BinOp::Div if signed => IBinOp::SDiv,
+        BinOp::Div => IBinOp::UDiv,
+        BinOp::Rem if signed => IBinOp::SRem,
+        BinOp::Rem => IBinOp::URem,
+        BinOp::BitAnd => IBinOp::And,
+        BinOp::BitOr => IBinOp::Or,
+        BinOp::BitXor => IBinOp::Xor,
+        BinOp::Shl => IBinOp::Shl,
+        BinOp::Shr if signed => IBinOp::AShr,
+        BinOp::Shr => IBinOp::LShr,
+        _ => unreachable!("non-arithmetic op `{op}` passed to resolve_int_op"),
+    };
+    (ibin, comp_ty, rhs_ty)
+}
+
+fn is_comparison(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::Eq | BinOp::Ne
+    )
+}
+
+fn resolve_cmp_pred(op: BinOp, signed: bool) -> IPred {
+    match op {
+        BinOp::Lt if signed => IPred::SLt,
+        BinOp::Lt => IPred::ULt,
+        BinOp::Gt if signed => IPred::SGt,
+        BinOp::Gt => IPred::UGt,
+        BinOp::Le if signed => IPred::SLe,
+        BinOp::Le => IPred::ULe,
+        BinOp::Ge if signed => IPred::SGe,
+        BinOp::Ge => IPred::UGe,
+        BinOp::Eq => IPred::Eq,
+        BinOp::Ne => IPred::Ne,
+        _ => unreachable!("non-comparison op `{op}` passed to resolve_cmp_pred"),
+    }
+}
+
+/// Check that a pointer points to a complete object type (6.5.6p2) and return
+/// its element stride in bytes. Shared by `+`, `-`, `+=`, `-=`, `++`, `--`.
+fn resolve_ptr_step(ty: &CType, span: &Span) -> Result<i64> {
+    if is_void_ptr(ty) {
+        return Err(span
+            .clone()
+            .into_error(anyhow!("arithmetic on `void *` is not yet supported (TBD)")));
+    }
+    let Some(layout) = ty.pointee().and_then(CType::layout) else {
+        return Err(span
+            .clone()
+            .into_error(anyhow!("arithmetic on pointer to incomplete type")));
+    };
+    Ok(layout.size as i64)
 }
 
 // Function types are represented for declarator constraints and compatibility;
@@ -1197,7 +1537,7 @@ fn check_function_pointer(ty: &CType, span: &Span) -> Result<()> {
 }
 
 /// Is this scalar type in the currently-modelled subset? The full integer
-/// family (`bool`..`long`, both signednesses) and pointers to `void` or to
+/// family (`bool`..`long long`, both signednesses) and pointers to `void` or
 /// any supported object; floats are the next widening.
 fn supported_scalar(ty: &CType) -> bool {
     match ty {
@@ -1212,23 +1552,6 @@ fn is_void_ptr(ty: &CType) -> bool {
     matches!(ty, CType::Ptr(inner) if **inner == CType::Void)
 }
 
-/// Pointer arithmetic steps by the pointee's size, so it needs a complete
-/// object type (6.5.6p2); `void` has no size. GNU C's byte-stepping `void *`
-/// arithmetic is an extension still to come.
-fn check_steppable(ty: &CType, span: &Span) -> Result<()> {
-    if is_void_ptr(ty) {
-        return Err(span
-            .clone()
-            .into_error(anyhow!("arithmetic on `void *` is not yet supported (TBD)")));
-    }
-    if ty.pointee().is_some_and(|p| p.layout().is_none()) {
-        return Err(span
-            .clone()
-            .into_error(anyhow!("arithmetic on pointer to incomplete type")));
-    }
-    Ok(())
-}
-
 /// A supported scalar, or an array (of any rank) of one.
 fn supported_object(ty: &CType) -> bool {
     match ty {
@@ -1240,8 +1563,8 @@ fn supported_object(ty: &CType) -> bool {
 /// An lvalue of array type is not *modifiable* (6.3.2.1p1), so it can't be
 /// assigned, compound-assigned, or stepped; `*v` of a `void *` designates no
 /// object at all.
-fn check_modifiable(lv: &Expr) -> Result<()> {
-    match lv.ty.as_ref().expect("operand annotated before use") {
+fn check_modifiable(lv: &CheckedPlace) -> Result<ScalarTy> {
+    match &lv.cty {
         ty @ CType::Array(..) => Err(lv
             .span
             .clone()
@@ -1250,87 +1573,16 @@ fn check_modifiable(lv: &Expr) -> Result<()> {
             .span
             .clone()
             .into_error(anyhow!("invalid use of void expression"))),
-        _ => Ok(()),
+        other => Ok(ScalarTy::from_ctype(other).expect("modifiable lvalue is scalar")),
     }
 }
 
-/// The lvalues of the current subset (6.5.1): a named object or a
-/// dereference. Parenthesised forms already collapsed in the parser.
-fn is_lvalue(kind: &ExprKind) -> bool {
-    matches!(kind, ExprKind::Ident { .. } | ExprKind::Deref { .. })
-}
+// ----- constant evaluation over checked operations (D-12) ------------------
 
-/// A null pointer constant (6.3.2.3p3): an integer constant expression with
-/// value 0, or one cast to `void *`.
-fn is_npc(e: &Expr) -> bool {
-    let zero = |e: &Expr| {
-        e.ty.as_ref().is_some_and(CType::is_integer) && matches!(const_eval_int(e), Ok(Some(0)))
-    };
-    match &e.kind {
-        ExprKind::Cast { ty, expr, .. } if is_void_ptr(ty) => zero(expr),
-        _ => zero(e),
-    }
-}
-
-/// The simple-assignment constraint (6.5.16.1p1) for the pointer-involving
-/// cases; arithmetic-to-arithmetic is always implicitly convertible and
-/// passes through. Applied wherever conversion-as-if-by-assignment happens:
-/// `=`, initializers, `return`, and call arguments. Erroring (not warning)
-/// on the mismatches matches GCC 14+, where C23 hardened these.
-fn check_assign(dst: &CType, src: &Expr) -> Result<()> {
-    let sty = src.ty.as_ref().expect("operand checked before conversion");
-    let ok = match (dst, sty) {
-        // the same pointer type, or either side `void *` (every pointee here
-        // is an object type)
-        (CType::Ptr(_), CType::Ptr(_)) => {
-            dst.compatible(sty) || is_void_ptr(dst) || is_void_ptr(sty)
-        }
-        // a null pointer constant converts to any pointer type (6.3.2.3p3)
-        (CType::Ptr(_), _) => is_npc(src),
-        // a pointer assigns to `bool` (the `!= 0` test) but no other integer
-        (&CType::BOOL, CType::Ptr(_)) => true,
-        (_, CType::Ptr(_)) => false,
-        _ => true,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(src
-            .span
-            .clone()
-            .into_error(anyhow!("incompatible types assigning `{sty}` to `{dst}`")))
-    }
-}
-
-/// Wrap the checked expression `e` in an implicit conversion to `ty`, unless
-/// it already has that type.
-fn convert(e: &mut Expr, ty: &CType) {
-    if e.ty.as_ref() == Some(ty) {
-        return;
-    }
-    let span = e.span.clone();
-    let hole = Expr {
-        kind: ExprKind::IntLit { value: 0, ty: CType::INT },
-        ty: None,
-        span,
-    };
-    let inner = Box::new(std::mem::replace(e, hole));
-    e.kind = ExprKind::Convert { expr: inner };
-    e.ty = Some(ty.clone());
-}
-
-/// Fold an integer constant expression (6.6p6) to its value, or `Ok(None)` if
-/// `e` is not one. `e` must be checked: folding reads sema's types and
-/// `Convert` nodes rather than deciding any of its own, so an `unsigned`
-/// operand compares, divides, and shifts unsigned and wraps at its own width.
-/// The seed of the HIR const-eval pass (HIR-CONST-1).
-///
-/// The value is the 64-bit two's-complement form `Conv` works on: the
-/// extension of its type's bits. An evaluation with undefined behavior (signed
-/// overflow, division by zero, an out-of-range shift) breaks 6.6p4 and is an
-/// error, unless it sits in an operand that is never evaluated (6.6p3): the
-/// untaken `?:` arm, or a short-circuited `&&`/`||` operand.
-pub(crate) fn const_eval_int(e: &Expr) -> Result<Option<i64>> {
+/// Fold a checked integer constant expression (6.6p6) to its canonical 64-bit
+/// value, or `Ok(None)` if `e` is not an ICE. Consumes the resolved operators
+/// and `Conv` nodes produced by sema without re-running C typing rules.
+fn const_eval_int(e: &ValExpr) -> Result<Option<i64>> {
     match fold(e, true) {
         Ok(v) => Ok(Some(v)),
         Err(NoConst::NotIce) => Ok(None),
@@ -1338,32 +1590,20 @@ pub(crate) fn const_eval_int(e: &Expr) -> Result<Option<i64>> {
     }
 }
 
-/// Is `e` of a signed integer type?
-fn signed_int(e: &Expr) -> bool {
-    e.ty.as_ref()
-        .and_then(CType::int)
-        .is_some_and(IntTy::is_signed)
-}
-
-// Why a subexpression folds to no value: it is not an integer constant
-// expression, or evaluating it has undefined behavior (already diagnosed).
 enum NoConst {
     NotIce,
     Ub(Error),
 }
 
 /// Fold `e` to its canonical value. `live` is false inside an operand that is
-/// never evaluated: it must still be an integer constant expression, but
-/// undefined behavior in it is not an error and its value is unused.
-fn fold(e: &Expr, live: bool) -> std::result::Result<i64, NoConst> {
-    let ty = e.ty.as_ref().expect("sema checked the folded expression");
+/// never evaluated (6.6p3): it must still be an integer constant expression,
+/// but undefined behavior in it is not an error and its value is unused.
+fn fold(e: &ValExpr, live: bool) -> std::result::Result<i64, NoConst> {
     // an integer constant expression has integer type (6.6p8)
-    let Some(ity) = ty.int() else {
+    let Some(ity) = e.ty.int() else {
         return Err(NoConst::NotIce);
     };
     let wrap = |v: i64| ity.wrap().apply(v);
-    // An operation with undefined behavior: an error when evaluated, a
-    // placeholder value when not.
     let ub = |msg: String| {
         if live {
             Err(NoConst::Ub(e.span.clone().into_error(anyhow!("{msg}"))))
@@ -1371,116 +1611,113 @@ fn fold(e: &Expr, live: bool) -> std::result::Result<i64, NoConst> {
             Ok(0)
         }
     };
-    // A signed result computed exactly, or overflow if `ty` can't hold it.
     let exact = |r: i128| {
         if wrap(r as i64) as i128 == r {
             Ok(r as i64)
         } else {
-            let msg = format!("integer overflow in constant expression of type `{ty}`");
-            ub(msg)
+            ub(format!(
+                "integer overflow in constant expression of type `{ity}`"
+            ))
         }
     };
+
     match &e.kind {
-        // the value fits its literal type, so its form is its bits
-        ExprKind::IntLit { value, .. } => Ok(*value as i64),
-        // a conversion, explicit or implicit, to an integer type is permitted
-        // (6.6p8); a non-integer operand doesn't fold
-        ExprKind::Cast { expr, .. } | ExprKind::Convert { expr } => {
-            let from = expr.ty.as_ref().expect("sema checked it");
-            let conv = from.conversion(ty).ok_or(NoConst::NotIce)?;
-            Ok(conv.apply(fold(expr, live)?))
-        }
-        // the operand is already promoted to `ty`
-        ExprKind::Unary { op, expr } => {
+        ValExprKind::IntLit(v) => Ok(*v),
+        // Only integer operands fold; pointer-to-integer casts fail in the recursive call (6.6p8).
+        ValExprKind::Convert { expr, conv } => Ok(conv.apply(fold(expr, live)?)),
+        ValExprKind::IntUn { op, ty, expr } => {
             let v = fold(expr, live)?;
             match op {
-                UnOp::Neg if ity.is_signed() => exact(-(v as i128)),
-                UnOp::Neg => Ok(wrap(v.wrapping_neg())),
-                UnOp::BitNot => Ok(wrap(!v)),
-                UnOp::Not => Ok((v == 0) as i64),
+                IntUnOp::Neg if ty.is_signed() => exact(-(v as i128)),
+                IntUnOp::Neg => Ok(wrap(v.wrapping_neg())),
+                IntUnOp::BitNot => Ok(wrap(!v)),
             }
         }
-        ExprKind::Binary { op: op @ (BinOp::LogAnd | BinOp::LogOr), lhs, rhs } => {
-            // the right operand is evaluated only if the left doesn't decide
+        ValExprKind::LogNot(expr) => Ok((fold(expr, live)? == 0) as i64),
+        ValExprKind::Logic { op, lhs, rhs } => {
             let a = fold(lhs, live)?;
-            let decided = (a != 0) == (*op == BinOp::LogOr);
+            let decided = (a != 0) == (*op == LogicOp::Or);
             let b = fold(rhs, live && !decided)?;
             let r = if decided { a != 0 } else { b != 0 };
             Ok(r as i64)
         }
-        ExprKind::Binary { op: op @ (BinOp::Shl | BinOp::Shr), lhs, rhs } => {
-            // each operand is already promoted on its own, the left one to
-            // `ty`; a count outside `ty`'s width is undefined (6.5.7p3)
-            let a = fold(lhs, live)?;
-            let n = fold(rhs, live)?;
-            if (signed_int(rhs) && n < 0) || n as u64 >= u64::from(ity.bits()) {
-                return ub(format!("shift count `{n}` is out of range for `{ty}`"));
-            }
-            match op {
-                BinOp::Shl if !ity.is_signed() => Ok(wrap(a << n)),
-                BinOp::Shl if a < 0 => ub(format!("left shift of negative value `{a}`")),
-                BinOp::Shl => exact((a as i128) << n),
-                _ if ity.is_signed() => Ok(a >> n),
-                _ => Ok(((a as u64) >> n) as i64),
-            }
-        }
-        ExprKind::Binary { op, lhs, rhs } => {
-            // both operands are already converted to their common type, which
-            // is also `ty` for the arithmetic and bitwise operators
+        ValExprKind::Cmp { pred, lhs, rhs, .. } => {
             let a = fold(lhs, live)?;
             let b = fold(rhs, live)?;
-            let signed = signed_int(lhs);
-            let cmp = |r: bool| Ok(r as i64);
+            let r = match pred {
+                IPred::Eq => a == b,
+                IPred::Ne => a != b,
+                IPred::SLt => a < b,
+                IPred::SLe => a <= b,
+                IPred::SGt => a > b,
+                IPred::SGe => a >= b,
+                IPred::ULt => (a as u64) < (b as u64),
+                IPred::ULe => (a as u64) <= (b as u64),
+                IPred::UGt => (a as u64) > (b as u64),
+                IPred::UGe => (a as u64) >= (b as u64),
+            };
+            Ok(r as i64)
+        }
+        ValExprKind::IntBin { op, ty, lhs, rhs } => {
+            let a = fold(lhs, live)?;
+            let b = fold(rhs, live)?;
             match op {
-                BinOp::Lt if signed => cmp(a < b),
-                BinOp::Gt if signed => cmp(a > b),
-                BinOp::Le if signed => cmp(a <= b),
-                BinOp::Ge if signed => cmp(a >= b),
-                BinOp::Lt => cmp((a as u64) < (b as u64)),
-                BinOp::Gt => cmp((a as u64) > (b as u64)),
-                BinOp::Le => cmp((a as u64) <= (b as u64)),
-                BinOp::Ge => cmp((a as u64) >= (b as u64)),
-                BinOp::Eq => cmp(a == b),
-                BinOp::Ne => cmp(a != b),
-                BinOp::Div | BinOp::Rem if b == 0 => ub("division by zero".into()),
+                IBinOp::Shl | IBinOp::AShr | IBinOp::LShr => {
+                    if (rhs.ty.is_signed() && b < 0) || b as u64 >= u64::from(ty.bits()) {
+                        return ub(format!("shift count `{b}` is out of range for `{ty}`"));
+                    }
+                    match op {
+                        IBinOp::Shl if !ty.is_signed() => Ok(wrap(a << b)),
+                        IBinOp::Shl if a < 0 => ub(format!("left shift of negative value `{a}`")),
+                        IBinOp::Shl => exact((a as i128) << b),
+                        IBinOp::AShr => Ok(a >> b),
+                        IBinOp::LShr => Ok(((a as u64) >> b) as i64),
+                        _ => unreachable!(),
+                    }
+                }
+                IBinOp::SDiv | IBinOp::UDiv | IBinOp::SRem | IBinOp::URem if b == 0 => {
+                    ub("division by zero".into())
+                }
                 // `a % b` is undefined exactly when `a / b` overflows (6.5.5p6)
-                BinOp::Div | BinOp::Rem if signed => {
+                IBinOp::SDiv | IBinOp::SRem => {
                     let (a, b) = (a as i128, b as i128);
                     exact(a / b)?;
-                    let r = if *op == BinOp::Div { a / b } else { a % b };
-                    Ok(r as i64)
+                    Ok(if *op == IBinOp::SDiv { a / b } else { a % b } as i64)
                 }
-                BinOp::Add if signed => exact(a as i128 + b as i128),
-                BinOp::Sub if signed => exact(a as i128 - b as i128),
-                BinOp::Mul if signed => exact(a as i128 * b as i128),
-                _ => {
-                    let (a, b) = (a as u64, b as u64);
-                    let r = match op {
-                        BinOp::Add => a.wrapping_add(b),
-                        BinOp::Sub => a.wrapping_sub(b),
-                        BinOp::Mul => a.wrapping_mul(b),
-                        BinOp::Div => a / b,
-                        BinOp::Rem => a % b,
-                        BinOp::BitAnd => a & b,
-                        BinOp::BitOr => a | b,
-                        BinOp::BitXor => a ^ b,
-                        _ => unreachable!("`{op}` is handled above"),
-                    };
-                    Ok(wrap(r as i64))
-                }
+                IBinOp::UDiv => Ok(wrap(((a as u64) / (b as u64)) as i64)),
+                IBinOp::URem => Ok(wrap(((a as u64) % (b as u64)) as i64)),
+                IBinOp::Add if ty.is_signed() => exact(a as i128 + b as i128),
+                IBinOp::Sub if ty.is_signed() => exact(a as i128 - b as i128),
+                IBinOp::Mul if ty.is_signed() => exact(a as i128 * b as i128),
+                IBinOp::Add => Ok(wrap((a as u64).wrapping_add(b as u64) as i64)),
+                IBinOp::Sub => Ok(wrap((a as u64).wrapping_sub(b as u64) as i64)),
+                IBinOp::Mul => Ok(wrap((a as u64).wrapping_mul(b as u64) as i64)),
+                IBinOp::And => Ok(wrap(((a as u64) & (b as u64)) as i64)),
+                IBinOp::Or => Ok(wrap(((a as u64) | (b as u64)) as i64)),
+                IBinOp::Xor => Ok(wrap(((a as u64) ^ (b as u64)) as i64)),
             }
         }
-        // only the taken arm is evaluated; both are already converted to `ty`
-        ExprKind::Cond { cond, then, els } => {
+        ValExprKind::Cond { cond, then, els } => {
             let c = fold(cond, live)?;
             let t = fold(then, live && c != 0)?;
             let v = fold(els, live && c == 0)?;
             Ok(if c != 0 { t } else { v })
         }
         // a comma operator may appear only where it is never evaluated (6.6p3)
-        ExprKind::Comma { lhs, rhs } if !live => {
-            fold(lhs, false)?;
+        ValExprKind::Comma { lhs, rhs } if !live => {
+            fold_untaken_void(lhs)?;
             fold(rhs, false)
+        }
+        _ => Err(NoConst::NotIce),
+    }
+}
+
+fn fold_untaken_void(v: &VoidExpr) -> std::result::Result<(), NoConst> {
+    match &v.kind {
+        VoidExprKind::Discard(expr) => fold(expr, false).map(|_| ()),
+        VoidExprKind::Comma { lhs, rhs } => {
+            fold_untaken_void(lhs)?;
+            fold_untaken_void(rhs)
         }
         _ => Err(NoConst::NotIce),
     }
@@ -1489,9 +1726,11 @@ fn fold(e: &Expr, live: bool) -> std::result::Result<i64, NoConst> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ast::Conv;
+    use crate::types::CastKind;
     use crate::{ast::Parser, diagnostic::SourceManager, lexer::Lexer};
 
-    fn analyze(source: &str) -> Result<(TranslationUnit, ProgramInfo)> {
+    fn analyze(source: &str) -> Result<Program> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
@@ -1503,88 +1742,73 @@ mod tests {
         let sources = SourceManager::new();
         let tokens = Lexer::new(&sources).lex(&path).unwrap();
         std::fs::remove_file(path).unwrap();
-        let mut unit = Parser::new(tokens).parse().unwrap();
-        let info = Sema::new().analyze(&mut unit)?;
-        Ok((unit, info))
+        let unit = Parser::new(tokens).parse().unwrap();
+        Sema::new().analyze(unit)
     }
 
     #[test]
     fn redeclared_function_shares_one_func_and_decl_id() {
-        let (unit, info) = analyze(
+        let program = analyze(
             "int (*f(int (*p)[3]))[];
              int (*f(int (*p)[]))[3] { return p; }
              int main(void) { int a[3]; a[0] = 7; return (*f(&a))[0]; }",
         )
         .unwrap();
 
-        let ExtDeclKind::FuncDecl { ident: proto_id, params: proto_params, .. } =
-            &unit.decls[0].kind
-        else {
-            panic!("expected prototype");
-        };
-        let ExtDeclKind::FuncDef { ident: def_id, params: def_params, .. } = &unit.decls[1].kind
-        else {
-            panic!("expected definition");
-        };
-        let f_id = proto_id.resolved();
-        assert_eq!(f_id, def_id.resolved());
-        assert_eq!(info.funcs.len(), 2);
+        assert_eq!(program.funcs.len(), 2);
+        assert_eq!(program.info.funcs.len(), 2);
+        let f_def = &program.funcs[0];
+        let f_id = f_def.id;
 
-        let sig = &info.funcs[f_id];
+        let sig = &program.info.funcs[f_id];
         assert!(sig.defined);
         assert_eq!(sig.name, "f");
-        assert_eq!(info.decls[sig.decl].kind, DeclKind::Func(f_id));
+        assert_eq!(program.info.decls[sig.decl].kind, DeclKind::Func(f_id));
         let expected_arr_ptr = CType::Ptr(Box::new(CType::Array(Box::new(CType::INT), Some(3))));
         assert_eq!(sig.ty.ret, expected_arr_ptr);
         assert_eq!(sig.ty.params, vec![expected_arr_ptr]);
 
         // Prototype and definition parameters are distinct declarations; only
         // the definition's parameter carries storage.
-        let proto_p = proto_params[0].name.resolved();
-        let def_p = def_params[0].name.resolved();
+        let def_p = f_def.params[0].decl;
+        let proto_p = program
+            .info
+            .decls
+            .iter()
+            .find_map(|(id, info)| matches!(info.kind, DeclKind::ProtoParam { .. }).then_some(id))
+            .expect("prototype parameter recorded");
         assert_ne!(proto_p, def_p);
+        assert!(program.info.decls[proto_p].object_ty().is_none());
         assert!(matches!(
-            info.decls[proto_p].kind,
-            DeclKind::ProtoParam { .. }
-        ));
-        assert!(info.decls[proto_p].object_ty().is_none());
-        assert!(matches!(
-            info.decls[def_p].kind,
+            program.info.decls[def_p].kind,
             DeclKind::Param { func, index: 0, .. } if func == f_id
         ));
-        assert!(info.decls[def_p].object_ty().is_some());
+        assert!(program.info.decls[def_p].object_ty().is_some());
 
-        // The call inside `main` resolves to that same `FuncId`.
-        let ExtDeclKind::FuncDef { body, .. } = &unit.decls[2].kind else {
-            panic!("expected main");
-        };
-        let StmtKind::Compound(stmts) = &body.kind else {
-            panic!("expected body");
-        };
-        let StmtKind::Return(Some(ret_expr)) = &stmts[2].kind else {
+        // The call inside `main` resolves to that same `FuncId`, with explicit
+        // `Load`, `PtrStep`, and `ArrayDecay` nodes.
+        let main_def = &program.funcs[1];
+        let checked::StmtKind::Return(Some(ret_expr)) = &main_def.body[2].kind else {
             panic!("expected return");
         };
-        let ExprKind::Deref { expr: add } = &ret_expr.kind else {
-            panic!("expected subscript deref");
+        let ValExprKind::Load(Place::Deref(step)) = &ret_expr.kind else {
+            panic!("expected subscript load through deref");
         };
-        let ExprKind::Binary { lhs: decay, .. } = &add.kind else {
-            panic!("expected subscript add");
+        let ValExprKind::PtrStep { ptr: decay, elem_size: 4, .. } = &step.kind else {
+            panic!("expected pointer step with int stride");
         };
-        let ExprKind::Convert { expr: deref } = &decay.kind else {
-            panic!("expected array decay");
+        let ValExprKind::ArrayDecay(Place::Deref(call)) = &decay.kind else {
+            panic!("expected explicit array decay");
         };
-        let ExprKind::Deref { expr: call } = &deref.kind else {
-            panic!("expected pointer deref");
-        };
-        let ExprKind::Call { callee, .. } = &call.kind else {
+        let ValExprKind::Call { callee, .. } = &call.kind else {
             panic!("expected call");
         };
-        assert_eq!(callee.resolved(), f_id);
+        assert_eq!(*callee, f_id);
     }
 
     #[test]
     fn self_initializer_resolves_to_inner_decl_per_6_2_1_p7() {
-        let (unit, info) = analyze(
+        let program = analyze(
             "int main(void) {
                  int x = 1;
                  {
@@ -1595,79 +1819,71 @@ mod tests {
         )
         .unwrap();
 
-        let ExtDeclKind::FuncDef { body, .. } = &unit.decls[0].kind else {
-            panic!("expected main");
-        };
-        let StmtKind::Compound(stmts) = &body.kind else {
-            panic!("expected compound");
-        };
-        let StmtKind::Decl(outer_decl) = &stmts[0].kind else {
+        let body = &program.funcs[0].body;
+        let checked::StmtKind::Decls(outer_decls) = &body[0].kind else {
             panic!("expected outer decl");
         };
-        let outer_x = outer_decl.declarators[0].name.resolved();
+        let outer_x = outer_decls[0].decl;
 
-        let StmtKind::Compound(inner_stmts) = &stmts[1].kind else {
+        let checked::StmtKind::Compound(inner_stmts) = &body[1].kind else {
             panic!("expected inner block");
         };
-        let StmtKind::Decl(inner_decl) = &inner_stmts[0].kind else {
+        let checked::StmtKind::Decls(inner_decls) = &inner_stmts[0].kind else {
             panic!("expected inner decl");
         };
-        let inner_x = inner_decl.declarators[0].name.resolved();
+        let inner_x = inner_decls[0].decl;
         assert_ne!(outer_x, inner_x);
 
-        let init = inner_decl.declarators[0].init.as_ref().unwrap();
-        let ExprKind::Ident { name: init_ref } = &init.kind else {
-            panic!("expected ident in initializer");
+        let LocalKind::Scalar { init: Some(init), .. } = &inner_decls[0].kind else {
+            panic!("expected scalar initializer");
         };
-        assert_eq!(init_ref.resolved(), inner_x);
+        let ValExprKind::Load(Place::Local(init_ref)) = &init.kind else {
+            panic!("expected local load in initializer");
+        };
+        assert_eq!(*init_ref, inner_x);
 
-        let StmtKind::Return(Some(ret_expr)) = &stmts[2].kind else {
+        let checked::StmtKind::Return(Some(ret_expr)) = &body[2].kind else {
             panic!("expected return");
         };
-        let ExprKind::Ident { name: ret_ref } = &ret_expr.kind else {
-            panic!("expected ident in return");
+        let ValExprKind::Load(Place::Local(ret_ref)) = &ret_expr.kind else {
+            panic!("expected local load in return");
         };
-        assert_eq!(ret_ref.resolved(), outer_x);
-        assert_eq!(info.decls[outer_x].name.as_deref(), Some("x"));
-        assert_eq!(info.decls[inner_x].name.as_deref(), Some("x"));
+        assert_eq!(*ret_ref, outer_x);
+        assert_eq!(program.info.decls[outer_x].name.as_deref(), Some("x"));
+        assert_eq!(program.info.decls[inner_x].name.as_deref(), Some("x"));
     }
 
     #[test]
     fn unnamed_parameter_has_distinct_decl_id_and_no_name() {
-        let (unit, info) = analyze("int f(int, int x) { return x; }").unwrap();
-        let ExtDeclKind::FuncDef { ident, params, body, .. } = &unit.decls[0].kind else {
-            panic!("expected def");
-        };
-        let f_id = ident.resolved();
-        let p0 = params[0].name.resolved();
-        let p1 = params[1].name.resolved();
+        let program = analyze("int f(int, int x) { return x; }").unwrap();
+        let f_def = &program.funcs[0];
+        let f_id = f_def.id;
+        let p0 = f_def.params[0].decl;
+        let p1 = f_def.params[1].decl;
         assert_ne!(p0, p1);
-        assert_eq!(info.decls[p0].name, None);
-        assert_eq!(info.decls[p1].name.as_deref(), Some("x"));
+        assert_eq!(program.info.decls[p0].name, None);
+        assert_eq!(program.info.decls[p1].name.as_deref(), Some("x"));
         assert_eq!(
-            info.decls[p0].kind,
+            program.info.decls[p0].kind,
             DeclKind::Param { func: f_id, index: 0, ty: CType::INT }
         );
         assert_eq!(
-            info.decls[p1].kind,
+            program.info.decls[p1].kind,
             DeclKind::Param { func: f_id, index: 1, ty: CType::INT }
         );
 
-        let StmtKind::Compound(stmts) = &body.kind else {
-            panic!("expected compound");
-        };
-        let StmtKind::Return(Some(ret_expr)) = &stmts[0].kind else {
+        let checked::StmtKind::Return(Some(ret_expr)) = &f_def.body[0].kind else {
             panic!("expected return");
         };
-        let ExprKind::Ident { name } = &ret_expr.kind else {
-            panic!("expected ident");
+        let ValExprKind::Load(Place::Local(id)) = &ret_expr.kind else {
+            panic!("expected local load");
         };
-        assert_eq!(name.resolved(), p1);
+        assert_eq!(*id, p1);
     }
 
     #[test]
     fn labels_and_ordinary_identifiers_occupy_separate_namespaces() {
-        let (unit, info) = analyze(
+        let program = analyze(
             "int f(int f) {
                  goto f;
              f:
@@ -1676,33 +1892,28 @@ mod tests {
         )
         .unwrap();
 
-        let ExtDeclKind::FuncDef { ident, params, body, .. } = &unit.decls[0].kind else {
-            panic!("expected def");
-        };
-        let f_id = ident.resolved();
-        let param_id = params[0].name.resolved();
-        let StmtKind::Compound(stmts) = &body.kind else {
-            panic!("expected compound");
-        };
-        let StmtKind::Goto { label: goto_id } = &stmts[0].kind else {
+        let f_def = &program.funcs[0];
+        let f_id = f_def.id;
+        let param_id = f_def.params[0].decl;
+        let checked::StmtKind::Goto(goto_id) = &f_def.body[0].kind else {
             panic!("expected goto");
         };
-        let StmtKind::Label { kind: LabelKind::Named(label_id), .. } = &stmts[1].kind else {
+        let checked::StmtKind::Label { kind: LabelKind::Named(label_id), .. } = &f_def.body[1].kind
+        else {
             panic!("expected label");
         };
-        let lid = label_id.resolved();
-        assert_eq!(goto_id.resolved(), lid);
-        assert_eq!(info.labels[lid].name, "f");
-        assert_eq!(info.labels[lid].func, f_id);
+        assert_eq!(goto_id, label_id);
+        assert_eq!(program.info.labels[*label_id].name, "f");
+        assert_eq!(program.info.labels[*label_id].func, f_id);
 
-        let StmtKind::Return(Some(ret_expr)) = &stmts[2].kind else {
+        let checked::StmtKind::Return(Some(ret_expr)) = &f_def.body[2].kind else {
             panic!("expected return");
         };
-        let ExprKind::Ident { name } = &ret_expr.kind else {
-            panic!("expected ident");
+        let ValExprKind::Load(Place::Local(id)) = &ret_expr.kind else {
+            panic!("expected local load");
         };
-        assert_eq!(name.resolved(), param_id);
-        assert_ne!(param_id, info.funcs[f_id].decl);
+        assert_eq!(*id, param_id);
+        assert_ne!(param_id, program.info.funcs[f_id].decl);
     }
 
     #[test]
@@ -1712,5 +1923,172 @@ mod tests {
 
         let err = analyze("int main(void) { L: L: return 0; }").unwrap_err();
         assert_eq!(err.to_string(), "redefinition of label `L`");
+    }
+
+    #[test]
+    fn checked_operators_and_updates_resolve_signedness_conversions_and_strides() {
+        let program = analyze(
+            "int f(unsigned int u, short *p, short s) {
+                 unsigned int q = u / 3;
+                 s += 1;
+                 p++;
+                 return q < 10u;
+             }",
+        )
+        .unwrap();
+
+        let body = &program.funcs[0].body;
+        // `u / 3`: resolved to UDiv in UInt with rhs converted to UInt.
+        let checked::StmtKind::Decls(decls) = &body[0].kind else {
+            panic!("expected decl");
+        };
+        let LocalKind::Scalar { init: Some(div), .. } = &decls[0].kind else {
+            panic!("expected init");
+        };
+        assert!(matches!(
+            div.kind,
+            ValExprKind::IntBin { op: IBinOp::UDiv, ty: IntTy::UInt, .. }
+        ));
+
+        // `s += 1`: unified Update with explicit narrowing back to Short.
+        let checked::StmtKind::Expr(VoidExpr { kind: VoidExprKind::Discard(upd), .. }) =
+            &body[1].kind
+        else {
+            panic!("expected discarded update");
+        };
+        let ValExprKind::Update {
+            op:
+                UpdateOp::Int {
+                    op: IBinOp::Add,
+                    comp_ty: IntTy::Int,
+                    to_comp: Conv::Keep,
+                    to_place,
+                    ..
+                },
+            yield_old: false,
+            ..
+        } = &upd.kind
+        else {
+            panic!("expected integer update");
+        };
+        assert_eq!(*to_place, Conv::Wrap(CastKind::Sext16));
+
+        // `p++`: unified Update with pointer stride 2 (sizeof(short)) and yield_old = true.
+        let checked::StmtKind::Expr(VoidExpr { kind: VoidExprKind::Discard(inc), .. }) =
+            &body[2].kind
+        else {
+            panic!("expected discarded inc");
+        };
+        assert!(matches!(
+            inc.kind,
+            ValExprKind::Update {
+                op: UpdateOp::PtrStep { dir: PtrStepDir::Add, elem_size: 2, .. },
+                yield_old: true,
+                ..
+            }
+        ));
+
+        // `q < 10u`: unsigned comparison predicate ULt.
+        let checked::StmtKind::Return(Some(cmp)) = &body[3].kind else {
+            panic!("expected return");
+        };
+        assert!(matches!(
+            cmp.kind,
+            ValExprKind::Cmp { pred: IPred::ULt, operand_ty: ScalarTy::Int(IntTy::UInt), .. }
+        ));
+    }
+
+    #[test]
+    fn addr_of_and_array_decay_remain_distinct_on_array_places() {
+        let program = analyze(
+            "int main(void) {
+                 int a[3];
+                 int *p = a;
+                 int (*q)[3] = &a;
+                 return p == *q;
+             }",
+        )
+        .unwrap();
+
+        let body = &program.funcs[0].body;
+        let checked::StmtKind::Decls(p_decl) = &body[1].kind else {
+            panic!("expected p decl");
+        };
+        let LocalKind::Scalar { init: Some(p_init), .. } = &p_decl[0].kind else {
+            panic!("expected p init");
+        };
+        assert!(matches!(
+            p_init.kind,
+            ValExprKind::ArrayDecay(Place::Local(_))
+        ));
+
+        let checked::StmtKind::Decls(q_decl) = &body[2].kind else {
+            panic!("expected q decl");
+        };
+        let LocalKind::Scalar { init: Some(q_init), .. } = &q_decl[0].kind else {
+            panic!("expected q init");
+        };
+        assert!(matches!(q_init.kind, ValExprKind::AddrOf(Place::Local(_))));
+    }
+
+    #[test]
+    fn void_expressions_and_folded_case_labels_use_dedicated_checked_forms() {
+        let program = analyze(
+            "void noop(void) {}
+             int main(void) {
+                 int x = 0;
+                 void *v = &x;
+                 *v;
+                 (void)noop();
+                 void *p = &*v;
+                 switch ((short)x) {
+                     case 4294967296L + 5: return p != 0;
+                 }
+                 return 0;
+             }",
+        )
+        .unwrap();
+
+        let body = &program.funcs[1].body;
+        // `*v;` evaluates only the pointer and discards it.
+        assert!(matches!(
+            body[2].kind,
+            checked::StmtKind::Expr(VoidExpr {
+                kind: VoidExprKind::Discard(ValExpr {
+                    kind: ValExprKind::Load(Place::Local(_)),
+                    ..
+                }),
+                ..
+            })
+        ));
+        // `(void)noop();` wraps a `VoidExprKind::Call` in `VoidExprKind::Cast`.
+        assert!(matches!(
+            body[3].kind,
+            checked::StmtKind::Expr(VoidExpr {
+                kind: VoidExprKind::Cast(ref inner),
+                ..
+            }) if matches!(inner.kind, VoidExprKind::Call { .. })
+        ));
+        // `&*v` keeps `AddrOf(Place::Deref(_))` without a load.
+        let checked::StmtKind::Decls(p_decl) = &body[4].kind else {
+            panic!("expected p decl");
+        };
+        let LocalKind::Scalar { init: Some(p_init), .. } = &p_decl[0].kind else {
+            panic!("expected p init");
+        };
+        assert!(matches!(p_init.kind, ValExprKind::AddrOf(Place::Deref(_))));
+
+        // Switch discriminant is promoted to `Int` and the case label is pre-folded to 5.
+        let checked::StmtKind::Switch { disc_ty: IntTy::Int, body: sw_body, .. } = &body[5].kind
+        else {
+            panic!("expected promoted int switch");
+        };
+        let checked::StmtKind::Compound(sw_stmts) = &sw_body.kind else {
+            panic!("expected switch block");
+        };
+        assert!(matches!(
+            sw_stmts[0].kind,
+            checked::StmtKind::Label { kind: LabelKind::Case(5), .. }
+        ));
     }
 }
