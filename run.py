@@ -38,6 +38,7 @@ import difflib
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,7 @@ with (ROOT / "Cargo.toml").open("rb") as manifest:
     CRATE_NAME = tomllib.load(manifest)["package"]["name"]
 
 TIMEOUT = 5  # seconds each compiled binary gets to run
+STAGE_TIMEOUT = 10  # seconds each compile/link gets: a hung compiler fails
 
 # Invoked outside the dev shell (no REFCC in the environment)? Re-enter it.
 if "REFCC" not in os.environ:
@@ -80,13 +82,30 @@ def show(data: bytes, indent: str = "  "):
             print(indent + line)
 
 
+def run_bounded(cmd: list[str], **pipes) -> subprocess.CompletedProcess:
+    """`subprocess.run` with STAGE_TIMEOUT. On a timeout the whole process
+    group is killed — the compiler may sit under `cargo run`, which a plain
+    kill would orphan still spinning — and `returncode` is None."""
+    p = subprocess.Popen(cmd, start_new_session=True, **pipes)
+    try:
+        out, err = p.communicate(timeout=STAGE_TIMEOUT)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, err = p.communicate()
+        return subprocess.CompletedProcess(cmd, None, out, err)
+
+
 def stage(fail_code: int, desc: str, cmd: list[str]):
     """Run one stage: echo the command, show its interleaved stdout+stderr,
     then a status line. Exits the script with `fail_code` on failure."""
     hdr(desc)
     print("  $ " + shlex.join(cmd))
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p = run_bounded(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     show(p.stdout)
+    if p.returncode is None:
+        bad(f"{desc} (timeout after {STAGE_TIMEOUT}s)")
+        sys.exit(fail_code)
     if p.returncode != 0:
         bad(desc)
         sys.exit(fail_code)
@@ -165,7 +184,7 @@ def check_diagnostics(src: Path, cases, our_cmd, refcc, refcc_flags) -> int:
             print(f"  {first}")
             problems = []
 
-            ours = subprocess.run(
+            ours = run_bounded(
                 [*our_cmd, str(case), "-o", str(Path(tmp) / "case.o")],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             )
@@ -173,7 +192,9 @@ def check_diagnostics(src: Path, cases, our_cmd, refcc, refcc_flags) -> int:
             # after reporting a diagnostic. Anything else (a panic's 101, a
             # signal) is a crash, whatever its stderr happens to contain.
             diag = ANSI.sub("", ours.stderr.decode(errors="replace"))
-            if ours.returncode == 0:
+            if ours.returncode is None:
+                problems.append(f"{CRATE_NAME} hung (timeout after {STAGE_TIMEOUT}s)")
+            elif ours.returncode == 0:
                 problems.append(f"{CRATE_NAME} accepted it")
             elif ours.returncode != 1:
                 problems.append(f"{CRATE_NAME} crashed ({exit_desc(ours.returncode)})")
