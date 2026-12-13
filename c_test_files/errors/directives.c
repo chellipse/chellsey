@@ -1,12 +1,12 @@
-// error: directive
+// error: expected macro name after `#define`
 #define
 int main(void) { return 0; }
 // ---
-// error: directive
+// error: macro name must be an identifier
 #define 123 456
 int main(void) { return 0; }
 // ---
-// error: directive
+// error: expected macro name after `#undef`
 #undef
 int main(void) { return 0; }
 // ---

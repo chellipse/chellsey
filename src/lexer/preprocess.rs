@@ -255,27 +255,8 @@ impl<'a> Preprocessor<'a> {
                         i += count;
                         continue;
                     }
-                    Directive::Define => {
-                        let Some(PPToken { text: key, kind: PPKind::Ident, .. }) = rest.first()
-                        else {
-                            return Err(name
-                                .err("expected identifier in `#define` directive")
-                                .into());
-                        };
-                        let body_at = i + 3;
-                        let end = eol;
-                        let def = directive::DefineFn::new(&tokens[body_at..end])?;
-                        self.macros.insert(key.clone(), def);
-                    }
-                    Directive::Undef => {
-                        let Some(PPToken { text: key, kind: PPKind::Ident, .. }) = rest.first()
-                        else {
-                            return Err(name
-                                .err("expected identifier in `#undef` directive")
-                                .into());
-                        };
-                        self.macros.remove(key);
-                    }
+                    Directive::Define => directive::define(&mut self.macros, name, rest)?,
+                    Directive::Undef => directive::undef(&mut self.macros, name, rest)?,
                 }
                 tokens.drain(i..eol);
             } else if !active {
@@ -394,7 +375,7 @@ impl<'a> Preprocessor<'a> {
         token.nl = false;
         token.ws = true;
         self.macros
-            .insert(name.to_owned(), directive::DefineFn::new(&[token])?);
+            .insert(name.to_owned(), directive::MacroDef::parse(&[token])?);
         Ok(())
     }
 
