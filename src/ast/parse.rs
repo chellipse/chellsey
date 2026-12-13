@@ -2,28 +2,32 @@ use anyhow::anyhow;
 
 use super::types::*;
 use crate::diagnostic::{Error, Span};
-use crate::lexer::{CharEnc, Kw, Punct, Token, TokenKind};
+use crate::lexer::{CharEnc, Kw, Punct, Token, TokenKind, TokenStream};
 
 type Result<T> = std::result::Result<T, Error>;
 
 pub struct Parser {
     tokens: Vec<Token>,
     cursor: usize,
+    eof: Span,
 }
 
 impl Parser {
-    pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, cursor: 0 }
+    pub fn new(stream: TokenStream) -> Self {
+        Self { tokens: stream.tokens, eof: stream.eof, cursor: 0 }
     }
 
-    /// Panics:
-    /// * if self.tokens.len() == 0
     pub fn parse(mut self) -> Result<TranslationUnit> {
+        let Some(first) = self.tokens.first() else {
+            return Err(self.error("translation unit requires an external declaration"));
+        };
+        let mut span = first.span.clone();
         let mut decls = Vec::new();
         while self.peek().is_ok() {
-            decls.push(self.parse_ext_decl()?);
+            let decl = self.parse_ext_decl()?;
+            span = span.union(&decl.span);
+            decls.push(decl);
         }
-        let span = self.tokens[0].span.union(&self.tokens.last().unwrap().span);
         Ok(TranslationUnit { decls, span })
     }
 }
@@ -56,21 +60,11 @@ impl Parser {
         }
     }
 
-    /// Panics:
-    /// * if self.tokens.len() == 0
-    fn peek_or_last(&self) -> &Token {
+    fn error(&self, msg: &str) -> Error {
         self.tokens
             .get(self.cursor)
-            .or_else(|| self.tokens.last())
-            .unwrap()
-    }
-
-    /// A span-carrying diagnostic error anchored at the current token (or the
-    /// last one, at EOF). Handed to `main` via the `Result` chain.
-    fn error(&self, msg: &str) -> Error {
-        self.peek_or_last()
-            .span
-            .clone()
+            .map(|token| token.span.clone())
+            .unwrap_or_else(|| self.eof.clone())
             .into_error(anyhow!("{msg}"))
     }
 
@@ -91,7 +85,7 @@ impl Parser {
             self.consume(1);
             Ok(())
         } else {
-            Err(self.error(&format!("expected {kind:?}")))
+            Err(self.error(&format!("expected {kind}")))
         }
     }
 }
@@ -106,8 +100,11 @@ impl Parser {
         let lo = self.cursor;
 
         let ret = self.parse_type_specifiers()?;
+        if self.at(TokenKind::Punct(Punct::SemiColon)) {
+            return Err(self.error("declaration must declare an identifier"));
+        }
         let (ident, mut ret_derived) = self.parse_declarator(Naming::Required)?;
-        let ident = ident.expect("a required name was parsed");
+        let ident = ident.ok_or_else(|| self.error("expected an identifier"))?;
 
         // A function's declarator derives a function first; what it derives
         // after that is the return type's. Anything else declares an object.
@@ -304,8 +301,7 @@ impl Parser {
     }
 
     /// A parameter list: `()`, `(void)`, or comma-separated parameter
-    /// declarations (the name is optional in a prototype; sema requires it in
-    /// a definition). Varargs `...` is TBD. Returns `(params, varargs)`.
+    /// declarations (names are optional, including in definitions). Varargs `...` is TBD. Returns `(params, varargs)`.
     fn parse_params(&mut self) -> Result<(Vec<Param>, bool)> {
         self.consume_expect(TokenKind::Punct(Punct::LParen))?;
 
@@ -343,46 +339,67 @@ impl Parser {
 
     // ----- statements (FE-16 / FE-17) --------------------------------------
 
-    /// A block item (6.8.2): a declaration or a statement. Only compound-
+    /// A block item (6.8.2): a declaration, label, or statement. Only compound-
     /// statement bodies contain declarations; a branch/loop body is a plain
     /// statement, which is why `parse_stmt` itself rejects them.
     fn parse_block_item(&mut self) -> Result<Stmt> {
         if is_type_start(&self.peek()?.kind) {
             return self.parse_decl();
         }
-        self.parse_stmt()
+        self.parse_stmt_context(true)
     }
 
-    /// `ty declarator [= init] ;` — a single declarator with an optional
-    /// initializer. Declarator lists (`int a, b;`) and local function
-    /// declarations are FE-16's widening and TBD here.
     fn parse_decl(&mut self) -> Result<Stmt> {
         let lo = self.cursor;
-        let ty = self.parse_type_specifiers()?;
-        let (name, derived) = self.parse_declarator(Naming::Required)?;
-        let name = name.expect("a required name was parsed");
-        if let Some(Derived::Func { .. }) = derived.first() {
-            return Err(self.spanned(lo).into_error(anyhow!(
-                "local function declarations are not yet supported (TBD)"
-            )));
+        let specifiers = self.parse_type_specifiers()?;
+        if self.at(TokenKind::Punct(Punct::SemiColon)) {
+            return Err(self.error("declaration must declare an identifier"));
         }
-        // an initializer is an assignment-expression (6.7.10) — `,` stays out
-        let init = if self.eat(TokenKind::Punct(Punct::Eq)) {
-            Some(self.parse_assign()?)
-        } else {
-            None
-        };
-        if self.at(TokenKind::Punct(Punct::Comma)) {
-            return Err(self.error("declarator lists are not yet supported (TBD)"));
+        let mut declarators = Vec::new();
+        loop {
+            let item_lo = self.cursor;
+            let (name, derived) = self.parse_declarator(Naming::Required)?;
+            let name = name.ok_or_else(|| self.error("expected an identifier"))?;
+            if matches!(derived.first(), Some(Derived::Func { .. })) {
+                return Err(self.error("local function declarations are not yet supported (TBD)"));
+            }
+            let init = if self.eat(TokenKind::Punct(Punct::Eq)) {
+                Some(self.parse_assign()?)
+            } else {
+                None
+            };
+            declarators.push(InitDeclarator {
+                name,
+                ty: DeclaredType::Parsed(derived),
+                init,
+                span: self.spanned(item_lo),
+            });
+            if !self.eat(TokenKind::Punct(Punct::Comma)) {
+                break;
+            }
         }
         self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
         Ok(Stmt {
-            kind: StmtKind::Decl { ty, derived, name, init },
+            kind: StmtKind::Decl(Declaration { specifiers, declarators }),
             span: self.spanned(lo),
         })
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt> {
+        self.parse_stmt_context(false)
+    }
+
+    fn parse_label(&mut self, kind: LabelKind, block_item: bool) -> Result<StmtKind> {
+        self.consume_expect(TokenKind::Punct(Punct::Colon))?;
+        let body = if block_item {
+            None
+        } else {
+            Some(Box::new(self.parse_stmt()?))
+        };
+        Ok(StmtKind::Label { kind, body })
+    }
+
+    fn parse_stmt_context(&mut self, block_item: bool) -> Result<Stmt> {
         let lo = self.cursor;
         let kind = match &self.peek()?.kind {
             TokenKind::Kw(Kw::_return) => {
@@ -411,15 +428,11 @@ impl Parser {
             TokenKind::Kw(Kw::case) => {
                 self.consume(1);
                 let value = self.parse_cond()?;
-                self.consume_expect(TokenKind::Punct(Punct::Colon))?;
-                let body = Box::new(self.parse_stmt()?);
-                StmtKind::Case { value, body }
+                self.parse_label(LabelKind::Case(value), block_item)?
             }
             TokenKind::Kw(Kw::default) => {
                 self.consume(1);
-                self.consume_expect(TokenKind::Punct(Punct::Colon))?;
-                let body = Box::new(self.parse_stmt()?);
-                StmtKind::Default { body }
+                self.parse_label(LabelKind::Default, block_item)?
             }
             TokenKind::Kw(Kw::_break) => {
                 self.consume(1);
@@ -446,9 +459,7 @@ impl Parser {
                 ) =>
             {
                 let name = self.parse_ident()?;
-                self.consume_expect(TokenKind::Punct(Punct::Colon))?;
-                let body = Box::new(self.parse_stmt()?);
-                StmtKind::Label { name, body }
+                self.parse_label(LabelKind::Named(name), block_item)?
             }
             // a declaration is a block item, not a statement (6.8.2), so it
             // cannot be the branch of an `if` — C requires the braces.
@@ -941,4 +952,63 @@ enum Naming {
 
 fn is_type_start(kind: &TokenKind) -> bool {
     matches!(kind, TokenKind::Kw(kw) if is_type_kw(kw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{diagnostic::SourceManager, lexer::Lexer, sema::Sema};
+
+    fn parse(source: &str) -> Result<TranslationUnit> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "chellsey-parser-{}-{}.c",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, source).unwrap();
+        let sources = SourceManager::new();
+        let tokens = Lexer::new(&sources).lex(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        Parser::new(tokens).parse()
+    }
+
+    #[test]
+    fn diagnostics_at_eof_use_the_source_end() {
+        for source in [
+            "",
+            "/* comment */",
+            "#if 0\nint x;\n#endif\n",
+            "int main(void) { return 1 +\n",
+            "int main(void) {\n",
+        ] {
+            let error = parse(source).unwrap_err();
+            assert_eq!(
+                (error.span.start, error.span.end),
+                (source.len(), source.len())
+            );
+        }
+        assert_eq!(
+            parse("int main(void) {").unwrap_err().to_string(),
+            "expected '}'"
+        );
+    }
+
+    #[test]
+    fn local_errors_cover_only_the_offending_declarator() {
+        for (source, declarator) in [
+            ("int main(void) { int a = 1, a = 2; }", "a = 2"),
+            ("int main(void) { int a = 1, b[]; }", "b[]"),
+            ("int main(void) { void *a, b; }", "b"),
+        ] {
+            let mut unit = parse(source).unwrap();
+            let error = Sema::new().analyze(&mut unit).unwrap_err();
+            let start = source.rfind(declarator).unwrap();
+            assert_eq!(
+                (error.span.start, error.span.end),
+                (start, start + declarator.len() - 1)
+            );
+        }
+    }
 }

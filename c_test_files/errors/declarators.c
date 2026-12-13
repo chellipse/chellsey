@@ -29,7 +29,7 @@ int main(void) { int x = (int[3])0; return x; }
 // error: cast specifies function type
 int main(void) { return (int ())0; }
 // ---
-// error: expected Punct(RParen)
+// error: expected ')'
 int main(void) { int (x; return 0; }
 // ---
 // error: expected an identifier
@@ -55,9 +55,6 @@ int main(void) { int (*p)[-1]; return 0; }
 int f(int (*)[3], int);
 int f(int (*m)[4], int n) { return n; }
 int main(void) { return 0; }
-// ---
-// tbd: declarator lists are not yet supported
-int main(void) { int a, b; return 0; }
 // ---
 // tbd: variadic functions are not yet supported
 int f(int n, ...);

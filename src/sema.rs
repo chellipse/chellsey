@@ -4,8 +4,9 @@ use anyhow::anyhow;
 
 use crate::ast::FuncTy;
 use crate::ast::{
-    ArrayDim, BinOp, CType, Derived, Expr, ExprKind, ExtDecl, ExtDeclKind, IntTy, MAX_OBJECT_SIZE,
-    PTRDIFF, Param, Stmt, StmtKind, TranslationUnit, UnOp,
+    ArrayDim, BinOp, CType, DeclaredType, Derived, Expr, ExprKind, ExtDecl, ExtDeclKind,
+    InitDeclarator, IntTy, LabelKind, MAX_OBJECT_SIZE, PTRDIFF, Param, Stmt, StmtKind,
+    TranslationUnit, UnOp,
 };
 use crate::diagnostic::{Error, Span};
 
@@ -147,16 +148,10 @@ impl Sema {
 
     // ----- type annotation + subset legality -----------------------
 
-    /// Enter a definition's parameters into the function scope. A definition
-    /// (unlike a prototype) must name every parameter (6.9.1p5).
+    // Unnamed parameters introduce no binding (N3220 6.9.1p6).
     fn declare_params(&mut self, params: &[Param]) -> Result<()> {
         for p in params {
-            let Some(name) = &p.name else {
-                return Err(p
-                    .span
-                    .clone()
-                    .into_error(anyhow!("parameter name omitted in a function definition")));
-            };
+            let Some(name) = &p.name else { continue };
             // duplicates were rejected when the declarator's type was built
             let scope = self.scopes.last_mut().unwrap();
             scope.insert(name.clone(), p.ty.clone());
@@ -295,14 +290,19 @@ impl Sema {
     /// walk so a `goto` to a not-yet-seen label resolves.
     fn collect_labels(&mut self, stmt: &Stmt) -> Result<()> {
         match &stmt.kind {
-            StmtKind::Label { name, body } => {
-                if !self.labels.insert(name.clone()) {
+            StmtKind::Label { kind, body } => {
+                if let LabelKind::Named(name) = kind
+                    && !self.labels.insert(name.clone())
+                {
                     return Err(stmt
                         .span
                         .clone()
                         .into_error(anyhow!("redefinition of label `{name}`")));
                 }
-                self.collect_labels(body)
+                if let Some(body) = body {
+                    self.collect_labels(body)?;
+                }
+                Ok(())
             }
             StmtKind::Compound(stmts) => {
                 for s in stmts {
@@ -319,9 +319,7 @@ impl Sema {
             }
             StmtKind::While { body, .. }
             | StmtKind::DoWhile { body, .. }
-            | StmtKind::Switch { body, .. }
-            | StmtKind::Case { body, .. }
-            | StmtKind::Default { body } => self.collect_labels(body),
+            | StmtKind::Switch { body, .. } => self.collect_labels(body),
             StmtKind::For { init, body, .. } => {
                 if let Some(init) = init {
                     self.collect_labels(init)?;
@@ -329,6 +327,107 @@ impl Sema {
                 self.collect_labels(body)
             }
             _ => Ok(()),
+        }
+    }
+
+    fn declare_local(&mut self, specifiers: &CType, item: &mut InitDeclarator) -> Result<()> {
+        let name = &item.name;
+        let init = &mut item.init;
+        let DeclaredType::Parsed(derived) = &mut item.ty else {
+            unreachable!("declaration checked once")
+        };
+        let (resolved, complete) = self.resolve(specifiers.clone(), derived)?;
+        let ty = &resolved;
+        check_function_pointer(ty, &item.span)?;
+        if !complete && matches!(ty, CType::Array(..)) {
+            return Err(item
+                .span
+                .clone()
+                .into_error(anyhow!("array size missing in `{name}`")));
+        }
+        // an object needs a complete type (6.7p7); `void` never is
+        if *ty == CType::Void {
+            return Err(item
+                .span
+                .clone()
+                .into_error(anyhow!("variable `{name}` declared `void`")));
+        }
+        // Current subset: the integer family, pointers, and arrays.
+        if !supported_object(ty) {
+            return Err(item
+                .span
+                .clone()
+                .into_error(anyhow!("`{ty}` locals are not yet supported (TBD)")));
+        }
+        if matches!(ty, CType::Array(..)) && init.is_some() {
+            return Err(item
+                .span
+                .clone()
+                .into_error(anyhow!("array initializers are not yet supported (TBD)")));
+        }
+        let scope = self.scopes.last_mut().unwrap();
+        if scope.insert(name.clone(), ty.clone()).is_some() {
+            return Err(item
+                .span
+                .clone()
+                .into_error(anyhow!("redeclaration of `{name}`")));
+        }
+        // The name is in scope for its own initializer (6.2.1p7), so
+        // `int x = x;` resolves — to the uninitialized `x` — as C says.
+        if let Some(init) = init {
+            self.check_expr(init)?;
+            // initialization converts as assignment does (6.7.10p12)
+            check_assign(ty, init)?;
+            convert(init, ty);
+        }
+        item.ty = DeclaredType::Resolved(resolved);
+        Ok(())
+    }
+
+    fn check_label(&mut self, kind: &mut LabelKind, span: &Span) -> Result<()> {
+        match kind {
+            LabelKind::Case(value) => {
+                if self.switches.is_empty() {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("`case` label not within a switch")));
+                }
+                // The label converts to the promoted controlling type, the
+                // type it dispatches in (6.8.4.2p5), and must be an integer
+                // constant expression (p3).
+                self.check_expr(value)?;
+                let acc = self.switches.last_mut().unwrap();
+                convert(value, &acc.ty);
+                let Some(v) = const_eval_int(value)? else {
+                    return Err(value
+                        .span
+                        .clone()
+                        .into_error(anyhow!("case label is not an integer constant expression")));
+                };
+                // labels are distinct after that conversion (p3)
+                if !acc.values.insert(v) {
+                    return Err(value
+                        .span
+                        .clone()
+                        .into_error(anyhow!("duplicate case value `{v}`")));
+                }
+                Ok(())
+            }
+            LabelKind::Default => {
+                let Some(acc) = self.switches.last_mut() else {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("`default` label not within a switch")));
+                };
+                if acc.has_default {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("multiple `default` labels in one switch")));
+                }
+                acc.has_default = true;
+                Ok(())
+            }
+            LabelKind::Named(_) => Ok(()),
         }
     }
 
@@ -343,50 +442,9 @@ impl Sema {
                 self.scopes.pop();
                 Ok(())
             }
-            StmtKind::Decl { ty, derived, name, init } => {
-                let (resolved, complete) = self.resolve(ty.clone(), derived)?;
-                *ty = resolved;
-                check_function_pointer(ty, &stmt.span)?;
-                if !complete && matches!(ty, CType::Array(..)) {
-                    return Err(stmt
-                        .span
-                        .clone()
-                        .into_error(anyhow!("array size missing in `{name}`")));
-                }
-                // an object needs a complete type (6.7p7); `void` never is
-                if *ty == CType::Void {
-                    return Err(stmt
-                        .span
-                        .clone()
-                        .into_error(anyhow!("variable `{name}` declared `void`")));
-                }
-                // Current subset: the integer family, pointers, and arrays.
-                if !supported_object(ty) {
-                    return Err(stmt
-                        .span
-                        .clone()
-                        .into_error(anyhow!("`{ty}` locals are not yet supported (TBD)")));
-                }
-                if matches!(ty, CType::Array(..)) && init.is_some() {
-                    return Err(stmt
-                        .span
-                        .clone()
-                        .into_error(anyhow!("array initializers are not yet supported (TBD)")));
-                }
-                let scope = self.scopes.last_mut().unwrap();
-                if scope.insert(name.clone(), ty.clone()).is_some() {
-                    return Err(stmt
-                        .span
-                        .clone()
-                        .into_error(anyhow!("redeclaration of `{name}`")));
-                }
-                // The name is in scope for its own initializer (6.2.1p7), so
-                // `int x = x;` resolves — to the uninitialized `x` — as C says.
-                if let Some(init) = init {
-                    self.check_expr(init)?;
-                    // initialization converts as assignment does (6.7.10p12)
-                    check_assign(ty, init)?;
-                    convert(init, ty);
+            StmtKind::Decl(decl) => {
+                for item in &mut decl.declarators {
+                    self.declare_local(&decl.specifiers, item)?;
                 }
                 Ok(())
             }
@@ -454,50 +512,6 @@ impl Sema {
                 self.switches.pop();
                 Ok(())
             }
-            StmtKind::Case { value, body } => {
-                if self.switches.is_empty() {
-                    return Err(stmt
-                        .span
-                        .clone()
-                        .into_error(anyhow!("`case` label not within a switch")));
-                }
-                // The label converts to the promoted controlling type, the
-                // type it dispatches in (6.8.4.2p5), and must be an integer
-                // constant expression (p3).
-                self.check_expr(value)?;
-                let acc = self.switches.last_mut().unwrap();
-                convert(value, &acc.ty);
-                let Some(v) = const_eval_int(value)? else {
-                    return Err(value
-                        .span
-                        .clone()
-                        .into_error(anyhow!("case label is not an integer constant expression")));
-                };
-                // labels are distinct after that conversion (p3)
-                if !acc.values.insert(v) {
-                    return Err(value
-                        .span
-                        .clone()
-                        .into_error(anyhow!("duplicate case value `{v}`")));
-                }
-                self.check_stmt(body, ret)
-            }
-            StmtKind::Default { body } => {
-                let Some(acc) = self.switches.last_mut() else {
-                    return Err(stmt
-                        .span
-                        .clone()
-                        .into_error(anyhow!("`default` label not within a switch")));
-                };
-                if acc.has_default {
-                    return Err(stmt
-                        .span
-                        .clone()
-                        .into_error(anyhow!("multiple `default` labels in one switch")));
-                }
-                acc.has_default = true;
-                self.check_stmt(body, ret)
-            }
             StmtKind::Break => {
                 if self.loop_depth == 0 && self.switches.is_empty() {
                     return Err(stmt
@@ -525,9 +539,12 @@ impl Sema {
                 }
                 Ok(())
             }
-            StmtKind::Label { body, .. } => {
-                // The label name was gathered in the pre-pass; check its statement.
-                self.check_stmt(body, ret)
+            StmtKind::Label { kind, body } => {
+                self.check_label(kind, &stmt.span)?;
+                if let Some(body) = body {
+                    self.check_stmt(body, ret)?;
+                }
+                Ok(())
             }
             StmtKind::Return(Some(expr)) if *ret == CType::Void => {
                 // ISO C forbids it outright (6.8.6.4p1); GNU C accepts a

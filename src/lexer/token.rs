@@ -1,18 +1,18 @@
 use anyhow::anyhow;
 use std::{fmt, rc::Rc, str::FromStr as _};
-use strum_macros::EnumString;
+use strum_macros::{AsRefStr, EnumString};
 
 use crate::diagnostic::{Error, Span};
 
-#[derive(Debug, Clone, PartialEq, EnumString)]
+#[derive(Debug, Clone, PartialEq, EnumString, AsRefStr)]
 #[allow(non_camel_case_types)]
 pub enum Kw {
-    #[strum(serialize = "alignas", serialize = "_Alignas")]
+    #[strum(serialize = "_Alignas", to_string = "alignas")]
     alignas,
-    #[strum(serialize = "alignof", serialize = "_Alignof")]
+    #[strum(serialize = "_Alignof", to_string = "alignof")]
     alignof,
     auto,
-    #[strum(serialize = "bool", serialize = "_Bool")]
+    #[strum(serialize = "_Bool", to_string = "bool")]
     bool,
     #[strum(serialize = "break")]
     _break,
@@ -54,12 +54,12 @@ pub enum Kw {
     sizeof,
     #[strum(serialize = "static")]
     _static,
-    #[strum(serialize = "static_assert", serialize = "_Static_assert")]
+    #[strum(serialize = "_Static_assert", to_string = "static_assert")]
     static_assert,
     #[strum(serialize = "struct")]
     _struct,
     switch,
-    #[strum(serialize = "thread_local", serialize = "_Thread_local")]
+    #[strum(serialize = "_Thread_local", to_string = "thread_local")]
     thread_local,
     #[strum(serialize = "true")]
     _true,
@@ -123,19 +123,19 @@ pub enum StrEnc {
     Plain,
 }
 
-#[derive(Debug, Clone, PartialEq, EnumString)]
+#[derive(Debug, Clone, PartialEq, EnumString, AsRefStr)]
 pub enum Punct {
-    #[strum(serialize = "[", serialize = "<:")]
+    #[strum(serialize = "<:", to_string = "[")]
     LBracket,
-    #[strum(serialize = "]", serialize = ":>")]
+    #[strum(serialize = ":>", to_string = "]")]
     RBracket,
     #[strum(serialize = "(")]
     LParen,
     #[strum(serialize = ")")]
     RParen,
-    #[strum(serialize = "{", serialize = "<%")]
+    #[strum(serialize = "<%", to_string = "{")]
     LBrace,
-    #[strum(serialize = "}", serialize = "%>")]
+    #[strum(serialize = "%>", to_string = "}")]
     RBrace,
     #[strum(serialize = ".")]
     Dot,
@@ -219,9 +219,9 @@ pub enum Punct {
     PipeEq,
     #[strum(serialize = ",")]
     Comma,
-    #[strum(serialize = "#", serialize = "%:")]
+    #[strum(serialize = "%:", to_string = "#")]
     Hash,
-    #[strum(serialize = "##", serialize = "%:%:")]
+    #[strum(serialize = "%:%:", to_string = "##")]
     HashHash,
 }
 
@@ -255,6 +255,20 @@ pub enum TokenKind {
         enc: StrEnc,
     },
     Punct(Punct),
+}
+
+impl fmt::Display for TokenKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Kw(kw) => write!(f, "'{}'", kw.as_ref()),
+            Self::Punct(punct) => write!(f, "'{}'", punct.as_ref()),
+            Self::Ident { .. } => f.write_str("an identifier"),
+            Self::IntConst { .. } => f.write_str("an integer constant"),
+            Self::FloatConst { .. } => f.write_str("a floating constant"),
+            Self::CharConst { .. } => f.write_str("a character constant"),
+            Self::StrLit { .. } => f.write_str("a string literal"),
+        }
+    }
 }
 
 #[derive(Clone)]

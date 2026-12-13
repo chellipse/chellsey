@@ -43,10 +43,12 @@ impl<'a> Preprocessor<'a> {
     }
 
     /// Preprocess `path` and everything it includes into one pp-token stream.
-    pub fn process(mut self, path: impl AsRef<Path>) -> Result<Vec<PPToken>> {
+    pub fn process(mut self, path: impl AsRef<Path>) -> Result<(Vec<PPToken>, Span)> {
         // can't be None cause that's just if we've opened it before...
         let content = self.open(path)?.unwrap();
-        self.run(&content)
+        let (src, source) = self.sm.latest();
+        let eof = Span { src, start: source.len(), end: source.len() };
+        Ok((self.run(&content)?, eof))
     }
 
     /// Translation phases 1–3 for one file: read it, register it with the

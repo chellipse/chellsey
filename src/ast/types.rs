@@ -469,6 +469,44 @@ pub enum ExtDeclKind {
     },
 }
 
+#[derive(Debug)]
+pub struct Declaration {
+    pub specifiers: CType,
+    pub declarators: Vec<InitDeclarator>,
+}
+
+#[derive(Debug)]
+pub struct InitDeclarator {
+    pub span: Span,
+    pub name: String,
+    pub ty: DeclaredType,
+    pub init: Option<Expr>,
+}
+
+#[derive(Debug)]
+pub enum DeclaredType {
+    Parsed(Vec<Derived>),
+    Resolved(CType),
+}
+
+impl DeclaredType {
+    pub fn resolved(&self) -> &CType {
+        match self {
+            Self::Resolved(ty) => ty,
+            Self::Parsed(_) => panic!("sema must resolve declared types before HIR generation"),
+        }
+    }
+}
+
+// Case values are integer constant expressions (6.8.4.2p3). Statements
+// following a block label are siblings reached by fallthrough (6.8.2).
+#[derive(Debug)]
+pub enum LabelKind {
+    Named(String),
+    Case(Expr),
+    Default,
+}
+
 pub struct Stmt {
     pub kind: StmtKind,
     pub span: Span,
@@ -508,16 +546,6 @@ pub enum StmtKind {
         disc: Expr,
         body: Box<Stmt>,
     },
-    // `case value: body` — a labeled statement; `value` is an integer constant
-    // expression. Multiple statements after it are siblings reached by fallthrough.
-    Case {
-        value: Expr,
-        body: Box<Stmt>,
-    },
-    // `default: body` — the switch's fall-through target when no case matches.
-    Default {
-        body: Box<Stmt>,
-    },
     // loop/switch jumps; sema checks `break` sits inside a loop or switch and
     // `continue` inside a loop.
     Break,
@@ -526,23 +554,14 @@ pub enum StmtKind {
     Goto {
         label: String,
     },
-    // `label: body` — a labeled statement; the label has function scope and may
-    // be the target of a `goto` that appears before it (a forward jump).
+    // N3220 6.8.1–6.8.2: block labels stand alone; a labeled statement
+    // outside a block owns its following statement. Named labels have
+    // function scope (6.2.1p3).
     Label {
-        name: String,
-        body: Box<Stmt>,
+        kind: LabelKind,
+        body: Option<Box<Stmt>>,
     },
-    // `ty name [= init];` — one declarator per declaration in this subset
-    // (FE-16's declarator lists widen this to a `Vec` later). The parser
-    // leaves `ty` the specifiers' base type and the declarator's derivations
-    // in `derived`; sema completes them into `ty`, the declared type from
-    // then on, and empties `derived`.
-    Decl {
-        ty: CType,
-        derived: Vec<Derived>,
-        name: String,
-        init: Option<Expr>,
-    },
+    Decl(Declaration),
     // an expression evaluated for its side effects (`x = 5;`)
     Expr(Expr),
     Empty,

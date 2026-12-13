@@ -48,6 +48,12 @@ const LPAREN: &str = "(";
 const RPAREN: &str = ")";
 const COMMA: &str = ",";
 
+#[derive(Debug)]
+pub struct TokenStream {
+    pub tokens: Vec<Token>,
+    pub eof: Span,
+}
+
 pub struct Lexer<'a> {
     sm: &'a SourceManager,
 }
@@ -57,11 +63,11 @@ impl<'a> Lexer<'a> {
         Self { sm }
     }
 
-    pub fn lex(self, path: impl AsRef<Path>) -> Result<Vec<Token>> {
+    pub fn lex(self, path: impl AsRef<Path>) -> Result<TokenStream> {
         // translation phases 1–4 live in the `Preprocessor`
-        let tokens = preprocess::Preprocessor::new(self.sm).process(path)?;
+        let (tokens, eof) = preprocess::Preprocessor::new(self.sm).process(path)?;
 
-        promote_all(tokens)
+        Ok(TokenStream { tokens: promote_all(tokens)?, eof })
     }
 }
 

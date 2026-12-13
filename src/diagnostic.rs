@@ -101,7 +101,7 @@ fn show(path: impl AsRef<Path>, slice: &[char], span: &Span, msg: Option<String>
     let source: String = slice.iter().collect();
     let byte_start: usize = slice[..span.start].iter().map(|c| c.len_utf8()).sum();
     let byte_end: usize = byte_start
-        + slice[span.start..=span.end]
+        + slice[span.start..span.end.saturating_add(1).min(slice.len())]
             .iter()
             .map(|c| c.len_utf8())
             .sum::<usize>();

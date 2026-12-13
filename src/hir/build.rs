@@ -16,7 +16,8 @@ use anyhow::anyhow;
 
 use super::types::*;
 use crate::ast::{
-    BinOp, CType, Conv, Expr, ExprKind, ExtDeclKind, IntTy, Stmt, StmtKind, TranslationUnit, UnOp,
+    BinOp, CType, Conv, Expr, ExprKind, ExtDeclKind, InitDeclarator, IntTy, LabelKind, Stmt,
+    StmtKind, TranslationUnit, UnOp,
 };
 use crate::diagnostic::{Error, Span};
 use crate::sema::{ProgramInfo, const_eval_int};
@@ -66,12 +67,10 @@ fn function(
     let mut g = FnGen::new(info, sig.ty.ret.clone());
     // The function scope: parameters are the first locals, in order.
     for p in params {
-        let pname = p
-            .name
-            .as_ref()
-            .expect("sema required names in a definition");
         let local = g.new_local(machine_ty(&p.ty));
-        g.scopes[0].insert(pname.clone(), local);
+        if let Some(name) = &p.name {
+            g.scopes[0].insert(name.clone(), local);
+        }
     }
     // A label may be a forward `goto` target, so number every one up front.
     g.collect_labels(body);
@@ -178,10 +177,14 @@ impl<'a> FnGen<'a> {
     /// sema's label collection.
     fn collect_labels(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::Label { name, body } => {
-                let id = LabelId(self.labels.len() as u32);
-                self.labels.insert(name.clone(), id);
-                self.collect_labels(body);
+            StmtKind::Label { kind, body } => {
+                if let LabelKind::Named(name) = kind {
+                    let id = LabelId(self.labels.len() as u32);
+                    self.labels.insert(name.clone(), id);
+                }
+                if let Some(body) = body {
+                    self.collect_labels(body);
+                }
             }
             StmtKind::Compound(stmts) => {
                 for s in stmts {
@@ -196,9 +199,7 @@ impl<'a> FnGen<'a> {
             }
             StmtKind::While { body, .. }
             | StmtKind::DoWhile { body, .. }
-            | StmtKind::Switch { body, .. }
-            | StmtKind::Case { body, .. }
-            | StmtKind::Default { body } => self.collect_labels(body),
+            | StmtKind::Switch { body, .. } => self.collect_labels(body),
             StmtKind::For { init, body, .. } => {
                 if let Some(init) = init {
                     self.collect_labels(init);
@@ -421,6 +422,21 @@ impl<'a> FnGen<'a> {
         Ok(items)
     }
 
+    fn declare_local(&mut self, items: &mut Vec<Item>, item: &InitDeclarator) -> Result<()> {
+        let ty = item.ty.resolved();
+        let local = self.new_local(object_ty(ty));
+        // The binding precedes its initializer (6.2.1p7), matching sema.
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(item.name.clone(), local);
+        if let Some(init) = &item.init {
+            let value = self.expr_as(items, init, ty)?;
+            self.store(items, local, value.val, machine_ty(ty), &item.span);
+        }
+        Ok(())
+    }
+
     fn stmt(&mut self, items: &mut Vec<Item>, stmt: &Stmt) -> Result<()> {
         match &stmt.kind {
             StmtKind::Compound(stmts) => {
@@ -433,14 +449,9 @@ impl<'a> FnGen<'a> {
                 }));
                 Ok(())
             }
-            StmtKind::Decl { ty, name, init, .. } => {
-                // The name enters scope before its initializer (6.2.1p7,
-                // matching sema); the initializer is just a store to the local.
-                let local = self.new_local(object_ty(ty));
-                self.scopes.last_mut().unwrap().insert(name.clone(), local);
-                if let Some(init) = init {
-                    let v = self.expr_as(items, init, ty)?;
-                    self.store(items, local, v.val, machine_ty(ty), &stmt.span);
+            StmtKind::Decl(decl) => {
+                for item in &decl.declarators {
+                    self.declare_local(items, item)?;
                 }
                 Ok(())
             }
@@ -593,18 +604,6 @@ impl<'a> FnGen<'a> {
                 }));
                 Ok(())
             }
-            StmtKind::Case { value, body } => {
-                // sema converted the label to the promoted controlling type,
-                // so its folded value compares canonically
-                let value =
-                    const_eval_int(value)?.expect("sema validated the case label is constant");
-                items.push(Item::Case { value });
-                self.stmt(items, body)
-            }
-            StmtKind::Default { body } => {
-                items.push(Item::Default);
-                self.stmt(items, body)
-            }
             StmtKind::Break => {
                 let target = self
                     .cf
@@ -637,10 +636,22 @@ impl<'a> FnGen<'a> {
                 items.push(Item::Goto(target));
                 Ok(())
             }
-            StmtKind::Label { name, body } => {
-                let id = *self.labels.get(name).expect("label id pre-collected");
-                items.push(Item::Label(id));
-                self.stmt(items, body)
+            StmtKind::Label { kind, body } => {
+                let label = match kind {
+                    LabelKind::Named(name) => {
+                        Item::Label(*self.labels.get(name).expect("label id pre-collected"))
+                    }
+                    LabelKind::Case(value) => Item::Case {
+                        value: const_eval_int(value)?
+                            .expect("sema validated the case label is constant"),
+                    },
+                    LabelKind::Default => Item::Default,
+                };
+                items.push(label);
+                if let Some(body) = body {
+                    self.stmt(items, body)?;
+                }
+                Ok(())
             }
             StmtKind::Empty => Ok(()),
         }
