@@ -987,7 +987,9 @@ fn stringize_tokens(tokens: &[PPToken], op_span: &Span, call_span: &Span) -> Res
                 text.push(ch);
             }
         } else {
-            text.push_str(&tok.text);
+            // 6.10.5.3p1: preserve each token's original spelling (e.g.
+            // a UCN) even though `text` is normalised for comparison.
+            text.push_str(tok.spelling_text());
         }
     }
     text.push('"');
@@ -1003,6 +1005,7 @@ fn stringize_tokens(tokens: &[PPToken], op_span: &Span, call_span: &Span) -> Res
     }
 
     Ok(PPToken {
+        spelling: None,
         text,
         kind: PPKind::StrLit,
         nl: false,
@@ -1059,8 +1062,11 @@ fn paste_pair(
     } else {
         combined
     };
+    let joined_spelling = format!("{}{}", left.spelling_text(), right.spelling_text());
+    let spelling = (joined_spelling != text).then_some(joined_spelling);
 
     Ok(PPToken {
+        spelling,
         text,
         kind,
         nl: false,
@@ -1290,6 +1296,7 @@ impl<'a> Expander<'a> {
                     };
                     let hs = name_tok.hs.with(&name_tok.text);
                     let tok = PPToken {
+                        spelling: None,
                         text,
                         kind,
                         nl: false,
@@ -1515,6 +1522,12 @@ mod tests {
         assert_eq!(expand_str("OS(X, 2)", &m), r#""123 + 2""#);
         assert_eq!(expand_str("OS2(, x, 1)", &m), r#""z + x""#);
         assert_eq!(expand_str("OS3(, x, 1)", &m), r#""z+x""#);
+        // 6.10.5.3p1: stringification preserves a UCN's spelling, in
+        // both `\u` and `\U` forms, and mixed into an identifier.
+        assert_eq!(expand_str(r"S(\u00e9)", &m), r#""\u00e9""#);
+        assert_eq!(expand_str(r"S(\U000000e9)", &m), r#""\U000000e9""#);
+        assert_eq!(expand_str(r"S(a\u00e9b)", &m), r#""a\u00e9b""#);
+        assert_eq!(expand_str("S(é)", &m), "\"é\"");
 
         // Verify stringized tokens promote cleanly to phase-6 StrLit bytes.
         let toks = expand(
@@ -1529,6 +1542,21 @@ mod tests {
             &promoted[0].kind,
             super::super::TokenKind::StrLit { value, .. } if value == br#""a\nb"'\''x y"#
         ));
+    }
+
+    #[test]
+    fn ucn_identifier_compares_by_decoded_char() {
+        // Spelling is preserved for stringification, but a macro named
+        // with the literal character matches a UCN invocation and vice versa.
+        let m = macros_of(&[("é", "42"), ("\\u00e8", "43")]);
+        assert_eq!(expand_str(r"\u00e9", &m), "42");
+        assert_eq!(expand_str("é", &m), "42");
+        assert_eq!(expand_str("è", &m), "43");
+        assert_eq!(expand_str(r"\U000000e8", &m), "43");
+        // A pasted UCN token likewise stringizes with its spelling.
+        let m = macros_of(&[("S", "(x) #x"), ("XS", "(x) S(x)"), ("CAT", "(a, b) a##b")]);
+        assert_eq!(expand_str(r"XS(CAT(\u00e9, x))", &m), r#""\u00e9x""#);
+        assert_eq!(expand_str(r"XS(CAT(x, \u00e9))", &m), r#""x\u00e9""#);
     }
 
     #[test]

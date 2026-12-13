@@ -155,6 +155,17 @@ struct LiteralSkip {
 /// (N3220 6.4p4). `HeaderName` enables header-name recognition (6.4.7p1) with
 /// precedence over string literals; `PasteSingle` requires a single non-`Other`
 /// token consuming all of `slice` (6.10.5.3p3).
+/// The quote opening a (possibly prefixed) string/character literal at the
+/// start of `slice`, with the prefix length: `None` for ordinary tokens.
+fn literal_quote(slice: &[char]) -> Option<(char, usize)> {
+    match slice {
+        [q @ ('"' | '\''), ..] => Some((*q, 0)),
+        ['u', '8', q @ ('"' | '\''), ..] => Some((*q, 2)),
+        ['u' | 'U' | 'L', q @ ('"' | '\''), ..] => Some((*q, 1)),
+        _ => None,
+    }
+}
+
 pub(crate) fn lex_pp_token(slice: &[char], mode: LexMode) -> Option<(usize, PPKind)> {
     lex_pp_token_with(slice, mode, 0, None)
 }
@@ -298,6 +309,12 @@ impl LogicalSource {
         let mut nl = true;
         let mut ws = true;
         let mut lit_skip = LiteralSkip::default();
+        // End offsets of strictly-invalid (e.g. bad-escape) literals that
+        // were closed leniently: tokens inside them are decomposed as
+        // before, and their closing quote must not be re-read as the
+        // opening quote of an unterminated literal.
+        let mut invalid_str_until = 0usize;
+        let mut invalid_chr_until = 0usize;
 
         while i < self.chars.len() {
             let slice = &self.chars[i..];
@@ -312,6 +329,65 @@ impl LogicalSource {
                 continue;
             }
 
+            // Phase 3 requires every literal to terminate on its line,
+            // even in macro arguments that are dropped unused or in
+            // skipped groups; validate here, not only at promotion.
+            // Strictly-invalid but closed literals (`"\z"`, `''`) keep
+            // the old decomposition (promotion diagnoses them if used).
+            if let Some((quote, prefix_len)) = literal_quote(slice) {
+                let until = if quote == '"' {
+                    invalid_str_until
+                } else {
+                    invalid_chr_until
+                };
+                if i >= until {
+                    let scan = if quote == '"' {
+                        dfa::scan_string_literal(slice)
+                    } else {
+                        dfa::scan_character_constant(slice)
+                    };
+                    let unterminated = |len: usize| {
+                        self.span(i, len.max(1)).into_error(anyhow!(
+                            "unterminated {} literal: missing terminating {quote} character",
+                            if quote == '"' { "string" } else { "character" }
+                        ))
+                    };
+                    match scan {
+                        dfa::LitScan::Matched(_) => {}
+                        dfa::LitScan::Unterminated(end) => {
+                            return Err(unterminated(end).into());
+                        }
+                        dfa::LitScan::Invalid => {
+                            let mut j = prefix_len + 1;
+                            let mut closing = None;
+                            while j < slice.len() {
+                                match slice[j] {
+                                    '\n' => break,
+                                    '\\' => j += 2,
+                                    c if c == quote => {
+                                        closing = Some(j);
+                                        break;
+                                    }
+                                    _ => j += 1,
+                                }
+                            }
+                            match closing {
+                                Some(j) => {
+                                    if quote == '"' {
+                                        invalid_str_until = i + j + 1;
+                                    } else {
+                                        invalid_chr_until = i + j + 1;
+                                    }
+                                }
+                                None => {
+                                    return Err(unterminated(j.min(slice.len())).into());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let mode = if is_header_name_context(&tokens[line_start..]) {
                 LexMode::HeaderName
             } else {
@@ -320,13 +396,16 @@ impl LogicalSource {
 
             if let Some((len, kind)) = lex_pp_token_with(slice, mode, i, Some(&mut lit_skip)) {
                 let span = self.span(i, len);
-                let text = if kind == PPKind::Ident {
-                    dfa::normalize_ident(&slice[..len])
+                let (text, spelling) = if kind == PPKind::Ident {
+                    let text = dfa::normalize_ident(&slice[..len]);
+                    let raw: String = slice[..len].iter().collect();
+                    let spelling = (raw != text).then_some(raw);
+                    (text, spelling)
                 } else {
-                    slice[..len].iter().collect()
+                    (slice[..len].iter().collect(), None)
                 };
                 i += len;
-                tokens.push(PPToken { text, kind, nl, ws, span, hs: HideSet::default() });
+                tokens.push(PPToken { text, spelling, kind, nl, ws, span, hs: HideSet::default() });
                 nl = false;
                 ws = false;
             } else {
@@ -383,6 +462,7 @@ mod tests {
     pub fn tok(text: &str, kind: PPKind, nl: bool, ws: bool) -> PPToken {
         PPToken {
             text: text.to_string(),
+            spelling: None,
             kind,
             nl,
             ws,
@@ -727,12 +807,24 @@ mod tests {
             ]
         );
 
-        // Unterminated literals with many escaped quotes stay linear and preserve
-        // recovery after invalid escapes.
+        // Unterminated literals are rejected at lex time (phase 3), so
+        // even pathological escaped-quote runs error in linear time;
+        // recovery after invalid (but closed) escapes is preserved.
+        let try_tokenize = |s: &str| {
+            let sm = SourceManager::new();
+            let id = sm.add_source(s, PathBuf::from("<test>"));
+            LogicalSource::from_physical(id, sm.chars(id)).tokenize()
+        };
         let many_str = format!("int {}", "\\\"".repeat(10_000));
-        assert!(tokenize(&many_str).len() > 10_000);
+        assert!(try_tokenize(&many_str).is_err());
         let many_chr = format!("int {}", "\\'".repeat(10_000));
-        assert!(tokenize(&many_chr).len() > 10_000);
+        assert!(try_tokenize(&many_chr).is_err());
+        for bad in ["\"unclosed", "'a", "\"\\z", "x '\\z"] {
+            let err = try_tokenize(bad).err().expect("must err");
+            assert!(err.to_string().contains("unterminated"), "{bad:?}: {err}");
+        }
+        // Closed-but-invalid escapes still decompose for recovery.
+        assert!(tokenize(r#""\z""#).len() > 1);
         assert!(
             tokenize(r#""\z"ok""#)
                 .iter()
@@ -744,9 +836,9 @@ mod tests {
                 .any(|t| t.kind == PPKind::CharConst && t.text == "'a'")
         );
 
-        // NUL byte, unterminated string/char, trailing backslash produce `Other`
-        // and are rejected cleanly during promotion.
-        for bad in ["\0", "\"unclosed", "'a", "int x\\"] {
+        // NUL byte and trailing backslash produce `Other` and are
+        // rejected cleanly during promotion.
+        for bad in ["\0", "int x\\"] {
             let toks = tokenize(bad);
             assert!(promote_all(toks).is_err(), "{bad:?} must fail promote");
         }

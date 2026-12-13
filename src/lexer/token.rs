@@ -400,6 +400,10 @@ pub enum PPKind {
 #[derive(Clone)]
 pub struct PPToken {
     pub text: String,
+    // Original source spelling when `text` was normalised (a UCN in an
+    // identifier): stringification must preserve it (6.10.5.3p1) while
+    // identifier comparison uses the decoded `text`. None otherwise.
+    pub spelling: Option<String>,
     pub kind: PPKind,
     pub nl: bool,
     pub ws: bool,
@@ -427,6 +431,10 @@ impl PartialEq for PPToken {
 }
 
 impl PPToken {
+    pub fn spelling_text(&self) -> &str {
+        self.spelling.as_deref().unwrap_or(&self.text)
+    }
+
     /// 6.4.6p3: canonical punctuator, mapping digraphs (`<:`, `:>`, `<%`, `%>`,
     /// `%:`, `%:%:`) to the same variant as their primary spelling.
     pub(crate) fn punct(&self) -> Option<Punct> {

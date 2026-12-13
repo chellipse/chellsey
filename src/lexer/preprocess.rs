@@ -4,7 +4,7 @@
 //! machinery (definitions, hide sets, expansion) in `directive.rs`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -364,6 +364,9 @@ pub struct Preprocessor<'a> {
     // N3220 6.10.3: included definitions remain visible in the includer.
     macros: directive::Macros,
     loaded: HashMap<PathBuf, SourceId>,
+    // Canonical paths of files that contained `#pragma once` (gcc
+    // extension): later inclusions of the same file are skipped.
+    once_files: HashSet<PathBuf>,
 }
 
 impl<'a> Preprocessor<'a> {
@@ -396,7 +399,7 @@ impl<'a> Preprocessor<'a> {
             "__FILE__".to_owned(),
             directive::MacroDef::predefined_file(),
         );
-        Self { sm, macros, loaded: HashMap::new() }
+        Self { sm, macros, loaded: HashMap::new(), once_files: HashSet::new() }
     }
 
     /// Preprocess `path` and everything it includes into one pp-token stream.
@@ -408,6 +411,13 @@ impl<'a> Preprocessor<'a> {
         let mut out = Vec::new();
         self.run_file(src, 0, &mut out)?;
         Ok((out, eof))
+    }
+
+    // Identity of a file for `#pragma once`: its canonicalised path, so
+    // different spellings (`a.h`, `./a.h`, symlinks) count as one file.
+    fn file_key(&self, src: SourceId) -> PathBuf {
+        let path = self.sm.path(src);
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     }
 
     fn load_file(&mut self, path: &Path) -> Result<SourceId> {
@@ -433,6 +443,14 @@ impl<'a> Preprocessor<'a> {
             match line {
                 Line::Directive { tokens, eol_phys } => {
                     let dir = Directive::parse(tokens, eol_phys);
+                    // gcc honours `#pragma once` even in a skipped group.
+                    if let Directive::Pragma { rest, .. } = &dir
+                        && rest
+                            .first()
+                            .is_some_and(|t| t.kind == PPKind::Ident && t.text == "once")
+                    {
+                        self.once_files.insert(self.file_key(src));
+                    }
                     if !conds.is_active() && !matches!(dir, Directive::Conditional { .. }) {
                         continue;
                     }
@@ -702,6 +720,9 @@ impl<'a> Preprocessor<'a> {
         let anchor = rest.first().unwrap_or(name);
         let path = fs::canonicalize(&path)
             .map_err(|e| anchor.err(format!("cannot include {}: {e}", path.display())))?;
+        if self.once_files.contains(&path) {
+            return Ok(());
+        }
         let header = path.display();
         let src = self
             .load_file(&path)
@@ -769,6 +790,7 @@ impl<'a> Preprocessor<'a> {
                 };
                 if let Some((name, used)) = matched {
                     out.push(PPToken {
+                        spelling: None,
                         text: if directive::is_defined(&self.macros, name) {
                             "1"
                         } else {
@@ -1045,6 +1067,7 @@ fn emit_embed_tokens(bytes: &[u8], params: EmbedParams, anchor: &PPToken) -> Vec
     for (i, &byte) in bytes.iter().enumerate() {
         if i != 0 {
             result.push(PPToken {
+                spelling: None,
                 text: ",".into(),
                 kind: PPKind::Punct,
                 nl: false,
@@ -1054,6 +1077,7 @@ fn emit_embed_tokens(bytes: &[u8], params: EmbedParams, anchor: &PPToken) -> Vec
             });
         }
         result.push(PPToken {
+            spelling: None,
             text: byte.to_string(),
             kind: PPKind::PPNumber,
             nl: false,
@@ -1563,6 +1587,17 @@ mod tests {
         let source = format!(
             "#define H <{}/c_test_files/preprocessor/pp_include_twice.h>\n#include H\n",
             env!("CARGO_MANIFEST_DIR")
+        );
+        assert_eq!(texts(&preprocess_str(&source)), ["x", "+=", "21", ";"]);
+    }
+
+    #[test]
+    fn pragma_once_by_canonical_path() {
+        // `./` spelling of the same file must not re-include it.
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let source = format!(
+            "#include \"{dir}/c_test_files/preprocessor/pp_pragma_once.h\"\n\
+             #include \"{dir}/c_test_files/preprocessor/./pp_pragma_once.h\"\n"
         );
         assert_eq!(texts(&preprocess_str(&source)), ["x", "+=", "21", ";"]);
     }
