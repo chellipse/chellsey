@@ -65,6 +65,12 @@ impl<'a> Lexer<'a> {
 
         Ok(TokenStream { tokens: promote_all(tokens, self.mode)?, eof })
     }
+
+    /// `-E`: phases 1–4 only, printed as C source text; `line_markers` off
+    /// is `-P`.
+    pub fn preprocess(self, path: impl AsRef<Path>, line_markers: bool) -> Result<String> {
+        preprocess::Preprocessor::new(self.sm, self.mode).print(path, line_markers)
+    }
 }
 
 /// Phases 5–7: promote each preprocessing token into a real token, and

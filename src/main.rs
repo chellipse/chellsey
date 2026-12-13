@@ -36,6 +36,13 @@ struct Cli {
     // Language mode, spelled as gcc's `-std=` (gcc 15's default).
     #[arg(long = "std", value_name = "MODE", default_value = "gnu23")]
     std: LangMode,
+    // Preprocess only: print the translation unit after phase 4 to stdout
+    // (or `-o`), as gcc's `-E`.
+    #[arg(short = 'E')]
+    preprocess: bool,
+    // With `-E`, omit line markers.
+    #[arg(short = 'P')]
+    no_line_markers: bool,
 }
 
 fn main() {
@@ -52,11 +59,17 @@ fn main() {
     let sources = SourceManager::new();
     let mut failed = false;
     for path in cli.input.iter() {
-        let out = cli
-            .output
-            .clone()
-            .unwrap_or_else(|| path.with_extension("o"));
-        if let Err(e) = compile(&sources, path, &out, cli.std, &cli.dump) {
+        let result = if cli.preprocess {
+            let markers = !cli.no_line_markers;
+            preprocess(&sources, path, cli.output.as_deref(), cli.std, markers)
+        } else {
+            let out = cli
+                .output
+                .clone()
+                .unwrap_or_else(|| path.with_extension("o"));
+            compile(&sources, path, &out, cli.std, &cli.dump)
+        };
+        if let Err(e) = result {
             // A span-carrying error resolves against the source store;
             // anything else (e.g. a failed file open) has no source location.
             match e.downcast_ref::<diagnostic::Error>() {
@@ -69,6 +82,21 @@ fn main() {
     if failed {
         std::process::exit(1);
     }
+}
+
+fn preprocess(
+    sources: &SourceManager,
+    path: &Path,
+    out: Option<&Path>,
+    mode: LangMode,
+    line_markers: bool,
+) -> anyhow::Result<()> {
+    let text = lexer::Lexer::new(sources, mode).preprocess(path, line_markers)?;
+    match out {
+        Some(out) => std::fs::write(out, text)?,
+        None => std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes())?,
+    }
+    Ok(())
 }
 
 fn compile(

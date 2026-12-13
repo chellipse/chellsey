@@ -13,7 +13,11 @@ use std::{
 
 use anyhow::{Result, anyhow};
 
-use super::{HideSet, LogicalSource, PPKind, PPToken, Punct, TokenizedSource, directive};
+use super::{
+    HideSet, LexMode, LogicalSource, PPKind, PPToken, Punct, TokenizedSource,
+    directive::{self, ExpansionLoc as _},
+    lex_pp_token,
+};
 use crate::diagnostic::{SourceId, SourceManager, Span};
 use crate::types::{LangMode, Std};
 
@@ -165,7 +169,7 @@ enum Directive<'t> {
     Conditional { kind: Conditional, name: &'t PPToken, rest: &'t [PPToken] },
     Define { name: &'t PPToken, rest: &'t [PPToken] },
     Undef { name: &'t PPToken, rest: &'t [PPToken] },
-    Include { name: &'t PPToken, rest: &'t [PPToken] },
+    Include { name: &'t PPToken, rest: &'t [PPToken], eol_phys: usize },
     Embed { name: &'t PPToken, rest: &'t [PPToken] },
     Line { name: &'t PPToken, rest: &'t [PPToken], eol_phys: usize },
     Error { name: &'t PPToken, rest: &'t [PPToken] },
@@ -205,7 +209,7 @@ impl<'t> Directive<'t> {
             "endif" => Self::Conditional { kind: Conditional::Endif, name, rest },
             "define" => Self::Define { name, rest },
             "undef" => Self::Undef { name, rest },
-            "include" => Self::Include { name, rest },
+            "include" => Self::Include { name, rest, eol_phys },
             "embed" => Self::Embed { name, rest },
             "line" => Self::Line { name, rest, eol_phys },
             "error" => Self::Error { name, rest },
@@ -331,6 +335,7 @@ impl CondStack {
 
 // Per-file presumed line and file name for `#line`, `__LINE__`, and `__FILE__`
 // (N3220 6.10.6, 6.10.10.1). Physical locations stay owned by `SourceManager`.
+#[derive(Clone)]
 struct PresumedLocation<'a> {
     sm: &'a SourceManager,
     src: SourceId,
@@ -349,6 +354,12 @@ impl<'a> PresumedLocation<'a> {
         if let Some(file) = new_file {
             self.file = file;
         }
+    }
+
+    // The presumed number of the line after the one ending at `eol_phys`.
+    fn next_line(&self, eol_phys: usize) -> u64 {
+        let next_phys = self.sm.line_of_offset(self.src, eol_phys) as i64 + 1;
+        u64::try_from(next_phys + self.line_offset).unwrap_or(1)
     }
 }
 
@@ -372,6 +383,9 @@ pub struct Preprocessor<'a> {
     // Canonical paths of files that contained `#pragma once` (gcc
     // extension): later inclusions of the same file are skipped.
     once_files: HashSet<PathBuf>,
+    // `-E` only: what the printer needs besides the tokens, keyed by the
+    // output index it precedes. `None` on the compile path.
+    events: Option<Vec<(usize, PrintEvent<'a>)>>,
 }
 
 impl<'a> Preprocessor<'a> {
@@ -411,12 +425,36 @@ impl<'a> Preprocessor<'a> {
             macros,
             loaded: HashMap::new(),
             once_files: HashSet::new(),
+            events: None,
         }
     }
 
     /// Preprocess `path` and everything it includes into one pp-token stream.
     /// The span is the root file's end, for diagnostics at end of input.
     pub fn process(mut self, path: impl AsRef<Path>) -> Result<(Vec<PPToken>, Span)> {
+        let src = self.load_root(path)?;
+        let eof = self.sm.eof_span(src);
+        let mut out = Vec::new();
+        self.run_file(src, 0, &mut out)?;
+        Ok((out, eof))
+    }
+
+    /// `-E`: preprocess `path` and print the result as C source text, with
+    /// gcc-style line markers unless `markers` is off (`-P`).
+    pub fn print(mut self, path: impl AsRef<Path>, markers: bool) -> Result<String> {
+        let src = self.load_root(path)?;
+        self.print_source(src, markers)
+    }
+
+    fn print_source(mut self, src: SourceId, markers: bool) -> Result<String> {
+        self.events = Some(Vec::new());
+        let mut out = Vec::new();
+        self.run_file(src, 0, &mut out)?;
+        let events = self.events.take().unwrap_or_default();
+        Ok(Printer::new(markers).print(&out, events))
+    }
+
+    fn load_root(&mut self, path: impl AsRef<Path>) -> Result<SourceId> {
         // gcc's ISO (`c*`) modes define `__STRICT_ANSI__` as an ordinary
         // macro, one a program may `#undef` or redefine
         if !self.mode.gnu {
@@ -426,11 +464,13 @@ impl<'a> Preprocessor<'a> {
             self.run_file(builtin, 0, &mut Vec::new())?;
         }
         let path = fs::canonicalize(path)?;
-        let src = self.load_file(&path)?;
-        let eof = self.sm.eof_span(src);
-        let mut out = Vec::new();
-        self.run_file(src, 0, &mut out)?;
-        Ok((out, eof))
+        self.load_file(&path)
+    }
+
+    fn mark(&mut self, at: usize, loc: &PresumedLocation<'a>, line: u64, flag: &'static str) {
+        if let Some(events) = &mut self.events {
+            events.push((at, PrintEvent::Mark { loc: loc.clone(), line, flag }));
+        }
     }
 
     // Identity of a file for `#pragma once`: its canonicalised path, so
@@ -459,17 +499,17 @@ impl<'a> Preprocessor<'a> {
         let mut presumed = PresumedLocation::for_source(self.sm, src);
         let mut conds = CondStack::new();
         let mut lines = LineCursor::new(&tokenized);
+        self.mark(out.len(), &presumed, 1, if depth == 0 { "" } else { " 1" });
 
         while let Some(line) = lines.next() {
             match line {
                 Line::Directive { tokens, eol_phys } => {
                     let dir = Directive::parse(tokens, eol_phys, self.mode);
-                    // gcc honours `#pragma once` even in a skipped group.
-                    if let Directive::Pragma { rest, .. } = &dir
-                        && rest
-                            .first()
-                            .is_some_and(|t| t.kind == PPKind::Ident && t.text == "once")
-                    {
+                    // gcc honours `#pragma once` even in a skipped group, and
+                    // consumes it rather than printing it under `-E`.
+                    let once = matches!(&dir, Directive::Pragma { rest: [t, ..], .. }
+                        if t.kind == PPKind::Ident && t.text == "once");
+                    if once {
                         self.once_files.insert(self.file_key(src));
                     }
                     if !conds.is_active() && !matches!(dir, Directive::Conditional { .. }) {
@@ -496,9 +536,17 @@ impl<'a> Preprocessor<'a> {
                         Directive::Undef { name, rest } => {
                             directive::undef(&mut self.macros, name, rest)?;
                         }
-                        Directive::Pragma { name, rest } => self.pragma(name, rest)?,
+                        Directive::Pragma { name, rest } => {
+                            self.pragma(name, rest)?;
+                            if !once && let Some(events) = &mut self.events {
+                                let line = presumed.line(&name.span);
+                                let pragma = PrintEvent::Pragma { line, tokens: rest.to_vec() };
+                                events.push((out.len(), pragma));
+                            }
+                        }
                         Directive::Line { name, rest, eol_phys } => {
                             self.line_directive(&mut presumed, name, rest, eol_phys)?;
+                            self.mark(out.len(), &presumed, presumed.next_line(eol_phys), "");
                         }
                         Directive::Error { name, rest } => {
                             return Err(name.err(format_diagnostic(name, rest)).into());
@@ -513,8 +561,11 @@ impl<'a> Preprocessor<'a> {
                         Directive::Embed { name, rest } => {
                             out.extend(self.embed(src, name, rest, &presumed)?);
                         }
-                        Directive::Include { name, rest } => {
-                            self.include(src, depth, name, rest, &presumed, out)?;
+                        Directive::Include { name, rest, eol_phys } => {
+                            if self.include(src, depth, name, rest, &presumed, out)? {
+                                let back = presumed.next_line(eol_phys);
+                                self.mark(out.len(), &presumed, back, " 2");
+                            }
                         }
                     }
                 }
@@ -725,6 +776,7 @@ impl<'a> Preprocessor<'a> {
         Ok(emit_embed_tokens(&bytes, params, name))
     }
 
+    // Whether the file was entered: `#pragma once` may skip it.
     fn include(
         &mut self,
         current_src: SourceId,
@@ -733,7 +785,7 @@ impl<'a> Preprocessor<'a> {
         rest: &[PPToken],
         presumed: &PresumedLocation<'_>,
         out: &mut Vec<PPToken>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if depth >= MAX_INCLUDE_DEPTH {
             return Err(name.err("include nesting exceeds 200").into());
         }
@@ -745,13 +797,14 @@ impl<'a> Preprocessor<'a> {
         let path = fs::canonicalize(&path)
             .map_err(|e| anchor.err(format!("cannot include {}: {e}", path.display())))?;
         if self.once_files.contains(&path) {
-            return Ok(());
+            return Ok(false);
         }
         let header = path.display();
         let src = self
             .load_file(&path)
             .map_err(|e| anchor.err(format!("cannot include {header}: {e}")))?;
-        self.run_file(src, depth + 1, out)
+        self.run_file(src, depth + 1, out)?;
+        Ok(true)
     }
 
     // N3220 6.10.2p13 protects defined operands before ordinary replacement.
@@ -836,6 +889,140 @@ impl<'a> Preprocessor<'a> {
         }
         out
     }
+}
+
+// What `-E` prints besides the tokens: a gcc line marker (`# line "file"
+// flag`, after which `loc` places the tokens) or a `#pragma` line.
+enum PrintEvent<'a> {
+    Mark { loc: PresumedLocation<'a>, line: u64, flag: &'static str },
+    Pragma { line: u64, tokens: Vec<PPToken> },
+}
+
+// `-E` output: each token in its source spelling, the tokens of one source
+// line on one output line. A token with leading white space gets one space
+// before it, and so does one that would otherwise re-lex differently glued
+// to what precedes it (gcc's "avoid paste"). With markers, a gap of 8 or
+// more lines becomes a marker, as in gcc; without (`-P`), gaps vanish.
+struct Printer<'a> {
+    markers: bool,
+    text: String,
+    loc: Option<PresumedLocation<'a>>,
+    line: u64,
+    // The last token on the output line ("" at its start), and the one
+    // glued directly before it, if any.
+    prev: String,
+    before: String,
+}
+
+impl<'a> Printer<'a> {
+    fn new(markers: bool) -> Self {
+        Self {
+            markers,
+            text: String::new(),
+            loc: None,
+            line: 1,
+            prev: String::new(),
+            before: String::new(),
+        }
+    }
+
+    fn print(mut self, tokens: &[PPToken], events: Vec<(usize, PrintEvent<'a>)>) -> String {
+        let mut events = events.into_iter().peekable();
+        for (i, token) in tokens.iter().enumerate() {
+            while let Some((_, event)) = events.next_if(|(at, _)| *at == i) {
+                self.event(event);
+            }
+            // Every token is spanned in the file read when it was produced
+            // (macro output takes its invocation's span), the one `loc` places.
+            if let Some(loc) = &self.loc {
+                let line = loc.line(&token.span);
+                self.advance(line);
+            }
+            self.word(token.spelling_text(), token.ws);
+        }
+        for (_, event) in events {
+            self.event(event);
+        }
+        self.end_line();
+        self.text
+    }
+
+    fn event(&mut self, event: PrintEvent<'a>) {
+        match event {
+            PrintEvent::Mark { loc, line, flag } => {
+                self.end_line();
+                if self.markers {
+                    self.text += &format!("# {line} {}{flag}\n", loc.file);
+                }
+                self.loc = Some(loc);
+                self.line = line;
+            }
+            PrintEvent::Pragma { line, tokens } => {
+                self.advance(line);
+                self.end_line();
+                self.word("#pragma", false);
+                for (i, token) in tokens.iter().enumerate() {
+                    self.word(token.spelling_text(), i == 0 || token.ws);
+                }
+                self.end_line();
+            }
+        }
+    }
+
+    // Move the output to presumed line `line`, if it lies ahead.
+    fn advance(&mut self, line: u64) {
+        if line <= self.line {
+            return;
+        }
+        if !self.markers {
+            self.end_line();
+        } else if line - self.line < 8 {
+            for _ in self.line..line {
+                self.text.push('\n');
+            }
+            self.prev.clear();
+        } else if let Some(loc) = &self.loc {
+            let file = loc.file.clone();
+            self.end_line();
+            self.text += &format!("# {line} {file}\n");
+        }
+        self.line = line;
+    }
+
+    fn end_line(&mut self) {
+        if !self.prev.is_empty() {
+            self.text.push('\n');
+            self.line += 1;
+            self.prev.clear();
+        }
+    }
+
+    fn word(&mut self, spelling: &str, ws: bool) {
+        if self.prev.is_empty() {
+            self.before.clear();
+        } else if ws || pastes(&self.before, &self.prev, spelling) {
+            self.text.push(' ');
+            self.before.clear();
+        } else {
+            self.before = std::mem::take(&mut self.prev);
+        }
+        self.text.push_str(spelling);
+        self.prev = spelling.to_owned();
+    }
+}
+
+// Whether printing `next` straight after `prev` (itself glued after
+// `before`, or "") would re-lex differently: `prev` must remain one whole
+// token, `before` too (`.` `.` `.`), and no comment may open.
+fn pastes(before: &str, prev: &str, next: &str) -> bool {
+    // whether maximal munch over `head` `tail` `next` glued reads past `head`
+    let overruns = |head: &str, tail: &str| {
+        let chars: Vec<char> = [head, tail, next].concat().chars().collect();
+        lex_pp_token(&chars, LexMode::Normal).map(|(len, _)| len) != Some(head.chars().count())
+    };
+    prev.ends_with('/') && next.starts_with(['/', '*'])
+        || overruns(prev, "")
+        || !before.is_empty() && overruns(before, prev)
 }
 
 fn open_readable_file(path: &Path) -> std::io::Result<fs::File> {
@@ -2350,5 +2537,73 @@ attr0
             ")".repeat(5_000)
         );
         assert!(!preprocess_str(&blocked).is_empty());
+    }
+
+    fn print_str(s: &str, markers: bool) -> String {
+        let sm = SourceManager::new();
+        let src = sm.add_source(s, PathBuf::from("test.c"));
+        Preprocessor::new(&sm, LangMode::default())
+            .print_source(src, markers)
+            .unwrap()
+    }
+
+    #[test]
+    fn print_spacing_and_avoid_paste() {
+        let src = r#"#define P +
+#define M -
+#define D .
+#define E(x) x
+#define S /
+#define STR(x) #x
+int  x=P P 1;
+E(+)+E(+) M>D D D E(.)E(.)E(.)
+S/ S* a.E(1) x E(1) E(-)- E(<)<= E(%):
+STR(a  +  "b\n") L"s\x41" '\'' u8"x" éx x+++++y
+"#;
+        assert_eq!(
+            print_str(src, false),
+            r#"int x=+ + 1;
++ + + - >. . . .. .
+/ / / * a. 1 x 1 - - < <= % :
+"a + \"b\\n\"" L"s\x41" '\'' u8"x" éx x+++++y
+"#
+        );
+    }
+
+    #[test]
+    fn print_line_markers_and_directives() {
+        with_temp_dir("print", |dir| {
+            let header = dir.join("a.h");
+            let main = dir.join("main.c");
+            fs::write(&header, "int b;\n#pragma once\n").unwrap();
+            fs::write(dir.join("d.bin"), "AB").unwrap();
+            fs::write(
+                &main,
+                "int a;\n#include \"a.h\"\nint c;\n#include \"a.h\"\n#line 50 \"virt.c\"\n\
+                 int d;\n\n\nint e;\n\n\n\n\n\n\n\n\n\nint f;\n#pragma weak f\n\
+                 #embed \"d.bin\" prefix(0,)\n",
+            )
+            .unwrap();
+            let print = |markers| {
+                let sm = SourceManager::new();
+                Preprocessor::new(&sm, LangMode::default())
+                    .print(&main, markers)
+                    .unwrap()
+            };
+            let quoted = |path: &Path| quote_file_name(&fs::canonicalize(path).unwrap());
+            let (m, h) = (quoted(&main), quoted(&header));
+            assert_eq!(
+                print(true),
+                format!(
+                    "# 1 {m}\nint a;\n# 1 {h} 1\nint b;\n# 3 {m} 2\nint c;\n\
+                     # 50 \"virt.c\"\nint d;\n\n\nint e;\n# 63 \"virt.c\"\nint f;\n\
+                     #pragma weak f\n0,65,66\n"
+                )
+            );
+            assert_eq!(
+                print(false),
+                "int a;\nint b;\nint c;\nint d;\nint e;\nint f;\n#pragma weak f\n0,65,66\n"
+            );
+        });
     }
 }
