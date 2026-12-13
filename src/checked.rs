@@ -219,6 +219,10 @@ impl FuncSig {
         self.decl
     }
 
+    pub fn span(&self) -> &Span {
+        &self.span
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -295,6 +299,10 @@ impl ObjInfo {
     pub fn ty(&self) -> &ObjectTy {
         &self.ty
     }
+
+    pub fn span(&self) -> &Span {
+        &self.span
+    }
 }
 
 /// A function-scoped `goto` label (N3220 6.2.1p3, 6.2.3), indexed by `LabelId`.
@@ -312,6 +320,10 @@ impl LabelInfo {
 
     pub fn func(&self) -> FuncId {
         self.func
+    }
+
+    pub fn span(&self) -> &Span {
+        &self.span
     }
 }
 
