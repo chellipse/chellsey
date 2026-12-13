@@ -404,10 +404,10 @@ pub struct FuncHeader {
 
 #[derive(Debug)]
 pub enum ExtDeclKind {
-    // `ret ident(params) { body }`
+    // `ret ident(params) { body }` (N3220 6.9.2)
     FuncDef { header: FuncHeader, body: Stmt },
-    // `ret ident(params);`
-    FuncDecl(FuncHeader),
+    // `specifiers init-declarator-list ;` (N3220 6.7.1, 6.9)
+    Decl(Vec<InitDeclarator>),
 }
 
 #[derive(Debug)]
@@ -571,6 +571,7 @@ impl fmt::Display for BinOp {
 /// are distinct node kinds (`Deref`/`AddrOf`/`IncDec`), not `UnOp`s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
+    Plus,
     Neg,
     Not,
     BitNot,

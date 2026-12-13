@@ -13,8 +13,9 @@ int main(void) { return 0; }
 int f(void)[3];
 int main(void) { return 0; }
 // ---
-// tbd: local function declarations are not yet supported
-int main(void) { int g(void); return 0; }
+// error: `f` declared as a function returning a function
+int f(void)(void);
+int main(void) { return 0; }
 // ---
 // tbd: file-scope variable declarations are not yet supported
 int x;
@@ -71,3 +72,45 @@ int main(void) { return 0; }
 // error: redeclaration of parameter `x`
 int f(int (*g)(int x, int x));
 int main(void) { return 0; }
+// ---
+// error: function `f` cannot have an initializer
+int f(void) = 0;
+int main(void) { return 0; }
+// ---
+// error: function `g` cannot have an initializer
+int main(void) { int g(void) = 0; return 0; }
+// ---
+// error: expected ';'
+int f(void), g(void) { return 0; }
+int main(void) { return 0; }
+// ---
+// error: call to undeclared function `g`
+int main(void) { { int g(int); } return g(1); }
+// ---
+// error: conflicting declaration of `g`
+void f(void) { int g(int); }
+int g(int a, int b) { return a + b; }
+int main(void) { return 0; }
+// ---
+// error: conflicting declaration of `g`
+int main(void) { int g = 1; int g(void); return 0; }
+// ---
+// error: conflicting declaration of `g`
+void f(int g) { int g(void); }
+int main(void) { return 0; }
+// ---
+// error: conflicting declaration of `g`
+void f(void) { int (*g(void))[3]; }
+int main(void) { int (*g(void))[4]; return 0; }
+// ---
+// error: left operand of `=` is not assignable
+int f(void) { return 0; }
+int main(void) { f = 0; return 0; }
+// ---
+// error: operand of `++`/`--` is not a modifiable lvalue
+int f(void) { return 0; }
+int main(void) { f++; return 0; }
+// ---
+// error: left operand of compound assignment is not assignable
+int f(void) { return 0; }
+int main(void) { f += 1; return 0; }

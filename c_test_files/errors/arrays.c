@@ -92,6 +92,30 @@ int main(void) { int (*p)[] = 0; p++; return 0; }
 int main(void) { int (*p)[] = 0; p += 1; return 0; }
 // ---
 // error: arithmetic on pointer to incomplete type
+/* Parameter objects have no linkage (N3220 6.2.2p6), so a definition's
+   parameter keeps its own declared type rather than an earlier prototype's
+   bound. */
 int sum(int (*row)[4]);
 int sum(int (*row)[]) { return (*(row + 0))[0]; }
 int main(void) { int a[4]; a[0] = 3; return sum(&a); }
+// ---
+// error: incompatible types assigning `int (*)[4]` to `int (*)[3]`
+/* A function has linkage (N3220 6.2.2p5), so its composite return type across
+   visible redeclarations governs `return` in its body (6.2.7p4, 6.8.6.4p3). */
+int (*f(void))[3];
+int (*f(void))[] { int a[4]; return &a; }
+int main(void) { return 0; }
+// ---
+// error: incompatible types assigning `int (*)[3]` to `int (*)[4]`
+/* A recursive call inside a definition sees the function's composite
+   parameter type even when the definition's own parameter declarator omits
+   the bound (N3220 6.2.7p4). */
+int sum(int (*row)[4]);
+int sum(int (*row)[]) { int a[3]; return sum(&a); }
+int main(void) { return 0; }
+// ---
+// error: incompatible types assigning `int (*)[3]` to `int (*)[4]`
+/* A block-scope redeclaration composites with a visible file-scope
+   declaration of the same function (N3220 6.2.7p4). */
+int (*g(void))[3];
+int main(void) { int (*g(void))[]; int (*p)[4] = g(); return p != 0; }

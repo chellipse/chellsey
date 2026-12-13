@@ -10,9 +10,9 @@ use crate::ast::{CType, Conv, FuncTy, IntTy, Layout};
 use crate::diagnostic::Span;
 use crate::types::{DeclId, FuncId, IBinOp, IPred, IdTable, LabelId, Type};
 
-/// A file-scope function entity (N3220 6.2.7p4), indexed by `FuncId`.
-/// Compatible redeclarations denote one entity whose `ty` is the composite of
-/// the declarations seen so far.
+/// A function entity with linkage (N3220 6.2.2p5, 6.2.7p4), indexed by `FuncId`.
+/// Compatible redeclarations across the translation unit denote one entity
+/// whose `ty` is the composite of the declarations seen so far.
 #[derive(Debug)]
 pub struct FuncSig {
     pub decl: DeclId,

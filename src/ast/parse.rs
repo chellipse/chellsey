@@ -93,47 +93,78 @@ impl Parser {
 impl Parser {
     // ----- external declarations (FE-15) -----------------------------------
 
-    /// A function definition (`ret f(params) { ... }`) or a function prototype
-    /// (`ret f(params);`). File-scope variables are a later item and diagnose
-    /// as TBD here.
+    /// An external declaration (6.9): a function definition (`ret f(params) { ... }`)
+    /// or a declaration (`specifiers init-declarator-list ;`).
     fn parse_ext_decl(&mut self) -> Result<ExtDecl> {
         let lo = self.cursor;
+        let (base, item_lo, name, mut derived) = self.parse_decl_head()?;
 
-        let ret = self.parse_type_specifiers()?;
+        // `{` opens a function definition when the sole declarator derives a
+        // function first (6.9.2).
+        if self.at(TokenKind::Punct(Punct::LBrace)) {
+            if !matches!(derived.first(), Some(Derived::Func { .. })) {
+                return Err(self.error("expected ';'"));
+            }
+            let Derived::Func { params, varargs, .. } = derived.remove(0) else {
+                unreachable!("just matched");
+            };
+            let header = FuncHeader { ret: ParsedType { base, derived }, name, params, varargs };
+            let body = self.parse_comp_stmt()?;
+            return Ok(ExtDecl {
+                kind: ExtDeclKind::FuncDef { header, body },
+                span: self.spanned(lo),
+            });
+        }
+
+        let decls = self.parse_init_declarator_list(base, item_lo, name, derived)?;
+        Ok(ExtDecl { kind: ExtDeclKind::Decl(decls), span: self.spanned(lo) })
+    }
+
+    /// Parse `declaration-specifiers` and the first declarator (6.7.1), shared
+    /// by external declarations, function definitions, and block declarations.
+    fn parse_decl_head(&mut self) -> Result<(CType, usize, String, Vec<Derived>)> {
+        let base = self.parse_type_specifiers()?;
         if self.at(TokenKind::Punct(Punct::SemiColon)) {
             return Err(self.error("declaration must declare an identifier"));
         }
-        let (ident, mut ret_derived) = self.parse_declarator(Naming::Required)?;
-        let ident = ident.ok_or_else(|| self.error("expected an identifier"))?;
+        let item_lo = self.cursor;
+        let (name, derived) = self.parse_declarator(Naming::Required)?;
+        let name = name.ok_or_else(|| self.error("expected an identifier"))?;
+        Ok((base, item_lo, name, derived))
+    }
 
-        // A function's declarator derives a function first; what it derives
-        // after that is the return type's. Anything else declares an object.
-        if !matches!(ret_derived.first(), Some(Derived::Func { .. })) {
-            return Err(self.spanned(lo).into_error(anyhow!(
-                "file-scope variable declarations are not yet supported (TBD)"
-            )));
+    /// Parse an optional initializer for the first declarator, any remaining
+    /// comma-separated init-declarators, and the terminating `;` (6.7.1).
+    fn parse_init_declarator_list(
+        &mut self,
+        base: CType,
+        mut item_lo: usize,
+        mut name: String,
+        mut derived: Vec<Derived>,
+    ) -> Result<Vec<InitDeclarator>> {
+        let mut declarators = Vec::new();
+        loop {
+            let init = if self.eat(TokenKind::Punct(Punct::Eq)) {
+                Some(self.parse_assign()?)
+            } else {
+                None
+            };
+            declarators.push(InitDeclarator {
+                name,
+                ty: ParsedType { base: base.clone(), derived },
+                init,
+                span: self.spanned(item_lo),
+            });
+            if !self.eat(TokenKind::Punct(Punct::Comma)) {
+                break;
+            }
+            item_lo = self.cursor;
+            let (next_name, next_derived) = self.parse_declarator(Naming::Required)?;
+            name = next_name.ok_or_else(|| self.error("expected an identifier"))?;
+            derived = next_derived;
         }
-        let Derived::Func { params, varargs, .. } = ret_derived.remove(0) else {
-            unreachable!("just matched");
-        };
-
-        let header = FuncHeader {
-            ret: ParsedType { base: ret, derived: ret_derived },
-            name: ident,
-            params,
-            varargs,
-        };
-
-        // '{' opens a body (definition); ';' ends a prototype.
-        let kind = if self.at(TokenKind::Punct(Punct::LBrace)) {
-            let body = self.parse_comp_stmt()?;
-            ExtDeclKind::FuncDef { header, body }
-        } else {
-            self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
-            ExtDeclKind::FuncDecl(header)
-        };
-
-        Ok(ExtDecl { kind, span: self.spanned(lo) })
+        self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
+        Ok(declarators)
     }
 
     /// Fold a specifier run (`unsigned long int`, `long long`, ...) into one
@@ -358,34 +389,8 @@ impl Parser {
 
     fn parse_decl(&mut self) -> Result<Stmt> {
         let lo = self.cursor;
-        let specifiers = self.parse_type_specifiers()?;
-        if self.at(TokenKind::Punct(Punct::SemiColon)) {
-            return Err(self.error("declaration must declare an identifier"));
-        }
-        let mut declarators = Vec::new();
-        loop {
-            let item_lo = self.cursor;
-            let (name, derived) = self.parse_declarator(Naming::Required)?;
-            let name = name.ok_or_else(|| self.error("expected an identifier"))?;
-            if matches!(derived.first(), Some(Derived::Func { .. })) {
-                return Err(self.error("local function declarations are not yet supported (TBD)"));
-            }
-            let init = if self.eat(TokenKind::Punct(Punct::Eq)) {
-                Some(self.parse_assign()?)
-            } else {
-                None
-            };
-            declarators.push(InitDeclarator {
-                name,
-                ty: ParsedType { base: specifiers.clone(), derived },
-                init,
-                span: self.spanned(item_lo),
-            });
-            if !self.eat(TokenKind::Punct(Punct::Comma)) {
-                break;
-            }
-        }
-        self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
+        let (base, item_lo, name, derived) = self.parse_decl_head()?;
+        let declarators = self.parse_init_declarator_list(base, item_lo, name, derived)?;
         Ok(Stmt { kind: StmtKind::Decl(declarators), span: self.spanned(lo) })
     }
 
@@ -694,13 +699,13 @@ impl Parser {
         self.parse_unary()
     }
 
-    /// `parse_unary` — prefix `- ! ~` fold into `Unary`; unary `+` is identity;
-    /// prefix `++`/`--` build an `IncDec`; `*`/`&` build `Deref`/`AddrOf`
-    /// (their operand is a cast-expression, 6.5.3); `sizeof` is TBD here.
+    /// `parse_unary` — prefix `+ - ! ~` fold into `Unary`; prefix `++`/`--`
+    /// build an `IncDec`; `*`/`&` build `Deref`/`AddrOf` (their operand is a
+    /// cast-expression, 6.5.4); `sizeof` is TBD here.
     fn parse_unary(&mut self) -> Result<Expr> {
         let lo = self.cursor;
-        // prefix `++`/`--`: the operand is a unary-expression (6.5.3), and the
-        // node yields the *new* value; distinct from the `- ! ~` folds below.
+        // prefix `++`/`--`: the operand is a unary-expression (6.5.4), and the
+        // node yields the *new* value; distinct from the `+ - ! ~` folds below.
         if let Some(TokenKind::Punct(p @ (Punct::PlusPlus | Punct::MinusMinus))) =
             self.peek().ok().map(|t| t.kind.clone())
         {
@@ -711,14 +716,10 @@ impl Parser {
             return Ok(Expr { kind, span: self.spanned(lo) });
         }
         let op = match self.peek()?.kind.clone() {
+            TokenKind::Punct(Punct::Plus) => UnOp::Plus,
             TokenKind::Punct(Punct::Minus) => UnOp::Neg,
             TokenKind::Punct(Punct::Bang) => UnOp::Not,
             TokenKind::Punct(Punct::Tilde) => UnOp::BitNot,
-            TokenKind::Punct(Punct::Plus) => {
-                // unary plus is the identity on an arithmetic operand
-                self.consume(1);
-                return self.parse_cast_expr();
-            }
             TokenKind::Punct(Punct::Star) => {
                 self.consume(1);
                 let expr = self.parse_cast_expr()?;
@@ -997,6 +998,8 @@ mod tests {
             ("int main(void) { int a = 1, a = 2; }", "a = 2"),
             ("int main(void) { int a = 1, b[]; }", "b[]"),
             ("int main(void) { void *a, b; }", "b"),
+            ("int f(void), g(void)[3];", "g(void)[3]"),
+            ("int f(void), x;", "x"),
         ] {
             let unit = parse(source).unwrap();
             let error = Sema::new().analyze(unit).unwrap_err();
