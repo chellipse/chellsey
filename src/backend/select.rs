@@ -9,10 +9,12 @@ use std::num::NonZeroI32;
 
 use anyhow::anyhow;
 
-use super::abi::{AbiNorm, AbiParam, ArgLoc, CallConv, RetLoc, Signature, SysV64, TransportPlan};
+use super::abi::{
+    AbiNorm, AbiParam, ArgLoc, CallConv, RetLoc, Signature, StackSlot, SysV64, TransportPlan,
+};
 use super::machine::{
-    AluOp, Cc, Extend, FrameOffset, FrameSize, LabelId, LoadMode, MFunc, MInst, MProgram, Mem,
-    NarrowWidth, Reg, ScalarWidth, ShiftOp,
+    AluOp, Cc, Extend, FrameOffset, FrameSize, IncomingOffset, LabelId, LoadMode, MFunc, MInst,
+    MProgram, Mem, NarrowWidth, OutgoingOffset, Reg, ScalarWidth, ShiftOp,
 };
 use crate::diagnostic::{Error, Span};
 use crate::ir::{self, CastKind, IBinOp, IPred, InstKind, SlotId, Terminator, Type, Value};
@@ -20,16 +22,28 @@ use crate::ir::{self, CastKind, IBinOp, IPred, InstKind, SlotId, Terminator, Typ
 type Result<T> = std::result::Result<T, Error>;
 
 /// Single owner of stack-frame offsets for one function: fixed 8-byte SSA
-/// spill slots at `[rbp - 8*(v+1)]` followed by sized, aligned local objects.
+/// spill slots at `[rbp - 8*(v+1)]`, sized/aligned local objects below them,
+/// incoming stack parameters above `rbp`, and a fixed outgoing call-argument
+/// area at `[rsp + 0..outgoing]` sized to the maximum over the function's calls.
 #[derive(Debug, Clone)]
 pub struct FrameLayout {
     spills: u32,
     locals: Vec<FrameOffset>,
+    incoming: usize,
+    outgoing: usize,
     size: i32,
 }
 
 impl FrameLayout {
-    pub fn compute(func: &ir::Function, stack_align: usize) -> Result<Self> {
+    // System V AMD64 psABI §3.2.2 Figure 3.3: saved `rbp` (8 B) + return
+    // address (8 B) sit between `rbp` and the first incoming stack argument.
+    const INCOMING_ARG_BASE: i32 = 16;
+
+    pub fn compute<R>(
+        func: &ir::Function,
+        callee: &TransportPlan<R>,
+        calls: &[TransportPlan<R>],
+    ) -> Result<Self> {
         let spills = func
             .blocks
             .iter()
@@ -38,9 +52,16 @@ impl FrameLayout {
             .map(|d| d + 1)
             .max()
             .unwrap_or(0);
-        // Frame accesses use disp32 below `rbp`; accumulate in `usize` so a
-        // huge local object cannot wrap past the `i32` limit.
+        // Frame and stack-argument accesses use disp32 relative to `rbp`/`rsp`;
+        // accumulate in `usize` so huge objects cannot wrap past the `i32` limit.
         let too_large = || diag(&func.span, "stack frame too large (over 2 GiB)");
+        let incoming = callee.stack_arg_bytes;
+        let max_incoming_disp = (Self::INCOMING_ARG_BASE as usize)
+            .checked_add(incoming)
+            .ok_or_else(too_large)?;
+        if i32::try_from(max_incoming_disp).is_err() {
+            return Err(too_large());
+        }
         let mut used = spills as usize * 8;
         let mut locals = Vec::with_capacity(func.slots.len());
         for ty in &func.slots {
@@ -48,8 +69,13 @@ impl FrameLayout {
             let neg = -i32::try_from(used).map_err(|_| too_large())?;
             locals.push(FrameOffset::new(neg));
         }
-        let size = i32::try_from(used.next_multiple_of(stack_align)).map_err(|_| too_large())?;
-        Ok(Self { spills, locals, size })
+        let outgoing = calls.iter().map(|p| p.stack_arg_bytes).max().unwrap_or(0);
+        let total = used.checked_add(outgoing).ok_or_else(too_large)?;
+        let aligned = total
+            .checked_next_multiple_of(callee.stack_align)
+            .ok_or_else(too_large)?;
+        let size = i32::try_from(aligned).map_err(|_| too_large())?;
+        Ok(Self { spills, locals, incoming, outgoing, size })
     }
 
     pub fn spill(&self, reg: u32) -> FrameOffset {
@@ -59,6 +85,24 @@ impl FrameLayout {
 
     pub fn local(&self, slot: SlotId) -> FrameOffset {
         self.locals[slot.0 as usize]
+    }
+
+    pub fn incoming(&self, slot: StackSlot) -> IncomingOffset {
+        debug_assert!(
+            slot.end() <= self.incoming,
+            "incoming stack argument {slot:?} exceeds callee argument area ({} B)",
+            self.incoming
+        );
+        IncomingOffset::new(Self::INCOMING_ARG_BASE + slot.offset() as i32)
+    }
+
+    pub fn outgoing(&self, slot: StackSlot) -> OutgoingOffset {
+        debug_assert!(
+            slot.end() <= self.outgoing,
+            "outgoing stack argument {slot:?} exceeds reserved outgoing area ({} B)",
+            self.outgoing
+        );
+        OutgoingOffset::new(slot.offset() as i32)
     }
 
     pub fn alloc_size(&self) -> Option<FrameSize> {
@@ -91,6 +135,22 @@ pub fn select_program_with<C: CallConv<Reg = Reg>>(
     Ok(MProgram { funcs })
 }
 
+fn call_signature(
+    callee_params: &HashMap<&str, &[Type]>,
+    callee: &str,
+    args: &[Value],
+    ret_ty: Type,
+) -> Signature {
+    // Prefer the defined callee's parameter types when present in the TU;
+    // external calls currently lack per-argument types in BB IR and fall
+    // back to scalar 64-bit slots until `InstKind::Call` carries arg types.
+    let params = match callee_params.get(callee) {
+        Some(tys) if tys.len() == args.len() => tys.iter().copied().map(AbiParam::plain).collect(),
+        _ => vec![AbiParam::plain(Type::I64); args.len()],
+    };
+    Signature { params, ret: AbiParam::plain(ret_ty) }
+}
+
 fn select_function<C: CallConv<Reg = Reg>>(
     func: &ir::Function,
     callee_params: &HashMap<&str, &[Type]>,
@@ -100,48 +160,78 @@ fn select_function<C: CallConv<Reg = Reg>>(
     let plan = abi
         .classify(&sig)
         .map_err(|e| diag(&func.span, &e.to_string()))?;
-    let frame = FrameLayout::compute(func, plan.stack_align)?;
-    let sel = FuncSel { func, frame, plan, callee_params, abi };
+    let mut call_plans = Vec::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let InstKind::Call { callee, args, ty, .. } = &inst.kind {
+                let call_sig = call_signature(callee_params, callee, args, *ty);
+                let call_plan = abi
+                    .classify(&call_sig)
+                    .map_err(|e| diag(&inst.span, &e.to_string()))?;
+                call_plans.push(call_plan);
+            }
+        }
+    }
+    let frame = FrameLayout::compute(func, &plan, &call_plans)?;
+    let sel = FuncSel { func, frame, plan, call_plans };
     let insts = sel.select()?;
     Ok(MFunc { name: func.name.clone(), frame_size: sel.frame.size(), insts })
 }
 
-struct FuncSel<'a, C: CallConv<Reg = Reg>> {
+struct FuncSel<'a> {
     func: &'a ir::Function,
     frame: FrameLayout,
     plan: TransportPlan<Reg>,
-    callee_params: &'a HashMap<&'a str, &'a [Type]>,
-    abi: &'a C,
+    call_plans: Vec<TransportPlan<Reg>>,
 }
 
-impl<'a, C: CallConv<Reg = Reg>> FuncSel<'a, C> {
+impl<'a> FuncSel<'a> {
     fn select(&self) -> Result<Vec<MInst>> {
         let mut code = vec![MInst::PushRbp, MInst::MovRbpRsp];
         if let Some(size) = self.frame.alloc_size() {
             code.push(MInst::SubRsp(size));
         }
-        // Save each incoming parameter object using its ABI-classified
-        // transport location and object width; typed loads canonicalize narrow
-        // values without relying on high register bits (psABI §3.2.3).
+        // Save register parameters before loading stack parameters through
+        // `rax` so a convention that passes a register argument in `rax`
+        // cannot be clobbered. Typed loads canonicalize narrow values without
+        // relying on high bits of registers or eightbyte slots (psABI §3.2.3).
         for (i, loc) in self.plan.args.iter().enumerate() {
-            match *loc {
-                ArgLoc::Reg { reg, width, norm } => {
-                    emit_norm(reg, norm, &mut code);
-                    code.push(MInst::Store {
-                        addr: Mem::Frame(self.frame.local(SlotId(i as u32))),
-                        src: reg,
-                        width,
-                    });
-                }
+            if let ArgLoc::Reg { reg, width, norm } = *loc {
+                emit_norm(reg, norm, &mut code);
+                code.push(MInst::Store {
+                    addr: Mem::Frame(self.frame.local(SlotId(i as u32))),
+                    src: reg,
+                    width,
+                });
             }
         }
+        for (i, loc) in self.plan.args.iter().enumerate() {
+            if let ArgLoc::Stack { slot, width, norm } = *loc {
+                code.push(MInst::Load {
+                    dst: Reg::Rax,
+                    addr: Mem::Incoming(self.frame.incoming(slot)),
+                    mode: LoadMode::Qword,
+                });
+                emit_norm(Reg::Rax, norm, &mut code);
+                code.push(MInst::Store {
+                    addr: Mem::Frame(self.frame.local(SlotId(i as u32))),
+                    src: Reg::Rax,
+                    width,
+                });
+            }
+        }
+        let mut calls = self.call_plans.iter();
         for block in &self.func.blocks {
             code.push(MInst::Label(LabelId(block.id.0)));
             for inst in &block.insts {
-                self.inst(inst, &mut code)?;
+                self.inst(inst, &mut calls, &mut code)?;
             }
             self.term(&block.term, &mut code)?;
         }
+        debug_assert!(
+            calls.next().is_none(),
+            "unconsumed pre-classified call plan"
+        );
         Ok(code)
     }
 
@@ -171,20 +261,12 @@ impl<'a, C: CallConv<Reg = Reg>> FuncSel<'a, C> {
         });
     }
 
-    fn call_signature(&self, callee: &str, args: &[Value], ret_ty: Type) -> Signature {
-        // Prefer the defined callee's parameter types when present in the TU;
-        // external calls currently lack per-argument types in BB IR and fall
-        // back to scalar 64-bit slots until `InstKind::Call` carries arg types.
-        let params = match self.callee_params.get(callee) {
-            Some(tys) if tys.len() == args.len() => {
-                tys.iter().copied().map(AbiParam::plain).collect()
-            }
-            _ => vec![AbiParam::plain(Type::I64); args.len()],
-        };
-        Signature { params, ret: AbiParam::plain(ret_ty) }
-    }
-
-    fn inst(&self, inst: &ir::Inst, code: &mut Vec<MInst>) -> Result<()> {
+    fn inst(
+        &self,
+        inst: &ir::Inst,
+        calls: &mut std::slice::Iter<'_, TransportPlan<Reg>>,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
         match &inst.kind {
             InstKind::IBin { dst, op, lhs, rhs, .. } => {
                 self.load_val(lhs, Reg::Rax, code)?;
@@ -314,18 +396,25 @@ impl<'a, C: CallConv<Reg = Reg>> FuncSel<'a, C> {
                 code.push(MInst::Store { addr: Mem::Indirect(Reg::Rcx), src: Reg::Rax, width });
                 Ok(())
             }
-            InstKind::Call { dst, callee, args, ty } => {
-                let call_sig = self.call_signature(callee, args, *ty);
-                let call_plan = self
-                    .abi
-                    .classify(&call_sig)
-                    .map_err(|e| diag(&inst.span, &e.to_string()))?;
+            InstKind::Call { dst, callee, args, .. } => {
+                let call_plan = calls.next().expect("every call was pre-classified");
+                // Marshall stack arguments via `rax` before populating argument
+                // registers so scratch use cannot clobber any register argument.
                 for (arg, loc) in args.iter().zip(&call_plan.args) {
-                    match *loc {
-                        ArgLoc::Reg { reg, norm, .. } => {
-                            self.load_val(arg, reg, code)?;
-                            emit_norm(reg, norm, code);
-                        }
+                    if let ArgLoc::Stack { slot, norm, .. } = *loc {
+                        self.load_val(arg, Reg::Rax, code)?;
+                        emit_norm(Reg::Rax, norm, code);
+                        code.push(MInst::Store {
+                            addr: Mem::Outgoing(self.frame.outgoing(slot)),
+                            src: Reg::Rax,
+                            width: slot.slot_width(),
+                        });
+                    }
+                }
+                for (arg, loc) in args.iter().zip(&call_plan.args) {
+                    if let ArgLoc::Reg { reg, norm, .. } = *loc {
+                        self.load_val(arg, reg, code)?;
+                        emit_norm(reg, norm, code);
                     }
                 }
                 code.push(MInst::Call { callee: callee.clone() });
@@ -425,9 +514,9 @@ mod tests {
     }
 
     #[test]
-    fn diagnoses_seven_param_function_at_abi_boundary() {
+    fn selects_seven_param_callee_and_nine_arg_caller() {
         let params = vec![Type::I32; 7];
-        let func = Function {
+        let callee = Function {
             name: "seven".into(),
             params: params.clone(),
             ret_ty: Type::I32,
@@ -439,43 +528,157 @@ mod tests {
             }],
             span: span(),
         };
-        let err = select_program(&Program { funcs: vec![func], data: vec![] }).unwrap_err();
-        assert!(
-            err.inner
-                .to_string()
-                .contains("more than 6 parameters are not yet supported")
-        );
+        let calls = vec![
+            Inst {
+                kind: InstKind::Call {
+                    dst: None,
+                    callee: "ext7".into(),
+                    args: vec![Value::Const(1); 7],
+                    ty: Type::Void,
+                },
+                span: span(),
+            },
+            Inst {
+                kind: InstKind::Call {
+                    dst: None,
+                    callee: "ext9".into(),
+                    args: vec![Value::Const(2); 9],
+                    ty: Type::Void,
+                },
+                span: span(),
+            },
+        ];
+        let caller = Function {
+            name: "caller".into(),
+            params: vec![],
+            ret_ty: Type::Void,
+            slots: vec![],
+            blocks: vec![Block { id: BlockId(0), insts: calls, term: Terminator::Ret(None) }],
+            span: span(),
+        };
+        let prog = select_program(&Program { funcs: vec![callee, caller], data: vec![] }).unwrap();
+        assert!(prog.funcs[0].insts.iter().any(|i| matches!(
+            i,
+            MInst::Load { dst: Reg::Rax, addr: Mem::Incoming(off), mode: LoadMode::Qword }
+                if off.disp() == 16
+        )));
+        // Max outgoing area is 24 B (9-arg call), rounded up to 32 B for 16 B alignment.
+        assert_eq!(prog.funcs[1].frame_size, 32);
+        let outgoing_disps: Vec<i32> = prog.funcs[1]
+            .insts
+            .iter()
+            .filter_map(|i| match i {
+                MInst::Store { addr: Mem::Outgoing(off), width: ScalarWidth::B8, .. } => {
+                    Some(off.disp())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outgoing_disps, vec![0, 0, 8, 16]);
     }
 
     #[test]
-    fn diagnoses_seven_arg_call_at_abi_boundary() {
+    fn odd_stack_arg_call_in_empty_frame_keeps_sixteen_byte_alignment() {
         let call = Inst {
             kind: InstKind::Call {
-                dst: Some(0),
-                callee: "ext".into(),
-                args: vec![Value::Const(1); 7],
-                ty: Type::I32,
+                dst: None,
+                callee: "ext7".into(),
+                args: vec![Value::Const(7); 7],
+                ty: Type::Void,
             },
             span: span(),
         };
         let func = Function {
             name: "caller".into(),
             params: vec![],
-            ret_ty: Type::I32,
+            ret_ty: Type::Void,
+            slots: vec![],
+            blocks: vec![Block { id: BlockId(0), insts: vec![call], term: Terminator::Ret(None) }],
+            span: span(),
+        };
+        let prog = select_program(&Program { funcs: vec![func], data: vec![] }).unwrap();
+        assert_eq!(prog.funcs[0].frame_size, 16);
+    }
+
+    #[test]
+    fn stack_argument_normalization_applies_on_both_sides() {
+        struct StackNormAbi;
+        impl CallConv for StackNormAbi {
+            type Reg = Reg;
+            fn classify(
+                &self,
+                sig: &Signature,
+            ) -> std::result::Result<TransportPlan<Reg>, AbiError> {
+                let mut plan = SysV64.classify(sig)?;
+                for (param, loc) in sig.params.iter().zip(&mut plan.args) {
+                    if let ArgLoc::Stack { width, norm, .. } = loc
+                        && param.ty == Type::I8
+                    {
+                        assert_eq!(*width, ScalarWidth::B1);
+                        *norm = AbiNorm::Extend { width: NarrowWidth::B1, ext: Extend::Sign };
+                    }
+                }
+                Ok(plan)
+            }
+        }
+
+        let mut params = vec![Type::I64; 6];
+        params.push(Type::I8);
+        let callee = Function {
+            name: "narrow_stack".into(),
+            params: params.clone(),
+            ret_ty: Type::Void,
+            slots: params,
+            blocks: vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }],
+            span: span(),
+        };
+        let caller = Function {
+            name: "caller".into(),
+            params: vec![],
+            ret_ty: Type::Void,
             slots: vec![],
             blocks: vec![Block {
                 id: BlockId(0),
-                insts: vec![call],
-                term: Terminator::Ret(Some(Value::Reg(0))),
+                insts: vec![Inst {
+                    kind: InstKind::Call {
+                        dst: None,
+                        callee: "narrow_stack".into(),
+                        args: vec![Value::Const(-5); 7],
+                        ty: Type::Void,
+                    },
+                    span: span(),
+                }],
+                term: Terminator::Ret(None),
             }],
             span: span(),
         };
-        let err = select_program(&Program { funcs: vec![func], data: vec![] }).unwrap_err();
-        assert!(
-            err.inner
-                .to_string()
-                .contains("more than 6 parameters are not yet supported")
-        );
+        let prog = select_program_with(
+            &Program { funcs: vec![callee, caller], data: vec![] },
+            &StackNormAbi,
+        )
+        .unwrap();
+        for f in &prog.funcs {
+            let ext_count = f
+                .insts
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i,
+                        MInst::Extend {
+                            dst: Reg::Rax,
+                            src: Reg::Rax,
+                            width: NarrowWidth::B1,
+                            ext: Extend::Sign,
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(
+                ext_count, 1,
+                "expected stack arg normalization in {}",
+                f.name
+            );
+        }
     }
 
     #[test]

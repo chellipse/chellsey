@@ -7,7 +7,8 @@ pub mod object;
 pub mod select;
 
 pub use abi::{
-    AbiError, AbiNorm, AbiParam, ArgLoc, CallConv, RetLoc, Signature, SysV64, TransportPlan,
+    AbiError, AbiNorm, AbiParam, ArgLoc, CallConv, RetLoc, Signature, StackSlot, SysV64,
+    TransportPlan,
 };
 pub use machine::{
     EncodedFunc, EncodedProgram, InstSink, MFunc, MInst, MProgram, Reloc, RelocKind,

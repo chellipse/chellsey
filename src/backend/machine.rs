@@ -123,6 +123,15 @@ impl ScalarWidth {
             _ => None,
         }
     }
+
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::B1 => 1,
+            Self::B2 => 2,
+            Self::B4 => 4,
+            Self::B8 => 8,
+        }
+    }
 }
 
 /// Legal scalar load forms: narrow loads carry an extension mode; 64-bit loads
@@ -146,12 +155,47 @@ impl LoadMode {
     }
 }
 
-/// Byte displacement below `rbp`, constructed only by `FrameLayout`.
+/// Negative byte displacement below `rbp` for spills and local objects,
+/// constructed only by `FrameLayout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameOffset(i32);
 
 impl FrameOffset {
     pub(super) fn new(disp: i32) -> Self {
+        debug_assert!(disp < 0);
+        Self(disp)
+    }
+
+    pub fn disp(self) -> i32 {
+        self.0
+    }
+}
+
+/// Positive byte displacement above `rbp` for an incoming stack parameter
+/// (psABI §3.2.2 Figure 3.3, starting at `[rbp+16]`), constructed only by
+/// `FrameLayout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncomingOffset(i32);
+
+impl IncomingOffset {
+    pub(super) fn new(disp: i32) -> Self {
+        debug_assert!(disp >= 16);
+        Self(disp)
+    }
+
+    pub fn disp(self) -> i32 {
+        self.0
+    }
+}
+
+/// Non-negative byte displacement above `rsp` for an outgoing call argument
+/// slot (psABI §3.2.3), constructed only by `FrameLayout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutgoingOffset(i32);
+
+impl OutgoingOffset {
+    pub(super) fn new(disp: i32) -> Self {
+        debug_assert!(disp >= 0);
         Self(disp)
     }
 
@@ -179,17 +223,21 @@ impl FrameSize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LabelId(pub u32);
 
-/// Legal memory operand: a frame-relative slot or plain register-indirect pointer.
+/// Legal memory operand: a local frame slot, incoming stack parameter,
+/// outgoing stack argument, or plain register-indirect pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mem {
     Frame(FrameOffset),
+    Incoming(IncomingOffset),
+    Outgoing(OutgoingOffset),
     Indirect(Reg),
 }
 
 impl Mem {
     fn base_code(self) -> u8 {
         match self {
-            Self::Frame(_) => RBP_CODE,
+            Self::Frame(_) | Self::Incoming(_) => RBP_CODE,
+            Self::Outgoing(_) => RSP_CODE,
             Self::Indirect(reg) => reg.code(),
         }
     }
@@ -199,6 +247,8 @@ impl fmt::Display for Mem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Frame(off) => write!(f, "[rbp{:+}]", off.disp()),
+            Self::Incoming(off) => write!(f, "[rbp+{}]", off.disp()),
+            Self::Outgoing(off) => write!(f, "[rsp+{}]", off.disp()),
             Self::Indirect(reg) => write!(f, "[{}]", reg.name64()),
         }
     }
@@ -450,9 +500,18 @@ impl Encoder {
         self.le32(disp);
     }
 
+    fn mem_rsp(&mut self, reg: u8, disp: i32) {
+        // ModRM rm=4 selects SIB; SIB 0x24 = scale 1, no index (4), base rsp (4).
+        self.modrm(0b10, reg, RSP_CODE);
+        self.b(0x24);
+        self.le32(disp);
+    }
+
     fn mem(&mut self, reg: u8, addr: Mem) {
         match addr {
             Mem::Frame(off) => self.mem_rbp(reg, off.disp()),
+            Mem::Incoming(off) => self.mem_rbp(reg, off.disp()),
+            Mem::Outgoing(off) => self.mem_rsp(reg, off.disp()),
             Mem::Indirect(base) => self.modrm(0b00, reg, base.code()),
         }
     }
@@ -813,6 +872,8 @@ mod tests {
     #[test]
     fn both_consumers_handle_every_instruction_form() {
         let off = FrameOffset::new(-8);
+        let inc = IncomingOffset::new(16);
+        let out = OutgoingOffset::new(8);
         let size = FrameSize::new(NonZeroI32::new(16).unwrap());
         let insts = vec![
             MInst::PushRbp,
@@ -826,12 +887,18 @@ mod tests {
                 addr: Mem::Frame(off),
                 mode: LoadMode::Narrow { width: NarrowWidth::B1, ext: Extend::Sign },
             },
+            MInst::Load { dst: Reg::Rax, addr: Mem::Incoming(inc), mode: LoadMode::Qword },
             MInst::Load {
                 dst: Reg::R9,
                 addr: Mem::Indirect(Reg::Rcx),
                 mode: LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Zero },
             },
             MInst::Store { addr: Mem::Frame(off), src: Reg::Rsi, width: ScalarWidth::B1 },
+            MInst::Store {
+                addr: Mem::Outgoing(out),
+                src: Reg::Rax,
+                width: ScalarWidth::B8,
+            },
             MInst::Store {
                 addr: Mem::Indirect(Reg::Rdi),
                 src: Reg::R8,
@@ -872,6 +939,8 @@ mod tests {
 
         let asm = render_asm(&prog);
         assert!(asm.starts_with("all_ops:\n"));
+        assert!(asm.contains("mov rax, qword ptr [rbp+16]\n"));
+        assert!(asm.contains("mov qword ptr [rsp+8], rax\n"));
         assert!(asm.contains("call helper\n"));
         assert!(asm.contains("jne bb1\n"));
 
@@ -884,5 +953,40 @@ mod tests {
 
         let elf = emit_object(&encoded).unwrap();
         assert_eq!(&elf[..4], b"\x7fELF");
+    }
+
+    #[test]
+    fn encodes_incoming_rbp_and_outgoing_rsp_operands() {
+        let insts = vec![
+            MInst::Load {
+                dst: Reg::Rax,
+                addr: Mem::Incoming(IncomingOffset::new(16)),
+                mode: LoadMode::Qword,
+            },
+            MInst::Store {
+                addr: Mem::Outgoing(OutgoingOffset::new(0)),
+                src: Reg::Rax,
+                width: ScalarWidth::B8,
+            },
+            MInst::Store {
+                addr: Mem::Outgoing(OutgoingOffset::new(8)),
+                src: Reg::R8,
+                width: ScalarWidth::B8,
+            },
+        ];
+        let prog = MProgram {
+            funcs: vec![MFunc { name: "stack_ops".into(), frame_size: 16, insts }],
+        };
+        let bytes = encode_program(&prog).funcs.pop().unwrap().bytes;
+        assert_eq!(
+            bytes,
+            vec![
+                // mov rax, qword ptr [rbp+16]
+                0x48, 0x8B, 0x85, 0x10, 0x00, 0x00, 0x00, // mov qword ptr [rsp+0], rax
+                0x48, 0x89, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00,
+                // mov qword ptr [rsp+8], r8
+                0x4C, 0x89, 0x84, 0x24, 0x08, 0x00, 0x00, 0x00,
+            ]
+        );
     }
 }
