@@ -18,7 +18,7 @@ use crate::diagnostic::Span;
 // The machine-type lattice and operator vocabulary are cross-stage
 // (`src/types.rs`); re-exported so this module stays the one-stop import for
 // HIR consumers.
-pub use crate::types::{CastKind, IBinOp, IPred, Type, UbFlags};
+pub use crate::types::{CastKind, IBinOp, IPred, LabelId, Type, UbFlags};
 
 /// A single-assignment temporary, `%n`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,10 +31,6 @@ pub struct LocalId(pub u32);
 /// A region's identity, `r{n}` — the target namespace of `Break`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RegionId(pub u32);
-
-/// A `goto` label, `L{n}`. Function-scoped, like C labels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LabelId(pub u32);
 
 /// An HIR operand: an immediate, a temp, or a float immediate.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -347,12 +343,6 @@ impl fmt::Display for LocalId {
 impl fmt::Display for RegionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "r{}", self.0)
-    }
-}
-
-impl fmt::Display for LabelId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "L{}", self.0)
     }
 }
 

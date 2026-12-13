@@ -10,8 +10,6 @@
 //! `main` falling off the end returns 0 (§2.5) — made *explicit* here, so the
 //! language rule never leaks below the frontend.
 
-use std::collections::HashMap;
-
 use anyhow::anyhow;
 
 use super::types::*;
@@ -21,6 +19,7 @@ use crate::ast::{
 };
 use crate::diagnostic::{Error, Span};
 use crate::sema::{ProgramInfo, const_eval_int};
+use crate::types::{DeclId, FuncId, IdMap};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -44,7 +43,7 @@ pub fn build(unit: &TranslationUnit, info: &ProgramInfo) -> Result<Program> {
     for decl in &unit.decls {
         match &decl.kind {
             ExtDeclKind::FuncDef { ident, params, body, .. } => {
-                funcs.push(function(info, ident, params, body)?);
+                funcs.push(function(info, ident.resolved(), params, body)?);
             }
             // A prototype contributes a signature (already in `info`) but no code.
             ExtDeclKind::FuncDecl { .. } => {}
@@ -55,25 +54,20 @@ pub fn build(unit: &TranslationUnit, info: &ProgramInfo) -> Result<Program> {
 
 fn function(
     info: &ProgramInfo,
-    name: &str,
+    func_id: FuncId,
     params: &[crate::ast::Param],
     body: &Stmt,
 ) -> Result<Function> {
-    let sig = info
-        .funcs
-        .get(name)
-        .expect("sema collected every defined function's signature");
+    let sig = &info.funcs[func_id];
 
     let mut g = FnGen::new(info, sig.ty.ret.clone());
-    // The function scope: parameters are the first locals, in order.
+    // Parameters are the first locals, in order, including unnamed ones.
     for p in params {
-        let local = g.new_local(machine_ty(&p.ty));
-        if let Some(name) = &p.name {
-            g.scopes[0].insert(name.clone(), local);
-        }
+        let decl_id = p.name.resolved();
+        let ty = info.object_ty(decl_id);
+        let local = g.new_local(machine_ty(ty));
+        g.bind_local(decl_id, local);
     }
-    // A label may be a forward `goto` target, so number every one up front.
-    g.collect_labels(body);
 
     // Incoming parameters occupy sized objects; typed loads canonicalize their
     // low bits, so no entry load/convert/store sequence is needed.
@@ -85,7 +79,10 @@ fn function(
         StmtKind::Compound(stmts) => items.extend(g.block_items(stmts)?),
         _ => unreachable!("a function body is a compound statement"),
     };
-    if name == "main" && sig.ty.ret != CType::Void && !matches!(items.last(), Some(Item::Ret(_))) {
+    if sig.name == "main"
+        && sig.ty.ret != CType::Void
+        && !matches!(items.last(), Some(Item::Ret(_)))
+    {
         items.push(Item::Ret(Some(Value::Const(0))));
     }
     let root = Region {
@@ -95,7 +92,7 @@ fn function(
     };
 
     Ok(Function {
-        name: name.to_string(),
+        name: sig.name.clone(),
         params: params.len(),
         ret_ty: machine_ty(&sig.ty.ret),
         locals: g.locals,
@@ -118,14 +115,10 @@ struct FnGen<'a> {
     // the declared return type; `return e` converts `e` to it
     ret: CType,
     locals: Vec<LocalDecl>,
-    // Name → local, one map per open block scope (innermost last). This
-    // mirrors sema's scope discipline exactly, so a name resolves to the same
-    // declaration in both walks; sema already diagnosed the failures.
-    scopes: Vec<HashMap<String, LocalId>>,
+    // Resolved declaration id -> HIR storage slot (no lexical scope stack).
+    local_slots: IdMap<DeclId, LocalId>,
     next_temp: u32,
     next_region: u32,
-    // Label name → id, pre-collected so a forward `goto` has a target.
-    labels: HashMap<String, LabelId>,
     cf: Vec<CfTarget>,
 }
 
@@ -135,10 +128,9 @@ impl<'a> FnGen<'a> {
             info,
             ret,
             locals: Vec::new(),
-            scopes: vec![HashMap::new()],
+            local_slots: IdMap::new(),
             next_temp: 0,
             next_region: 0,
-            labels: HashMap::new(),
             cf: Vec::new(),
         }
     }
@@ -162,52 +154,13 @@ impl<'a> FnGen<'a> {
         id
     }
 
-    /// Resolve a name to its local, innermost scope first. Sema diagnosed
-    /// every unresolved name, so failure here is a compiler bug.
-    fn lookup(&self, name: &str) -> LocalId {
-        *self
-            .scopes
-            .iter()
-            .rev()
-            .find_map(|s| s.get(name))
-            .expect("sema resolved every identifier")
+    fn bind_local(&mut self, decl: DeclId, local: LocalId) {
+        let prev = self.local_slots.insert(decl, local);
+        debug_assert!(prev.is_none(), "each declaration owns one storage slot");
     }
 
-    /// Number every label in the body (they have function scope). Mirrors
-    /// sema's label collection.
-    fn collect_labels(&mut self, stmt: &Stmt) {
-        match &stmt.kind {
-            StmtKind::Label { kind, body } => {
-                if let LabelKind::Named(name) = kind {
-                    let id = LabelId(self.labels.len() as u32);
-                    self.labels.insert(name.clone(), id);
-                }
-                if let Some(body) = body {
-                    self.collect_labels(body);
-                }
-            }
-            StmtKind::Compound(stmts) => {
-                for s in stmts {
-                    self.collect_labels(s);
-                }
-            }
-            StmtKind::If { then, els, .. } => {
-                self.collect_labels(then);
-                if let Some(els) = els {
-                    self.collect_labels(els);
-                }
-            }
-            StmtKind::While { body, .. }
-            | StmtKind::DoWhile { body, .. }
-            | StmtKind::Switch { body, .. } => self.collect_labels(body),
-            StmtKind::For { init, body, .. } => {
-                if let Some(init) = init {
-                    self.collect_labels(init);
-                }
-                self.collect_labels(body);
-            }
-            _ => {}
-        }
+    fn local_of(&self, decl: DeclId) -> LocalId {
+        self.local_slots[decl]
     }
 
     fn emit(&mut self, items: &mut Vec<Item>, kind: InstKind, span: &Span) {
@@ -243,7 +196,7 @@ impl<'a> FnGen<'a> {
     /// computation now (and only once).
     fn place(&mut self, items: &mut Vec<Item>, lv: &Expr) -> Result<Place> {
         match &lv.kind {
-            ExprKind::Ident { name } => Ok(Place::Slot(self.lookup(name))),
+            ExprKind::Ident { name } => Ok(Place::Slot(self.local_of(name.resolved()))),
             ExprKind::Deref { expr: p } => Ok(Place::Mem(self.expr(items, p)?.val)),
             _ => Err(err(&lv.span, "internal: non-lvalue past sema")),
         }
@@ -411,25 +364,20 @@ impl<'a> FnGen<'a> {
         Ok(TV { val: Value::Temp(dst), ty })
     }
 
-    /// The items of a compound statement, in their own scope.
     fn block_items(&mut self, stmts: &[Stmt]) -> Result<Vec<Item>> {
-        self.scopes.push(HashMap::new());
         let mut items = Vec::new();
         for s in stmts {
             self.stmt(&mut items, s)?;
         }
-        self.scopes.pop();
         Ok(items)
     }
 
     fn declare_local(&mut self, items: &mut Vec<Item>, item: &InitDeclarator) -> Result<()> {
-        let ty = item.ty.resolved();
+        let decl_id = item.name.resolved();
+        let ty = self.info.object_ty(decl_id);
         let local = self.new_local(object_ty(ty));
         // The binding precedes its initializer (6.2.1p7), matching sema.
-        self.scopes
-            .last_mut()
-            .unwrap()
-            .insert(item.name.clone(), local);
+        self.bind_local(decl_id, local);
         if let Some(init) = &item.init {
             let value = self.expr_as(items, init, ty)?;
             self.store(items, local, value.val, machine_ty(ty), &item.span);
@@ -545,7 +493,6 @@ impl<'a> FnGen<'a> {
             // (6.8.5.3); `continue` (break B) runs the step (6.8.6.2). An
             // absent condition is always true, so no test is emitted.
             StmtKind::For { init, cond, step, body } => {
-                self.scopes.push(HashMap::new());
                 let mut oi = Vec::new();
                 if let Some(init) = init {
                     self.stmt(&mut oi, init)?;
@@ -578,7 +525,6 @@ impl<'a> FnGen<'a> {
                     span: stmt.span.clone(),
                 }));
 
-                self.scopes.pop();
                 let outer_id = self.new_region_id();
                 items.push(Item::Region(Region {
                     id: outer_id,
@@ -629,18 +575,12 @@ impl<'a> FnGen<'a> {
                 Ok(())
             }
             StmtKind::Goto { label } => {
-                let target = *self
-                    .labels
-                    .get(label)
-                    .expect("sema resolved every goto target");
-                items.push(Item::Goto(target));
+                items.push(Item::Goto(label.resolved()));
                 Ok(())
             }
             StmtKind::Label { kind, body } => {
                 let label = match kind {
-                    LabelKind::Named(name) => {
-                        Item::Label(*self.labels.get(name).expect("label id pre-collected"))
-                    }
+                    LabelKind::Named(label) => Item::Label(label.resolved()),
                     LabelKind::Case(value) => Item::Case {
                         value: const_eval_int(value)?
                             .expect("sema validated the case label is constant"),
@@ -820,7 +760,7 @@ impl<'a> FnGen<'a> {
         }
         match &e.kind {
             ExprKind::Call { callee, args } => {
-                self.call(items, callee, args, &CType::Void, &e.span)?;
+                self.call(items, callee.resolved(), args, &CType::Void, &e.span)?;
             }
             ExprKind::Cast { expr, .. } => self.effect(items, expr)?,
             ExprKind::Comma { lhs, rhs } => {
@@ -858,19 +798,13 @@ impl<'a> FnGen<'a> {
     fn call(
         &mut self,
         items: &mut Vec<Item>,
-        callee: &str,
+        callee: FuncId,
         args: &[Expr],
         ty: &CType,
         span: &Span,
     ) -> Result<Option<TempId>> {
-        let param_tys = self
-            .info
-            .funcs
-            .get(callee)
-            .expect("sema checked the callee")
-            .ty
-            .params
-            .clone();
+        let sig = &self.info.funcs[callee];
+        let param_tys = sig.ty.params.clone();
         let mut arg_vals = Vec::with_capacity(args.len());
         for (a, pty) in args.iter().zip(&param_tys) {
             arg_vals.push(self.expr_as(items, a, pty)?.val);
@@ -880,7 +814,7 @@ impl<'a> FnGen<'a> {
             items,
             InstKind::Call {
                 dst,
-                callee: callee.to_string(),
+                callee: sig.name.clone(),
                 args: arg_vals,
                 ty: machine_ty(ty),
             },
@@ -931,7 +865,7 @@ impl<'a> FnGen<'a> {
             }
             // a variable read: an explicit lvalue-to-rvalue load (HIR-EXP-2)
             ExprKind::Ident { name } => {
-                let local = self.lookup(name);
+                let local = self.local_of(name.resolved());
                 let dst = self.load(items, local, &ty, &e.span);
                 Ok(TV { val: Value::Temp(dst), ty })
             }
@@ -1101,7 +1035,7 @@ impl<'a> FnGen<'a> {
             }
             ExprKind::Call { callee, args } => {
                 let dst = self
-                    .call(items, callee, args, &ty, &e.span)?
+                    .call(items, callee.resolved(), args, &ty, &e.span)?
                     .expect("a call with a value returns non-void");
                 // The ABI specifies only the return type's low bits in rax
                 // (a gcc-compiled callee leaves the rest undefined), so

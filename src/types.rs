@@ -1,11 +1,190 @@
-//! Cross-stage shared types: the machine-type lattice and the operator
-//! vocabulary. HIR, the BB-form IR, and (later) the value graph all speak the
-//! same `i32` / `add` / `icmp slt` / UB-flag language, so those definitions
-//! live here once. Everything *stage-shaped* (regions, blocks, instructions,
-//! functions) stays in its stage's module; a type belongs here exactly when a
-//! second stage would otherwise re-declare it.
+//! Cross-stage shared types: namespace-typed ids and tables, the machine-type
+//! lattice, and the operator vocabulary. Sema, HIR, the BB-form IR, and
+//! (later) the value graph share these definitions so no second stage
+//! re-declares them; everything *stage-shaped* stays in its stage's module.
 
 use std::fmt;
+use std::hash::Hash;
+use std::marker::PhantomData;
+use std::ops::{Index, IndexMut};
+
+/// A dense index into an `IdTable` or `IdMap`. Each name space defines its own
+/// newtype so an id from one name space cannot index another's table.
+pub trait Id: Copy + Eq + Hash {
+    fn from_index(index: usize) -> Self;
+    fn index(self) -> usize;
+}
+
+/// An ordinary-namespace declaration identity (N3220 6.2.3): functions,
+/// parameters, and local objects (and later globals, typedefs, enum constants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeclId(u32);
+
+/// A file-scope function entity identity: compatible redeclarations denote one
+/// entity (N3220 6.2.7p4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FuncId(u32);
+
+/// A `goto` label, `L{n}` — the label name space (N3220 6.2.3, 6.2.1p3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LabelId(pub u32);
+
+impl Id for DeclId {
+    fn from_index(index: usize) -> Self {
+        Self(u32::try_from(index).expect("declaration table exceeded u32::MAX"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Id for FuncId {
+    fn from_index(index: usize) -> Self {
+        Self(u32::try_from(index).expect("function table exceeded u32::MAX"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Id for LabelId {
+    fn from_index(index: usize) -> Self {
+        Self(u32::try_from(index).expect("label table exceeded u32::MAX"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// A dense entity table indexed by a namespace-typed `Id`. Indexing with an id
+/// from any other name space fails to compile.
+#[derive(PartialEq, Eq)]
+pub struct IdTable<K, V> {
+    entries: Vec<V>,
+    _key: PhantomData<fn(K) -> K>,
+}
+
+impl<K: Id, V> IdTable<K, V> {
+    pub fn new() -> Self {
+        Self { entries: Vec::new(), _key: PhantomData }
+    }
+
+    pub fn next_id(&self) -> K {
+        K::from_index(self.entries.len())
+    }
+
+    pub fn push(&mut self, value: V) -> K {
+        let id = self.next_id();
+        self.entries.push(value);
+        id
+    }
+
+    pub fn get(&self, id: K) -> Option<&V> {
+        self.entries.get(id.index())
+    }
+
+    pub fn get_mut(&mut self, id: K) -> Option<&mut V> {
+        self.entries.get_mut(id.index())
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (K, &V)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (K::from_index(i), v))
+    }
+
+    pub fn values(&self) -> std::slice::Iter<'_, V> {
+        self.entries.iter()
+    }
+}
+
+impl<K: Id, V> Default for IdTable<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Id, V> Index<K> for IdTable<K, V> {
+    type Output = V;
+
+    fn index(&self, id: K) -> &Self::Output {
+        &self.entries[id.index()]
+    }
+}
+
+impl<K: Id, V> IndexMut<K> for IdTable<K, V> {
+    fn index_mut(&mut self, id: K) -> &mut Self::Output {
+        &mut self.entries[id.index()]
+    }
+}
+
+impl<K, V: fmt::Debug> fmt::Debug for IdTable<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.entries.fmt(f)
+    }
+}
+
+/// A dense side-table mapping ids from an `IdTable` to stage-local data.
+/// Indexing with an id from any other name space fails to compile.
+#[derive(PartialEq, Eq)]
+pub struct IdMap<K, V> {
+    slots: Vec<Option<V>>,
+    _key: PhantomData<fn(K) -> K>,
+}
+
+impl<K: Id, V> IdMap<K, V> {
+    pub fn new() -> Self {
+        Self { slots: Vec::new(), _key: PhantomData }
+    }
+
+    pub fn insert(&mut self, id: K, value: V) -> Option<V> {
+        let idx = id.index();
+        if idx >= self.slots.len() {
+            self.slots.resize_with(idx + 1, || None);
+        }
+        self.slots[idx].replace(value)
+    }
+
+    pub fn get(&self, id: K) -> Option<&V> {
+        self.slots.get(id.index()).and_then(Option::as_ref)
+    }
+
+    pub fn contains(&self, id: K) -> bool {
+        self.get(id).is_some()
+    }
+}
+
+impl<K: Id, V> Default for IdMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Id, V> Index<K> for IdMap<K, V> {
+    type Output = V;
+
+    fn index(&self, id: K) -> &Self::Output {
+        self.get(id).expect("id has no entry in this side-table")
+    }
+}
+
+impl<K, V: fmt::Debug> fmt::Debug for IdMap<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.slots.fmt(f)
+    }
+}
 
 /// The machine-type lattice. Unlike the sema `CType`, this is meant to be an
 /// *open* set (ME-1 design update, MIR-TY-1): additions like `f80`, `_BitInt`
@@ -126,6 +305,24 @@ pub enum CastKind {
     Zext32,
 }
 
+impl fmt::Display for DeclId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "d{}", self.0)
+    }
+}
+
+impl fmt::Display for FuncId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "f{}", self.0)
+    }
+}
+
+impl fmt::Display for LabelId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "L{}", self.0)
+    }
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -189,5 +386,75 @@ impl fmt::Display for IPred {
             IPred::UGt => "ugt",
             IPred::UGe => "uge",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id_table_assigns_dense_ids_and_iterates_in_order() {
+        let mut decls: IdTable<DeclId, &str> = IdTable::new();
+        assert!(decls.is_empty());
+        assert_eq!(decls.len(), 0);
+
+        let predicted0 = decls.next_id();
+        let d0 = decls.push("alpha");
+        let d1 = decls.push("beta");
+        assert_eq!(d0, predicted0);
+        assert_ne!(d0, d1);
+        assert_eq!(decls.len(), 2);
+        assert!(!decls.is_empty());
+        assert_eq!(decls[d0], "alpha");
+        assert_eq!(decls.get(d1), Some(&"beta"));
+
+        decls[d0] = "updated";
+        assert_eq!(decls[d0], "updated");
+        assert_eq!(
+            decls.iter().collect::<Vec<_>>(),
+            vec![(d0, &"updated"), (d1, &"beta")]
+        );
+        assert_eq!(d0.to_string(), "d0");
+
+        let mut funcs: IdTable<FuncId, &str> = IdTable::new();
+        let f0 = funcs.push("main");
+        assert_eq!(f0.to_string(), "f0");
+
+        let mut labels: IdTable<LabelId, &str> = IdTable::new();
+        let l0 = labels.push("done");
+        assert_eq!(l0.to_string(), "L0");
+    }
+
+    #[test]
+    fn id_map_tracks_sparse_insertions_and_replacements() {
+        let mut decls: IdTable<DeclId, ()> = IdTable::new();
+        let d0 = decls.push(());
+        let d1 = decls.push(());
+        let d2 = decls.push(());
+
+        let mut map: IdMap<DeclId, u32> = IdMap::new();
+        assert!(!map.contains(d0));
+        assert_eq!(map.get(d2), None);
+
+        assert_eq!(map.insert(d2, 20), None);
+        assert!(map.contains(d2));
+        assert!(!map.contains(d0));
+        assert!(!map.contains(d1));
+        assert_eq!(map[d2], 20);
+
+        assert_eq!(map.insert(d2, 25), Some(20));
+        assert_eq!(map[d2], 25);
+        assert_eq!(map.insert(d0, 10), None);
+        assert_eq!(map[d0], 10);
+    }
+
+    #[test]
+    #[should_panic(expected = "id has no entry in this side-table")]
+    fn id_map_panics_on_missing_index() {
+        let mut decls: IdTable<DeclId, ()> = IdTable::new();
+        let d0 = decls.push(());
+        let map: IdMap<DeclId, u32> = IdMap::new();
+        let _ = map[d0];
     }
 }

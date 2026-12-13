@@ -2,6 +2,7 @@ use std::fmt;
 
 use crate::diagnostic::Span;
 use crate::lexer::{IntLen, IntSuf};
+use crate::types::{DeclId, FuncId, LabelId};
 
 /// The sema-level C type model. Kept *language-level* and closed/small for
 /// v1: qualifiers, `typeof`, etc. are resolved before a `CType` is formed.
@@ -413,13 +414,57 @@ pub struct ExtDecl {
     pub span: Span,
 }
 
-/// One formal parameter of a function declarator. The name is optional in a
-/// prototype (`int f(int);`); sema requires it in a definition. `ty` and
-/// `derived` are a declared type as `StmtKind::Decl` holds them.
+/// A name-carrying AST slot across the parser -> sema boundary. The parser
+/// records the source spelling (`Parsed`); sema resolves it in place to its
+/// typed identity (`Resolved`) and moves the spelling into `ProgramInfo`, so
+/// later stages cannot fall back to string lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Name<K, S = String> {
+    Parsed(S),
+    Resolved(K),
+}
+
+impl<K: Copy, S> Name<K, S> {
+    pub fn resolved(&self) -> K {
+        match self {
+            Self::Resolved(id) => *id,
+            Self::Parsed(_) => panic!("sema must resolve names before HIR generation"),
+        }
+    }
+
+    pub fn resolve(&mut self, id: K) -> S {
+        match std::mem::replace(self, Self::Resolved(id)) {
+            Self::Parsed(name) => name,
+            Self::Resolved(_) => panic!("name already resolved by sema"),
+        }
+    }
+}
+
+impl<K: Copy> Name<K, String> {
+    pub fn parsed(&self) -> &str {
+        match self {
+            Self::Parsed(name) => name,
+            Self::Resolved(_) => panic!("name already resolved by sema"),
+        }
+    }
+}
+
+impl<K: Copy> Name<K, Option<String>> {
+    pub fn parsed(&self) -> Option<&str> {
+        match self {
+            Self::Parsed(name) => name.as_deref(),
+            Self::Resolved(_) => panic!("name already resolved by sema"),
+        }
+    }
+}
+
+/// One formal parameter of a function declarator. The name is optional in both
+/// prototypes and definitions (N3220 6.9.1p6); every parameter still receives a
+/// `DeclId` when resolved.
 pub struct Param {
     pub ty: CType,
     pub derived: Vec<Derived>,
-    pub name: Option<String>,
+    pub name: Name<DeclId, Option<String>>,
     pub span: Span,
 }
 
@@ -450,20 +495,20 @@ pub struct ArrayDim {
 /// returns a pointer to an array).
 #[derive(Debug)]
 pub enum ExtDeclKind {
-    /// `ret ident(params) { body }`
+    // `ret ident(params) { body }`
     FuncDef {
         ret: CType,
         ret_derived: Vec<Derived>,
-        ident: String,
+        ident: Name<FuncId>,
         params: Vec<Param>,
         varargs: bool,
         body: Stmt,
     },
-    /// `ret ident(params);`
+    // `ret ident(params);`
     FuncDecl {
         ret: CType,
         ret_derived: Vec<Derived>,
-        ident: String,
+        ident: Name<FuncId>,
         params: Vec<Param>,
         varargs: bool,
     },
@@ -478,7 +523,7 @@ pub struct Declaration {
 #[derive(Debug)]
 pub struct InitDeclarator {
     pub span: Span,
-    pub name: String,
+    pub name: Name<DeclId>,
     pub ty: DeclaredType,
     pub init: Option<Expr>,
 }
@@ -489,20 +534,11 @@ pub enum DeclaredType {
     Resolved(CType),
 }
 
-impl DeclaredType {
-    pub fn resolved(&self) -> &CType {
-        match self {
-            Self::Resolved(ty) => ty,
-            Self::Parsed(_) => panic!("sema must resolve declared types before HIR generation"),
-        }
-    }
-}
-
 // Case values are integer constant expressions (6.8.4.2p3). Statements
 // following a block label are siblings reached by fallthrough (6.8.2).
 #[derive(Debug)]
 pub enum LabelKind {
-    Named(String),
+    Named(Name<LabelId>),
     Case(Expr),
     Default,
 }
@@ -552,7 +588,7 @@ pub enum StmtKind {
     Continue,
     // `goto label;` — an unconditional jump to a function-scoped label (6.8.6.1).
     Goto {
-        label: String,
+        label: Name<LabelId>,
     },
     // N3220 6.8.1–6.8.2: block labels stand alone; a labeled statement
     // outside a block owns its following statement. Named labels have
@@ -583,9 +619,9 @@ pub enum ExprKind {
         value: u64,
         ty: CType,
     },
-    // a use of a declared name; sema checks that it resolves
+    // a use of a declared name; sema resolves it to its ordinary-namespace id
     Ident {
-        name: String,
+        name: Name<DeclId>,
     },
     Unary {
         op: UnOp,
@@ -639,7 +675,7 @@ pub enum ExprKind {
     // `callee(args)` — a direct call to a named function (6.5.2.2); calls
     // through a function-pointer expression are a later item.
     Call {
-        callee: String,
+        callee: Name<FuncId>,
         args: Vec<Expr>,
     },
     // `(ty) expr` — an explicit conversion (6.5.4); lowering feeds it through

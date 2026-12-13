@@ -120,10 +120,17 @@ impl Parser {
         // '{' opens a body (definition); ';' ends a prototype.
         let kind = if self.at(TokenKind::Punct(Punct::LBrace)) {
             let body = self.parse_comp_stmt()?;
-            ExtDeclKind::FuncDef { ret, ret_derived, ident, params, varargs, body }
+            ExtDeclKind::FuncDef {
+                ret,
+                ret_derived,
+                ident: Name::Parsed(ident),
+                params,
+                varargs,
+                body,
+            }
         } else {
             self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
-            ExtDeclKind::FuncDecl { ret, ret_derived, ident, params, varargs }
+            ExtDeclKind::FuncDecl { ret, ret_derived, ident: Name::Parsed(ident), params, varargs }
         };
 
         Ok(ExtDecl { kind, span: self.spanned(lo) })
@@ -328,7 +335,7 @@ impl Parser {
             let lo = self.cursor;
             let ty = self.parse_type_specifiers()?;
             let (name, derived) = self.parse_declarator(Naming::Optional)?;
-            params.push(Param { ty, derived, name, span: self.spanned(lo) });
+            params.push(Param { ty, derived, name: Name::Parsed(name), span: self.spanned(lo) });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
                 break;
             }
@@ -369,7 +376,7 @@ impl Parser {
                 None
             };
             declarators.push(InitDeclarator {
-                name,
+                name: Name::Parsed(name),
                 ty: DeclaredType::Parsed(derived),
                 init,
                 span: self.spanned(item_lo),
@@ -448,7 +455,7 @@ impl Parser {
                 self.consume(1);
                 let label = self.parse_ident()?;
                 self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
-                StmtKind::Goto { label }
+                StmtKind::Goto { label: Name::Parsed(label) }
             }
             // a labeled statement `ident : stmt`, told apart from an expression
             // statement by the `:` that follows the identifier (6.8.1).
@@ -459,7 +466,7 @@ impl Parser {
                 ) =>
             {
                 let name = self.parse_ident()?;
-                self.parse_label(LabelKind::Named(name), block_item)?
+                self.parse_label(LabelKind::Named(Name::Parsed(name)), block_item)?
             }
             // a declaration is a block item, not a statement (6.8.2), so it
             // cannot be the branch of an `if` — C requires the braces.
@@ -752,11 +759,11 @@ impl Parser {
                     // The callee is a bare name in this subset — calling
                     // through an arbitrary expression (a function pointer) is
                     // a later item.
-                    let ExprKind::Ident { name } = expr.kind else {
+                    let ExprKind::Ident { name: Name::Parsed(name) } = expr.kind else {
                         return Err(self.error("only named functions can be called (TBD)"));
                     };
                     let args = self.parse_args()?;
-                    ExprKind::Call { callee: name, args }
+                    ExprKind::Call { callee: Name::Parsed(name), args }
                 }
                 Some(TokenKind::Punct(Punct::LBracket)) => {
                     self.consume(1);
@@ -828,7 +835,7 @@ impl Parser {
             TokenKind::Ident { value } => {
                 self.consume(1);
                 Ok(Expr {
-                    kind: ExprKind::Ident { name: value },
+                    kind: ExprKind::Ident { name: Name::Parsed(value) },
                     ty: None,
                     span: self.spanned(lo),
                 })

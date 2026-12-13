@@ -2,46 +2,178 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::anyhow;
 
-use crate::ast::FuncTy;
 use crate::ast::{
-    ArrayDim, BinOp, CType, DeclaredType, Derived, Expr, ExprKind, ExtDecl, ExtDeclKind,
-    InitDeclarator, IntTy, LabelKind, MAX_OBJECT_SIZE, PTRDIFF, Param, Stmt, StmtKind,
+    ArrayDim, BinOp, CType, DeclaredType, Derived, Expr, ExprKind, ExtDecl, ExtDeclKind, FuncTy,
+    InitDeclarator, IntTy, LabelKind, MAX_OBJECT_SIZE, Name, PTRDIFF, Param, Stmt, StmtKind,
     TranslationUnit, UnOp,
 };
 use crate::diagnostic::{Error, Span};
+use crate::types::{DeclId, FuncId, IdTable, LabelId};
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// A function's signature — the unit of the frontend→middle-end contract.
+/// A file-scope function entity (N3220 6.2.7p4), indexed by `FuncId`.
+/// Compatible redeclarations denote one entity whose `ty` is the composite of
+/// the declarations seen so far.
 #[derive(Debug)]
 pub struct FuncSig {
+    pub decl: DeclId,
+    pub name: String,
     pub ty: FuncTy,
     pub defined: bool,
+    pub span: Span,
 }
 
-/// The symbol tables sema hands to the middle-end (§1: the AST is frozen after
-/// this, and lowering is a pure consumer of it).
+/// Category of an ordinary-namespace declaration (N3220 6.2.3). Separating
+/// storage-bearing objects from functions (and later globals, static locals,
+/// typedefs, and enum constants) prevents non-storage symbols from being
+/// treated as local slots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeclKind {
+    Func(FuncId),
+    Param { func: FuncId, index: usize, ty: CType },
+    ProtoParam { ty: CType },
+    Local { func: FuncId, ty: CType },
+}
+
+/// One ordinary-namespace declaration (N3220 6.2.3), indexed by `DeclId`.
+/// Function types live exclusively in `FuncSig` so composite updates have one
+/// owner.
+#[derive(Debug)]
+pub struct DeclInfo {
+    pub name: Option<String>,
+    pub kind: DeclKind,
+    pub span: Span,
+}
+
+impl DeclInfo {
+    /// Declared type of a storage-bearing object (`Param` or `Local`), or
+    /// `None` for non-storage symbols (functions and prototype-only parameters).
+    pub fn object_ty(&self) -> Option<&CType> {
+        match &self.kind {
+            DeclKind::Param { ty, .. } | DeclKind::Local { ty, .. } => Some(ty),
+            DeclKind::Func(_) | DeclKind::ProtoParam { .. } => None,
+        }
+    }
+}
+
+/// A function-scoped `goto` label (N3220 6.2.1p3, 6.2.3), indexed by
+/// `LabelId`. Only defined labels enter this table.
+#[derive(Debug)]
+pub struct LabelInfo {
+    pub name: String,
+    pub func: FuncId,
+    pub span: Span,
+}
+
+/// The resolved symbol tables sema hands to HIR generation: all ordinary
+/// declarations, function entities, and labels indexed by namespace-typed ids.
 #[derive(Debug, Default)]
 pub struct ProgramInfo {
-    pub funcs: HashMap<String, FuncSig>,
-    pub globals: HashMap<String, CType>,
+    pub decls: IdTable<DeclId, DeclInfo>,
+    pub funcs: IdTable<FuncId, FuncSig>,
+    pub labels: IdTable<LabelId, LabelInfo>,
 }
 
-#[derive(Default)]
+impl ProgramInfo {
+    fn insert_func(
+        &mut self,
+        name: String,
+        ty: FuncTy,
+        defined: bool,
+        span: Span,
+    ) -> (DeclId, FuncId) {
+        let func_id = self.funcs.next_id();
+        let decl_id = self.decls.push(DeclInfo {
+            name: Some(name.clone()),
+            kind: DeclKind::Func(func_id),
+            span: span.clone(),
+        });
+        let pushed = self
+            .funcs
+            .push(FuncSig { decl: decl_id, name, ty, defined, span });
+        debug_assert_eq!(pushed, func_id);
+        (decl_id, func_id)
+    }
+
+    pub fn object_ty(&self, id: DeclId) -> &CType {
+        self.decls[id]
+            .object_ty()
+            .expect("declaration is not an object")
+    }
+}
+
+// Lexical scope stack for C's ordinary identifier name space (N3220 6.2.3):
+// scope 0 is file scope and persists across the translation unit; prototype,
+// function-body, block, and `for`-clause scopes nest above it (6.2.1).
+struct OrdinaryScopes {
+    scopes: Vec<HashMap<String, DeclId>>,
+}
+
+impl OrdinaryScopes {
+    fn new() -> Self {
+        Self { scopes: vec![HashMap::new()] }
+    }
+
+    fn push(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop(&mut self) {
+        debug_assert!(self.scopes.len() > 1, "cannot pop file scope");
+        self.scopes.pop();
+    }
+
+    fn lookup(&self, name: &str) -> Option<DeclId> {
+        self.scopes.iter().rev().find_map(|s| s.get(name).copied())
+    }
+
+    fn lookup_current(&self, name: &str) -> Option<DeclId> {
+        self.scopes.last().unwrap().get(name).copied()
+    }
+
+    fn lookup_file(&self, name: &str) -> Option<DeclId> {
+        self.scopes[0].get(name).copied()
+    }
+
+    fn bind(&mut self, name: String, id: DeclId) {
+        let prev = self.scopes.last_mut().unwrap().insert(name, id);
+        debug_assert!(
+            prev.is_none(),
+            "caller checks for same-scope conflicts before binding"
+        );
+    }
+
+    fn bind_file(&mut self, name: String, id: DeclId) {
+        let prev = self.scopes[0].insert(name, id);
+        debug_assert!(prev.is_none(), "caller checks file scope before binding");
+    }
+}
+
 pub struct Sema {
     info: ProgramInfo,
-    // The block-scope stack of the function being checked, innermost last.
-    // Each scope maps a declared name to its type (6.2.1).
-    scopes: Vec<HashMap<String, CType>>,
+    scopes: OrdinaryScopes,
     // How many loop bodies enclose the statement being checked; gates
     // `continue` and (with `switches`) `break` (6.8.6.2/3).
     loop_depth: u32,
     // The enclosing `switch` statements, innermost last; gates `case`/`default`
     // and detects duplicate cases and multiple defaults (6.8.4.2).
     switches: Vec<SwitchAcc>,
-    // Every label defined in the current function (function scope, 6.2.1p3),
-    // gathered before the body walk so a forward `goto` resolves.
-    labels: HashSet<String>,
+    // Label name space for the current function (6.2.1p3, 6.2.3), gathered
+    // before the body walk so forward `goto`s resolve.
+    labels: HashMap<String, LabelId>,
+}
+
+impl Default for Sema {
+    fn default() -> Self {
+        Self {
+            info: ProgramInfo::default(),
+            scopes: OrdinaryScopes::new(),
+            loop_depth: 0,
+            switches: Vec::new(),
+            labels: HashMap::new(),
+        }
+    }
 }
 
 // Per-switch accumulator: the promoted controlling type the case labels
@@ -62,35 +194,49 @@ impl Sema {
     // at that point, not declarations later in the translation unit.
     pub fn analyze(mut self, unit: &mut TranslationUnit) -> Result<ProgramInfo> {
         for decl in &mut unit.decls {
-            self.scopes.clear();
-            self.collect(decl)?;
+            let func_id = self.collect(decl)?;
             if let ExtDeclKind::FuncDef { ret, params, body, .. } = &mut decl.kind {
-                // `ret` is not touched by the walk, so this split borrow is fine.
                 let ret = ret.clone();
-                // A fresh function scope, populated by the parameters (6.2.1:
-                // they share the body's outermost scope).
-                self.scopes.clear();
-                self.scopes.push(HashMap::new());
-                self.declare_params(params)?;
-                self.loop_depth = 0;
-                self.labels.clear();
-                self.collect_labels(body)?;
-                // The body's block is that same scope, not one nested in it
-                // (6.2.1p4), so its items are checked without entering one.
-                let StmtKind::Compound(stmts) = &mut body.kind else {
-                    unreachable!("a function body is a compound statement");
-                };
-                for stmt in stmts {
-                    self.check_stmt(stmt, &ret)?;
-                }
+                self.check_func_body(func_id, &ret, params, body)?;
             }
         }
         Ok(self.info)
     }
 
+    fn in_scope<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.scopes.push();
+        let res = f(self);
+        self.scopes.pop();
+        res
+    }
+
+    fn check_func_body(
+        &mut self,
+        func: FuncId,
+        ret: &CType,
+        params: &[Param],
+        body: &mut Stmt,
+    ) -> Result<()> {
+        // Parameters share the body's outermost scope (6.2.1p4), so its items
+        // are checked in this scope rather than entering another.
+        self.in_scope(|this| {
+            this.bind_def_params(func, params);
+            this.loop_depth = 0;
+            this.labels.clear();
+            this.collect_labels(body, func)?;
+            let StmtKind::Compound(stmts) = &mut body.kind else {
+                unreachable!("a function body is a compound statement");
+            };
+            for stmt in stmts {
+                this.check_stmt(stmt, func, ret)?;
+            }
+            Ok(())
+        })
+    }
+
     // ----- signature collection ------------------------------------
 
-    fn collect(&mut self, decl: &mut ExtDecl) -> Result<()> {
+    fn collect(&mut self, decl: &mut ExtDecl) -> Result<FuncId> {
         let (ret, ret_derived, ident, params, varargs, defined) = match &mut decl.kind {
             ExtDeclKind::FuncDef { ret, ret_derived, ident, params, varargs, .. } => {
                 (ret, ret_derived, ident, params, *varargs, true)
@@ -102,8 +248,9 @@ impl Sema {
 
         (*ret, _) = self.resolve(ret.clone(), ret_derived)?;
         if matches!(ret, CType::Array(..)) {
+            let name = ident.parsed();
             return Err(decl.span.clone().into_error(anyhow!(
-                "`{ident}` declared as a function returning an array"
+                "`{name}` declared as a function returning an array"
             )));
         }
         let ty = self.func_of(ret.clone(), params, varargs, &decl.span)?;
@@ -114,18 +261,30 @@ impl Sema {
                 .clone()
                 .into_error(anyhow!("`{ret}` functions are not yet supported (TBD)")));
         }
-        let sig = FuncSig { ty, defined };
 
-        match self.info.funcs.get_mut(ident) {
+        let name = ident.parsed();
+        let func_id = match self.scopes.lookup_file(name) {
             None => {
-                self.info.funcs.insert(ident.clone(), sig);
+                let (decl_id, func_id) =
+                    self.info
+                        .insert_func(name.to_string(), ty, defined, decl.span.clone());
+                let owned = ident.resolve(func_id);
+                self.scopes.bind_file(owned, decl_id);
+                func_id
             }
-            Some(prev) => {
-                let Some(composite) = prev.ty.composite(&sig.ty) else {
+            Some(decl_id) => {
+                let DeclKind::Func(func_id) = self.info.decls[decl_id].kind else {
                     return Err(decl
                         .span
                         .clone()
-                        .into_error(anyhow!("conflicting declaration of `{ident}`")));
+                        .into_error(anyhow!("conflicting declaration of `{name}`")));
+                };
+                let prev = &mut self.info.funcs[func_id];
+                let Some(composite) = prev.ty.composite(&ty) else {
+                    return Err(decl
+                        .span
+                        .clone()
+                        .into_error(anyhow!("conflicting declaration of `{name}`")));
                 };
                 // The function's type becomes the composite (6.2.7p4); this
                 // declaration's own return and parameter types stay as
@@ -137,31 +296,33 @@ impl Sema {
                         return Err(decl
                             .span
                             .clone()
-                            .into_error(anyhow!("redefinition of `{ident}`")));
+                            .into_error(anyhow!("redefinition of `{name}`")));
                     }
                     prev.defined = true;
                 }
+                ident.resolve(func_id);
+                func_id
             }
-        }
-        Ok(())
+        };
+        Ok(func_id)
     }
 
     // ----- type annotation + subset legality -----------------------
 
-    // Unnamed parameters introduce no binding (N3220 6.9.1p6).
-    fn declare_params(&mut self, params: &[Param]) -> Result<()> {
-        for p in params {
-            let Some(name) = &p.name else { continue };
-            // duplicates were rejected when the declarator's type was built
-            let scope = self.scopes.last_mut().unwrap();
-            scope.insert(name.clone(), p.ty.clone());
+    // Promote the definition's parameter declarations into body-owned
+    // parameters and bind named ones in the outermost scope (6.2.1p4, 6.9.1p6).
+    fn bind_def_params(&mut self, func: FuncId, params: &[Param]) {
+        for (index, p) in params.iter().enumerate() {
+            let id = p.name.resolved();
+            let decl = &mut self.info.decls[id];
+            let DeclKind::ProtoParam { ty } = &decl.kind else {
+                unreachable!("func_of allocates prototype parameter declarations");
+            };
+            decl.kind = DeclKind::Param { func, index, ty: ty.clone() };
+            if let Some(name) = decl.name.clone() {
+                self.scopes.bind(name, id);
+            }
         }
-        Ok(())
-    }
-
-    /// Resolve a name against the scope stack, innermost scope first.
-    fn lookup(&self, name: &str) -> Option<&CType> {
-        self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
     // N3220 6.7.6: construction is independent of the declaration's context.
@@ -218,44 +379,52 @@ impl Sema {
                 .clone()
                 .into_error(anyhow!("function returning an array or function")));
         }
-        self.scopes.push(HashMap::new());
-        for p in params.iter_mut() {
-            let (ty, _) = self.resolve(p.ty.clone(), &mut p.derived)?;
-            p.ty = match ty {
-                CType::Array(elem, _) => CType::Ptr(elem),
-                CType::Func(_) => CType::Ptr(Box::new(ty)),
-                _ => ty,
-            };
-            if p.ty == CType::Void {
-                return Err(p
-                    .span
-                    .clone()
-                    .into_error(anyhow!("parameter has `void` type")));
-            }
-            check_function_pointer(&p.ty, &p.span)?;
-            if !supported_scalar(&p.ty) {
-                return Err(p
-                    .span
-                    .clone()
-                    .into_error(anyhow!("`{}` parameters are not yet supported (TBD)", p.ty)));
-            }
-            // one prototype scope per parameter list (6.2.1p4), where a name
-            // is declared once (6.7p3)
-            if let Some(name) = &p.name {
-                let scope = self.scopes.last_mut().unwrap();
-                if scope.insert(name.clone(), p.ty.clone()).is_some() {
+        self.in_scope(|this| {
+            for p in params.iter_mut() {
+                let (ty, _) = this.resolve(p.ty.clone(), &mut p.derived)?;
+                p.ty = match ty {
+                    CType::Array(elem, _) => CType::Ptr(elem),
+                    CType::Func(_) => CType::Ptr(Box::new(ty)),
+                    _ => ty,
+                };
+                if p.ty == CType::Void {
+                    return Err(p
+                        .span
+                        .clone()
+                        .into_error(anyhow!("parameter has `void` type")));
+                }
+                check_function_pointer(&p.ty, &p.span)?;
+                if !supported_scalar(&p.ty) {
+                    return Err(p
+                        .span
+                        .clone()
+                        .into_error(anyhow!("`{}` parameters are not yet supported (TBD)", p.ty)));
+                }
+                // One prototype scope per parameter list (6.2.1p4), where a
+                // name is declared once (6.7p3). Unnamed parameters still
+                // receive an identity and argument slot (6.9.1p6).
+                if let Some(name) = p.name.parsed()
+                    && this.scopes.lookup_current(name).is_some()
+                {
                     return Err(p
                         .span
                         .clone()
                         .into_error(anyhow!("redeclaration of parameter `{name}`")));
                 }
+                let decl_id = this.info.decls.push(DeclInfo {
+                    name: p.name.parsed().map(str::to_string),
+                    kind: DeclKind::ProtoParam { ty: p.ty.clone() },
+                    span: p.span.clone(),
+                });
+                if let Some(name) = p.name.resolve(decl_id) {
+                    this.scopes.bind(name, decl_id);
+                }
             }
-        }
-        self.scopes.pop();
-        Ok(FuncTy {
-            ret,
-            params: params.iter().map(|p| p.ty.clone()).collect(),
-            varargs,
+            Ok(FuncTy {
+                ret,
+                params: params.iter().map(|p| p.ty.clone()).collect(),
+                varargs,
+            })
         })
     }
 
@@ -280,58 +449,70 @@ impl Sema {
         }
     }
 
-    /// Gather every label in a function body (labels have function scope, not
-    /// block scope — 6.2.1p3), erroring on a redefinition. Run before the body
-    /// walk so a `goto` to a not-yet-seen label resolves.
-    fn collect_labels(&mut self, stmt: &Stmt) -> Result<()> {
-        match &stmt.kind {
+    /// Gather every named label in a function body (function scope, not block
+    /// scope — 6.2.1p3), assigning each its `LabelId` and diagnosing
+    /// redefinitions. Run before the body walk so forward `goto`s resolve.
+    fn collect_labels(&mut self, stmt: &mut Stmt, func: FuncId) -> Result<()> {
+        match &mut stmt.kind {
             StmtKind::Label { kind, body } => {
-                if let LabelKind::Named(name) = kind
-                    && !self.labels.insert(name.clone())
-                {
-                    return Err(stmt
-                        .span
-                        .clone()
-                        .into_error(anyhow!("redefinition of label `{name}`")));
+                if let LabelKind::Named(label) = kind {
+                    let name = label.parsed();
+                    if self.labels.contains_key(name) {
+                        return Err(stmt
+                            .span
+                            .clone()
+                            .into_error(anyhow!("redefinition of label `{name}`")));
+                    }
+                    let id = self.info.labels.push(LabelInfo {
+                        name: name.to_string(),
+                        func,
+                        span: stmt.span.clone(),
+                    });
+                    let owned = label.resolve(id);
+                    self.labels.insert(owned, id);
                 }
                 if let Some(body) = body {
-                    self.collect_labels(body)?;
+                    self.collect_labels(body, func)?;
                 }
                 Ok(())
             }
             StmtKind::Compound(stmts) => {
                 for s in stmts {
-                    self.collect_labels(s)?;
+                    self.collect_labels(s, func)?;
                 }
                 Ok(())
             }
             StmtKind::If { then, els, .. } => {
-                self.collect_labels(then)?;
+                self.collect_labels(then, func)?;
                 if let Some(els) = els {
-                    self.collect_labels(els)?;
+                    self.collect_labels(els, func)?;
                 }
                 Ok(())
             }
             StmtKind::While { body, .. }
             | StmtKind::DoWhile { body, .. }
-            | StmtKind::Switch { body, .. } => self.collect_labels(body),
+            | StmtKind::Switch { body, .. } => self.collect_labels(body, func),
             StmtKind::For { init, body, .. } => {
                 if let Some(init) = init {
-                    self.collect_labels(init)?;
+                    self.collect_labels(init, func)?;
                 }
-                self.collect_labels(body)
+                self.collect_labels(body, func)
             }
             _ => Ok(()),
         }
     }
 
-    fn declare_local(&mut self, specifiers: &CType, item: &mut InitDeclarator) -> Result<()> {
-        let name = &item.name;
-        let init = &mut item.init;
+    fn declare_local(
+        &mut self,
+        func: FuncId,
+        specifiers: &CType,
+        item: &mut InitDeclarator,
+    ) -> Result<()> {
         let DeclaredType::Parsed(derived) = &mut item.ty else {
             unreachable!("declaration checked once")
         };
         let (resolved, complete) = self.resolve(specifiers.clone(), derived)?;
+        let name = item.name.parsed();
         let ty = &resolved;
         check_function_pointer(ty, &item.span)?;
         if !complete && matches!(ty, CType::Array(..)) {
@@ -354,22 +535,28 @@ impl Sema {
                 .clone()
                 .into_error(anyhow!("`{ty}` locals are not yet supported (TBD)")));
         }
-        if matches!(ty, CType::Array(..)) && init.is_some() {
+        if matches!(ty, CType::Array(..)) && item.init.is_some() {
             return Err(item
                 .span
                 .clone()
                 .into_error(anyhow!("array initializers are not yet supported (TBD)")));
         }
-        let scope = self.scopes.last_mut().unwrap();
-        if scope.insert(name.clone(), ty.clone()).is_some() {
+        if self.scopes.lookup_current(name).is_some() {
             return Err(item
                 .span
                 .clone()
                 .into_error(anyhow!("redeclaration of `{name}`")));
         }
-        // The name is in scope for its own initializer (6.2.1p7), so
-        // `int x = x;` resolves — to the uninitialized `x` — as C says.
-        if let Some(init) = init {
+        // The name enters scope after its declarator and before its initializer
+        // (6.2.1p7), so `int x = x;` resolves to this declaration.
+        let decl_id = self.info.decls.push(DeclInfo {
+            name: Some(name.to_string()),
+            kind: DeclKind::Local { func, ty: resolved.clone() },
+            span: item.span.clone(),
+        });
+        let owned = item.name.resolve(decl_id);
+        self.scopes.bind(owned, decl_id);
+        if let Some(init) = &mut item.init {
             self.check_expr(init)?;
             // initialization converts as assignment does (6.7.10p12)
             check_assign(ty, init)?;
@@ -426,36 +613,36 @@ impl Sema {
         }
     }
 
-    fn check_stmt(&mut self, stmt: &mut Stmt, ret: &CType) -> Result<()> {
+    fn check_stmt(&mut self, stmt: &mut Stmt, func: FuncId, ret: &CType) -> Result<()> {
         match &mut stmt.kind {
             StmtKind::Compound(stmts) => {
                 // a block opens a scope; its declarations vanish at the `}`
-                self.scopes.push(HashMap::new());
-                for s in stmts {
-                    self.check_stmt(s, ret)?;
-                }
-                self.scopes.pop();
-                Ok(())
+                self.in_scope(|this| {
+                    for s in stmts {
+                        this.check_stmt(s, func, ret)?;
+                    }
+                    Ok(())
+                })
             }
             StmtKind::Decl(decl) => {
                 for item in &mut decl.declarators {
-                    self.declare_local(&decl.specifiers, item)?;
+                    self.declare_local(func, &decl.specifiers, item)?;
                 }
                 Ok(())
             }
             StmtKind::Expr(expr) => self.check_maybe_void(expr),
             StmtKind::If { cond, then, els } => {
                 self.check_expr(cond)?;
-                self.check_stmt(then, ret)?;
+                self.check_stmt(then, func, ret)?;
                 if let Some(els) = els {
-                    self.check_stmt(els, ret)?;
+                    self.check_stmt(els, func, ret)?;
                 }
                 Ok(())
             }
             StmtKind::While { cond, body } => {
                 self.check_expr(cond)?;
                 self.loop_depth += 1;
-                self.check_stmt(body, ret)?;
+                self.check_stmt(body, func, ret)?;
                 self.loop_depth -= 1;
                 Ok(())
             }
@@ -463,7 +650,7 @@ impl Sema {
                 // Body first (it always runs once), then the controlling
                 // expression, which lives in the enclosing scope.
                 self.loop_depth += 1;
-                self.check_stmt(body, ret)?;
+                self.check_stmt(body, func, ret)?;
                 self.loop_depth -= 1;
                 self.check_expr(cond)?;
                 Ok(())
@@ -471,21 +658,21 @@ impl Sema {
             StmtKind::For { init, cond, step, body } => {
                 // The for clause opens a scope enclosing cond, step, and body
                 // (6.8.5.3); the body's own block still nests inside it.
-                self.scopes.push(HashMap::new());
-                if let Some(init) = init {
-                    self.check_stmt(init, ret)?;
-                }
-                if let Some(cond) = cond {
-                    self.check_expr(cond)?;
-                }
-                if let Some(step) = step {
-                    self.check_maybe_void(step)?;
-                }
-                self.loop_depth += 1;
-                self.check_stmt(body, ret)?;
-                self.loop_depth -= 1;
-                self.scopes.pop();
-                Ok(())
+                self.in_scope(|this| {
+                    if let Some(init) = init {
+                        this.check_stmt(init, func, ret)?;
+                    }
+                    if let Some(cond) = cond {
+                        this.check_expr(cond)?;
+                    }
+                    if let Some(step) = step {
+                        this.check_maybe_void(step)?;
+                    }
+                    this.loop_depth += 1;
+                    let res = this.check_stmt(body, func, ret);
+                    this.loop_depth -= 1;
+                    res
+                })
             }
             StmtKind::Switch { disc, body } => {
                 // The controlling expression must have integer type (6.8.4.2p1);
@@ -503,9 +690,9 @@ impl Sema {
                 convert(disc, &ty);
                 self.switches
                     .push(SwitchAcc { ty, values: HashSet::new(), has_default: false });
-                self.check_stmt(body, ret)?;
+                let res = self.check_stmt(body, func, ret);
                 self.switches.pop();
-                Ok(())
+                res
             }
             StmtKind::Break => {
                 if self.loop_depth == 0 && self.switches.is_empty() {
@@ -526,18 +713,20 @@ impl Sema {
                 Ok(())
             }
             StmtKind::Goto { label } => {
-                if !self.labels.contains(label) {
+                let name = label.parsed();
+                let Some(&id) = self.labels.get(name) else {
                     return Err(stmt
                         .span
                         .clone()
-                        .into_error(anyhow!("use of undeclared label `{label}`")));
-                }
+                        .into_error(anyhow!("use of undeclared label `{name}`")));
+                };
+                label.resolve(id);
                 Ok(())
             }
             StmtKind::Label { kind, body } => {
                 self.check_label(kind, &stmt.span)?;
                 if let Some(body) = body {
-                    self.check_stmt(body, ret)?;
+                    self.check_stmt(body, func, ret)?;
                 }
                 Ok(())
             }
@@ -603,6 +792,71 @@ impl Sema {
         Ok(())
     }
 
+    fn check_ident(&self, name: &mut Name<DeclId>, span: &Span) -> Result<CType> {
+        let ident = name.parsed();
+        let Some(decl_id) = self.scopes.lookup(ident) else {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("use of undeclared identifier `{ident}`")));
+        };
+        match &self.info.decls[decl_id].kind {
+            DeclKind::Func(_) => Err(span
+                .clone()
+                .into_error(anyhow!("function designators are not yet supported (TBD)"))),
+            DeclKind::Param { ty, .. }
+            | DeclKind::ProtoParam { ty }
+            | DeclKind::Local { ty, .. } => {
+                let ty = ty.clone();
+                name.resolve(decl_id);
+                Ok(ty)
+            }
+        }
+    }
+
+    fn check_call(
+        &mut self,
+        callee: &mut Name<FuncId>,
+        args: &mut [Expr],
+        span: &Span,
+    ) -> Result<CType> {
+        let name = callee.parsed();
+        let func_id = match self.scopes.lookup(name) {
+            Some(decl_id) => match self.info.decls[decl_id].kind {
+                DeclKind::Func(func_id) => func_id,
+                _ => {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("called object `{name}` is not a function")));
+                }
+            },
+            None => {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("call to undeclared function `{name}`")));
+            }
+        };
+        // Arity: exact for a prototyped function; a variadic tail (once it
+        // exists) only relaxes the upper bound.
+        let sig = &self.info.funcs[func_id];
+        let (param_tys, varargs, ret) = (sig.ty.params.clone(), sig.ty.varargs, sig.ty.ret.clone());
+        if args.len() < param_tys.len() || (!varargs && args.len() > param_tys.len()) {
+            return Err(span.clone().into_error(anyhow!(
+                "`{name}` takes {} argument(s), but {} given",
+                param_tys.len(),
+                args.len()
+            )));
+        }
+        callee.resolve(func_id);
+        for (arg, pty) in args.iter_mut().zip(&param_tys) {
+            self.check_expr(arg)?;
+            // each argument converts to its parameter's type as if by
+            // assignment (6.5.2.2p4), so the same constraint applies
+            check_assign(pty, arg)?;
+            convert(arg, pty);
+        }
+        Ok(ret)
+    }
+
     /// Compute and store an expression's type, and make each implicit
     /// conversion of its operands an explicit `Convert` node (design.org:
     /// everything implicit is explicit before HIR), so later stages read the
@@ -613,17 +867,8 @@ impl Sema {
         let span = expr.span.clone();
         let ty = match &mut expr.kind {
             ExprKind::IntLit { ty, .. } => ty.clone(),
-            // an identifier's type is its declaration's
-            ExprKind::Ident { name } => match self.lookup(name) {
-                Some(ty) => ty.clone(),
-                None if self.info.funcs.contains_key(name.as_str()) => {
-                    return Err(span
-                        .into_error(anyhow!("function designators are not yet supported (TBD)")));
-                }
-                None => {
-                    return Err(span.into_error(anyhow!("use of undeclared identifier `{name}`")));
-                }
-            },
+            // an identifier's type and identity come from its declaration
+            ExprKind::Ident { name } => self.check_ident(name, &span)?,
             ExprKind::Cond { cond, then, els } => {
                 self.check_expr(cond)?;
                 self.check_maybe_void(then)?;
@@ -667,37 +912,7 @@ impl Sema {
                 convert(els, &ty);
                 ty
             }
-            ExprKind::Call { callee, args } => {
-                // A name in scope is an object, not a function — it can't be
-                // called (function pointers are a later item).
-                if self.lookup(callee).is_some() {
-                    return Err(
-                        span.into_error(anyhow!("called object `{callee}` is not a function"))
-                    );
-                }
-                let Some(sig) = self.info.funcs.get(callee.as_str()) else {
-                    return Err(span.into_error(anyhow!("call to undeclared function `{callee}`")));
-                };
-                // Arity: exact for a prototyped function; a variadic tail (once
-                // it exists) only relaxes the upper bound.
-                let (param_tys, varargs, ret) =
-                    (sig.ty.params.clone(), sig.ty.varargs, sig.ty.ret.clone());
-                if args.len() < param_tys.len() || (!varargs && args.len() > param_tys.len()) {
-                    return Err(span.into_error(anyhow!(
-                        "`{callee}` takes {} argument(s), but {} given",
-                        param_tys.len(),
-                        args.len()
-                    )));
-                }
-                for (arg, pty) in args.iter_mut().zip(&param_tys) {
-                    self.check_expr(arg)?;
-                    // each argument converts to its parameter's type as if by
-                    // assignment (6.5.2.2p4), so the same constraint applies
-                    check_assign(pty, arg)?;
-                    convert(arg, pty);
-                }
-                ret
-            }
+            ExprKind::Call { callee, args } => self.check_call(callee, args, &span)?,
             ExprKind::Assign { lhs, rhs } => {
                 // the modifiable-lvalue check (6.5.16)
                 if !is_lvalue(&lhs.kind) {
@@ -1268,5 +1483,234 @@ fn fold(e: &Expr, live: bool) -> std::result::Result<i64, NoConst> {
             fold(rhs, false)
         }
         _ => Err(NoConst::NotIce),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ast::Parser, diagnostic::SourceManager, lexer::Lexer};
+
+    fn analyze(source: &str) -> Result<(TranslationUnit, ProgramInfo)> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "chellsey-sema-{}-{}.c",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, source).unwrap();
+        let sources = SourceManager::new();
+        let tokens = Lexer::new(&sources).lex(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut unit = Parser::new(tokens).parse().unwrap();
+        let info = Sema::new().analyze(&mut unit)?;
+        Ok((unit, info))
+    }
+
+    #[test]
+    fn redeclared_function_shares_one_func_and_decl_id() {
+        let (unit, info) = analyze(
+            "int (*f(int (*p)[3]))[];
+             int (*f(int (*p)[]))[3] { return p; }
+             int main(void) { int a[3]; a[0] = 7; return (*f(&a))[0]; }",
+        )
+        .unwrap();
+
+        let ExtDeclKind::FuncDecl { ident: proto_id, params: proto_params, .. } =
+            &unit.decls[0].kind
+        else {
+            panic!("expected prototype");
+        };
+        let ExtDeclKind::FuncDef { ident: def_id, params: def_params, .. } = &unit.decls[1].kind
+        else {
+            panic!("expected definition");
+        };
+        let f_id = proto_id.resolved();
+        assert_eq!(f_id, def_id.resolved());
+        assert_eq!(info.funcs.len(), 2);
+
+        let sig = &info.funcs[f_id];
+        assert!(sig.defined);
+        assert_eq!(sig.name, "f");
+        assert_eq!(info.decls[sig.decl].kind, DeclKind::Func(f_id));
+        let expected_arr_ptr = CType::Ptr(Box::new(CType::Array(Box::new(CType::INT), Some(3))));
+        assert_eq!(sig.ty.ret, expected_arr_ptr);
+        assert_eq!(sig.ty.params, vec![expected_arr_ptr]);
+
+        // Prototype and definition parameters are distinct declarations; only
+        // the definition's parameter carries storage.
+        let proto_p = proto_params[0].name.resolved();
+        let def_p = def_params[0].name.resolved();
+        assert_ne!(proto_p, def_p);
+        assert!(matches!(
+            info.decls[proto_p].kind,
+            DeclKind::ProtoParam { .. }
+        ));
+        assert!(info.decls[proto_p].object_ty().is_none());
+        assert!(matches!(
+            info.decls[def_p].kind,
+            DeclKind::Param { func, index: 0, .. } if func == f_id
+        ));
+        assert!(info.decls[def_p].object_ty().is_some());
+
+        // The call inside `main` resolves to that same `FuncId`.
+        let ExtDeclKind::FuncDef { body, .. } = &unit.decls[2].kind else {
+            panic!("expected main");
+        };
+        let StmtKind::Compound(stmts) = &body.kind else {
+            panic!("expected body");
+        };
+        let StmtKind::Return(Some(ret_expr)) = &stmts[2].kind else {
+            panic!("expected return");
+        };
+        let ExprKind::Deref { expr: add } = &ret_expr.kind else {
+            panic!("expected subscript deref");
+        };
+        let ExprKind::Binary { lhs: decay, .. } = &add.kind else {
+            panic!("expected subscript add");
+        };
+        let ExprKind::Convert { expr: deref } = &decay.kind else {
+            panic!("expected array decay");
+        };
+        let ExprKind::Deref { expr: call } = &deref.kind else {
+            panic!("expected pointer deref");
+        };
+        let ExprKind::Call { callee, .. } = &call.kind else {
+            panic!("expected call");
+        };
+        assert_eq!(callee.resolved(), f_id);
+    }
+
+    #[test]
+    fn self_initializer_resolves_to_inner_decl_per_6_2_1_p7() {
+        let (unit, info) = analyze(
+            "int main(void) {
+                 int x = 1;
+                 {
+                     int x = x;
+                 }
+                 return x;
+             }",
+        )
+        .unwrap();
+
+        let ExtDeclKind::FuncDef { body, .. } = &unit.decls[0].kind else {
+            panic!("expected main");
+        };
+        let StmtKind::Compound(stmts) = &body.kind else {
+            panic!("expected compound");
+        };
+        let StmtKind::Decl(outer_decl) = &stmts[0].kind else {
+            panic!("expected outer decl");
+        };
+        let outer_x = outer_decl.declarators[0].name.resolved();
+
+        let StmtKind::Compound(inner_stmts) = &stmts[1].kind else {
+            panic!("expected inner block");
+        };
+        let StmtKind::Decl(inner_decl) = &inner_stmts[0].kind else {
+            panic!("expected inner decl");
+        };
+        let inner_x = inner_decl.declarators[0].name.resolved();
+        assert_ne!(outer_x, inner_x);
+
+        let init = inner_decl.declarators[0].init.as_ref().unwrap();
+        let ExprKind::Ident { name: init_ref } = &init.kind else {
+            panic!("expected ident in initializer");
+        };
+        assert_eq!(init_ref.resolved(), inner_x);
+
+        let StmtKind::Return(Some(ret_expr)) = &stmts[2].kind else {
+            panic!("expected return");
+        };
+        let ExprKind::Ident { name: ret_ref } = &ret_expr.kind else {
+            panic!("expected ident in return");
+        };
+        assert_eq!(ret_ref.resolved(), outer_x);
+        assert_eq!(info.decls[outer_x].name.as_deref(), Some("x"));
+        assert_eq!(info.decls[inner_x].name.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn unnamed_parameter_has_distinct_decl_id_and_no_name() {
+        let (unit, info) = analyze("int f(int, int x) { return x; }").unwrap();
+        let ExtDeclKind::FuncDef { ident, params, body, .. } = &unit.decls[0].kind else {
+            panic!("expected def");
+        };
+        let f_id = ident.resolved();
+        let p0 = params[0].name.resolved();
+        let p1 = params[1].name.resolved();
+        assert_ne!(p0, p1);
+        assert_eq!(info.decls[p0].name, None);
+        assert_eq!(info.decls[p1].name.as_deref(), Some("x"));
+        assert_eq!(
+            info.decls[p0].kind,
+            DeclKind::Param { func: f_id, index: 0, ty: CType::INT }
+        );
+        assert_eq!(
+            info.decls[p1].kind,
+            DeclKind::Param { func: f_id, index: 1, ty: CType::INT }
+        );
+
+        let StmtKind::Compound(stmts) = &body.kind else {
+            panic!("expected compound");
+        };
+        let StmtKind::Return(Some(ret_expr)) = &stmts[0].kind else {
+            panic!("expected return");
+        };
+        let ExprKind::Ident { name } = &ret_expr.kind else {
+            panic!("expected ident");
+        };
+        assert_eq!(name.resolved(), p1);
+    }
+
+    #[test]
+    fn labels_and_ordinary_identifiers_occupy_separate_namespaces() {
+        let (unit, info) = analyze(
+            "int f(int f) {
+                 goto f;
+             f:
+                 return f;
+             }",
+        )
+        .unwrap();
+
+        let ExtDeclKind::FuncDef { ident, params, body, .. } = &unit.decls[0].kind else {
+            panic!("expected def");
+        };
+        let f_id = ident.resolved();
+        let param_id = params[0].name.resolved();
+        let StmtKind::Compound(stmts) = &body.kind else {
+            panic!("expected compound");
+        };
+        let StmtKind::Goto { label: goto_id } = &stmts[0].kind else {
+            panic!("expected goto");
+        };
+        let StmtKind::Label { kind: LabelKind::Named(label_id), .. } = &stmts[1].kind else {
+            panic!("expected label");
+        };
+        let lid = label_id.resolved();
+        assert_eq!(goto_id.resolved(), lid);
+        assert_eq!(info.labels[lid].name, "f");
+        assert_eq!(info.labels[lid].func, f_id);
+
+        let StmtKind::Return(Some(ret_expr)) = &stmts[2].kind else {
+            panic!("expected return");
+        };
+        let ExprKind::Ident { name } = &ret_expr.kind else {
+            panic!("expected ident");
+        };
+        assert_eq!(name.resolved(), param_id);
+        assert_ne!(param_id, info.funcs[f_id].decl);
+    }
+
+    #[test]
+    fn undefined_and_duplicate_labels_are_diagnosed() {
+        let err = analyze("int main(void) { goto missing; }").unwrap_err();
+        assert_eq!(err.to_string(), "use of undeclared label `missing`");
+
+        let err = analyze("int main(void) { L: L: return 0; }").unwrap_err();
+        assert_eq!(err.to_string(), "redefinition of label `L`");
     }
 }
