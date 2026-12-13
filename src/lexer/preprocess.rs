@@ -3,80 +3,154 @@
 //! text handling and the tokenizer itself live in `lexer.rs`; the macro
 //! machinery (definitions, hide sets, expansion) in `directive.rs`.
 
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Result, anyhow};
 
 use super::{HideSet, PPKind, PPToken, TokenKind, directive, filter_esc_nl_and_rep_comments};
 use crate::diagnostic::{SourceManager, Span};
 
-/// a `#` that begins a line opens a directive
+// N3220 6.10.10.2. This compiler supplies a freestanding environment.
+// String-valued __FILE__, __DATE__, and __TIME__ remain unsupported.
+const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
+    ("__STDC__", "1"),
+    ("__STDC_VERSION__", "202311L"),
+    ("__STDC_HOSTED__", "0"),
+    ("__STDC_EMBED_NOT_FOUND__", "0"),
+    ("__STDC_EMBED_FOUND__", "1"),
+    ("__STDC_EMBED_EMPTY__", "2"),
+    ("__STDC_UTF_16__", "1"),
+    ("__STDC_UTF_32__", "1"),
+];
+
 fn is_directive_start(t: &PPToken) -> bool {
-    t.nl && t.kind == PPKind::Punct && t.text == "#"
+    t.nl && t.hs.is_empty() && t.kind == PPKind::Punct && matches!(t.text.as_str(), "#" | "%:")
 }
 
-/// One `#if`/`#ifdef`/`#ifndef` … `#endif` chain in flight.
+#[derive(Clone, Copy)]
+enum Condition {
+    Expression,
+    Defined,
+    NotDefined,
+}
+
+#[derive(Clone, Copy)]
+enum Conditional {
+    If(Condition),
+    Elif(Condition),
+    Else,
+    Endif,
+}
+
+enum Directive {
+    Conditional(Conditional),
+    Define,
+    Undef,
+    Include,
+    Embed,
+    Line,
+    Error,
+    Warning,
+    Pragma,
+    Null,
+    Unknown,
+}
+
+impl Directive {
+    fn parse(line: &[PPToken]) -> Self {
+        let Some(name) = line.first() else {
+            return Self::Null;
+        };
+        if name.kind != PPKind::Ident {
+            return Self::Unknown;
+        }
+        match name.text.as_str() {
+            "if" => Self::Conditional(Conditional::If(Condition::Expression)),
+            "ifdef" => Self::Conditional(Conditional::If(Condition::Defined)),
+            "ifndef" => Self::Conditional(Conditional::If(Condition::NotDefined)),
+            "elif" => Self::Conditional(Conditional::Elif(Condition::Expression)),
+            "elifdef" => Self::Conditional(Conditional::Elif(Condition::Defined)),
+            "elifndef" => Self::Conditional(Conditional::Elif(Condition::NotDefined)),
+            "else" => Self::Conditional(Conditional::Else),
+            "endif" => Self::Conditional(Conditional::Endif),
+            "define" => Self::Define,
+            "undef" => Self::Undef,
+            "include" => Self::Include,
+            "embed" => Self::Embed,
+            "line" => Self::Line,
+            "error" => Self::Error,
+            "warning" => Self::Warning,
+            "pragma" => Self::Pragma,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+// N3220 6.10.2: an active branch has necessarily been taken; an enclosing
+// skipped group cannot acquire an active branch. Else closes branch selection.
+#[derive(Clone, Copy)]
+enum Branch {
+    Suppressed,
+    Seeking,
+    Active,
+    Taken,
+    Else(bool),
+}
+
+impl Branch {
+    fn active(self) -> bool {
+        matches!(self, Self::Active | Self::Else(true))
+    }
+}
+
 struct Cond {
-    /// tokens in the current branch reach the output
-    active: bool,
-    /// some branch already evaluated true — later `#elif`/`#else` stay dead
-    taken: bool,
-    /// the enclosing context was active; when false every branch is dead and
-    /// no condition is even evaluated (6.10.1p7)
-    parent_active: bool,
-    /// `#else` was seen — further `#elif`/`#else` are malformed
-    else_seen: bool,
-    /// the opening directive, for the unterminated-conditional diagnostic
+    branch: Branch,
     span: Span,
 }
 
 pub struct Preprocessor<'a> {
     sm: &'a SourceManager,
-    /// Living here (not threaded per call) is what lets an included file's
-    /// definitions reach its includer across the recursive `run` calls.
+    // N3220 6.10.3: included definitions remain visible in the includer.
     macros: directive::Macros,
+    files: HashMap<PathBuf, Vec<PPToken>>,
+    paths: Vec<PathBuf>,
+    lines: HashMap<usize, Vec<usize>>,
 }
 
 impl<'a> Preprocessor<'a> {
     pub fn new(sm: &'a SourceManager) -> Self {
-        Self { sm, macros: directive::Macros::default() }
+        Self {
+            sm,
+            macros: directive::Macros::default(),
+            files: HashMap::new(),
+            paths: Vec::new(),
+            lines: HashMap::new(),
+        }
     }
 
     /// Preprocess `path` and everything it includes into one pp-token stream.
+    /// The span is the root file's end, for diagnostics at end of input.
     pub fn process(mut self, path: impl AsRef<Path>) -> Result<(Vec<PPToken>, Span)> {
-        // can't be None cause that's just if we've opened it before...
-        let content = self.open(path)?.unwrap();
+        let path = fs::canonicalize(path)?;
+        self.paths.push(path.clone());
+        let content = self.open(&path)?;
         let (src, source) = self.sm.latest();
         let eof = Span { src, start: source.len(), end: source.len() };
         Ok((self.run(&content)?, eof))
     }
 
-    /// Translation phases 1–3 for one file: read it, register it with the
-    /// source manager, splice escaped newlines, replace comments with spaces.
-    /// `None` means the file was already opened before.
-    ///
-    /// The chars borrow from the `SourceManager` (`'a`), not from `self` —
-    /// which is what lets `run` recurse mutably while a file's content is
-    /// still alive.
-    fn open(&self, path: impl AsRef<Path>) -> Result<Option<Vec<&'a char>>> {
-        let path = path.as_ref().to_path_buf();
-        if !self.sm.is_opened(&path) {
-            let mut f = File::open(&path)?;
-            let mut buf = String::new();
-            f.read_to_string(&mut buf)?;
-
-            // phase 1
-            let iter = self
-                .sm
-                .add_source(buf.chars().collect::<Vec<_>>().into_boxed_slice(), path);
-
-            // phase 2 and partial phase 3, replacing comments with spaces
-            let vec = filter_esc_nl_and_rep_comments(iter);
-
-            return Ok(Some(vec));
-        }
-
-        Ok(None)
+    fn open(&self, path: &Path) -> Result<Vec<&'a char>> {
+        let buf = fs::read_to_string(path)?;
+        let iter = self.sm.add_source(
+            buf.chars().collect::<Vec<_>>().into_boxed_slice(),
+            path.to_path_buf(),
+        );
+        Ok(filter_esc_nl_and_rep_comments(iter))
     }
 
     /// Translation phase 4: execute directives and expand macros, in one
@@ -84,87 +158,126 @@ impl<'a> Preprocessor<'a> {
     /// `#undef` takes effect mid-file). Conditional groups must balance
     /// within the file: the `Cond` stack is per `run` call.
     fn run(&mut self, content: &[&'a char]) -> Result<Vec<PPToken>> {
-        let mut tokens = self.pp_tokenize(content)?;
+        let tokens = self.pp_tokenize(content)?;
+        let (src, source) = self.sm.latest();
+        self.lines.insert(
+            src,
+            source
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| (*c == '\n').then_some(i))
+                .collect(),
+        );
+        if let Some(path) = self.paths.last() {
+            self.files.insert(path.clone(), tokens.clone());
+        }
+        self.run_tokens(tokens)
+    }
 
+    fn run_tokens(&mut self, mut tokens: Vec<PPToken>) -> Result<Vec<PPToken>> {
+        if let Some(anchor) = tokens.first() {
+            for &(name, value) in PREDEFINED_NUMBERS {
+                if !self.macros.contains_key(name) {
+                    self.set_number(name, value, anchor)?;
+                }
+            }
+        }
         let mut conds: Vec<Cond> = Vec::new();
         let mut i = 0;
 
         while i < tokens.len() {
-            let active = conds.last().is_none_or(|c| c.active);
+            let active = conds.last().is_none_or(|c| c.branch.active());
             if is_directive_start(&tokens[i]) {
                 // the directive line runs to the next token that starts a line
                 let eol = tokens[i + 1..]
                     .iter()
                     .position(|x| x.nl)
                     .map_or(tokens.len(), |n| i + 1 + n);
-                // TODO: make last token {#} an error earlier
-                match &tokens[i + 1..] {
-                    // conditionals are processed even in skipped groups (they
-                    // nest); everything *else* in a skipped group is dropped
-                    // below without being looked at (6.10.1p7)
-                    [PPToken { text, kind: PPKind::Ident, nl: false, .. }, ..]
-                        if matches!(
-                            text.as_str(),
-                            "if" | "ifdef" | "ifndef" | "elif" | "else" | "endif"
-                        ) =>
-                    {
-                        self.conditional(&mut conds, &tokens[i + 1..eol])?;
-                        tokens.drain(i..eol);
-                    }
-                    _ if !active => {
-                        tokens.drain(i..eol);
-                    }
-                    // TODO: make include w/o header-name error
-                    [
-                        PPToken { text, kind: PPKind::Ident, nl: false, .. },
-                        PPToken { text: path, kind: PPKind::Header, .. },
-                        ..,
-                    ] if text.as_str() == "include" => {
-                        let mut chars = path.chars();
-                        chars.next();
-                        chars.next_back();
-                        let path = chars.as_str();
-                        if let Some(content) = self.open(path)? {
-                            let more_tokens = self.run(&content)?;
-                            tokens.splice(i..i + 3, more_tokens.into_iter());
-                        } else {
-                            // already opened once: splice in nothing (a crude
-                            // implicit `#pragma once`), but still drop the
-                            // directive so the scan makes progress
-                            tokens.drain(i..i + 3);
-                        }
-                    }
-                    // TODO: make define w/o identifier error
-                    [
-                        PPToken { text, kind: PPKind::Ident, nl: false, .. },
-                        PPToken { text: key, kind: PPKind::Ident, nl: false, .. },
-                        ..,
-                    ] if text.as_str() == "define" => {
-                        // the body is everything after the name to end of line
-                        let body_at = i + 3;
-                        let end = tokens[body_at..]
+                let line = &tokens[i + 1..eol];
+                let directive = Directive::parse(line);
+                if !active && !matches!(directive, Directive::Conditional(_)) {
+                    tokens.drain(i..eol);
+                    continue;
+                }
+                let name = line.first().unwrap_or(&tokens[i]);
+                let rest = line.get(1..).unwrap_or_default();
+                self.set_line(name)?;
+                if matches!(directive, Directive::Define | Directive::Undef)
+                    && let Some(target) = rest.first()
+                    && (target.text == "__LINE__"
+                        || PREDEFINED_NUMBERS
                             .iter()
-                            .position(|x| x.nl)
-                            .map_or(tokens.len(), |eol| body_at + eol);
+                            .any(|(name, _)| *name == target.text))
+                {
+                    return Err(target
+                        .err("predefined macro cannot be defined or undefined")
+                        .into());
+                }
+                match directive {
+                    Directive::Conditional(kind) => self.conditional(&mut conds, kind, line)?,
+                    Directive::Null => {}
+                    Directive::Pragma => self.pragma(name, rest)?,
+                    Directive::Unknown => {
+                        return Err(name
+                            .err("unknown or malformed preprocessing directive")
+                            .into());
+                    }
+                    Directive::Embed => {
+                        let more = self.embed(name, rest)?;
+                        let count = more.len();
+                        tokens.splice(i..eol, more);
+                        i += count;
+                        continue;
+                    }
+                    Directive::Error | Directive::Warning => {
+                        let message = format!(
+                            "#{} {}",
+                            name.text,
+                            rest.iter()
+                                .map(|t| t.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        );
+                        if matches!(directive, Directive::Error) {
+                            return Err(name.err(message).into());
+                        }
+                        self.sm.display(
+                            &name.span,
+                            Some(message),
+                            crate::diagnostic::Level::WARNING,
+                        );
+                    }
+                    Directive::Line => self.line_directive(name, rest)?,
+                    Directive::Include => {
+                        let more = self.include(name, rest)?;
+                        let count = more.len();
+                        tokens.splice(i..eol, more);
+                        i += count;
+                        continue;
+                    }
+                    Directive::Define => {
+                        let Some(PPToken { text: key, kind: PPKind::Ident, .. }) = rest.first()
+                        else {
+                            return Err(name
+                                .err("expected identifier in `#define` directive")
+                                .into());
+                        };
+                        let body_at = i + 3;
+                        let end = eol;
                         let def = directive::DefineFn::new(&tokens[body_at..end])?;
-                        // TODO: 6.10.5p2 — a redefinition must be identical;
-                        // diagnose instead of overwriting
                         self.macros.insert(key.clone(), def);
-                        tokens.drain(i..end);
                     }
-                    [
-                        PPToken { text, kind: PPKind::Ident, nl: false, .. },
-                        PPToken { text: key, kind: PPKind::Ident, nl: false, .. },
-                        ..,
-                    ] if text.as_str() == "undef" => {
+                    Directive::Undef => {
+                        let Some(PPToken { text: key, kind: PPKind::Ident, .. }) = rest.first()
+                        else {
+                            return Err(name
+                                .err("expected identifier in `#undef` directive")
+                                .into());
+                        };
                         self.macros.remove(key);
-                        tokens.drain(i..i + 3);
                     }
-                    x => {
-                        todo!("TODO: {:?}", x);
-                        // i += 1;
-                    }
-                };
+                }
+                tokens.drain(i..eol);
             } else if !active {
                 // skipped group: drop everything up to the next directive line
                 let end = tokens[i + 1..]
@@ -172,8 +285,13 @@ impl<'a> Preprocessor<'a> {
                     .position(|t| is_directive_start(t))
                     .map_or(tokens.len(), |n| i + 1 + n);
                 tokens.drain(i..end);
-            } else if !directive::try_expand_at(&mut tokens, i, &self.macros)? {
-                i += 1;
+            } else {
+                if tokens[i].kind == PPKind::Ident && tokens[i].hs.is_empty() {
+                    self.set_line(&tokens[i])?;
+                }
+                if !directive::try_expand_at(&mut tokens, i, &self.macros)? {
+                    i += 1;
+                }
             }
             // when try_expand_at expanded, stay at `i` and rescan the splice
         }
@@ -189,90 +307,356 @@ impl<'a> Preprocessor<'a> {
         Ok(tokens)
     }
 
-    /// Process one conditional directive line (`line[0]` is the directive
-    /// name, the rest its operands) against the `Cond` stack.
-    fn conditional(&self, conds: &mut Vec<Cond>, line: &[PPToken]) -> Result<()> {
+    fn conditional(
+        &self,
+        conds: &mut Vec<Cond>,
+        kind: Conditional,
+        line: &[PPToken],
+    ) -> Result<()> {
         let name = &line[0];
         let rest = &line[1..];
-        match name.text.as_str() {
-            "if" | "ifdef" | "ifndef" => {
-                let parent_active = conds.last().is_none_or(|c| c.active);
-                // a group inside a skipped group is nested but never evaluated
-                let value = if parent_active {
-                    self.branch_value(name, rest)?
+        let enclosing_active = conds.iter().rev().nth(1).is_none_or(|c| c.branch.active());
+        match kind {
+            Conditional::If(condition) => {
+                let branch = if !conds.last().is_none_or(|c| c.branch.active()) {
+                    Branch::Suppressed
+                } else if self.branch_value(condition, name, rest)? {
+                    Branch::Active
                 } else {
-                    false
+                    Branch::Seeking
                 };
-                conds.push(Cond {
-                    active: value,
-                    taken: value,
-                    parent_active,
-                    else_seen: false,
-                    span: name.span.clone(),
-                });
+                conds.push(Cond { branch, span: name.span.clone() });
             }
-            "elif" => {
+            Conditional::Elif(condition) => {
                 let Some(c) = conds.last_mut() else {
-                    return Err(name.err("`#elif` without `#if`").into());
+                    return Err(name.err(format!("`#{}` without `#if`", name.text)).into());
                 };
-                if c.else_seen {
-                    return Err(name.err("`#elif` after `#else`").into());
-                }
-                let value = if c.parent_active && !c.taken {
-                    self.eval_condition(name, rest)?
-                } else {
-                    false
+                c.branch = match c.branch {
+                    Branch::Else(_) => {
+                        return Err(name.err(format!("`#{}` after `#else`", name.text)).into());
+                    }
+                    Branch::Seeking => {
+                        if self.branch_value(condition, name, rest)? {
+                            Branch::Active
+                        } else {
+                            Branch::Seeking
+                        }
+                    }
+                    Branch::Active | Branch::Taken => Branch::Taken,
+                    Branch::Suppressed => Branch::Suppressed,
                 };
-                c.active = value;
-                c.taken |= value;
             }
-            "else" => {
+            Conditional::Else => {
                 let Some(c) = conds.last_mut() else {
                     return Err(name.err("`#else` without `#if`").into());
                 };
-                if c.else_seen {
+                if matches!(c.branch, Branch::Else(_)) {
                     return Err(name.err("duplicate `#else`").into());
                 }
-                if let [extra, ..] = rest {
+                if enclosing_active && let Some(extra) = rest.first() {
                     return Err(extra.err("extra tokens after `#else`").into());
                 }
-                c.else_seen = true;
-                c.active = c.parent_active && !c.taken;
-                c.taken = true;
+                c.branch = Branch::Else(matches!(c.branch, Branch::Seeking));
             }
-            "endif" => {
-                if conds.pop().is_none() {
+            Conditional::Endif => {
+                let Some(_) = conds.pop() else {
                     return Err(name.err("`#endif` without `#if`").into());
-                }
-                if let [extra, ..] = rest {
+                };
+                if enclosing_active && let Some(extra) = rest.first() {
                     return Err(extra.err("extra tokens after `#endif`").into());
                 }
             }
-            _ => unreachable!("caller matched the directive name"),
         }
         Ok(())
     }
 
-    /// The opening branch's truth: `#if expr`, or `#ifdef` / `#ifndef` NAME.
-    fn branch_value(&self, name: &PPToken, rest: &[PPToken]) -> Result<bool> {
-        if name.text == "if" {
-            return self.eval_condition(name, rest);
+    fn branch_value(&self, condition: Condition, name: &PPToken, rest: &[PPToken]) -> Result<bool> {
+        match condition {
+            Condition::Expression => self.eval_condition(name, rest),
+            Condition::Defined | Condition::NotDefined => {
+                let [PPToken { text, kind: PPKind::Ident, .. }] = rest else {
+                    return Err(name
+                        .err(format!(
+                            "expected exactly one identifier after `#{}`",
+                            name.text
+                        ))
+                        .into());
+                };
+                Ok(self.macros.contains_key(text) != matches!(condition, Condition::NotDefined))
+            }
         }
-        let [PPToken { text, kind: PPKind::Ident, .. }] = rest else {
-            let msg = format!("expected exactly one identifier after `#{}`", name.text);
-            return Err(name.err(msg).into());
-        };
-        let defined = self.macros.contains_key(text);
-        Ok(if name.text == "ifdef" {
-            defined
-        } else {
-            !defined
-        })
     }
 
-    /// Evaluate an `#if`/`#elif` controlling expression: resolve `defined`
-    /// *before* macro expansion (6.10.1p11), expand what remains, then fold
-    /// the line as an integer constant expression.
+    fn set_number(&mut self, name: &str, value: &str, anchor: &PPToken) -> Result<()> {
+        let mut token = anchor.clone();
+        token.text = value.to_owned();
+        token.kind = PPKind::PPNumber;
+        token.nl = false;
+        token.ws = true;
+        self.macros
+            .insert(name.to_owned(), directive::DefineFn::new(&[token])?);
+        Ok(())
+    }
+
+    fn set_line(&mut self, anchor: &PPToken) -> Result<()> {
+        let line = self.lines.get(&anchor.span.src).map_or(1, |lines| {
+            1 + lines.partition_point(|pos| *pos < anchor.span.start)
+        });
+        self.set_number("__LINE__", &line.to_string(), anchor)
+    }
+
+    fn pragma(&self, name: &PPToken, rest: &[PPToken]) -> Result<()> {
+        // N3220 6.10.8: unknown non-STDC pragmas have no effect.
+        if rest.first().is_none_or(|t| t.text != "STDC") {
+            return Ok(());
+        }
+        let valid = match rest {
+            [_, kind, value] => match kind.text.as_str() {
+                "FP_CONTRACT" | "FENV_ACCESS" | "CX_LIMITED_RANGE" => {
+                    matches!(value.text.as_str(), "ON" | "OFF" | "DEFAULT")
+                }
+                "FENV_ROUND" => matches!(
+                    value.text.as_str(),
+                    "FE_DOWNWARD"
+                        | "FE_TONEAREST"
+                        | "FE_TONEARESTFROMZERO"
+                        | "FE_TOWARDZERO"
+                        | "FE_UPWARD"
+                        | "FE_DYNAMIC"
+                ),
+                "FENV_DEC_ROUND" => matches!(
+                    value.text.as_str(),
+                    "FE_DEC_DOWNWARD"
+                        | "FE_DEC_TONEAREST"
+                        | "FE_DEC_TONEARESTFROMZERO"
+                        | "FE_DEC_TOWARDZERO"
+                        | "FE_DEC_UPWARD"
+                        | "FE_DEC_DYNAMIC"
+                ),
+                _ => false,
+            },
+            _ => false,
+        };
+        if !valid {
+            return Err(rest
+                .get(1)
+                .unwrap_or(name)
+                .err("invalid STDC pragma directive")
+                .into());
+        }
+        // Floating and complex arithmetic are not implemented; these controls
+        // have no effect on the supported integer translation subset.
+        Ok(())
+    }
+
+    fn line_directive(&self, name: &PPToken, rest: &[PPToken]) -> Result<()> {
+        let mut line = rest.to_vec();
+        directive::expand(&mut line, &self.macros)?;
+        let Some(number) = line.first() else {
+            return Err(name.err("expected line number in `#line` directive").into());
+        };
+        let digits = number.text.replace('\'', "");
+        if number.kind != PPKind::PPNumber
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || !digits
+                .parse::<u32>()
+                .is_ok_and(|n| (1..=2147483647).contains(&n))
+        {
+            return Err(number
+                .err("invalid line number in `#line` directive")
+                .into());
+        }
+        if let Some(file) = line.get(1) {
+            if file.kind != PPKind::StrLit || !file.text.starts_with('"') {
+                return Err(file.err("expected file string in `#line` directive").into());
+            }
+        }
+        if let Some(extra) = line.get(2) {
+            return Err(extra.err("extra tokens in `#line` directive").into());
+        }
+        // N3220 6.10.6: validated but ignored until SourceManager can represent
+        // presumed locations independently of the physical spans it renders.
+        Ok(())
+    }
+
+    fn resource_operand(
+        &self,
+        name: &PPToken,
+        rest: &[PPToken],
+    ) -> Result<(PathBuf, Vec<PPToken>)> {
+        let mut operand = rest.to_vec();
+        if !matches!(operand.first(), Some(PPToken { kind: PPKind::Header, .. })) {
+            directive::expand(&mut operand, &self.macros)?;
+        }
+        let anchor = operand.first().unwrap_or(name);
+        let (spelling, used) = match operand.first() {
+            Some(t) if matches!(t.kind, PPKind::Header | PPKind::StrLit) => (t.text.clone(), 1),
+            Some(t) if t.text == "<" => {
+                let Some(end) = operand.iter().position(|t| t.text == ">") else {
+                    return Err(anchor
+                        .err("expected header name in preprocessing directive")
+                        .into());
+                };
+                (
+                    operand[..=end]
+                        .iter()
+                        .map(|t| t.text.as_str())
+                        .collect::<String>(),
+                    end + 1,
+                )
+            }
+            _ => {
+                return Err(anchor
+                    .err("expected header name in preprocessing directive")
+                    .into());
+            }
+        };
+        let quoted = spelling.starts_with('"') && spelling.ends_with('"');
+        if !(quoted || spelling.starts_with('<') && spelling.ends_with('>')) || spelling.len() <= 2
+        {
+            return Err(anchor
+                .err("invalid header name in preprocessing directive")
+                .into());
+        }
+        let header = &spelling[1..spelling.len() - 1];
+        // N3220 6.10.3 and 6.10.4: quoted names search the includer's directory
+        // first; the implementation's angle-header search directory is the cwd.
+        let local = self
+            .paths
+            .last()
+            .and_then(|p| p.parent())
+            .unwrap_or(Path::new("."))
+            .join(header);
+        let path = if quoted && local.is_file() {
+            local
+        } else {
+            PathBuf::from(header)
+        };
+        Ok((path, operand[used..].to_vec()))
+    }
+
+    fn embed(&self, name: &PPToken, rest: &[PPToken]) -> Result<Vec<PPToken>> {
+        let (path, parameters) = self.resource_operand(name, rest)?;
+        let mut limit = None;
+        let mut prefix = None;
+        let mut suffix = None;
+        let mut if_empty = None;
+        let mut at = 0;
+        while let Some(parameter) = parameters.get(at) {
+            let slot = match parameter.text.as_str() {
+                "limit" | "__limit__" => &mut limit,
+                "prefix" | "__prefix__" => &mut prefix,
+                "suffix" | "__suffix__" => &mut suffix,
+                "if_empty" | "__if_empty__" => &mut if_empty,
+                _ => return Err(parameter.err("unsupported embed parameter").into()),
+            };
+            if slot.is_some() {
+                return Err(parameter.err("duplicate embed parameter").into());
+            }
+            if parameters.get(at + 1).is_none_or(|t| t.text != "(") {
+                return Err(parameter
+                    .err("expected parenthesized embed parameter")
+                    .into());
+            }
+            let start = at + 2;
+            at = start;
+            let mut closers = vec![")"];
+            while let Some(token) = parameters.get(at) {
+                match token.text.as_str() {
+                    "(" => closers.push(")"),
+                    "[" => closers.push("]"),
+                    "{" => closers.push("}"),
+                    ")" | "]" | "}" => {
+                        if closers.pop() != Some(token.text.as_str()) {
+                            return Err(token.err("unbalanced embed parameter").into());
+                        }
+                    }
+                    _ => {}
+                }
+                if closers.is_empty() {
+                    break;
+                }
+                at += 1;
+            }
+            if !closers.is_empty() {
+                return Err(parameter.err("unterminated embed parameter").into());
+            }
+            *slot = Some(parameters[start..at].to_vec());
+            at += 1;
+        }
+        let max = if let Some(mut tokens) = limit {
+            if let Some(t) = tokens.iter().find(|t| t.text == "defined") {
+                return Err(t.err("`defined` is not permitted in embed limit").into());
+            }
+            directive::expand(&mut tokens, &self.macros)?;
+            let value = Eval { tokens: &tokens, pos: 0, anchor: name, depth: 0 }.parse()?;
+            if !value.is_unsigned() && (value.bits() as i64) < 0 {
+                return Err(tokens
+                    .first()
+                    .unwrap_or(name)
+                    .err("negative embed limit")
+                    .into());
+            }
+            usize::try_from(value.bits()).unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        // N3220 6.10.4: one resource byte maps to one unsigned-char value.
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(max as u64).read_to_end(&mut bytes))
+            .map_err(|e| name.err(format!("cannot read embed resource: {e}")))?;
+        if bytes.is_empty() {
+            let mut result = if_empty.unwrap_or_default();
+            directive::expand(&mut result, &self.macros)?;
+            return Ok(result);
+        }
+        let mut result = prefix.unwrap_or_default();
+        for (i, byte) in bytes.into_iter().enumerate() {
+            if i != 0 {
+                let mut comma = name.clone();
+                comma.text = ",".into();
+                comma.kind = PPKind::Punct;
+                comma.nl = false;
+                result.push(comma);
+            }
+            let mut value = name.clone();
+            value.text = byte.to_string();
+            value.kind = PPKind::PPNumber;
+            value.nl = false;
+            result.push(value);
+        }
+        result.extend(suffix.unwrap_or_default());
+        directive::expand(&mut result, &self.macros)?;
+        Ok(result)
+    }
+
+    fn include(&mut self, name: &PPToken, rest: &[PPToken]) -> Result<Vec<PPToken>> {
+        if self.paths.len() > 200 {
+            return Err(name.err("include nesting exceeds 200").into());
+        }
+        let (path, trailing) = self.resource_operand(name, rest)?;
+        if let Some(extra) = trailing.first() {
+            return Err(extra.err("extra tokens in `#include` directive").into());
+        }
+        let anchor = rest.first().unwrap_or(name);
+        let path = fs::canonicalize(&path)
+            .map_err(|e| anchor.err(format!("cannot include {}: {e}", path.display())))?;
+        let header = path.display();
+        self.paths.push(path.clone());
+        let result = if let Some(tokens) = self.files.get(&path).cloned() {
+            self.run_tokens(tokens)
+        } else {
+            match self.open(&path) {
+                Ok(content) => self.run(&content),
+                Err(e) => Err(anchor.err(format!("cannot include {header}: {e}")).into()),
+            }
+        };
+        self.paths.pop();
+        result
+    }
+
+    // N3220 6.10.2p13 protects defined operands before ordinary replacement.
     fn eval_condition(&self, name: &PPToken, rest: &[PPToken]) -> Result<bool> {
         if rest.is_empty() {
             return Err(name
@@ -282,12 +666,13 @@ impl<'a> Preprocessor<'a> {
         let mut line = rest.to_vec();
         self.resolve_defined(&mut line)?;
         directive::expand(&mut line, &self.macros)?;
-        let value = Eval { tokens: &line, pos: 0, anchor: name }.parse()?;
+        let value = Eval { tokens: &line, pos: 0, anchor: name, depth: 0 }.parse()?;
         Ok(value.truthy())
     }
 
-    /// Replace `defined NAME` / `defined ( NAME )` with `1`/`0`. Running
-    /// before macro expansion is what keeps the operand unexpanded.
+    // N3220 6.10.2p13: valid defined operands are protected from replacement.
+    // A bare defined in an unused argument can disappear during replacement;
+    // malformed surviving uses are diagnosed by Eval.
     fn resolve_defined(&self, line: &mut Vec<PPToken>) -> Result<()> {
         let mut i = 0;
         while i < line.len() {
@@ -303,7 +688,10 @@ impl<'a> Preprocessor<'a> {
                     PPToken { text: r, kind: PPKind::Punct, .. },
                     ..,
                 ] if l == "(" && r == ")" => (text, 4),
-                _ => return Err(line[i].err("expected an identifier after `defined`").into()),
+                _ => {
+                    i += 1;
+                    continue;
+                }
             };
             let value = if self.macros.contains_key(name) {
                 "1"
@@ -395,9 +783,9 @@ const UNARY_BP: u8 = 12;
 struct Eval<'t> {
     tokens: &'t [PPToken],
     pos: usize,
-    /// the directive-name token — the error anchor when the line ends early
-    /// (the line itself can expand to nothing)
+    // A macro replacement can leave the controlling expression empty.
     anchor: &'t PPToken,
+    depth: usize,
 }
 
 impl<'t> Eval<'t> {
@@ -438,6 +826,20 @@ impl<'t> Eval<'t> {
     /// of `?:`, the short-circuited side of `&&`/`||`): parsing continues but
     /// value errors like division by zero must not fire there.
     fn expr(&mut self, min_bp: u8, live: bool) -> Result<PPInt> {
+        if self.depth >= 256 {
+            return Err(self
+                .peek()
+                .unwrap_or(self.anchor)
+                .err("`#if` expression nesting exceeds 256")
+                .into());
+        }
+        self.depth += 1;
+        let result = self.expr_inner(min_bp, live);
+        self.depth -= 1;
+        result
+    }
+
+    fn expr_inner(&mut self, min_bp: u8, live: bool) -> Result<PPInt> {
         let mut lhs = self.atom(live)?;
 
         while let Some(t) = self.peek() {
@@ -459,7 +861,10 @@ impl<'t> Eval<'t> {
                     self.expect(":")?;
                     // right-associative: the else-arm reparses at the same bp
                     let els = self.expr(bp, live && !cond)?;
-                    if cond { mid } else { els }
+                    PPInt::of(
+                        mid.is_unsigned() || els.is_unsigned(),
+                        if cond { mid.bits() } else { els.bits() },
+                    )
                 }
                 "||" => {
                     let rhs = self.expr(bp + 1, live && !lhs.truthy())?;
@@ -524,7 +929,13 @@ impl<'t> Eval<'t> {
                 // survives expansion evaluates as 0
                 "true" => Ok(PPInt::Signed(1)),
                 "false" => Ok(PPInt::Signed(0)),
-                "defined" => Err(t.err("`defined` produced by macro expansion").into()),
+                "defined" => Err(t
+                    .err(if t.hs.is_empty() {
+                        "expected an identifier after `defined`"
+                    } else {
+                        "`defined` produced by macro expansion"
+                    })
+                    .into()),
                 "__has_include" | "__has_embed" | "__has_c_attribute" => {
                     Err(t.err(format!("`{}` is TBD", t.text)).into())
                 }
@@ -541,11 +952,16 @@ impl<'t> Eval<'t> {
 /// comparisons yield signed 0/1. When `live` is false the operands come from
 /// an unevaluated context: return a dummy without diagnosing.
 fn binop(op: &PPToken, l: PPInt, r: PPInt, live: bool) -> Result<PPInt> {
-    if !live {
-        return Ok(PPInt::Signed(0));
-    }
-
     let unsigned = l.is_unsigned() || r.is_unsigned();
+    if !live {
+        // N3220 6.5.15: unevaluated arms still determine the result type.
+        let unsigned = match op.text.as_str() {
+            "<<" | ">>" => l.is_unsigned(),
+            "==" | "!=" | "<" | ">" | "<=" | ">=" => false,
+            _ => unsigned,
+        };
+        return Ok(PPInt::of(unsigned, 0));
+    }
 
     // two's-complement wrapping arithmetic is signedness-agnostic on the raw
     // bits; only division, right shift, and ordering have to split
@@ -625,6 +1041,65 @@ mod tests {
 
     fn texts(tokens: &[PPToken]) -> Vec<&str> {
         tokens.iter().map(|t| t.text.as_str()).collect()
+    }
+
+    #[test]
+    fn angle_include_after_macro_expansion() {
+        let source = format!(
+            "#define H <{}/c_test_files/preprocessor/pp_include_twice.h>\n#include H\n",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        assert_eq!(texts(&preprocess_str(&source)), ["x", "+=", "21", ";"]);
+    }
+
+    #[test]
+    fn directive_diagnostics_have_spans() {
+        for source in [
+            "#123\n",
+            "#line\n",
+            "#line 0\n",
+            "#line 10 L\"wide\"\n",
+            "#pragma STDC FP_CONTRACT INVALID\n",
+            "#undef __LINE__\n",
+            "#define __STDC__ 0\n",
+            "#if defined\n#endif\n",
+            "#define D defined\n#if D X\n#endif\n",
+        ] {
+            let error = try_preprocess_str(source).unwrap_err();
+            assert!(
+                error.downcast_ref::<crate::diagnostic::Error>().is_some(),
+                "{source}: {error}"
+            );
+        }
+        assert!(preprocess_str("#\n%:\n#pragma unknown\n#pragma STDC FP_CONTRACT ON\n").is_empty());
+    }
+
+    #[test]
+    fn expression_depth_is_bounded() {
+        for (prefix, suffix) in [("(", ")"), ("!", ""), ("1?1:", "")] {
+            let source = format!(
+                "#if {}1{}\n#endif\n",
+                prefix.repeat(50_000),
+                suffix.repeat(50_000)
+            );
+            let err = try_preprocess_str(&source).unwrap_err();
+            assert!(err.to_string().contains("nesting exceeds"), "{err}");
+            assert!(err.downcast_ref::<crate::diagnostic::Error>().is_some());
+        }
+    }
+
+    #[test]
+    fn predefined_line_at_invocation() {
+        let result = preprocess_str("#define L __LINE__\nL\nL\n");
+        assert_eq!(texts(&result), ["2", "3"]);
+    }
+
+    #[test]
+    fn skipped_directives_and_elifndef() {
+        let result = preprocess_str(
+            "#if 0\n#if ignored\n#else junk\n#endif junk\n#elifndef MISSING\nyes\n#elifdef ignored junk\nno\n#endif\n",
+        );
+        assert_eq!(texts(&result), ["yes"]);
     }
 
     #[test]
