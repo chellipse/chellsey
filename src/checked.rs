@@ -14,8 +14,7 @@
 //! - Value categories (`Place`, `ValExpr`, `VoidExpr`) are distinct types with
 //!   explicit reads (`Load`), address-taking (`AddrOf`), and array decay
 //!   (`ArrayDecay`, N3220 6.3.2.1).
-//! - Checked node structs keep private fields readable through getters and
-//!   constructible only through `pub(crate)` constructors.
+//! - Invariant-bearing fields stay private behind validating constructors.
 //!
 //! Enforced by node constructors (runtime assertions at construction):
 //! - `Place::deref` requires a pointer operand.
@@ -40,7 +39,7 @@
 //!   callee's `CheckedFuncTy`; `Return` matches the enclosing function's return
 //!   type; `case`/`default` labels sit inside a `Switch` with distinct values.
 
-use crate::ast::{CType, Conv, FuncTy, IntTy, Layout, PTRDIFF};
+use crate::ast::{CType, Conv, IntTy, Layout, PTRDIFF};
 use crate::diagnostic::Span;
 use crate::types::{
     DeclId, FuncId, IBinOp, IPred, IdTable, LabelId, LoopId, ObjId, SwitchId, Type,
@@ -184,10 +183,6 @@ impl CheckedFuncTy {
         &self.params
     }
 
-    pub fn varargs(&self) -> bool {
-        self.varargs
-    }
-
     pub fn composite(&self, other: &Self) -> Option<Self> {
         if self.varargs != other.varargs || self.params.len() != other.params.len() {
             return None;
@@ -204,14 +199,6 @@ impl CheckedFuncTy {
             .map(|(a, b)| a.composite(b))
             .collect::<Option<Vec<_>>>()?;
         Some(Self { ret, params, varargs: self.varargs })
-    }
-
-    pub fn to_func_ty(&self) -> FuncTy {
-        FuncTy {
-            ret: self.ret.as_ref().map_or(CType::Void, ScalarCType::to_ctype),
-            params: self.params.iter().map(ScalarCType::to_ctype).collect(),
-            varargs: self.varargs,
-        }
     }
 }
 
@@ -244,10 +231,6 @@ impl FuncSig {
         self.defined
     }
 
-    pub fn span(&self) -> &Span {
-        &self.span
-    }
-
     pub(crate) fn set_ty(&mut self, ty: CheckedFuncTy) {
         self.ty = ty;
     }
@@ -274,16 +257,8 @@ pub struct DeclInfo {
 }
 
 impl DeclInfo {
-    pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
-    }
-
     pub fn kind(&self) -> &DeclKind {
         &self.kind
-    }
-
-    pub fn span(&self) -> &Span {
-        &self.span
     }
 }
 
@@ -320,10 +295,6 @@ impl ObjInfo {
     pub fn ty(&self) -> &ObjectTy {
         &self.ty
     }
-
-    pub fn span(&self) -> &Span {
-        &self.span
-    }
 }
 
 /// A function-scoped `goto` label (N3220 6.2.1p3, 6.2.3), indexed by `LabelId`.
@@ -341,10 +312,6 @@ impl LabelInfo {
 
     pub fn func(&self) -> FuncId {
         self.func
-    }
-
-    pub fn span(&self) -> &Span {
-        &self.span
     }
 }
 
@@ -482,7 +449,7 @@ pub struct Function {
     id: FuncId,
     params: Vec<Param>,
     body: Vec<Stmt>,
-    body_span: Span,
+    pub(crate) body_span: Span,
 }
 
 impl Function {
@@ -501,17 +468,13 @@ impl Function {
     pub fn body(&self) -> &[Stmt] {
         &self.body
     }
-
-    pub fn body_span(&self) -> &Span {
-        &self.body_span
-    }
 }
 
 /// One defined function parameter after parameter adjustment (N3220 6.7.6.3p7).
 #[derive(Debug)]
 pub struct Param {
     obj: ObjId,
-    ty: ScalarTy,
+    pub(crate) ty: ScalarTy,
 }
 
 impl Param {
@@ -521,10 +484,6 @@ impl Param {
 
     pub fn obj(&self) -> ObjId {
         self.obj
-    }
-
-    pub fn ty(&self) -> ScalarTy {
-        self.ty
     }
 }
 
@@ -540,7 +499,7 @@ pub enum LocalKind {
 pub struct LocalDecl {
     obj: ObjId,
     kind: LocalKind,
-    span: Span,
+    pub(crate) span: Span,
 }
 
 impl LocalDecl {
@@ -561,10 +520,6 @@ impl LocalDecl {
 
     pub fn kind(&self) -> &LocalKind {
         &self.kind
-    }
-
-    pub fn span(&self) -> &Span {
-        &self.span
     }
 }
 
@@ -594,7 +549,7 @@ pub enum LabelKind {
 #[derive(Debug)]
 pub struct Stmt {
     kind: StmtKind,
-    span: Span,
+    pub(crate) span: Span,
 }
 
 impl Stmt {
@@ -679,10 +634,6 @@ impl Stmt {
 
     pub fn kind(&self) -> &StmtKind {
         &self.kind
-    }
-
-    pub fn span(&self) -> &Span {
-        &self.span
     }
 }
 
@@ -1140,7 +1091,7 @@ pub enum ValExprKind {
 #[derive(Debug)]
 pub struct VoidExpr {
     kind: VoidExprKind,
-    span: Span,
+    pub(crate) span: Span,
 }
 
 impl VoidExpr {
@@ -1172,10 +1123,6 @@ impl VoidExpr {
 
     pub fn kind(&self) -> &VoidExprKind {
         &self.kind
-    }
-
-    pub fn span(&self) -> &Span {
-        &self.span
     }
 }
 

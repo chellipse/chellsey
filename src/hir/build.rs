@@ -75,7 +75,7 @@ fn function(decl: &FuncDecl, func: &checked::Function) -> Function {
 
     // Parameters occupy the leading locals in declaration order, including unnamed ones.
     for p in func.params() {
-        let local = g.new_local(p.ty().machine_ty());
+        let local = g.new_local(p.ty.machine_ty());
         g.bind_local(p.obj(), local);
     }
 
@@ -89,7 +89,7 @@ fn function(decl: &FuncDecl, func: &checked::Function) -> Function {
     let root = Region {
         id: g.new_region_id(),
         kind: RegionKind::Block { body: items },
-        span: func.body_span().clone(),
+        span: func.body_span.clone(),
     };
 
     Function {
@@ -241,8 +241,6 @@ impl FnGen {
         }
     }
 
-    // ----- shared arithmetic, conversion, and pointer-step emitters --------
-
     /// Carry out a scalar `Conv`, folding constants in place.
     fn apply_conv(
         &mut self,
@@ -371,8 +369,6 @@ impl FnGen {
         Value::Temp(dst)
     }
 
-    // ----- statements & control desugaring ---------------------------------
-
     fn block_items(&mut self, stmts: &[Stmt]) -> Vec<Item> {
         let mut items = Vec::new();
         for s in stmts {
@@ -383,27 +379,22 @@ impl FnGen {
 
     fn declare_locals(&mut self, items: &mut Vec<Item>, decls: &[CheckedLocalDecl]) {
         for decl in decls {
-            match decl.kind() {
-                LocalKind::Scalar { ty, init } => {
-                    let mty = ty.machine_ty();
-                    let local = self.new_local(mty);
-                    // Binding precedes initializer (N3220 6.2.1p7), matching sema.
-                    self.bind_local(decl.obj(), local);
-                    if let Some(init) = init {
-                        let val = self.val(items, init);
-                        self.store(items, local, val, mty, decl.span());
-                    }
-                }
-                LocalKind::Array(layout) => {
-                    let local = self.new_local(array_storage_ty(*layout));
-                    self.bind_local(decl.obj(), local);
-                }
+            let ty = match decl.kind() {
+                LocalKind::Scalar { ty, .. } => ty.machine_ty(),
+                LocalKind::Array(layout) => array_storage_ty(*layout),
+            };
+            let local = self.new_local(ty);
+            // Binding precedes initializer (N3220 6.2.1p7), matching sema.
+            self.bind_local(decl.obj(), local);
+            if let LocalKind::Scalar { init: Some(init), .. } = decl.kind() {
+                let val = self.val(items, init);
+                self.store(items, local, val, ty, &decl.span);
             }
         }
     }
 
     fn stmt(&mut self, items: &mut Vec<Item>, stmt: &Stmt) {
-        let span = stmt.span();
+        let span = &stmt.span;
         match stmt.kind() {
             StmtKind::Compound(stmts) => {
                 let body = self.block_items(stmts);
@@ -421,11 +412,25 @@ impl FnGen {
                 items.push(Item::Ret(val));
             }
             StmtKind::If { cond, then, els } => {
-                self.lower_if(items, cond, then, els.as_deref(), span)
+                let c = self.val(items, cond);
+                let mut then_items = Vec::new();
+                self.stmt(&mut then_items, then);
+                let mut els_items = Vec::new();
+                if let Some(els) = els.as_deref() {
+                    self.stmt(&mut els_items, els);
+                }
+                let id = self.new_region_id();
+                items.push(Item::Region(Region {
+                    id,
+                    kind: RegionKind::If { cond: c, then: then_items, els: els_items },
+                    span: span.clone(),
+                }));
             }
-            StmtKind::While { id, cond, body } => self.lower_while(items, *id, cond, body, span),
+            StmtKind::While { id, cond, body } => {
+                self.lower_loop(items, *id, cond, body, false, span)
+            }
             StmtKind::DoWhile { id, body, cond } => {
-                self.lower_do_while(items, *id, body, cond, span)
+                self.lower_loop(items, *id, cond, body, true, span)
             }
             StmtKind::For { id, init, cond, step, body } => self.lower_for(
                 items,
@@ -461,68 +466,27 @@ impl FnGen {
         }
     }
 
-    fn lower_if(
+    fn lower_loop(
         &mut self,
         items: &mut Vec<Item>,
+        id: LoopId,
         cond: &ValExpr,
-        then: &Stmt,
-        els: Option<&Stmt>,
+        body: &Stmt,
+        body_first: bool,
         span: &Span,
     ) {
-        let c = self.val(items, cond);
-        let mut then_items = Vec::new();
-        self.stmt(&mut then_items, then);
-        let mut els_items = Vec::new();
-        if let Some(els) = els {
-            self.stmt(&mut els_items, els);
+        let loop_id = self.new_region_id();
+        let body_id = self.new_region_id();
+        self.loop_regions.insert(id, (loop_id, body_id));
+        let mut li = Vec::new();
+        if body_first {
+            self.push_loop_body(&mut li, body_id, body);
         }
-        let id = self.new_region_id();
-        items.push(Item::Region(Region {
-            id,
-            kind: RegionKind::If { cond: c, then: then_items, els: els_items },
-            span: span.clone(),
-        }));
-    }
-
-    // `while (c) S` => `loop L { if !c break L; block B { S } }`
-    fn lower_while(
-        &mut self,
-        items: &mut Vec<Item>,
-        id: LoopId,
-        cond: &ValExpr,
-        body: &Stmt,
-        span: &Span,
-    ) {
-        let loop_id = self.new_region_id();
-        let body_id = self.new_region_id();
-        self.loop_regions.insert(id, (loop_id, body_id));
-        let mut li = Vec::new();
         let c = self.val(&mut li, cond);
         self.break_unless(&mut li, c, loop_id, cond.span());
-        self.push_loop_body(&mut li, body_id, body);
-        items.push(Item::Region(Region {
-            id: loop_id,
-            kind: RegionKind::Loop { body: li },
-            span: span.clone(),
-        }));
-    }
-
-    // `do S while (c)` => `loop L { block B { S }; if !c break L }`
-    fn lower_do_while(
-        &mut self,
-        items: &mut Vec<Item>,
-        id: LoopId,
-        body: &Stmt,
-        cond: &ValExpr,
-        span: &Span,
-    ) {
-        let loop_id = self.new_region_id();
-        let body_id = self.new_region_id();
-        self.loop_regions.insert(id, (loop_id, body_id));
-        let mut li = Vec::new();
-        self.push_loop_body(&mut li, body_id, body);
-        let c = self.val(&mut li, cond);
-        self.break_unless(&mut li, c, loop_id, cond.span());
+        if !body_first {
+            self.push_loop_body(&mut li, body_id, body);
+        }
         items.push(Item::Region(Region {
             id: loop_id,
             kind: RegionKind::Loop { body: li },
@@ -601,7 +565,7 @@ impl FnGen {
         loop_items.push(Item::Region(Region {
             id: body_id,
             kind: RegionKind::Block { body: bi },
-            span: body.span().clone(),
+            span: body.span.clone(),
         }));
     }
 
@@ -614,10 +578,8 @@ impl FnGen {
         }));
     }
 
-    // ----- void & value expression lowering --------------------------------
-
     fn void_expr(&mut self, items: &mut Vec<Item>, e: &VoidExpr) {
-        let span = e.span();
+        let span = &e.span;
         match e.kind() {
             VoidExprKind::Discard(val) => {
                 self.val(items, val);
@@ -720,10 +682,51 @@ impl FnGen {
                 self.lower_short_circuit(items, *op, lhs, rhs, ty, span)
             }
             ValExprKind::PtrStep { ptr, index, dir, elem_size, index_first } => {
-                self.lower_ptr_step(items, ptr, index, *dir, *elem_size, *index_first, span)
+                let (dir, elem_size, index_first) = (*dir, *elem_size, *index_first);
+                // C leaves binary operand order unsequenced (N3220 6.5p3); evaluating
+                // operands left-to-right in source order keeps generated code stable.
+                let (p, i) = if index_first {
+                    let i = self.val(items, index);
+                    let p = self.val(items, ptr);
+                    (p, i)
+                } else {
+                    let p = self.val(items, ptr);
+                    let i = self.val(items, index);
+                    (p, i)
+                };
+                self.emit_ptr_step(items, p, i, dir, elem_size, span)
             }
             ValExprKind::PtrDiff { lhs, rhs, elem_size } => {
-                self.lower_ptr_diff(items, lhs, rhs, *elem_size, span)
+                let elem_size = *elem_size;
+                let l = self.val(items, lhs);
+                let r = self.val(items, rhs);
+                let diff = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::IBin {
+                        dst: diff,
+                        op: IBinOp::Sub,
+                        lhs: l,
+                        rhs: r,
+                        ty: Type::I64,
+                        flags: UbFlags::default(),
+                    },
+                    span,
+                );
+                let dst = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::IBin {
+                        dst,
+                        op: IBinOp::SDiv,
+                        lhs: Value::Temp(diff),
+                        rhs: Value::Const(elem_size),
+                        ty: Type::I64,
+                        flags: UbFlags::default(),
+                    },
+                    span,
+                );
+                Value::Temp(dst)
             }
             // C leaves assignment operand order unsequenced (N3220 6.5.16p3);
             // evaluating `rhs` before resolving `lhs` keeps generated code stable.
@@ -803,70 +806,6 @@ impl FnGen {
             span: span.clone(),
         }));
         Value::Temp(self.load(items, join, ty, span))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn lower_ptr_step(
-        &mut self,
-        items: &mut Vec<Item>,
-        ptr: &ValExpr,
-        index: &ValExpr,
-        dir: PtrStepDir,
-        elem_size: i64,
-        index_first: bool,
-        span: &Span,
-    ) -> Value {
-        // C leaves binary operand order unsequenced (N3220 6.5p3); evaluating
-        // operands left-to-right in source order keeps generated code stable.
-        let (p, i) = if index_first {
-            let i = self.val(items, index);
-            let p = self.val(items, ptr);
-            (p, i)
-        } else {
-            let p = self.val(items, ptr);
-            let i = self.val(items, index);
-            (p, i)
-        };
-        self.emit_ptr_step(items, p, i, dir, elem_size, span)
-    }
-
-    fn lower_ptr_diff(
-        &mut self,
-        items: &mut Vec<Item>,
-        lhs: &ValExpr,
-        rhs: &ValExpr,
-        elem_size: i64,
-        span: &Span,
-    ) -> Value {
-        let l = self.val(items, lhs);
-        let r = self.val(items, rhs);
-        let diff = self.new_temp();
-        self.emit(
-            items,
-            InstKind::IBin {
-                dst: diff,
-                op: IBinOp::Sub,
-                lhs: l,
-                rhs: r,
-                ty: Type::I64,
-                flags: UbFlags::default(),
-            },
-            span,
-        );
-        let dst = self.new_temp();
-        self.emit(
-            items,
-            InstKind::IBin {
-                dst,
-                op: IBinOp::SDiv,
-                lhs: Value::Temp(diff),
-                rhs: Value::Const(elem_size),
-                ty: Type::I64,
-                flags: UbFlags::default(),
-            },
-            span,
-        );
-        Value::Temp(dst)
     }
 
     // Resolve the place once (N3220 6.5.16.2p3), load once, compute, convert
