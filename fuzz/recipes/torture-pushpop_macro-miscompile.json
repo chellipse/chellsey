@@ -1,0 +1,21 @@
+{
+ "name": "torture-pushpop_macro-miscompile",
+ "kind": "miscompile",
+ "source": {
+  "repo": "https://github.com/gcc-mirror/gcc",
+  "commit": "07c7cc27efec1b9317a0d2dc4d73305390e56a23",
+  "path": "gcc/testsuite/gcc.c-torture/execute/pushpop_macro.c",
+  "sha256": "9d034208c29a22301e50d1f52ffa363f688fc9eb112fcf10e6d7c63ae780be04"
+ },
+ "result_sha256": "c741da432bfed759cb02c59dc02b22bf8afc84b2ebfc1cd0fe8ba7108bd201dc",
+ "edits": [
+  [7, 17],
+  "();\n",
+  [23, 102],
+  "\n",
+  [104, 112],
+  "() ",
+  [116, 141],
+  "();\n}\n"
+ ]
+}
