@@ -20,7 +20,13 @@ by case-insensitive substring matching: `./run_tests.py arrays bound` selects
 paths containing both "arrays" and "bound". Without filters, all C files are
 selected.
 
-Exit status is 0 iff every file passed.
+Files under tbd/ are expected failures: they are reported separately
+(`expected failures: N`). A tbd/ file that now passes is loudly listed as an
+`unexpected pass - move out of tbd/` and fails the suite. `--failed-only`
+prints only non-passing files (failures and unexpected tbd/ passes).
+
+Exit status is 0 iff every file passed (and no tbd/ file unexpectedly
+passed); tbd/ failures count exactly as they did before this reporting.
 """
 
 import argparse
@@ -61,7 +67,7 @@ else:
     GREEN = RED = DIM = OFF = ""
 
 
-def run_one(f: Path):
+def run_one(f: Path) -> tuple[Path, int]:
     """Test one file through run.py; return (path-relative-to-TESTS, exit code)."""
     code = subprocess.run(
         [sys.executable, str(RUNNER), str(f)],
@@ -80,6 +86,10 @@ def main() -> int:
     ap.add_argument(
         "-j", "--jobs", type=int, default=os.cpu_count() or 1,
         help="number of files to test in parallel (default: CPU count)",
+    )
+    ap.add_argument(
+        "--failed-only", action="store_true",
+        help="print only non-passing files (failures and unexpected tbd/ passes)",
     )
     args = ap.parse_args()
 
@@ -102,26 +112,52 @@ def main() -> int:
         return 1
     os.environ["CC_BIN"] = str(BIN)
 
+    if args.jobs < 1:
+        ap.error("-j/--jobs must be at least 1")
+
+    def is_tbd(rel: Path) -> bool:
+        return bool(rel.parts) and rel.parts[0] == "tbd"
+
     passed, failed = 0, 0
+    expected_failures = 0
+    unexpected_passes: list[Path] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         # Submit in sorted order and read results back in that same order, so
         # output stays stable and streams as the in-order frontier completes.
+        # run.py puts every artifact in a fresh TemporaryDirectory, so
+        # parallel invocations share no fixed filenames (see run.py).
         for fut in [pool.submit(run_one, f) for f in files]:
             rel, code = fut.result()
             if code == 0:
-                print(f"{GREEN}PASS{OFF} {rel}")
                 passed += 1
+                if is_tbd(rel):
+                    unexpected_passes.append(rel)
+                    print(
+                        f"{RED}UNEXPECTED PASS{OFF} {rel}  "
+                        f"{RED}unexpected pass - move out of tbd/{OFF}"
+                    )
+                elif not args.failed_only:
+                    print(f"{GREEN}PASS{OFF} {rel}")
             else:
+                failed += 1
+                if is_tbd(rel):
+                    expected_failures += 1
                 reason = REASONS.get(code, f"run.py exit {code}")
                 print(f"{RED}FAIL{OFF} {rel}  {DIM}{reason}{OFF}")
-                failed += 1
 
     print()
     if failed:
         print(f"{passed} passed, {RED}{failed} failed{OFF} of {len(files)}")
-        print(f"{DIM}(run ./run.py <file> for the full diff of a failure){OFF}")
+    else:
+        print(f"{GREEN}all {len(files)} passed{OFF}")
+    print(f"expected failures: {expected_failures}")
+    if unexpected_passes:
+        for rel in unexpected_passes:
+            print(f"{RED}unexpected pass - move out of tbd/{OFF} {rel}")
+    if failed or unexpected_passes:
+        if failed:
+            print(f"{DIM}(run ./run.py <file> for the full diff of a failure){OFF}")
         return 1
-    print(f"{GREEN}all {len(files)} passed{OFF}")
     return 0
 
 
