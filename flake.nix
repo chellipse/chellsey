@@ -81,6 +81,26 @@
                 "-Wl,-rpath,${pkgs.glibc}/lib"
                 "-Wl,-rpath,${pkgs.gcc-unwrapped.lib}/lib"
               ];
+              # Second reference for `run_tests.py --matrix`: unwrapped clang,
+              # for the same reason as gcc. It takes its resource dir (builtin
+              # headers + compiler-rt's sanitizer runtimes) from the wrapper's
+              # resource-root, and crtbegin/libgcc from gcc's install dir; libc
+              # and mold come exactly as for gcc. The link flags go unused
+              # under -fsyntax-only, which clang warns about by default.
+              REFCLANG = "${pkgs.llvmPackages_21.clang-unwrapped}/bin/clang";
+              REFCLANG_FLAGS = builtins.concatStringsSep " " [
+                "-resource-dir=${pkgs.llvmPackages_21.clang}/resource-root"
+                "--gcc-install-dir=${pkgs.gcc-unwrapped}/lib/gcc/${pkgs.stdenv.hostPlatform.config}/${pkgs.gcc-unwrapped.version}"
+                "-B${pkgs.glibc}/lib"
+                "-L${pkgs.glibc}/lib"
+                "-isystem ${pkgs.glibc.dev}/include"
+                "-L${pkgs.gcc-unwrapped.lib}/lib"
+                "-B${pkgs.mold-unwrapped}/bin"
+                "-Wl,-dynamic-linker,${pkgs.glibc}/lib/ld-linux-x86-64.so.2"
+                "-Wl,-rpath,${pkgs.glibc}/lib"
+                "-Wl,-rpath,${pkgs.gcc-unwrapped.lib}/lib"
+                "-Wno-unused-command-line-argument"
+              ];
             }
           );
         }

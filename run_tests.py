@@ -27,14 +27,28 @@ prints only non-passing files (failures and unexpected tbd/ passes).
 
 Exit status is 0 iff every file passed (and no tbd/ file unexpectedly
 passed); tbd/ failures count exactly as they did before this reporting.
+
+`--matrix` swaps pass/fail for exploration: every selected file goes through
+`run.py --matrix`, under each -std= mode with gcc, clang and us. A unit (a
+program, or one diagnostic case) gets a verdict per compiler per mode —
+accept/reject plus exit status and output hashes for programs; accept/reject
+for cases, with the references under -pedantic-errors for `error:` cases —
+and each (unit, mode) cell is counted as: all agree; (a) gcc != clang, with
+(c) where we side with one of them; (b) we disagree with both; or flagged
+by a reference's UB screen (no evidence either way). (d) lists units whose
+compilers change verdict at different mode boundaries. It prints per-mode
+counts and the lists, writes target/matrix/report.json, and exits 0 unless a
+worker broke: it reports, it doesn't judge.
 """
 
 import argparse
 import concurrent.futures
+import json
 import os
 import subprocess
 import sys
 import tomllib
+from collections import Counter, defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -77,6 +91,227 @@ def run_one(f: Path) -> tuple[Path, int]:
     return f.relative_to(TESTS), code
 
 
+COMPILERS = ("gcc", "clang", CRATE_NAME)
+REPORT = ROOT / "target" / "matrix" / "report.json"
+# A cell's category, from its three verdicts (see classify()).
+AGREE, SPLIT_GCC, SPLIT_CLANG, SPLIT_NEITHER, ALONE, UB = (
+    "agree", f"{CRATE_NAME}=gcc", f"{CRATE_NAME}=clang", f"{CRATE_NAME}=neither", "alone", "ub",
+)
+SPLITS = (SPLIT_GCC, SPLIT_CLANG, SPLIT_NEITHER)
+
+
+def run_matrix_one(f: Path) -> dict:
+    """One file's matrix record from `run.py --matrix`, paths made relative."""
+    rel = f.relative_to(TESTS).as_posix()
+    p = subprocess.run(
+        [sys.executable, str(RUNNER), "--matrix", str(f)], capture_output=True, text=True
+    )
+    try:
+        record = json.loads(p.stdout) if p.returncode == 0 else None
+    except json.JSONDecodeError:
+        record = None
+    if record is None:
+        return {"file": rel, "error": (p.stderr.strip() or f"run.py exit {p.returncode}")[-500:]}
+    return {**record, "file": rel}
+
+
+def mode_order(mode: str):
+    return mode.startswith("gnu"), mode
+
+
+def cell_category(cell: dict) -> str:
+    """Where one mode's three verdicts fall. A cell whose reference a
+    sanitizer flagged (or whose -O0/-O2 builds disagree) is UB territory:
+    its verdicts are no evidence either way."""
+    if any(cell[c].get("screen", "clean") != "clean" for c in ("gcc", "clang")):
+        return UB
+    g, c, o = (cell[k]["verdict"] for k in COMPILERS)
+    if g == c:
+        return AGREE if o == g else ALONE
+    return SPLIT_GCC if o == g else SPLIT_CLANG if o == c else SPLIT_NEITHER
+
+
+def cell_details(cell: dict) -> dict[str, str]:
+    """Per compiler, the first diagnostic line or output line worth showing."""
+    details = {}
+    for k in COMPILERS:
+        x = cell[k]
+        if x.get("screen", "clean") != "clean":
+            details[k] = x["screen"]
+        elif x.get("diag"):
+            details[k] = x["diag"]
+        elif x.get("stdout") or x.get("stderr"):
+            details[k] = " / ".join(
+                f"{s}: {x[s].splitlines()[0] if x[s].strip() else repr(x[s])}"
+                for s in ("stdout", "stderr") if x.get(s)
+            )
+        if k in details:
+            details[k] = details[k][:160]
+    return details
+
+
+def classify(records: list[dict]):
+    """Per-mode category counts plus the reported entries: one per unit and
+    run of modes sharing a category and verdict triple, and one per unit whose
+    compilers split its modes differently (mode sensitivity)."""
+    counts: dict[str, Counter] = defaultdict(Counter)
+    entries: dict[str, list[dict]] = defaultdict(list)
+    for rec in records:
+        for unit in rec.get("units", []):
+            name = rec["file"] + (f"#{unit['case']}" if "case" in unit else "")
+            known_gap = rec["file"].startswith("tbd/") or unit.get("kind") == "tbd"
+            base = {"unit": name, "known_gap": known_gap}
+            if "case" in unit:
+                base |= {"label": f"{unit['kind']}: {unit['want']}", "first": unit["first"]}
+            groups: dict[tuple, list[str]] = defaultdict(list)
+            for mode, cell in unit["cells"].items():
+                cat = cell_category(cell)
+                counts[mode][cat] += 1
+                if cat == ALONE and known_gap:
+                    counts[mode]["alone (tbd)"] += 1
+                if cat != AGREE:
+                    verdicts = tuple(cell[k]["verdict"] for k in COMPILERS)
+                    groups[cat, verdicts, tuple(cell_details(cell).items())].append(mode)
+            for (cat, verdicts, details), modes in groups.items():
+                entries[cat].append({
+                    **base, "category": cat, "modes": modes,
+                    "verdicts": dict(zip(COMPILERS, verdicts)),
+                    "details": dict(details),
+                })
+
+            cells = unit["cells"]
+            if len(cells) < 2 or any(cell_category(c) == UB for c in cells.values()):
+                continue
+            by_compiler = {}
+            for k in COMPILERS:
+                parts: dict[str, list[str]] = defaultdict(list)
+                for mode, cell in cells.items():
+                    parts[cell[k]["verdict"]].append(mode)
+                by_compiler[k] = parts
+            shapes = {frozenset(tuple(ms) for ms in parts.values()) for parts in by_compiler.values()}
+            if len(shapes) > 1:
+                entries["mode"].append({
+                    **base,
+                    "by_compiler": {k: dict(parts) for k, parts in by_compiler.items()},
+                })
+    return counts, entries
+
+
+def print_entry(e: dict, tag: str = ""):
+    head = f"  {e['unit']}"
+    if "modes" in e:
+        head += f" [{','.join(e['modes'])}]"
+    if e["known_gap"]:
+        head += f" {DIM}(tbd){OFF}"
+    print(f"{head}{tag}")
+    if "label" in e:
+        print(f"      {DIM}{e['label']}  |  {e['first'].strip()[:100]}{OFF}")
+    if "verdicts" in e:
+        print("      " + "  ".join(f"{k}={v}" for k, v in e["verdicts"].items()))
+        for k, d in e["details"].items():
+            print(f"      {DIM}{k}: {d}{OFF}")
+    else:
+        for k, parts in e["by_compiler"].items():
+            shown = " | ".join(
+                f"{','.join(ms) if len(parts) > 1 else 'all'}: {v}" for v, ms in parts.items()
+            )
+            print(f"      {k}: {shown}")
+
+
+def report_matrix(records: list[dict], versions: dict[str, str]) -> int:
+    """Print the matrix summary and lists; write the JSON report."""
+    errors = [r for r in records if "error" in r]
+    counts, entries = classify(records)
+    modes = sorted(counts, key=mode_order)
+
+    print(f"\n{'cells per mode':<26}" + "".join(f"{m:>7}" for m in modes) + f"{'total':>8}")
+    rows = [
+        ("all three agree", AGREE),
+        ("(a) gcc != clang", SPLITS),
+        (f"(c)   {CRATE_NAME} = gcc", SPLIT_GCC),
+        (f"(c)   {CRATE_NAME} = clang", SPLIT_CLANG),
+        (f"      {CRATE_NAME} = neither", SPLIT_NEITHER),
+        (f"(b) {CRATE_NAME} alone", ALONE),
+        ("      of which tbd gaps", "alone (tbd)"),
+        ("sanitizer / unstable", UB),
+    ]
+    for label, cats in rows:
+        cats = (cats,) if isinstance(cats, str) else cats
+        per = [sum(counts[m][c] for c in cats) for m in modes]
+        print(f"{label:<26}" + "".join(f"{n:>7}" for n in per) + f"{sum(per):>8}")
+    print(f"(d) mode-sensitive units: {len(entries['mode'])}")
+
+    split = sorted(
+        (e for c in SPLITS for e in entries[c]), key=lambda e: (e["unit"], mode_order(e["modes"][0]))
+    )
+    split_cases = [e for e in split if "label" in e]
+    split_programs = [e for e in split if "label" not in e]
+    sections = [
+        (f"(a) gcc and clang disagree on an errors/ case: its label may be gcc-specific "
+         f"({len(split_cases)})", split_cases, True),
+        (f"(a) gcc and clang disagree on a program ({len(split_programs)})", split_programs, True),
+        (f"(b) {CRATE_NAME} disagrees with both ({len(entries[ALONE])})", entries[ALONE], False),
+        (f"(d) mode sensitivity differs between compilers ({len(entries['mode'])})",
+         entries["mode"], False),
+        (f"sanitizer findings / unstable references ({len(entries[UB])})", entries[UB], False),
+    ]
+    for title, items, tagged in sections:
+        print(f"\n{RED if items else GREEN}{title}{OFF}")
+        for e in items:
+            print_entry(e, f"  -> {e['category']}" if tagged else "")
+    print(f"\n(c) {CRATE_NAME} sides with one reference:")
+    for side in (SPLIT_GCC, SPLIT_CLANG):
+        names = sorted({e["unit"] for e in entries[side]})
+        print(f"  {side}: {len(names)} units" + (f": {', '.join(names)}" if names else ""))
+
+    for r in errors:
+        print(f"{RED}HARNESS ERROR{OFF} {r['file']}: {r['error']}")
+
+    REPORT.parent.mkdir(parents=True, exist_ok=True)
+    REPORT.write_text(json.dumps({
+        "compilers": versions,
+        "modes": modes,
+        "counts": {m: dict(counts[m]) for m in modes},
+        "categories": {
+            "a_gcc_vs_clang": split,
+            "b_ours_alone": entries[ALONE],
+            "c_ours_sides_with_gcc": entries[SPLIT_GCC],
+            "c_ours_sides_with_clang": entries[SPLIT_CLANG],
+            "d_mode_sensitivity": entries["mode"],
+            "sanitizer": entries[UB],
+        },
+        "records": records,
+    }, indent=1))
+    print(f"\nJSON report: {REPORT.relative_to(ROOT)}")
+    return 1 if errors else 0
+
+
+def run_matrix(files: list[Path], jobs: int) -> int:
+    """`--matrix`: every file under every -std= mode with gcc, clang and us."""
+    if "REFCLANG" not in os.environ:
+        print("--matrix needs REFCLANG/REFCLANG_FLAGS: re-enter `nix develop`", file=sys.stderr)
+        return 1
+    versions = {
+        name: subprocess.run([os.environ[var], "--version"], capture_output=True, text=True)
+        .stdout.split("\n", 1)[0]
+        for name, var in (("gcc", "REFCC"), ("clang", "REFCLANG"))
+    }
+    print(f"matrix: {len(files)} files x every -std= mode x "
+          f"[{versions['gcc']}] [{versions['clang']}] [{CRATE_NAME}]")
+    records = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        # Biggest files first: the diagnostic files, dozens of cases each,
+        # would otherwise start last and run alone.
+        by_size = sorted(files, key=lambda f: f.stat().st_size, reverse=True)
+        for i, fut in enumerate(concurrent.futures.as_completed(
+            [pool.submit(run_matrix_one, f) for f in by_size]
+        ), 1):
+            records.append(fut.result())
+            if sys.stderr.isatty():
+                print(f"\r  {i}/{len(files)} files", end="", file=sys.stderr, flush=True)
+    return report_matrix(sorted(records, key=lambda r: r["file"]), versions)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="run the C integration suite")
     ap.add_argument(
@@ -90,6 +325,11 @@ def main() -> int:
     ap.add_argument(
         "--failed-only", action="store_true",
         help="print only non-passing files (failures and unexpected tbd/ passes)",
+    )
+    ap.add_argument(
+        "--matrix", action="store_true",
+        help="instead of testing, compare gcc, clang and us under every -std= mode; "
+        f"writes {REPORT.relative_to(ROOT)}",
     )
     args = ap.parse_args()
 
@@ -114,6 +354,8 @@ def main() -> int:
 
     if args.jobs < 1:
         ap.error("-j/--jobs must be at least 1")
+    if args.matrix:
+        return run_matrix(files, args.jobs)
 
     def is_tbd(rel: Path) -> bool:
         return bool(rel.parts) and rel.parts[0] == "tbd"

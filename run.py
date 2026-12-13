@@ -26,6 +26,12 @@ compiler alike; an `error:` case is then cross-checked with
 `gcc -std=<mode> -pedantic-errors`, a `tbd:` case with `gcc -std=<mode>`.
 Without one, both compilers run at their default (gnu23).
 
+`run.py --matrix <file.c>` is the worker behind `run_tests.py --matrix`: it
+prints one JSON record of the file's verdicts under every `-std=` mode with
+gcc, clang (REFCLANG / REFCLANG_FLAGS, set up like gcc) and our compiler —
+see `matrix()` — and passes judgement on none of them; it exits 0 unless
+misused.
+
 Exit codes are distinct per failure stage so callers can tell what broke:
   0  OK (match)
   1  usage error
@@ -41,6 +47,8 @@ Exit codes are distinct per failure stage so callers can tell what broke:
 """
 
 import difflib
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -118,18 +126,22 @@ def stage(fail_code: int, desc: str, cmd: list[str]):
     ok(desc)
 
 
-def run_binary(name: str, path: Path, env=None):
-    """Run a compiled binary; report and return (status, stdout, stderr).
+def execute(path: Path, env=None):
+    """Run a compiled binary silently; return (status, stdout, stderr).
     `status` is an exit code, or a descriptive string for signals/timeouts."""
     try:
         p = subprocess.run(
             [str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TIMEOUT, env=env
         )
         st = p.returncode if p.returncode >= 0 else f"signal {-p.returncode}"
-        out, err = p.stdout, p.stderr
+        return st, p.stdout, p.stderr
     except subprocess.TimeoutExpired as e:
-        st = f"timeout after {TIMEOUT}s"
-        out, err = e.stdout or b"", e.stderr or b""
+        return f"timeout after {TIMEOUT}s", e.stdout or b"", e.stderr or b""
+
+
+def run_binary(name: str, path: Path, env=None):
+    """Run a compiled binary; report and return (status, stdout, stderr)."""
+    st, out, err = execute(path, env)
     print(f"  {name}: exit={st}")
     if out:
         print(f"  {name} stdout:")
@@ -151,6 +163,15 @@ def show_diff(label: str, ref: bytes, ours: bytes):
     )
     for line in lines:
         print("  " + line)
+
+
+def screen_env() -> dict[str, str]:
+    """The environment a sanitized reference runs in. Its sanitizer settings
+    are ours alone: inherited options (verbosity, leak checks, ...) could add
+    output or failures of their own. A leak is not undefined behavior."""
+    env = {k: v for k, v in os.environ.items() if not k.endswith("SAN_OPTIONS")}
+    env["ASAN_OPTIONS"] = "detect_leaks=0"
+    return env
 
 
 def exit_desc(code: int) -> str:
@@ -190,6 +211,12 @@ def diagnostic_cases(text: str):
     return cases
 
 
+def first_code_line(program: str) -> str:
+    """A diagnostic case's first line past its headers, to name it by."""
+    lines = program.lstrip("\n").splitlines()[1:]
+    return next((ln for ln in lines if ln.strip() and not STD_HEADER.match(ln)), "")
+
+
 def check_diagnostics(src: Path, cases, our_cmd, refcc, refcc_flags) -> int:
     """Check every case of a diagnostic file; report each, then a summary."""
     failures = 0
@@ -197,12 +224,9 @@ def check_diagnostics(src: Path, cases, our_cmd, refcc, refcc_flags) -> int:
         for i, (kind, want, program) in enumerate(cases, 1):
             case = Path(tmp) / f"case{i}.c"
             case.write_text(program)
-            first = next(
-                ln for ln in program.splitlines()[1:] if ln.strip() and not STD_HEADER.match(ln)
-            )
             std = std_flags(program)
             hdr(f"case {i} ({kind}: {want})" + (f" [{std[0]}]" if std else ""))
-            print(f"  {first}")
+            print(f"  {first_code_line(program)}")
             problems = []
 
             ours = run_bounded(
@@ -261,11 +285,207 @@ def check_diagnostics(src: Path, cases, our_cmd, refcc, refcc_flags) -> int:
     return 0
 
 
+MODES = ("c11", "c17", "c23", "gnu11", "gnu17", "gnu23")
+OUTPUT_CAP = 4096  # bytes of a run's stdout/stderr kept in a matrix record
+# Exit 1 with one of these in the diagnostics is a compiler failing
+# internally, not rejecting the program.
+CRASH_TEXT = re.compile(
+    r"panicked|internal:|internal compiler error|PLEASE submit a bug report|"
+    r"frontend command failed"
+)
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def compile_outcome(p: subprocess.CompletedProcess) -> tuple[str, str | None]:
+    """A compile as accept / reject / crash / timeout, plus its first error
+    line. Like a diagnostic case, a rejection is exactly exit status 1."""
+    diag = ANSI.sub("", p.stderr.decode(errors="replace"))
+    lines = diag.splitlines()
+    first = next((ln for ln in lines if "error" in ln), lines[0] if lines else None)
+    if p.returncode is None:
+        return "timeout", first
+    if p.returncode == 0:
+        return "accept", None
+    if p.returncode == 1 and not CRASH_TEXT.search(diag):
+        return "reject", first
+    return "crash", first or exit_desc(p.returncode)
+
+
+def run_cell(run) -> dict:
+    """A matrix cell for a program that compiled and ran. Its verdict, the
+    string compared across compilers, is the status plus a hash of each
+    non-empty output stream; the (capped) streams themselves ride along."""
+    st, out, err = run
+    verdict = f"exit {st}" if isinstance(st, int) else st
+    for tag, data in (("out", out), ("err", err)):
+        if data:
+            verdict += f" {tag}#{hashlib.sha256(data).hexdigest()[:8]}"
+    return {
+        "verdict": verdict,
+        "status": st,
+        "stdout": out[:OUTPUT_CAP].decode(errors="replace"),
+        "stderr": err[:OUTPUT_CAP].decode(errors="replace"),
+    }
+
+
+class Matrix:
+    """One file's cells for `--matrix`: per mode, per compiler (gcc, clang,
+    ours), a verdict plus details. Work is reused across modes: most tests
+    compile to the same bytes in every mode (no -g, so the -std= flag leaves
+    no trace), so a binary identical to one already run isn't run again,
+    a reference whose -O0 binary that compiler already screened in another
+    mode shares that screen verdict instead of a fresh sanitized build, and
+    an object of ours identical to an earlier one isn't relinked."""
+
+    def __init__(self, tmp: Path, src: Path, our_cmd: list[str]):
+        self.tmp = tmp
+        self.our_cmd = our_cmd
+        # diagnostics name files by bare name: no temp or checkout paths
+        self.prefixes = [f"{d}/".encode() for d in (tmp, src.resolve().parent)]
+        self.refs = {
+            "gcc": (os.environ["REFCC"], shlex.split(os.environ["REFCC_FLAGS"])),
+            "clang": (os.environ["REFCLANG"], shlex.split(os.environ["REFCLANG_FLAGS"])),
+        }
+        self.runs = {}  # (binary digest, sanitized?) -> (status, stdout, stderr)
+        self.screens = {}  # (compiler, -O0 binary digest) -> screen verdict
+        self.linked = {}  # our object's digest -> its cell
+        self.dirs = 0
+
+    def fresh(self, name: str) -> Path:
+        self.dirs += 1
+        d = self.tmp / f"{self.dirs}-{name}"
+        d.mkdir()
+        return d
+
+    def compile(self, cmd: list[str]):
+        p = run_bounded(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for prefix in self.prefixes:
+            p.stderr = p.stderr.replace(prefix, b"")
+        return p
+
+    def run(self, binary: Path, sanitized: bool = False):
+        key = (digest(binary), sanitized)
+        if key not in self.runs:
+            self.runs[key] = execute(binary, screen_env() if sanitized else None)
+        return self.runs[key]
+
+    def program(self, src: Path, mode: str) -> dict:
+        """Compile and run `src` in `mode` with every compiler. The references
+        build and run as in the default run, minus -g; ours links as there."""
+        std = f"-std={mode}"
+        cells = {}
+        for name, (cc, flags) in self.refs.items():
+            d = self.fresh(name)
+            built = [cc, *flags, std, "-fuse-ld=mold", str(src)]
+            outcome, diag = compile_outcome(self.compile([*built, "-O0", "-o", str(d / "prog")]))
+            if outcome != "accept":
+                cells[name] = {"verdict": outcome, "diag": diag}
+                continue
+            run = self.run(d / "prog")
+            key = (name, digest(d / "prog"))
+            if key not in self.screens:
+                self.screens[key] = self.screen([*built, "-O2"], d / "screen", run)
+            cells[name] = {**run_cell(run), "screen": self.screens[key]}
+
+        d = self.fresh(CRATE_NAME)
+        obj = d / "prog.o"
+        outcome, diag = compile_outcome(self.compile([*self.our_cmd, std, str(src), "-o", str(obj)]))
+        if outcome != "accept":
+            cells[CRATE_NAME] = {"verdict": outcome, "diag": diag}
+        elif not obj.is_file():
+            cells[CRATE_NAME] = {"verdict": "no object", "diag": None}
+        else:
+            key = digest(obj)
+            if key not in self.linked:
+                refcc, flags = self.refs["gcc"]
+                link = [refcc, *flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj)]
+                p = self.compile([*link, "-o", str(d / "prog")])
+                self.linked[key] = (
+                    run_cell(self.run(d / "prog")) if p.returncode == 0
+                    else {"verdict": "link failure", "diag": compile_outcome(p)[1]}
+                )
+            cells[CRATE_NAME] = self.linked[key]
+        return cells
+
+    def screen(self, build: list[str], out: Path, run) -> str:
+        """The default run's UB screen for one reference: "clean", or "ub:
+        <report>" (UBSan/ASan fired), "unstable" (-O2 sanitized and -O0
+        behave differently), "unscreened" (no sanitized build)."""
+        sanitize = ["-fsanitize=undefined,address", "-fno-sanitize-recover=all"]
+        p = self.compile([*build, *sanitize, "-o", str(out)])
+        if p.returncode != 0:
+            return f"unscreened: sanitized build {compile_outcome(p)[0]}"
+        screened = self.run(out, sanitized=True)
+        stderr = screened[2].decode(errors="replace")
+        if m := SANITIZER_REPORT.search(stderr):
+            return "ub: " + stderr[m.start():].split("\n", 1)[0]
+        return "clean" if screened == run else "unstable"
+
+    def case(self, path: Path, kind: str, want: str, mode: str) -> dict:
+        """Accept/reject one diagnostic case in `mode` with every compiler.
+        The references check its label as the default run does with gcc: an
+        `error:` case under -pedantic-errors, a `tbd:` case plain."""
+        std = f"-std={mode}"
+        pedantic = ["-pedantic-errors"] if kind == "error" else []
+        cells = {}
+        for name, (cc, flags) in self.refs.items():
+            p = self.compile([cc, *flags, std, *pedantic, "-fsyntax-only", str(path)])
+            outcome, diag = compile_outcome(p)
+            cells[name] = {"verdict": outcome, "diag": diag}
+        obj = self.fresh(CRATE_NAME) / "case.o"
+        p = self.compile([*self.our_cmd, std, str(path), "-o", str(obj)])
+        outcome, diag = compile_outcome(p)
+        expected = want in ANSI.sub("", p.stderr.decode(errors="replace"))
+        cells[CRATE_NAME] = {"verdict": outcome, "diag": diag, "expected_text": expected}
+        return cells
+
+
+def matrix(src: Path, cases, our_cmd: list[str]) -> dict:
+    """`--matrix`'s record for one file: a unit per program (the file, or
+    each diagnostic case), its cells per applicable mode. A unit pinned by a
+    `// std:` header runs in that mode only — the pin is the test's
+    contract, and the other modes are its sibling files' job; every other
+    unit runs in all of MODES."""
+
+    def modes(text: str) -> tuple[str | None, list[str]]:
+        std = std_flags(text)
+        pinned = std[0].removeprefix("-std=") if std else None
+        return pinned, [pinned] if pinned else list(MODES)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        m = Matrix(Path(tmp), src, our_cmd)
+        if cases is None:
+            pinned, ms = modes(src.read_text())
+            units = [{"pinned": pinned, "cells": {mode: m.program(src, mode) for mode in ms}}]
+        else:
+            units = []
+            for i, (kind, want, program) in enumerate(cases, 1):
+                path = Path(tmp) / f"case{i}.c"
+                path.write_text(program)
+                pinned, ms = modes(program)
+                units.append({
+                    "case": i, "kind": kind, "want": want, "pinned": pinned,
+                    "first": first_code_line(program),
+                    "cells": {mode: m.case(path, kind, want, mode) for mode in ms},
+                })
+    return {"file": str(src), "units": units}
+
+
 def main() -> int:
-    if len(sys.argv) != 2:
-        print(f"usage: {sys.argv[0]} <file.c>", file=sys.stderr)
+    args = sys.argv[1:]
+    as_matrix = args[:1] == ["--matrix"]
+    if as_matrix:
+        args = args[1:]
+    if len(args) != 1:
+        print(f"usage: {sys.argv[0]} [--matrix] <file.c>", file=sys.stderr)
         return 1
-    src = Path(sys.argv[1])
+    if as_matrix and "REFCLANG" not in os.environ:
+        print("--matrix needs REFCLANG/REFCLANG_FLAGS: re-enter `nix develop`", file=sys.stderr)
+        return 1
+    src = Path(args[0])
     if not src.is_file():
         print(f"no such file: {src}", file=sys.stderr)
         return 1
@@ -283,8 +503,11 @@ def main() -> int:
     except ValueError as e:
         print(f"{src}: {e}", file=sys.stderr)
         return 1
+    our_cmd = [cc] if cc else ["cargo", "run", "--quiet", "--"]
+    if as_matrix:
+        json.dump(matrix(src, cases, our_cmd), sys.stdout)
+        return 0
     if cases is not None:
-        our_cmd = [cc] if cc else ["cargo", "run", "--quiet", "--"]
         return check_diagnostics(src, cases, our_cmd, refcc, refcc_flags)
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -326,12 +549,7 @@ def main() -> int:
 
         hdr("run both binaries")
         ref_st, ref_out, ref_err = run_binary("ref", ref_bin)
-        # The screened run's sanitizer settings are ours alone: inherited
-        # options (verbosity, leak checks, ...) could add output or failures
-        # of their own. A leak is not undefined behavior.
-        screen_env = {k: v for k, v in os.environ.items() if not k.endswith("SAN_OPTIONS")}
-        screen_env["ASAN_OPTIONS"] = "detect_leaks=0"
-        screen = run_binary("ref-screen", screen_bin, screen_env)
+        screen = run_binary("ref-screen", screen_bin, screen_env())
         our_st, our_out, our_err = run_binary(CRATE_NAME, our_bin)
 
     hdr("screen the reference for undefined behavior")
