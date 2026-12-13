@@ -9,6 +9,10 @@
 use std::fmt;
 use std::num::NonZeroI32;
 
+pub use super::abi::{Extend, NarrowWidth, ScalarWidth};
+use crate::ir::BlockId;
+use crate::types::Type;
+
 /// Allocatable general-purpose registers (scratch and SysV argument registers).
 /// Frame registers (`rsp`/`rbp`) are excluded so `Mem::Indirect` never collides
 /// with the ModRM `rm=4` (SIB) or `rm=5` (RIP-relative) escapes.
@@ -24,6 +28,16 @@ pub enum Reg {
 }
 
 impl Reg {
+    pub const ALL: [Reg; 7] = [
+        Reg::Rax,
+        Reg::Rcx,
+        Reg::Rdx,
+        Reg::Rsi,
+        Reg::Rdi,
+        Reg::R8,
+        Reg::R9,
+    ];
+
     /// Hardware register number; values >= 8 set REX.R or REX.B.
     pub fn code(self) -> u8 {
         match self {
@@ -89,51 +103,6 @@ impl Reg {
 const RSP_CODE: u8 = 4;
 const RBP_CODE: u8 = 5;
 
-/// Sign- or zero-extension mode for narrow scalar loads and register extensions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Extend {
-    Zero,
-    Sign,
-}
-
-/// Scalar widths narrower than a 64-bit register.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NarrowWidth {
-    B1,
-    B2,
-    B4,
-}
-
-/// Legal scalar memory store widths on x86-64.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScalarWidth {
-    B1,
-    B2,
-    B4,
-    B8,
-}
-
-impl ScalarWidth {
-    pub fn from_bytes(bytes: usize) -> Option<Self> {
-        match bytes {
-            1 => Some(Self::B1),
-            2 => Some(Self::B2),
-            4 => Some(Self::B4),
-            8 => Some(Self::B8),
-            _ => None,
-        }
-    }
-
-    pub fn bytes(self) -> usize {
-        match self {
-            Self::B1 => 1,
-            Self::B2 => 2,
-            Self::B4 => 4,
-            Self::B8 => 8,
-        }
-    }
-}
-
 /// Legal scalar load forms: narrow loads carry an extension mode; 64-bit loads
 /// fill the register without extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,15 +112,19 @@ pub enum LoadMode {
 }
 
 impl LoadMode {
-    pub fn from_access(bytes: usize, signed: bool) -> Option<Self> {
-        let ext = if signed { Extend::Sign } else { Extend::Zero };
-        match bytes {
-            1 => Some(Self::Narrow { width: NarrowWidth::B1, ext }),
-            2 => Some(Self::Narrow { width: NarrowWidth::B2, ext }),
-            4 => Some(Self::Narrow { width: NarrowWidth::B4, ext }),
-            8 => Some(Self::Qword),
-            _ => None,
+    pub fn from_width(width: ScalarWidth, ext: Extend) -> Self {
+        match width {
+            ScalarWidth::B1 => Self::Narrow { width: NarrowWidth::B1, ext },
+            ScalarWidth::B2 => Self::Narrow { width: NarrowWidth::B2, ext },
+            ScalarWidth::B4 => Self::Narrow { width: NarrowWidth::B4, ext },
+            ScalarWidth::B8 => Self::Qword,
         }
+    }
+
+    pub fn from_int_ptr_type(ty: Type, signed: bool) -> Option<Self> {
+        let width = ScalarWidth::from_int_ptr_type(ty)?;
+        let ext = if signed { Extend::Sign } else { Extend::Zero };
+        Some(Self::from_width(width, ext))
     }
 }
 
@@ -162,7 +135,7 @@ pub struct FrameOffset(i32);
 
 impl FrameOffset {
     pub(super) fn new(disp: i32) -> Self {
-        debug_assert!(disp < 0);
+        assert!(disp < 0, "frame offset must be negative, got {disp}");
         Self(disp)
     }
 
@@ -172,14 +145,17 @@ impl FrameOffset {
 }
 
 /// Positive byte displacement above `rbp` for an incoming stack parameter
-/// (psABI §3.2.2 Figure 3.3, starting at `[rbp+16]`), constructed only by
-/// `FrameLayout`.
+/// (starting at `[rbp+16]` above saved `rbp` and return address), constructed
+/// only by `FrameLayout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IncomingOffset(i32);
 
 impl IncomingOffset {
     pub(super) fn new(disp: i32) -> Self {
-        debug_assert!(disp >= 16);
+        assert!(
+            disp >= 16,
+            "incoming stack offset must be >= 16, got {disp}"
+        );
         Self(disp)
     }
 
@@ -189,13 +165,16 @@ impl IncomingOffset {
 }
 
 /// Non-negative byte displacement above `rsp` for an outgoing call argument
-/// slot (psABI §3.2.3), constructed only by `FrameLayout`.
+/// slot, constructed only by `FrameLayout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutgoingOffset(i32);
 
 impl OutgoingOffset {
     pub(super) fn new(disp: i32) -> Self {
-        debug_assert!(disp >= 0);
+        assert!(
+            disp >= 0,
+            "outgoing stack offset must be non-negative, got {disp}"
+        );
         Self(disp)
     }
 
@@ -210,7 +189,11 @@ pub struct FrameSize(NonZeroI32);
 
 impl FrameSize {
     pub(super) fn new(bytes: NonZeroI32) -> Self {
-        debug_assert!(bytes.get() > 0);
+        assert!(
+            bytes.get() > 0,
+            "frame size must be positive, got {}",
+            bytes.get()
+        );
         Self(bytes)
     }
 
@@ -222,6 +205,12 @@ impl FrameSize {
 /// Intra-function jump target label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LabelId(pub u32);
+
+impl From<BlockId> for LabelId {
+    fn from(bb: BlockId) -> Self {
+        Self(bb.0)
+    }
+}
 
 /// Legal memory operand: a local frame slot, incoming stack parameter,
 /// outgoing stack argument, or plain register-indirect pointer.
@@ -394,7 +383,6 @@ pub enum MInst {
 #[derive(Debug, Clone)]
 pub struct MFunc {
     pub name: String,
-    pub frame_size: i32,
     pub insts: Vec<MInst>,
 }
 
@@ -405,6 +393,15 @@ impl MFunc {
             sink.emit(inst);
         }
         sink.finish()
+    }
+
+    /// Allocated stack frame size, derived directly from the prologue `sub rsp`
+    /// so frame size cannot diverge from the instruction stream.
+    pub fn frame_size(&self) -> Option<FrameSize> {
+        self.insts.iter().find_map(|i| match *i {
+            MInst::SubRsp(size) => Some(size),
+            _ => None,
+        })
     }
 }
 
@@ -507,13 +504,42 @@ impl Encoder {
         self.le32(disp);
     }
 
+    fn mem_indirect(&mut self, reg: u8, base: u8) {
+        // Guard ModRM rm=4 (SIB, rsp/r12) and rm=5 (RIP-rel, rbp/r13) escapes
+        // even if extended registers are later added to `Reg`.
+        match base & 7 {
+            4 => {
+                self.modrm(0b00, reg, 4);
+                self.b(0x24);
+            }
+            5 => {
+                self.modrm(0b01, reg, 5);
+                self.b(0);
+            }
+            _ => self.modrm(0b00, reg, base),
+        }
+    }
+
     fn mem(&mut self, reg: u8, addr: Mem) {
         match addr {
             Mem::Frame(off) => self.mem_rbp(reg, off.disp()),
             Mem::Incoming(off) => self.mem_rbp(reg, off.disp()),
             Mem::Outgoing(off) => self.mem_rsp(reg, off.disp()),
-            Mem::Indirect(base) => self.modrm(0b00, reg, base.code()),
+            Mem::Indirect(base) => self.mem_indirect(reg, base.code()),
         }
+    }
+}
+
+// Shared x86-64 `movzx`/`movsx`/`movsxd` opcode bytes for narrow loads and
+// register extensions (B4 + Zero uses 32-bit `mov` separately).
+fn movx_opcode(width: NarrowWidth, ext: Extend) -> &'static [u8] {
+    match (width, ext) {
+        (NarrowWidth::B1, Extend::Zero) => &[0x0F, 0xB6],
+        (NarrowWidth::B1, Extend::Sign) => &[0x0F, 0xBE],
+        (NarrowWidth::B2, Extend::Zero) => &[0x0F, 0xB7],
+        (NarrowWidth::B2, Extend::Sign) => &[0x0F, 0xBF],
+        (NarrowWidth::B4, Extend::Sign) => &[0x63],
+        (NarrowWidth::B4, Extend::Zero) => unreachable!("B4+Zero encodes as 32-bit mov"),
     }
 }
 
@@ -558,21 +584,11 @@ impl InstSink for Encoder {
                 );
                 self.rex(wide, dst.code(), addr.base_code(), false);
                 match mode {
-                    LoadMode::Narrow { width: NarrowWidth::B1, ext: Extend::Zero } => {
-                        self.out.extend_from_slice(&[0x0F, 0xB6]);
-                    }
-                    LoadMode::Narrow { width: NarrowWidth::B1, ext: Extend::Sign } => {
-                        self.out.extend_from_slice(&[0x0F, 0xBE]);
-                    }
-                    LoadMode::Narrow { width: NarrowWidth::B2, ext: Extend::Zero } => {
-                        self.out.extend_from_slice(&[0x0F, 0xB7]);
-                    }
-                    LoadMode::Narrow { width: NarrowWidth::B2, ext: Extend::Sign } => {
-                        self.out.extend_from_slice(&[0x0F, 0xBF]);
-                    }
-                    LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Sign } => self.b(0x63),
                     LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Zero }
                     | LoadMode::Qword => self.b(0x8B),
+                    LoadMode::Narrow { width, ext } => {
+                        self.out.extend_from_slice(movx_opcode(width, ext));
+                    }
                 }
                 self.mem(dst.code(), addr);
             }
@@ -634,36 +650,16 @@ impl InstSink for Encoder {
                 self.modrm(0b11, 0, dst.code());
             }
             MInst::Extend { dst, src, width, ext } => match (width, ext) {
-                (NarrowWidth::B1, Extend::Zero) => {
-                    self.rex_w(dst.code(), src.code());
-                    self.out.extend_from_slice(&[0x0F, 0xB6]);
-                    self.modrm(0b11, dst.code(), src.code());
-                }
-                (NarrowWidth::B1, Extend::Sign) => {
-                    self.rex_w(dst.code(), src.code());
-                    self.out.extend_from_slice(&[0x0F, 0xBE]);
-                    self.modrm(0b11, dst.code(), src.code());
-                }
-                (NarrowWidth::B2, Extend::Zero) => {
-                    self.rex_w(dst.code(), src.code());
-                    self.out.extend_from_slice(&[0x0F, 0xB7]);
-                    self.modrm(0b11, dst.code(), src.code());
-                }
-                (NarrowWidth::B2, Extend::Sign) => {
-                    self.rex_w(dst.code(), src.code());
-                    self.out.extend_from_slice(&[0x0F, 0xBF]);
-                    self.modrm(0b11, dst.code(), src.code());
-                }
-                (NarrowWidth::B4, Extend::Sign) => {
-                    self.rex_w(dst.code(), src.code());
-                    self.b(0x63);
-                    self.modrm(0b11, dst.code(), src.code());
-                }
                 (NarrowWidth::B4, Extend::Zero) => {
                     // A 32-bit register write implicitly zero-extends to 64 bits.
                     self.rex(false, src.code(), dst.code(), false);
                     self.b(0x89);
                     self.modrm(0b11, src.code(), dst.code());
+                }
+                (width, ext) => {
+                    self.rex_w(dst.code(), src.code());
+                    self.out.extend_from_slice(movx_opcode(width, ext));
+                    self.modrm(0b11, dst.code(), src.code());
                 }
             },
             MInst::Label(LabelId(n)) => {
@@ -671,6 +667,11 @@ impl InstSink for Encoder {
                 if n >= self.labels.len() {
                     self.labels.resize(n + 1, None);
                 }
+                assert!(
+                    self.labels[n].is_none(),
+                    "duplicate label bb{n} in function `{}`",
+                    self.name
+                );
                 self.labels[n] = Some(self.out.len());
             }
             MInst::Jmp(target) => {
@@ -710,8 +711,11 @@ impl InstSink for Encoder {
                 .get(target as usize)
                 .and_then(|&o| o)
                 .expect("every jump target label was emitted");
-            let rel = target_pos as i32 - (pos as i32 + 4);
-            self.out[pos..pos + 4].copy_from_slice(&rel.to_le_bytes());
+            let disp = (target_pos as isize)
+                .checked_sub(pos as isize + 4)
+                .and_then(|d| i32::try_from(d).ok())
+                .expect("jump displacement exceeded rel32 range");
+            self.out[pos..pos + 4].copy_from_slice(&disp.to_le_bytes());
         }
         EncodedFunc { name: self.name, bytes: self.out, relocs: self.relocs }
     }
@@ -933,9 +937,7 @@ mod tests {
             MInst::Leave,
             MInst::Ret,
         ];
-        let prog = MProgram {
-            funcs: vec![MFunc { name: "all_ops".into(), frame_size: 16, insts }],
-        };
+        let prog = MProgram { funcs: vec![MFunc { name: "all_ops".into(), insts }] };
 
         let asm = render_asm(&prog);
         assert!(asm.starts_with("all_ops:\n"));
@@ -974,9 +976,7 @@ mod tests {
                 width: ScalarWidth::B8,
             },
         ];
-        let prog = MProgram {
-            funcs: vec![MFunc { name: "stack_ops".into(), frame_size: 16, insts }],
-        };
+        let prog = MProgram { funcs: vec![MFunc { name: "stack_ops".into(), insts }] };
         let bytes = encode_program(&prog).funcs.pop().unwrap().bytes;
         assert_eq!(
             bytes,
@@ -988,5 +988,226 @@ mod tests {
                 0x4C, 0x89, 0x84, 0x24, 0x08, 0x00, 0x00, 0x00,
             ]
         );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn encoder_matches_gnu_as_disassembly_across_all_regs_modes_and_imms() {
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let all_regs = Reg::ALL;
+        let all_widths = [
+            ScalarWidth::B1,
+            ScalarWidth::B2,
+            ScalarWidth::B4,
+            ScalarWidth::B8,
+        ];
+        let all_load_modes = [
+            LoadMode::Narrow { width: NarrowWidth::B1, ext: Extend::Zero },
+            LoadMode::Narrow { width: NarrowWidth::B1, ext: Extend::Sign },
+            LoadMode::Narrow { width: NarrowWidth::B2, ext: Extend::Zero },
+            LoadMode::Narrow { width: NarrowWidth::B2, ext: Extend::Sign },
+            LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Zero },
+            LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Sign },
+            LoadMode::Qword,
+        ];
+        let all_extends = [
+            (NarrowWidth::B1, Extend::Zero),
+            (NarrowWidth::B1, Extend::Sign),
+            (NarrowWidth::B2, Extend::Zero),
+            (NarrowWidth::B2, Extend::Sign),
+            (NarrowWidth::B4, Extend::Zero),
+            (NarrowWidth::B4, Extend::Sign),
+        ];
+        let all_alu = [
+            AluOp::Add,
+            AluOp::Sub,
+            AluOp::And,
+            AluOp::Or,
+            AluOp::Xor,
+            AluOp::Cmp,
+        ];
+        let all_shifts = [ShiftOp::Shl, ShiftOp::Sar, ShiftOp::Shr];
+        let all_ccs = [
+            Cc::E,
+            Cc::Ne,
+            Cc::L,
+            Cc::Ge,
+            Cc::Le,
+            Cc::G,
+            Cc::B,
+            Cc::Ae,
+            Cc::Be,
+            Cc::A,
+        ];
+        let edge_imms = [
+            0i64,
+            -1,
+            127,
+            -128,
+            128,
+            -129,
+            i32::MIN as i64,
+            i32::MAX as i64,
+            i32::MAX as i64 + 1,
+            i32::MIN as i64 - 1,
+            i64::MIN,
+            i64::MAX,
+        ];
+
+        let mut insts = vec![
+            MInst::PushRbp,
+            MInst::MovRbpRsp,
+            MInst::SubRsp(FrameSize::new(NonZeroI32::new(16).unwrap())),
+            MInst::SubRsp(FrameSize::new(NonZeroI32::new(128).unwrap())),
+            MInst::SubRsp(FrameSize::new(NonZeroI32::new(4096).unwrap())),
+            MInst::SubRsp(FrameSize::new(NonZeroI32::new(0x7fff_fff0).unwrap())),
+            MInst::Label(LabelId(0)),
+        ];
+
+        for &r in &all_regs {
+            for &imm in &edge_imms {
+                insts.push(MInst::MovImm { dst: r, imm });
+            }
+            for &disp in &[-1, -8, -128, -129, -4096, -1_000_000] {
+                insts.push(MInst::LeaFrame { dst: r, offset: FrameOffset::new(disp) });
+            }
+            insts.push(MInst::Idiv { src: r });
+            insts.push(MInst::Div { src: r });
+            for &op in &all_shifts {
+                insts.push(MInst::Shift { op, dst: r });
+            }
+            for &cc in &all_ccs {
+                insts.push(MInst::SetCc { cc, dst: r });
+            }
+        }
+
+        let sample_mems = [
+            Mem::Frame(FrameOffset::new(-1)),
+            Mem::Frame(FrameOffset::new(-128)),
+            Mem::Frame(FrameOffset::new(-129)),
+            Mem::Frame(FrameOffset::new(-70000)),
+            Mem::Incoming(IncomingOffset::new(16)),
+            Mem::Incoming(IncomingOffset::new(128)),
+            Mem::Incoming(IncomingOffset::new(256)),
+            Mem::Outgoing(OutgoingOffset::new(0)),
+            Mem::Outgoing(OutgoingOffset::new(128)),
+            Mem::Outgoing(OutgoingOffset::new(256)),
+            Mem::Indirect(Reg::Rax),
+            Mem::Indirect(Reg::Rcx),
+            Mem::Indirect(Reg::Rdx),
+            Mem::Indirect(Reg::Rsi),
+            Mem::Indirect(Reg::Rdi),
+            Mem::Indirect(Reg::R8),
+            Mem::Indirect(Reg::R9),
+        ];
+        for &r in &all_regs {
+            for &addr in &sample_mems {
+                for &mode in &all_load_modes {
+                    insts.push(MInst::Load { dst: r, addr, mode });
+                }
+                for &width in &all_widths {
+                    insts.push(MInst::Store { addr, src: r, width });
+                }
+            }
+        }
+        for &dst in &all_regs {
+            for &src in &all_regs {
+                for &op in &all_alu {
+                    insts.push(MInst::Alu { op, dst, src });
+                }
+                insts.push(MInst::IMul { dst, src });
+                insts.push(MInst::Test { a: dst, b: src });
+                for &(width, ext) in &all_extends {
+                    insts.push(MInst::Extend { dst, src, width, ext });
+                }
+            }
+        }
+        insts.push(MInst::Cqo);
+        for &cc in &all_ccs {
+            insts.push(MInst::JmpCc { cc, target: LabelId(1) });
+        }
+        insts.push(MInst::Jmp(LabelId(1)));
+        insts.push(MInst::Label(LabelId(1)));
+        insts.push(MInst::Call { callee: "ext_fn".into() });
+        insts.push(MInst::Leave);
+        insts.push(MInst::Ret);
+
+        let prog = MProgram { funcs: vec![MFunc { name: "exhaust".into(), insts }] };
+        let encoded = encode_program(&prog);
+        let elf = emit_object(&encoded).unwrap();
+        let asm = format!(
+            ".intel_syntax noprefix\n.text\n.globl exhaust\n{}",
+            render_asm(&prog)
+        );
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("chellsey-enc-check-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let our_obj = dir.join("ours.o");
+        let asm_path = dir.join("ref.s");
+        let ref_obj = dir.join("ref.o");
+        std::fs::write(&our_obj, &elf).unwrap();
+        std::fs::write(&asm_path, &asm).unwrap();
+
+        let as_out = Command::new("as")
+            .args(["--64", "-o"])
+            .arg(&ref_obj)
+            .arg(&asm_path)
+            .output()
+            .expect("run GNU as");
+        assert!(
+            as_out.status.success(),
+            "as failed: {}",
+            String::from_utf8_lossy(&as_out.stderr)
+        );
+
+        let disasm = |path: &std::path::Path| -> Vec<String> {
+            let out = Command::new("objdump")
+                .args(["-d", "-M", "intel", "--no-show-raw-insn", "--no-addresses"])
+                .arg(path)
+                .output()
+                .expect("run objdump");
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| l.starts_with('\t'))
+                .map(|l| {
+                    // Strip branch/call target address comments and label addresses; compare
+                    // mnemonic + operands cleanly.
+                    let s = l.trim();
+                    let s = s.split('#').next().unwrap().trim();
+                    s.to_string()
+                })
+                .collect()
+        };
+
+        let ours = disasm(&our_obj);
+        let reference = disasm(&ref_obj);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(ours.len(), reference.len(), "instruction count mismatch");
+        for (i, (a, b)) in ours.iter().zip(&reference).enumerate() {
+            // Normalize jump/call relocation target offsets and `[rsp+0x0]` vs `[rsp]`
+            // (GNU `as` picks disp0/disp8/short-jmp encodings while our encoder uses
+            // uniform disp32/rel32).
+            let norm = |s: &str| {
+                if s.starts_with('j') || s.starts_with("call") {
+                    s.split_whitespace().next().unwrap().to_string()
+                } else {
+                    s.replace("[rsp+0x0]", "[rsp]")
+                }
+            };
+            assert_eq!(
+                norm(a),
+                norm(b),
+                "instruction #{i} encoding mismatch:\n  ours: {a}\n  ref:  {b}"
+            );
+        }
     }
 }

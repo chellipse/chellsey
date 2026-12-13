@@ -8,11 +8,23 @@
 //! dominance under SSA, computed directly on the CFG including irreducible
 //! graphs — MIR-STR-3).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::types::*;
 
 pub fn verify(program: &Program) -> Result<(), String> {
+    let mut decl_names: HashSet<&str> = HashSet::new();
+    for (id, decl) in program.decls.iter() {
+        if decl.name.is_empty() {
+            return Err(format!("declaration {id} has an empty symbol name"));
+        }
+        if !decl_names.insert(decl.name.as_str()) {
+            return Err(format!(
+                "duplicate function declaration name @{}",
+                decl.name
+            ));
+        }
+    }
     let mut defined: IdMap<FuncId, ()> = IdMap::new();
     for func in &program.funcs {
         let Some(decl) = program.decls.get(func.id) else {
@@ -63,6 +75,26 @@ impl ValShape {
             Self::IntPtr(bytes) => !target.is_float() && bytes <= target.size(),
         }
     }
+
+    fn is_float(self) -> bool {
+        matches!(self, Self::Float(_))
+    }
+}
+
+fn verify_slot_type(slot: usize, ty: Type) -> Result<(), String> {
+    if matches!(ty, Type::Void) {
+        return Err(format!("stack slot ${slot} has `void` type"));
+    }
+    if ty.size() == 0 {
+        return Err(format!("stack slot ${slot} has zero-sized type {ty}"));
+    }
+    if !ty.align().is_power_of_two() {
+        return Err(format!(
+            "stack slot ${slot} has invalid non-power-of-two alignment {}",
+            ty.align()
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -106,6 +138,9 @@ fn verify_fn(
             func.slots.len()
         ));
     }
+    for (i, &slot_ty) in func.slots.iter().enumerate() {
+        verify_slot_type(i, slot_ty)?;
+    }
     for (i, param) in params.iter().enumerate() {
         let param_ty = param.ty();
         if func.slots[i] != param_ty {
@@ -119,8 +154,8 @@ fn verify_fn(
     let n = func.blocks.len();
     // Pass 1: validate block indexing, branch targets, instruction structure,
     // and single-definition SSA (recording each register's def site and shape).
-    let mut def_site: HashMap<u32, DefSite> = HashMap::new();
-    let mut def_shape: HashMap<u32, ValShape> = HashMap::new();
+    let mut def_site: HashMap<RegId, DefSite> = HashMap::new();
+    let mut def_shape: HashMap<RegId, ValShape> = HashMap::new();
     for (i, block) in func.blocks.iter().enumerate() {
         if block.id.0 as usize != i {
             return Err(format!("block {} is stored at index {i}", block.id));
@@ -131,7 +166,7 @@ fn verify_fn(
                     .insert(dst, DefSite { block: i, inst: k })
                     .is_some()
             {
-                return Err(format!("register %{dst} defined more than once"));
+                return Err(format!("register {dst} defined more than once"));
             }
             if let Some((dst, shape)) = verify_inst_contract(decls, func, &inst.kind)? {
                 def_shape.insert(dst, shape);
@@ -146,37 +181,43 @@ fn verify_fn(
             if bb.0 as usize >= n {
                 return Err(format!("{} branches to nonexistent {bb}", block.id));
             }
+            if bb.0 == 0 {
+                return Err(format!("{} branches to entry block bb0", block.id));
+            }
         }
     }
 
-    // Pass 2: compute entry reachability and block dominators on the CFG.
-    let (reachable, dom) = compute_dominators(&func.blocks);
+    // Pass 2: compute entry reachability, reachable dominators, and
+    // unreachable-component dominators on the CFG.
+    let (reachable, dom, unreachable_dom) = compute_dominators(&func.blocks);
 
     // Pass 3: verify every register use is defined, available along every
-    // control-flow path from entry, and type-compatible on calls and returns.
+    // control-flow path from entry (or dominating within an unreachable
+    // component), and type-compatible on instructions, calls, and terminators.
     for (i, block) in func.blocks.iter().enumerate() {
         for (k, inst) in block.insts.iter().enumerate() {
             for v in inst_uses(&inst.kind) {
-                check_availability(v, i, Some(k), &def_site, &reachable, &dom)?;
+                check_availability(v, i, Some(k), &def_site, &reachable, &dom, &unreachable_dom)?;
             }
-            if let InstKind::Call { callee, args, .. } = &inst.kind {
-                let callee_decl = &decls[*callee];
-                for (arg_idx, (arg, param)) in args.iter().zip(&callee_decl.sig.params).enumerate()
-                {
-                    check_value_param(
-                        arg,
-                        *param,
-                        &def_shape,
-                        &format!("argument {arg_idx} of call to @{}", callee_decl.name),
-                    )?;
-                }
-            }
+            verify_inst_operands(decls, &inst.kind, &def_shape)?;
         }
         for v in term_uses(&block.term) {
-            check_availability(v, i, None, &def_site, &reachable, &dom)?;
+            check_availability(v, i, None, &def_site, &reachable, &dom, &unreachable_dom)?;
         }
-        if let (Terminator::Ret(Some(v)), Some(ret)) = (&block.term, decl.sig.ret) {
-            check_value_param(v, ret, &def_shape, "return value")?;
+        match (&block.term, decl.sig.ret) {
+            (Terminator::Ret(None), Some(_)) if reachable[i] => {
+                return Err(format!(
+                    "{} returns void from a non-void function",
+                    block.id
+                ));
+            }
+            (Terminator::Ret(Some(v)), Some(ret)) => {
+                check_value_param(v, ret, &def_shape, "return value")?;
+            }
+            (Terminator::CondBr { cond, .. }, _) => {
+                check_int_ptr_value(cond, &def_shape, "branch condition")?;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -186,7 +227,7 @@ fn verify_inst_contract(
     decls: &IdTable<FuncId, FuncDecl>,
     func: &Function,
     kind: &InstKind,
-) -> Result<Option<(u32, ValShape)>, String> {
+) -> Result<Option<(RegId, ValShape)>, String> {
     if let Some(s) = inst_slot(kind)
         && s.0 as usize >= func.slots.len()
     {
@@ -194,13 +235,13 @@ fn verify_inst_contract(
     }
     match kind {
         InstKind::IBin { dst, ty, .. } => {
-            if matches!(ty, Type::Void | Type::Agg { .. }) {
+            if matches!(ty, Type::Void | Type::Agg { .. }) || ty.is_float() {
                 return Err(format!("invalid integer operand type {ty}"));
             }
             Ok(Some((*dst, ValShape::of_type(*ty)?)))
         }
         InstKind::ICmp { dst, ty, .. } => {
-            if matches!(ty, Type::Void | Type::Agg { .. }) {
+            if matches!(ty, Type::Void | Type::Agg { .. }) || ty.is_float() {
                 return Err(format!("invalid integer operand type {ty}"));
             }
             Ok(Some((*dst, ValShape::IntPtr(1))))
@@ -214,20 +255,32 @@ fn verify_inst_contract(
             Ok(Some((*dst, ValShape::IntPtr(bytes))))
         }
         InstKind::Load { dst, slot, ty, .. } => {
-            if func.slots[slot.0 as usize].is_agg() {
+            let slot_ty = func.slots[slot.0 as usize];
+            if slot_ty.is_agg() {
                 return Err(format!("scalar access to aggregate slot {slot}"));
             }
             if matches!(ty, Type::Void | Type::Agg { .. }) {
                 return Err(format!("invalid scalar memory access type {ty}"));
+            }
+            if *ty != slot_ty {
+                return Err(format!(
+                    "load of {ty} does not match stack slot {slot} of type {slot_ty}"
+                ));
             }
             Ok(Some((*dst, ValShape::of_type(*ty)?)))
         }
         InstKind::Store { slot, ty, .. } => {
-            if func.slots[slot.0 as usize].is_agg() {
+            let slot_ty = func.slots[slot.0 as usize];
+            if slot_ty.is_agg() {
                 return Err(format!("scalar access to aggregate slot {slot}"));
             }
             if matches!(ty, Type::Void | Type::Agg { .. }) {
                 return Err(format!("invalid scalar memory access type {ty}"));
+            }
+            if *ty != slot_ty {
+                return Err(format!(
+                    "store of {ty} does not match stack slot {slot} of type {slot_ty}"
+                ));
             }
             Ok(None)
         }
@@ -265,10 +318,92 @@ fn verify_inst_contract(
     }
 }
 
+fn verify_inst_operands(
+    decls: &IdTable<FuncId, FuncDecl>,
+    kind: &InstKind,
+    def_shape: &HashMap<RegId, ValShape>,
+) -> Result<(), String> {
+    match kind {
+        InstKind::IBin { lhs, rhs, .. } | InstKind::ICmp { lhs, rhs, .. } => {
+            check_int_ptr_value(lhs, def_shape, "integer operation operand")?;
+            check_int_ptr_value(rhs, def_shape, "integer operation operand")
+        }
+        InstKind::Convert { val, .. } => {
+            check_int_ptr_value(val, def_shape, "integer conversion operand")
+        }
+        InstKind::Load { .. } | InstKind::SlotAddr { .. } => Ok(()),
+        InstKind::Store { val, ty, .. } => check_store_value(val, *ty, def_shape, "store value"),
+        InstKind::LoadPtr { addr, .. } => {
+            check_int_ptr_value(addr, def_shape, "pointer load address")
+        }
+        InstKind::StorePtr { addr, val, ty } => {
+            check_int_ptr_value(addr, def_shape, "pointer store address")?;
+            check_store_value(val, *ty, def_shape, "pointer store value")
+        }
+        InstKind::Call { callee, args, .. } => {
+            let callee_decl = &decls[*callee];
+            for (arg_idx, (arg, param)) in args.iter().zip(&callee_decl.sig.params).enumerate() {
+                check_value_param(
+                    arg,
+                    *param,
+                    def_shape,
+                    &format!("argument {arg_idx} of call to @{}", callee_decl.name),
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_int_ptr_value(
+    v: &Value,
+    def_shape: &HashMap<RegId, ValShape>,
+    ctx: &str,
+) -> Result<(), String> {
+    match *v {
+        Value::Const(_) => Ok(()),
+        Value::FConst(_) => Err(format!(
+            "{ctx}: float constant used where integer/pointer expected"
+        )),
+        Value::Reg(r) => {
+            if def_shape[&r].is_float() {
+                return Err(format!(
+                    "{ctx}: float register {r} used where integer/pointer expected"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_store_value(
+    v: &Value,
+    ty: Type,
+    def_shape: &HashMap<RegId, ValShape>,
+    ctx: &str,
+) -> Result<(), String> {
+    match *v {
+        Value::Const(_) if ty.is_float() => Err(format!("{ctx}: integer constant stored as {ty}")),
+        Value::FConst(_) if !ty.is_float() => Err(format!("{ctx}: float constant stored as {ty}")),
+        Value::Reg(r) => {
+            let shape = def_shape[&r];
+            if ty.is_float() {
+                if !shape.fits(ty) {
+                    return Err(format!("{ctx}: register {r} does not match {ty}"));
+                }
+            } else if shape.is_float() {
+                return Err(format!("{ctx}: float register {r} stored as {ty}"));
+            }
+            Ok(())
+        }
+        Value::Const(_) | Value::FConst(_) => Ok(()),
+    }
+}
+
 fn check_value_param(
     v: &Value,
     param: AbiParam,
-    def_shape: &HashMap<u32, ValShape>,
+    def_shape: &HashMap<RegId, ValShape>,
     ctx: &str,
 ) -> Result<(), String> {
     let target = param.ty();
@@ -285,7 +420,7 @@ fn check_value_param(
         Value::Reg(r) => {
             let shape = def_shape[&r];
             if !shape.fits(target) {
-                return Err(format!("{ctx}: register %{r} does not match {target}"));
+                return Err(format!("{ctx}: register {r} does not match {target}"));
             }
             Ok(())
         }
@@ -293,10 +428,12 @@ fn check_value_param(
     }
 }
 
-/// Reachability from entry (`bb0`) and iterative dominator bitsets over
-/// reachable blocks. Iterative intersection works on arbitrary CFGs, including
-/// irreducible loops (MIR-STR-3).
-fn compute_dominators(blocks: &[Block]) -> (Vec<bool>, Vec<BitSet>) {
+/// Reachability from entry (`bb0`), iterative dominator bitsets over reachable
+/// blocks, and iterative dominator bitsets over unreachable components
+/// (rooted at entry-less unreachable blocks/cycles so disjoint unreachable
+/// blocks cannot share defs). Works on arbitrary CFGs including irreducible
+/// loops (MIR-STR-3).
+fn compute_dominators(blocks: &[Block]) -> (Vec<bool>, Vec<BitSet>, Vec<BitSet>) {
     let n = blocks.len();
     let mut reachable = vec![false; n];
     let mut worklist = VecDeque::new();
@@ -314,12 +451,15 @@ fn compute_dominators(blocks: &[Block]) -> (Vec<bool>, Vec<BitSet>) {
 
     // Only reachable predecessors lie on paths from entry.
     let mut preds = vec![Vec::new(); n];
+    let mut unreach_preds = vec![Vec::new(); n];
     for (b, block) in blocks.iter().enumerate() {
-        if !reachable[b] {
-            continue;
-        }
         for target in term_targets(&block.term) {
-            preds[target.0 as usize].push(b);
+            let t = target.0 as usize;
+            if reachable[b] {
+                preds[t].push(b);
+            } else if !reachable[t] {
+                unreach_preds[t].push(b);
+            }
         }
     }
 
@@ -357,41 +497,119 @@ fn compute_dominators(blocks: &[Block]) -> (Vec<bool>, Vec<BitSet>) {
         }
     }
 
-    (reachable, dom)
+    // Compute dominators inside the unreachable subgraph using a virtual root
+    // for blocks with no unreachable predecessors (and any isolated unreachable
+    // cycle's lowest-numbered block).
+    let mut unreach_roots = vec![false; n];
+    let mut covered = vec![false; n];
+    let mut q = VecDeque::new();
+    for b in 0..n {
+        if !reachable[b] && unreach_preds[b].is_empty() {
+            unreach_roots[b] = true;
+            covered[b] = true;
+            q.push_back(b);
+        }
+    }
+    let drain = |q: &mut VecDeque<usize>, covered: &mut [bool]| {
+        while let Some(u) = q.pop_front() {
+            for target in term_targets(&blocks[u].term) {
+                let t = target.0 as usize;
+                if !reachable[t] && !covered[t] {
+                    covered[t] = true;
+                    q.push_back(t);
+                }
+            }
+        }
+    };
+    drain(&mut q, &mut covered);
+    for b in 0..n {
+        if !reachable[b] && !covered[b] {
+            unreach_roots[b] = true;
+            covered[b] = true;
+            q.push_back(b);
+            drain(&mut q, &mut covered);
+        }
+    }
+
+    let mut all_unreachable = BitSet::empty(n);
+    for (b, &is_reach) in reachable.iter().enumerate() {
+        if !is_reach {
+            all_unreachable.insert(b);
+        }
+    }
+    let mut unreach_dom = vec![BitSet::empty(n); n];
+    for b in 0..n {
+        if reachable[b] {
+            continue;
+        }
+        if unreach_roots[b] {
+            unreach_dom[b].insert(b);
+        } else {
+            unreach_dom[b] = all_unreachable.clone();
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            if reachable[b] || unreach_roots[b] {
+                continue;
+            }
+            let mut next = unreach_dom[unreach_preds[b][0]].clone();
+            for &p in &unreach_preds[b][1..] {
+                next.intersect_with(&unreach_dom[p]);
+            }
+            next.insert(b);
+            if next != unreach_dom[b] {
+                unreach_dom[b] = next;
+                changed = true;
+            }
+        }
+    }
+
+    (reachable, dom, unreach_dom)
 }
 
 fn check_availability(
     v: &Value,
     use_block: usize,
     use_inst: Option<usize>,
-    def_site: &HashMap<u32, DefSite>,
+    def_site: &HashMap<RegId, DefSite>,
     reachable: &[bool],
     dom: &[BitSet],
+    unreachable_dom: &[BitSet],
 ) -> Result<(), String> {
     let Value::Reg(n) = *v else {
         return Ok(());
     };
     let Some(&def) = def_site.get(&n) else {
-        return Err(format!("use of undefined register %{n}"));
+        return Err(format!("use of undefined register {n}"));
     };
     if def.block == use_block {
         if let Some(use_idx) = use_inst {
             if def.inst == use_idx {
                 return Err(format!(
-                    "register %{n} used by its own definition in bb{use_block}"
+                    "register {n} used by its own definition in bb{use_block}"
                 ));
             }
             if def.inst > use_idx {
                 return Err(format!(
-                    "register %{n} used before its definition in bb{use_block}"
+                    "register {n} used before its definition in bb{use_block}"
                 ));
             }
         }
         return Ok(());
     }
-    if reachable[use_block] && !dom[use_block].contains(def.block) {
+    if reachable[use_block] {
+        if !dom[use_block].contains(def.block) {
+            return Err(format!(
+                "register {n} used in bb{use_block} is not available on all paths from entry (defined in bb{})",
+                def.block
+            ));
+        }
+    } else if !reachable[def.block] && !unreachable_dom[use_block].contains(def.block) {
         return Err(format!(
-            "register %{n} used in bb{use_block} is not available on all paths from entry (defined in bb{})",
+            "register {n} used in unreachable bb{use_block} is defined in disjoint unreachable bb{}",
             def.block
         ));
     }
@@ -452,9 +670,13 @@ mod tests {
         Span { start: 0, end: 0, src: 0 }
     }
 
+    fn reg(n: u32) -> Value {
+        Value::Reg(RegId(n))
+    }
+
     fn ibin(dst: u32, lhs: Value, rhs: Value) -> Inst {
         let kind = InstKind::IBin {
-            dst,
+            dst: RegId(dst),
             op: IBinOp::Add,
             lhs,
             rhs,
@@ -479,7 +701,7 @@ mod tests {
         let block = Block {
             id: BlockId(0),
             insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
-            term: Terminator::Ret(Some(Value::Reg(0))),
+            term: Terminator::Ret(Some(reg(0))),
         };
         assert!(verify(&func(vec![], vec![block])).is_ok());
     }
@@ -504,7 +726,7 @@ mod tests {
         let block = Block {
             id: BlockId(0),
             insts: vec![],
-            term: Terminator::Ret(Some(Value::Reg(3))),
+            term: Terminator::Ret(Some(reg(3))),
         };
         assert!(verify(&func(vec![], vec![block])).is_err());
     }
@@ -530,15 +752,16 @@ mod tests {
                 span: span(),
             },
             Inst {
-                kind: InstKind::Load { dst: 0, slot: SlotId(0), ty: Type::I32, signed: true },
+                kind: InstKind::Load {
+                    dst: RegId(0),
+                    slot: SlotId(0),
+                    ty: Type::I32,
+                    signed: true,
+                },
                 span: span(),
             },
         ];
-        let block = Block {
-            id: BlockId(0),
-            insts,
-            term: Terminator::Ret(Some(Value::Reg(0))),
-        };
+        let block = Block { id: BlockId(0), insts, term: Terminator::Ret(Some(reg(0))) };
         assert!(verify(&func(vec![Type::I32], vec![block])).is_ok());
     }
 
@@ -557,10 +780,10 @@ mod tests {
         let block = Block {
             id: BlockId(0),
             insts: vec![
-                ibin(1, Value::Reg(0), Value::Const(1)),
+                ibin(1, reg(0), Value::Const(1)),
                 ibin(0, Value::Const(2), Value::Const(3)),
             ],
-            term: Terminator::Ret(Some(Value::Reg(1))),
+            term: Terminator::Ret(Some(reg(1))),
         };
         assert!(verify(&func(vec![], vec![block])).is_err());
     }
@@ -569,8 +792,8 @@ mod tests {
     fn rejects_self_referential_instruction() {
         let block = Block {
             id: BlockId(0),
-            insts: vec![ibin(0, Value::Reg(0), Value::Const(1))],
-            term: Terminator::Ret(Some(Value::Reg(0))),
+            insts: vec![ibin(0, reg(0), Value::Const(1))],
+            term: Terminator::Ret(Some(reg(0))),
         };
         assert!(verify(&func(vec![], vec![block])).is_err());
     }
@@ -581,26 +804,22 @@ mod tests {
             Block {
                 id: BlockId(0),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
-                term: Terminator::CondBr {
-                    cond: Value::Reg(0),
-                    then_bb: BlockId(1),
-                    else_bb: BlockId(2),
-                },
+                term: Terminator::CondBr { cond: reg(0), then_bb: BlockId(1), else_bb: BlockId(2) },
             },
             Block {
                 id: BlockId(1),
-                insts: vec![ibin(1, Value::Reg(0), Value::Const(3))],
+                insts: vec![ibin(1, reg(0), Value::Const(3))],
                 term: Terminator::Br(BlockId(3)),
             },
             Block {
                 id: BlockId(2),
-                insts: vec![ibin(2, Value::Reg(0), Value::Const(4))],
+                insts: vec![ibin(2, reg(0), Value::Const(4))],
                 term: Terminator::Br(BlockId(3)),
             },
             Block {
                 id: BlockId(3),
-                insts: vec![ibin(3, Value::Reg(0), Value::Const(5))],
-                term: Terminator::Ret(Some(Value::Reg(3))),
+                insts: vec![ibin(3, reg(0), Value::Const(5))],
+                term: Terminator::Ret(Some(reg(3))),
             },
         ];
         assert!(verify(&func(vec![], blocks)).is_ok());
@@ -621,12 +840,12 @@ mod tests {
             Block {
                 id: BlockId(1),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
-                term: Terminator::Ret(Some(Value::Reg(0))),
+                term: Terminator::Ret(Some(reg(0))),
             },
             Block {
                 id: BlockId(2),
-                insts: vec![ibin(1, Value::Reg(0), Value::Const(3))],
-                term: Terminator::Ret(Some(Value::Reg(1))),
+                insts: vec![ibin(1, reg(0), Value::Const(3))],
+                term: Terminator::Ret(Some(reg(1))),
             },
         ];
         assert!(verify(&func(vec![], blocks)).is_err());
@@ -657,7 +876,7 @@ mod tests {
             Block {
                 id: BlockId(3),
                 insts: vec![],
-                term: Terminator::Ret(Some(Value::Reg(0))),
+                term: Terminator::Ret(Some(reg(0))),
             },
         ];
         assert!(verify(&func(vec![], blocks)).is_err());
@@ -674,11 +893,7 @@ mod tests {
             Block {
                 id: BlockId(1),
                 insts: vec![],
-                term: Terminator::CondBr {
-                    cond: Value::Reg(0),
-                    then_bb: BlockId(2),
-                    else_bb: BlockId(3),
-                },
+                term: Terminator::CondBr { cond: reg(0), then_bb: BlockId(2), else_bb: BlockId(3) },
             },
             Block {
                 id: BlockId(2),
@@ -701,34 +916,22 @@ mod tests {
             Block {
                 id: BlockId(0),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
-                term: Terminator::CondBr {
-                    cond: Value::Reg(0),
-                    then_bb: BlockId(1),
-                    else_bb: BlockId(2),
-                },
+                term: Terminator::CondBr { cond: reg(0), then_bb: BlockId(1), else_bb: BlockId(2) },
             },
             Block {
                 id: BlockId(1),
-                insts: vec![ibin(1, Value::Reg(0), Value::Const(10))],
-                term: Terminator::CondBr {
-                    cond: Value::Reg(1),
-                    then_bb: BlockId(2),
-                    else_bb: BlockId(3),
-                },
+                insts: vec![ibin(1, reg(0), Value::Const(10))],
+                term: Terminator::CondBr { cond: reg(1), then_bb: BlockId(2), else_bb: BlockId(3) },
             },
             Block {
                 id: BlockId(2),
-                insts: vec![ibin(2, Value::Reg(0), Value::Const(20))],
-                term: Terminator::CondBr {
-                    cond: Value::Reg(2),
-                    then_bb: BlockId(1),
-                    else_bb: BlockId(3),
-                },
+                insts: vec![ibin(2, reg(0), Value::Const(20))],
+                term: Terminator::CondBr { cond: reg(2), then_bb: BlockId(1), else_bb: BlockId(3) },
             },
             Block {
                 id: BlockId(3),
                 insts: vec![],
-                term: Terminator::Ret(Some(Value::Reg(0))),
+                term: Terminator::Ret(Some(reg(0))),
             },
         ];
         assert!(verify(&func(vec![], blocks)).is_ok());
@@ -754,12 +957,8 @@ mod tests {
             },
             Block {
                 id: BlockId(2),
-                insts: vec![ibin(2, Value::Reg(1), Value::Const(3))],
-                term: Terminator::CondBr {
-                    cond: Value::Reg(2),
-                    then_bb: BlockId(1),
-                    else_bb: BlockId(3),
-                },
+                insts: vec![ibin(2, reg(1), Value::Const(3))],
+                term: Terminator::CondBr { cond: reg(2), then_bb: BlockId(1), else_bb: BlockId(3) },
             },
             Block {
                 id: BlockId(3),
@@ -776,12 +975,12 @@ mod tests {
             Block {
                 id: BlockId(0),
                 insts: vec![],
-                term: Terminator::Ret(Some(Value::Reg(0))),
+                term: Terminator::Ret(Some(reg(0))),
             },
             Block {
                 id: BlockId(1),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
-                term: Terminator::Ret(Some(Value::Reg(0))),
+                term: Terminator::Ret(Some(reg(0))),
             },
         ];
         assert!(verify(&func(vec![], blocks)).is_err());
@@ -798,10 +997,10 @@ mod tests {
             Block {
                 id: BlockId(1),
                 insts: vec![
-                    ibin(1, Value::Reg(0), Value::Const(1)),
+                    ibin(1, reg(0), Value::Const(1)),
                     ibin(0, Value::Const(2), Value::Const(3)),
                 ],
-                term: Terminator::Ret(Some(Value::Reg(1))),
+                term: Terminator::Ret(Some(reg(1))),
             },
         ];
         assert!(verify(&func(vec![], blocks)).is_err());
@@ -813,12 +1012,12 @@ mod tests {
             Block {
                 id: BlockId(0),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
-                term: Terminator::Ret(Some(Value::Reg(0))),
+                term: Terminator::Ret(Some(reg(0))),
             },
             Block {
                 id: BlockId(1),
-                insts: vec![ibin(1, Value::Reg(0), Value::Const(3))],
-                term: Terminator::Ret(Some(Value::Reg(1))),
+                insts: vec![ibin(1, reg(0), Value::Const(3))],
+                term: Terminator::Ret(Some(reg(1))),
             },
         ];
         assert!(verify(&func(vec![], blocks)).is_ok());
@@ -841,7 +1040,7 @@ mod tests {
 
         let bad_load = Inst {
             kind: InstKind::LoadPtr {
-                dst: 0,
+                dst: RegId(0),
                 addr: Value::Const(0),
                 ty: Type::Void,
                 signed: false,
@@ -909,13 +1108,13 @@ mod tests {
                     id: BlockId(0),
                     insts: vec![Inst {
                         kind: InstKind::Call {
-                            dst: Some(0),
+                            dst: Some(RegId(0)),
                             callee: ext,
                             args: vec![Value::Const(1)],
                         },
                         span: span(),
                     }],
-                    term: Terminator::Ret(Some(Value::Reg(0))),
+                    term: Terminator::Ret(Some(reg(0))),
                 }],
                 span: span(),
             }],
@@ -932,7 +1131,11 @@ mod tests {
                 blocks: vec![Block {
                     id: BlockId(0),
                     insts: vec![Inst {
-                        kind: InstKind::Call { dst: Some(0), callee: void_ext, args: vec![] },
+                        kind: InstKind::Call {
+                            dst: Some(RegId(0)),
+                            callee: void_ext,
+                            args: vec![],
+                        },
                         span: span(),
                     }],
                     term: Terminator::Ret(Some(Value::Const(0))),
@@ -954,7 +1157,7 @@ mod tests {
                     insts: vec![
                         Inst {
                             kind: InstKind::Load {
-                                dst: 0,
+                                dst: RegId(0),
                                 slot: SlotId(0),
                                 ty: Type::I64,
                                 signed: true,
@@ -963,14 +1166,14 @@ mod tests {
                         },
                         Inst {
                             kind: InstKind::Call {
-                                dst: Some(1),
+                                dst: Some(RegId(1)),
                                 callee: ext,
-                                args: vec![Value::Reg(0), Value::Const(2)],
+                                args: vec![reg(0), Value::Const(2)],
                             },
                             span: span(),
                         },
                     ],
-                    term: Terminator::Ret(Some(Value::Reg(1))),
+                    term: Terminator::Ret(Some(reg(1))),
                 }],
                 span: span(),
             }],
@@ -988,13 +1191,13 @@ mod tests {
                     id: BlockId(0),
                     insts: vec![Inst {
                         kind: InstKind::Call {
-                            dst: Some(0),
+                            dst: Some(RegId(0)),
                             callee: ext,
                             args: vec![Value::FConst(2.0), Value::Const(2)],
                         },
                         span: span(),
                     }],
-                    term: Terminator::Ret(Some(Value::Reg(0))),
+                    term: Terminator::Ret(Some(reg(0))),
                 }],
                 span: span(),
             }],
@@ -1042,11 +1245,11 @@ mod tests {
     }
 
     fn load(dst: u32, slot: u32, ty: Type) -> Inst {
-        inst(InstKind::Load { dst, slot: SlotId(slot), ty, signed: true })
+        inst(InstKind::Load { dst: RegId(dst), slot: SlotId(slot), ty, signed: true })
     }
 
     fn call_inst(dst: Option<u32>, callee: FuncId, args: Vec<Value>) -> Inst {
-        inst(InstKind::Call { dst, callee, args })
+        inst(InstKind::Call { dst: dst.map(RegId), callee, args })
     }
 
     fn blk(id: u32, insts: Vec<Inst>, term: Terminator) -> Block {
@@ -1107,33 +1310,30 @@ mod tests {
                 vec![
                     blk(
                         0,
-                        vec![
-                            load(0, 0, Type::I32),
-                            call_inst(Some(1), ext, vec![Value::Reg(0)]),
-                        ],
+                        vec![load(0, 0, Type::I32), call_inst(Some(1), ext, vec![reg(0)])],
                         Terminator::Br(BlockId(1)),
                     ),
                     blk(
                         1,
                         vec![inst(InstKind::ICmp {
-                            dst: 2,
+                            dst: RegId(2),
                             pred: IPred::Ne,
-                            lhs: Value::Reg(1),
+                            lhs: reg(1),
                             rhs: Value::Const(0),
                             ty: Type::I32,
                         })],
                         Terminator::CondBr {
-                            cond: Value::Reg(2),
+                            cond: reg(2),
                             then_bb: BlockId(2),
                             else_bb: BlockId(3),
                         },
                     ),
                     blk(
                         2,
-                        vec![ibin(3, Value::Reg(1), Value::Const(1))],
+                        vec![ibin(3, reg(1), Value::Const(1))],
                         Terminator::Br(BlockId(1)),
                     ),
-                    blk(3, vec![], Terminator::Ret(Some(Value::Reg(1)))),
+                    blk(3, vec![], Terminator::Ret(Some(reg(1)))),
                 ]
             },
         );
@@ -1177,7 +1377,7 @@ mod tests {
             vec![blk(
                 0,
                 vec![inst(InstKind::IBin {
-                    dst: 0,
+                    dst: RegId(0),
                     op: IBinOp::Add,
                     lhs: Value::Const(1),
                     rhs: Value::Const(2),
@@ -1193,7 +1393,7 @@ mod tests {
             vec![blk(
                 0,
                 vec![inst(InstKind::ICmp {
-                    dst: 0,
+                    dst: RegId(0),
                     pred: IPred::Eq,
                     lhs: Value::Const(1),
                     rhs: Value::Const(2),
@@ -1256,7 +1456,7 @@ mod tests {
             vec![blk(
                 0,
                 vec![inst(InstKind::LoadPtr {
-                    dst: 0,
+                    dst: RegId(0),
                     addr: Value::Const(0),
                     ty: Type::Agg { size: 4, align: 4 },
                     signed: false,
@@ -1287,15 +1487,18 @@ mod tests {
     fn rejects_dangling_condbr_target() {
         let prog = func(
             vec![],
-            vec![blk(
-                0,
-                vec![],
-                Terminator::CondBr {
-                    cond: Value::Const(1),
-                    then_bb: BlockId(0),
-                    else_bb: BlockId(7),
-                },
-            )],
+            vec![
+                blk(
+                    0,
+                    vec![],
+                    Terminator::CondBr {
+                        cond: Value::Const(1),
+                        then_bb: BlockId(1),
+                        else_bb: BlockId(7),
+                    },
+                ),
+                blk(1, vec![], Terminator::Ret(Some(Value::Const(0)))),
+            ],
         );
         expect_err(&prog, "bb0 branches to nonexistent bb7");
     }
@@ -1375,10 +1578,7 @@ mod tests {
             |ext| {
                 vec![blk(
                     0,
-                    vec![
-                        load(0, 0, Type::F64),
-                        call_inst(None, ext, vec![Value::Reg(0)]),
-                    ],
+                    vec![load(0, 0, Type::F64), call_inst(None, ext, vec![reg(0)])],
                     Terminator::Ret(Some(Value::Const(0))),
                 )]
             },
@@ -1399,8 +1599,8 @@ mod tests {
             |ext| {
                 vec![blk(
                     0,
-                    vec![call_inst(Some(0), ext, vec![Value::Reg(9)])],
-                    Terminator::Ret(Some(Value::Reg(0))),
+                    vec![call_inst(Some(0), ext, vec![reg(9)])],
+                    Terminator::Ret(Some(reg(0))),
                 )]
             },
         );
@@ -1413,7 +1613,7 @@ mod tests {
             vec![],
             vec![blk(
                 0,
-                vec![inst(InstKind::SlotAddr { dst: 0, slot: SlotId(9) })],
+                vec![inst(InstKind::SlotAddr { dst: RegId(0), slot: SlotId(9) })],
                 Terminator::Ret(None),
             )],
         );
@@ -1424,15 +1624,14 @@ mod tests {
     fn rejects_condbr_cond_undefined_reg() {
         let prog = func(
             vec![],
-            vec![blk(
-                0,
-                vec![],
-                Terminator::CondBr {
-                    cond: Value::Reg(9),
-                    then_bb: BlockId(0),
-                    else_bb: BlockId(0),
-                },
-            )],
+            vec![
+                blk(
+                    0,
+                    vec![],
+                    Terminator::CondBr { cond: reg(9), then_bb: BlockId(1), else_bb: BlockId(1) },
+                ),
+                blk(1, vec![], Terminator::Ret(Some(Value::Const(0)))),
+            ],
         );
         expect_err(&prog, "use of undefined register %9");
     }
@@ -1462,7 +1661,7 @@ mod tests {
             vec![blk(
                 0,
                 vec![load(0, 0, Type::I64)],
-                Terminator::Ret(Some(Value::Reg(0))),
+                Terminator::Ret(Some(reg(0))),
             )],
         );
         expect_err(&wide_reg, "return value: register %0 does not match i32");
@@ -1479,18 +1678,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "verifier gap: Ret(None) in a non-void function is accepted (src/ir/verify.rs return check covers only Ret(Some))"]
-    fn gap_ret_none_in_nonvoid_function() {
+    fn rejects_ret_none_in_nonvoid_function() {
         let prog = func(vec![], vec![blk(0, vec![], Terminator::Ret(None))]);
-        expect_err(
-            &prog,
-            "bb0 returns without a value from a non-void function",
-        );
+        expect_err(&prog, "bb0 returns void from a non-void function");
     }
 
     #[test]
-    #[ignore = "verifier gap: entry block bb0 may have predecessors (src/ir/verify.rs compute_dominators seeds dom[0] unconditionally)"]
-    fn gap_entry_block_has_predecessor() {
+    fn rejects_entry_block_with_predecessor() {
         let prog = func(
             vec![],
             vec![
@@ -1498,18 +1692,17 @@ mod tests {
                 blk(1, vec![], Terminator::Br(BlockId(0))),
             ],
         );
-        expect_err(&prog, "entry block bb0 has predecessors");
+        expect_err(&prog, "bb1 branches to entry block bb0");
     }
 
     #[test]
-    #[ignore = "verifier gap: IBin with a float ty is accepted, only Void/Agg are rejected (src/ir/verify.rs IBin arm)"]
-    fn gap_ibin_float_ty() {
+    fn rejects_ibin_float_ty() {
         let prog = func(
             vec![],
             vec![blk(
                 0,
                 vec![inst(InstKind::IBin {
-                    dst: 0,
+                    dst: RegId(0),
                     op: IBinOp::Add,
                     lhs: Value::FConst(1.0),
                     rhs: Value::FConst(2.0),
@@ -1523,22 +1716,20 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "verifier gap: Load ty is not checked against the slot ty (src/ir/verify.rs Load arm)"]
-    fn gap_load_ty_mismatches_slot_ty() {
+    fn rejects_load_ty_mismatching_slot_ty() {
         let prog = func(
             vec![Type::I64],
             vec![blk(
                 0,
                 vec![load(0, 0, Type::I8)],
-                Terminator::Ret(Some(Value::Reg(0))),
+                Terminator::Ret(Some(reg(0))),
             )],
         );
-        expect_err(&prog, "load of slot $0 has type i8 but slot has type i64");
+        expect_err(&prog, "load of i8 does not match stack slot $0 of type i64");
     }
 
     #[test]
-    #[ignore = "verifier gap: Store value shape/ty are not checked against the slot (src/ir/verify.rs Store arm)"]
-    fn gap_store_fconst_to_i32_slot() {
+    fn rejects_store_fconst_to_i32_slot() {
         let prog = func(
             vec![Type::I32],
             vec![blk(
@@ -1551,28 +1742,26 @@ mod tests {
                 Terminator::Ret(Some(Value::Const(0))),
             )],
         );
-        expect_err(&prog, "stored value: float constant passed for i32");
+        expect_err(&prog, "store value: float constant stored as i32");
     }
 
     #[test]
-    #[ignore = "verifier gap: CondBr cond shape is not checked (src/ir/verify.rs term_uses/check_value_param never applied to CondBr)"]
-    fn gap_condbr_float_cond() {
+    fn rejects_condbr_float_cond() {
         let prog = func(
             vec![Type::F64],
             vec![
                 blk(
                     0,
                     vec![load(0, 0, Type::F64)],
-                    Terminator::CondBr {
-                        cond: Value::Reg(0),
-                        then_bb: BlockId(1),
-                        else_bb: BlockId(1),
-                    },
+                    Terminator::CondBr { cond: reg(0), then_bb: BlockId(1), else_bb: BlockId(1) },
                 ),
                 blk(1, vec![], Terminator::Ret(Some(Value::Const(0)))),
             ],
         );
-        expect_err(&prog, "register %0 does not match i32");
+        expect_err(
+            &prog,
+            "branch condition: float register %0 used where integer/pointer expected",
+        );
     }
 
     #[test]
@@ -1587,12 +1776,240 @@ mod tests {
                     vec![ibin(0, Value::Const(1), Value::Const(2))],
                     Terminator::Br(BlockId(2)),
                 ),
-                blk(2, vec![], Terminator::Ret(Some(Value::Reg(0)))),
+                blk(2, vec![], Terminator::Ret(Some(reg(0)))),
             ],
         );
         expect_err(
             &prog,
             "register %0 used in bb2 is not available on all paths from entry (defined in bb1)",
         );
+    }
+
+    #[test]
+    fn rejects_backend_assumed_slot_operand_and_symbol_violations() {
+        let empty_ret = vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }];
+
+        // Invalid local slot types: void, zero-sized agg, zero align, non-power-of-two align.
+        for bad_slot in [
+            Type::Void,
+            Type::Agg { size: 0, align: 1 },
+            Type::Agg { size: 8, align: 0 },
+            Type::Agg { size: 12, align: 3 },
+        ] {
+            assert!(
+                verify(&func(
+                    vec![bad_slot],
+                    vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }]
+                ))
+                .is_err(),
+                "expected rejection for slot type {bad_slot}"
+            );
+        }
+
+        // Load/store wider than its stack slot (would read/write adjacent frame memory).
+        let wide_load = Block {
+            id: BlockId(0),
+            insts: vec![Inst {
+                kind: InstKind::Load {
+                    dst: RegId(0),
+                    slot: SlotId(0),
+                    ty: Type::I64,
+                    signed: true,
+                },
+                span: span(),
+            }],
+            term: Terminator::Ret(None),
+        };
+        assert!(verify(&func(vec![Type::I8], vec![wide_load])).is_err());
+
+        let wide_store = Block {
+            id: BlockId(0),
+            insts: vec![Inst {
+                kind: InstKind::Store { slot: SlotId(0), val: Value::Const(1), ty: Type::I32 },
+                span: span(),
+            }],
+            term: Terminator::Ret(None),
+        };
+        assert!(verify(&func(vec![Type::I16], vec![wide_store])).is_err());
+
+        // Float types on integer-only instructions and float operands on integer/ptr/condbr ops.
+        let float_ibin_ty = Block {
+            id: BlockId(0),
+            insts: vec![Inst {
+                kind: InstKind::IBin {
+                    dst: RegId(0),
+                    op: IBinOp::Add,
+                    lhs: Value::Const(1),
+                    rhs: Value::Const(2),
+                    ty: Type::F64,
+                    flags: UbFlags::default(),
+                },
+                span: span(),
+            }],
+            term: Terminator::Ret(None),
+        };
+        assert!(verify(&func(vec![], vec![float_ibin_ty])).is_err());
+
+        let float_icmp_ty = Block {
+            id: BlockId(0),
+            insts: vec![Inst {
+                kind: InstKind::ICmp {
+                    dst: RegId(0),
+                    pred: IPred::Eq,
+                    lhs: Value::Const(1),
+                    rhs: Value::Const(2),
+                    ty: Type::F32,
+                },
+                span: span(),
+            }],
+            term: Terminator::Ret(None),
+        };
+        assert!(verify(&func(vec![], vec![float_icmp_ty])).is_err());
+
+        let float_operand_ibin = Block {
+            id: BlockId(0),
+            insts: vec![ibin(0, Value::FConst(1.0), Value::Const(2))],
+            term: Terminator::Ret(None),
+        };
+        assert!(verify(&func(vec![], vec![float_operand_ibin])).is_err());
+
+        let float_convert = Block {
+            id: BlockId(0),
+            insts: vec![Inst {
+                kind: InstKind::Convert {
+                    dst: RegId(0),
+                    kind: CastKind::Sext8,
+                    val: Value::FConst(1.0),
+                },
+                span: span(),
+            }],
+            term: Terminator::Ret(None),
+        };
+        assert!(verify(&func(vec![], vec![float_convert])).is_err());
+
+        let float_addr = Block {
+            id: BlockId(0),
+            insts: vec![Inst {
+                kind: InstKind::LoadPtr {
+                    dst: RegId(0),
+                    addr: Value::FConst(1.0),
+                    ty: Type::I32,
+                    signed: true,
+                },
+                span: span(),
+            }],
+            term: Terminator::Ret(None),
+        };
+        assert!(verify(&func(vec![], vec![float_addr])).is_err());
+
+        let float_store_to_int = Block {
+            id: BlockId(0),
+            insts: vec![Inst {
+                kind: InstKind::Store { slot: SlotId(0), val: Value::FConst(1.0), ty: Type::I64 },
+                span: span(),
+            }],
+            term: Terminator::Ret(None),
+        };
+        assert!(verify(&func(vec![Type::I64], vec![float_store_to_int])).is_err());
+
+        let float_condbr = vec![
+            Block {
+                id: BlockId(0),
+                insts: vec![],
+                term: Terminator::CondBr {
+                    cond: Value::FConst(1.0),
+                    then_bb: BlockId(1),
+                    else_bb: BlockId(1),
+                },
+            },
+            Block {
+                id: BlockId(1),
+                insts: vec![],
+                term: Terminator::Ret(Some(Value::Const(0))),
+            },
+        ];
+        assert!(verify(&func(vec![], float_condbr)).is_err());
+
+        // Reachable `Ret(None)` in a non-void function.
+        let nonvoid_ret_none =
+            vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }];
+        assert!(verify(&func(vec![], nonvoid_ret_none)).is_err());
+
+        // Entry block bb0 cannot have predecessors.
+        let branch_to_entry = vec![
+            Block {
+                id: BlockId(0),
+                insts: vec![],
+                term: Terminator::Br(BlockId(1)),
+            },
+            Block {
+                id: BlockId(1),
+                insts: vec![],
+                term: Terminator::Br(BlockId(0)),
+            },
+        ];
+        assert!(verify(&func(vec![], branch_to_entry)).is_err());
+
+        // Narrower Load/Store type that still disagrees with slot type.
+        let narrow_load_of_i64 = Block {
+            id: BlockId(0),
+            insts: vec![Inst {
+                kind: InstKind::Load {
+                    dst: RegId(0),
+                    slot: SlotId(0),
+                    ty: Type::I32,
+                    signed: true,
+                },
+                span: span(),
+            }],
+            term: Terminator::Ret(Some(reg(0))),
+        };
+        assert!(verify(&func(vec![Type::I64], vec![narrow_load_of_i64])).is_err());
+
+        // Use of a def from a disjoint unreachable block.
+        let disjoint_unreachable = vec![
+            Block {
+                id: BlockId(0),
+                insts: vec![],
+                term: Terminator::Ret(Some(Value::Const(0))),
+            },
+            Block {
+                id: BlockId(1),
+                insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
+                term: Terminator::Ret(Some(reg(0))),
+            },
+            Block {
+                id: BlockId(2),
+                insts: vec![ibin(1, reg(0), Value::Const(3))],
+                term: Terminator::Ret(Some(reg(1))),
+            },
+        ];
+        assert!(verify(&func(vec![], disjoint_unreachable)).is_err());
+
+        // Empty and duplicate declaration symbol names.
+        let mut empty_name_decls = IdTable::new();
+        let eid = empty_name_decls.push(FuncDecl {
+            name: String::new(),
+            sig: Signature { params: vec![], ret: None },
+        });
+        assert!(
+            verify(&Program {
+                decls: empty_name_decls,
+                funcs: vec![Function { id: eid, slots: vec![], blocks: empty_ret, span: span() }],
+                data: vec![],
+            })
+            .is_err()
+        );
+
+        let mut dup_name_decls = IdTable::new();
+        dup_name_decls.push(FuncDecl {
+            name: "same".into(),
+            sig: Signature { params: vec![], ret: None },
+        });
+        dup_name_decls.push(FuncDecl {
+            name: "same".into(),
+            sig: Signature { params: vec![], ret: None },
+        });
+        assert!(verify(&Program { decls: dup_name_decls, funcs: vec![], data: vec![] }).is_err());
     }
 }

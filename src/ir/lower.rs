@@ -56,7 +56,7 @@ struct SwitchFrame {
 
 struct Elab {
     blocks: Vec<Block>,
-    /// Index into `blocks` of the block instructions currently append to.
+    // Index into `blocks` of the block instructions currently append to.
     current: usize,
     // Whether the current block already has a terminator, so unreachable
     // items are elaborated into dead blocks rather than dropped (they can
@@ -98,8 +98,8 @@ impl Elab {
             .push(Inst { kind, span: span.clone() });
     }
 
-    fn new_reg(&mut self) -> u32 {
-        let r = self.next_reg;
+    fn new_reg(&mut self) -> RegId {
+        let r = RegId(self.next_reg);
         self.next_reg += 1;
         r
     }
@@ -311,7 +311,7 @@ impl Elab {
     fn inst(&mut self, kind: &hir::InstKind, span: &Span) {
         let kind = match kind {
             hir::InstKind::IBin { dst, op, lhs, rhs, ty, flags } => InstKind::IBin {
-                dst: dst.0,
+                dst: RegId(dst.0),
                 op: *op,
                 lhs: value(lhs),
                 rhs: value(rhs),
@@ -319,32 +319,35 @@ impl Elab {
                 flags: *flags,
             },
             hir::InstKind::ICmp { dst, pred, lhs, rhs, ty } => InstKind::ICmp {
-                dst: dst.0,
+                dst: RegId(dst.0),
                 pred: *pred,
                 lhs: value(lhs),
                 rhs: value(rhs),
                 ty: *ty,
             },
             hir::InstKind::Convert { dst, kind, val } => {
-                InstKind::Convert { dst: dst.0, kind: *kind, val: value(val) }
+                InstKind::Convert { dst: RegId(dst.0), kind: *kind, val: value(val) }
             }
-            hir::InstKind::LoadLocal { dst, local, ty, signed, .. } => {
-                InstKind::Load { dst: dst.0, slot: SlotId(local.0), ty: *ty, signed: *signed }
-            }
+            hir::InstKind::LoadLocal { dst, local, ty, signed, .. } => InstKind::Load {
+                dst: RegId(dst.0),
+                slot: SlotId(local.0),
+                ty: *ty,
+                signed: *signed,
+            },
             hir::InstKind::StoreLocal { local, val, ty, .. } => {
                 InstKind::Store { slot: SlotId(local.0), val: value(val), ty: *ty }
             }
             hir::InstKind::AddrLocal { dst, local } => {
-                InstKind::SlotAddr { dst: dst.0, slot: SlotId(local.0) }
+                InstKind::SlotAddr { dst: RegId(dst.0), slot: SlotId(local.0) }
             }
             hir::InstKind::LoadPtr { dst, addr, ty, signed, .. } => {
-                InstKind::LoadPtr { dst: dst.0, addr: value(addr), ty: *ty, signed: *signed }
+                InstKind::LoadPtr { dst: RegId(dst.0), addr: value(addr), ty: *ty, signed: *signed }
             }
             hir::InstKind::StorePtr { addr, val, ty, .. } => {
                 InstKind::StorePtr { addr: value(addr), val: value(val), ty: *ty }
             }
             hir::InstKind::Call { dst, callee, args } => InstKind::Call {
-                dst: dst.map(|d| d.0),
+                dst: dst.map(|d| RegId(d.0)),
                 callee: *callee,
                 args: args.iter().map(value).collect(),
             },
@@ -356,7 +359,7 @@ impl Elab {
 fn value(v: &hir::Value) -> Value {
     match v {
         hir::Value::Const(c) => Value::Const(*c),
-        hir::Value::Temp(t) => Value::Reg(t.0),
+        hir::Value::Temp(t) => Value::Reg(RegId(t.0)),
         hir::Value::FConst(x) => Value::FConst(*x),
     }
 }

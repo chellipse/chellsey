@@ -9,14 +9,15 @@ pub use crate::types::{
     Signedness, Type, UbFlags,
 };
 
+/// An SSA register identity (`%{n}`) within one function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RegId(pub u32);
+
 /// An IR operand: an immediate, a defined SSA register, or a float immediate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Value {
     Const(i64),
-    /// The result of the instruction that defined register `%n`.
-    Reg(u32),
-    /// A floating immediate (unused until FP lands — ME-6).
-    #[allow(dead_code)]
+    Reg(RegId),
     FConst(f64),
 }
 
@@ -39,7 +40,7 @@ pub struct Inst {
 impl Inst {
     /// The SSA register this instruction defines, if any. Lets the backend size
     /// the frame without matching each kind.
-    pub fn dst(&self) -> Option<u32> {
+    pub fn dst(&self) -> Option<RegId> {
         match &self.kind {
             InstKind::IBin { dst, .. }
             | InstKind::ICmp { dst, .. }
@@ -57,7 +58,7 @@ impl Inst {
 pub enum InstKind {
     // `%dst = <op> <ty> lhs, rhs`
     IBin {
-        dst: u32,
+        dst: RegId,
         op: IBinOp,
         lhs: Value,
         rhs: Value,
@@ -67,7 +68,7 @@ pub enum InstKind {
     // `%dst = icmp <pred> <ty> lhs, rhs` — `ty` is the operand type; the
     // result is a 0/1 `int`.
     ICmp {
-        dst: u32,
+        dst: RegId,
         pred: IPred,
         lhs: Value,
         rhs: Value,
@@ -75,7 +76,7 @@ pub enum InstKind {
     },
     // `%dst = <kind> val` — a value conversion / canonical re-extension (ME-4).
     Convert {
-        dst: u32,
+        dst: RegId,
         kind: CastKind,
         val: Value,
     },
@@ -83,7 +84,7 @@ pub enum InstKind {
     // `ty` is the access width; `signed` chooses extension to a canonical
     // 64-bit result and is ignored for full-width loads.
     Load {
-        dst: u32,
+        dst: RegId,
         slot: SlotId,
         ty: Type,
         signed: bool,
@@ -97,13 +98,13 @@ pub enum InstKind {
     // `%dst = addr $slot` — the address of a stack slot: pointers into the
     // frame come from here (the backend's `lea`).
     SlotAddr {
-        dst: u32,
+        dst: RegId,
         slot: SlotId,
     },
     // `%dst = load [sext|zext] <ty> [addr]` — a pointer read, with the same
     // access-width and canonical-extension semantics as `Load`.
     LoadPtr {
-        dst: u32,
+        dst: RegId,
         addr: Value,
         ty: Type,
         signed: bool,
@@ -118,7 +119,7 @@ pub enum InstKind {
     // callee's name and signature live in `Program.decls[callee]`. A `void`
     // call defines no register.
     Call {
-        dst: Option<u32>,
+        dst: Option<RegId>,
         callee: FuncId,
         args: Vec<Value>,
     },
@@ -229,6 +230,12 @@ fn fmt_block(
     write!(f, "    {}", block.term)
 }
 
+impl fmt::Display for RegId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "%{}", self.0)
+    }
+}
+
 impl fmt::Display for BlockId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "bb{}", self.0)
@@ -245,7 +252,7 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Const(c) => write!(f, "{c}"),
-            Value::Reg(id) => write!(f, "%{id}"),
+            Value::Reg(id) => write!(f, "{id}"),
             Value::FConst(x) => write!(f, "{x}"),
         }
     }
@@ -258,12 +265,12 @@ fn fmt_inst(
 ) -> fmt::Result {
     match kind {
         InstKind::IBin { dst, op, lhs, rhs, ty, .. } => {
-            write!(f, "%{dst} = {op} {ty} {lhs}, {rhs}")
+            write!(f, "{dst} = {op} {ty} {lhs}, {rhs}")
         }
         InstKind::ICmp { dst, pred, lhs, rhs, ty } => {
-            write!(f, "%{dst} = icmp {pred} {ty} {lhs}, {rhs}")
+            write!(f, "{dst} = icmp {pred} {ty} {lhs}, {rhs}")
         }
-        InstKind::Convert { dst, kind, val } => write!(f, "%{dst} = {kind} {val}"),
+        InstKind::Convert { dst, kind, val } => write!(f, "{dst} = {kind} {val}"),
         InstKind::Load { dst, slot, ty, signed } => {
             let ext = if ty.size() == 8 {
                 ""
@@ -272,10 +279,10 @@ fn fmt_inst(
             } else {
                 "zext "
             };
-            write!(f, "%{dst} = load {ext}{ty} {slot}")
+            write!(f, "{dst} = load {ext}{ty} {slot}")
         }
         InstKind::Store { slot, val, ty } => write!(f, "store {ty} {val}, {slot}"),
-        InstKind::SlotAddr { dst, slot } => write!(f, "%{dst} = addr {slot}"),
+        InstKind::SlotAddr { dst, slot } => write!(f, "{dst} = addr {slot}"),
         InstKind::LoadPtr { dst, addr, ty, signed } => {
             let ext = if ty.size() == 8 {
                 ""
@@ -284,12 +291,12 @@ fn fmt_inst(
             } else {
                 "zext "
             };
-            write!(f, "%{dst} = load {ext}{ty} [{addr}]")
+            write!(f, "{dst} = load {ext}{ty} [{addr}]")
         }
         InstKind::StorePtr { addr, val, ty } => write!(f, "store {ty} {val}, [{addr}]"),
         InstKind::Call { dst, callee, args } => {
             if let Some(dst) = dst {
-                write!(f, "%{dst} = ")?;
+                write!(f, "{dst} = ")?;
             }
             match decls.get(*callee) {
                 Some(decl) => {

@@ -662,3 +662,305 @@ int main(void) {
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
 }
+
+#[test]
+fn sysv_adversarial_parity_r8_r9_bool_dirty_zero_and_libc() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "{}-abi-adv-{}-{nonce}",
+        env!("CARGO_PKG_NAME"),
+        std::process::id()
+    )));
+    fs::create_dir(&scratch.0).unwrap();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    fs::write(
+        &chellsey_src,
+        r#"
+// External GCC callees checking 16-byte stack alignment (movaps + _Alignas(16))
+// across every stack-arg parity: 0, 1, 2, 3, 4, 5, 6, and 16 stack args.
+long gcc_align6(long a0, long a1, long a2, long a3, long a4, long a5);
+long gcc_align7(long a0, long a1, long a2, long a3, long a4, long a5, long s0);
+long gcc_align8(long a0, long a1, long a2, long a3, long a4, long a5, long s0, long s1);
+long gcc_align9(long a0, long a1, long a2, long a3, long a4, long a5, long s0, long s1, long s2);
+long gcc_align10(long a0, long a1, long a2, long a3, long a4, long a5, long s0, long s1, long s2, long s3);
+long gcc_align11(long a0, long a1, long a2, long a3, long a4, long a5, long s0, long s1, long s2, long s3, long s4);
+long gcc_align12(long a0, long a1, long a2, long a3, long a4, long a5, long s0, long s1, long s2, long s3, long s4, long s5);
+long gcc_align22(
+    signed char a0, unsigned char a1, short a2, unsigned short a3, signed char a4, unsigned char a5,
+    _Bool s0, signed char s1, unsigned char s2, short s3, unsigned short s4, int s5,
+    unsigned int s6, long s7, _Bool s8, signed char s9, unsigned char s10, short s11,
+    unsigned short s12, int s13, unsigned int s14, long s15
+);
+
+// Dirty-upper-bits ZERO returns: low bits are 0, upper bits are 0xdeadbeef...
+signed char dirty_zero_sc(void);
+unsigned char dirty_zero_uc(void);
+short dirty_zero_ss(void);
+unsigned short dirty_zero_us(void);
+int dirty_zero_si(void);
+unsigned int dirty_zero_ui(void);
+
+// Narrow values in r8/r9 (byte & word registers r8b/r9b/r8w/r9w).
+int observe_r8_r9_bytes(long a0, long a1, long a2, long a3, signed char r8v, unsigned char r9v);
+int observe_r8_r9_words(long a0, long a1, long a2, long a3, short r8v, unsigned short r9v);
+
+// Real libc declarations.
+int abs(int x);
+long labs(long x);
+int tolower(int c);
+int toupper(int c);
+void *memset(void *s, int c, unsigned long n);
+int memcmp(void *a, void *b, unsigned long n);
+
+// Empty-frame callers for every stack-arg parity.
+long chellsey_empty6(void) { return gcc_align6(1, 2, 3, 4, 5, 6); }
+long chellsey_empty7(void) { return gcc_align7(1, 2, 3, 4, 5, 6, 7); }
+long chellsey_empty8(void) { return gcc_align8(1, 2, 3, 4, 5, 6, 7, 8); }
+long chellsey_empty9(void) { return gcc_align9(1, 2, 3, 4, 5, 6, 7, 8, 9); }
+long chellsey_empty10(void) { return gcc_align10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10); }
+long chellsey_empty11(void) { return gcc_align11(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11); }
+long chellsey_empty12(void) { return gcc_align12(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12); }
+
+// 1-byte local + 16-byte array callers across odd/even stack args and disp32 (+128).
+int chellsey_check_all(void) {
+    signed char c = -3;
+    char buf[32];
+    memset(buf, 0x33, 32);
+    char cmp[32];
+    memset(cmp, 0x33, 32);
+    if (memcmp(buf, cmp, 32) != 0) return 1;
+    if (abs(-77) != 77 || labs(-9000000000l) != 9000000000l) return 2;
+    if (tolower('M') != 'm' || toupper('q') != 'Q') return 3;
+
+    // Directly branch on dirty-upper-bits zero returns (without storing to a local).
+    if (dirty_zero_sc()) return 4;
+    if (dirty_zero_uc()) return 5;
+    if (dirty_zero_ss()) return 6;
+    if (dirty_zero_us()) return 7;
+    if (dirty_zero_si()) return 8;
+    if (dirty_zero_ui()) return 9;
+    if (!(!dirty_zero_sc() && !dirty_zero_ui())) return 10;
+
+    // Exercise r8b/r9b and r8w/r9w caller normalization and encodings.
+    if (observe_r8_r9_bytes(1, 2, 3, 4, c, (unsigned char)250) != 0) return 11;
+    if (observe_r8_r9_words(1, 2, 3, 4, (short)-1234, (unsigned short)61234) != 0) return 12;
+
+    long r22 = gcc_align22(
+        -5, 250, -1000, 60000, -7, 200,
+        (_Bool)0x100000000l, -9, 210, -2000, 55000, -70000,
+        3000000000u, -10000000000l, (_Bool)0l, -128, 255, -32768,
+        65535, -2000000000, 4000000000u, 9876543210l
+    );
+    long expected22 = -5l + 250l - 1000l + 60000l - 7l + 200l
+        + 1l - 9l + 210l - 2000l + 55000l - 70000l
+        + 3000000000l - 10000000000l + 0l - 128l + 255l - 32768l
+        + 65535l - 2000000000l + 4000000000l + 9876543210l;
+    if (r22 != expected22) return 13;
+
+    return 0;
+}
+
+// Callee receiving narrow types in r8/r9 and 16 stack slots with poisoned upper bits.
+long chellsey_recv_22(
+    signed char a0, unsigned char a1, short a2, unsigned short a3, signed char a4, unsigned char a5,
+    _Bool s0, signed char s1, unsigned char s2, short s3, unsigned short s4, int s5,
+    unsigned int s6, long s7, _Bool s8, signed char s9, unsigned char s10, short s11,
+    unsigned short s12, int s13, unsigned int s14, long s15
+) {
+    return (long)a0 + (long)a1 + (long)a2 + (long)a3 + (long)a4 + (long)a5
+         + (long)s0 + (long)s1 + (long)s2 + (long)s3 + (long)s4 + (long)s5
+         + (long)s6 + s7 + (long)s8 + (long)s9 + (long)s10 + (long)s11
+         + (long)s12 + (long)s13 + (long)s14 + s15;
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        &driver_src,
+        r#"
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "line %d: %s\n", __LINE__, #cond); return 1; \
+} } while (0)
+
+long chellsey_empty6(void);
+long chellsey_empty7(void);
+long chellsey_empty8(void);
+long chellsey_empty9(void);
+long chellsey_empty10(void);
+long chellsey_empty11(void);
+long chellsey_empty12(void);
+int chellsey_check_all(void);
+long chellsey_recv_22(
+    signed char, unsigned char, short, unsigned short, signed char, unsigned char,
+    bool, signed char, unsigned char, short, unsigned short, int,
+    unsigned int, long, bool, signed char, unsigned char, short,
+    unsigned short, int, unsigned int, long
+);
+
+static void assert_aligned_movaps(long tag) {
+    _Alignas(16) volatile unsigned char probe[16];
+    if (((uintptr_t)probe & 15) != 0) {
+        fprintf(stderr, "misaligned stack (%ld)\n", tag);
+        abort();
+    }
+    // Execute an actual aligned SSE store to the stack probe (faults with SIGSEGV if misaligned).
+    __asm__ volatile("pxor %%xmm0, %%xmm0\n\tmovaps %%xmm0, %0" : "=m"(probe) : : "xmm0");
+}
+
+long gcc_align6(long a0, long a1, long a2, long a3, long a4, long a5) {
+    assert_aligned_movaps(6);
+    return a0 + a1 + a2 + a3 + a4 + a5;
+}
+long gcc_align7(long a0, long a1, long a2, long a3, long a4, long a5, long s0) {
+    assert_aligned_movaps(7);
+    return a0 + a1 + a2 + a3 + a4 + a5 + s0;
+}
+long gcc_align8(long a0, long a1, long a2, long a3, long a4, long a5, long s0, long s1) {
+    assert_aligned_movaps(8);
+    return a0 + a1 + a2 + a3 + a4 + a5 + s0 + s1;
+}
+long gcc_align9(long a0, long a1, long a2, long a3, long a4, long a5, long s0, long s1, long s2) {
+    assert_aligned_movaps(9);
+    return a0 + a1 + a2 + a3 + a4 + a5 + s0 + s1 + s2;
+}
+long gcc_align10(long a0, long a1, long a2, long a3, long a4, long a5, long s0, long s1, long s2, long s3) {
+    assert_aligned_movaps(10);
+    return a0 + a1 + a2 + a3 + a4 + a5 + s0 + s1 + s2 + s3;
+}
+long gcc_align11(long a0, long a1, long a2, long a3, long a4, long a5, long s0, long s1, long s2, long s3, long s4) {
+    assert_aligned_movaps(11);
+    return a0 + a1 + a2 + a3 + a4 + a5 + s0 + s1 + s2 + s3 + s4;
+}
+long gcc_align12(long a0, long a1, long a2, long a3, long a4, long a5, long s0, long s1, long s2, long s3, long s4, long s5) {
+    assert_aligned_movaps(12);
+    return a0 + a1 + a2 + a3 + a4 + a5 + s0 + s1 + s2 + s3 + s4 + s5;
+}
+long gcc_align22(
+    signed char a0, unsigned char a1, short a2, unsigned short a3, signed char a4, unsigned char a5,
+    bool s0, signed char s1, unsigned char s2, short s3, unsigned short s4, int s5,
+    unsigned int s6, long s7, bool s8, signed char s9, unsigned char s10, short s11,
+    unsigned short s12, int s13, unsigned int s14, long s15
+) {
+    assert_aligned_movaps(22);
+    return (long)a0 + (long)a1 + (long)a2 + (long)a3 + (long)a4 + (long)a5
+         + (long)s0 + (long)s1 + (long)s2 + (long)s3 + (long)s4 + (long)s5
+         + (long)s6 + s7 + (long)s8 + (long)s9 + (long)s10 + (long)s11
+         + (long)s12 + (long)s13 + (long)s14 + s15;
+}
+
+__attribute__((used))
+int check_r8_r9_bytes(uint32_t r8v, uint32_t r9v) {
+    if (r8v != (uint32_t)(int32_t)-3) return 1;
+    if (r9v != 250u) return 2;
+    return 0;
+}
+
+__attribute__((used))
+int check_r8_r9_words(uint32_t r8v, uint32_t r9v) {
+    if (r8v != (uint32_t)(int32_t)-1234) return 1;
+    if (r9v != 61234u) return 2;
+    return 0;
+}
+
+__asm__(
+    ".globl dirty_zero_sc\n"
+    "dirty_zero_sc:\n"
+    "    movabsq $0xdeadbeefdeadbe00, %rax\n"
+    "    ret\n"
+    ".globl dirty_zero_uc\n"
+    "dirty_zero_uc:\n"
+    "    movabsq $0xdeadbeefdeadbe00, %rax\n"
+    "    ret\n"
+    ".globl dirty_zero_ss\n"
+    "dirty_zero_ss:\n"
+    "    movabsq $0xdeadbeefdead0000, %rax\n"
+    "    ret\n"
+    ".globl dirty_zero_us\n"
+    "dirty_zero_us:\n"
+    "    movabsq $0xdeadbeefdead0000, %rax\n"
+    "    ret\n"
+    ".globl dirty_zero_si\n"
+    "dirty_zero_si:\n"
+    "    movabsq $0xdeadbeef00000000, %rax\n"
+    "    ret\n"
+    ".globl dirty_zero_ui\n"
+    "dirty_zero_ui:\n"
+    "    movabsq $0xdeadbeef00000000, %rax\n"
+    "    ret\n"
+    ".globl observe_r8_r9_bytes\n"
+    "observe_r8_r9_bytes:\n"
+    "    movl %r8d, %edi\n"
+    "    movl %r9d, %esi\n"
+    "    jmp check_r8_r9_bytes\n"
+    ".globl observe_r8_r9_words\n"
+    "observe_r8_r9_words:\n"
+    "    movl %r8d, %edi\n"
+    "    movl %r9d, %esi\n"
+    "    jmp check_r8_r9_words\n"
+);
+
+int main(void) {
+    CHECK(chellsey_empty6() == 21);
+    CHECK(chellsey_empty7() == 28);
+    CHECK(chellsey_empty8() == 36);
+    CHECK(chellsey_empty9() == 45);
+    CHECK(chellsey_empty10() == 55);
+    CHECK(chellsey_empty11() == 66);
+    CHECK(chellsey_empty12() == 78);
+    CHECK(chellsey_check_all() == 0);
+
+    long expected22 = -5l + 250l - 1000l + 60000l - 7l + 200l
+        + 1l - 9l + 210l - 2000l + 55000l - 70000l
+        + 3000000000l - 10000000000l + 0l - 128l + 255l - 32768l
+        + 65535l - 2000000000l + 4000000000l + 9876543210l;
+    CHECK(chellsey_recv_22(
+        -5, 250, -1000, 60000, -7, 200,
+        true, -9, 210, -2000, 55000, -70000,
+        3000000000u, -10000000000l, false, -128, 255, -32768,
+        65535, -2000000000, 4000000000u, 9876543210l
+    ) == expected22);
+
+    puts("abi adversarial OK");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=c23", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(input)
+            .arg("-o")
+            .arg(output));
+    }
+
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}
