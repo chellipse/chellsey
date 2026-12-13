@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use object::write::{Object, Relocation, StandardSection, Symbol, SymbolId, SymbolSection};
 use object::{
     Architecture, BinaryFormat, Endianness, RelocationEncoding, RelocationFlags, RelocationKind,
-    SymbolFlags, SymbolKind, SymbolScope,
+    SectionKind, SymbolFlags, SymbolKind, SymbolScope,
 };
 
 use super::machine::{EncodedProgram, RelocKind};
@@ -14,19 +14,31 @@ use super::machine::{EncodedProgram, RelocKind};
 pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
     let mut obj = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
     let text = obj.section_id(StandardSection::Text);
+    // Mark the object as not requiring an executable stack (empty SHT_PROGBITS
+    // section with zero flags, matching `.section .note.GNU-stack,"",@progbits`).
+    obj.add_section(
+        Vec::new(),
+        b".note.GNU-stack".to_vec(),
+        SectionKind::Metadata,
+    );
 
     // Place every function in `.text` first so intra-TU call relocations find
     // their target symbol in the second pass.
     let mut sym_of: HashMap<&str, SymbolId> = HashMap::new();
     let mut bases: Vec<u64> = Vec::with_capacity(encoded.funcs.len());
     for func in &encoded.funcs {
+        if sym_of.contains_key(func.name.as_str()) {
+            anyhow::bail!("duplicate defined symbol `{}`", func.name);
+        }
         let base = obj.append_section_data(text, &func.bytes, 16);
         let sym = obj.add_symbol(Symbol {
             name: func.name.as_bytes().to_vec(),
             value: base,
             size: func.bytes.len() as u64,
             kind: SymbolKind::Text,
-            scope: SymbolScope::Linkage,
+            // External-linkage C functions must be GLOBAL DEFAULT (`Dynamic`),
+            // not `Linkage` which `object` writes as STV_HIDDEN.
+            scope: SymbolScope::Dynamic,
             weak: false,
             section: SymbolSection::Section(text),
             flags: SymbolFlags::None,
