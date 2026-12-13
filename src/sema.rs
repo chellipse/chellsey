@@ -4,8 +4,8 @@ use anyhow::anyhow;
 
 use crate::ast::{
     self, ArrayDim, BinOp, CType, Derived, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncTy,
-    InitDeclarator, IntTy, Layout, MAX_OBJECT_SIZE, PTRDIFF, ParsedType, Quals, SIZE_T, Stmt,
-    StmtKind, StorageClass, TranslationUnit, UnOp,
+    InitDeclarator, IntTy, Layout, MAX_OBJECT_SIZE, ParsedType, Quals, SIZE_T, Stmt, StmtKind,
+    StorageClass, TranslationUnit, UnOp,
 };
 use crate::checked::{
     self, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy,
@@ -64,11 +64,13 @@ struct OrdinaryScopes {
     scopes: Vec<HashMap<String, ScopeEntry>>,
 }
 
-impl OrdinaryScopes {
-    fn new() -> Self {
+impl Default for OrdinaryScopes {
+    fn default() -> Self {
         Self { scopes: vec![HashMap::new()] }
     }
+}
 
+impl OrdinaryScopes {
     fn push(&mut self) {
         self.scopes.push(HashMap::new());
     }
@@ -309,353 +311,6 @@ fn exact_int(r: i128, ty: IntTy, span: &Span) -> ConstVal {
 
 // ----- expression output sink: emit checked IR or fold/type without IR -----
 
-// Abstracts checked-node construction so runtime expressions (`Emit`) and
-// non-lowered expressions (`DryRun`: array bounds, `case` labels) share one
-// C type-checking implementation without emitting throwaway IR or allowing
-// prototype-only parameters into `checked::Place`.
-trait ExprSink {
-    type Place;
-    type Val;
-    type Void;
-
-    fn val_ty(val: &Self::Val) -> ScalarTy;
-    fn val_span(val: &Self::Val) -> &Span;
-    fn with_span(val: Self::Val, span: Span) -> Self::Val;
-
-    fn place_local(obj: ObjId) -> Self::Place;
-    fn place_proto_param() -> Self::Place;
-    fn place_deref(ptr: Self::Val) -> Self::Place;
-    fn discard_void_deref(place: Self::Place, span: Span) -> Self::Void;
-
-    fn int_lit(value: i64, ty: IntTy, span: Span) -> Self::Val;
-    fn load(place: Self::Place, ty: ScalarTy, span: Span) -> Self::Val;
-    fn addr_of(place: Self::Place, span: Span) -> Self::Val;
-    fn array_decay(place: Self::Place, span: Span) -> Self::Val;
-    fn convert(expr: Self::Val, to: ScalarTy, span: Span) -> Self::Val;
-    fn int_un(op: IntUnOp, expr: Self::Val, span: Span) -> Self::Val;
-    fn log_not(expr: Self::Val, span: Span) -> Self::Val;
-    fn int_bin(op: IBinOp, lhs: Self::Val, rhs: Self::Val, span: Span) -> Self::Val;
-    fn cmp(pred: IPred, lhs: Self::Val, rhs: Self::Val, span: Span) -> Self::Val;
-    fn logic(op: LogicOp, lhs: Self::Val, rhs: Self::Val, span: Span) -> Self::Val;
-    fn ptr_step(
-        ptr: Self::Val,
-        index: Self::Val,
-        dir: PtrStepDir,
-        elem_size: i64,
-        index_first: bool,
-        span: Span,
-    ) -> Self::Val;
-    fn ptr_diff(lhs: Self::Val, rhs: Self::Val, elem_size: i64, span: Span) -> Self::Val;
-    fn assign(lhs: Self::Place, rhs: Self::Val, span: Span) -> Self::Val;
-    fn int_update(
-        lhs: Self::Place,
-        place_ty: IntTy,
-        op: IBinOp,
-        comp_ty: IntTy,
-        rhs: Self::Val,
-        yield_val: UpdateYield,
-        span: Span,
-    ) -> Self::Val;
-    fn ptr_update(
-        lhs: Self::Place,
-        dir: PtrStepDir,
-        elem_size: i64,
-        index: Self::Val,
-        yield_val: UpdateYield,
-        span: Span,
-    ) -> Self::Val;
-    fn comma(lhs: Self::Void, rhs: Self::Val, span: Span) -> Self::Val;
-    fn cond(cond: Self::Val, then: Self::Val, els: Self::Val, span: Span) -> Self::Val;
-    fn call_val(callee: FuncId, args: Vec<Self::Val>, ret: ScalarTy, span: Span) -> Self::Val;
-
-    fn void_discard(val: Self::Val, span: Span) -> Self::Void;
-    fn void_cast(inner: Self::Void, span: Span) -> Self::Void;
-    fn void_call(callee: FuncId, args: Vec<Self::Val>, span: Span) -> Self::Void;
-    fn void_comma(lhs: Self::Void, rhs: Self::Void, span: Span) -> Self::Void;
-    fn void_cond(cond: Self::Val, then: Self::Void, els: Self::Void, span: Span) -> Self::Void;
-}
-
-struct Emit;
-
-impl ExprSink for Emit {
-    type Place = Place;
-    type Val = ValExpr;
-    type Void = VoidExpr;
-
-    fn val_ty(val: &ValExpr) -> ScalarTy {
-        val.ty()
-    }
-
-    fn val_span(val: &ValExpr) -> &Span {
-        val.span()
-    }
-
-    fn with_span(val: ValExpr, span: Span) -> ValExpr {
-        val.with_span(span)
-    }
-
-    fn place_local(obj: ObjId) -> Place {
-        Place::local(obj)
-    }
-
-    fn place_proto_param() -> Place {
-        unreachable!("prototype parameters are out of scope in function bodies")
-    }
-
-    fn place_deref(ptr: ValExpr) -> Place {
-        Place::deref(ptr)
-    }
-
-    fn discard_void_deref(place: Place, span: Span) -> VoidExpr {
-        VoidExpr::discard(place.into_deref_ptr(), span)
-    }
-
-    fn int_lit(value: i64, ty: IntTy, span: Span) -> ValExpr {
-        ValExpr::int_lit(value, ty, span)
-    }
-
-    fn load(place: Place, ty: ScalarTy, span: Span) -> ValExpr {
-        ValExpr::load(place, ty, span)
-    }
-
-    fn addr_of(place: Place, span: Span) -> ValExpr {
-        ValExpr::addr_of(place, span)
-    }
-
-    fn array_decay(place: Place, span: Span) -> ValExpr {
-        ValExpr::array_decay(place, span)
-    }
-
-    fn convert(expr: ValExpr, to: ScalarTy, span: Span) -> ValExpr {
-        ValExpr::convert(expr, to, span)
-    }
-
-    fn int_un(op: IntUnOp, expr: ValExpr, span: Span) -> ValExpr {
-        ValExpr::int_un(op, expr, span)
-    }
-
-    fn log_not(expr: ValExpr, span: Span) -> ValExpr {
-        ValExpr::log_not(expr, span)
-    }
-
-    fn int_bin(op: IBinOp, lhs: ValExpr, rhs: ValExpr, span: Span) -> ValExpr {
-        ValExpr::int_bin(op, lhs, rhs, span)
-    }
-
-    fn cmp(pred: IPred, lhs: ValExpr, rhs: ValExpr, span: Span) -> ValExpr {
-        ValExpr::cmp(pred, lhs, rhs, span)
-    }
-
-    fn logic(op: LogicOp, lhs: ValExpr, rhs: ValExpr, span: Span) -> ValExpr {
-        ValExpr::logic(op, lhs, rhs, span)
-    }
-
-    fn ptr_step(
-        ptr: ValExpr,
-        index: ValExpr,
-        dir: PtrStepDir,
-        elem_size: i64,
-        index_first: bool,
-        span: Span,
-    ) -> ValExpr {
-        ValExpr::ptr_step(ptr, index, dir, elem_size, index_first, span)
-    }
-
-    fn ptr_diff(lhs: ValExpr, rhs: ValExpr, elem_size: i64, span: Span) -> ValExpr {
-        ValExpr::ptr_diff(lhs, rhs, elem_size, span)
-    }
-
-    fn assign(lhs: Place, rhs: ValExpr, span: Span) -> ValExpr {
-        ValExpr::assign(lhs, rhs, span)
-    }
-
-    fn int_update(
-        lhs: Place,
-        place_ty: IntTy,
-        op: IBinOp,
-        comp_ty: IntTy,
-        rhs: ValExpr,
-        yield_val: UpdateYield,
-        span: Span,
-    ) -> ValExpr {
-        ValExpr::int_update(lhs, place_ty, op, comp_ty, rhs, yield_val, span)
-    }
-
-    fn ptr_update(
-        lhs: Place,
-        dir: PtrStepDir,
-        elem_size: i64,
-        index: ValExpr,
-        yield_val: UpdateYield,
-        span: Span,
-    ) -> ValExpr {
-        ValExpr::ptr_update(lhs, dir, elem_size, index, yield_val, span)
-    }
-
-    fn comma(lhs: VoidExpr, rhs: ValExpr, span: Span) -> ValExpr {
-        ValExpr::comma(lhs, rhs, span)
-    }
-
-    fn cond(cond: ValExpr, then: ValExpr, els: ValExpr, span: Span) -> ValExpr {
-        ValExpr::cond(cond, then, els, span)
-    }
-
-    fn call_val(callee: FuncId, args: Vec<ValExpr>, ret: ScalarTy, span: Span) -> ValExpr {
-        ValExpr::call(callee, args, ret, span)
-    }
-
-    fn void_discard(val: ValExpr, span: Span) -> VoidExpr {
-        VoidExpr::discard(val, span)
-    }
-
-    fn void_cast(inner: VoidExpr, span: Span) -> VoidExpr {
-        VoidExpr::cast(inner, span)
-    }
-
-    fn void_call(callee: FuncId, args: Vec<ValExpr>, span: Span) -> VoidExpr {
-        VoidExpr::call(callee, args, span)
-    }
-
-    fn void_comma(lhs: VoidExpr, rhs: VoidExpr, span: Span) -> VoidExpr {
-        VoidExpr::comma(lhs, rhs, span)
-    }
-
-    fn void_cond(cond: ValExpr, then: VoidExpr, els: VoidExpr, span: Span) -> VoidExpr {
-        VoidExpr::cond(cond, then, els, span)
-    }
-}
-
-struct DryVal {
-    ty: ScalarTy,
-    span: Span,
-}
-
-struct DryRun;
-
-impl ExprSink for DryRun {
-    type Place = ();
-    type Val = DryVal;
-    type Void = ();
-
-    fn val_ty(val: &DryVal) -> ScalarTy {
-        val.ty
-    }
-
-    fn val_span(val: &DryVal) -> &Span {
-        &val.span
-    }
-
-    fn with_span(mut val: DryVal, span: Span) -> DryVal {
-        val.span = span;
-        val
-    }
-
-    fn place_local(_obj: ObjId) {}
-    fn place_proto_param() {}
-    fn place_deref(_ptr: DryVal) {}
-    fn discard_void_deref(_place: (), _span: Span) {}
-
-    fn int_lit(_value: i64, ty: IntTy, span: Span) -> DryVal {
-        DryVal { ty: ScalarTy::Int(ty), span }
-    }
-
-    fn load(_place: (), ty: ScalarTy, span: Span) -> DryVal {
-        DryVal { ty, span }
-    }
-
-    fn addr_of(_place: (), span: Span) -> DryVal {
-        DryVal { ty: ScalarTy::Ptr, span }
-    }
-
-    fn array_decay(_place: (), span: Span) -> DryVal {
-        DryVal { ty: ScalarTy::Ptr, span }
-    }
-
-    fn convert(_expr: DryVal, to: ScalarTy, span: Span) -> DryVal {
-        DryVal { ty: to, span }
-    }
-
-    fn int_un(_op: IntUnOp, expr: DryVal, span: Span) -> DryVal {
-        DryVal { ty: expr.ty, span }
-    }
-
-    fn log_not(_expr: DryVal, span: Span) -> DryVal {
-        DryVal { ty: ScalarTy::Int(IntTy::Int), span }
-    }
-
-    fn int_bin(_op: IBinOp, lhs: DryVal, _rhs: DryVal, span: Span) -> DryVal {
-        DryVal { ty: lhs.ty, span }
-    }
-
-    fn cmp(_pred: IPred, _lhs: DryVal, _rhs: DryVal, span: Span) -> DryVal {
-        DryVal { ty: ScalarTy::Int(IntTy::Int), span }
-    }
-
-    fn logic(_op: LogicOp, _lhs: DryVal, _rhs: DryVal, span: Span) -> DryVal {
-        DryVal { ty: ScalarTy::Int(IntTy::Int), span }
-    }
-
-    fn ptr_step(
-        _ptr: DryVal,
-        _index: DryVal,
-        _dir: PtrStepDir,
-        _elem_size: i64,
-        _index_first: bool,
-        span: Span,
-    ) -> DryVal {
-        DryVal { ty: ScalarTy::Ptr, span }
-    }
-
-    fn ptr_diff(_lhs: DryVal, _rhs: DryVal, _elem_size: i64, span: Span) -> DryVal {
-        DryVal { ty: ScalarTy::Int(PTRDIFF), span }
-    }
-
-    fn assign(_lhs: (), rhs: DryVal, span: Span) -> DryVal {
-        DryVal { ty: rhs.ty, span }
-    }
-
-    fn int_update(
-        _lhs: (),
-        place_ty: IntTy,
-        _op: IBinOp,
-        _comp_ty: IntTy,
-        _rhs: DryVal,
-        _yield_val: UpdateYield,
-        span: Span,
-    ) -> DryVal {
-        DryVal { ty: ScalarTy::Int(place_ty), span }
-    }
-
-    fn ptr_update(
-        _lhs: (),
-        _dir: PtrStepDir,
-        _elem_size: i64,
-        _index: DryVal,
-        _yield_val: UpdateYield,
-        span: Span,
-    ) -> DryVal {
-        DryVal { ty: ScalarTy::Ptr, span }
-    }
-
-    fn comma(_lhs: (), rhs: DryVal, span: Span) -> DryVal {
-        DryVal { ty: rhs.ty, span }
-    }
-
-    fn cond(_cond: DryVal, then: DryVal, _els: DryVal, span: Span) -> DryVal {
-        DryVal { ty: then.ty, span }
-    }
-
-    fn call_val(_callee: FuncId, _args: Vec<DryVal>, ret: ScalarTy, span: Span) -> DryVal {
-        DryVal { ty: ret, span }
-    }
-
-    fn void_discard(_val: DryVal, _span: Span) {}
-    fn void_cast(_inner: (), _span: Span) {}
-    fn void_call(_callee: FuncId, _args: Vec<DryVal>, _span: Span) {}
-    fn void_comma(_lhs: (), _rhs: (), _span: Span) {}
-    fn void_cond(_cond: DryVal, _then: (), _els: (), _span: Span) {}
-}
-
 // ----- sema working values: each type fact stored once ---------------------
 
 // Extra C-level pointer metadata not carried by `ScalarTy::Ptr`: the pointee
@@ -676,9 +331,9 @@ enum ValTy<'a> {
 }
 
 // A checked scalar value paired only with pointer-pointee metadata (present iff
-// `S::val_ty(&val) == ScalarTy::Ptr`); integer types live solely in `val`.
-struct CheckedVal<S: ExprSink> {
-    val: S::Val,
+// `ValExpr::ty(&val) == ScalarTy::Ptr`); integer types live solely in `val`.
+struct CheckedVal {
+    val: ValExpr,
     ptr: Option<PtrMeta>,
     // top-level qualifiers of this value's type (a cast may produce them;
     // lvalue conversion drops them, so ordinary loads have none)
@@ -686,14 +341,14 @@ struct CheckedVal<S: ExprSink> {
     const_val: ConstVal,
 }
 
-impl<S: ExprSink> CheckedVal<S> {
-    fn int(val: S::Val, const_val: ConstVal) -> Self {
-        debug_assert!(S::val_ty(&val).int().is_some());
+impl CheckedVal {
+    fn int(val: ValExpr, const_val: ConstVal) -> Self {
+        debug_assert!(ValExpr::ty(&val).int().is_some());
         Self { val, ptr: None, quals: Quals::NONE, const_val }
     }
 
-    fn ptr(val: S::Val, pointee: CType, is_void_ptr_npc: bool) -> Self {
-        debug_assert_eq!(S::val_ty(&val), ScalarTy::Ptr);
+    fn ptr(val: ValExpr, pointee: CType, is_void_ptr_npc: bool) -> Self {
+        debug_assert_eq!(ValExpr::ty(&val), ScalarTy::Ptr);
         debug_assert!(!is_void_ptr_npc || pointee == CType::Void);
         Self {
             val,
@@ -706,8 +361,8 @@ impl<S: ExprSink> CheckedVal<S> {
     // The `nullptr` constant: a known zero, so `!nullptr` folds as an integer
     // constant expression (6.6) while `nullptr` itself stays pointer-typed and
     // fails every integer-typed ICE context on its type.
-    fn nullptr(val: S::Val) -> Self {
-        debug_assert_eq!(S::val_ty(&val), ScalarTy::Ptr);
+    fn nullptr(val: ValExpr) -> Self {
+        debug_assert_eq!(ValExpr::ty(&val), ScalarTy::Ptr);
         Self {
             val,
             ptr: Some(PtrMeta { pointee: CType::Void, is_void_ptr_npc: false, is_nullptr: true }),
@@ -716,7 +371,7 @@ impl<S: ExprSink> CheckedVal<S> {
         }
     }
 
-    fn from_scalar(val: S::Val, ty: CType, const_val: ConstVal) -> Self {
+    fn from_scalar(val: ValExpr, ty: CType, const_val: ConstVal) -> Self {
         let quals = ty.quals();
         match ty.without_top_quals() {
             CType::Int(_) => Self { val, ptr: None, quals, const_val },
@@ -738,11 +393,11 @@ impl<S: ExprSink> CheckedVal<S> {
     }
 
     fn scalar_ty(&self) -> ScalarTy {
-        S::val_ty(&self.val)
+        ValExpr::ty(&self.val)
     }
 
     fn span(&self) -> &Span {
-        S::val_span(&self.val)
+        ValExpr::span(&self.val)
     }
 
     fn val_ty(&self) -> ValTy<'_> {
@@ -779,7 +434,7 @@ impl<S: ExprSink> CheckedVal<S> {
             || (self.scalar_ty().int().is_some() && self.const_val.is_zero())
     }
 
-    fn into_ptr(self) -> std::result::Result<(S::Val, CType), CType> {
+    fn into_ptr(self) -> std::result::Result<(ValExpr, CType), CType> {
         match self.ptr {
             Some(p) => Ok((self.val, p.pointee)),
             None => Err(self.to_ctype()),
@@ -824,8 +479,8 @@ impl PlaceTy {
     }
 }
 
-struct CheckedPlace<S: ExprSink> {
-    place: S::Place,
+struct CheckedPlace {
+    place: Place,
     ty: PlaceTy,
     span: Span,
     // the named object this place designates was declared `register`
@@ -834,14 +489,14 @@ struct CheckedPlace<S: ExprSink> {
     register: bool,
 }
 
-struct CheckedVoid<S: ExprSink> {
-    expr: S::Void,
+struct CheckedVoid {
+    expr: VoidExpr,
     const_void: ConstVoid,
 }
 
-enum CheckedOptVal<S: ExprSink> {
-    Val(CheckedVal<S>),
-    Void(CheckedVoid<S>),
+enum CheckedOptVal {
+    Val(CheckedVal),
+    Void(CheckedVoid),
 }
 
 enum ExtItem {
@@ -859,8 +514,10 @@ struct ProtoParam {
     ty: ScalarTy,
 }
 
+#[derive(Default)]
 pub struct Sema {
     info: ProgramInfo,
+    unevaluated: bool,
     scopes: OrdinaryScopes,
     // External-linkage function entities across the translation unit
     // (N3220 6.2.2p5, 6.2.7p2): every declaration of a name denotes one
@@ -885,25 +542,6 @@ pub struct Sema {
     // are recorded here when promoted to objects (6.9.2p6).
     register_objs: HashSet<ObjId>,
     register_decls: HashSet<DeclId>,
-}
-
-impl Default for Sema {
-    fn default() -> Self {
-        Self {
-            info: ProgramInfo::default(),
-            scopes: OrdinaryScopes::new(),
-            extern_funcs: HashMap::new(),
-            cf: Vec::new(),
-            next_loop: 0,
-            next_switch: 0,
-            labels: HashMap::new(),
-            qual_objs: HashMap::new(),
-            qual_decls: HashMap::new(),
-            qual_funcs: HashMap::new(),
-            register_objs: HashSet::new(),
-            register_decls: HashSet::new(),
-        }
-    }
 }
 
 impl Sema {
@@ -1272,14 +910,14 @@ impl Sema {
     }
 
     // `_Static_assert` (N3220 6.7.12): the expression must be an integer
-    // constant expression, folded by a dry run as in `array_size`/`case`.
+    // constant expression, folded as in `array_size`/`case`.
     fn check_static_assert(
         &mut self,
         expr: Expr,
         message: Option<String>,
         span: &Span,
     ) -> Result<()> {
-        let checked = self.check_val::<DryRun>(expr)?;
+        let checked = self.check_unevaluated_val(expr)?;
         if checked.scalar_ty().int().is_none() {
             return Err(span.clone().into_error(anyhow!(
                 "expression in static assertion has non-integer type `{}`",
@@ -1306,7 +944,7 @@ impl Sema {
         let Some(size) = size else {
             return Ok(None);
         };
-        let checked = self.check_val::<DryRun>(size)?;
+        let checked = self.check_unevaluated_val(size)?;
         let span = checked.span().clone();
         let err = |msg: &str| span.clone().into_error(anyhow!("{msg}"));
         let Some(ity) = checked.scalar_ty().int() else {
@@ -1424,7 +1062,7 @@ impl Sema {
             ObjectTy::Scalar(scalar) => {
                 let init = match item.init {
                     Some(init) => {
-                        let v = self.check_val::<Emit>(init)?;
+                        let v = self.check_val(init)?;
                         // initialization converts as assignment does (6.7.10p12)
                         Some(convert_assign(&qual_ty, v)?.val)
                     }
@@ -1453,7 +1091,7 @@ impl Sema {
                 // The label converts to the promoted controlling type, the
                 // type it dispatches in (6.8.4.2p5), and must be an integer
                 // constant expression (p3).
-                let checked = self.check_val::<DryRun>(value)?;
+                let checked = self.check_unevaluated_val(value)?;
                 let span = checked.span().clone();
                 if checked.scalar_ty().int().is_none() {
                     return Err(span
@@ -1520,12 +1158,9 @@ impl Sema {
                     Ok(checked::Stmt::decls(locals, span))
                 }
             }
-            StmtKind::Expr(expr) => Ok(checked::Stmt::expr(
-                self.check_void::<Emit>(expr)?.expr,
-                span,
-            )),
+            StmtKind::Expr(expr) => Ok(checked::Stmt::expr(self.check_void(expr)?.expr, span)),
             StmtKind::If { cond, then, els } => {
-                let cond = self.check_val::<Emit>(cond)?.val;
+                let cond = self.check_val(cond)?.val;
                 let then = self.check_stmt(*then, func, ret)?;
                 let els = match els {
                     Some(e) => Some(self.check_stmt(*e, func, ret)?),
@@ -1535,7 +1170,7 @@ impl Sema {
             }
             StmtKind::While { cond, body } => {
                 let id = self.next_loop_id();
-                let cond = self.check_val::<Emit>(cond)?.val;
+                let cond = self.check_val(cond)?.val;
                 let body = self.check_loop_body(id, *body, func, ret)?;
                 Ok(checked::Stmt::while_(id, cond, body, span))
             }
@@ -1544,7 +1179,7 @@ impl Sema {
                 // Body first (it always runs once), then the controlling
                 // expression, which lives in the enclosing scope.
                 let body = self.check_loop_body(id, *body, func, ret)?;
-                let cond = self.check_val::<Emit>(cond)?.val;
+                let cond = self.check_val(cond)?.val;
                 Ok(checked::Stmt::do_while(id, body, cond, span))
             }
             StmtKind::For { init, cond, step, body } => {
@@ -1633,9 +1268,7 @@ impl Sema {
                             Some(ForInit::Decls(locals))
                         }
                     }
-                    StmtKind::Expr(expr) => {
-                        Some(ForInit::Expr(this.check_void::<Emit>(expr)?.expr))
-                    }
+                    StmtKind::Expr(expr) => Some(ForInit::Expr(this.check_void(expr)?.expr)),
                     _ => unreachable!(
                         "parser builds only decl, expr, or static_assert for `for` init"
                     ),
@@ -1643,11 +1276,11 @@ impl Sema {
                 None => None,
             };
             let cond = match cond {
-                Some(c) => Some(this.check_val::<Emit>(c)?.val),
+                Some(c) => Some(this.check_val(c)?.val),
                 None => None,
             };
             let step = match step {
-                Some(s) => Some(this.check_void::<Emit>(s)?.expr),
+                Some(s) => Some(this.check_void(s)?.expr),
                 None => None,
             };
             let body = this.check_loop_body(id, body, func, ret)?;
@@ -1665,7 +1298,7 @@ impl Sema {
     ) -> Result<checked::Stmt> {
         // The controlling expression must have integer type (6.8.4.2p1);
         // `case`/`default` inside register against this switch.
-        let checked = self.check_val::<Emit>(disc)?;
+        let checked = self.check_val(disc)?;
         let Some(ity) = checked.scalar_ty().int() else {
             return Err(checked
                 .span()
@@ -1697,7 +1330,7 @@ impl Sema {
             (Some(expr), None) => {
                 // ISO C forbids it outright (6.8.6.4p1); GNU C accepts a `void` operand
                 let expr_span = expr.span.clone();
-                let msg = match self.check_maybe_void::<Emit>(expr)? {
+                let msg = match self.check_maybe_void(expr)? {
                     CheckedOptVal::Void(_) => {
                         "`return` of a `void` expression is not yet supported (TBD)"
                     }
@@ -1706,7 +1339,7 @@ impl Sema {
                 Err(expr_span.into_error(anyhow!("{msg}")))
             }
             (Some(expr), Some(ret)) => {
-                let checked = self.check_val::<Emit>(expr)?;
+                let checked = self.check_val(expr)?;
                 // converts to the return type as if by assignment (6.8.6.4p3)
                 Ok(checked::Stmt::ret(
                     Some(convert_assign(ret, checked)?.val),
@@ -1723,9 +1356,16 @@ impl Sema {
     // ----- expressions & value categories ----------------------------------
 
     /// Check an expression whose scalar value is used (N3220 6.3.2.2).
-    fn check_val<S: ExprSink>(&mut self, expr: Expr) -> Result<CheckedVal<S>> {
+    fn check_unevaluated_val(&mut self, expr: Expr) -> Result<CheckedVal> {
+        let previous = std::mem::replace(&mut self.unevaluated, true);
+        let result = self.check_val(expr);
+        self.unevaluated = previous;
+        result
+    }
+
+    fn check_val(&mut self, expr: Expr) -> Result<CheckedVal> {
         let span = expr.span.clone();
-        match self.check_maybe_void::<S>(expr)? {
+        match self.check_maybe_void(expr)? {
             CheckedOptVal::Val(v) => Ok(v),
             CheckedOptVal::Void(_) => {
                 Err(span.into_error(anyhow!("void value not ignored as it ought to be")))
@@ -1734,8 +1374,8 @@ impl Sema {
     }
 
     /// Check an expression evaluated strictly for its side effects (N3220 6.3.2.2).
-    fn check_void<S: ExprSink>(&mut self, expr: Expr) -> Result<CheckedVoid<S>> {
-        match self.check_maybe_void::<S>(expr)? {
+    fn check_void(&mut self, expr: Expr) -> Result<CheckedVoid> {
+        match self.check_maybe_void(expr)? {
             CheckedOptVal::Void(v) => Ok(v),
             CheckedOptVal::Val(v) => {
                 let const_void = if v.const_val.is_ice_syntax() {
@@ -1744,7 +1384,7 @@ impl Sema {
                     ConstVoid::NotIce
                 };
                 let span = v.span().clone();
-                Ok(CheckedVoid { expr: S::void_discard(v.val, span), const_void })
+                Ok(CheckedVoid { expr: VoidExpr::discard(v.val, span), const_void })
             }
         }
     }
@@ -1753,27 +1393,27 @@ impl Sema {
     /// operand of `&`, `=`, `op=`, or `++`/`--`. Does not perform lvalue
     /// conversion or array decay. Function designators are not lvalues
     /// (6.3.2.1p1), though `&` accepts them (6.5.4.2p1).
-    fn check_place<S: ExprSink>(
+    fn check_place(
         &mut self,
         expr: Expr,
         non_lvalue_msg: &str,
         outer_span: &Span,
         allow_func: bool,
-    ) -> Result<CheckedPlace<S>> {
+    ) -> Result<CheckedPlace> {
         let span = expr.span;
         match expr.kind {
             ExprKind::Ident { name } => match self.scopes.lookup(&name) {
                 Some(ScopeEntry::Func { .. }) if !allow_func => {
                     Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}")))
                 }
-                _ => self.check_ident::<S>(&name, span),
+                _ => self.check_ident(&name, span),
             },
-            ExprKind::Deref { expr: inner } => self.check_deref::<S>(*inner, span),
+            ExprKind::Deref { expr: inner } => self.check_deref(*inner, span),
             _ => Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}"))),
         }
     }
 
-    fn check_ident<S: ExprSink>(&self, ident: &str, span: Span) -> Result<CheckedPlace<S>> {
+    fn check_ident(&self, ident: &str, span: Span) -> Result<CheckedPlace> {
         let Some(entry) = self.scopes.lookup(ident) else {
             return Err(span.into_error(anyhow!("use of undeclared identifier `{ident}`")));
         };
@@ -1784,12 +1424,21 @@ impl Sema {
             ScopeEntry::Obj(obj_id) => {
                 let ty = PlaceTy::from_object(&self.qual_objs[&obj_id]);
                 let register = self.register_objs.contains(&obj_id);
-                Ok(CheckedPlace { place: S::place_local(obj_id), ty, span, register })
+                Ok(CheckedPlace { place: Place::local(obj_id), ty, span, register })
             }
             ScopeEntry::ProtoParam(decl_id) => {
+                assert!(
+                    self.unevaluated,
+                    "prototype parameters are out of scope in function bodies"
+                );
                 let register = self.register_decls.contains(&decl_id);
                 Ok(CheckedPlace {
-                    place: S::place_proto_param(),
+                    // This placeholder is confined to discarded expressions.
+                    place: Place::deref(ValExpr::convert(
+                        ValExpr::int_lit(0, IntTy::Int, span.clone()),
+                        ScalarTy::Ptr,
+                        span.clone(),
+                    )),
                     ty: PlaceTy::Scalar(self.qual_decls[&decl_id].clone()),
                     span,
                     register,
@@ -1798,9 +1447,9 @@ impl Sema {
         }
     }
 
-    fn check_deref<S: ExprSink>(&mut self, inner: Expr, span: Span) -> Result<CheckedPlace<S>> {
+    fn check_deref(&mut self, inner: Expr, span: Span) -> Result<CheckedPlace> {
         // `*a` on an array is `*&a[0]`: the operand has decayed
-        let ptr = self.check_val::<S>(inner)?;
+        let ptr = self.check_val(inner)?;
         // `nullptr_t` is not a pointer type, so `*nullptr` is invalid (6.5.3.2)
         if ptr.is_nullptr() {
             return Err(span.into_error(anyhow!(
@@ -1812,7 +1461,7 @@ impl Sema {
             // `*v` of a `void *` is a `void` designator (6.5.3.2p4),
             // good only to be discarded or have its address taken
             Ok((ptr_val, pointee)) => Ok(CheckedPlace {
-                place: S::place_deref(ptr_val),
+                place: Place::deref(ptr_val),
                 ty: PlaceTy::from_pointee(pointee),
                 span,
                 register: false,
@@ -1826,55 +1475,55 @@ impl Sema {
     /// Check an expression that may yield either a scalar value or `void`
     /// (N3220 6.3.2.2). Lvalues undergo explicit lvalue conversion or array
     /// decay (6.3.2.1p2–p3) in one place here.
-    fn check_maybe_void<S: ExprSink>(&mut self, expr: Expr) -> Result<CheckedOptVal<S>> {
+    fn check_maybe_void(&mut self, expr: Expr) -> Result<CheckedOptVal> {
         let span = expr.span;
         match expr.kind {
             ExprKind::Nullptr => {
-                let val = S::convert(S::int_lit(0, IntTy::Int, span.clone()), ScalarTy::Ptr, span);
+                let val = ValExpr::convert(
+                    ValExpr::int_lit(0, IntTy::Int, span.clone()),
+                    ScalarTy::Ptr,
+                    span,
+                );
                 Ok(CheckedOptVal::Val(CheckedVal::nullptr(val)))
             }
             ExprKind::IntLit { value, ty } => {
                 let v = value as i64;
                 Ok(CheckedOptVal::Val(CheckedVal::int(
-                    S::int_lit(v, ty, span),
+                    ValExpr::int_lit(v, ty, span),
                     ConstVal::Known(v),
                 )))
             }
-            ExprKind::Ident { name } => Ok(rvalue_conversion::<S>(self.check_ident(&name, span)?)?),
+            ExprKind::Ident { name } => Ok(rvalue_conversion(self.check_ident(&name, span)?)?),
             ExprKind::Deref { expr: inner } => {
-                Ok(rvalue_conversion::<S>(self.check_deref(*inner, span)?)?)
+                Ok(rvalue_conversion(self.check_deref(*inner, span)?)?)
             }
             ExprKind::AddrOf { expr: inner } => {
                 // `&` needs an lvalue or function designator (6.5.4.2p1). `&*p`
                 // cancels without an access (p3); an array operand keeps its type.
-                let target = self.check_place::<S>(
-                    *inner,
-                    "lvalue required as unary `&` operand",
-                    &span,
-                    true,
-                )?;
+                let target =
+                    self.check_place(*inner, "lvalue required as unary `&` operand", &span, true)?;
                 if target.register {
                     return Err(
                         span.into_error(anyhow!("address of a `register` object requested"))
                     );
                 }
                 let pointee = target.ty.into_ctype();
-                let val = S::addr_of(target.place, span);
+                let val = ValExpr::addr_of(target.place, span);
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, pointee, false)))
             }
-            ExprKind::Call { callee, args } => self.check_call::<S>(&callee, args, span),
-            ExprKind::Cond { cond, then, els } => self.check_cond::<S>(*cond, *then, *els, span),
+            ExprKind::Call { callee, args } => self.check_call(&callee, args, span),
+            ExprKind::Cond { cond, then, els } => self.check_cond(*cond, *then, *els, span),
             ExprKind::Comma { lhs, rhs } => {
                 // `lhs` is evaluated and discarded; the result is `rhs` (6.5.17)
-                let lhs = self.check_void::<S>(*lhs)?;
-                match self.check_maybe_void::<S>(*rhs)? {
+                let lhs = self.check_void(*lhs)?;
+                match self.check_maybe_void(*rhs)? {
                     CheckedOptVal::Void(rhs) => {
                         let const_void = match (lhs.const_void, rhs.const_void) {
                             (ConstVoid::Valid, ConstVoid::Valid) => ConstVoid::Valid,
                             _ => ConstVoid::NotIce,
                         };
                         Ok(CheckedOptVal::Void(CheckedVoid {
-                            expr: S::void_comma(lhs.expr, rhs.expr, span),
+                            expr: VoidExpr::comma(lhs.expr, rhs.expr, span),
                             const_void,
                         }))
                     }
@@ -1882,7 +1531,7 @@ impl Sema {
                         let const_val = ConstVal::comma(lhs.const_void, rhs.const_val);
                         let ptr = rhs.ptr;
                         let quals = rhs.quals;
-                        let val = S::comma(lhs.expr, rhs.val, span);
+                        let val = ValExpr::comma(lhs.expr, rhs.val, span);
                         Ok(CheckedOptVal::Val(CheckedVal {
                             val,
                             ptr,
@@ -1893,16 +1542,12 @@ impl Sema {
                 }
             }
             ExprKind::Assign { lhs, rhs } => {
-                let target = self.check_place::<S>(
-                    *lhs,
-                    "left operand of `=` is not assignable",
-                    &span,
-                    false,
-                )?;
-                let rhs = self.check_val::<S>(*rhs)?;
+                let target =
+                    self.check_place(*lhs, "left operand of `=` is not assignable", &span, false)?;
+                let rhs = self.check_val(*rhs)?;
                 let place_ty = check_modifiable(&target)?;
                 let rhs = convert_assign(&place_ty, rhs)?;
-                let val = S::assign(target.place, rhs.val, span);
+                let val = ValExpr::assign(target.place, rhs.val, span);
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                     val,
                     place_ty,
@@ -1910,21 +1555,21 @@ impl Sema {
                 )))
             }
             ExprKind::CompoundAssign { op, lhs, rhs } => {
-                self.check_compound_assign::<S>(op, *lhs, *rhs, span)
+                self.check_compound_assign(op, *lhs, *rhs, span)
             }
             ExprKind::IncDec { pre, inc, expr: inner } => {
-                self.check_inc_dec::<S>(pre, inc, *inner, span)
+                self.check_inc_dec(pre, inc, *inner, span)
             }
-            ExprKind::Unary { op, expr: inner } => self.check_unary::<S>(op, *inner, span),
-            ExprKind::Cast { ty, expr: inner } => self.check_cast::<S>(ty, *inner, span),
-            ExprKind::Binary { op, lhs, rhs } => self.check_binary::<S>(op, *lhs, *rhs, span),
-            ExprKind::SizeofExpr { expr: inner } => self.check_sizeof_expr::<S>(*inner, span),
-            ExprKind::SizeofType { ty } => self.check_sizeof_or_alignof_type::<S>(ty, false, span),
-            ExprKind::Alignof { ty } => self.check_sizeof_or_alignof_type::<S>(ty, true, span),
+            ExprKind::Unary { op, expr: inner } => self.check_unary(op, *inner, span),
+            ExprKind::Cast { ty, expr: inner } => self.check_cast(ty, *inner, span),
+            ExprKind::Binary { op, lhs, rhs } => self.check_binary(op, *lhs, *rhs, span),
+            ExprKind::SizeofExpr { expr: inner } => self.check_sizeof_expr(*inner, span),
+            ExprKind::SizeofType { ty } => self.check_sizeof_or_alignof_type(ty, false, span),
+            ExprKind::Alignof { ty } => self.check_sizeof_or_alignof_type(ty, true, span),
         }
     }
 
-    // Type an unevaluated `sizeof` operand without emitting checked IR or
+    // Type an unevaluated `sizeof` operand without retaining checked IR or
     // performing lvalue conversion / array decay (N3220 6.3.2.1p3–p4, 6.5.4.5).
     fn type_uneval_operand(&mut self, expr: Expr) -> Result<CType> {
         let span = expr.span;
@@ -1939,36 +1584,33 @@ impl Sema {
                 Some(ScopeEntry::Obj(obj_id)) => Ok(self.qual_objs[obj_id].clone()),
                 Some(ScopeEntry::ProtoParam(decl_id)) => Ok(self.qual_decls[decl_id].clone()),
             },
-            ExprKind::Deref { expr: inner } => {
-                Ok(self.check_deref::<DryRun>(*inner, span)?.ty.into_ctype())
-            }
-            _ => match self.check_maybe_void::<DryRun>(Expr { kind: expr.kind, span })? {
+            ExprKind::Deref { expr: inner } => Ok(self.check_deref(*inner, span)?.ty.into_ctype()),
+            _ => match self.check_maybe_void(Expr { kind: expr.kind, span })? {
                 CheckedOptVal::Val(v) => Ok(v.to_ctype()),
                 CheckedOptVal::Void(_) => Ok(CType::Void),
             },
         }
     }
 
-    fn check_sizeof_expr<S: ExprSink>(
-        &mut self,
-        inner: Expr,
-        span: Span,
-    ) -> Result<CheckedOptVal<S>> {
-        let ty = self.type_uneval_operand(inner)?;
+    fn check_sizeof_expr(&mut self, inner: Expr, span: Span) -> Result<CheckedOptVal> {
+        let previous = std::mem::replace(&mut self.unevaluated, true);
+        let ty = self.type_uneval_operand(inner);
+        self.unevaluated = previous;
+        let ty = ty?;
         let layout = require_layout(&ty, "sizeof", &span)?;
         let value = layout.size as i64;
         Ok(CheckedOptVal::Val(CheckedVal::int(
-            S::int_lit(value, SIZE_T, span),
+            ValExpr::int_lit(value, SIZE_T, span),
             ConstVal::Known(value),
         )))
     }
 
-    fn check_sizeof_or_alignof_type<S: ExprSink>(
+    fn check_sizeof_or_alignof_type(
         &mut self,
         parsed: ParsedType,
         align: bool,
         span: Span,
-    ) -> Result<CheckedOptVal<S>> {
+    ) -> Result<CheckedOptVal> {
         let op = if align { "alignof" } else { "sizeof" };
         let ty = self.resolve_type(parsed, &span)?;
         if matches!(ty.unqual_top(), CType::Func(_)) {
@@ -1980,17 +1622,12 @@ impl Sema {
         let layout = require_layout(&ty, op, &span)?;
         let value = if align { layout.align } else { layout.size } as i64;
         Ok(CheckedOptVal::Val(CheckedVal::int(
-            S::int_lit(value, SIZE_T, span),
+            ValExpr::int_lit(value, SIZE_T, span),
             ConstVal::Known(value),
         )))
     }
 
-    fn check_call<S: ExprSink>(
-        &mut self,
-        name: &str,
-        args: Vec<Expr>,
-        span: Span,
-    ) -> Result<CheckedOptVal<S>> {
+    fn check_call(&mut self, name: &str, args: Vec<Expr>, span: Span) -> Result<CheckedOptVal> {
         let (func_id, param_tys, varargs, ret) = match self.scopes.lookup(name) {
             Some(ScopeEntry::Func { id, ty }) => {
                 (*id, ty.params.clone(), ty.varargs, ty.ret.clone())
@@ -2011,17 +1648,17 @@ impl Sema {
         }
         let mut checked_args = Vec::with_capacity(args.len());
         for (arg, pty) in args.into_iter().zip(&param_tys) {
-            let v = self.check_val::<S>(arg)?;
+            let v = self.check_val(arg)?;
             // each argument converts to its parameter's type as if by assignment (6.5.2.2p4)
             checked_args.push(convert_assign(pty, v)?.val);
         }
         match ret {
             None => Ok(CheckedOptVal::Void(CheckedVoid {
-                expr: S::void_call(func_id, checked_args, span),
+                expr: VoidExpr::call(func_id, checked_args, span),
                 const_void: ConstVoid::NotIce,
             })),
             Some(ret) => {
-                let val = S::call_val(func_id, checked_args, scalar_ty_of(&ret), span);
+                let val = ValExpr::call(func_id, checked_args, scalar_ty_of(&ret), span);
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                     val,
                     ret,
@@ -2031,20 +1668,20 @@ impl Sema {
         }
     }
 
-    fn check_cond<S: ExprSink>(
+    fn check_cond(
         &mut self,
         cond: Expr,
         then: Expr,
         els: Expr,
         span: Span,
-    ) -> Result<CheckedOptVal<S>> {
-        let cond = self.check_val::<S>(cond)?;
-        let then = self.check_maybe_void::<S>(then)?;
-        let els = self.check_maybe_void::<S>(els)?;
+    ) -> Result<CheckedOptVal> {
+        let cond = self.check_val(cond)?;
+        let then = self.check_maybe_void(then)?;
+        let els = self.check_maybe_void(els)?;
         match (then, els) {
             (CheckedOptVal::Void(t), CheckedOptVal::Void(e)) => {
                 Ok(CheckedOptVal::Void(CheckedVoid {
-                    expr: S::void_cond(cond.val, t.expr, e.expr, span),
+                    expr: VoidExpr::cond(cond.val, t.expr, e.expr, span),
                     const_void: ConstVoid::NotIce,
                 }))
             }
@@ -2112,7 +1749,7 @@ impl Sema {
                 let t = convert_val(t, result_ty.clone());
                 let v = convert_val(v, result_ty.clone());
                 let const_val = cond.const_val.cond(t.const_val, v.const_val);
-                let val = S::cond(cond.val, t.val, v.val, span);
+                let val = ValExpr::cond(cond.val, t.val, v.val, span);
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                     val, result_ty, const_val,
                 )))
@@ -2120,38 +1757,41 @@ impl Sema {
         }
     }
 
-    fn check_compound_assign<S: ExprSink>(
+    fn check_compound_assign(
         &mut self,
         op: BinOp,
         lhs: Expr,
         rhs: Expr,
         span: Span,
-    ) -> Result<CheckedOptVal<S>> {
-        let target = self.check_place::<S>(
+    ) -> Result<CheckedOptVal> {
+        let target = self.check_place(
             lhs,
             "left operand of compound assignment is not assignable",
             &span,
             false,
         )?;
-        let rhs = self.check_val::<S>(rhs)?;
+        let rhs = self.check_val(rhs)?;
         self.build_update(target, op, rhs, UpdateYield::New, span)
     }
 
-    fn check_inc_dec<S: ExprSink>(
+    fn check_inc_dec(
         &mut self,
         pre: bool,
         inc: bool,
         inner: Expr,
         span: Span,
-    ) -> Result<CheckedOptVal<S>> {
-        let target = self.check_place::<S>(
+    ) -> Result<CheckedOptVal> {
+        let target = self.check_place(
             inner,
             "operand of `++`/`--` is not a modifiable lvalue",
             &span,
             false,
         )?;
         let op = if inc { BinOp::Add } else { BinOp::Sub };
-        let one = CheckedVal::int(S::int_lit(1, IntTy::Int, span.clone()), ConstVal::Known(1));
+        let one = CheckedVal::int(
+            ValExpr::int_lit(1, IntTy::Int, span.clone()),
+            ConstVal::Known(1),
+        );
         let yield_val = if pre {
             UpdateYield::New
         } else {
@@ -2162,14 +1802,14 @@ impl Sema {
 
     // Single owner for read-modify-write updates (`op=`, `++`, `--`; N3220
     // 6.5.2.4, 6.5.3.1, 6.5.16.2).
-    fn build_update<S: ExprSink>(
+    fn build_update(
         &mut self,
-        target: CheckedPlace<S>,
+        target: CheckedPlace,
         op: BinOp,
-        rhs: CheckedVal<S>,
+        rhs: CheckedVal,
         yield_val: UpdateYield,
         span: Span,
-    ) -> Result<CheckedOptVal<S>> {
+    ) -> Result<CheckedOptVal> {
         let place_ty = check_modifiable(&target)?;
         match (place_ty.unqual_top(), rhs.val_ty()) {
             (CType::Ptr(pointee), ValTy::Int(_)) if matches!(op, BinOp::Add | BinOp::Sub) => {
@@ -2179,7 +1819,8 @@ impl Sema {
                 } else {
                     PtrStepDir::Sub
                 };
-                let val = S::ptr_update(target.place, dir, elem_size, rhs.val, yield_val, span);
+                let val =
+                    ValExpr::ptr_update(target.place, dir, elem_size, rhs.val, yield_val, span);
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                     val,
                     place_ty,
@@ -2189,7 +1830,7 @@ impl Sema {
             (CType::Int(l_ity), ValTy::Int(r_ity)) => {
                 let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, *l_ity, r_ity);
                 let rhs = convert_val(rhs, CType::Int(rhs_ty));
-                let val = S::int_update(
+                let val = ValExpr::int_update(
                     target.place,
                     *l_ity,
                     ibin,
@@ -2207,13 +1848,8 @@ impl Sema {
         }
     }
 
-    fn check_unary<S: ExprSink>(
-        &mut self,
-        op: UnOp,
-        inner: Expr,
-        span: Span,
-    ) -> Result<CheckedOptVal<S>> {
-        let operand = self.check_val::<S>(inner)?;
+    fn check_unary(&mut self, op: UnOp, inner: Expr, span: Span) -> Result<CheckedOptVal> {
+        let operand = self.check_val(inner)?;
         match op {
             // `+x`/`-x`/`~x` need arithmetic/integer operands and yield the promoted type (6.5.4.3).
             UnOp::Plus | UnOp::Neg | UnOp::BitNot => {
@@ -2236,14 +1872,14 @@ impl Sema {
                 let promoted = ity.promote();
                 let operand = convert_val(operand, CType::Int(promoted));
                 let (val, const_val) = match op {
-                    UnOp::Plus => (S::with_span(operand.val, span), operand.const_val),
+                    UnOp::Plus => (ValExpr::with_span(operand.val, span), operand.const_val),
                     UnOp::Neg => {
                         let c = operand.const_val.int_un(IntUnOp::Neg, promoted, &span);
-                        (S::int_un(IntUnOp::Neg, operand.val, span), c)
+                        (ValExpr::int_un(IntUnOp::Neg, operand.val, span), c)
                     }
                     UnOp::BitNot => {
                         let c = operand.const_val.int_un(IntUnOp::BitNot, promoted, &span);
-                        (S::int_un(IntUnOp::BitNot, operand.val, span), c)
+                        (ValExpr::int_un(IntUnOp::BitNot, operand.val, span), c)
                     }
                     UnOp::Not => unreachable!(),
                 };
@@ -2252,18 +1888,13 @@ impl Sema {
             // `!` accepts any scalar (a pointer tests against null) and yields a 0/1 `int`
             UnOp::Not => {
                 let const_val = operand.const_val.log_not();
-                let val = S::log_not(operand.val, span);
+                let val = ValExpr::log_not(operand.val, span);
                 Ok(CheckedOptVal::Val(CheckedVal::int(val, const_val)))
             }
         }
     }
 
-    fn check_cast<S: ExprSink>(
-        &mut self,
-        parsed: ParsedType,
-        inner: Expr,
-        span: Span,
-    ) -> Result<CheckedOptVal<S>> {
+    fn check_cast(&mut self, parsed: ParsedType, inner: Expr, span: Span) -> Result<CheckedOptVal> {
         let ty = self.resolve_type(parsed, &span)?;
         if matches!(ty.unqual_top(), CType::Func(_)) {
             return Err(span.into_error(anyhow!("cast specifies function type")));
@@ -2271,13 +1902,13 @@ impl Sema {
         check_function_pointer(&ty, &span)?;
         // a cast to `void` discards its operand's value, if any (6.3.2.2)
         if *ty.unqual_top() == CType::Void {
-            let inner = self.check_void::<S>(inner)?;
+            let inner = self.check_void(inner)?;
             return Ok(CheckedOptVal::Void(CheckedVoid {
-                expr: S::void_cast(inner.expr, span),
+                expr: VoidExpr::cast(inner.expr, span),
                 const_void: ConstVoid::NotIce,
             }));
         }
-        let operand = self.check_val::<S>(inner)?;
+        let operand = self.check_val(inner)?;
         // `nullptr` casts to a pointer type or `bool`, never to another integer (6.3.1.2)
         if operand.is_nullptr()
             && let CType::Int(to) = ty
@@ -2294,7 +1925,7 @@ impl Sema {
             && operand.const_val.is_zero();
         let target_sty = scalar_ty_of(&target);
         let const_val = operand.const_val.convert(from_ty, target_sty);
-        let val = S::convert(operand.val, target_sty, span);
+        let val = ValExpr::convert(operand.val, target_sty, span);
         // a cast converts without qualification constraints (6.5.4p4): the
         // target's qualifiers, added or dropped, are the result's
         let checked =
@@ -2302,15 +1933,15 @@ impl Sema {
         Ok(CheckedOptVal::Val(checked))
     }
 
-    fn check_binary<S: ExprSink>(
+    fn check_binary(
         &mut self,
         op: BinOp,
         lhs: Expr,
         rhs: Expr,
         span: Span,
-    ) -> Result<CheckedOptVal<S>> {
-        let l = self.check_val::<S>(lhs)?;
-        let r = self.check_val::<S>(rhs)?;
+    ) -> Result<CheckedOptVal> {
+        let l = self.check_val(lhs)?;
+        let r = self.check_val(rhs)?;
 
         if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
             let logic = if op == BinOp::LogAnd {
@@ -2319,7 +1950,7 @@ impl Sema {
                 LogicOp::Or
             };
             let const_val = l.const_val.logic(r.const_val, logic);
-            let val = S::logic(logic, l.val, r.val, span);
+            let val = ValExpr::logic(logic, l.val, r.val, span);
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, const_val)));
         }
 
@@ -2334,7 +1965,7 @@ impl Sema {
             let l = convert_val(l, CType::Int(common));
             let r = convert_val(r, CType::Int(common));
             let const_val = l.const_val.cmp(r.const_val, pred);
-            let val = S::cmp(pred, l.val, r.val, span);
+            let val = ValExpr::cmp(pred, l.val, r.val, span);
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, const_val)));
         }
 
@@ -2344,17 +1975,17 @@ impl Sema {
         let const_val = l
             .const_val
             .int_bin(r.const_val, ibin, comp_ty, rhs_ty, &span);
-        let val = S::int_bin(ibin, l.val, r.val, span);
+        let val = ValExpr::int_bin(ibin, l.val, r.val, span);
         Ok(CheckedOptVal::Val(CheckedVal::int(val, const_val)))
     }
 
-    fn check_ptr_binary<S: ExprSink>(
+    fn check_ptr_binary(
         &mut self,
         op: BinOp,
-        l: CheckedVal<S>,
-        r: CheckedVal<S>,
+        l: CheckedVal,
+        r: CheckedVal,
         span: Span,
-    ) -> Result<CheckedOptVal<S>> {
+    ) -> Result<CheckedOptVal> {
         if is_comparison(op) {
             let (lhs, rhs) = match (op, l.val_ty(), r.val_ty()) {
                 (BinOp::Eq | BinOp::Ne, ValTy::Ptr(lp), ValTy::Ptr(rp))
@@ -2386,7 +2017,7 @@ impl Sema {
             };
             // Pointers compare as unsigned addresses (6.5.8, 6.5.9).
             let pred = resolve_cmp_pred(op, false);
-            let val = S::cmp(pred, lhs, rhs, span);
+            let val = ValExpr::cmp(pred, lhs, rhs, span);
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
         }
 
@@ -2399,22 +2030,21 @@ impl Sema {
             )));
         }
         match (op, l.val_ty(), r.val_ty()) {
-            (BinOp::Add, ValTy::Ptr(lp), ValTy::Int(_)) => {
+            (BinOp::Add | BinOp::Sub, ValTy::Ptr(lp), ValTy::Int(_)) => {
                 let elem_size = resolve_ptr_step(lp, &span)?;
                 let (ptr, pointee) = l.into_ptr().ok().unwrap();
-                let val = S::ptr_step(ptr, r.val, PtrStepDir::Add, elem_size, false, span);
+                let dir = if op == BinOp::Add {
+                    PtrStepDir::Add
+                } else {
+                    PtrStepDir::Sub
+                };
+                let val = ValExpr::ptr_step(ptr, r.val, dir, elem_size, false, span);
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, pointee, false)))
             }
             (BinOp::Add, ValTy::Int(_), ValTy::Ptr(rp)) => {
                 let elem_size = resolve_ptr_step(rp, &span)?;
                 let (ptr, pointee) = r.into_ptr().ok().unwrap();
-                let val = S::ptr_step(ptr, l.val, PtrStepDir::Add, elem_size, true, span);
-                Ok(CheckedOptVal::Val(CheckedVal::ptr(val, pointee, false)))
-            }
-            (BinOp::Sub, ValTy::Ptr(lp), ValTy::Int(_)) => {
-                let elem_size = resolve_ptr_step(lp, &span)?;
-                let (ptr, pointee) = l.into_ptr().ok().unwrap();
-                let val = S::ptr_step(ptr, r.val, PtrStepDir::Sub, elem_size, false, span);
+                let val = ValExpr::ptr_step(ptr, l.val, PtrStepDir::Add, elem_size, true, span);
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, pointee, false)))
             }
             (BinOp::Sub, ValTy::Ptr(lp), ValTy::Ptr(rp)) if lp.compatible_ignoring_quals(rp) => {
@@ -2422,7 +2052,7 @@ impl Sema {
                 // (e.g. `int (*)[3]` minus `int (*)[]`).
                 let elem_size = resolve_ptr_step(lp, &span)?;
                 resolve_ptr_step(rp, &span)?;
-                let val = S::ptr_diff(l.val, r.val, elem_size, span);
+                let val = ValExpr::ptr_diff(l.val, r.val, elem_size, span);
                 Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)))
             }
             _ => Err(span.into_error(anyhow!(
@@ -2586,22 +2216,22 @@ fn resolve_cast_target(ty: CType, span: &Span) -> Result<CastTarget> {
 /// evaluates only the pointer (`Discard`). Lvalue conversion drops the
 /// lvalue type's top-level qualifiers (6.3.2.1p2), while a pointee's
 /// qualifiers (`const int *`) survive in the resulting pointer type.
-fn rvalue_conversion<S: ExprSink>(target: CheckedPlace<S>) -> Result<CheckedOptVal<S>> {
+fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
     let span = target.span;
     match target.ty {
         PlaceTy::Void => Ok(CheckedOptVal::Void(CheckedVoid {
-            expr: S::discard_void_deref(target.place, span),
+            expr: VoidExpr::discard(target.place.into_deref_ptr(), span),
             const_void: ConstVoid::NotIce,
         })),
         PlaceTy::Array { .. } if target.register => {
             Err(span.into_error(anyhow!("cannot decay a `register` array to a pointer")))
         }
         PlaceTy::Array { elem, .. } => {
-            let val = S::array_decay(target.place, span);
+            let val = ValExpr::array_decay(target.place, span);
             Ok(CheckedOptVal::Val(CheckedVal::ptr(val, *elem, false)))
         }
         PlaceTy::Scalar(scalar) => {
-            let val = S::load(target.place, scalar_ty_of(&scalar), span);
+            let val = ValExpr::load(target.place, scalar_ty_of(&scalar), span);
             Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                 val,
                 scalar.without_top_quals(),
@@ -2613,15 +2243,15 @@ fn rvalue_conversion<S: ExprSink>(target: CheckedPlace<S>) -> Result<CheckedOptV
 
 /// Convert a checked scalar value to `to`, inserting an explicit `Convert` node
 /// whenever its `ScalarTy` changes.
-fn convert_val<S: ExprSink>(src: CheckedVal<S>, to: CType) -> CheckedVal<S> {
+fn convert_val(src: CheckedVal, to: CType) -> CheckedVal {
     let from_sty = src.scalar_ty();
     let to_sty = scalar_ty_of(&to);
     let const_val = src.const_val.convert(from_sty, to_sty);
     let val = if from_sty == to_sty {
         src.val
     } else {
-        let span = S::val_span(&src.val).clone();
-        S::convert(src.val, to_sty, span)
+        let span = ValExpr::span(&src.val).clone();
+        ValExpr::convert(src.val, to_sty, span)
     };
     CheckedVal::from_scalar(val, to, const_val)
 }
@@ -2662,7 +2292,7 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool) -> bool {
 /// The simple-assignment constraint and conversion (N3220 6.5.16.1p1), shared
 /// by `=`, initializers, `return`, and call arguments. Erroring (not warning)
 /// on pointer mismatches matches GCC 14+, where C23 hardened these.
-fn convert_assign<S: ExprSink>(dst: &CType, src: CheckedVal<S>) -> Result<CheckedVal<S>> {
+fn convert_assign(dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
     let ok = match (dst.unqual_top(), src.val_ty()) {
         (CType::Ptr(dp), ValTy::Ptr(sp)) => pointee_assignable(dp, sp, true),
         // a null pointer constant converts to any pointer type (6.3.2.3p3)
@@ -2857,7 +2487,7 @@ fn supported_object(ty: &CType) -> bool {
 /// An lvalue of array type is not *modifiable* (N3220 6.3.2.1p1), so it cannot
 /// be assigned, compound-assigned, or stepped; `*v` of a `void *` designates
 /// no object at all.
-fn check_modifiable<S: ExprSink>(lv: &CheckedPlace<S>) -> Result<CType> {
+fn check_modifiable(lv: &CheckedPlace) -> Result<CType> {
     match &lv.ty {
         PlaceTy::Array { elem, len } => {
             let ty = CType::Array(elem.clone(), *len);
