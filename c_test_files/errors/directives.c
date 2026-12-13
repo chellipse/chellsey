@@ -84,3 +84,7 @@ int main(void) { return 0; }
 int main(void) { return
 #embed "c_test_files/preprocessor/byte.bin" limit(defined X)
 ; }
+// ---
+// error: predefined macro
+#define __FILE__ "fake.c"
+int main(void) { return 0; }

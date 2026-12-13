@@ -1,5 +1,5 @@
-/// Does not currently handle [UAX #31](https://www.unicode.org/reports/tr31/)
-use std::{iter::Peekable, path::Path};
+// Does not currently handle UAX #31 (https://www.unicode.org/reports/tr31/).
+use std::path::Path;
 
 use anyhow::{Result, anyhow};
 use constcat::concat_slices;
@@ -11,7 +11,7 @@ mod token;
 
 pub use token::*;
 
-use crate::diagnostic::{SourceManager, Span};
+use crate::diagnostic::{SourceId, SourceManager, Span};
 
 // 6.4.2
 
@@ -96,165 +96,213 @@ fn promote_all(tokens: Vec<PPToken>) -> Result<Vec<Token>> {
     Ok(result)
 }
 
-// N3220 5.1.1.2: splice lines before recognizing preprocessing tokens.
-fn filter_esc_nl_and_rep_comments<'a>(
-    mut iter: Peekable<impl Iterator<Item = &'a char>>,
-) -> Vec<&'a char> {
-    let mut vec = Vec::new();
-    loop {
-        match (iter.next(), iter.peek()) {
-            (Some('\\'), Some('\n')) => {
-                iter.next();
-            }
-            (Some('\r'), Some('\n')) => {}
-            (Some('\\'), Some('\r')) => {
-                iter.next();
-                if matches!(iter.peek(), Some('\n')) {
-                    iter.next();
-                }
-            }
-            (Some(c), _) => {
-                vec.push(c);
-            }
-            (None, _) => break,
-        }
-    }
-
-    vec
+// N3220 6.4.6p3: `%:` behaves as `#` except for spelling.
+pub(crate) fn is_hash(tok: &PPToken) -> bool {
+    tok.kind == PPKind::Punct && matches!(tok.text.as_str(), "#" | "%:")
 }
 
-/// None indicates that `item` was not within `slice`
-fn get_index<T>(slice: &[T], item: &T) -> Option<usize> {
-    let rbase = slice.as_ptr() as usize;
-    let raddr = item as *const _ as usize;
+/// Source text after translation phases 1 and 2 (N3220 5.1.1.2): CRLF endings
+/// are normalized to `\n` and backslash-newline pairs are spliced out. Each
+/// logical character retains its physical offset so spans are computed in O(1).
+pub(crate) struct LogicalSource {
+    src: SourceId,
+    physical_len: usize,
+    chars: Vec<char>,
+    phys: Vec<usize>,
+}
 
-    let offset = raddr.checked_sub(rbase)? / std::mem::size_of::<T>();
+#[derive(Debug, Clone, Copy)]
+struct LineRange {
+    start: usize,
+    end: usize,
+    eol_phys: usize,
+}
 
-    if offset >= slice.len() {
-        None
-    } else {
-        Some(offset)
+#[derive(Clone, Copy)]
+pub(crate) struct LogicalLine<'a> {
+    pub tokens: &'a [PPToken],
+    pub eol_phys: usize,
+}
+
+/// Phase 3 output: preprocessing tokens grouped into non-empty logical lines,
+/// each carrying the physical offset of its terminating newline (or EOF).
+pub(crate) struct TokenizedSource {
+    tokens: Vec<PPToken>,
+    lines: Vec<LineRange>,
+}
+
+impl TokenizedSource {
+    pub(crate) fn line(&self, idx: usize) -> Option<LogicalLine<'_>> {
+        let range = *self.lines.get(idx)?;
+        Some(LogicalLine {
+            tokens: &self.tokens[range.start..range.end],
+            eol_phys: range.eol_phys,
+        })
+    }
+
+    pub(crate) fn first_span(&self) -> Option<&Span> {
+        self.tokens.first().map(|t| &t.span)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_tokens(self) -> Vec<PPToken> {
+        self.tokens
     }
 }
 
-fn get_span(slice: &[&char], content: &[char], src: usize) -> Result<Span> {
-    let start = get_index(content, slice[0]).ok_or(anyhow!("`a` not within content"))?;
-    let end =
-        get_index(content, slice[slice.len() - 1]).ok_or(anyhow!("`b` not within content"))?;
-
-    Ok(Span { start, end, src })
-}
-
-fn pp_tokenize(s: &[&char], content: &[char], src: usize) -> Result<Vec<PPToken>> {
-    let mut i = 0;
-    let mut options: Vec<(usize, PPKind)> = Vec::new();
-    let mut result: Vec<PPToken> = Vec::new();
-    let mut nl = true;
-    let mut ws = true;
-
-    while i < s.len() {
-        let slice = &s[i..];
-
-        if matches!(slice, ['/', '*' | '/', ..]) {
-            let len = dfa::dfa_comment(slice).map_err(|_| {
-                Span {
-                    start: get_index(content, slice[0]).unwrap_or(0),
-                    end: content.len().saturating_sub(1),
-                    src,
+impl LogicalSource {
+    /// Apply translation phases 1 and 2 to a physical character buffer.
+    pub(crate) fn from_physical(src: SourceId, physical: &[char]) -> Self {
+        let mut out = Self {
+            src,
+            physical_len: physical.len(),
+            chars: Vec::with_capacity(physical.len()),
+            phys: Vec::with_capacity(physical.len()),
+        };
+        let mut i = 0;
+        while i < physical.len() {
+            match &physical[i..] {
+                ['\\', '\n', ..] => i += 2,
+                ['\\', '\r', '\n', ..] => i += 3,
+                ['\r', '\n', ..] => {
+                    out.push('\n', i + 1);
+                    i += 2;
                 }
-                .into_error(anyhow!("unterminated comment"))
-            })?;
-            ws = true;
-            i += len;
-            continue;
-        }
-
-        // TODO: need more line state here
-        if let [
-            ..,
-            PPToken { text: pt, kind: PPKind::Punct, nl: true, .. },
-            PPToken { text: it, kind: PPKind::Ident, .. },
-        ] = result.as_slice()
-            && pt == "#"
-            && matches!(it.as_str(), "include" | "embed")
-        {
-            if let Some(l) = dfa::dfa_header_name(slice).ok() {
-                options.push((l, PPKind::Header));
+                [c, ..] => {
+                    out.push(*c, i);
+                    i += 1;
+                }
+                [] => break,
             }
         }
-
-        if let Some(l) = dfa::dfa_identifier(slice).ok() {
-            options.push((l, PPKind::Ident));
-        }
-
-        if let Some(l) = dfa::dfa_pp_number(slice).ok() {
-            options.push((l, PPKind::PPNumber));
-        }
-
-        if let Some(l) = dfa::dfa_character_constant(slice).ok() {
-            options.push((l, PPKind::CharConst));
-        }
-
-        if let Some(l) = dfa::dfa_string_literal(slice).ok() {
-            options.push((l, PPKind::StrLit));
-        }
-
-        if let Some(l) = dfa::dfa_punctuator(slice).ok() {
-            options.push((l, PPKind::Punct));
-        }
-
-        if let Some(l) = dfa::dfa_ucn(slice).ok() {
-            options.push((l, PPKind::UCN));
-        }
-
-        if let Some(l) = dfa::dfa_other(slice).ok() {
-            options.push((l, PPKind::Other));
-        }
-
-        // maximal munch, no token precedence aside from
-        // header-name / string-literal as described in 6.4 paragraph 4
-        // the header-name > string-literal precedence comes from initial options
-        // order, since sort is stable
-        options.sort_by(|a, b| b.0.cmp(&a.0));
-        if let Some(last) = options.get(0) {
-            let len = last.0;
-            let kind = last.1;
-            let char_text = &slice[..len];
-            let span = get_span(char_text, content, src).unwrap();
-            let text: String = char_text.into_iter().cloned().collect();
-            i += len;
-            result.push(PPToken { text, kind, nl, ws, span, hs: HideSet::default() });
-            // println!("{:?} {:?}", result.last().unwrap(), kind);
-            nl = false;
-            ws = false;
-        } else {
-            match s[i] {
-                '\n' => {
-                    nl = true;
-                    ws = true;
-                }
-                ' ' | '\t' | '\x0B' | '\x0C' => {
-                    ws = true;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        options.clear();
+        out
     }
 
-    Ok(result)
+    fn push(&mut self, ch: char, phys: usize) {
+        self.chars.push(ch);
+        self.phys.push(phys);
+    }
+
+    fn span(&self, start: usize, len: usize) -> Span {
+        debug_assert!(len > 0 && start + len <= self.phys.len());
+        self.src.span(self.phys[start], self.phys[start + len - 1])
+    }
+
+    fn span_to_eof(&self, start: usize) -> Span {
+        let lo = self.phys[start];
+        let hi = self.physical_len.saturating_sub(1);
+        self.src.span(lo, hi.max(lo))
+    }
+
+    /// Translation phase 3 (N3220 5.1.1.2p3): replace comments with single
+    /// spaces and decompose the logical source into preprocessing tokens.
+    pub(crate) fn tokenize(&self) -> Result<TokenizedSource> {
+        let mut i = 0;
+        let mut tokens: Vec<PPToken> = Vec::new();
+        let mut lines: Vec<LineRange> = Vec::new();
+        let mut line_start = 0;
+        let mut nl = true;
+        let mut ws = true;
+
+        while i < self.chars.len() {
+            let slice = &self.chars[i..];
+
+            if matches!(slice, ['/', '*' | '/', ..]) {
+                let len = dfa::dfa_comment(slice).map_err(|_| {
+                    self.span_to_eof(i)
+                        .into_error(anyhow!("unterminated comment"))
+                })?;
+                ws = true;
+                i += len;
+                continue;
+            }
+
+            // Maximal munch (6.4p4); strict `>` preserves header-name precedence
+            // over string-literal when both match the same length.
+            let mut best: Option<(usize, PPKind)> = None;
+            let mut consider = |res: std::result::Result<usize, String>, kind: PPKind| {
+                if let Ok(len) = res
+                    && best.is_none_or(|(best_len, _)| len > best_len)
+                {
+                    best = Some((len, kind));
+                }
+            };
+
+            // N3220 6.4.7p1: header-name tokens are recognized only after
+            // `#include` or `#embed` on the same logical line.
+            if matches!(
+                &tokens[line_start..],
+                [hash, dir]
+                    if is_hash(hash)
+                        && dir.kind == PPKind::Ident
+                        && matches!(dir.text.as_str(), "include" | "embed")
+            ) {
+                consider(dfa::dfa_header_name(slice), PPKind::Header);
+            }
+
+            consider(dfa::dfa_identifier(slice), PPKind::Ident);
+            consider(dfa::dfa_pp_number(slice), PPKind::PPNumber);
+            consider(dfa::dfa_character_constant(slice), PPKind::CharConst);
+            consider(dfa::dfa_string_literal(slice), PPKind::StrLit);
+            consider(dfa::dfa_punctuator(slice), PPKind::Punct);
+            consider(dfa::dfa_ucn(slice), PPKind::UCN);
+            consider(dfa::dfa_other(slice), PPKind::Other);
+
+            if let Some((len, kind)) = best {
+                let span = self.span(i, len);
+                let text: String = slice[..len].iter().collect();
+                i += len;
+                tokens.push(PPToken { text, kind, nl, ws, span, hs: HideSet::default() });
+                nl = false;
+                ws = false;
+            } else {
+                match self.chars[i] {
+                    '\n' => {
+                        if tokens.len() > line_start {
+                            lines.push(LineRange {
+                                start: line_start,
+                                end: tokens.len(),
+                                eol_phys: self.phys[i],
+                            });
+                            line_start = tokens.len();
+                        }
+                        nl = true;
+                        ws = true;
+                    }
+                    ' ' | '\t' | '\x0B' | '\x0C' => {
+                        ws = true;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+
+        if tokens.len() > line_start {
+            lines.push(LineRange {
+                start: line_start,
+                end: tokens.len(),
+                eol_phys: self.physical_len,
+            });
+        }
+
+        Ok(TokenizedSource { tokens, lines })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     pub fn tokenize(s: &str) -> Vec<PPToken> {
-        let fv: elsa::FrozenVec<Box<[char]>> = Default::default();
-        fv.push(s.chars().collect::<Vec<char>>().into_boxed_slice());
-        let vec = filter_esc_nl_and_rep_comments(fv[0].iter().peekable());
-        pp_tokenize(&vec, &fv[0], 0).unwrap()
+        let sm = SourceManager::new();
+        let src = sm.add_source(s, PathBuf::from("<test>"));
+        LogicalSource::from_physical(src, sm.chars(src))
+            .tokenize()
+            .unwrap()
+            .into_tokens()
     }
 
     /// `span` and `hs` are ignored by `PPToken`'s `PartialEq`, so use dummies.
@@ -486,5 +534,112 @@ mod tests {
         let result = tokenize(S);
 
         insta::assert_debug_snapshot!(result);
+    }
+
+    #[test]
+    fn splice_inside_tokens_preserves_physical_spans() {
+        let src_text = "in\\\nt 12\\\r\n34 a\\\n\\\nb +\\\n+ \"x\\\ny\"";
+        let sm = SourceManager::new();
+        let id = sm.add_source(src_text, PathBuf::from("splice.c"));
+        let phys = sm.chars(id);
+        let toks = LogicalSource::from_physical(id, phys)
+            .tokenize()
+            .unwrap()
+            .into_tokens();
+
+        let got: Vec<(&str, PPKind, String)> = toks
+            .iter()
+            .map(|t| {
+                let raw: String = phys[t.span.start..=t.span.end].iter().collect();
+                (t.text.as_str(), t.kind, raw)
+            })
+            .collect();
+
+        assert_eq!(
+            got,
+            vec![
+                ("int", PPKind::Ident, "in\\\nt".to_string()),
+                ("1234", PPKind::PPNumber, "12\\\r\n34".to_string()),
+                ("ab", PPKind::Ident, "a\\\n\\\nb".to_string()),
+                ("++", PPKind::Punct, "+\\\n+".to_string()),
+                ("\"xy\"", PPKind::StrLit, "\"x\\\ny\"".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn splice_in_line_comment_and_at_eof() {
+        let src_text = "// comment \\\ncontinued\nint x;\\\n";
+        let sm = SourceManager::new();
+        let id = sm.add_source(src_text, PathBuf::from("comment.c"));
+        let toks = LogicalSource::from_physical(id, sm.chars(id))
+            .tokenize()
+            .unwrap()
+            .into_tokens();
+        assert_eq!(
+            toks,
+            vec![
+                tok("int", PPKind::Ident, true, true),
+                tok("x", PPKind::Ident, false, true),
+                tok(";", PPKind::Punct, false, false),
+            ]
+        );
+        assert_eq!(sm.line_of_start(&toks[0].span), 3);
+
+        // Trailing backslash-CRLF is spliced out; lone trailing backslash survives.
+        assert_eq!(
+            tokenize("a;\\\r\n"),
+            vec![
+                tok("a", PPKind::Ident, true, true),
+                tok(";", PPKind::Punct, false, false),
+            ]
+        );
+        assert_eq!(
+            tokenize("a\\"),
+            vec![
+                tok("a", PPKind::Ident, true, true),
+                tok("\\", PPKind::Other, false, false),
+            ]
+        );
+        assert!(tokenize("\\\n").is_empty());
+    }
+
+    #[test]
+    fn crlf_spans_and_unterminated_spliced_comment() {
+        let src_text = "int a;\r\nint b;\r\n";
+        let sm = SourceManager::new();
+        let id = sm.add_source(src_text, PathBuf::from("crlf.c"));
+        let toks = LogicalSource::from_physical(id, sm.chars(id))
+            .tokenize()
+            .unwrap()
+            .into_tokens();
+        assert_eq!(sm.line_of_start(&toks[1].span), 1);
+        assert_eq!(sm.line_of_start(&toks[4].span), 2);
+        assert_eq!(sm.chars(id)[toks[4].span.start..=toks[4].span.end], ['b']);
+
+        let bad = "a /\\\n* unclosed";
+        let id2 = sm.add_source(bad, PathBuf::from("unclosed.c"));
+        let err = LogicalSource::from_physical(id2, sm.chars(id2))
+            .tokenize()
+            .err()
+            .expect("unterminated spliced comment must error");
+        let diag = err.downcast_ref::<crate::diagnostic::Error>().unwrap();
+        assert_eq!((diag.span.start, diag.span.end), (2, bad.len() - 1));
+    }
+
+    #[test]
+    fn header_name_requires_same_line_and_accepts_digraph() {
+        let toks = tokenize("%:include <a.h>\n#include\n\"not_header\"\n");
+        assert_eq!(
+            toks,
+            vec![
+                tok("%:", PPKind::Punct, true, true),
+                tok("include", PPKind::Ident, false, false),
+                tok("<a.h>", PPKind::Header, false, true),
+                tok("#", PPKind::Punct, true, true),
+                tok("include", PPKind::Ident, false, false),
+                tok("\"not_header\"", PPKind::StrLit, true, true),
+            ]
+        );
     }
 }

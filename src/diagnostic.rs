@@ -1,6 +1,5 @@
 use std::{
     fmt::{self, Display},
-    iter::Peekable,
     path::{Path, PathBuf},
 };
 
@@ -8,10 +7,24 @@ use annotate_snippets::{AnnotationKind, Group, Renderer, Snippet};
 
 pub use annotate_snippets::Level;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceId(usize);
+
+impl SourceId {
+    pub fn span(self, start: usize, end: usize) -> Span {
+        Span { start, end, src: self.0 }
+    }
+}
+
+struct SourceFile {
+    path: PathBuf,
+    chars: Box<[char]>,
+    newlines: Box<[usize]>,
+}
+
 #[derive(Default)]
 pub struct SourceManager {
-    char_contents: elsa::FrozenVec<Box<[char]>>,
-    paths_opened: elsa::index_set::FrozenIndexSet<PathBuf>,
+    files: elsa::FrozenVec<Box<SourceFile>>,
 }
 
 impl SourceManager {
@@ -19,23 +32,40 @@ impl SourceManager {
         Self::default()
     }
 
-    pub fn add_source(
-        &self,
-        content: Box<[char]>,
-        path: PathBuf,
-    ) -> Peekable<impl Iterator<Item = &char>> {
-        self.char_contents.push(content);
-        self.paths_opened.insert(path);
-        self.char_contents.last().unwrap().iter().peekable()
+    pub fn add_source(&self, content: &str, path: PathBuf) -> SourceId {
+        let chars: Box<[char]> = content.chars().collect::<Vec<_>>().into_boxed_slice();
+        let newlines: Box<[usize]> = chars
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| (c == '\n').then_some(i))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let id = SourceId(self.files.len());
+        self.files
+            .push(Box::new(SourceFile { path, chars, newlines }));
+        id
     }
 
-    pub fn is_opened(&self, path: &PathBuf) -> bool {
-        self.paths_opened.get(path).is_some()
+    pub fn chars(&self, id: SourceId) -> &[char] {
+        &self.files[id.0].chars
     }
 
-    pub fn latest(&self) -> (usize, &[char]) {
-        let src = self.char_contents.len() - 1;
-        (src, &self.char_contents[src])
+    pub fn path(&self, id: SourceId) -> &Path {
+        &self.files[id.0].path
+    }
+
+    pub fn eof_span(&self, id: SourceId) -> Span {
+        let len = self.files[id.0].chars.len();
+        id.span(len, len)
+    }
+
+    pub fn line_of_offset(&self, id: SourceId, offset: usize) -> usize {
+        let newlines = &self.files[id.0].newlines;
+        1 + newlines.partition_point(|&pos| pos < offset)
+    }
+
+    pub fn line_of_start(&self, span: &Span) -> usize {
+        self.line_of_offset(SourceId(span.src), span.start)
     }
 
     pub fn report(&self, err: &Error) {
@@ -43,9 +73,8 @@ impl SourceManager {
     }
 
     pub fn display(&self, span: &Span, msg: Option<String>, level: Level) {
-        let path = &self.paths_opened[span.src];
-        let content = &self.char_contents[span.src];
-        show(path, content, span, msg, level);
+        let file = &self.files[span.src];
+        show(&file.path, &file.chars, span, msg, level);
     }
 }
 

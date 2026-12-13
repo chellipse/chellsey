@@ -12,11 +12,16 @@ use std::{
 
 use anyhow::{Result, anyhow};
 
-use super::{HideSet, PPKind, PPToken, TokenKind, directive, filter_esc_nl_and_rep_comments};
-use crate::diagnostic::{SourceManager, Span};
+use super::{
+    HideSet, LogicalSource, PPKind, PPToken, TokenKind, TokenizedSource, directive, is_hash,
+};
+use crate::diagnostic::{SourceId, SourceManager, Span};
+
+const MAX_INCLUDE_DEPTH: usize = 200;
+const MAX_IF_EXPR_DEPTH: usize = 256;
 
 // N3220 6.10.10.2. This compiler supplies a freestanding environment.
-// String-valued __FILE__, __DATE__, and __TIME__ remain unsupported.
+// String-valued __DATE__ and __TIME__ remain unsupported.
 const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
     ("__STDC__", "1"),
     ("__STDC_VERSION__", "202311L"),
@@ -28,8 +33,97 @@ const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
     ("__STDC_UTF_32__", "1"),
 ];
 
-fn is_directive_start(t: &PPToken) -> bool {
-    t.nl && t.hs.is_empty() && t.kind == PPKind::Punct && matches!(t.text.as_str(), "#" | "%:")
+// N3220 6.10.10.1p2: predefined macro names shall not be defined or undefined.
+fn is_predefined_macro(name: &str) -> bool {
+    matches!(name, "__LINE__" | "__FILE__")
+        || PREDEFINED_NUMBERS.iter().any(|&(pre, _)| pre == name)
+}
+
+fn reject_predefined_target(rest: &[PPToken]) -> Result<()> {
+    if let Some(target) = rest.first()
+        && is_predefined_macro(&target.text)
+    {
+        return Err(target
+            .err("predefined macro cannot be defined or undefined")
+            .into());
+    }
+    Ok(())
+}
+
+fn format_diagnostic(name: &PPToken, rest: &[PPToken]) -> String {
+    format!(
+        "#{} {}",
+        name.text,
+        rest.iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+fn quote_file_name(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// N3220 6.10p1: a preprocessing file is a sequence of directive lines and text
+// lines. Because classification happens on phase-3 lines before macro
+// expansion, a `#` produced by expansion can never be treated as a directive
+// (6.10.5.5p3).
+enum Line<'t> {
+    Directive { tokens: &'t [PPToken], eol_phys: usize },
+    Text(&'t [PPToken]),
+}
+
+struct LineCursor<'t> {
+    source: &'t TokenizedSource,
+    next_idx: usize,
+}
+
+impl<'t> LineCursor<'t> {
+    fn new(source: &'t TokenizedSource) -> Self {
+        Self { source, next_idx: 0 }
+    }
+
+    fn peek(&self) -> Option<Line<'t>> {
+        let logical = self.source.line(self.next_idx)?;
+        let (first, tail) = logical
+            .tokens
+            .split_first()
+            .expect("TokenizedSource only records non-empty logical lines");
+        Some(if is_hash(first) {
+            Line::Directive { tokens: tail, eol_phys: logical.eol_phys }
+        } else {
+            Line::Text(logical.tokens)
+        })
+    }
+
+    fn next(&mut self) -> Option<Line<'t>> {
+        let line = self.peek()?;
+        self.next_idx += 1;
+        Some(line)
+    }
+
+    // Pull the next line only if it is a text line, preventing function-like
+    // macro invocations from crossing a directive.
+    fn next_text(&mut self) -> Option<&'t [PPToken]> {
+        let Line::Text(tokens) = self.peek()? else {
+            return None;
+        };
+        self.next_idx += 1;
+        Some(tokens)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -47,46 +141,54 @@ enum Conditional {
     Endif,
 }
 
-enum Directive {
-    Conditional(Conditional),
-    Define,
-    Undef,
-    Include,
-    Embed,
-    Line,
-    Error,
-    Warning,
-    Pragma,
+enum Directive<'t> {
+    Conditional { kind: Conditional, name: &'t PPToken, rest: &'t [PPToken] },
+    Define { name: &'t PPToken, rest: &'t [PPToken] },
+    Undef { name: &'t PPToken, rest: &'t [PPToken] },
+    Include { name: &'t PPToken, rest: &'t [PPToken] },
+    Embed { name: &'t PPToken, rest: &'t [PPToken] },
+    Line { name: &'t PPToken, rest: &'t [PPToken], eol_phys: usize },
+    Error { name: &'t PPToken, rest: &'t [PPToken] },
+    Warning { name: &'t PPToken, rest: &'t [PPToken] },
+    Pragma { name: &'t PPToken, rest: &'t [PPToken] },
     Null,
-    Unknown,
+    Unknown(&'t PPToken),
 }
 
-impl Directive {
-    fn parse(line: &[PPToken]) -> Self {
-        let Some(name) = line.first() else {
+impl<'t> Directive<'t> {
+    fn parse(tokens: &'t [PPToken], eol_phys: usize) -> Self {
+        let Some((name, rest)) = tokens.split_first() else {
             return Self::Null;
         };
         if name.kind != PPKind::Ident {
-            return Self::Unknown;
+            return Self::Unknown(name);
         }
         match name.text.as_str() {
-            "if" => Self::Conditional(Conditional::If(Condition::Expression)),
-            "ifdef" => Self::Conditional(Conditional::If(Condition::Defined)),
-            "ifndef" => Self::Conditional(Conditional::If(Condition::NotDefined)),
-            "elif" => Self::Conditional(Conditional::Elif(Condition::Expression)),
-            "elifdef" => Self::Conditional(Conditional::Elif(Condition::Defined)),
-            "elifndef" => Self::Conditional(Conditional::Elif(Condition::NotDefined)),
-            "else" => Self::Conditional(Conditional::Else),
-            "endif" => Self::Conditional(Conditional::Endif),
-            "define" => Self::Define,
-            "undef" => Self::Undef,
-            "include" => Self::Include,
-            "embed" => Self::Embed,
-            "line" => Self::Line,
-            "error" => Self::Error,
-            "warning" => Self::Warning,
-            "pragma" => Self::Pragma,
-            _ => Self::Unknown,
+            "if" => Self::Conditional { kind: Conditional::If(Condition::Expression), name, rest },
+            "ifdef" => Self::Conditional { kind: Conditional::If(Condition::Defined), name, rest },
+            "ifndef" => {
+                Self::Conditional { kind: Conditional::If(Condition::NotDefined), name, rest }
+            }
+            "elif" => {
+                Self::Conditional { kind: Conditional::Elif(Condition::Expression), name, rest }
+            }
+            "elifdef" => {
+                Self::Conditional { kind: Conditional::Elif(Condition::Defined), name, rest }
+            }
+            "elifndef" => {
+                Self::Conditional { kind: Conditional::Elif(Condition::NotDefined), name, rest }
+            }
+            "else" => Self::Conditional { kind: Conditional::Else, name, rest },
+            "endif" => Self::Conditional { kind: Conditional::Endif, name, rest },
+            "define" => Self::Define { name, rest },
+            "undef" => Self::Undef { name, rest },
+            "include" => Self::Include { name, rest },
+            "embed" => Self::Embed { name, rest },
+            "line" => Self::Line { name, rest, eol_phys },
+            "error" => Self::Error { name, rest },
+            "warning" => Self::Warning { name, rest },
+            "pragma" => Self::Pragma { name, rest },
+            _ => Self::Unknown(name),
         }
     }
 }
@@ -113,203 +215,44 @@ struct Cond {
     span: Span,
 }
 
-pub struct Preprocessor<'a> {
-    sm: &'a SourceManager,
-    // N3220 6.10.3: included definitions remain visible in the includer.
-    macros: directive::Macros,
-    files: HashMap<PathBuf, Vec<PPToken>>,
-    paths: Vec<PathBuf>,
-    lines: HashMap<usize, Vec<usize>>,
-}
+// Per-file conditional nesting state (N3220 6.10.2): groups must balance
+// within the source file that opened them.
+struct CondStack(Vec<Cond>);
 
-impl<'a> Preprocessor<'a> {
-    pub fn new(sm: &'a SourceManager) -> Self {
-        Self {
-            sm,
-            macros: directive::Macros::default(),
-            files: HashMap::new(),
-            paths: Vec::new(),
-            lines: HashMap::new(),
-        }
+impl CondStack {
+    fn new() -> Self {
+        Self(Vec::new())
     }
 
-    /// Preprocess `path` and everything it includes into one pp-token stream.
-    /// The span is the root file's end, for diagnostics at end of input.
-    pub fn process(mut self, path: impl AsRef<Path>) -> Result<(Vec<PPToken>, Span)> {
-        let path = fs::canonicalize(path)?;
-        self.paths.push(path.clone());
-        let content = self.open(&path)?;
-        let (src, source) = self.sm.latest();
-        let eof = Span { src, start: source.len(), end: source.len() };
-        Ok((self.run(&content)?, eof))
+    fn is_active(&self) -> bool {
+        self.0.last().is_none_or(|c| c.branch.active())
     }
 
-    fn open(&self, path: &Path) -> Result<Vec<&'a char>> {
-        let buf = fs::read_to_string(path)?;
-        let iter = self.sm.add_source(
-            buf.chars().collect::<Vec<_>>().into_boxed_slice(),
-            path.to_path_buf(),
-        );
-        Ok(filter_esc_nl_and_rep_comments(iter))
+    fn enclosing_active(&self) -> bool {
+        self.0.iter().rev().nth(1).is_none_or(|c| c.branch.active())
     }
 
-    /// Translation phase 4: execute directives and expand macros, in one
-    /// left-to-right scan (so definitions apply only to uses after them, and
-    /// `#undef` takes effect mid-file). Conditional groups must balance
-    /// within the file: the `Cond` stack is per `run` call.
-    fn run(&mut self, content: &[&'a char]) -> Result<Vec<PPToken>> {
-        let tokens = self.pp_tokenize(content)?;
-        let (src, source) = self.sm.latest();
-        self.lines.insert(
-            src,
-            source
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| (*c == '\n').then_some(i))
-                .collect(),
-        );
-        if let Some(path) = self.paths.last() {
-            self.files.insert(path.clone(), tokens.clone());
-        }
-        self.run_tokens(tokens)
-    }
-
-    fn run_tokens(&mut self, mut tokens: Vec<PPToken>) -> Result<Vec<PPToken>> {
-        if let Some(anchor) = tokens.first() {
-            for &(name, value) in PREDEFINED_NUMBERS {
-                if !self.macros.contains_key(name) {
-                    self.set_number(name, value, anchor)?;
-                }
-            }
-        }
-        let mut conds: Vec<Cond> = Vec::new();
-        let mut i = 0;
-
-        while i < tokens.len() {
-            let active = conds.last().is_none_or(|c| c.branch.active());
-            if is_directive_start(&tokens[i]) {
-                // the directive line runs to the next token that starts a line
-                let eol = tokens[i + 1..]
-                    .iter()
-                    .position(|x| x.nl)
-                    .map_or(tokens.len(), |n| i + 1 + n);
-                let line = &tokens[i + 1..eol];
-                let directive = Directive::parse(line);
-                if !active && !matches!(directive, Directive::Conditional(_)) {
-                    tokens.drain(i..eol);
-                    continue;
-                }
-                let name = line.first().unwrap_or(&tokens[i]);
-                let rest = line.get(1..).unwrap_or_default();
-                self.set_line(name)?;
-                if matches!(directive, Directive::Define | Directive::Undef)
-                    && let Some(target) = rest.first()
-                    && (target.text == "__LINE__"
-                        || PREDEFINED_NUMBERS
-                            .iter()
-                            .any(|(name, _)| *name == target.text))
-                {
-                    return Err(target
-                        .err("predefined macro cannot be defined or undefined")
-                        .into());
-                }
-                match directive {
-                    Directive::Conditional(kind) => self.conditional(&mut conds, kind, line)?,
-                    Directive::Null => {}
-                    Directive::Pragma => self.pragma(name, rest)?,
-                    Directive::Unknown => {
-                        return Err(name
-                            .err("unknown or malformed preprocessing directive")
-                            .into());
-                    }
-                    Directive::Embed => {
-                        let more = self.embed(name, rest)?;
-                        let count = more.len();
-                        tokens.splice(i..eol, more);
-                        i += count;
-                        continue;
-                    }
-                    Directive::Error | Directive::Warning => {
-                        let message = format!(
-                            "#{} {}",
-                            name.text,
-                            rest.iter()
-                                .map(|t| t.text.as_str())
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        );
-                        if matches!(directive, Directive::Error) {
-                            return Err(name.err(message).into());
-                        }
-                        self.sm.display(
-                            &name.span,
-                            Some(message),
-                            crate::diagnostic::Level::WARNING,
-                        );
-                    }
-                    Directive::Line => self.line_directive(name, rest)?,
-                    Directive::Include => {
-                        let more = self.include(name, rest)?;
-                        let count = more.len();
-                        tokens.splice(i..eol, more);
-                        i += count;
-                        continue;
-                    }
-                    Directive::Define => directive::define(&mut self.macros, name, rest)?,
-                    Directive::Undef => directive::undef(&mut self.macros, name, rest)?,
-                }
-                tokens.drain(i..eol);
-            } else if !active {
-                // skipped group: drop everything up to the next directive line
-                let end = tokens[i + 1..]
-                    .iter()
-                    .position(|t| is_directive_start(t))
-                    .map_or(tokens.len(), |n| i + 1 + n);
-                tokens.drain(i..end);
-            } else {
-                if tokens[i].kind == PPKind::Ident && tokens[i].hs.is_empty() {
-                    self.set_line(&tokens[i])?;
-                }
-                if !directive::try_expand_at(&mut tokens, i, &self.macros)? {
-                    i += 1;
-                }
-            }
-            // when try_expand_at expanded, stay at `i` and rescan the splice
-        }
-
-        if let Some(c) = conds.last() {
-            return Err(c
-                .span
-                .clone()
-                .into_error(anyhow!("unterminated conditional directive"))
-                .into());
-        }
-
-        Ok(tokens)
-    }
-
-    fn conditional(
-        &self,
-        conds: &mut Vec<Cond>,
+    fn step(
+        &mut self,
         kind: Conditional,
-        line: &[PPToken],
+        name: &PPToken,
+        rest: &[PPToken],
+        eval: impl FnOnce(Condition) -> Result<bool>,
     ) -> Result<()> {
-        let name = &line[0];
-        let rest = &line[1..];
-        let enclosing_active = conds.iter().rev().nth(1).is_none_or(|c| c.branch.active());
+        let enclosing_active = self.enclosing_active();
         match kind {
             Conditional::If(condition) => {
-                let branch = if !conds.last().is_none_or(|c| c.branch.active()) {
+                let branch = if !self.is_active() {
                     Branch::Suppressed
-                } else if self.branch_value(condition, name, rest)? {
+                } else if eval(condition)? {
                     Branch::Active
                 } else {
                     Branch::Seeking
                 };
-                conds.push(Cond { branch, span: name.span.clone() });
+                self.0.push(Cond { branch, span: name.span.clone() });
             }
             Conditional::Elif(condition) => {
-                let Some(c) = conds.last_mut() else {
+                let Some(c) = self.0.last_mut() else {
                     return Err(name.err(format!("`#{}` without `#if`", name.text)).into());
                 };
                 c.branch = match c.branch {
@@ -317,7 +260,7 @@ impl<'a> Preprocessor<'a> {
                         return Err(name.err(format!("`#{}` after `#else`", name.text)).into());
                     }
                     Branch::Seeking => {
-                        if self.branch_value(condition, name, rest)? {
+                        if eval(condition)? {
                             Branch::Active
                         } else {
                             Branch::Seeking
@@ -328,7 +271,7 @@ impl<'a> Preprocessor<'a> {
                 };
             }
             Conditional::Else => {
-                let Some(c) = conds.last_mut() else {
+                let Some(c) = self.0.last_mut() else {
                     return Err(name.err("`#else` without `#if`").into());
                 };
                 if matches!(c.branch, Branch::Else(_)) {
@@ -340,14 +283,253 @@ impl<'a> Preprocessor<'a> {
                 c.branch = Branch::Else(matches!(c.branch, Branch::Seeking));
             }
             Conditional::Endif => {
-                let Some(_) = conds.pop() else {
+                if self.0.pop().is_none() {
                     return Err(name.err("`#endif` without `#if`").into());
-                };
+                }
                 if enclosing_active && let Some(extra) = rest.first() {
                     return Err(extra.err("extra tokens after `#endif`").into());
                 }
             }
         }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        if let Some(c) = self.0.last() {
+            return Err(c
+                .span
+                .clone()
+                .into_error(anyhow!("unterminated conditional directive"))
+                .into());
+        }
+        Ok(())
+    }
+}
+
+// Per-file presumed line and file name for `#line`, `__LINE__`, and `__FILE__`
+// (N3220 6.10.6, 6.10.10.1). Physical locations stay owned by `SourceManager`.
+struct PresumedLocation {
+    src: SourceId,
+    line_offset: i64,
+    file: String,
+}
+
+impl PresumedLocation {
+    fn for_source(sm: &SourceManager, src: SourceId) -> Self {
+        Self { src, line_offset: 0, file: quote_file_name(sm.path(src)) }
+    }
+
+    fn line(&self, sm: &SourceManager, span: &Span) -> u64 {
+        let phys = sm.line_of_start(span) as i64;
+        u64::try_from(phys + self.line_offset).unwrap_or(1)
+    }
+
+    fn apply_line(
+        &mut self,
+        sm: &SourceManager,
+        eol_phys: usize,
+        new_line: u32,
+        new_file: Option<String>,
+    ) {
+        let next_phys = sm.line_of_offset(self.src, eol_phys) as i64 + 1;
+        self.line_offset = new_line as i64 - next_phys;
+        if let Some(file) = new_file {
+            self.file = file;
+        }
+    }
+}
+
+/// Pull following text lines into `buf` only as far as needed to see whether
+/// `buf[0]` is a function-like macro invocation and to balance its `(...)`.
+fn fill_invocation(buf: &mut Vec<PPToken>, lines: &mut LineCursor<'_>) {
+    if buf.len() == 1
+        && let Some(more) = lines.next_text()
+    {
+        buf.extend_from_slice(more);
+    }
+    let Some(lparen) = buf.get(1) else {
+        return;
+    };
+    if !(lparen.kind == PPKind::Punct && lparen.text == "(") {
+        return;
+    }
+    let mut depth: usize = 0;
+    let mut scan = 1;
+    loop {
+        while let Some(tok) = buf.get(scan) {
+            scan += 1;
+            if tok.kind == PPKind::Punct {
+                if tok.text == "(" {
+                    depth += 1;
+                } else if tok.text == ")" {
+                    depth -= 1;
+                    if depth == 0 {
+                        return;
+                    }
+                }
+            }
+        }
+        let Some(more) = lines.next_text() else {
+            return;
+        };
+        buf.extend_from_slice(more);
+    }
+}
+
+pub struct Preprocessor<'a> {
+    sm: &'a SourceManager,
+    // N3220 6.10.3: included definitions remain visible in the includer.
+    macros: directive::Macros,
+    loaded: HashMap<PathBuf, SourceId>,
+}
+
+impl<'a> Preprocessor<'a> {
+    pub fn new(sm: &'a SourceManager) -> Self {
+        Self {
+            sm,
+            macros: directive::Macros::default(),
+            loaded: HashMap::new(),
+        }
+    }
+
+    /// Preprocess `path` and everything it includes into one pp-token stream.
+    /// The span is the root file's end, for diagnostics at end of input.
+    pub fn process(mut self, path: impl AsRef<Path>) -> Result<(Vec<PPToken>, Span)> {
+        let path = fs::canonicalize(path)?;
+        let src = self.load_file(&path)?;
+        let eof = self.sm.eof_span(src);
+        let mut out = Vec::new();
+        self.run_file(src, 0, &mut out)?;
+        Ok((out, eof))
+    }
+
+    fn load_file(&mut self, path: &Path) -> Result<SourceId> {
+        if let Some(&id) = self.loaded.get(path) {
+            return Ok(id);
+        }
+        let buf = fs::read_to_string(path)?;
+        let id = self.sm.add_source(&buf, path.to_path_buf());
+        self.loaded.insert(path.to_path_buf(), id);
+        Ok(id)
+    }
+
+    /// Translation phase 4: walk a file's logical lines, executing directives
+    /// under per-file conditional state and expanding live text lines into
+    /// `out`.
+    fn run_file(&mut self, src: SourceId, depth: usize, out: &mut Vec<PPToken>) -> Result<()> {
+        let tokenized = LogicalSource::from_physical(src, self.sm.chars(src)).tokenize()?;
+        let mut presumed = PresumedLocation::for_source(self.sm, src);
+        let anchor = tokenized
+            .first_span()
+            .cloned()
+            .unwrap_or_else(|| self.sm.eof_span(src));
+        if depth == 0 {
+            self.init_predefined(&anchor);
+        }
+        self.sync_location(&presumed, &anchor);
+
+        let mut conds = CondStack::new();
+        let mut lines = LineCursor::new(&tokenized);
+
+        while let Some(line) = lines.next() {
+            match line {
+                Line::Directive { tokens, eol_phys } => {
+                    let dir = Directive::parse(tokens, eol_phys);
+                    if !conds.is_active() && !matches!(dir, Directive::Conditional { .. }) {
+                        continue;
+                    }
+                    match dir {
+                        Directive::Null => {}
+                        Directive::Unknown(name) => {
+                            return Err(name
+                                .err("unknown or malformed preprocessing directive")
+                                .into());
+                        }
+                        Directive::Conditional { kind, name, rest } => {
+                            self.sync_location(&presumed, &name.span);
+                            conds.step(kind, name, rest, |c| self.branch_value(c, name, rest))?;
+                        }
+                        Directive::Define { name, rest } => {
+                            reject_predefined_target(rest)?;
+                            directive::define(&mut self.macros, name, rest)?;
+                        }
+                        Directive::Undef { name, rest } => {
+                            reject_predefined_target(rest)?;
+                            directive::undef(&mut self.macros, name, rest)?;
+                        }
+                        Directive::Pragma { name, rest } => self.pragma(name, rest)?,
+                        Directive::Line { name, rest, eol_phys } => {
+                            self.sync_location(&presumed, &name.span);
+                            self.line_directive(&mut presumed, name, rest, eol_phys)?;
+                        }
+                        Directive::Error { name, rest } => {
+                            return Err(name.err(format_diagnostic(name, rest)).into());
+                        }
+                        Directive::Warning { name, rest } => {
+                            self.sm.display(
+                                &name.span,
+                                Some(format_diagnostic(name, rest)),
+                                crate::diagnostic::Level::WARNING,
+                            );
+                        }
+                        Directive::Embed { name, rest } => {
+                            self.sync_location(&presumed, &name.span);
+                            out.extend(self.embed(src, name, rest)?);
+                        }
+                        Directive::Include { name, rest } => {
+                            self.sync_location(&presumed, &name.span);
+                            self.include(src, depth, name, rest, out)?;
+                        }
+                    }
+                }
+                Line::Text(tokens) => {
+                    if conds.is_active() {
+                        self.expand_text(tokens, &mut lines, &presumed, out)?;
+                    }
+                }
+            }
+        }
+
+        conds.finish()
+    }
+
+    fn expand_text(
+        &mut self,
+        first_line: &[PPToken],
+        lines: &mut LineCursor<'_>,
+        presumed: &PresumedLocation,
+        out: &mut Vec<PPToken>,
+    ) -> Result<()> {
+        let mut buf = first_line.to_vec();
+        let mut pos = 0;
+
+        while pos < buf.len() {
+            let tok = &buf[pos];
+            let expandable = tok.kind == PPKind::Ident
+                && !tok.hs.hides(&tok.text)
+                && self.macros.contains_key(&tok.text);
+            if !expandable {
+                pos += 1;
+                continue;
+            }
+
+            if pos > 0 {
+                out.extend(buf.drain(..pos));
+                pos = 0;
+            }
+
+            fill_invocation(&mut buf, lines);
+
+            if buf[0].hs.is_empty() {
+                self.sync_location(presumed, &buf[0].span);
+            }
+
+            if !directive::try_expand_at(&mut buf, 0, &self.macros)? {
+                pos = 1;
+            }
+        }
+
+        out.extend(buf);
         Ok(())
     }
 
@@ -368,22 +550,28 @@ impl<'a> Preprocessor<'a> {
         }
     }
 
-    fn set_number(&mut self, name: &str, value: &str, anchor: &PPToken) -> Result<()> {
-        let mut token = anchor.clone();
-        token.text = value.to_owned();
-        token.kind = PPKind::PPNumber;
-        token.nl = false;
-        token.ws = true;
-        self.macros
-            .insert(name.to_owned(), directive::MacroDef::parse(&[token])?);
-        Ok(())
+    fn init_predefined(&mut self, anchor: &Span) {
+        for &(name, value) in PREDEFINED_NUMBERS {
+            self.set_predefined(name, PPKind::PPNumber, value.to_owned(), anchor.clone());
+        }
     }
 
-    fn set_line(&mut self, anchor: &PPToken) -> Result<()> {
-        let line = self.lines.get(&anchor.span.src).map_or(1, |lines| {
-            1 + lines.partition_point(|pos| *pos < anchor.span.start)
-        });
-        self.set_number("__LINE__", &line.to_string(), anchor)
+    fn set_predefined(&mut self, name: &str, kind: PPKind, text: String, span: Span) {
+        let token = PPToken { text, kind, nl: false, ws: true, span, hs: HideSet::default() };
+        let def = directive::MacroDef::parse(&[token])
+            .expect("single-token predefined macro definition is valid");
+        self.macros.insert(name.to_owned(), def);
+    }
+
+    fn sync_location(&mut self, presumed: &PresumedLocation, span: &Span) {
+        let line = presumed.line(self.sm, span);
+        self.set_predefined("__LINE__", PPKind::PPNumber, line.to_string(), span.clone());
+        self.set_predefined(
+            "__FILE__",
+            PPKind::StrLit,
+            presumed.file.clone(),
+            span.clone(),
+        );
     }
 
     fn pragma(&self, name: &PPToken, rest: &[PPToken]) -> Result<()> {
@@ -430,38 +618,52 @@ impl<'a> Preprocessor<'a> {
         Ok(())
     }
 
-    fn line_directive(&self, name: &PPToken, rest: &[PPToken]) -> Result<()> {
+    // N3220 6.10.6: update the current file's presumed line and optional file name.
+    fn line_directive(
+        &self,
+        presumed: &mut PresumedLocation,
+        name: &PPToken,
+        rest: &[PPToken],
+        eol_phys: usize,
+    ) -> Result<()> {
         let mut line = rest.to_vec();
         directive::expand(&mut line, &self.macros)?;
         let Some(number) = line.first() else {
             return Err(name.err("expected line number in `#line` directive").into());
         };
         let digits = number.text.replace('\'', "");
-        if number.kind != PPKind::PPNumber
-            || !digits.bytes().all(|b| b.is_ascii_digit())
-            || !digits
-                .parse::<u32>()
-                .is_ok_and(|n| (1..=2147483647).contains(&n))
-        {
+        let new_line =
+            if number.kind == PPKind::PPNumber && digits.bytes().all(|b| b.is_ascii_digit()) {
+                digits
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (1..=2147483647).contains(n))
+            } else {
+                None
+            };
+        let Some(new_line) = new_line else {
             return Err(number
                 .err("invalid line number in `#line` directive")
                 .into());
-        }
-        if let Some(file) = line.get(1) {
+        };
+        let new_file = if let Some(file) = line.get(1) {
             if file.kind != PPKind::StrLit || !file.text.starts_with('"') {
                 return Err(file.err("expected file string in `#line` directive").into());
             }
-        }
+            Some(file.text.clone())
+        } else {
+            None
+        };
         if let Some(extra) = line.get(2) {
             return Err(extra.err("extra tokens in `#line` directive").into());
         }
-        // N3220 6.10.6: validated but ignored until SourceManager can represent
-        // presumed locations independently of the physical spans it renders.
+        presumed.apply_line(self.sm, eol_phys, new_line, new_file);
         Ok(())
     }
 
     fn resource_operand(
         &self,
+        current_src: SourceId,
         name: &PPToken,
         rest: &[PPToken],
     ) -> Result<(PathBuf, Vec<PPToken>)> {
@@ -503,9 +705,9 @@ impl<'a> Preprocessor<'a> {
         // N3220 6.10.3 and 6.10.4: quoted names search the includer's directory
         // first; the implementation's angle-header search directory is the cwd.
         let local = self
-            .paths
-            .last()
-            .and_then(|p| p.parent())
+            .sm
+            .path(current_src)
+            .parent()
             .unwrap_or(Path::new("."))
             .join(header);
         let path = if quoted && local.is_file() {
@@ -516,8 +718,13 @@ impl<'a> Preprocessor<'a> {
         Ok((path, operand[used..].to_vec()))
     }
 
-    fn embed(&self, name: &PPToken, rest: &[PPToken]) -> Result<Vec<PPToken>> {
-        let (path, parameters) = self.resource_operand(name, rest)?;
+    fn embed(
+        &self,
+        current_src: SourceId,
+        name: &PPToken,
+        rest: &[PPToken],
+    ) -> Result<Vec<PPToken>> {
+        let (path, parameters) = self.resource_operand(current_src, name, rest)?;
         let mut limit = None;
         let mut prefix = None;
         let mut suffix = None;
@@ -612,11 +819,18 @@ impl<'a> Preprocessor<'a> {
         Ok(result)
     }
 
-    fn include(&mut self, name: &PPToken, rest: &[PPToken]) -> Result<Vec<PPToken>> {
-        if self.paths.len() > 200 {
+    fn include(
+        &mut self,
+        current_src: SourceId,
+        depth: usize,
+        name: &PPToken,
+        rest: &[PPToken],
+        out: &mut Vec<PPToken>,
+    ) -> Result<()> {
+        if depth >= MAX_INCLUDE_DEPTH {
             return Err(name.err("include nesting exceeds 200").into());
         }
-        let (path, trailing) = self.resource_operand(name, rest)?;
+        let (path, trailing) = self.resource_operand(current_src, name, rest)?;
         if let Some(extra) = trailing.first() {
             return Err(extra.err("extra tokens in `#include` directive").into());
         }
@@ -624,17 +838,10 @@ impl<'a> Preprocessor<'a> {
         let path = fs::canonicalize(&path)
             .map_err(|e| anchor.err(format!("cannot include {}: {e}", path.display())))?;
         let header = path.display();
-        self.paths.push(path.clone());
-        let result = if let Some(tokens) = self.files.get(&path).cloned() {
-            self.run_tokens(tokens)
-        } else {
-            match self.open(&path) {
-                Ok(content) => self.run(&content),
-                Err(e) => Err(anchor.err(format!("cannot include {header}: {e}")).into()),
-            }
-        };
-        self.paths.pop();
-        result
+        let src = self
+            .load_file(&path)
+            .map_err(|e| anchor.err(format!("cannot include {header}: {e}")))?;
+        self.run_file(src, depth + 1, out)
     }
 
     // N3220 6.10.2p13 protects defined operands before ordinary replacement.
@@ -644,8 +851,7 @@ impl<'a> Preprocessor<'a> {
                 .err(format!("`#{}` with no expression", name.text))
                 .into());
         }
-        let mut line = rest.to_vec();
-        self.resolve_defined(&mut line)?;
+        let mut line = self.resolve_defined(rest);
         directive::expand(&mut line, &self.macros)?;
         let value = Eval { tokens: &line, pos: 0, anchor: name, depth: 0 }.parse()?;
         Ok(value.truthy())
@@ -654,48 +860,43 @@ impl<'a> Preprocessor<'a> {
     // N3220 6.10.2p13: valid defined operands are protected from replacement.
     // A bare defined in an unused argument can disappear during replacement;
     // malformed surviving uses are diagnosed by Eval.
-    fn resolve_defined(&self, line: &mut Vec<PPToken>) -> Result<()> {
+    fn resolve_defined(&self, tokens: &[PPToken]) -> Vec<PPToken> {
+        let mut out = Vec::with_capacity(tokens.len());
         let mut i = 0;
-        while i < line.len() {
-            if !(line[i].kind == PPKind::Ident && line[i].text == "defined") {
-                i += 1;
-                continue;
-            }
-            let (name, used) = match &line[i + 1..] {
-                [PPToken { text, kind: PPKind::Ident, .. }, ..] => (text, 2),
-                [
-                    PPToken { text: l, kind: PPKind::Punct, .. },
-                    PPToken { text, kind: PPKind::Ident, .. },
-                    PPToken { text: r, kind: PPKind::Punct, .. },
-                    ..,
-                ] if l == "(" && r == ")" => (text, 4),
-                _ => {
-                    i += 1;
+        while i < tokens.len() {
+            if tokens[i].kind == PPKind::Ident && tokens[i].text == "defined" {
+                let matched = match &tokens[i + 1..] {
+                    [PPToken { text, kind: PPKind::Ident, .. }, ..] => Some((text, 2)),
+                    [
+                        PPToken { text: l, kind: PPKind::Punct, .. },
+                        PPToken { text, kind: PPKind::Ident, .. },
+                        PPToken { text: r, kind: PPKind::Punct, .. },
+                        ..,
+                    ] if l == "(" && r == ")" => Some((text, 4)),
+                    _ => None,
+                };
+                if let Some((name, used)) = matched {
+                    out.push(PPToken {
+                        text: if self.macros.contains_key(name) {
+                            "1"
+                        } else {
+                            "0"
+                        }
+                        .to_owned(),
+                        kind: PPKind::PPNumber,
+                        nl: false,
+                        ws: tokens[i].ws,
+                        span: tokens[i].span.clone(),
+                        hs: HideSet::default(),
+                    });
+                    i += used;
                     continue;
                 }
-            };
-            let value = if self.macros.contains_key(name) {
-                "1"
-            } else {
-                "0"
-            };
-            let tok = PPToken {
-                text: value.to_string(),
-                kind: PPKind::PPNumber,
-                nl: false,
-                ws: line[i].ws,
-                span: line[i].span.clone(),
-                hs: HideSet::default(),
-            };
-            line.splice(i..i + used, std::iter::once(tok));
+            }
+            out.push(tokens[i].clone());
             i += 1;
         }
-        Ok(())
-    }
-
-    fn pp_tokenize(&self, s: &[&char]) -> Result<Vec<PPToken>> {
-        let (src, content) = self.sm.latest();
-        super::pp_tokenize(s, content, src)
+        out
     }
 }
 
@@ -807,11 +1008,13 @@ impl<'t> Eval<'t> {
     /// of `?:`, the short-circuited side of `&&`/`||`): parsing continues but
     /// value errors like division by zero must not fire there.
     fn expr(&mut self, min_bp: u8, live: bool) -> Result<PPInt> {
-        if self.depth >= 256 {
+        if self.depth >= MAX_IF_EXPR_DEPTH {
             return Err(self
                 .peek()
                 .unwrap_or(self.anchor)
-                .err("`#if` expression nesting exceeds 256")
+                .err(format!(
+                    "`#if` expression nesting exceeds {MAX_IF_EXPR_DEPTH}"
+                ))
                 .into());
         }
         self.depth += 1;
@@ -1008,12 +1211,10 @@ mod tests {
     /// directives + macro expansion) over a source string.
     fn try_preprocess_str(s: &str) -> Result<Vec<PPToken>> {
         let sm = SourceManager::new();
-        let iter = sm.add_source(
-            s.chars().collect::<Vec<_>>().into_boxed_slice(),
-            std::path::PathBuf::from("test.c"),
-        );
-        let content = filter_esc_nl_and_rep_comments(iter);
-        Preprocessor::new(&sm).run(&content)
+        let src = sm.add_source(s, std::path::PathBuf::from("test.c"));
+        let mut out = Vec::new();
+        Preprocessor::new(&sm).run_file(src, 0, &mut out)?;
+        Ok(out)
     }
 
     fn preprocess_str(s: &str) -> Vec<PPToken> {
@@ -1279,5 +1480,211 @@ mod tests {
             rendered.trim_start(),
             listing.join("\n")
         ));
+    }
+
+    #[test]
+    fn line_directive_and_file_macro() {
+        let src = "\
+__LINE__ __FILE__
+#line 100 \"virtual.c\"
+__LINE__ __FILE__
+__LINE__
+#line 200
+__LINE__ __FILE__
+#line 1'000 \"sep.c\"
+__LINE__ __FILE__
+#define N 50
+#define F \"macro.c\"
+#line N F
+__LINE__ __FILE__
+#define HERE_LINE __LINE__
+#define HERE_FILE __FILE__
+HERE_LINE HERE_FILE
+#if __LINE__ == 54 && defined(__FILE__)
+ok
+#endif
+#if 0
+#line 999 \"ignored.c\"
+#endif
+__LINE__ __FILE__
+#line \\
+77
+__LINE__
+#line 88 /*
+*/
+__LINE__
+";
+        let toks = preprocess_str(src);
+        assert_eq!(
+            texts(&toks),
+            [
+                "1",
+                "\"test.c\"",
+                "100",
+                "\"virtual.c\"",
+                "101",
+                "200",
+                "\"virtual.c\"",
+                "1000",
+                "\"sep.c\"",
+                "50",
+                "\"macro.c\"",
+                "53",
+                "\"macro.c\"",
+                "ok",
+                "60",
+                "\"macro.c\"",
+                "77",
+                "88",
+            ]
+        );
+        assert_eq!(toks[1].kind, PPKind::StrLit);
+        assert_eq!(toks[3].kind, PPKind::StrLit);
+
+        // Verify `__FILE__` promotes and participates in phase-6 concatenation.
+        let promoted = super::super::promote_all(preprocess_str(
+            "#line 1 \"dir\\\\file.c\"\n__FILE__ \":1\"\n",
+        ))
+        .unwrap();
+        assert_eq!(promoted.len(), 1);
+        assert!(matches!(
+            &promoted[0].kind,
+            TokenKind::StrLit { value, .. } if value == b"dir\\file.c:1"
+        ));
+    }
+
+    fn with_temp_dir(name: &str, f: impl FnOnce(&Path)) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "chellsey-pp-{name}-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&dir)));
+        let _ = fs::remove_dir_all(&dir);
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    fn line_and_file_scoped_across_include() {
+        with_temp_dir("line-file", |dir| {
+            let inner = dir.join("inner.h");
+            let outer = dir.join("outer.c");
+            fs::write(
+                &inner,
+                "__LINE__ __FILE__\n#line 500 \"in_virtual.h\"\n__LINE__ __FILE__\n#define CALLER_FILE __FILE__\n#define CALLER_LINE __LINE__\n",
+            )
+            .unwrap();
+            fs::write(
+                &outer,
+                "#line 100 \"out_virtual.c\"\n__LINE__ __FILE__\n#include \"inner.h\"\n__LINE__ __FILE__\nCALLER_LINE CALLER_FILE\n",
+            )
+            .unwrap();
+
+            let sm = SourceManager::new();
+            let (toks, _) = Preprocessor::new(&sm).process(&outer).unwrap();
+            let inner_lit = quote_file_name(&fs::canonicalize(&inner).unwrap());
+            assert_eq!(
+                texts(&toks),
+                [
+                    "100",
+                    "\"out_virtual.c\"",
+                    "1",
+                    inner_lit.as_str(),
+                    "500",
+                    "\"in_virtual.h\"",
+                    "102",
+                    "\"out_virtual.c\"",
+                    "103",
+                    "\"out_virtual.c\"",
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn diagnostics_report_physical_location_after_line_directive() {
+        let sm = SourceManager::new();
+        let src = sm.add_source(
+            "#line 999 \"fake.c\"\n#error boom\n",
+            PathBuf::from("real.c"),
+        );
+        let mut out = Vec::new();
+        let err = Preprocessor::new(&sm)
+            .run_file(src, 0, &mut out)
+            .unwrap_err();
+        let diag = err.downcast_ref::<crate::diagnostic::Error>().unwrap();
+        assert_eq!(sm.line_of_start(&diag.span), 2);
+        assert_eq!(sm.path(src), Path::new("real.c"));
+    }
+
+    #[test]
+    fn predefined_file_cannot_be_defined_or_undefined() {
+        for bad in ["#define __FILE__ \"x\"\n", "#undef __FILE__\n"] {
+            let err = try_preprocess_str(bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("predefined macro cannot be defined or undefined"),
+                "{bad}: {err}"
+            );
+            assert!(err.downcast_ref::<crate::diagnostic::Error>().is_some());
+        }
+    }
+
+    #[test]
+    fn multiline_invocation_stops_at_directive() {
+        let src = "\
+#define ADD(a, b) ((a) + (b))
+ADD(1,
+    2)
+ADD
+(3, 4)
+ADD(5
+#define X 9
+, 6)
+X
+";
+        let toks = preprocess_str(src);
+        assert_eq!(
+            texts(&toks),
+            [
+                "(", "(", "1", ")", "+", "(", "2", ")", ")", "(", "(", "3", ")", "+", "(", "4",
+                ")", ")", "ADD", "(", "5", ",", "6", ")", "9",
+            ]
+        );
+    }
+
+    #[test]
+    fn macro_produced_hash_is_not_directive_and_skipped_include_is_not_opened() {
+        let src = "\
+#define HASH #
+HASH define X 1
+X
+#if 0
+#include \"does_not_exist_anywhere_12345.h\"
+#endif
+";
+        assert_eq!(texts(&preprocess_str(src)), ["#", "define", "X", "1", "X"]);
+    }
+
+    #[test]
+    fn conditionals_must_balance_within_one_file() {
+        with_temp_dir("cond-balance", |dir| {
+            let inc = dir.join("unbalanced.h");
+            let main = dir.join("main.c");
+            fs::write(&inc, "#if 1\nint a;\n").unwrap();
+            fs::write(&main, "#include \"unbalanced.h\"\n#endif\n").unwrap();
+
+            let sm = SourceManager::new();
+            let err = Preprocessor::new(&sm).process(&main).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("unterminated conditional directive")
+            );
+        });
     }
 }
