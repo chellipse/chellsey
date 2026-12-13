@@ -1,0 +1,17 @@
+//! Backend pipeline: BB IR → ABI classification & instruction selection →
+//! assembly rendering / byte encoding → relocatable ELF object.
+
+pub mod abi;
+pub mod machine;
+pub mod object;
+pub mod select;
+
+pub use abi::{
+    AbiError, AbiNorm, AbiParam, ArgLoc, CallConv, RetLoc, Signature, SysV64, TransportPlan,
+};
+pub use machine::{
+    EncodedFunc, EncodedProgram, InstSink, MFunc, MInst, MProgram, Reloc, RelocKind,
+    encode_program as encode, render_asm,
+};
+pub use object::emit_object;
+pub use select::{FrameLayout, select_program as select};

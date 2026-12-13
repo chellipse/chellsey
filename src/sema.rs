@@ -252,11 +252,6 @@ impl Sema {
             }
         }
         self.scopes.pop();
-        if params.len() > 6 {
-            return Err(span.clone().into_error(anyhow!(
-                "more than 6 parameters are not yet supported (TBD)"
-            )));
-        }
         Ok(FuncTy {
             ret,
             params: params.iter().map(|p| p.ty.clone()).collect(),

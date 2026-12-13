@@ -1,0 +1,888 @@
+//! x86-64 machine instructions, instruction-stream consumer interface,
+//! textual assembly renderer, and byte encoder.
+//!
+//! Operand types restrict each opcode to legal x86-64 forms: allocatable
+//! registers exclude `rsp`/`rbp` so ordinary instructions cannot clobber frame
+//! state and plain `[reg]` operands never hit ModRM SIB/RIP escapes; scalar
+//! widths and load extensions are closed enums rather than raw byte counts.
+
+use std::fmt;
+use std::num::NonZeroI32;
+
+/// Allocatable general-purpose registers (scratch and SysV argument registers).
+/// Frame registers (`rsp`/`rbp`) are excluded so `Mem::Indirect` never collides
+/// with the ModRM `rm=4` (SIB) or `rm=5` (RIP-relative) escapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reg {
+    Rax,
+    Rcx,
+    Rdx,
+    Rsi,
+    Rdi,
+    R8,
+    R9,
+}
+
+impl Reg {
+    /// Hardware register number; values >= 8 set REX.R or REX.B.
+    pub fn code(self) -> u8 {
+        match self {
+            Reg::Rax => 0,
+            Reg::Rcx => 1,
+            Reg::Rdx => 2,
+            Reg::Rsi => 6,
+            Reg::Rdi => 7,
+            Reg::R8 => 8,
+            Reg::R9 => 9,
+        }
+    }
+
+    pub fn name64(self) -> &'static str {
+        match self {
+            Reg::Rax => "rax",
+            Reg::Rcx => "rcx",
+            Reg::Rdx => "rdx",
+            Reg::Rsi => "rsi",
+            Reg::Rdi => "rdi",
+            Reg::R8 => "r8",
+            Reg::R9 => "r9",
+        }
+    }
+
+    pub fn name32(self) -> &'static str {
+        match self {
+            Reg::Rax => "eax",
+            Reg::Rcx => "ecx",
+            Reg::Rdx => "edx",
+            Reg::Rsi => "esi",
+            Reg::Rdi => "edi",
+            Reg::R8 => "r8d",
+            Reg::R9 => "r9d",
+        }
+    }
+
+    pub fn name16(self) -> &'static str {
+        match self {
+            Reg::Rax => "ax",
+            Reg::Rcx => "cx",
+            Reg::Rdx => "dx",
+            Reg::Rsi => "si",
+            Reg::Rdi => "di",
+            Reg::R8 => "r8w",
+            Reg::R9 => "r9w",
+        }
+    }
+
+    pub fn name8(self) -> &'static str {
+        match self {
+            Reg::Rax => "al",
+            Reg::Rcx => "cl",
+            Reg::Rdx => "dl",
+            Reg::Rsi => "sil",
+            Reg::Rdi => "dil",
+            Reg::R8 => "r8b",
+            Reg::R9 => "r9b",
+        }
+    }
+}
+
+const RSP_CODE: u8 = 4;
+const RBP_CODE: u8 = 5;
+
+/// Sign- or zero-extension mode for narrow scalar loads and register extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Extend {
+    Zero,
+    Sign,
+}
+
+/// Scalar widths narrower than a 64-bit register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrowWidth {
+    B1,
+    B2,
+    B4,
+}
+
+/// Legal scalar memory store widths on x86-64.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarWidth {
+    B1,
+    B2,
+    B4,
+    B8,
+}
+
+impl ScalarWidth {
+    pub fn from_bytes(bytes: usize) -> Option<Self> {
+        match bytes {
+            1 => Some(Self::B1),
+            2 => Some(Self::B2),
+            4 => Some(Self::B4),
+            8 => Some(Self::B8),
+            _ => None,
+        }
+    }
+}
+
+/// Legal scalar load forms: narrow loads carry an extension mode; 64-bit loads
+/// fill the register without extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadMode {
+    Narrow { width: NarrowWidth, ext: Extend },
+    Qword,
+}
+
+impl LoadMode {
+    pub fn from_access(bytes: usize, signed: bool) -> Option<Self> {
+        let ext = if signed { Extend::Sign } else { Extend::Zero };
+        match bytes {
+            1 => Some(Self::Narrow { width: NarrowWidth::B1, ext }),
+            2 => Some(Self::Narrow { width: NarrowWidth::B2, ext }),
+            4 => Some(Self::Narrow { width: NarrowWidth::B4, ext }),
+            8 => Some(Self::Qword),
+            _ => None,
+        }
+    }
+}
+
+/// Byte displacement below `rbp`, constructed only by `FrameLayout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameOffset(i32);
+
+impl FrameOffset {
+    pub(super) fn new(disp: i32) -> Self {
+        Self(disp)
+    }
+
+    pub fn disp(self) -> i32 {
+        self.0
+    }
+}
+
+/// Positive, aligned stack frame allocation size, constructed only by `FrameLayout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSize(NonZeroI32);
+
+impl FrameSize {
+    pub(super) fn new(bytes: NonZeroI32) -> Self {
+        debug_assert!(bytes.get() > 0);
+        Self(bytes)
+    }
+
+    pub fn bytes(self) -> i32 {
+        self.0.get()
+    }
+}
+
+/// Intra-function jump target label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LabelId(pub u32);
+
+/// Legal memory operand: a frame-relative slot or plain register-indirect pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mem {
+    Frame(FrameOffset),
+    Indirect(Reg),
+}
+
+impl Mem {
+    fn base_code(self) -> u8 {
+        match self {
+            Self::Frame(_) => RBP_CODE,
+            Self::Indirect(reg) => reg.code(),
+        }
+    }
+}
+
+impl fmt::Display for Mem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Frame(off) => write!(f, "[rbp{:+}]", off.disp()),
+            Self::Indirect(reg) => write!(f, "[{}]", reg.name64()),
+        }
+    }
+}
+
+/// x86-64 ALU operations sharing the `OP r/m64, r64` encoding form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AluOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Cmp,
+}
+
+impl AluOp {
+    fn opcode(self) -> u8 {
+        match self {
+            AluOp::Add => 0x01,
+            AluOp::Sub => 0x29,
+            AluOp::And => 0x21,
+            AluOp::Or => 0x09,
+            AluOp::Xor => 0x31,
+            AluOp::Cmp => 0x39,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            AluOp::Add => "add",
+            AluOp::Sub => "sub",
+            AluOp::And => "and",
+            AluOp::Or => "or",
+            AluOp::Xor => "xor",
+            AluOp::Cmp => "cmp",
+        }
+    }
+}
+
+/// Variable-count shifts (`OP r/m64, cl`, opcode `D3 /ext`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShiftOp {
+    Shl,
+    Sar,
+    Shr,
+}
+
+impl ShiftOp {
+    fn ext(self) -> u8 {
+        match self {
+            ShiftOp::Shl => 4,
+            ShiftOp::Shr => 5,
+            ShiftOp::Sar => 7,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            ShiftOp::Shl => "shl",
+            ShiftOp::Shr => "shr",
+            ShiftOp::Sar => "sar",
+        }
+    }
+}
+
+/// Condition codes for `setcc` (`0F 90+cc`) and `jcc` (`0F 80+cc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cc {
+    E,
+    Ne,
+    L,
+    Ge,
+    Le,
+    G,
+    B,
+    Ae,
+    Be,
+    A,
+}
+
+impl Cc {
+    fn code(self) -> u8 {
+        match self {
+            Cc::E => 0x4,
+            Cc::Ne => 0x5,
+            Cc::B => 0x2,
+            Cc::Ae => 0x3,
+            Cc::Be => 0x6,
+            Cc::A => 0x7,
+            Cc::L => 0xC,
+            Cc::Ge => 0xD,
+            Cc::Le => 0xE,
+            Cc::G => 0xF,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Cc::E => "e",
+            Cc::Ne => "ne",
+            Cc::L => "l",
+            Cc::Ge => "ge",
+            Cc::Le => "le",
+            Cc::G => "g",
+            Cc::B => "b",
+            Cc::Ae => "ae",
+            Cc::Be => "be",
+            Cc::A => "a",
+        }
+    }
+}
+
+/// One selected x86-64 machine instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MInst {
+    PushRbp,
+    MovRbpRsp,
+    SubRsp(FrameSize),
+    Leave,
+    Ret,
+    MovImm { dst: Reg, imm: i64 },
+    Load { dst: Reg, addr: Mem, mode: LoadMode },
+    Store { addr: Mem, src: Reg, width: ScalarWidth },
+    LeaFrame { dst: Reg, offset: FrameOffset },
+    Alu { op: AluOp, dst: Reg, src: Reg },
+    IMul { dst: Reg, src: Reg },
+    Cqo,
+    Idiv { src: Reg },
+    Div { src: Reg },
+    Shift { op: ShiftOp, dst: Reg },
+    SetCc { cc: Cc, dst: Reg },
+    Extend { dst: Reg, src: Reg, width: NarrowWidth, ext: Extend },
+    Label(LabelId),
+    Jmp(LabelId),
+    JmpCc { cc: Cc, target: LabelId },
+    Test { a: Reg, b: Reg },
+    Call { callee: String },
+}
+
+/// Selected machine code for one function — the artifact shared by assembly
+/// rendering and byte encoding.
+#[derive(Debug, Clone)]
+pub struct MFunc {
+    pub name: String,
+    pub frame_size: i32,
+    pub insts: Vec<MInst>,
+}
+
+impl MFunc {
+    /// Feed every selected instruction to `sink` in order and return its output.
+    pub fn consume<S: InstSink>(&self, mut sink: S) -> S::Output {
+        for inst in &self.insts {
+            sink.emit(inst);
+        }
+        sink.finish()
+    }
+}
+
+/// Selected machine code for a whole translation unit.
+#[derive(Debug, Clone)]
+pub struct MProgram {
+    pub funcs: Vec<MFunc>,
+}
+
+/// Single consumer interface over a function's selected instruction stream.
+/// Both textual assembly rendering and machine-code encoding implement this
+/// trait with exhaustive `MInst` matching.
+pub trait InstSink {
+    type Output;
+
+    fn emit(&mut self, inst: &MInst);
+    fn finish(self) -> Self::Output;
+}
+
+// ----- encoded artifacts ---------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelocKind {
+    PltRel32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reloc {
+    pub offset: usize,
+    pub symbol: String,
+    pub kind: RelocKind,
+    pub addend: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodedFunc {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<Reloc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodedProgram {
+    pub funcs: Vec<EncodedFunc>,
+}
+
+// ----- byte encoder --------------------------------------------------------
+
+struct Encoder {
+    name: String,
+    out: Vec<u8>,
+    labels: Vec<Option<usize>>,
+    fixups: Vec<(usize, LabelId)>,
+    relocs: Vec<Reloc>,
+}
+
+impl Encoder {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            out: Vec::new(),
+            labels: Vec::new(),
+            fixups: Vec::new(),
+            relocs: Vec::new(),
+        }
+    }
+
+    fn b(&mut self, byte: u8) {
+        self.out.push(byte);
+    }
+
+    fn le32(&mut self, v: i32) {
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn rex(&mut self, wide: bool, reg: u8, rm: u8, force: bool) {
+        let rex = 0x40 | ((wide as u8) << 3) | ((reg >> 3) << 2) | (rm >> 3);
+        if rex != 0x40 || force {
+            self.b(rex);
+        }
+    }
+
+    fn rex_w(&mut self, reg: u8, rm: u8) {
+        self.rex(true, reg, rm, false);
+    }
+
+    fn modrm(&mut self, mode: u8, reg: u8, rm: u8) {
+        self.b((mode << 6) | ((reg & 7) << 3) | (rm & 7));
+    }
+
+    fn mem_rbp(&mut self, reg: u8, disp: i32) {
+        self.modrm(0b10, reg, RBP_CODE);
+        self.le32(disp);
+    }
+
+    fn mem(&mut self, reg: u8, addr: Mem) {
+        match addr {
+            Mem::Frame(off) => self.mem_rbp(reg, off.disp()),
+            Mem::Indirect(base) => self.modrm(0b00, reg, base.code()),
+        }
+    }
+}
+
+impl InstSink for Encoder {
+    type Output = EncodedFunc;
+
+    fn emit(&mut self, inst: &MInst) {
+        match *inst {
+            MInst::PushRbp => self.b(0x55),
+            MInst::MovRbpRsp => {
+                self.rex_w(RSP_CODE, RBP_CODE);
+                self.b(0x89);
+                self.modrm(0b11, RSP_CODE, RBP_CODE);
+            }
+            MInst::SubRsp(size) => {
+                self.rex_w(0, RSP_CODE);
+                self.b(0x81);
+                self.modrm(0b11, 5, RSP_CODE);
+                self.le32(size.bytes());
+            }
+            MInst::Leave => self.b(0xC9),
+            MInst::Ret => self.b(0xC3),
+            MInst::MovImm { dst, imm } => {
+                if let Ok(imm32) = i32::try_from(imm) {
+                    // `mov r/m64, imm32` sign-extends the 32-bit immediate.
+                    self.rex_w(0, dst.code());
+                    self.b(0xC7);
+                    self.modrm(0b11, 0, dst.code());
+                    self.le32(imm32);
+                } else {
+                    self.rex_w(0, dst.code());
+                    self.b(0xB8 + (dst.code() & 7));
+                    self.out.extend_from_slice(&imm.to_le_bytes());
+                }
+            }
+            MInst::Load { dst, addr, mode } => {
+                // Unsigned 32-bit loads target a 32-bit register so the CPU
+                // zero-extends into the upper 32 bits without REX.W.
+                let wide = !matches!(
+                    mode,
+                    LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Zero }
+                );
+                self.rex(wide, dst.code(), addr.base_code(), false);
+                match mode {
+                    LoadMode::Narrow { width: NarrowWidth::B1, ext: Extend::Zero } => {
+                        self.out.extend_from_slice(&[0x0F, 0xB6]);
+                    }
+                    LoadMode::Narrow { width: NarrowWidth::B1, ext: Extend::Sign } => {
+                        self.out.extend_from_slice(&[0x0F, 0xBE]);
+                    }
+                    LoadMode::Narrow { width: NarrowWidth::B2, ext: Extend::Zero } => {
+                        self.out.extend_from_slice(&[0x0F, 0xB7]);
+                    }
+                    LoadMode::Narrow { width: NarrowWidth::B2, ext: Extend::Sign } => {
+                        self.out.extend_from_slice(&[0x0F, 0xBF]);
+                    }
+                    LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Sign } => self.b(0x63),
+                    LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Zero }
+                    | LoadMode::Qword => self.b(0x8B),
+                }
+                self.mem(dst.code(), addr);
+            }
+            MInst::Store { addr, src, width } => {
+                // Legacy operand-size prefix precedes REX.
+                if width == ScalarWidth::B2 {
+                    self.b(0x66);
+                }
+                // Addressing `sil`/`dil` requires an explicit REX prefix even
+                // when no REX.W/R/B bits are set.
+                self.rex(
+                    width == ScalarWidth::B8,
+                    src.code(),
+                    addr.base_code(),
+                    width == ScalarWidth::B1 && src.code() >= 4,
+                );
+                self.b(if width == ScalarWidth::B1 { 0x88 } else { 0x89 });
+                self.mem(src.code(), addr);
+            }
+            MInst::LeaFrame { dst, offset } => {
+                self.rex_w(dst.code(), RBP_CODE);
+                self.b(0x8D);
+                self.mem_rbp(dst.code(), offset.disp());
+            }
+            MInst::Alu { op, dst, src } => {
+                self.rex_w(src.code(), dst.code());
+                self.b(op.opcode());
+                self.modrm(0b11, src.code(), dst.code());
+            }
+            MInst::IMul { dst, src } => {
+                self.rex_w(dst.code(), src.code());
+                self.b(0x0F);
+                self.b(0xAF);
+                self.modrm(0b11, dst.code(), src.code());
+            }
+            MInst::Cqo => {
+                self.b(0x48);
+                self.b(0x99);
+            }
+            MInst::Idiv { src } => {
+                self.rex_w(0, src.code());
+                self.b(0xF7);
+                self.modrm(0b11, 7, src.code());
+            }
+            MInst::Div { src } => {
+                self.rex_w(0, src.code());
+                self.b(0xF7);
+                self.modrm(0b11, 6, src.code());
+            }
+            MInst::Shift { op, dst } => {
+                self.rex_w(0, dst.code());
+                self.b(0xD3);
+                self.modrm(0b11, op.ext(), dst.code());
+            }
+            MInst::SetCc { cc, dst } => {
+                self.rex(false, 0, dst.code(), dst.code() >= 4);
+                self.b(0x0F);
+                self.b(0x90 + cc.code());
+                self.modrm(0b11, 0, dst.code());
+            }
+            MInst::Extend { dst, src, width, ext } => match (width, ext) {
+                (NarrowWidth::B1, Extend::Zero) => {
+                    self.rex_w(dst.code(), src.code());
+                    self.out.extend_from_slice(&[0x0F, 0xB6]);
+                    self.modrm(0b11, dst.code(), src.code());
+                }
+                (NarrowWidth::B1, Extend::Sign) => {
+                    self.rex_w(dst.code(), src.code());
+                    self.out.extend_from_slice(&[0x0F, 0xBE]);
+                    self.modrm(0b11, dst.code(), src.code());
+                }
+                (NarrowWidth::B2, Extend::Zero) => {
+                    self.rex_w(dst.code(), src.code());
+                    self.out.extend_from_slice(&[0x0F, 0xB7]);
+                    self.modrm(0b11, dst.code(), src.code());
+                }
+                (NarrowWidth::B2, Extend::Sign) => {
+                    self.rex_w(dst.code(), src.code());
+                    self.out.extend_from_slice(&[0x0F, 0xBF]);
+                    self.modrm(0b11, dst.code(), src.code());
+                }
+                (NarrowWidth::B4, Extend::Sign) => {
+                    self.rex_w(dst.code(), src.code());
+                    self.b(0x63);
+                    self.modrm(0b11, dst.code(), src.code());
+                }
+                (NarrowWidth::B4, Extend::Zero) => {
+                    // A 32-bit register write implicitly zero-extends to 64 bits.
+                    self.rex(false, src.code(), dst.code(), false);
+                    self.b(0x89);
+                    self.modrm(0b11, src.code(), dst.code());
+                }
+            },
+            MInst::Label(LabelId(n)) => {
+                let n = n as usize;
+                if n >= self.labels.len() {
+                    self.labels.resize(n + 1, None);
+                }
+                self.labels[n] = Some(self.out.len());
+            }
+            MInst::Jmp(target) => {
+                self.b(0xE9);
+                self.fixups.push((self.out.len(), target));
+                self.le32(0);
+            }
+            MInst::JmpCc { cc, target } => {
+                self.b(0x0F);
+                self.b(0x80 + cc.code());
+                self.fixups.push((self.out.len(), target));
+                self.le32(0);
+            }
+            MInst::Test { a, b } => {
+                self.rex_w(b.code(), a.code());
+                self.b(0x85);
+                self.modrm(0b11, b.code(), a.code());
+            }
+            MInst::Call { ref callee } => {
+                self.b(0xE8);
+                // x86-64 rel32 is relative to the end of its 4-byte field.
+                self.relocs.push(Reloc {
+                    offset: self.out.len(),
+                    symbol: callee.clone(),
+                    kind: RelocKind::PltRel32,
+                    addend: -4,
+                });
+                self.le32(0);
+            }
+        }
+    }
+
+    fn finish(mut self) -> EncodedFunc {
+        for &(pos, LabelId(target)) in &self.fixups {
+            let target_pos = self
+                .labels
+                .get(target as usize)
+                .and_then(|&o| o)
+                .expect("every jump target label was emitted");
+            let rel = target_pos as i32 - (pos as i32 + 4);
+            self.out[pos..pos + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        EncodedFunc { name: self.name, bytes: self.out, relocs: self.relocs }
+    }
+}
+
+pub fn encode_program(program: &MProgram) -> EncodedProgram {
+    let funcs = program
+        .funcs
+        .iter()
+        .map(|f| f.consume(Encoder::new(&f.name)))
+        .collect();
+    EncodedProgram { funcs }
+}
+
+// ----- textual assembly renderer -------------------------------------------
+
+struct AsmRenderer {
+    out: String,
+}
+
+impl AsmRenderer {
+    fn new(name: &str) -> Self {
+        Self { out: format!("{name}:\n") }
+    }
+}
+
+impl InstSink for AsmRenderer {
+    type Output = String;
+
+    fn emit(&mut self, inst: &MInst) {
+        use std::fmt::Write;
+        if let MInst::Label(LabelId(n)) = inst {
+            let _ = writeln!(self.out, "bb{n}:");
+            return;
+        }
+        self.out.push_str("    ");
+        match inst {
+            MInst::PushRbp => self.out.push_str("push rbp"),
+            MInst::MovRbpRsp => self.out.push_str("mov rbp, rsp"),
+            MInst::SubRsp(size) => {
+                let _ = write!(self.out, "sub rsp, {}", size.bytes());
+            }
+            MInst::Leave => self.out.push_str("leave"),
+            MInst::Ret => self.out.push_str("ret"),
+            MInst::MovImm { dst, imm } => {
+                let _ = write!(self.out, "mov {}, {imm}", dst.name64());
+            }
+            MInst::Load { dst, addr, mode } => {
+                let (op, width, reg) = match mode {
+                    LoadMode::Narrow { width: NarrowWidth::B1, ext: Extend::Zero } => {
+                        ("movzx", "byte", dst.name64())
+                    }
+                    LoadMode::Narrow { width: NarrowWidth::B1, ext: Extend::Sign } => {
+                        ("movsx", "byte", dst.name64())
+                    }
+                    LoadMode::Narrow { width: NarrowWidth::B2, ext: Extend::Zero } => {
+                        ("movzx", "word", dst.name64())
+                    }
+                    LoadMode::Narrow { width: NarrowWidth::B2, ext: Extend::Sign } => {
+                        ("movsx", "word", dst.name64())
+                    }
+                    LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Zero } => {
+                        ("mov", "dword", dst.name32())
+                    }
+                    LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Sign } => {
+                        ("movsxd", "dword", dst.name64())
+                    }
+                    LoadMode::Qword => ("mov", "qword", dst.name64()),
+                };
+                let _ = write!(self.out, "{op} {reg}, {width} ptr {addr}");
+            }
+            MInst::Store { addr, src, width } => {
+                let (size_name, reg) = match width {
+                    ScalarWidth::B1 => ("byte", src.name8()),
+                    ScalarWidth::B2 => ("word", src.name16()),
+                    ScalarWidth::B4 => ("dword", src.name32()),
+                    ScalarWidth::B8 => ("qword", src.name64()),
+                };
+                let _ = write!(self.out, "mov {size_name} ptr {addr}, {reg}");
+            }
+            MInst::LeaFrame { dst, offset } => {
+                let _ = write!(self.out, "lea {}, [rbp{:+}]", dst.name64(), offset.disp());
+            }
+            MInst::Alu { op, dst, src } => {
+                let _ = write!(self.out, "{} {}, {}", op.name(), dst.name64(), src.name64());
+            }
+            MInst::IMul { dst, src } => {
+                let _ = write!(self.out, "imul {}, {}", dst.name64(), src.name64());
+            }
+            MInst::Cqo => self.out.push_str("cqo"),
+            MInst::Idiv { src } => {
+                let _ = write!(self.out, "idiv {}", src.name64());
+            }
+            MInst::Div { src } => {
+                let _ = write!(self.out, "div {}", src.name64());
+            }
+            MInst::Shift { op, dst } => {
+                let _ = write!(self.out, "{} {}, cl", op.name(), dst.name64());
+            }
+            MInst::SetCc { cc, dst } => {
+                let _ = write!(self.out, "set{} {}", cc.name(), dst.name8());
+            }
+            MInst::Extend { dst, src, width, ext } => match (width, ext) {
+                (NarrowWidth::B1, Extend::Zero) => {
+                    let _ = write!(self.out, "movzx {}, {}", dst.name64(), src.name8());
+                }
+                (NarrowWidth::B1, Extend::Sign) => {
+                    let _ = write!(self.out, "movsx {}, {}", dst.name64(), src.name8());
+                }
+                (NarrowWidth::B2, Extend::Zero) => {
+                    let _ = write!(self.out, "movzx {}, {}", dst.name64(), src.name16());
+                }
+                (NarrowWidth::B2, Extend::Sign) => {
+                    let _ = write!(self.out, "movsx {}, {}", dst.name64(), src.name16());
+                }
+                (NarrowWidth::B4, Extend::Sign) => {
+                    let _ = write!(self.out, "movsxd {}, {}", dst.name64(), src.name32());
+                }
+                (NarrowWidth::B4, Extend::Zero) => {
+                    let _ = write!(self.out, "mov {}, {}", dst.name32(), src.name32());
+                }
+            },
+            MInst::Label(_) => unreachable!("handled above"),
+            MInst::Jmp(LabelId(n)) => {
+                let _ = write!(self.out, "jmp bb{n}");
+            }
+            MInst::JmpCc { cc, target: LabelId(n) } => {
+                let _ = write!(self.out, "j{} bb{n}", cc.name());
+            }
+            MInst::Test { a, b } => {
+                let _ = write!(self.out, "test {}, {}", a.name64(), b.name64());
+            }
+            MInst::Call { callee } => {
+                let _ = write!(self.out, "call {callee}");
+            }
+        }
+        self.out.push('\n');
+    }
+
+    fn finish(self) -> String {
+        self.out
+    }
+}
+
+pub fn render_asm(program: &MProgram) -> String {
+    let mut out = String::new();
+    for func in &program.funcs {
+        out.push_str(&func.consume(AsmRenderer::new(&func.name)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::object::emit_object;
+
+    #[test]
+    fn both_consumers_handle_every_instruction_form() {
+        let off = FrameOffset::new(-8);
+        let size = FrameSize::new(NonZeroI32::new(16).unwrap());
+        let insts = vec![
+            MInst::PushRbp,
+            MInst::MovRbpRsp,
+            MInst::SubRsp(size),
+            MInst::Label(LabelId(0)),
+            MInst::MovImm { dst: Reg::Rax, imm: 42 },
+            MInst::MovImm { dst: Reg::R8, imm: i64::MAX },
+            MInst::Load {
+                dst: Reg::Rax,
+                addr: Mem::Frame(off),
+                mode: LoadMode::Narrow { width: NarrowWidth::B1, ext: Extend::Sign },
+            },
+            MInst::Load {
+                dst: Reg::R9,
+                addr: Mem::Indirect(Reg::Rcx),
+                mode: LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Zero },
+            },
+            MInst::Store { addr: Mem::Frame(off), src: Reg::Rsi, width: ScalarWidth::B1 },
+            MInst::Store {
+                addr: Mem::Indirect(Reg::Rdi),
+                src: Reg::R8,
+                width: ScalarWidth::B2,
+            },
+            MInst::LeaFrame { dst: Reg::Rdx, offset: off },
+            MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx },
+            MInst::IMul { dst: Reg::Rax, src: Reg::Rcx },
+            MInst::Cqo,
+            MInst::Idiv { src: Reg::Rcx },
+            MInst::Div { src: Reg::Rcx },
+            MInst::Shift { op: ShiftOp::Shl, dst: Reg::Rax },
+            MInst::SetCc { cc: Cc::E, dst: Reg::Rax },
+            MInst::SetCc { cc: Cc::Ne, dst: Reg::R8 },
+            MInst::Extend {
+                dst: Reg::Rax,
+                src: Reg::Rax,
+                width: NarrowWidth::B1,
+                ext: Extend::Zero,
+            },
+            MInst::Extend {
+                dst: Reg::R8,
+                src: Reg::R9,
+                width: NarrowWidth::B4,
+                ext: Extend::Zero,
+            },
+            MInst::Test { a: Reg::Rax, b: Reg::Rax },
+            MInst::JmpCc { cc: Cc::Ne, target: LabelId(1) },
+            MInst::Jmp(LabelId(1)),
+            MInst::Label(LabelId(1)),
+            MInst::Call { callee: "helper".into() },
+            MInst::Leave,
+            MInst::Ret,
+        ];
+        let prog = MProgram {
+            funcs: vec![MFunc { name: "all_ops".into(), frame_size: 16, insts }],
+        };
+
+        let asm = render_asm(&prog);
+        assert!(asm.starts_with("all_ops:\n"));
+        assert!(asm.contains("call helper\n"));
+        assert!(asm.contains("jne bb1\n"));
+
+        let encoded = encode_program(&prog);
+        assert_eq!(encoded.funcs.len(), 1);
+        assert!(!encoded.funcs[0].bytes.is_empty());
+        assert_eq!(encoded.funcs[0].relocs.len(), 1);
+        assert_eq!(encoded.funcs[0].relocs[0].symbol, "helper");
+        assert_eq!(encoded.funcs[0].relocs[0].addend, -4);
+
+        let elf = emit_object(&encoded).unwrap();
+        assert_eq!(&elf[..4], b"\x7fELF");
+    }
+}

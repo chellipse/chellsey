@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
 pub mod ast;
-pub mod codegen;
+pub mod backend;
 pub mod diagnostic;
 pub mod hir;
 pub mod ir;
@@ -13,12 +13,24 @@ pub mod types;
 
 use diagnostic::SourceManager;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum DumpStage {
+    Tokens,
+    Ast,
+    Hir,
+    Ir,
+    Asm,
+}
+
 #[derive(Debug, Parser)]
 struct Cli {
     input: Vec<PathBuf>,
     // Object output path; defaults to `<input>.o`. Only valid with one input.
     #[arg(short = 'o')]
     output: Option<PathBuf>,
+    // Comma-separated compiler stages to print to stdout.
+    #[arg(long = "dump", value_delimiter = ',')]
+    dump: Vec<DumpStage>,
 }
 
 fn main() {
@@ -34,7 +46,7 @@ fn main() {
             .output
             .clone()
             .unwrap_or_else(|| path.with_extension("o"));
-        if let Err(e) = compile(&sources, path, &out) {
+        if let Err(e) = compile(&sources, path, &out, &cli.dump) {
             // A span-carrying error resolves against the source store;
             // anything else (e.g. a failed file open) has no source location.
             match e.downcast_ref::<diagnostic::Error>() {
@@ -49,12 +61,23 @@ fn main() {
     }
 }
 
-fn compile(sources: &SourceManager, path: &Path, out: &Path) -> anyhow::Result<()> {
+fn compile(
+    sources: &SourceManager,
+    path: &Path,
+    out: &Path,
+    dumps: &[DumpStage],
+) -> anyhow::Result<()> {
+    let dump = |stage: DumpStage| dumps.contains(&stage);
+
     let tokens = lexer::Lexer::new(sources).lex(path)?;
-    println!("Tokens:\n{tokens:?}\n");
+    if dump(DumpStage::Tokens) {
+        println!("Tokens:\n{tokens:?}\n");
+    }
 
     let mut ast = ast::Parser::new(tokens).parse()?;
-    println!("AST:\n{ast:?}\n");
+    if dump(DumpStage::Ast) {
+        println!("AST:\n{ast:?}\n");
+    }
 
     // Sema annotates the AST (pass 2 fills each expression's type) and hands
     // hir-gen a `ProgramInfo`; the AST is frozen afterwards.
@@ -62,21 +85,28 @@ fn compile(sources: &SourceManager, path: &Path, out: &Path) -> anyhow::Result<(
 
     // The frontend's terminal form: fully desugared and explicit (hir_design.org).
     let hir = hir::build(&ast, &info)?;
-    println!("HIR:\n{hir}\n");
+    if dump(DumpStage::Hir) {
+        println!("HIR:\n{hir}\n");
+    }
 
     // Malformed HIR/IR is a compiler bug, not a user error — surface it loudly.
     hir::verify(&hir).map_err(|e| anyhow::anyhow!("internal compiler error: invalid HIR: {e}"))?;
 
     let ir = ir::lower(&hir);
-    println!("IR:\n{ir}\n");
+    if dump(DumpStage::Ir) {
+        println!("IR:\n{ir}\n");
+    }
 
     ir::verify(&ir).map_err(|e| anyhow::anyhow!("internal compiler error: invalid IR: {e}"))?;
 
-    println!("ASM:\n{}\n", codegen::assembly(&ir)?);
+    let machine = backend::select(&ir)?;
+    if dump(DumpStage::Asm) {
+        println!("ASM:\n{}\n", backend::render_asm(&machine));
+    }
 
-    let obj = codegen::emit_object(&ir)?;
+    let encoded = backend::encode(&machine);
+    let obj = backend::emit_object(&encoded)?;
     std::fs::write(out, obj)?;
-    println!("wrote {}", out.display());
 
     Ok(())
 }
