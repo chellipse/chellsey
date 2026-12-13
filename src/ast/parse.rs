@@ -136,7 +136,7 @@ impl Parser {
                 span: self.spanned(lo),
             });
         }
-        let (base, item_lo, name, mut derived) = self.parse_decl_head()?;
+        let (storage, base, item_lo, name, mut derived) = self.parse_decl_head()?;
 
         // `{` opens a function definition when the sole declarator derives a
         // function first (6.9.2).
@@ -147,7 +147,13 @@ impl Parser {
             let Derived::Func { params, varargs, .. } = derived.remove(0) else {
                 unreachable!("just matched");
             };
-            let header = FuncHeader { ret: ParsedType { base, derived }, name, params, varargs };
+            let header = FuncHeader {
+                ret: ParsedType { base, derived },
+                name,
+                params,
+                varargs,
+                storage,
+            };
             let body = self.parse_comp_stmt()?;
             return Ok(ExtDecl {
                 kind: ExtDeclKind::FuncDef { header, body },
@@ -155,14 +161,16 @@ impl Parser {
             });
         }
 
-        let decls = self.parse_init_declarator_list(base, item_lo, name, derived)?;
+        let decls = self.parse_init_declarator_list(storage, base, item_lo, name, derived)?;
         Ok(ExtDecl { kind: ExtDeclKind::Decl(decls), span: self.spanned(lo) })
     }
 
     /// Parse `declaration-specifiers` and the first declarator (6.7.1), shared
     /// by external declarations, function definitions, and block declarations.
-    fn parse_decl_head(&mut self) -> Result<(CType, usize, String, Vec<Derived>)> {
-        let (base_ty, quals) = self.parse_type_specifiers()?;
+    fn parse_decl_head(
+        &mut self,
+    ) -> Result<(Option<StorageClass>, CType, usize, String, Vec<Derived>)> {
+        let (storage, base_ty, quals) = self.parse_type_specifiers(true)?;
         let base = CType::qualified(quals, base_ty);
         if self.at(TokenKind::Punct(Punct::SemiColon)) {
             return Err(self.error("declaration must declare an identifier"));
@@ -170,13 +178,19 @@ impl Parser {
         let item_lo = self.cursor;
         let (name, derived) = self.parse_declarator(Naming::Required)?;
         let name = name.ok_or_else(|| self.error("expected an identifier"))?;
-        Ok((base, item_lo, name, derived))
+        // `typedef` is rejected here rather than in sema: a later use of the
+        // new name would otherwise fail to parse as a type first.
+        if storage == Some(StorageClass::Typedef) {
+            return Err(self.error("`typedef` declarations are not yet supported (TBD)"));
+        }
+        Ok((storage, base, item_lo, name, derived))
     }
 
     /// Parse an optional initializer for the first declarator, any remaining
     /// comma-separated init-declarators, and the terminating `;` (6.7.1).
     fn parse_init_declarator_list(
         &mut self,
+        storage: Option<StorageClass>,
         base: CType,
         mut item_lo: usize,
         mut name: String,
@@ -194,6 +208,7 @@ impl Parser {
                 ty: ParsedType { base: base.clone(), derived },
                 init,
                 span: self.spanned(item_lo),
+                storage,
             });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
                 break;
@@ -211,7 +226,10 @@ impl Parser {
     /// canonical `CType` (FE-13). Order is free (6.7.2p2: `int long unsigned`
     /// is legal), so the run is gathered into counts first and validated as a
     /// combination. `struct`/`union`/`enum`/`_BitInt`/`_Complex` are TBD.
-    fn parse_type_specifiers(&mut self) -> Result<(CType, Quals)> {
+    fn parse_type_specifiers(
+        &mut self,
+        allow_storage: bool,
+    ) -> Result<(Option<StorageClass>, CType, Quals)> {
         // the base-type keyword, at most one of: void bool char int float double
         let mut base: Option<Kw> = None;
         // type qualifiers (6.7.4), in any position and any number of times
@@ -219,6 +237,9 @@ impl Parser {
         let mut signed: Option<bool> = None;
         let mut longs = 0u8;
         let mut short = false;
+        // the storage-class specifier (6.7.2), at most one per declaration;
+        // type names (casts, `sizeof`) carry none (6.7.7.4)
+        let mut storage: Option<StorageClass> = None;
 
         while let Ok(Token { kind: TokenKind::Kw(kw), .. }) = self.peek() {
             match kw {
@@ -249,6 +270,33 @@ impl Parser {
                 Kw::_const => quals |= Quals::CONST,
                 Kw::volatile => quals |= Quals::VOLATILE,
                 Kw::restrict => quals |= Quals::RESTRICT,
+                Kw::auto
+                | Kw::register
+                | Kw::_static
+                | Kw::_extern
+                | Kw::thread_local
+                | Kw::typedef
+                | Kw::constexpr => {
+                    let class = match kw {
+                        Kw::auto => StorageClass::Auto,
+                        Kw::register => StorageClass::Register,
+                        Kw::_static => StorageClass::Static,
+                        Kw::_extern => StorageClass::Extern,
+                        Kw::thread_local => StorageClass::ThreadLocal,
+                        Kw::typedef => StorageClass::Typedef,
+                        _ => StorageClass::Constexpr,
+                    };
+                    if !allow_storage {
+                        return Err(self.error("storage class specifier in a type name"));
+                    }
+                    if storage.is_some() {
+                        return Err(self.error("multiple storage classes in one declaration"));
+                    }
+                    storage = Some(class);
+                }
+                Kw::inline | Kw::_Noreturn => {
+                    return Err(self.error("function specifiers are not yet supported (TBD)"));
+                }
                 kw if is_type_kw(kw) => {
                     return Err(self.error("this type specifier is not yet supported (TBD)"));
                 }
@@ -295,7 +343,7 @@ impl Parser {
             None => return Err(self.error("expected a type specifier")),
             Some(_) => unreachable!("base is only set to a base-type keyword"),
         };
-        Ok((ty, quals))
+        Ok((storage, ty, quals))
     }
 
     /// A declarator (6.7.6) — or, under `Naming::Abstract`, an abstract one
@@ -387,7 +435,7 @@ impl Parser {
     /// A type name (6.7.7) — specifiers and an abstract declarator, as in a
     /// cast — returned as a `ParsedType`.
     fn parse_type_name(&mut self) -> Result<ParsedType> {
-        let (base_ty, quals) = self.parse_type_specifiers()?;
+        let (_, base_ty, quals) = self.parse_type_specifiers(false)?;
         let base = CType::qualified(quals, base_ty);
         let (_, derived) = self.parse_declarator(Naming::Abstract)?;
         Ok(ParsedType { base, derived })
@@ -429,10 +477,15 @@ impl Parser {
                 return Err(self.error("variadic functions are not yet supported (TBD)"));
             }
             let lo = self.cursor;
-            let (base_ty, quals) = self.parse_type_specifiers()?;
+            let (storage, base_ty, quals) = self.parse_type_specifiers(true)?;
             let base = CType::qualified(quals, base_ty);
             let (name, derived) = self.parse_declarator(Naming::Optional)?;
-            params.push(Param { ty: ParsedType { base, derived }, name, span: self.spanned(lo) });
+            params.push(Param {
+                ty: ParsedType { base, derived },
+                name,
+                storage,
+                span: self.spanned(lo),
+            });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
                 break;
             }
@@ -463,8 +516,8 @@ impl Parser {
 
     fn parse_decl(&mut self) -> Result<Stmt> {
         let lo = self.cursor;
-        let (base, item_lo, name, derived) = self.parse_decl_head()?;
-        let declarators = self.parse_init_declarator_list(base, item_lo, name, derived)?;
+        let (storage, base, item_lo, name, derived) = self.parse_decl_head()?;
+        let declarators = self.parse_init_declarator_list(storage, base, item_lo, name, derived)?;
         Ok(Stmt { kind: StmtKind::Decl(declarators), span: self.spanned(lo) })
     }
 
@@ -600,6 +653,15 @@ impl Parser {
 
         let init = if self.eat(TokenKind::Punct(Punct::SemiColon)) {
             None
+        } else if self.at(TokenKind::Kw(Kw::static_assert)) {
+            // a `_Static_assert` declaration (6.7.12) as the init clause;
+            // `parse_static_assert` consumes its own `;`
+            let lo = self.cursor;
+            let (expr, message) = self.parse_static_assert()?;
+            Some(Box::new(Stmt {
+                kind: StmtKind::StaticAssert { expr, message },
+                span: self.spanned(lo),
+            }))
         } else if is_type_start(&self.peek()?.kind) {
             // a declaration consumes its own `;`
             Some(Box::new(self.parse_decl()?))
@@ -1038,6 +1100,15 @@ fn is_type_kw(kw: &Kw) -> bool {
             | Kw::_enum
             | Kw::_BitInt
             | Kw::_Complex
+            | Kw::auto
+            | Kw::register
+            | Kw::_static
+            | Kw::_extern
+            | Kw::thread_local
+            | Kw::typedef
+            | Kw::constexpr
+            | Kw::inline
+            | Kw::_Noreturn
     )
 }
 

@@ -5,7 +5,7 @@ use anyhow::anyhow;
 use crate::ast::{
     self, ArrayDim, BinOp, CType, Derived, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncTy,
     InitDeclarator, IntTy, Layout, MAX_OBJECT_SIZE, PTRDIFF, ParsedType, Quals, SIZE_T, Stmt,
-    StmtKind, TranslationUnit, UnOp,
+    StmtKind, StorageClass, TranslationUnit, UnOp,
 };
 use crate::checked::{
     self, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy,
@@ -828,6 +828,10 @@ struct CheckedPlace<S: ExprSink> {
     place: S::Place,
     ty: PlaceTy,
     span: Span,
+    // the named object this place designates was declared `register`
+    // (6.7.2p5): its address may not be taken, and a `register` array
+    // may not decay (6.3.2.1p3). Dereferenced places are never register.
+    register: bool,
 }
 
 struct CheckedVoid<S: ExprSink> {
@@ -876,6 +880,11 @@ pub struct Sema {
     qual_decls: HashMap<DeclId, CType>,
     // The qualified composite type of each known function entity (6.2.7p4).
     qual_funcs: HashMap<FuncId, QFuncTy>,
+    // Objects and prototype parameters declared `register` (6.7.2): the
+    // fact is per declaration, so a definition's own `register` parameters
+    // are recorded here when promoted to objects (6.9.2p6).
+    register_objs: HashSet<ObjId>,
+    register_decls: HashSet<DeclId>,
 }
 
 impl Default for Sema {
@@ -891,6 +900,8 @@ impl Default for Sema {
             qual_objs: HashMap::new(),
             qual_decls: HashMap::new(),
             qual_funcs: HashMap::new(),
+            register_objs: HashSet::new(),
+            register_decls: HashSet::new(),
         }
     }
 }
@@ -912,9 +923,14 @@ impl Sema {
                 }
                 ExtDeclKind::Decl(items) => {
                     for item in items {
+                        // Function declarators are validated in `declare_func`;
+                        // objects are validated here, at file scope.
+                        if !matches!(item.ty.derived.first(), Some(Derived::Func { .. })) {
+                            check_storage_class(item.storage, StorageCtx::File, false, &item.span)?;
+                        }
                         match split_func_declarator(item)? {
                             ExtItem::Func(header, header_span) => {
-                                self.declare_func(header, false, &header_span)?;
+                                self.declare_func(header, false, true, &header_span)?;
                             }
                             ExtItem::Obj(item) => {
                                 return Err(item.span.into_error(anyhow!(
@@ -925,7 +941,8 @@ impl Sema {
                     }
                 }
                 ExtDeclKind::FuncDef { header, body } => {
-                    let (id, visible_ty, proto_params) = self.declare_func(header, true, &span)?;
+                    let (id, visible_ty, proto_params) =
+                        self.declare_func(header, true, true, &span)?;
                     let (params, checked_body, body_span) =
                         self.check_func_body(id, visible_ty.ret.as_ref(), &proto_params, body)?;
                     funcs.push(checked::Function::new(id, params, checked_body, body_span));
@@ -998,8 +1015,19 @@ impl Sema {
         &mut self,
         header: FuncHeader,
         defined: bool,
+        file_scope: bool,
         span: &Span,
     ) -> Result<(FuncId, QFuncTy, Vec<ProtoParam>)> {
+        check_storage_class(
+            header.storage,
+            if file_scope {
+                StorageCtx::File
+            } else {
+                StorageCtx::Block
+            },
+            true,
+            span,
+        )?;
         let ret = self.resolve_type(header.ret, span)?;
         if matches!(ret.unqual_top(), CType::Array(..)) {
             return Err(span.clone().into_error(anyhow!(
@@ -1083,6 +1111,9 @@ impl Sema {
         let mut params = Vec::with_capacity(proto_params.len());
         for (index, p) in proto_params.iter().enumerate() {
             let obj = self.info.promote_param(p.decl, func, index);
+            if self.register_decls.contains(&p.decl) {
+                self.register_objs.insert(obj);
+            }
             self.qual_objs.insert(obj, self.qual_decls[&p.decl].clone());
             if let Some(name) = self.info.objs()[obj].name() {
                 self.scopes.bind(name.to_owned(), ScopeEntry::Obj(obj));
@@ -1186,6 +1217,8 @@ impl Sema {
             let mut param_tys = Vec::with_capacity(params.len());
             let mut proto_params = Vec::with_capacity(params.len());
             for p in params {
+                check_storage_class(p.storage, StorageCtx::Param, false, &p.span)?;
+                let register = p.storage == Some(StorageClass::Register);
                 let raw_ty = this.resolve_type(p.ty, &p.span)?;
                 // Parameter adjustment (N3220 6.7.6.3p7–p8).
                 let ty = match raw_ty.unqual_top().clone() {
@@ -1224,6 +1257,9 @@ impl Sema {
                 let decl =
                     this.info
                         .insert_proto_param(p.name.clone(), erase_scalar(&scalar_cty), p.span);
+                if register {
+                    this.register_decls.insert(decl);
+                }
                 this.qual_decls.insert(decl, scalar_cty);
                 if let Some(name) = p.name {
                     this.scopes.bind(name, ScopeEntry::ProtoParam(decl));
@@ -1349,7 +1385,7 @@ impl Sema {
         for item in declarators {
             match split_func_declarator(item)? {
                 ExtItem::Func(header, span) => {
-                    self.declare_func(header, false, &span)?;
+                    self.declare_func(header, false, false, &span)?;
                 }
                 ExtItem::Obj(item) => {
                     out.push(self.declare_local(func, item)?);
@@ -1360,6 +1396,8 @@ impl Sema {
     }
 
     fn declare_local(&mut self, func: FuncId, item: InitDeclarator) -> Result<LocalDecl> {
+        check_storage_class(item.storage, StorageCtx::Block, false, &item.span)?;
+        let register = item.storage == Some(StorageClass::Register);
         let name = item.name;
         let (qual_ty, obj_ty) = self.resolve_complete_object(item.ty, &name, &item.span)?;
         if matches!(obj_ty, ObjectTy::Array { .. }) && item.init.is_some() {
@@ -1375,6 +1413,9 @@ impl Sema {
         let obj = self
             .info
             .insert_local(func, name.clone(), obj_ty.clone(), item.span.clone());
+        if register {
+            self.register_objs.insert(obj);
+        }
         self.qual_objs.insert(obj, qual_ty.clone());
         self.scopes.bind(name, ScopeEntry::Obj(obj));
 
@@ -1580,6 +1621,10 @@ impl Sema {
         self.in_scope(|this| {
             let init = match init {
                 Some(init) => match init.kind {
+                    StmtKind::StaticAssert { expr, message } => {
+                        this.check_static_assert(expr, message, &init.span)?;
+                        None
+                    }
                     StmtKind::Decl(decls) => {
                         let locals = this.declare_locals(func, decls)?;
                         if locals.is_empty() {
@@ -1591,7 +1636,9 @@ impl Sema {
                     StmtKind::Expr(expr) => {
                         Some(ForInit::Expr(this.check_void::<Emit>(expr)?.expr))
                     }
-                    _ => unreachable!("parser builds only decl or expr for `for` init"),
+                    _ => unreachable!(
+                        "parser builds only decl, expr, or static_assert for `for` init"
+                    ),
                 },
                 None => None,
             };
@@ -1736,13 +1783,18 @@ impl Sema {
             }
             ScopeEntry::Obj(obj_id) => {
                 let ty = PlaceTy::from_object(&self.qual_objs[&obj_id]);
-                Ok(CheckedPlace { place: S::place_local(obj_id), ty, span })
+                let register = self.register_objs.contains(&obj_id);
+                Ok(CheckedPlace { place: S::place_local(obj_id), ty, span, register })
             }
-            ScopeEntry::ProtoParam(decl_id) => Ok(CheckedPlace {
-                place: S::place_proto_param(),
-                ty: PlaceTy::Scalar(self.qual_decls[&decl_id].clone()),
-                span,
-            }),
+            ScopeEntry::ProtoParam(decl_id) => {
+                let register = self.register_decls.contains(&decl_id);
+                Ok(CheckedPlace {
+                    place: S::place_proto_param(),
+                    ty: PlaceTy::Scalar(self.qual_decls[&decl_id].clone()),
+                    span,
+                    register,
+                })
+            }
         }
     }
 
@@ -1763,6 +1815,7 @@ impl Sema {
                 place: S::place_deref(ptr_val),
                 ty: PlaceTy::from_pointee(pointee),
                 span,
+                register: false,
             }),
             Err(other) => Err(span.into_error(anyhow!(
                 "invalid type argument of unary `*` (have `{other}`)"
@@ -1787,9 +1840,9 @@ impl Sema {
                     ConstVal::Known(v),
                 )))
             }
-            ExprKind::Ident { name } => Ok(rvalue_conversion::<S>(self.check_ident(&name, span)?)),
+            ExprKind::Ident { name } => Ok(rvalue_conversion::<S>(self.check_ident(&name, span)?)?),
             ExprKind::Deref { expr: inner } => {
-                Ok(rvalue_conversion::<S>(self.check_deref(*inner, span)?))
+                Ok(rvalue_conversion::<S>(self.check_deref(*inner, span)?)?)
             }
             ExprKind::AddrOf { expr: inner } => {
                 // `&` needs an lvalue or function designator (6.5.4.2p1). `&*p`
@@ -1800,6 +1853,11 @@ impl Sema {
                     &span,
                     true,
                 )?;
+                if target.register {
+                    return Err(
+                        span.into_error(anyhow!("address of a `register` object requested"))
+                    );
+                }
                 let pointee = target.ty.into_ctype();
                 let val = S::addr_of(target.place, span);
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, pointee, false)))
@@ -2378,6 +2436,62 @@ impl Sema {
 
 // ----- semantic rules: single authoritative owners -------------------------
 
+// Where a declaration carrying a storage-class specifier sits (N3220
+// 6.7.2): the constraints differ per context, but the decision is one place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StorageCtx {
+    File,
+    Block,
+    Param,
+}
+
+fn check_storage_class(
+    storage: Option<StorageClass>,
+    ctx: StorageCtx,
+    is_function: bool,
+    span: &Span,
+) -> Result<()> {
+    let Some(class) = storage else {
+        return Ok(());
+    };
+    let err = |msg: String| Err(span.clone().into_error(anyhow!("{msg}")));
+    if ctx == StorageCtx::Param {
+        return if class == StorageClass::Register {
+            Ok(())
+        } else {
+            err(format!(
+                "storage class `{}` is not allowed on a parameter",
+                class.name()
+            ))
+        };
+    }
+    match class {
+        StorageClass::Auto | StorageClass::Register => {
+            if ctx == StorageCtx::File {
+                err(format!(
+                    "`{}` storage class is not allowed at file scope",
+                    class.name()
+                ))
+            } else if is_function {
+                err(format!(
+                    "storage class `{}` is not allowed on a function declaration",
+                    class.name()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        StorageClass::Extern if is_function => Ok(()),
+        // `static`/`extern`/`thread_local` objects need global data emission;
+        // `static` functions, `typedef`, and `constexpr` are likewise later
+        // items — all rejected here as TBD rather than silently accepted.
+        _ => err(format!(
+            "`{}` declarations are not yet supported (TBD)",
+            class.name()
+        )),
+    }
+}
+
 /// Extract a function header from a declarator whose outermost derivation is a
 /// function, rejecting initializers on functions (N3220 6.7.10p2).
 fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
@@ -2394,7 +2508,13 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
         unreachable!("just matched");
     };
     Ok(ExtItem::Func(
-        FuncHeader { ret: item.ty, name: item.name, params, varargs },
+        FuncHeader {
+            ret: item.ty,
+            name: item.name,
+            params,
+            varargs,
+            storage: item.storage,
+        },
         item.span,
     ))
 }
@@ -2466,24 +2586,27 @@ fn resolve_cast_target(ty: CType, span: &Span) -> Result<CastTarget> {
 /// evaluates only the pointer (`Discard`). Lvalue conversion drops the
 /// lvalue type's top-level qualifiers (6.3.2.1p2), while a pointee's
 /// qualifiers (`const int *`) survive in the resulting pointer type.
-fn rvalue_conversion<S: ExprSink>(target: CheckedPlace<S>) -> CheckedOptVal<S> {
+fn rvalue_conversion<S: ExprSink>(target: CheckedPlace<S>) -> Result<CheckedOptVal<S>> {
     let span = target.span;
     match target.ty {
-        PlaceTy::Void => CheckedOptVal::Void(CheckedVoid {
+        PlaceTy::Void => Ok(CheckedOptVal::Void(CheckedVoid {
             expr: S::discard_void_deref(target.place, span),
             const_void: ConstVoid::NotIce,
-        }),
+        })),
+        PlaceTy::Array { .. } if target.register => {
+            Err(span.into_error(anyhow!("cannot decay a `register` array to a pointer")))
+        }
         PlaceTy::Array { elem, .. } => {
             let val = S::array_decay(target.place, span);
-            CheckedOptVal::Val(CheckedVal::ptr(val, *elem, false))
+            Ok(CheckedOptVal::Val(CheckedVal::ptr(val, *elem, false)))
         }
         PlaceTy::Scalar(scalar) => {
             let val = S::load(target.place, scalar_ty_of(&scalar), span);
-            CheckedOptVal::Val(CheckedVal::from_scalar(
+            Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                 val,
                 scalar.without_top_quals(),
                 ConstVal::NotIce,
-            ))
+            )))
         }
     }
 }
@@ -3345,6 +3468,43 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("incompatible"));
+    }
+
+    #[test]
+    fn register_address_and_array_decay_are_rejected_per_declaration() {
+        // `&x` on a register object, local or parameter (6.5.4.2p1).
+        for source in [
+            "int main(void) { register int x = 1; return *&x; }",
+            "int f(register int x) { return *&x; } int main(void) { return f(1); }",
+            "int main(void) { register int a[3]; int (*p)[3] = &a; return 0; }",
+        ] {
+            let err = analyze(source).unwrap_err();
+            assert_eq!(err.to_string(), "address of a `register` object requested");
+        }
+        // Decay of a register array (6.3.2.1p3), but `sizeof` is unevaluated.
+        let err = analyze("int main(void) { register int a[3]; return a[0]; }").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "cannot decay a `register` array to a pointer"
+        );
+        analyze("int main(void) { register int a[3]; return (int)sizeof a; }").unwrap();
+        // Register-ness is per declaration: only the definition's own
+        // parameters carry it into the body (6.9.2p6).
+        analyze(
+            "int f(register int x); int f(int x) { return *&x; } int main(void) { return f(1); }",
+        )
+        .unwrap();
+        let err = analyze(
+            "int f(int x); int f(register int x) { return *&x; } int main(void) { return f(1); }",
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "address of a `register` object requested");
+        // A register array parameter adjusts to a pointer (6.7.6.3p7):
+        // dereferencing it is fine, taking its address is not.
+        analyze(
+            "int f(register int a[3]) { return a[0]; } int main(void) { int a[3]; return f(a); }",
+        )
+        .unwrap();
     }
 
     #[test]

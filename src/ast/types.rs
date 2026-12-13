@@ -532,11 +532,40 @@ pub struct ParsedType {
     pub derived: Vec<Derived>,
 }
 
+/// A storage-class specifier (N3220 6.7.2). Parsed once, in
+/// `parse_type_specifiers`, and carried by every declaration context
+/// (external, block, parameter); sema decides what each context allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageClass {
+    Auto,
+    Register,
+    Static,
+    Extern,
+    ThreadLocal,
+    Typedef,
+    Constexpr,
+}
+
+impl StorageClass {
+    pub fn name(self) -> &'static str {
+        match self {
+            StorageClass::Auto => "auto",
+            StorageClass::Register => "register",
+            StorageClass::Static => "static",
+            StorageClass::Extern => "extern",
+            StorageClass::ThreadLocal => "thread_local",
+            StorageClass::Typedef => "typedef",
+            StorageClass::Constexpr => "constexpr",
+        }
+    }
+}
+
 /// One formal parameter of a function declarator. The name is optional in both
 /// prototypes and definitions (N3220 6.9.1p6).
 pub struct Param {
     pub ty: ParsedType,
     pub name: Option<String>,
+    pub storage: Option<StorageClass>,
     pub span: Span,
 }
 
@@ -567,6 +596,7 @@ pub struct FuncHeader {
     pub name: String,
     pub params: Vec<Param>,
     pub varargs: bool,
+    pub storage: Option<StorageClass>,
 }
 
 #[derive(Debug)]
@@ -585,6 +615,7 @@ pub struct InitDeclarator {
     pub name: String,
     pub ty: ParsedType,
     pub init: Option<Expr>,
+    pub storage: Option<StorageClass>,
 }
 
 // Case values are integer constant expressions (6.8.4.2p3). Statements
