@@ -108,3 +108,114 @@ int main(void) { return 0; }
 // error: unbalanced embed parameter
 #embed "/dev/null" if_empty(<% 1 :>)
 int main(void) { return 0; }
+// ---
+// error: cannot be used as a macro name
+#define __has_include 1
+int main(void) { return 0; }
+// ---
+// error: cannot be used as a macro name
+#define __has_embed 1
+int main(void) { return 0; }
+// ---
+// error: cannot be used as a macro name
+#define __has_c_attribute 1
+int main(void) { return 0; }
+// ---
+// error: header name
+#if __has_include()
+#endif
+int main(void) { return 0; }
+// ---
+// error: extra tokens
+#if __has_include("c_test_files/preprocessor/pp_include_twice.h" extra)
+#endif
+int main(void) { return 0; }
+// ---
+// error: header name
+#if __has_embed()
+#endif
+int main(void) { return 0; }
+// ---
+// error: negative embed limit
+#if __has_embed("c_test_files/preprocessor/byte.bin" limit(-1))
+#endif
+int main(void) { return 0; }
+// ---
+// error: duplicate embed parameter
+#if __has_embed("c_test_files/preprocessor/byte.bin" limit(1) limit(1))
+#endif
+int main(void) { return 0; }
+// ---
+// error: defined
+#if __has_embed("c_test_files/preprocessor/byte.bin" limit(defined X))
+#endif
+int main(void) { return 0; }
+// ---
+// error: attribute token
+#if __has_c_attribute()
+#endif
+int main(void) { return 0; }
+// ---
+// error: attribute token
+#if __has_c_attribute(123)
+#endif
+int main(void) { return 0; }
+// ---
+// error: attribute token
+#if __has_c_attribute(a b)
+#endif
+int main(void) { return 0; }
+// ---
+// error: ends unexpectedly
+#if (
+#endif
+int main(void) { return 0; }
+// ---
+// error: header name
+#include <
+int main(void) { return 0; }
+// ---
+// error: unterminated embed parameter
+#embed "c_test_files/preprocessor/byte.bin" limit(
+int main(void) { return 0; }
+// ---
+// error: line number
+#line
+int main(void) { return 0; }
+// ---
+// error: no expression
+#if 0
+#elif
+#endif
+int main(void) { return 0; }
+// ---
+// error: unterminated
+#if __has_include(
+#endif
+int main(void) { return 0; }
+// ---
+// error: unterminated
+#if __has_embed(
+#endif
+int main(void) { return 0; }
+// ---
+// error: unterminated
+#if __has_c_attribute(
+#endif
+int main(void) { return 0; }
+// ---
+// error: cannot include
+#include "no_such_file_xyz_12345.h"
+int main(void) { return 0; }
+// ---
+// error: cannot include
+#include "c_test_files"
+int main(void) { return 0; }
+// ---
+// error: cannot read embed resource
+#embed "no_such_file_xyz_12345.bin"
+int main(void) { return 0; }
+// ---
+// error: cannot read embed resource
+#embed "c_test_files"
+int main(void) { return 0; }

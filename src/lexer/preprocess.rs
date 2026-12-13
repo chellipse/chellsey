@@ -13,9 +13,7 @@ use std::{
 
 use anyhow::{Result, anyhow};
 
-use super::{
-    HideSet, LogicalSource, PPKind, PPToken, Punct, TokenKind, TokenizedSource, directive,
-};
+use super::{HideSet, LogicalSource, PPKind, PPToken, Punct, TokenizedSource, directive};
 use crate::diagnostic::{SourceId, SourceManager, Span};
 
 const MAX_INCLUDE_DEPTH: usize = 200;
@@ -130,15 +128,20 @@ impl<'t> LineCursor<'t> {
         self.next_idx += 1;
         Some(line)
     }
+}
 
-    // Pull the next line only if it is a text line, preventing function-like
-    // macro invocations from crossing a directive.
-    fn next_text(&mut self) -> Option<&'t [PPToken]> {
-        let Line::Text(tokens) = self.peek()? else {
-            return None;
-        };
-        self.next_idx += 1;
-        Some(tokens)
+impl directive::TokenSource for LineCursor<'_> {
+    // Pull the next line only if it is a text line; directives terminate a
+    // multiline function-like macro lookahead instead of being swallowed.
+    fn next_tokens(&mut self) -> directive::MoreTokens<'_> {
+        match self.peek() {
+            Some(Line::Text(tokens)) => {
+                self.next_idx += 1;
+                directive::MoreTokens::Tokens(tokens)
+            }
+            Some(Line::Directive { .. }) => directive::MoreTokens::Directive,
+            None => directive::MoreTokens::End,
+        }
     }
 }
 
@@ -356,43 +359,6 @@ impl directive::ExpansionLoc for PresumedLocation<'_> {
     }
 }
 
-/// Pull following text lines into `buf` only as far as needed to see whether
-/// `buf[0]` is a function-like macro invocation and to balance its `(...)`.
-fn fill_invocation(buf: &mut Vec<PPToken>, lines: &mut LineCursor<'_>) {
-    if buf.len() == 1
-        && let Some(more) = lines.next_text()
-    {
-        buf.extend_from_slice(more);
-    }
-    let Some(lparen) = buf.get(1) else {
-        return;
-    };
-    if !lparen.is_punct(Punct::LParen) {
-        return;
-    }
-    let mut depth: usize = 0;
-    let mut scan = 1;
-    loop {
-        while let Some(tok) = buf.get(scan) {
-            scan += 1;
-            match tok.punct() {
-                Some(Punct::LParen) => depth += 1,
-                Some(Punct::RParen) => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(more) = lines.next_text() else {
-            return;
-        };
-        buf.extend_from_slice(more);
-    }
-}
-
 pub struct Preprocessor<'a> {
     sm: &'a SourceManager,
     // N3220 6.10.3: included definitions remain visible in the includer.
@@ -479,7 +445,7 @@ impl<'a> Preprocessor<'a> {
                         }
                         Directive::Conditional { kind, name, rest } => {
                             conds.step(kind, name, rest, |c| {
-                                self.branch_value(c, name, rest, &presumed)
+                                self.branch_value(src, c, name, rest, &presumed)
                             })?;
                         }
                         Directive::Define { name, rest } => {
@@ -512,7 +478,7 @@ impl<'a> Preprocessor<'a> {
                 }
                 Line::Text(tokens) => {
                     if conds.is_active() {
-                        self.expand_text(tokens, &mut lines, &presumed, out)?;
+                        directive::expand_from(tokens, &mut lines, &self.macros, &presumed, out)?;
                     }
                 }
             }
@@ -521,59 +487,16 @@ impl<'a> Preprocessor<'a> {
         conds.finish()
     }
 
-    fn expand_text(
-        &self,
-        first_line: &[PPToken],
-        lines: &mut LineCursor<'_>,
-        presumed: &PresumedLocation<'_>,
-        out: &mut Vec<PPToken>,
-    ) -> Result<()> {
-        let mut buf = first_line.to_vec();
-        let mut pos = 0;
-
-        while pos < buf.len() {
-            let tok = &buf[pos];
-            let expandable = tok.kind == PPKind::Ident
-                && !tok.hs.hides(&tok.text)
-                && self.macros.contains_key(&tok.text);
-            if !expandable {
-                pos += 1;
-                continue;
-            }
-
-            if pos > 0 {
-                out.extend(buf.drain(..pos));
-                pos = 0;
-            }
-
-            fill_invocation(&mut buf, lines);
-
-            match directive::try_expand_at(&mut buf, 0, &self.macros, presumed)? {
-                directive::ExpandOutcome::Expanded => {}
-                directive::ExpandOutcome::Skipped => pos = 1,
-                directive::ExpandOutcome::Unterminated => {
-                    if matches!(lines.peek(), Some(Line::Directive { .. })) {
-                        pos = 1;
-                    } else {
-                        return Err(directive::unterminated_invocation(&buf[0]));
-                    }
-                }
-            }
-        }
-
-        out.extend(buf);
-        Ok(())
-    }
-
     fn branch_value(
         &self,
+        current_src: SourceId,
         condition: Condition,
         name: &PPToken,
         rest: &[PPToken],
         presumed: &PresumedLocation<'_>,
     ) -> Result<bool> {
         match condition {
-            Condition::Expression => self.eval_condition(name, rest, presumed),
+            Condition::Expression => self.eval_condition(current_src, name, rest, presumed),
             Condition::Defined | Condition::NotDefined => {
                 let [PPToken { text, kind: PPKind::Ident, .. }] = rest else {
                     return Err(name
@@ -583,7 +506,8 @@ impl<'a> Preprocessor<'a> {
                         ))
                         .into());
                 };
-                Ok(self.macros.contains_key(text) != matches!(condition, Condition::NotDefined))
+                Ok(directive::is_defined(&self.macros, text)
+                    != matches!(condition, Condition::NotDefined))
             }
         }
     }
@@ -640,8 +564,7 @@ impl<'a> Preprocessor<'a> {
         rest: &[PPToken],
         eol_phys: usize,
     ) -> Result<()> {
-        let mut line = rest.to_vec();
-        directive::expand(&mut line, &self.macros, presumed)?;
+        let line = directive::expand(rest, &self.macros, presumed)?;
         let Some(number) = line.first() else {
             return Err(name.err("expected line number in `#line` directive").into());
         };
@@ -675,19 +598,17 @@ impl<'a> Preprocessor<'a> {
         Ok(())
     }
 
-    // N3220 6.10.3, 6.10.4.1: expand the directive line exactly once (a literal
-    // `PPKind::Header` token is unaffected by expansion, while macro-given
-    // resource names and parameter clauses are each expanded once).
-    fn resource_operand(
+    // N3220 6.10.3, 6.10.4.1, 6.10.2: parse a leading header name (`"..."`,
+    // `<...>`, or expanded `< ... >`) from an already macro-expanded slice and
+    // resolve its path relative to `current_src`. Shared by `#include`,
+    // `#embed`, `__has_include`, and `__has_embed`.
+    fn resolve_header_operand<'t>(
         &self,
         current_src: SourceId,
-        name: &PPToken,
-        rest: &[PPToken],
-        presumed: &PresumedLocation<'_>,
-    ) -> Result<(PathBuf, Vec<PPToken>)> {
-        let mut operand = rest.to_vec();
-        directive::expand(&mut operand, &self.macros, presumed)?;
-        let anchor = operand.first().unwrap_or(name);
+        fallback_anchor: &PPToken,
+        operand: &'t [PPToken],
+    ) -> Result<(PathBuf, &'t [PPToken])> {
+        let anchor = operand.first().unwrap_or(fallback_anchor);
         let (spelling, used) = match operand.first() {
             Some(t) if matches!(t.kind, PPKind::Header | PPKind::StrLit) => (t.text.clone(), 1),
             Some(t) if t.is_punct(Punct::Lt) => {
@@ -726,12 +647,27 @@ impl<'a> Preprocessor<'a> {
             .parent()
             .unwrap_or(Path::new("."))
             .join(header);
-        let path = if quoted && local.is_file() {
+        let path = if quoted && open_readable_file(&local).is_ok() {
             local
         } else {
             PathBuf::from(header)
         };
-        Ok((path, operand[used..].to_vec()))
+        Ok((path, &operand[used..]))
+    }
+
+    // N3220 6.10.3, 6.10.4.1: expand the directive line exactly once (a literal
+    // `PPKind::Header` token is unaffected by expansion, while macro-given
+    // resource names and parameter clauses are each expanded once).
+    fn resource_operand(
+        &self,
+        current_src: SourceId,
+        name: &PPToken,
+        rest: &[PPToken],
+        presumed: &PresumedLocation<'_>,
+    ) -> Result<(PathBuf, Vec<PPToken>)> {
+        let operand = directive::expand(rest, &self.macros, presumed)?;
+        let (path, trailing) = self.resolve_header_operand(current_src, name, &operand)?;
+        Ok((path, trailing.to_vec()))
     }
 
     fn embed(
@@ -741,104 +677,10 @@ impl<'a> Preprocessor<'a> {
         rest: &[PPToken],
         presumed: &PresumedLocation<'_>,
     ) -> Result<Vec<PPToken>> {
-        let (path, parameters) = self.resource_operand(current_src, name, rest, presumed)?;
-        let mut limit = None;
-        let mut prefix = None;
-        let mut suffix = None;
-        let mut if_empty = None;
-        let mut at = 0;
-        while let Some(parameter) = parameters.get(at) {
-            if parameter.kind != PPKind::Ident {
-                return Err(parameter.err("unsupported embed parameter").into());
-            }
-            let slot = match parameter.text.as_str() {
-                "limit" | "__limit__" => &mut limit,
-                "prefix" | "__prefix__" => &mut prefix,
-                "suffix" | "__suffix__" => &mut suffix,
-                "if_empty" | "__if_empty__" => &mut if_empty,
-                _ => return Err(parameter.err("unsupported embed parameter").into()),
-            };
-            if slot.is_some() {
-                return Err(parameter.err("duplicate embed parameter").into());
-            }
-            if parameters
-                .get(at + 1)
-                .is_none_or(|t| !t.is_punct(Punct::LParen))
-            {
-                return Err(parameter
-                    .err("expected parenthesized embed parameter")
-                    .into());
-            }
-            let start = at + 2;
-            at = start;
-            let mut closers = vec![Punct::RParen];
-            while let Some(token) = parameters.get(at) {
-                match token.punct() {
-                    Some(Punct::LParen) => closers.push(Punct::RParen),
-                    Some(Punct::LBracket) => closers.push(Punct::RBracket),
-                    Some(Punct::LBrace) => closers.push(Punct::RBrace),
-                    Some(p @ (Punct::RParen | Punct::RBracket | Punct::RBrace)) => {
-                        if closers.pop() != Some(p) {
-                            return Err(token.err("unbalanced embed parameter").into());
-                        }
-                    }
-                    _ => {}
-                }
-                if closers.is_empty() {
-                    break;
-                }
-                at += 1;
-            }
-            if !closers.is_empty() {
-                return Err(parameter.err("unterminated embed parameter").into());
-            }
-            *slot = Some(parameters[start..at].to_vec());
-            at += 1;
-        }
-        let max = if let Some(tokens) = limit {
-            if let Some(t) = tokens
-                .iter()
-                .find(|t| t.kind == PPKind::Ident && t.text == "defined")
-            {
-                return Err(t.err("`defined` is not permitted in embed limit").into());
-            }
-            let value = Eval { tokens: &tokens, pos: 0, anchor: name, depth: 0 }.parse()?;
-            if !value.is_unsigned() && (value.bits() as i64) < 0 {
-                return Err(tokens
-                    .first()
-                    .unwrap_or(name)
-                    .err("negative embed limit")
-                    .into());
-            }
-            usize::try_from(value.bits()).unwrap_or(usize::MAX)
-        } else {
-            usize::MAX
-        };
-        // N3220 6.10.4: one resource byte maps to one unsigned-char value.
-        let mut bytes = Vec::new();
-        fs::File::open(path)
-            .and_then(|file| file.take(max as u64).read_to_end(&mut bytes))
-            .map_err(|e| name.err(format!("cannot read embed resource: {e}")))?;
-        if bytes.is_empty() {
-            return Ok(if_empty.unwrap_or_default());
-        }
-        let mut result = prefix.unwrap_or_default();
-        for (i, byte) in bytes.into_iter().enumerate() {
-            if i != 0 {
-                let mut comma = name.clone();
-                comma.text = ",".into();
-                comma.kind = PPKind::Punct;
-                comma.nl = false;
-                result.push(comma);
-            }
-            let mut value = name.clone();
-            value.text = byte.to_string();
-            value.kind = PPKind::PPNumber;
-            value.nl = false;
-            result.push(value);
-        }
-        result.extend(suffix.unwrap_or_default());
-        Ok(result)
+        let (path, param_tokens) = self.resource_operand(current_src, name, rest, presumed)?;
+        let params = EmbedParams::parse_directive(&param_tokens, name, self, current_src)?;
+        let bytes = read_embed_resource(&path, params.limit, name)?;
+        Ok(emit_embed_tokens(&bytes, params, name))
     }
 
     fn include(
@@ -870,6 +712,7 @@ impl<'a> Preprocessor<'a> {
     // N3220 6.10.2p13 protects defined operands before ordinary replacement.
     fn eval_condition(
         &self,
+        current_src: SourceId,
         name: &PPToken,
         rest: &[PPToken],
         presumed: &PresumedLocation<'_>,
@@ -879,19 +722,41 @@ impl<'a> Preprocessor<'a> {
                 .err(format!("`#{}` with no expression", name.text))
                 .into());
         }
-        let mut line = self.resolve_defined(rest);
-        directive::expand(&mut line, &self.macros, presumed)?;
-        let value = Eval { tokens: &line, pos: 0, anchor: name, depth: 0 }.parse()?;
+        let resolved = self.resolve_defined(rest);
+        let line = directive::expand(&resolved, &self.macros, presumed)?;
+        let value = Eval::new(self, current_src, &line, name, 0).parse(true)?;
         Ok(value.truthy())
     }
 
     // N3220 6.10.2p13: valid defined operands are protected from replacement.
     // A bare defined in an unused argument can disappear during replacement;
-    // malformed surviving uses are diagnosed by Eval.
+    // malformed surviving uses are diagnosed by Eval. Tokens inside balanced
+    // `__has_include(...)`, `__has_embed(...)`, and `__has_c_attribute(...)`
+    // clauses are copied verbatim so `defined` inside embed `limit(...)` is
+    // diagnosed per 6.10.4.2p2 rather than prematurely rewritten.
     fn resolve_defined(&self, tokens: &[PPToken]) -> Vec<PPToken> {
         let mut out = Vec::with_capacity(tokens.len());
         let mut i = 0;
         while i < tokens.len() {
+            if tokens[i].kind == PPKind::Ident
+                && directive::is_cond_op(&tokens[i].text)
+                && tokens.get(i + 1).is_some_and(|t| t.is_punct(Punct::LParen))
+            {
+                out.push(tokens[i].clone());
+                out.push(tokens[i + 1].clone());
+                i += 2;
+                let mut depth: usize = 1;
+                while i < tokens.len() && depth > 0 {
+                    if tokens[i].is_punct(Punct::LParen) {
+                        depth += 1;
+                    } else if tokens[i].is_punct(Punct::RParen) {
+                        depth -= 1;
+                    }
+                    out.push(tokens[i].clone());
+                    i += 1;
+                }
+                continue;
+            }
             if tokens[i].kind == PPKind::Ident && tokens[i].text == "defined" {
                 let matched = match &tokens[i + 1..] {
                     [PPToken { text, kind: PPKind::Ident, .. }, ..] => Some((text, 2)),
@@ -904,7 +769,7 @@ impl<'a> Preprocessor<'a> {
                 };
                 if let Some((name, used)) = matched {
                     out.push(PPToken {
-                        text: if self.macros.contains_key(name) {
+                        text: if directive::is_defined(&self.macros, name) {
                             "1"
                         } else {
                             "0"
@@ -925,6 +790,280 @@ impl<'a> Preprocessor<'a> {
         }
         out
     }
+}
+
+fn open_readable_file(path: &Path) -> std::io::Result<fs::File> {
+    let file = fs::File::open(path)?;
+    if file.metadata()?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            "is a directory",
+        ));
+    }
+    Ok(file)
+}
+
+/// Validated `#embed` parameters (N3220 6.10.4.2–6.10.4.5): each standard
+/// parameter appears at most once with balanced delimiters and `limit`, when
+/// present, has been evaluated as a non-negative integer constant expression.
+struct EmbedParams {
+    limit: Option<usize>,
+    prefix: Option<Vec<PPToken>>,
+    suffix: Option<Vec<PPToken>>,
+    if_empty: Option<Vec<PPToken>>,
+}
+
+enum EmbedQueryParams {
+    Supported(EmbedParams),
+    Unsupported,
+}
+
+impl EmbedParams {
+    fn parse_directive(
+        parameters: &[PPToken],
+        anchor: &PPToken,
+        pp: &Preprocessor<'_>,
+        current_src: SourceId,
+    ) -> Result<Self> {
+        let (params, _) = Self::parse_inner(parameters, anchor, pp, current_src, 0, true, false)?;
+        Ok(params)
+    }
+
+    fn parse_query(
+        parameters: &[PPToken],
+        anchor: &PPToken,
+        pp: &Preprocessor<'_>,
+        current_src: SourceId,
+        depth: usize,
+        live: bool,
+    ) -> Result<EmbedQueryParams> {
+        let (params, unsupported) =
+            Self::parse_inner(parameters, anchor, pp, current_src, depth, live, true)?;
+        if unsupported {
+            Ok(EmbedQueryParams::Unsupported)
+        } else {
+            Ok(EmbedQueryParams::Supported(params))
+        }
+    }
+
+    fn parse_inner(
+        parameters: &[PPToken],
+        anchor: &PPToken,
+        pp: &Preprocessor<'_>,
+        current_src: SourceId,
+        depth: usize,
+        live: bool,
+        allow_unsupported: bool,
+    ) -> Result<(Self, bool)> {
+        let mut limit_tokens = None;
+        let mut prefix = None;
+        let mut suffix = None;
+        let mut if_empty = None;
+        let mut unsupported = false;
+        let mut at = 0;
+
+        while let Some(parameter) = parameters.get(at) {
+            if parameter.kind != PPKind::Ident {
+                return Err(parameter.err("unsupported embed parameter").into());
+            }
+            // N3220 6.10.4.1p1: embed-prefixed-parameter (`ident :: ident`).
+            if parameters
+                .get(at + 1)
+                .is_some_and(|t| t.is_punct(Punct::ColonColon))
+            {
+                let Some(second) = parameters.get(at + 2) else {
+                    return Err(parameter
+                        .err("expected embed parameter name after `::`")
+                        .into());
+                };
+                if second.kind != PPKind::Ident {
+                    return Err(second
+                        .err("expected embed parameter name after `::`")
+                        .into());
+                }
+                if !allow_unsupported {
+                    return Err(parameter.err("unsupported embed parameter").into());
+                }
+                unsupported = true;
+                at += 3;
+                if parameters
+                    .get(at)
+                    .is_some_and(|t| t.is_punct(Punct::LParen))
+                {
+                    let end = scan_balanced_embed_clause(parameters, at + 1, parameter)?;
+                    at = end + 1;
+                }
+                continue;
+            }
+            let slot = match parameter.text.as_str() {
+                "limit" | "__limit__" => &mut limit_tokens,
+                "prefix" | "__prefix__" => &mut prefix,
+                "suffix" | "__suffix__" => &mut suffix,
+                "if_empty" | "__if_empty__" => &mut if_empty,
+                _ if allow_unsupported => {
+                    unsupported = true;
+                    at += 1;
+                    if parameters
+                        .get(at)
+                        .is_some_and(|t| t.is_punct(Punct::LParen))
+                    {
+                        let end = scan_balanced_embed_clause(parameters, at + 1, parameter)?;
+                        at = end + 1;
+                    }
+                    continue;
+                }
+                _ => return Err(parameter.err("unsupported embed parameter").into()),
+            };
+            if slot.is_some() {
+                return Err(parameter.err("duplicate embed parameter").into());
+            }
+            if parameters
+                .get(at + 1)
+                .is_none_or(|t| !t.is_punct(Punct::LParen))
+            {
+                return Err(parameter
+                    .err("expected parenthesized embed parameter")
+                    .into());
+            }
+            let start = at + 2;
+            let end = scan_balanced_embed_clause(parameters, start, parameter)?;
+            *slot = Some(parameters[start..end].to_vec());
+            at = end + 1;
+        }
+
+        let limit = match limit_tokens {
+            Some(tokens) => Some(eval_embed_limit(
+                &tokens,
+                anchor,
+                pp,
+                current_src,
+                depth,
+                live,
+            )?),
+            None => None,
+        };
+        Ok((Self { limit, prefix, suffix, if_empty }, unsupported))
+    }
+}
+
+fn scan_balanced_embed_clause(
+    parameters: &[PPToken],
+    start: usize,
+    parameter: &PPToken,
+) -> Result<usize> {
+    let mut at = start;
+    let mut closers = vec![Punct::RParen];
+    while let Some(token) = parameters.get(at) {
+        match token.punct() {
+            Some(Punct::LParen) => closers.push(Punct::RParen),
+            Some(Punct::LBracket) => closers.push(Punct::RBracket),
+            Some(Punct::LBrace) => closers.push(Punct::RBrace),
+            Some(p @ (Punct::RParen | Punct::RBracket | Punct::RBrace)) => {
+                if closers.pop() != Some(p) {
+                    return Err(token.err("unbalanced embed parameter").into());
+                }
+            }
+            _ => {}
+        }
+        if closers.is_empty() {
+            return Ok(at);
+        }
+        at += 1;
+    }
+    Err(parameter.err("unterminated embed parameter").into())
+}
+
+fn eval_embed_limit(
+    tokens: &[PPToken],
+    anchor: &PPToken,
+    pp: &Preprocessor<'_>,
+    current_src: SourceId,
+    depth: usize,
+    live: bool,
+) -> Result<usize> {
+    if let Some(t) = tokens
+        .iter()
+        .find(|t| t.kind == PPKind::Ident && t.text == "defined")
+    {
+        return Err(t.err("`defined` is not permitted in embed limit").into());
+    }
+    let value = Eval::new(pp, current_src, tokens, anchor, depth).parse(live)?;
+    if live && !value.is_unsigned() && (value.bits() as i64) < 0 {
+        return Err(tokens
+            .first()
+            .unwrap_or(anchor)
+            .err("negative embed limit")
+            .into());
+    }
+    Ok(usize::try_from(value.bits()).unwrap_or(usize::MAX))
+}
+
+#[derive(Clone, Copy)]
+enum EmbedAvailability {
+    NotFound = 0,
+    Found = 1,
+    Empty = 2,
+}
+
+fn probe_embed_resource(path: &Path, limit: Option<usize>) -> EmbedAvailability {
+    let Ok(mut file) = open_readable_file(path) else {
+        return EmbedAvailability::NotFound;
+    };
+    if limit == Some(0) {
+        return EmbedAvailability::Empty;
+    }
+    let mut byte = [0u8; 1];
+    loop {
+        match file.read(&mut byte) {
+            Ok(0) => return EmbedAvailability::Empty,
+            Ok(_) => return EmbedAvailability::Found,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return EmbedAvailability::NotFound,
+        }
+    }
+}
+
+// N3220 6.10.4: one resource byte maps to one unsigned-char value.
+fn read_embed_resource(path: &Path, limit: Option<usize>, anchor: &PPToken) -> Result<Vec<u8>> {
+    let max = limit.unwrap_or(usize::MAX);
+    let mut bytes = Vec::new();
+    open_readable_file(path)
+        .and_then(|file| file.take(max as u64).read_to_end(&mut bytes))
+        .map_err(|e| anchor.err(format!("cannot read embed resource: {e}")))?;
+    Ok(bytes)
+}
+
+fn emit_embed_tokens(bytes: &[u8], params: EmbedParams, anchor: &PPToken) -> Vec<PPToken> {
+    if bytes.is_empty() {
+        return params.if_empty.unwrap_or_default();
+    }
+    let suffix = params.suffix.unwrap_or_default();
+    let mut result = params.prefix.unwrap_or_default();
+    result.reserve(bytes.len() * 2 - 1 + suffix.len());
+    let ws = anchor.ws;
+    let span = &anchor.span;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if i != 0 {
+            result.push(PPToken {
+                text: ",".into(),
+                kind: PPKind::Punct,
+                nl: false,
+                ws,
+                span: span.clone(),
+                hs: HideSet::default(),
+            });
+        }
+        result.push(PPToken {
+            text: byte.to_string(),
+            kind: PPKind::PPNumber,
+            nl: false,
+            ws,
+            span: span.clone(),
+            hs: HideSet::default(),
+        });
+    }
+    result.extend(suffix);
+    result
 }
 
 /// An `#if` value: 6.10.1p6 does all arithmetic in `intmax_t`/`uintmax_t`
@@ -964,24 +1103,177 @@ impl PPInt {
     }
 }
 
-/// C operator precedence for the `#if` grammar (a conditional-expression, so
-/// no comma or assignment), as Pratt binding powers. `?:` is right-
-/// associative and handled specially in `Eval::expr`.
-fn infix_bp(op: &str) -> Option<u8> {
-    Some(match op {
-        "?" => 1,
-        "||" => 2,
-        "&&" => 3,
-        "|" => 4,
-        "^" => 5,
-        "&" => 6,
-        "==" | "!=" => 7,
-        "<" | ">" | "<=" | ">=" => 8,
-        "<<" | ">>" => 9,
-        "+" | "-" => 10,
-        "*" | "/" | "%" => 11,
-        _ => return None,
-    })
+fn checked_shift(op: &PPToken, r: PPInt) -> Result<u32> {
+    if (!r.is_unsigned() && (r.bits() as i64) < 0) || r.bits() >= 64 {
+        return Err(op
+            .err("shift count out of range in `#if` expression")
+            .into());
+    }
+    Ok(r.bits() as u32)
+}
+
+#[derive(Clone, Copy)]
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+}
+
+impl BinOp {
+    /// Result signedness under the usual arithmetic conversions at `intmax_t`
+    /// width (N3220 6.10.2p6, 6.5.15): shifts keep the left operand's type,
+    /// comparisons produce signed `intmax_t`, and other ops are unsigned iff
+    /// either operand is unsigned.
+    fn result_unsigned(self, l: PPInt, r: PPInt) -> bool {
+        match self {
+            Self::Shl | Self::Shr => l.is_unsigned(),
+            Self::Eq | Self::Ne | Self::Lt | Self::Gt | Self::Le | Self::Ge => false,
+            Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::Div
+            | Self::Rem
+            | Self::BitAnd
+            | Self::BitOr
+            | Self::BitXor => l.is_unsigned() || r.is_unsigned(),
+        }
+    }
+
+    /// Evaluate a binary operator. When `live` is false (unevaluated side of
+    /// `?:`, `&&`, or `||`), returns a zero with the exact result signedness
+    /// without diagnosing value errors.
+    fn eval(self, op: &PPToken, l: PPInt, r: PPInt, live: bool) -> Result<PPInt> {
+        let res_unsigned = self.result_unsigned(l, r);
+        if !live {
+            return Ok(PPInt::of(res_unsigned, 0));
+        }
+        let cmp_unsigned = l.is_unsigned() || r.is_unsigned();
+        let ord = || {
+            if cmp_unsigned {
+                l.bits().cmp(&r.bits())
+            } else {
+                (l.bits() as i64).cmp(&(r.bits() as i64))
+            }
+        };
+
+        // Two's-complement wrapping arithmetic is signedness-agnostic on raw
+        // bits; only division, remainder, right shift, and ordering split.
+        Ok(match self {
+            Self::Add => PPInt::of(res_unsigned, l.bits().wrapping_add(r.bits())),
+            Self::Sub => PPInt::of(res_unsigned, l.bits().wrapping_sub(r.bits())),
+            Self::Mul => PPInt::of(res_unsigned, l.bits().wrapping_mul(r.bits())),
+            Self::Div => {
+                if r.bits() == 0 {
+                    return Err(op.err("division by zero in `#if` expression").into());
+                }
+                let bits = if res_unsigned {
+                    l.bits() / r.bits()
+                } else {
+                    (l.bits() as i64).wrapping_div(r.bits() as i64) as u64
+                };
+                PPInt::of(res_unsigned, bits)
+            }
+            Self::Rem => {
+                if r.bits() == 0 {
+                    return Err(op.err("division by zero in `#if` expression").into());
+                }
+                let bits = if res_unsigned {
+                    l.bits() % r.bits()
+                } else {
+                    (l.bits() as i64).wrapping_rem(r.bits() as i64) as u64
+                };
+                PPInt::of(res_unsigned, bits)
+            }
+            Self::BitAnd => PPInt::of(res_unsigned, l.bits() & r.bits()),
+            Self::BitOr => PPInt::of(res_unsigned, l.bits() | r.bits()),
+            Self::BitXor => PPInt::of(res_unsigned, l.bits() ^ r.bits()),
+            Self::Shl => {
+                let n = checked_shift(op, r)?;
+                PPInt::of(res_unsigned, l.bits() << n)
+            }
+            Self::Shr => {
+                let n = checked_shift(op, r)?;
+                let bits = if res_unsigned {
+                    l.bits() >> n
+                } else {
+                    ((l.bits() as i64) >> n) as u64
+                };
+                PPInt::of(res_unsigned, bits)
+            }
+            Self::Eq => PPInt::Signed(ord().is_eq() as i64),
+            Self::Ne => PPInt::Signed(ord().is_ne() as i64),
+            Self::Lt => PPInt::Signed(ord().is_lt() as i64),
+            Self::Gt => PPInt::Signed(ord().is_gt() as i64),
+            Self::Le => PPInt::Signed(ord().is_le() as i64),
+            Self::Ge => PPInt::Signed(ord().is_ge() as i64),
+        })
+    }
+}
+
+/// C `#if` infix operators (a conditional-expression, so no comma or
+/// assignment), parsed once from a preprocessing token.
+#[derive(Clone, Copy)]
+enum InfixOp {
+    Ternary,
+    LogOr,
+    LogAnd,
+    Bin(BinOp),
+}
+
+impl InfixOp {
+    fn from_token(tok: &PPToken) -> Option<Self> {
+        Some(match tok.punct()? {
+            Punct::Question => Self::Ternary,
+            Punct::PipePipe => Self::LogOr,
+            Punct::AmpAmp => Self::LogAnd,
+            Punct::Pipe => Self::Bin(BinOp::BitOr),
+            Punct::Caret => Self::Bin(BinOp::BitXor),
+            Punct::Amp => Self::Bin(BinOp::BitAnd),
+            Punct::EqEq => Self::Bin(BinOp::Eq),
+            Punct::BangEq => Self::Bin(BinOp::Ne),
+            Punct::Lt => Self::Bin(BinOp::Lt),
+            Punct::Gt => Self::Bin(BinOp::Gt),
+            Punct::LtEq => Self::Bin(BinOp::Le),
+            Punct::GtEq => Self::Bin(BinOp::Ge),
+            Punct::LtLt => Self::Bin(BinOp::Shl),
+            Punct::GtGt => Self::Bin(BinOp::Shr),
+            Punct::Plus => Self::Bin(BinOp::Add),
+            Punct::Minus => Self::Bin(BinOp::Sub),
+            Punct::Star => Self::Bin(BinOp::Mul),
+            Punct::Slash => Self::Bin(BinOp::Div),
+            Punct::Percent => Self::Bin(BinOp::Rem),
+            _ => return None,
+        })
+    }
+
+    fn bp(self) -> u8 {
+        match self {
+            Self::Ternary => 1,
+            Self::LogOr => 2,
+            Self::LogAnd => 3,
+            Self::Bin(BinOp::BitOr) => 4,
+            Self::Bin(BinOp::BitXor) => 5,
+            Self::Bin(BinOp::BitAnd) => 6,
+            Self::Bin(BinOp::Eq | BinOp::Ne) => 7,
+            Self::Bin(BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge) => 8,
+            Self::Bin(BinOp::Shl | BinOp::Shr) => 9,
+            Self::Bin(BinOp::Add | BinOp::Sub) => 10,
+            Self::Bin(BinOp::Mul | BinOp::Div | BinOp::Rem) => 11,
+        }
+    }
 }
 
 /// tighter than every infix operator: a unary operand is one atom
@@ -989,7 +1281,9 @@ const UNARY_BP: u8 = 12;
 
 /// A Pratt parser/folder for `#if` controlling expressions, run over the
 /// already-`defined`-resolved, macro-expanded directive line.
-struct Eval<'t> {
+struct Eval<'t, 'p> {
+    pp: &'t Preprocessor<'p>,
+    current_src: SourceId,
     tokens: &'t [PPToken],
     pos: usize,
     // A macro replacement can leave the controlling expression empty.
@@ -997,9 +1291,19 @@ struct Eval<'t> {
     depth: usize,
 }
 
-impl<'t> Eval<'t> {
-    fn parse(mut self) -> Result<PPInt> {
-        let value = self.expr(0, true)?;
+impl<'t, 'p> Eval<'t, 'p> {
+    fn new(
+        pp: &'t Preprocessor<'p>,
+        current_src: SourceId,
+        tokens: &'t [PPToken],
+        anchor: &'t PPToken,
+        depth: usize,
+    ) -> Self {
+        Self { pp, current_src, tokens, pos: 0, anchor, depth }
+    }
+
+    fn parse(mut self, live: bool) -> Result<PPInt> {
+        let value = self.expr(0, live)?;
         if let Some(t) = self.peek() {
             return Err(t.err("unexpected token in `#if` expression").into());
         }
@@ -1022,12 +1326,93 @@ impl<'t> Eval<'t> {
         self.anchor.err("`#if` expression ends unexpectedly").into()
     }
 
-    fn expect(&mut self, p: &str) -> Result<()> {
+    fn expect(&mut self, p: Punct) -> Result<()> {
         match self.next() {
-            Some(t) if t.kind == PPKind::Punct && t.text == p => Ok(()),
-            Some(t) => Err(t.err(format!("expected `{p}` in `#if` expression")).into()),
+            Some(t) if t.is_punct(p) => Ok(()),
+            Some(t) => Err(t
+                .err(format!("expected `{}` in `#if` expression", p.as_ref()))
+                .into()),
             None => Err(self.end_err()),
         }
+    }
+
+    fn take_balanced_parens(&mut self, op: &PPToken) -> Result<&'t [PPToken]> {
+        self.expect(Punct::LParen)?;
+        let start = self.pos;
+        let mut depth: usize = 1;
+        while let Some(tok) = self.next() {
+            if tok.is_punct(Punct::LParen) {
+                depth += 1;
+            } else if tok.is_punct(Punct::RParen) {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(&self.tokens[start..self.pos - 1]);
+                }
+            }
+        }
+        Err(op
+            .err(format!("unterminated `{}` expression", op.text))
+            .into())
+    }
+
+    fn eval_has_include(&mut self, op: &PPToken, live: bool) -> Result<PPInt> {
+        let inner = self.take_balanced_parens(op)?;
+        let (path, trailing) = self
+            .pp
+            .resolve_header_operand(self.current_src, op, inner)?;
+        if let Some(extra) = trailing.first() {
+            return Err(extra.err("extra tokens in `__has_include`").into());
+        }
+        let found = live && open_readable_file(&path).is_ok();
+        Ok(PPInt::Signed(found as i64))
+    }
+
+    fn eval_has_embed(&mut self, op: &PPToken, live: bool) -> Result<PPInt> {
+        let inner = self.take_balanced_parens(op)?;
+        let (path, param_tokens) = self
+            .pp
+            .resolve_header_operand(self.current_src, op, inner)?;
+        let parsed = EmbedParams::parse_query(
+            param_tokens,
+            op,
+            self.pp,
+            self.current_src,
+            self.depth,
+            live,
+        )?;
+        let avail = match parsed {
+            EmbedQueryParams::Unsupported => EmbedAvailability::NotFound,
+            EmbedQueryParams::Supported(params) if live => {
+                probe_embed_resource(&path, params.limit)
+            }
+            EmbedQueryParams::Supported(_) => EmbedAvailability::NotFound,
+        };
+        Ok(PPInt::Signed(avail as i64))
+    }
+
+    fn eval_has_c_attribute(&mut self, op: &PPToken) -> Result<PPInt> {
+        let inner = self.take_balanced_parens(op)?;
+        // N3220 6.7.13.1: attribute-token is `ident` or `ident :: ident`.
+        let valid = match inner {
+            [a] => a.kind == PPKind::Ident,
+            [a, sep, b] => {
+                a.kind == PPKind::Ident
+                    && sep.is_punct(Punct::ColonColon)
+                    && b.kind == PPKind::Ident
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(inner
+                .first()
+                .unwrap_or(op)
+                .err("expected attribute token in `__has_c_attribute`")
+                .into());
+        }
+        // N3220 6.10.2p10: return 0 unless the implementation supports the
+        // attribute. `ast` does not parse `[[...]]` attributes yet, so
+        // claiming support (202311L) would break `#if __has_c_attribute(...)`.
+        Ok(PPInt::Signed(0))
     }
 
     /// Fold an expression whose operators all bind at least as tightly as
@@ -1054,22 +1439,20 @@ impl<'t> Eval<'t> {
         let mut lhs = self.atom(live)?;
 
         while let Some(t) = self.peek() {
-            let bp = if t.kind == PPKind::Punct {
-                infix_bp(&t.text)
-            } else {
-                None
+            let Some(op) = InfixOp::from_token(t) else {
+                break;
             };
-            let Some(bp) = bp else { break };
+            let bp = op.bp();
             if bp < min_bp {
                 break;
             }
             self.pos += 1;
 
-            lhs = match t.text.as_str() {
-                "?" => {
+            lhs = match op {
+                InfixOp::Ternary => {
                     let cond = lhs.truthy();
                     let mid = self.expr(0, live && cond)?;
-                    self.expect(":")?;
+                    self.expect(Punct::Colon)?;
                     // right-associative: the else-arm reparses at the same bp
                     let els = self.expr(bp, live && !cond)?;
                     PPInt::of(
@@ -1077,17 +1460,17 @@ impl<'t> Eval<'t> {
                         if cond { mid.bits() } else { els.bits() },
                     )
                 }
-                "||" => {
+                InfixOp::LogOr => {
                     let rhs = self.expr(bp + 1, live && !lhs.truthy())?;
                     PPInt::Signed((lhs.truthy() || rhs.truthy()) as i64)
                 }
-                "&&" => {
+                InfixOp::LogAnd => {
                     let rhs = self.expr(bp + 1, live && lhs.truthy())?;
                     PPInt::Signed((lhs.truthy() && rhs.truthy()) as i64)
                 }
-                _ => {
+                InfixOp::Bin(bin) => {
                     let rhs = self.expr(bp + 1, live)?;
-                    binop(t, lhs, rhs, live)?
+                    bin.eval(t, lhs, rhs, live)?
                 }
             };
         }
@@ -1100,20 +1483,20 @@ impl<'t> Eval<'t> {
             return Err(self.end_err());
         };
 
-        if t.kind == PPKind::Punct {
-            return match t.text.as_str() {
-                "(" => {
+        if let Some(p) = t.punct() {
+            return match p {
+                Punct::LParen => {
                     let value = self.expr(0, live)?;
-                    self.expect(")")?;
+                    self.expect(Punct::RParen)?;
                     Ok(value)
                 }
-                "+" => self.expr(UNARY_BP, live),
-                "-" => {
+                Punct::Plus => self.expr(UNARY_BP, live),
+                Punct::Minus => {
                     let v = self.expr(UNARY_BP, live)?;
                     Ok(PPInt::of(v.is_unsigned(), v.bits().wrapping_neg()))
                 }
-                "!" => Ok(PPInt::Signed(!self.expr(UNARY_BP, live)?.truthy() as i64)),
-                "~" => {
+                Punct::Bang => Ok(PPInt::Signed(!self.expr(UNARY_BP, live)?.truthy() as i64)),
+                Punct::Tilde => {
                     let v = self.expr(UNARY_BP, live)?;
                     Ok(PPInt::of(v.is_unsigned(), !v.bits()))
                 }
@@ -1129,10 +1512,7 @@ impl<'t> Eval<'t> {
                 // it untypable, and we take gcc's reading
                 Ok(PPInt::of(unsigned || value > i64::MAX as u64, value))
             }
-            PPKind::CharConst => match t.convert_char_const()? {
-                TokenKind::CharConst { value, .. } => Ok(PPInt::Signed(value as i64)),
-                _ => unreachable!("convert_char_const yields CharConst"),
-            },
+            PPKind::CharConst => Ok(PPInt::Signed(t.convert_char_const_value()? as i64)),
             PPKind::Ident => match t.text.as_str() {
                 // 6.10.1p6: boolean literals; p13: every identifier that
                 // survives expansion evaluates as 0
@@ -1145,9 +1525,9 @@ impl<'t> Eval<'t> {
                         "`defined` produced by macro expansion"
                     })
                     .into()),
-                "__has_include" | "__has_embed" | "__has_c_attribute" => {
-                    Err(t.err(format!("`{}` is TBD", t.text)).into())
-                }
+                "__has_include" => self.eval_has_include(t, live),
+                "__has_embed" => self.eval_has_embed(t, live),
+                "__has_c_attribute" => self.eval_has_c_attribute(t),
                 _ => Ok(PPInt::Signed(0)),
             },
             _ => Err(t.err("unexpected token in `#if` expression").into()),
@@ -1155,81 +1535,9 @@ impl<'t> Eval<'t> {
     }
 }
 
-/// Apply a binary operator under the usual arithmetic conversions at intmax
-/// width: if either side is unsigned the operation is unsigned. Shifts take
-/// the *left* operand's signedness (integer promotion, not conversion), and
-/// comparisons yield signed 0/1. When `live` is false the operands come from
-/// an unevaluated context: return a dummy without diagnosing.
-fn binop(op: &PPToken, l: PPInt, r: PPInt, live: bool) -> Result<PPInt> {
-    let unsigned = l.is_unsigned() || r.is_unsigned();
-    if !live {
-        // N3220 6.5.15: unevaluated arms still determine the result type.
-        let unsigned = match op.text.as_str() {
-            "<<" | ">>" => l.is_unsigned(),
-            "==" | "!=" | "<" | ">" | "<=" | ">=" => false,
-            _ => unsigned,
-        };
-        return Ok(PPInt::of(unsigned, 0));
-    }
-
-    // two's-complement wrapping arithmetic is signedness-agnostic on the raw
-    // bits; only division, right shift, and ordering have to split
-    Ok(match op.text.as_str() {
-        "+" => PPInt::of(unsigned, l.bits().wrapping_add(r.bits())),
-        "-" => PPInt::of(unsigned, l.bits().wrapping_sub(r.bits())),
-        "*" => PPInt::of(unsigned, l.bits().wrapping_mul(r.bits())),
-        "/" | "%" => {
-            if r.bits() == 0 {
-                return Err(op.err("division by zero in `#if` expression").into());
-            }
-            let bits = match (op.text.as_str(), unsigned) {
-                ("/", true) => l.bits() / r.bits(),
-                ("/", false) => (l.bits() as i64).wrapping_div(r.bits() as i64) as u64,
-                ("%", true) => l.bits() % r.bits(),
-                _ => (l.bits() as i64).wrapping_rem(r.bits() as i64) as u64,
-            };
-            PPInt::of(unsigned, bits)
-        }
-        "&" => PPInt::of(unsigned, l.bits() & r.bits()),
-        "|" => PPInt::of(unsigned, l.bits() | r.bits()),
-        "^" => PPInt::of(unsigned, l.bits() ^ r.bits()),
-        "<<" | ">>" => {
-            if (!r.is_unsigned() && (r.bits() as i64) < 0) || r.bits() >= 64 {
-                return Err(op
-                    .err("shift count out of range in `#if` expression")
-                    .into());
-            }
-            let n = r.bits() as u32;
-            let bits = match (op.text.as_str(), l.is_unsigned()) {
-                ("<<", _) => l.bits() << n,
-                (_, true) => l.bits() >> n,
-                // arithmetic right shift for signed values
-                _ => ((l.bits() as i64) >> n) as u64,
-            };
-            PPInt::of(l.is_unsigned(), bits)
-        }
-        cmp => {
-            let ord = if unsigned {
-                l.bits().cmp(&r.bits())
-            } else {
-                (l.bits() as i64).cmp(&(r.bits() as i64))
-            };
-            let value = match cmp {
-                "==" => ord.is_eq(),
-                "!=" => ord.is_ne(),
-                "<" => ord.is_lt(),
-                ">" => ord.is_gt(),
-                "<=" => ord.is_le(),
-                ">=" => ord.is_ge(),
-                _ => unreachable!("infix_bp gates the operator set"),
-            };
-            PPInt::Signed(value as i64)
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::TokenKind;
     use super::*;
 
     /// Run the full phase-1..4 pipeline (splice, comments, tokenize,
@@ -1447,7 +1755,27 @@ mod tests {
             "#if 1.5\n#endif\n",
             "#if \"s\"\n#endif\n",
             "#if 1 << 64\n#endif\n",
-            "#if __has_include(<stdio.h>)\n#endif\n",
+            "#if __has_include\n#endif\n",
+            "#if __has_include()\n#endif\n",
+            "#if __has_include(\"a.h\" extra)\n#endif\n",
+            "#if __has_include(\"a.h\"\n#endif\n",
+            "#if __has_embed\n#endif\n",
+            "#if __has_embed()\n#endif\n",
+            "#if __has_embed(\"a.bin\" limit(1) limit(1))\n#endif\n",
+            "#if __has_embed(\"a.bin\" limit(-1))\n#endif\n",
+            "#if __has_embed(\"a.bin\" limit(defined X))\n#endif\n",
+            "#if __has_embed(\"a.bin\" 123)\n#endif\n",
+            "#if __has_c_attribute\n#endif\n",
+            "#if __has_c_attribute()\n#endif\n",
+            "#if __has_c_attribute(123)\n#endif\n",
+            "#if __has_c_attribute(a b)\n#endif\n",
+            "#if __has_c_attribute(a::b::c)\n#endif\n",
+            "#define __has_include 1\n",
+            "#undef __has_include\n",
+            "#define __has_embed 1\n",
+            "#undef __has_embed\n",
+            "#define __has_c_attribute 1\n",
+            "#undef __has_c_attribute\n",
         ] {
             assert!(
                 try_preprocess_str(src).is_err(),
@@ -1806,5 +2134,140 @@ ok
 #endif
 ";
         assert_eq!(texts(&preprocess_str(src)), ["ok"]);
+    }
+
+    #[test]
+    fn conditional_feature_test_operators() {
+        with_temp_dir("has-ops", |dir| {
+            let empty = dir.join("empty.bin");
+            let data = dir.join("data.bin");
+            let hdr = dir.join("local.h");
+            let sub = dir.join("subdir");
+            let main = dir.join("main.c");
+            fs::write(&empty, b"").unwrap();
+            fs::write(&data, b"hi").unwrap();
+            fs::write(&hdr, "int x;\n").unwrap();
+            fs::create_dir(&sub).unwrap();
+
+            let angle_hdr = hdr.display();
+            let angle_data = data.display();
+            let src = format!(
+                "\
+#if defined(__has_include) && defined(__has_embed) && defined(__has_c_attribute)
+d1
+#endif
+#ifdef __has_include
+#ifdef __has_embed
+#ifdef __has_c_attribute
+d2
+#endif
+#endif
+#endif
+#define Q \"local.h\"
+#define A <{angle_hdr}>
+#define HAS(x) __has_include(x)
+#if __has_include(\"local.h\") && __has_include(<{angle_hdr}>) && __has_include(Q) && __has_include(A) && HAS(\"local.h\")
+inc1
+#endif
+#define local broken
+#if __has_include(<{angle_hdr}>) && !__has_include(A)
+inc_lit
+#endif
+#undef local
+#if !__has_include(\"missing_xyz.h\") && !__has_include(\"subdir\")
+inc0
+#endif
+#define P limit(0)
+#if __has_embed(\"data.bin\") == __STDC_EMBED_FOUND__ && __has_embed(<{angle_data}>) == 1
+emb1
+#endif
+#if __has_embed(\"empty.bin\") == __STDC_EMBED_EMPTY__ && __has_embed(\"data.bin\" P) == 2
+emb2
+#endif
+#if __has_embed(\"missing_xyz.bin\") == __STDC_EMBED_NOT_FOUND__ \
+    && __has_embed(\"subdir\") == 0 \
+    && __has_embed(\"data.bin\" bogus(1)) == 0 \
+    && __has_embed(\"data.bin\" vendor::param(1 + )) == 0
+emb0
+#endif
+#define ATTR nodiscard
+#if __has_c_attribute(nodiscard) == 0 \
+    && __has_c_attribute(__nodiscard__) == 0 \
+    && __has_c_attribute(ATTR) == 0 \
+    && __has_c_attribute(deprecated) == 0 \
+    && __has_c_attribute(fallthrough) == 0 \
+    && __has_c_attribute(maybe_unused) == 0 \
+    && __has_c_attribute(noreturn) == 0 \
+    && __has_c_attribute(unsequenced) == 0 \
+    && __has_c_attribute(reproducible) == 0 \
+    && __has_c_attribute(gnu::unused) == 0
+attr0
+#endif
+"
+            );
+            fs::write(&main, src).unwrap();
+            let sm = SourceManager::new();
+            let (toks, _) = Preprocessor::new(&sm).process(&main).unwrap();
+            assert_eq!(
+                texts(&toks),
+                [
+                    "d1", "d2", "inc1", "inc_lit", "inc0", "emb1", "emb2", "emb0", "attr0"
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn robustness_unusual_files_and_nesting() {
+        with_temp_dir("robust", |dir| {
+            // Invalid UTF-8 file is rejected cleanly without panicking.
+            let bad_utf8 = dir.join("bad.c");
+            fs::write(&bad_utf8, b"int main(void) { return 0; } \xff\xfe\n").unwrap();
+            let sm = SourceManager::new();
+            assert!(Preprocessor::new(&sm).process(&bad_utf8).is_err());
+
+            // Self-including file hits include depth bound cleanly.
+            let self_inc = dir.join("self.c");
+            fs::write(&self_inc, "#include \"self.c\"\n").unwrap();
+            let err = Preprocessor::new(&sm).process(&self_inc).unwrap_err();
+            assert!(err.to_string().contains("include nesting exceeds"), "{err}");
+
+            // Empty file and 2MB `#embed` file.
+            let empty_bin = dir.join("empty.bin");
+            let big_bin = dir.join("big.bin");
+            fs::write(&empty_bin, b"").unwrap();
+            fs::write(&big_bin, vec![b'A'; 2 * 1024 * 1024]).unwrap();
+            let emb_empty = dir.join("emb_empty.c");
+            fs::write(&emb_empty, "#embed \"empty.bin\" if_empty(42)\n").unwrap();
+            let (toks, _) = Preprocessor::new(&sm).process(&emb_empty).unwrap();
+            assert_eq!(texts(&toks), ["42"]);
+
+            let emb_big = dir.join("emb_big.c");
+            fs::write(&emb_big, "#embed \"big.bin\"\n").unwrap();
+            let (toks, _) = Preprocessor::new(&sm).process(&emb_big).unwrap();
+            assert_eq!(toks.len(), 2 * 2 * 1024 * 1024 - 1);
+
+            // Lone CR directives and no final newline.
+            let cr = dir.join("cr.c");
+            fs::write(&cr, "#define X 7\rX").unwrap();
+            let (toks, _) = Preprocessor::new(&sm).process(&cr).unwrap();
+            assert_eq!(texts(&toks), ["7"]);
+        });
+
+        // Deeply nested `__has_embed` limit and repeated directive-blocked calls.
+        let nested_emb = format!(
+            "#if {}1{}\n#endif\n",
+            "__has_embed(\"/dev/null\" limit(".repeat(300),
+            "))".repeat(300)
+        );
+        let err = try_preprocess_str(&nested_emb).unwrap_err();
+        assert!(err.to_string().contains("nesting exceeds"), "{err}");
+
+        let blocked = format!(
+            "#define F(x) x\n{}1\n#define X 1\n{}\n",
+            "F(".repeat(5_000),
+            ")".repeat(5_000)
+        );
+        assert!(!preprocess_str(&blocked).is_empty());
     }
 }

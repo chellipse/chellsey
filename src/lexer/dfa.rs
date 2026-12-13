@@ -96,8 +96,13 @@ pub fn dfa_pp_number<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
     result.map(|x| x + 1).ok_or(format!("{st:?}:{last:?}"))
 }
 
-pub fn dfa_character_constant<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
-    #[derive(Debug)]
+pub(crate) enum LitScan {
+    Matched(usize),
+    Unterminated(usize),
+    Invalid,
+}
+
+pub(crate) fn scan_character_constant<T: Borrow<char>>(s: &[T]) -> LitScan {
     enum St {
         Ent,
         PreU,
@@ -125,7 +130,7 @@ pub fn dfa_character_constant<T: Borrow<char>>(s: &[T]) -> Result<usize, String>
     }
     let mut st = St::Ent;
     let mut result = None;
-    let mut last = None;
+    let mut stop_at = s.len();
 
     for (i, c) in s.iter().enumerate() {
         st = match (&st, c.borrow()) {
@@ -162,17 +167,34 @@ pub fn dfa_character_constant<T: Borrow<char>>(s: &[T]) -> Result<usize, String>
             {
                 St::Cont
             }
-            _ => break,
+            _ => {
+                stop_at = i;
+                break;
+            }
         };
 
         if matches!(st, St::Term) {
-            result = Some(i)
+            result = Some(i);
         }
-
-        last = Some(i);
     }
 
-    result.map(|x| x + 1).ok_or(format!("{st:?}:{last:?}"))
+    if let Some(x) = result {
+        LitScan::Matched(x + 1)
+    } else if !matches!(st, St::Ent | St::PreU | St::Prefix)
+        && (stop_at == s.len() || *s[stop_at].borrow() == '\n')
+    {
+        LitScan::Unterminated(stop_at)
+    } else {
+        LitScan::Invalid
+    }
+}
+
+#[cfg(test)]
+pub fn dfa_character_constant<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
+    match scan_character_constant(s) {
+        LitScan::Matched(len) => Ok(len),
+        LitScan::Unterminated(_) | LitScan::Invalid => Err("invalid character constant".into()),
+    }
 }
 
 pub fn dfa_ucn<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
@@ -323,8 +345,7 @@ pub fn dfa_identifier<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
     }
 }
 
-pub fn dfa_string_literal<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
-    #[derive(Debug)]
+pub(crate) fn scan_string_literal<T: Borrow<char>>(s: &[T]) -> LitScan {
     enum St {
         Ent,
         PreU,
@@ -351,7 +372,7 @@ pub fn dfa_string_literal<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
     }
     let mut st = St::Ent;
     let mut result = None;
-    let mut last = None;
+    let mut stop_at = s.len();
 
     for (i, c) in s.iter().enumerate() {
         st = match (&st, c.borrow()) {
@@ -386,17 +407,34 @@ pub fn dfa_string_literal<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
             (St::Cont | St::Octal1 | St::Octal2 | St::Hex, x) if !['"', '\\', '\n'].contains(x) => {
                 St::Cont
             }
-            _ => break,
+            _ => {
+                stop_at = i;
+                break;
+            }
         };
 
         if matches!(st, St::Term) {
-            result = Some(i)
+            result = Some(i);
         }
-
-        last = Some(i);
     }
 
-    result.map(|x| x + 1).ok_or(format!("{st:?}:{last:?}"))
+    if let Some(x) = result {
+        LitScan::Matched(x + 1)
+    } else if !matches!(st, St::Ent | St::PreU | St::Prefix)
+        && (stop_at == s.len() || *s[stop_at].borrow() == '\n')
+    {
+        LitScan::Unterminated(stop_at)
+    } else {
+        LitScan::Invalid
+    }
+}
+
+#[cfg(test)]
+pub fn dfa_string_literal<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
+    match scan_string_literal(s) {
+        LitScan::Matched(len) => Ok(len),
+        LitScan::Unterminated(_) | LitScan::Invalid => Err("invalid string literal".into()),
+    }
 }
 
 pub fn dfa_punctuator<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {

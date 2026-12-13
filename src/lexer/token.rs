@@ -1,5 +1,5 @@
 use anyhow::anyhow;
-use std::{fmt, rc::Rc, str::FromStr as _};
+use std::{borrow::Cow, fmt, rc::Rc, str::FromStr as _};
 use strum_macros::{AsRefStr, EnumString};
 
 use crate::diagnostic::{Error, Span};
@@ -285,20 +285,19 @@ impl fmt::Debug for Token {
 
 // preprocessing-tokens: 3..=6
 
-/// The macro names a token may no longer be expanded by — 6.10.5.4p2's
-/// non-replacement rule, tracked per token (Prosser's "hide set"). Expanding
-/// macro `M` paints every produced token with `M`; a painted token never
-/// re-expands, which is what makes `#define x x` — and mutual recursion
-/// through any number of macros — terminate with no fuel counter.
+/// The macro names ineligible to re-expand a token (N3220 6.10.5.4p2, Prosser's
+/// hide set). Object-like expansion adds the macro name to the token's hide set;
+/// function-like expansion intersects the macro name's and closing `)`'s hide
+/// sets before adding the macro name; `##` pasting intersects the two operands'
+/// hide sets.
 ///
-/// Persistent cons list: `with` is O(1) and shares the tail, so painting the
-/// N tokens of one expansion with the same set is N `Rc` bumps. Sets are tiny
-/// (one name per level of active expansion), so the O(n) `hides` walk is fine.
+/// Persistent cons list without duplicates: `with` is O(1) on fresh names and
+/// shares the tail; `Rc<str>` avoids copying macro-name buffers across nodes.
 #[derive(Clone, Default)]
 pub struct HideSet(Option<Rc<HsNode>>);
 
 struct HsNode {
-    name: String,
+    name: Rc<str>,
     rest: Option<Rc<HsNode>>,
 }
 
@@ -306,7 +305,7 @@ impl HideSet {
     pub fn hides(&self, name: &str) -> bool {
         let mut cur = &self.0;
         while let Some(node) = cur {
-            if node.name == name {
+            if &*node.name == name {
                 return true;
             }
             cur = &node.rest;
@@ -323,30 +322,49 @@ impl HideSet {
             return self.clone();
         }
         HideSet(Some(Rc::new(HsNode {
-            name: name.to_string(),
+            name: Rc::from(name),
             rest: self.0.clone(),
         })))
     }
 
-    /// The names present in both — the function-like invocation rule is
-    /// `(HS(name) ∩ HS(rparen)) ∪ {name}`.
+    /// Names present in both sets — used by function-like invocation
+    /// `(HS(name) ∩ HS(rparen)) ∪ {name}` and `##` pasting `HS(lhs) ∩ HS(rhs)`.
     pub fn intersect(&self, other: &HideSet) -> HideSet {
-        let mut out = HideSet::default();
+        let mut out = None;
         let mut cur = &self.0;
         while let Some(node) = cur {
             if other.hides(&node.name) {
-                out = out.with(&node.name);
+                out = Some(Rc::new(HsNode { name: node.name.clone(), rest: out }));
             }
             cur = &node.rest;
         }
-        out
+        HideSet(out)
     }
 
     pub fn union(&self, other: &HideSet) -> HideSet {
+        if other.is_empty() {
+            return self.clone();
+        }
+        if self.is_empty() {
+            // `other` is already duplicate-free, so reversing into a fresh list
+            // avoids O(|other|^2) membership checks while keeping node order.
+            let mut out = None;
+            let mut cur = &other.0;
+            while let Some(node) = cur {
+                out = Some(Rc::new(HsNode { name: node.name.clone(), rest: out }));
+                cur = &node.rest;
+            }
+            return HideSet(out);
+        }
         let mut out = self.clone();
         let mut cur = &other.0;
         while let Some(node) = cur {
-            out = out.with(&node.name);
+            if !out.hides(&node.name) {
+                out = HideSet(Some(Rc::new(HsNode {
+                    name: node.name.clone(),
+                    rest: out.0,
+                })));
+            }
             cur = &node.rest;
         }
         out
@@ -421,7 +439,7 @@ impl PPToken {
 
     pub fn promote(&self) -> Result<Token, Error> {
         let kind = match self.kind {
-            PPKind::Header => unreachable!(),
+            PPKind::Header => return Err(self.err("unexpected header name token")),
             PPKind::Ident => match Kw::from_str(&self.text) {
                 Ok(kw) => TokenKind::Kw(kw),
                 Err(_) => TokenKind::Ident { value: self.text.clone() },
@@ -474,31 +492,35 @@ impl PPToken {
     /// conversion by shape. Digit separators (`'`) are stripped up front.
     fn parse_pp_number(&self) -> Result<ParsedPPNumber, Error> {
         let bytes = self.text.as_bytes();
-        let hex = self.text.starts_with("0x") || self.text.starts_with("0X");
-        for (i, &byte) in bytes.iter().enumerate() {
-            if byte != b'\'' {
-                continue;
-            }
-            let exponent = bytes[..i].iter().any(|c| {
-                if hex {
-                    matches!(c, b'p' | b'P')
-                } else {
-                    matches!(c, b'e' | b'E')
+        let text: Cow<'_, str> = if bytes.contains(&b'\'') {
+            let hex = self.text.starts_with("0x") || self.text.starts_with("0X");
+            for (i, &byte) in bytes.iter().enumerate() {
+                if byte != b'\'' {
+                    continue;
                 }
-            });
-            let digit = |c: u8| {
-                if hex && !exponent {
-                    c.is_ascii_hexdigit()
-                } else {
-                    c.is_ascii_digit()
+                let exponent = bytes[..i].iter().any(|c| {
+                    if hex {
+                        matches!(c, b'p' | b'P')
+                    } else {
+                        matches!(c, b'e' | b'E')
+                    }
+                });
+                let digit = |c: u8| {
+                    if hex && !exponent {
+                        c.is_ascii_hexdigit()
+                    } else {
+                        c.is_ascii_digit()
+                    }
+                };
+                if i == 0 || i + 1 == bytes.len() || !digit(bytes[i - 1]) || !digit(bytes[i + 1]) {
+                    return Err(self.err("invalid digit separator"));
                 }
-            };
-            if i == 0 || i + 1 == bytes.len() || !digit(bytes[i - 1]) || !digit(bytes[i + 1]) {
-                return Err(self.err("invalid digit separator"));
             }
-        }
-        let text: String = self.text.chars().filter(|&c| c != '\'').collect();
-        let t = text.as_str();
+            Cow::Owned(self.text.chars().filter(|&c| c != '\'').collect())
+        } else {
+            Cow::Borrowed(self.text.as_str())
+        };
+        let t = text.as_ref();
 
         if let Some(rest) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
             if rest.contains(['.', 'p', 'P']) {
@@ -588,12 +610,12 @@ impl PPToken {
                 // saturated: dropped integer digits still scale the value;
                 // dropped fraction digits are beyond representable precision
                 if !frac {
-                    scale += 4;
+                    scale = scale.saturating_add(4);
                 }
             } else {
                 m = m * 16 + d;
                 if frac {
-                    scale -= 4;
+                    scale = scale.saturating_sub(4);
                 }
             }
         }
@@ -686,9 +708,11 @@ impl PPToken {
                             .ok_or_else(|| self.err("invalid universal character name"))?,
                     )
                 }
-                o if o.is_digit(8) => {
+                o => {
+                    let Some(mut v) = o.to_digit(8) else {
+                        return Err(self.err(format!("unknown escape `\\{o}`")));
+                    };
                     // at most 3 octal digits: `\0001` is `\000` then `1`
-                    let mut v = o.to_digit(8).unwrap();
                     for _ in 0..2 {
                         let Some(d) = chars.peek().and_then(|c| c.to_digit(8)) else {
                             break;
@@ -701,29 +725,31 @@ impl PPToken {
                     }
                     CChar::Byte(v as u8)
                 }
-                _ => return Err(self.err(format!("unknown escape `\\{e}`"))),
             });
         }
         Ok(out)
     }
 
     /// `pub(crate)` for the `#if` evaluator's `atom()`.
-    pub(crate) fn convert_char_const(&self) -> Result<TokenKind, Error> {
+    pub(crate) fn convert_char_const_value(&self) -> Result<i32, Error> {
         let body = self.literal_body('\'')?;
         let decoded = self.decode_escapes(body)?;
         let [c] = decoded.as_slice() else {
             return Err(self.err("character constant must hold exactly one character (TBD)"));
         };
-        let value = match c {
+        match c {
             // a numeric escape is a raw byte; the constant's value is that
             // byte taken through `char` (signed) into `int` (6.4.4.4p13)
-            CChar::Byte(b) => *b as i8 as i32,
-            CChar::Char(c) if c.is_ascii() => *c as i32,
+            CChar::Byte(b) => Ok(*b as i8 as i32),
+            CChar::Char(c) if c.is_ascii() => Ok(*c as i32),
             // gcc packs a non-ASCII character's multibyte UTF-8 encoding into
             // the `int` (with -Wmultichar); not modelled
-            CChar::Char(_) => return Err(self.err("non-ASCII character constants are TBD")),
-        };
-        Ok(TokenKind::CharConst { value, enc: CharEnc::Plain })
+            CChar::Char(_) => Err(self.err("non-ASCII character constants are TBD")),
+        }
+    }
+
+    fn convert_char_const(&self) -> Result<TokenKind, Error> {
+        Ok(TokenKind::CharConst { value: self.convert_char_const_value()?, enc: CharEnc::Plain })
     }
 
     fn convert_str_lit(&self) -> Result<TokenKind, Error> {

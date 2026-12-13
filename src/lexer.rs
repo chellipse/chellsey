@@ -135,6 +135,110 @@ impl TokenizedSource {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum LexMode {
+    Normal,
+    HeaderName,
+    PasteSingle,
+}
+
+/// Tracks line offsets where an unterminated string or character literal
+/// already scanned to EOL/EOF without closing, preventing O(N^2) rescans on
+/// pathological lines full of escaped quotes (`\"\"\"...`).
+#[derive(Default)]
+struct LiteralSkip {
+    str_until: usize,
+    chr_until: usize,
+}
+
+/// Recognize one preprocessing token at the start of `slice` by maximal munch
+/// (N3220 6.4p4). `HeaderName` enables header-name recognition (6.4.7p1) with
+/// precedence over string literals; `PasteSingle` requires a single non-`Other`
+/// token consuming all of `slice` (6.10.5.3p3).
+pub(crate) fn lex_pp_token(slice: &[char], mode: LexMode) -> Option<(usize, PPKind)> {
+    lex_pp_token_with(slice, mode, 0, None)
+}
+
+fn lex_pp_token_with(
+    slice: &[char],
+    mode: LexMode,
+    offset: usize,
+    mut skip: Option<&mut LiteralSkip>,
+) -> Option<(usize, PPKind)> {
+    let mut best: Option<(usize, PPKind)> = None;
+    let mut consider = |res: std::result::Result<usize, String>, kind: PPKind| {
+        if let Ok(len) = res
+            && best.is_none_or(|(best_len, _)| len > best_len)
+        {
+            best = Some((len, kind));
+        }
+    };
+
+    if matches!(mode, LexMode::HeaderName) {
+        consider(dfa::dfa_header_name(slice), PPKind::Header);
+    }
+    consider(dfa::dfa_identifier(slice), PPKind::Ident);
+    consider(dfa::dfa_pp_number(slice), PPKind::PPNumber);
+    if skip.as_deref().is_none_or(|s| offset >= s.chr_until) {
+        match dfa::scan_character_constant(slice) {
+            dfa::LitScan::Matched(len) => consider(Ok(len), PPKind::CharConst),
+            dfa::LitScan::Unterminated(end) => {
+                if let Some(s) = skip.as_deref_mut() {
+                    s.chr_until = offset + end;
+                }
+            }
+            dfa::LitScan::Invalid => {}
+        }
+    }
+    if skip.as_deref().is_none_or(|s| offset >= s.str_until) {
+        match dfa::scan_string_literal(slice) {
+            dfa::LitScan::Matched(len) => consider(Ok(len), PPKind::StrLit),
+            dfa::LitScan::Unterminated(end) => {
+                if let Some(s) = skip.as_deref_mut() {
+                    s.str_until = offset + end;
+                }
+            }
+            dfa::LitScan::Invalid => {}
+        }
+    }
+    consider(dfa::dfa_punctuator(slice), PPKind::Punct);
+    consider(dfa::dfa_ucn(slice), PPKind::UCN);
+    if !matches!(mode, LexMode::PasteSingle) {
+        consider(dfa::dfa_other(slice), PPKind::Other);
+    }
+
+    match mode {
+        LexMode::PasteSingle => best.filter(|&(len, _)| len == slice.len()),
+        LexMode::Normal | LexMode::HeaderName => best,
+    }
+}
+
+// N3220 6.4.7p1: header-name tokens are recognized only after `#include` or
+// `#embed`, or immediately after `__has_include(` / `__has_embed(` on `#if` /
+// `#elif` lines.
+fn is_header_name_context(line_tokens: &[PPToken]) -> bool {
+    match line_tokens {
+        [hash, dir]
+            if hash.is_punct(Punct::Hash)
+                && dir.kind == PPKind::Ident
+                && matches!(dir.text.as_str(), "include" | "embed") =>
+        {
+            true
+        }
+        [hash, dir, .., op, lparen]
+            if hash.is_punct(Punct::Hash)
+                && dir.kind == PPKind::Ident
+                && matches!(dir.text.as_str(), "if" | "elif")
+                && op.kind == PPKind::Ident
+                && matches!(op.text.as_str(), "__has_include" | "__has_embed")
+                && lparen.is_punct(Punct::LParen) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 impl LogicalSource {
     /// Apply translation phases 1 and 2 to a physical character buffer.
     pub(crate) fn from_physical(src: SourceId, physical: &[char]) -> Self {
@@ -149,9 +253,14 @@ impl LogicalSource {
             match &physical[i..] {
                 ['\\', '\n', ..] => i += 2,
                 ['\\', '\r', '\n', ..] => i += 3,
+                ['\\', '\r', ..] => i += 2,
                 ['\r', '\n', ..] => {
                     out.push('\n', i + 1);
                     i += 2;
+                }
+                ['\r', ..] => {
+                    out.push('\n', i);
+                    i += 1;
                 }
                 [c, ..] => {
                     out.push(*c, i);
@@ -188,6 +297,7 @@ impl LogicalSource {
         let mut line_start = 0;
         let mut nl = true;
         let mut ws = true;
+        let mut lit_skip = LiteralSkip::default();
 
         while i < self.chars.len() {
             let slice = &self.chars[i..];
@@ -202,38 +312,13 @@ impl LogicalSource {
                 continue;
             }
 
-            // Maximal munch (6.4p4); strict `>` preserves header-name precedence
-            // over string-literal when both match the same length.
-            let mut best: Option<(usize, PPKind)> = None;
-            let mut consider = |res: std::result::Result<usize, String>, kind: PPKind| {
-                if let Ok(len) = res
-                    && best.is_none_or(|(best_len, _)| len > best_len)
-                {
-                    best = Some((len, kind));
-                }
+            let mode = if is_header_name_context(&tokens[line_start..]) {
+                LexMode::HeaderName
+            } else {
+                LexMode::Normal
             };
 
-            // N3220 6.4.7p1: header-name tokens are recognized only after
-            // `#include` or `#embed` on the same logical line.
-            if matches!(
-                &tokens[line_start..],
-                [hash, dir]
-                    if hash.is_punct(Punct::Hash)
-                        && dir.kind == PPKind::Ident
-                        && matches!(dir.text.as_str(), "include" | "embed")
-            ) {
-                consider(dfa::dfa_header_name(slice), PPKind::Header);
-            }
-
-            consider(dfa::dfa_identifier(slice), PPKind::Ident);
-            consider(dfa::dfa_pp_number(slice), PPKind::PPNumber);
-            consider(dfa::dfa_character_constant(slice), PPKind::CharConst);
-            consider(dfa::dfa_string_literal(slice), PPKind::StrLit);
-            consider(dfa::dfa_punctuator(slice), PPKind::Punct);
-            consider(dfa::dfa_ucn(slice), PPKind::UCN);
-            consider(dfa::dfa_other(slice), PPKind::Other);
-
-            if let Some((len, kind)) = best {
+            if let Some((len, kind)) = lex_pp_token_with(slice, mode, i, Some(&mut lit_skip)) {
                 let span = self.span(i, len);
                 let text = if kind == PPKind::Ident {
                     dfa::normalize_ident(&slice[..len])
@@ -630,5 +715,42 @@ mod tests {
                 tok("\"not_header\"", PPKind::StrLit, true, true),
             ]
         );
+    }
+
+    #[test]
+    fn lone_cr_and_unusual_endings() {
+        // Lone `\r` acts as a line ending and `\\\r` splices lines (5.1.1.2p1).
+        assert_eq!(
+            tokenize("a\rb\\\rc"),
+            vec![
+                tok("a", PPKind::Ident, true, true),
+                tok("bc", PPKind::Ident, true, true),
+            ]
+        );
+
+        // Unterminated literals with many escaped quotes stay linear and preserve
+        // recovery after invalid escapes.
+        let many_str = format!("int {}", "\\\"".repeat(10_000));
+        assert!(tokenize(&many_str).len() > 10_000);
+        let many_chr = format!("int {}", "\\'".repeat(10_000));
+        assert!(tokenize(&many_chr).len() > 10_000);
+        assert!(
+            tokenize(r#""\z"ok""#)
+                .iter()
+                .any(|t| t.kind == PPKind::StrLit && t.text == "\"ok\"")
+        );
+        assert!(
+            tokenize("''a'")
+                .iter()
+                .any(|t| t.kind == PPKind::CharConst && t.text == "'a'")
+        );
+
+        // NUL byte, unterminated string/char, trailing backslash produce `Other`
+        // and are rejected cleanly during promotion.
+        for bad in ["\0", "\"unclosed", "'a", "int x\\"] {
+            let toks = tokenize(bad);
+            assert!(promote_all(toks).is_err(), "{bad:?} must fail promote");
+        }
+        assert!(tokenize("").is_empty());
     }
 }

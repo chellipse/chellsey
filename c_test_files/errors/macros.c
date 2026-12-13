@@ -212,3 +212,7 @@ int main(void) { return 0; }
 // error: unterminated
 #define F(x) ((x) + 1)
 int main(void) { return F(1
+// ---
+// error: unterminated
+#define F(x) ((x) + 1)
+int main(void) { return F(
