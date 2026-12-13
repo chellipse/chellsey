@@ -337,3 +337,328 @@ int main(void) {
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
 }
+
+#[test]
+fn sysv_narrow_int_normalization_matches_gcc_in_both_directions() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "{}-abi-narrow-{}-{nonce}",
+        env!("CARGO_PKG_NAME"),
+        std::process::id()
+    )));
+    fs::create_dir(&scratch.0).unwrap();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    fs::write(
+        &chellsey_src,
+        r#"
+// External (declared-only) callees returning narrow types with poisoned upper bits.
+signed char dirty_ret_sc(void);
+unsigned char dirty_ret_uc(void);
+_Bool dirty_ret_bool_true(void);
+_Bool dirty_ret_bool_false(void);
+short dirty_ret_ss(void);
+unsigned short dirty_ret_us(void);
+int dirty_ret_si(void);
+unsigned int dirty_ret_ui(void);
+
+// External (declared-only) callees inspecting caller-extended 32-bit slots
+// in registers and on the stack (>6 args).
+int observe_raw_regs(signed char a, unsigned char b, _Bool c, short d, unsigned short e, _Bool f);
+int observe_raw_stack(
+    long x1, long x2, long x3, long x4, long x5, long x6,
+    signed char a, unsigned char b, _Bool c, short d, unsigned short e, _Bool f
+);
+
+// External (declared-only) GCC C callee with >6 args covering all narrow types.
+long gcc_ext_narrow_stack(
+    signed char r0, unsigned char r1, _Bool r2, short r3, unsigned short r4, int r5,
+    signed char s0, unsigned char s1, _Bool s2, short s3, unsigned short s4, int s5, unsigned int s6
+);
+
+int check_dirty_returns_from_external(void) {
+    signed char sc = dirty_ret_sc();
+    if ((long)sc != -5l || sc >= 0) return 1;
+
+    unsigned char uc = dirty_ret_uc();
+    if ((long)uc != 250l || uc < 200) return 2;
+
+    _Bool bt = dirty_ret_bool_true();
+    if (!bt || (long)bt != 1l) return 3;
+
+    _Bool bf = dirty_ret_bool_false();
+    if (bf || (long)bf != 0l) return 4;
+
+    short ss = dirty_ret_ss();
+    if ((long)ss != -1000l || ss >= 0) return 5;
+
+    unsigned short us = dirty_ret_us();
+    if ((long)us != 60000l || us < 50000) return 6;
+
+    int si = dirty_ret_si();
+    if ((long)si != -42l || si >= 0) return 7;
+
+    unsigned int ui = dirty_ret_ui();
+    if ((long)ui != 4000000000l || ui < 3000000000u) return 8;
+
+    return 0;
+}
+
+int call_external_narrow_observers(long seed) {
+    signed char sc = (signed char)(seed - 5);
+    unsigned char uc = (unsigned char)(seed + 250);
+    _Bool bt = (_Bool)(seed + 7);
+    short ss = (short)(seed - 1000);
+    unsigned short us = (unsigned short)(seed + 60000);
+    _Bool bf = (_Bool)seed;
+
+    if (observe_raw_regs(sc, uc, bt, ss, us, bf) != 0) return 1;
+    if (observe_raw_stack(1, 2, 3, 4, 5, 6, sc, uc, bt, ss, us, bf) != 0) return 2;
+
+    int si = (int)(seed - 42);
+    unsigned int ui = (unsigned int)(seed + 4000000000u);
+    long sum = gcc_ext_narrow_stack(sc, uc, bt, ss, us, si, sc, uc, bf, ss, us, si, ui);
+    long expected = 2l * (-5l + 250l + (-1000l) + 60000l + (-42l)) + 1l + 0l + 4000000000l;
+    if (sum != expected) return 3;
+    return 0;
+}
+
+// Chellsey callees receiving poisoned upper bits in registers and stack slots.
+int chellsey_check_narrow_regs(signed char a, unsigned char b, _Bool c, short d, unsigned short e, int f) {
+    if ((long)a != -5l || a >= 0) return 1;
+    if ((long)b != 250l) return 2;
+    if (!c || (long)c != 1l) return 3;
+    if ((long)d != -1000l || d >= 0) return 4;
+    if ((long)e != 60000l) return 5;
+    if ((long)f != -42l || f >= 0) return 6;
+    return 0;
+}
+
+int chellsey_check_narrow_ui(unsigned int a, _Bool b) {
+    if ((long)a != 4000000000l) return 1;
+    if (b || (long)b != 0l) return 2;
+    return 0;
+}
+
+int chellsey_check_narrow_stack(
+    long x1, long x2, long x3, long x4, long x5, long x6,
+    signed char a, unsigned char b, _Bool c, short d, unsigned short e, int f, unsigned int g
+) {
+    if (x1 != 1 || x2 != 2 || x3 != 3 || x4 != 4 || x5 != 5 || x6 != 6) return 10;
+    if ((long)a != -5l || a >= 0) return 1;
+    if ((long)b != 250l) return 2;
+    if (!c || (long)c != 1l) return 3;
+    if ((long)d != -1000l || d >= 0) return 4;
+    if ((long)e != 60000l) return 5;
+    if ((long)f != -42l || f >= 0) return 6;
+    if ((long)g != 4000000000l) return 7;
+    return 0;
+}
+
+// Chellsey callees returning narrow types truncated from wide inputs.
+signed char chellsey_ret_narrow_sc(long x) { return (signed char)x; }
+unsigned char chellsey_ret_narrow_uc(long x) { return (unsigned char)x; }
+_Bool chellsey_ret_narrow_bool(long x) { return (_Bool)x; }
+short chellsey_ret_narrow_ss(long x) { return (short)x; }
+unsigned short chellsey_ret_narrow_us(long x) { return (unsigned short)x; }
+int chellsey_ret_narrow_si(long x) { return (int)x; }
+unsigned int chellsey_ret_narrow_ui(long x) { return (unsigned int)x; }
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        &driver_src,
+        r#"
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "line %d: %s\n", __LINE__, #cond); return 1; \
+} } while (0)
+
+int check_dirty_returns_from_external(void);
+int call_external_narrow_observers(long seed);
+int call_dirty_regs(void);
+int call_dirty_ui(void);
+int call_dirty_stack(void);
+
+signed char chellsey_ret_narrow_sc(long x);
+unsigned char chellsey_ret_narrow_uc(long x);
+bool chellsey_ret_narrow_bool(long x);
+short chellsey_ret_narrow_ss(long x);
+unsigned short chellsey_ret_narrow_us(long x);
+int chellsey_ret_narrow_si(long x);
+unsigned int chellsey_ret_narrow_ui(long x);
+
+__attribute__((used))
+int check_raw_narrow(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f) {
+    if (a != (uint32_t)(int32_t)-5) return 1;
+    if (b != 250u) return 2;
+    if (c != 1u) return 3;
+    if (d != (uint32_t)(int32_t)-1000) return 4;
+    if (e != 60000u) return 5;
+    if (f != 0u) return 6;
+    return 0;
+}
+
+__asm__(
+    // Callees returning narrow values with poisoned upper bits (valid per psABI §3.2.3).
+    ".globl dirty_ret_sc\n"
+    "dirty_ret_sc:\n"
+    "    movabsq $0x55aa55aa55aa55fb, %rax\n"
+    "    ret\n"
+    ".globl dirty_ret_uc\n"
+    "dirty_ret_uc:\n"
+    "    movabsq $0xdeadbeefdeadbefa, %rax\n"
+    "    ret\n"
+    ".globl dirty_ret_bool_true\n"
+    "dirty_ret_bool_true:\n"
+    "    movabsq $0xdeadbeefdeadbe01, %rax\n"
+    "    ret\n"
+    ".globl dirty_ret_bool_false\n"
+    "dirty_ret_bool_false:\n"
+    "    movabsq $0xdeadbeefdeadbe00, %rax\n"
+    "    ret\n"
+    ".globl dirty_ret_ss\n"
+    "dirty_ret_ss:\n"
+    "    movabsq $0x55aa55aa55aafc18, %rax\n"
+    "    ret\n"
+    ".globl dirty_ret_us\n"
+    "dirty_ret_us:\n"
+    "    movabsq $0xdeadbeefdeadea60, %rax\n"
+    "    ret\n"
+    ".globl dirty_ret_si\n"
+    "dirty_ret_si:\n"
+    "    movl $-42, %eax\n"
+    "    ret\n"
+    ".globl dirty_ret_ui\n"
+    "dirty_ret_ui:\n"
+    "    movabsq $0xdeadbeefee6b2800, %rax\n"
+    "    ret\n"
+
+    // Observers checking that callers extend sub-int arguments to 32 bits.
+    ".globl observe_raw_regs\n"
+    "observe_raw_regs:\n"
+    "    jmp check_raw_narrow\n"
+    ".globl observe_raw_stack\n"
+    "observe_raw_stack:\n"
+    "    movl 8(%rsp), %edi\n"
+    "    movl 16(%rsp), %esi\n"
+    "    movl 24(%rsp), %edx\n"
+    "    movl 32(%rsp), %ecx\n"
+    "    movl 40(%rsp), %r8d\n"
+    "    movl 48(%rsp), %r9d\n"
+    "    jmp check_raw_narrow\n"
+
+    // Callers passing poisoned upper bits into chellsey register and stack parameters.
+    ".globl call_dirty_regs\n"
+    "call_dirty_regs:\n"
+    "    movabsq $0x55aa55aa55aa55fb, %rdi\n"
+    "    movabsq $0xdeadbeefdeadbefa, %rsi\n"
+    "    movabsq $0xdeadbeefdeadbe01, %rdx\n"
+    "    movabsq $0x55aa55aa55aafc18, %rcx\n"
+    "    movabsq $0xdeadbeefdeadea60, %r8\n"
+    "    movl $-42, %r9d\n"
+    "    jmp chellsey_check_narrow_regs\n"
+    ".globl call_dirty_ui\n"
+    "call_dirty_ui:\n"
+    "    movabsq $0xdeadbeefee6b2800, %rdi\n"
+    "    movabsq $0xdeadbeefdeadbe00, %rsi\n"
+    "    jmp chellsey_check_narrow_ui\n"
+    ".globl call_dirty_stack\n"
+    "call_dirty_stack:\n"
+    "    subq $56, %rsp\n"
+    "    movabsq $0x55aa55aa55aa55fb, %rax\n"
+    "    movq %rax, 0(%rsp)\n"
+    "    movabsq $0xdeadbeefdeadbefa, %rax\n"
+    "    movq %rax, 8(%rsp)\n"
+    "    movabsq $0xdeadbeefdeadbe01, %rax\n"
+    "    movq %rax, 16(%rsp)\n"
+    "    movabsq $0x55aa55aa55aafc18, %rax\n"
+    "    movq %rax, 24(%rsp)\n"
+    "    movabsq $0xdeadbeefdeadea60, %rax\n"
+    "    movq %rax, 32(%rsp)\n"
+    "    movl $-42, %eax\n"
+    "    movq %rax, 40(%rsp)\n"
+    "    movabsq $0xdeadbeefee6b2800, %rax\n"
+    "    movq %rax, 48(%rsp)\n"
+    "    movl $1, %edi\n"
+    "    movl $2, %esi\n"
+    "    movl $3, %edx\n"
+    "    movl $4, %ecx\n"
+    "    movl $5, %r8d\n"
+    "    movl $6, %r9d\n"
+    "    call chellsey_check_narrow_stack\n"
+    "    addq $56, %rsp\n"
+    "    ret\n"
+);
+
+long gcc_ext_narrow_stack(
+    signed char r0, unsigned char r1, bool r2, short r3, unsigned short r4, int r5,
+    signed char s0, unsigned char s1, bool s2, short s3, unsigned short s4, int s5, unsigned int s6
+) {
+    _Alignas(16) volatile unsigned char probe[16];
+    if (((uintptr_t)probe & 15) != 0) {
+        fprintf(stderr, "misaligned stack on entry\n");
+        abort();
+    }
+    return (long)r0 + (long)r1 + (long)r2 + (long)r3 + (long)r4 + (long)r5
+         + (long)s0 + (long)s1 + (long)s2 + (long)s3 + (long)s4 + (long)s5 + (long)s6;
+}
+
+int main(void) {
+    CHECK(check_dirty_returns_from_external() == 0);
+    CHECK(call_external_narrow_observers(0) == 0);
+    CHECK(call_dirty_regs() == 0);
+    CHECK(call_dirty_ui() == 0);
+    CHECK(call_dirty_stack() == 0);
+
+    CHECK(chellsey_ret_narrow_sc(0x123456789abc00fbL) == -5);
+    CHECK(chellsey_ret_narrow_uc(0x123456789abc00faL) == 250);
+    CHECK(chellsey_ret_narrow_bool(0x100000000L) == true);
+    CHECK(chellsey_ret_narrow_bool(0L) == false);
+    CHECK(chellsey_ret_narrow_ss(0x123456789abcfc18L) == -1000);
+    CHECK(chellsey_ret_narrow_us(0x123456789abcea60L) == 60000);
+    CHECK(chellsey_ret_narrow_si(0x12345678ffffffd6L) == -42);
+    CHECK(chellsey_ret_narrow_ui(0x12345678ee6b2800L) == 4000000000u);
+
+    puts("abi narrow OK");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=c23", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(input)
+            .arg("-o")
+            .arg(output));
+    }
+
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}

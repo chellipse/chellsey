@@ -10,14 +10,14 @@
 //! language rule never leaks below the frontend.
 
 use super::types::*;
-use crate::ast::{Conv, IntTy, Layout};
+use crate::ast::{CType, Conv, FuncTy, IntTy, Layout};
 use crate::checked::{
     self, ForInit, IntUnOp, LabelKind, LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, Place,
     ProgramInfo, PtrStepDir, ScalarTy, Stmt, StmtKind, UpdateOp, ValExpr, ValExprKind, VoidExpr,
     VoidExprKind,
 };
 use crate::diagnostic::Span;
-use crate::types::{DeclId, IdMap};
+use crate::types::DeclId;
 
 /// A lowered place: where a read loads from and a write stores to. `Mem`
 /// holds an already-evaluated pointer, so a read-modify-write (`*p += n`,
@@ -28,17 +28,53 @@ enum HirPlace {
 }
 
 pub fn build(program: &checked::Program) -> Program {
+    let mut decls = IdTable::new();
+    for (id, sig) in program.info.funcs.iter() {
+        let pushed = decls.push(FuncDecl { name: sig.name.clone(), sig: lower_sig(&sig.ty) });
+        debug_assert_eq!(pushed, id);
+    }
     let funcs = program
         .funcs
         .iter()
         .map(|f| function(&program.info, f))
         .collect();
-    Program { funcs }
+    Program { decls, funcs }
+}
+
+fn abi_param(ty: ScalarTy) -> AbiParam {
+    let sign = if ty.is_signed() {
+        Signedness::Signed
+    } else {
+        Signedness::Unsigned
+    };
+    match ty.machine_ty() {
+        Type::I8 => AbiParam::narrow(NarrowInt::I8, sign),
+        Type::I16 => AbiParam::narrow(NarrowInt::I16, sign),
+        Type::I32 => AbiParam::narrow(NarrowInt::I32, sign),
+        Type::I64 => AbiParam::i64(),
+        Type::Ptr => AbiParam::ptr(),
+        other => unreachable!("unexpected scalar machine type {other}"),
+    }
+}
+
+fn lower_sig(fty: &FuncTy) -> Signature {
+    let params = fty
+        .params
+        .iter()
+        .map(|ty| abi_param(ScalarTy::from_ctype(ty).expect("checked param is scalar")))
+        .collect();
+    let ret = match &fty.ret {
+        CType::Void => None,
+        ty => Some(abi_param(
+            ScalarTy::from_ctype(ty).expect("checked return is scalar"),
+        )),
+    };
+    Signature { params, ret }
 }
 
 fn function(info: &ProgramInfo, func: &checked::Function) -> Function {
     let sig = &info.funcs[func.id];
-    let mut g = FnGen::new(info);
+    let mut g = FnGen::new();
 
     // Parameters are the first locals, in order, including unnamed ones.
     for p in &func.params {
@@ -58,15 +94,7 @@ fn function(info: &ProgramInfo, func: &checked::Function) -> Function {
         span: func.body_span.clone(),
     };
 
-    let ret_ty = func.ret.map_or(Type::Void, ScalarTy::machine_ty);
-    Function {
-        name: sig.name.clone(),
-        params: func.params.len(),
-        ret_ty,
-        locals: g.locals,
-        temps: g.next_temp,
-        body: root,
-    }
+    Function { id: func.id, locals: g.locals, temps: g.next_temp, body: root }
 }
 
 // A break/continue region on the desugaring stack, innermost last. `break`
@@ -77,8 +105,7 @@ enum CfTarget {
     Switch { brk: RegionId },
 }
 
-struct FnGen<'a> {
-    info: &'a ProgramInfo,
+struct FnGen {
     locals: Vec<LocalDecl>,
     local_slots: IdMap<DeclId, LocalId>,
     next_temp: u32,
@@ -86,10 +113,9 @@ struct FnGen<'a> {
     cf: Vec<CfTarget>,
 }
 
-impl<'a> FnGen<'a> {
-    fn new(info: &'a ProgramInfo) -> Self {
+impl FnGen {
+    fn new() -> Self {
         Self {
-            info,
             locals: Vec::new(),
             local_slots: IdMap::new(),
             next_temp: 0,
@@ -257,18 +283,9 @@ impl<'a> FnGen<'a> {
         }
     }
 
-    /// Re-extend a possibly-dirty scalar value back into canonical 64-bit form
-    /// (after narrower integer arithmetic or an ABI call return).
-    fn recanon(&mut self, items: &mut Vec<Item>, val: Value, ty: ScalarTy, span: &Span) -> Value {
-        match ty {
-            ScalarTy::Int(i) => self.apply_conv(items, val, ty, i.wrap(), span),
-            ScalarTy::Ptr => val,
-        }
-    }
-
     /// The single integer arithmetic emitter: emits `IBin` at `ty` and
-    /// restores canonical form. Shared by binary ops, unary `-`/`~`, and
-    /// compound/inc-dec updates.
+    /// restores canonical 64-bit form for narrower integer arithmetic (D-9).
+    /// Shared by binary ops, unary `-`/`~`, and compound/inc-dec updates.
     fn emit_int_bin(
         &mut self,
         items: &mut Vec<Item>,
@@ -292,7 +309,7 @@ impl<'a> FnGen<'a> {
             },
             span,
         );
-        self.recanon(items, Value::Temp(dst), scalar, span)
+        self.apply_conv(items, Value::Temp(dst), scalar, ty.wrap(), span)
     }
 
     /// The element-scaled byte offset for pointer arithmetic: the index's
@@ -574,11 +591,10 @@ impl<'a> FnGen<'a> {
             }
             VoidExprKind::Cast(inner) => self.void_expr(items, inner),
             VoidExprKind::Call { callee, args } => {
-                let name = self.info.funcs[*callee].name.clone();
                 let arg_vals = self.eval_args(items, args);
                 self.emit(
                     items,
-                    InstKind::Call { dst: None, callee: name, args: arg_vals, ty: Type::Void },
+                    InstKind::Call { dst: None, callee: *callee, args: arg_vals },
                     &e.span,
                 );
             }
@@ -820,22 +836,14 @@ impl<'a> FnGen<'a> {
                 Value::Temp(self.load(items, join, e.ty, span))
             }
             ValExprKind::Call { callee, args } => {
-                let name = self.info.funcs[*callee].name.clone();
                 let arg_vals = self.eval_args(items, args);
                 let dst = self.new_temp();
                 self.emit(
                     items,
-                    InstKind::Call {
-                        dst: Some(dst),
-                        callee: name,
-                        args: arg_vals,
-                        ty: e.ty.machine_ty(),
-                    },
+                    InstKind::Call { dst: Some(dst), callee: *callee, args: arg_vals },
                     span,
                 );
-                // The ABI specifies only the return type's low bits in rax, so
-                // re-extend into canonical form.
-                self.recanon(items, Value::Temp(dst), e.ty, span)
+                Value::Temp(dst)
             }
         }
     }

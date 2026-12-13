@@ -1,10 +1,13 @@
 use std::fmt;
 
 use crate::diagnostic::Span;
-// The machine-type lattice and operator vocabulary are cross-stage
-// (`src/types.rs`); re-exported so this module stays the one-stop import for
-// IR consumers.
-pub use crate::types::{CastKind, IBinOp, IPred, Type, UbFlags};
+// The machine-type lattice, ids, signatures, and operator vocabulary are
+// cross-stage (`src/types.rs`); re-exported so this module stays the one-stop
+// import for IR consumers.
+pub use crate::types::{
+    AbiParam, CastKind, FuncDecl, FuncId, IBinOp, IPred, IdMap, IdTable, NarrowInt, Signature,
+    Signedness, Type, UbFlags,
+};
 
 /// An IR operand: an immediate, a defined SSA register, or a float immediate.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -111,13 +114,13 @@ pub enum InstKind {
         val: Value,
         ty: Type,
     },
-    // `%dst = call <ty> @callee(args...)` — a direct call; `ty` is the
-    // return type. A `void` call defines no register.
+    // `%dst = call <ret> @callee(<param> arg, ...)` — a direct call; the
+    // callee's name and signature live in `Program.decls[callee]`. A `void`
+    // call defines no register.
     Call {
         dst: Option<u32>,
-        callee: String,
+        callee: FuncId,
         args: Vec<Value>,
-        ty: Type,
     },
 }
 
@@ -139,12 +142,10 @@ pub struct Block {
 
 #[derive(Debug)]
 pub struct Function {
-    pub name: String,
-    pub params: Vec<Type>,
-    pub ret_ty: Type,
+    pub id: FuncId,
     // One object per local (a scalar, or an `Agg` blob reached only by
-    // address): its type supplies size and alignment. These sized slots are
-    // distinct from canonical 8-byte register spills.
+    // address): its type supplies size and alignment. The first
+    // `decls[id].sig.params.len()` slots are the parameters, in order.
     pub slots: Vec<Type>,
     pub blocks: Vec<Block>,
     // the definition's body, for function-level diagnostics (e.g. frame size)
@@ -164,6 +165,7 @@ pub struct DataItem {
 
 #[derive(Debug)]
 pub struct Program {
+    pub decls: IdTable<FuncId, FuncDecl>,
     pub funcs: Vec<Function>,
     pub data: Vec<DataItem>,
 }
@@ -172,41 +174,59 @@ pub struct Program {
 
 impl fmt::Display for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut defined: IdMap<FuncId, ()> = IdMap::new();
         for func in &self.funcs {
-            writeln!(f, "{func}")?;
+            defined.insert(func.id, ());
+        }
+        let mut printed_decl = false;
+        for (id, decl) in self.decls.iter() {
+            if !defined.contains(id) {
+                writeln!(f, "{decl}")?;
+                printed_decl = true;
+            }
+        }
+        if printed_decl && !self.funcs.is_empty() {
+            writeln!(f)?;
+        }
+        for func in &self.funcs {
+            fmt_func(f, &self.decls, func)?;
+            writeln!(f)?;
         }
         Ok(())
     }
 }
 
-impl fmt::Display for Function {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "fn @{}(", self.name)?;
-        for (i, p) in self.params.iter().enumerate() {
-            if i > 0 {
-                write!(f, ", ")?;
-            }
-            write!(f, "{p}")?;
-        }
-        writeln!(f, ") -> {} {{", self.ret_ty)?;
-        for (i, ty) in self.slots.iter().enumerate() {
-            writeln!(f, "    ${i}: {ty}")?;
-        }
-        for block in &self.blocks {
-            writeln!(f, "{block}")?;
-        }
-        write!(f, "}}")
+fn fmt_func(
+    f: &mut fmt::Formatter<'_>,
+    decls: &IdTable<FuncId, FuncDecl>,
+    func: &Function,
+) -> fmt::Result {
+    match decls.get(func.id) {
+        Some(decl) => writeln!(f, "fn @{}{} {{", decl.name, decl.sig)?,
+        None => writeln!(f, "fn {} {{", func.id)?,
     }
+    for (i, ty) in func.slots.iter().enumerate() {
+        writeln!(f, "    ${i}: {ty}")?;
+    }
+    for block in &func.blocks {
+        fmt_block(f, decls, block)?;
+        writeln!(f)?;
+    }
+    write!(f, "}}")
 }
 
-impl fmt::Display for Block {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "{}:", self.id)?;
-        for inst in &self.insts {
-            writeln!(f, "    {}", inst.kind)?;
-        }
-        write!(f, "    {}", self.term)
+fn fmt_block(
+    f: &mut fmt::Formatter<'_>,
+    decls: &IdTable<FuncId, FuncDecl>,
+    block: &Block,
+) -> fmt::Result {
+    writeln!(f, "{}:", block.id)?;
+    for inst in &block.insts {
+        write!(f, "    ")?;
+        fmt_inst(f, decls, &inst.kind)?;
+        writeln!(f)?;
     }
+    write!(f, "    {}", block.term)
 }
 
 impl fmt::Display for BlockId {
@@ -231,51 +251,76 @@ impl fmt::Display for Value {
     }
 }
 
-impl fmt::Display for InstKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            InstKind::IBin { dst, op, lhs, rhs, ty, .. } => {
-                write!(f, "%{dst} = {op} {ty} {lhs}, {rhs}")
+fn fmt_inst(
+    f: &mut fmt::Formatter<'_>,
+    decls: &IdTable<FuncId, FuncDecl>,
+    kind: &InstKind,
+) -> fmt::Result {
+    match kind {
+        InstKind::IBin { dst, op, lhs, rhs, ty, .. } => {
+            write!(f, "%{dst} = {op} {ty} {lhs}, {rhs}")
+        }
+        InstKind::ICmp { dst, pred, lhs, rhs, ty } => {
+            write!(f, "%{dst} = icmp {pred} {ty} {lhs}, {rhs}")
+        }
+        InstKind::Convert { dst, kind, val } => write!(f, "%{dst} = {kind} {val}"),
+        InstKind::Load { dst, slot, ty, signed } => {
+            let ext = if ty.size() == 8 {
+                ""
+            } else if *signed {
+                "sext "
+            } else {
+                "zext "
+            };
+            write!(f, "%{dst} = load {ext}{ty} {slot}")
+        }
+        InstKind::Store { slot, val, ty } => write!(f, "store {ty} {val}, {slot}"),
+        InstKind::SlotAddr { dst, slot } => write!(f, "%{dst} = addr {slot}"),
+        InstKind::LoadPtr { dst, addr, ty, signed } => {
+            let ext = if ty.size() == 8 {
+                ""
+            } else if *signed {
+                "sext "
+            } else {
+                "zext "
+            };
+            write!(f, "%{dst} = load {ext}{ty} [{addr}]")
+        }
+        InstKind::StorePtr { addr, val, ty } => write!(f, "store {ty} {val}, [{addr}]"),
+        InstKind::Call { dst, callee, args } => {
+            if let Some(dst) = dst {
+                write!(f, "%{dst} = ")?;
             }
-            InstKind::ICmp { dst, pred, lhs, rhs, ty } => {
-                write!(f, "%{dst} = icmp {pred} {ty} {lhs}, {rhs}")
-            }
-            InstKind::Convert { dst, kind, val } => write!(f, "%{dst} = {kind} {val}"),
-            InstKind::Load { dst, slot, ty, signed } => {
-                let ext = if ty.size() == 8 {
-                    ""
-                } else if *signed {
-                    "sext "
-                } else {
-                    "zext "
-                };
-                write!(f, "%{dst} = load {ext}{ty} {slot}")
-            }
-            InstKind::Store { slot, val, ty } => write!(f, "store {ty} {val}, {slot}"),
-            InstKind::SlotAddr { dst, slot } => write!(f, "%{dst} = addr {slot}"),
-            InstKind::LoadPtr { dst, addr, ty, signed } => {
-                let ext = if ty.size() == 8 {
-                    ""
-                } else if *signed {
-                    "sext "
-                } else {
-                    "zext "
-                };
-                write!(f, "%{dst} = load {ext}{ty} [{addr}]")
-            }
-            InstKind::StorePtr { addr, val, ty } => write!(f, "store {ty} {val}, [{addr}]"),
-            InstKind::Call { dst, callee, args, ty } => {
-                if let Some(dst) = dst {
-                    write!(f, "%{dst} = ")?;
-                }
-                write!(f, "call {ty} @{callee}(")?;
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
+            match decls.get(*callee) {
+                Some(decl) => {
+                    write!(f, "call ")?;
+                    match decl.sig.ret {
+                        Some(ret) => write!(f, "{ret}")?,
+                        None => f.write_str("void")?,
                     }
-                    write!(f, "{a}")?;
+                    write!(f, " @{}(", decl.name)?;
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        if let Some(param) = decl.sig.params.get(i) {
+                            write!(f, "{param} {a}")?;
+                        } else {
+                            write!(f, "{a}")?;
+                        }
+                    }
+                    write!(f, ")")
                 }
-                write!(f, ")")
+                None => {
+                    write!(f, "call {callee}(")?;
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{a}")?;
+                    }
+                    write!(f, ")")
+                }
             }
         }
     }

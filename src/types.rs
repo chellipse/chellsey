@@ -116,6 +116,12 @@ impl<K: Id, V> Default for IdTable<K, V> {
     }
 }
 
+impl<K, V: Clone> Clone for IdTable<K, V> {
+    fn clone(&self) -> Self {
+        Self { entries: self.entries.clone(), _key: PhantomData }
+    }
+}
+
 impl<K: Id, V> Index<K> for IdTable<K, V> {
     type Output = V;
 
@@ -163,6 +169,10 @@ impl<K: Id, V> IdMap<K, V> {
 
     pub fn contains(&self, id: K) -> bool {
         self.get(id).is_some()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.slots.iter().filter_map(Option::as_ref)
     }
 }
 
@@ -320,6 +330,92 @@ impl CastKind {
     }
 }
 
+/// Integer signedness for narrow scalars crossing an ABI boundary (psABI §3.2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signedness {
+    Signed,
+    Unsigned,
+}
+
+/// Narrow integer widths whose upper register/slot bits depend on signedness
+/// at a 64-bit ABI boundary (psABI §3.2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrowInt {
+    I8,
+    I16,
+    I32,
+}
+
+/// One non-void parameter or return slot in a language-level call signature.
+/// Narrow integers (`i8`/`i16`/`i32`) always carry signedness so the ABI
+/// classifier owns boundary normalization; `void` is represented by
+/// `Signature.ret == None` and cannot be constructed as an `AbiParam`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbiParam {
+    ty: Type,
+    sign: Option<Signedness>,
+}
+
+impl AbiParam {
+    pub const fn narrow(width: NarrowInt, sign: Signedness) -> Self {
+        let ty = match width {
+            NarrowInt::I8 => Type::I8,
+            NarrowInt::I16 => Type::I16,
+            NarrowInt::I32 => Type::I32,
+        };
+        Self { ty, sign: Some(sign) }
+    }
+
+    pub const fn signed(width: NarrowInt) -> Self {
+        Self::narrow(width, Signedness::Signed)
+    }
+
+    pub const fn unsigned(width: NarrowInt) -> Self {
+        Self::narrow(width, Signedness::Unsigned)
+    }
+
+    pub const fn i64() -> Self {
+        Self { ty: Type::I64, sign: None }
+    }
+
+    pub const fn ptr() -> Self {
+        Self { ty: Type::Ptr, sign: None }
+    }
+
+    /// Construct a non-narrow, non-void slot (`i64`, `ptr`, floats, aggregates).
+    /// Returns `None` for `void` or narrow integers, which require signedness.
+    pub const fn wide(ty: Type) -> Option<Self> {
+        match ty {
+            Type::Void | Type::I8 | Type::I16 | Type::I32 => None,
+            _ => Some(Self { ty, sign: None }),
+        }
+    }
+
+    pub const fn ty(self) -> Type {
+        self.ty
+    }
+
+    pub const fn sign(self) -> Option<Signedness> {
+        self.sign
+    }
+}
+
+/// Language-level function or call signature shared across HIR, BB IR, and
+/// ABI classification. `ret: None` denotes `void`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signature {
+    pub params: Vec<AbiParam>,
+    pub ret: Option<AbiParam>,
+}
+
+/// One declared or defined file-scope function in a translation unit,
+/// indexed by `FuncId` (N3220 6.2.7p4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuncDecl {
+    pub name: String,
+    pub sig: Signature,
+}
+
 impl fmt::Display for DeclId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "d{}", self.0)
@@ -384,6 +480,39 @@ impl fmt::Display for IBinOp {
             IBinOp::AShr => "ashr",
             IBinOp::LShr => "lshr",
         })
+    }
+}
+
+impl fmt::Display for AbiParam {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.sign {
+            Some(Signedness::Signed) => write!(f, "signed {}", self.ty),
+            Some(Signedness::Unsigned) => write!(f, "unsigned {}", self.ty),
+            None => write!(f, "{}", self.ty),
+        }
+    }
+}
+
+impl fmt::Display for Signature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "(")?;
+        for (i, p) in self.params.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{p}")?;
+        }
+        write!(f, ") -> ")?;
+        match self.ret {
+            Some(ret) => write!(f, "{ret}"),
+            None => f.write_str("void"),
+        }
+    }
+}
+
+impl fmt::Display for FuncDecl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "decl @{}{}", self.name, self.sig)
     }
 }
 
@@ -471,5 +600,32 @@ mod tests {
         let d0 = decls.push(());
         let map: IdMap<DeclId, u32> = IdMap::new();
         let _ = map[d0];
+    }
+
+    #[test]
+    fn abi_param_enforces_narrow_signedness_and_non_void() {
+        assert_eq!(AbiParam::wide(Type::Void), None);
+        assert_eq!(AbiParam::wide(Type::I8), None);
+        assert_eq!(AbiParam::wide(Type::I16), None);
+        assert_eq!(AbiParam::wide(Type::I32), None);
+        assert_eq!(AbiParam::wide(Type::I64), Some(AbiParam::i64()));
+        assert_eq!(AbiParam::wide(Type::Ptr), Some(AbiParam::ptr()));
+        assert!(AbiParam::wide(Type::F64).is_some());
+
+        let decl = FuncDecl {
+            name: "ext".into(),
+            sig: Signature {
+                params: vec![
+                    AbiParam::signed(NarrowInt::I8),
+                    AbiParam::unsigned(NarrowInt::I16),
+                    AbiParam::ptr(),
+                ],
+                ret: Some(AbiParam::unsigned(NarrowInt::I32)),
+            },
+        };
+        assert_eq!(
+            decl.to_string(),
+            "decl @ext(signed i8, unsigned i16, ptr) -> unsigned i32"
+        );
     }
 }

@@ -13,8 +13,18 @@ use std::collections::{HashMap, VecDeque};
 use super::types::*;
 
 pub fn verify(program: &Program) -> Result<(), String> {
+    let mut defined: IdMap<FuncId, ()> = IdMap::new();
     for func in &program.funcs {
-        verify_fn(func).map_err(|e| format!("in @{}: {e}", func.name))?;
+        let Some(decl) = program.decls.get(func.id) else {
+            return Err(format!(
+                "function references nonexistent declaration {}",
+                func.id
+            ));
+        };
+        if defined.insert(func.id, ()).is_some() {
+            return Err(format!("function @{} defined more than once", decl.name));
+        }
+        verify_fn(&program.decls, decl, func).map_err(|e| format!("in @{}: {e}", decl.name))?;
     }
     Ok(())
 }
@@ -23,6 +33,36 @@ pub fn verify(program: &Program) -> Result<(), String> {
 struct DefSite {
     block: usize,
     inst: usize,
+}
+
+// Coarse value shape tracked per defined register so call arguments and
+// returns can be verified against `Signature` without C typing.
+#[derive(Clone, Copy)]
+enum ValShape {
+    IntPtr(usize),
+    Float(Type),
+}
+
+impl ValShape {
+    fn of_type(ty: Type) -> Result<Self, String> {
+        if ty.is_float() {
+            Ok(Self::Float(ty))
+        } else if matches!(ty, Type::Void | Type::Agg { .. }) {
+            Err(format!("non-scalar value type {ty}"))
+        } else {
+            Ok(Self::IntPtr(ty.size()))
+        }
+    }
+
+    fn fits(self, target: Type) -> bool {
+        if target.is_agg() || matches!(target, Type::Void) {
+            return false;
+        }
+        match self {
+            Self::Float(ty) => target.is_float() && ty == target,
+            Self::IntPtr(bytes) => !target.is_float() && bytes <= target.size(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -50,21 +90,24 @@ impl BitSet {
     }
 }
 
-fn verify_fn(func: &Function) -> Result<(), String> {
+fn verify_fn(
+    decls: &IdTable<FuncId, FuncDecl>,
+    decl: &FuncDecl,
+    func: &Function,
+) -> Result<(), String> {
     if func.blocks.is_empty() {
         return Err("function has no blocks".into());
     }
-    if func.slots.len() < func.params.len() {
+    let params = &decl.sig.params;
+    if func.slots.len() < params.len() {
         return Err(format!(
             "{} parameters but only {} stack slots",
-            func.params.len(),
+            params.len(),
             func.slots.len()
         ));
     }
-    for (i, &param_ty) in func.params.iter().enumerate() {
-        if matches!(param_ty, Type::Void) {
-            return Err(format!("parameter {i} has void type"));
-        }
+    for (i, param) in params.iter().enumerate() {
+        let param_ty = param.ty();
         if func.slots[i] != param_ty {
             return Err(format!(
                 "parameter {i} has type {param_ty} but stack slot ${i} has type {}",
@@ -75,8 +118,9 @@ fn verify_fn(func: &Function) -> Result<(), String> {
 
     let n = func.blocks.len();
     // Pass 1: validate block indexing, branch targets, instruction structure,
-    // and single-definition SSA (recording each register's definition site).
+    // and single-definition SSA (recording each register's def site and shape).
     let mut def_site: HashMap<u32, DefSite> = HashMap::new();
+    let mut def_shape: HashMap<u32, ValShape> = HashMap::new();
     for (i, block) in func.blocks.iter().enumerate() {
         if block.id.0 as usize != i {
             return Err(format!("block {} is stored at index {i}", block.id));
@@ -89,10 +133,12 @@ fn verify_fn(func: &Function) -> Result<(), String> {
             {
                 return Err(format!("register %{dst} defined more than once"));
             }
-            verify_inst_contract(func, &inst.kind)?;
+            if let Some((dst, shape)) = verify_inst_contract(decls, func, &inst.kind)? {
+                def_shape.insert(dst, shape);
+            }
         }
         if let Terminator::Ret(Some(_)) = &block.term
-            && matches!(func.ret_ty, Type::Void)
+            && decl.sig.ret.is_none()
         {
             return Err(format!("{} returns a value from a void function", block.id));
         }
@@ -106,54 +152,145 @@ fn verify_fn(func: &Function) -> Result<(), String> {
     // Pass 2: compute entry reachability and block dominators on the CFG.
     let (reachable, dom) = compute_dominators(&func.blocks);
 
-    // Pass 3: verify every register use is defined and available along every
-    // control-flow path from entry.
+    // Pass 3: verify every register use is defined, available along every
+    // control-flow path from entry, and type-compatible on calls and returns.
     for (i, block) in func.blocks.iter().enumerate() {
         for (k, inst) in block.insts.iter().enumerate() {
             for v in inst_uses(&inst.kind) {
                 check_availability(v, i, Some(k), &def_site, &reachable, &dom)?;
             }
+            if let InstKind::Call { callee, args, .. } = &inst.kind {
+                let callee_decl = &decls[*callee];
+                for (arg_idx, (arg, param)) in args.iter().zip(&callee_decl.sig.params).enumerate()
+                {
+                    check_value_param(
+                        arg,
+                        *param,
+                        &def_shape,
+                        &format!("argument {arg_idx} of call to @{}", callee_decl.name),
+                    )?;
+                }
+            }
         }
         for v in term_uses(&block.term) {
             check_availability(v, i, None, &def_site, &reachable, &dom)?;
+        }
+        if let (Terminator::Ret(Some(v)), Some(ret)) = (&block.term, decl.sig.ret) {
+            check_value_param(v, ret, &def_shape, "return value")?;
         }
     }
     Ok(())
 }
 
-fn verify_inst_contract(func: &Function, kind: &InstKind) -> Result<(), String> {
+fn verify_inst_contract(
+    decls: &IdTable<FuncId, FuncDecl>,
+    func: &Function,
+    kind: &InstKind,
+) -> Result<Option<(u32, ValShape)>, String> {
     if let Some(s) = inst_slot(kind)
         && s.0 as usize >= func.slots.len()
     {
         return Err(format!("access to nonexistent stack slot {s}"));
     }
     match kind {
-        InstKind::IBin { ty, .. } | InstKind::ICmp { ty, .. } => {
+        InstKind::IBin { dst, ty, .. } => {
             if matches!(ty, Type::Void | Type::Agg { .. }) {
                 return Err(format!("invalid integer operand type {ty}"));
             }
+            Ok(Some((*dst, ValShape::of_type(*ty)?)))
         }
-        InstKind::Load { slot, ty, .. } | InstKind::Store { slot, ty, .. } => {
+        InstKind::ICmp { dst, ty, .. } => {
+            if matches!(ty, Type::Void | Type::Agg { .. }) {
+                return Err(format!("invalid integer operand type {ty}"));
+            }
+            Ok(Some((*dst, ValShape::IntPtr(1))))
+        }
+        InstKind::Convert { dst, kind, .. } => {
+            let bytes = match kind {
+                CastKind::Sext8 | CastKind::Zext8 => 1,
+                CastKind::Sext16 | CastKind::Zext16 => 2,
+                CastKind::Sext32 | CastKind::Zext32 => 4,
+            };
+            Ok(Some((*dst, ValShape::IntPtr(bytes))))
+        }
+        InstKind::Load { dst, slot, ty, .. } => {
             if func.slots[slot.0 as usize].is_agg() {
                 return Err(format!("scalar access to aggregate slot {slot}"));
             }
             if matches!(ty, Type::Void | Type::Agg { .. }) {
                 return Err(format!("invalid scalar memory access type {ty}"));
             }
+            Ok(Some((*dst, ValShape::of_type(*ty)?)))
         }
-        InstKind::LoadPtr { ty, .. } | InstKind::StorePtr { ty, .. } => {
+        InstKind::Store { slot, ty, .. } => {
+            if func.slots[slot.0 as usize].is_agg() {
+                return Err(format!("scalar access to aggregate slot {slot}"));
+            }
             if matches!(ty, Type::Void | Type::Agg { .. }) {
                 return Err(format!("invalid scalar memory access type {ty}"));
             }
+            Ok(None)
         }
-        InstKind::Call { dst, ty, .. } => {
-            if dst.is_some() == matches!(ty, Type::Void) {
-                return Err("call result does not match its return type".into());
+        InstKind::SlotAddr { dst, .. } => Ok(Some((*dst, ValShape::IntPtr(Type::Ptr.size())))),
+        InstKind::LoadPtr { dst, ty, .. } => {
+            if matches!(ty, Type::Void | Type::Agg { .. }) {
+                return Err(format!("invalid scalar memory access type {ty}"));
+            }
+            Ok(Some((*dst, ValShape::of_type(*ty)?)))
+        }
+        InstKind::StorePtr { ty, .. } => {
+            if matches!(ty, Type::Void | Type::Agg { .. }) {
+                return Err(format!("invalid scalar memory access type {ty}"));
+            }
+            Ok(None)
+        }
+        InstKind::Call { dst, callee, args } => {
+            let Some(callee_decl) = decls.get(*callee) else {
+                return Err(format!("call to nonexistent declaration {callee}"));
+            };
+            if args.len() != callee_decl.sig.params.len() {
+                return Err(format!(
+                    "call to @{} expects {} argument(s), got {}",
+                    callee_decl.name,
+                    callee_decl.sig.params.len(),
+                    args.len()
+                ));
+            }
+            match (dst, callee_decl.sig.ret) {
+                (None, None) => Ok(None),
+                (Some(dst), Some(ret)) => Ok(Some((*dst, ValShape::of_type(ret.ty())?))),
+                _ => Err("call result does not match its return type".into()),
             }
         }
-        InstKind::Convert { .. } | InstKind::SlotAddr { .. } => {}
     }
-    Ok(())
+}
+
+fn check_value_param(
+    v: &Value,
+    param: AbiParam,
+    def_shape: &HashMap<u32, ValShape>,
+    ctx: &str,
+) -> Result<(), String> {
+    let target = param.ty();
+    if target.is_agg() {
+        return Err(format!("{ctx} has non-scalar parameter type {target}"));
+    }
+    match *v {
+        Value::Const(_) if target.is_float() => {
+            Err(format!("{ctx}: integer constant passed for {target}"))
+        }
+        Value::FConst(_) if !target.is_float() => {
+            Err(format!("{ctx}: float constant passed for {target}"))
+        }
+        Value::Reg(r) => {
+            let shape = def_shape[&r];
+            if !shape.fits(target) {
+                return Err(format!("{ctx}: register %{r} does not match {target}"));
+            }
+            Ok(())
+        }
+        Value::Const(_) | Value::FConst(_) => Ok(()),
+    }
 }
 
 /// Reachability from entry (`bb0`) and iterative dominator bitsets over
@@ -309,6 +446,7 @@ fn term_targets(term: &Terminator) -> Vec<BlockId> {
 mod tests {
     use super::*;
     use crate::diagnostic::Span;
+    use crate::types::Id;
 
     fn span() -> Span {
         Span { start: 0, end: 0, src: 0 }
@@ -327,15 +465,13 @@ mod tests {
     }
 
     fn func(slots: Vec<Type>, blocks: Vec<Block>) -> Program {
-        let f = Function {
+        let mut decls = IdTable::new();
+        let id = decls.push(FuncDecl {
             name: "f".into(),
-            params: vec![],
-            ret_ty: Type::I32,
-            slots,
-            blocks,
-            span: span(),
-        };
-        Program { funcs: vec![f], data: vec![] }
+            sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
+        });
+        let f = Function { id, slots, blocks, span: span() };
+        Program { decls, funcs: vec![f], data: vec![] }
     }
 
     #[test]
@@ -690,15 +826,18 @@ mod tests {
 
     #[test]
     fn rejects_param_slot_type_mismatch_and_invalid_scalar_access() {
-        let f = Function {
+        let mut decls = IdTable::new();
+        let id = decls.push(FuncDecl {
             name: "bad_param".into(),
-            params: vec![Type::I32],
-            ret_ty: Type::Void,
+            sig: Signature { params: vec![AbiParam::signed(NarrowInt::I32)], ret: None },
+        });
+        let f = Function {
+            id,
             slots: vec![Type::I64],
             blocks: vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }],
             span: span(),
         };
-        assert!(verify(&Program { funcs: vec![f], data: vec![] }).is_err());
+        assert!(verify(&Program { decls, funcs: vec![f], data: vec![] }).is_err());
 
         let bad_load = Inst {
             kind: InstKind::LoadPtr {
@@ -715,5 +854,181 @@ mod tests {
             term: Terminator::Ret(None),
         };
         assert!(verify(&func(vec![], vec![block])).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_calls_and_declarations() {
+        let mut decls = IdTable::new();
+        let ext = decls.push(FuncDecl {
+            name: "ext".into(),
+            sig: Signature {
+                params: vec![
+                    AbiParam::signed(NarrowInt::I8),
+                    AbiParam::signed(NarrowInt::I32),
+                ],
+                ret: Some(AbiParam::signed(NarrowInt::I32)),
+            },
+        });
+        let void_ext = decls.push(FuncDecl {
+            name: "vext".into(),
+            sig: Signature { params: vec![], ret: None },
+        });
+        let f_id = decls.push(FuncDecl {
+            name: "f".into(),
+            sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
+        });
+
+        // Nonexistent callee declaration.
+        let missing = FuncId::from_index(42);
+        let bad_callee = Program {
+            decls: decls.clone(),
+            funcs: vec![Function {
+                id: f_id,
+                slots: vec![],
+                blocks: vec![Block {
+                    id: BlockId(0),
+                    insts: vec![Inst {
+                        kind: InstKind::Call { dst: None, callee: missing, args: vec![] },
+                        span: span(),
+                    }],
+                    term: Terminator::Ret(Some(Value::Const(0))),
+                }],
+                span: span(),
+            }],
+            data: vec![],
+        };
+        assert!(verify(&bad_callee).is_err());
+
+        // Wrong argument count.
+        let wrong_arity = Program {
+            decls: decls.clone(),
+            funcs: vec![Function {
+                id: f_id,
+                slots: vec![],
+                blocks: vec![Block {
+                    id: BlockId(0),
+                    insts: vec![Inst {
+                        kind: InstKind::Call {
+                            dst: Some(0),
+                            callee: ext,
+                            args: vec![Value::Const(1)],
+                        },
+                        span: span(),
+                    }],
+                    term: Terminator::Ret(Some(Value::Reg(0))),
+                }],
+                span: span(),
+            }],
+            data: vec![],
+        };
+        assert!(verify(&wrong_arity).is_err());
+
+        // Void call defining a destination register.
+        let void_with_dst = Program {
+            decls: decls.clone(),
+            funcs: vec![Function {
+                id: f_id,
+                slots: vec![],
+                blocks: vec![Block {
+                    id: BlockId(0),
+                    insts: vec![Inst {
+                        kind: InstKind::Call { dst: Some(0), callee: void_ext, args: vec![] },
+                        span: span(),
+                    }],
+                    term: Terminator::Ret(Some(Value::Const(0))),
+                }],
+                span: span(),
+            }],
+            data: vec![],
+        };
+        assert!(verify(&void_with_dst).is_err());
+
+        // Passing an un-narrowed i64 register to an i8 parameter.
+        let wide_to_narrow = Program {
+            decls: decls.clone(),
+            funcs: vec![Function {
+                id: f_id,
+                slots: vec![Type::I64],
+                blocks: vec![Block {
+                    id: BlockId(0),
+                    insts: vec![
+                        Inst {
+                            kind: InstKind::Load {
+                                dst: 0,
+                                slot: SlotId(0),
+                                ty: Type::I64,
+                                signed: true,
+                            },
+                            span: span(),
+                        },
+                        Inst {
+                            kind: InstKind::Call {
+                                dst: Some(1),
+                                callee: ext,
+                                args: vec![Value::Reg(0), Value::Const(2)],
+                            },
+                            span: span(),
+                        },
+                    ],
+                    term: Terminator::Ret(Some(Value::Reg(1))),
+                }],
+                span: span(),
+            }],
+            data: vec![],
+        };
+        assert!(verify(&wide_to_narrow).is_err());
+
+        // Passing a float constant to an integer parameter.
+        let float_to_int = Program {
+            decls: decls.clone(),
+            funcs: vec![Function {
+                id: f_id,
+                slots: vec![],
+                blocks: vec![Block {
+                    id: BlockId(0),
+                    insts: vec![Inst {
+                        kind: InstKind::Call {
+                            dst: Some(0),
+                            callee: ext,
+                            args: vec![Value::FConst(2.0), Value::Const(2)],
+                        },
+                        span: span(),
+                    }],
+                    term: Terminator::Ret(Some(Value::Reg(0))),
+                }],
+                span: span(),
+            }],
+            data: vec![],
+        };
+        assert!(verify(&float_to_int).is_err());
+
+        // Duplicate function definition for the same FuncId.
+        let dup_def = Program {
+            decls,
+            funcs: vec![
+                Function {
+                    id: f_id,
+                    slots: vec![],
+                    blocks: vec![Block {
+                        id: BlockId(0),
+                        insts: vec![],
+                        term: Terminator::Ret(Some(Value::Const(0))),
+                    }],
+                    span: span(),
+                },
+                Function {
+                    id: f_id,
+                    slots: vec![],
+                    blocks: vec![Block {
+                        id: BlockId(0),
+                        insts: vec![],
+                        term: Terminator::Ret(Some(Value::Const(1))),
+                    }],
+                    span: span(),
+                },
+            ],
+            data: vec![],
+        };
+        assert!(verify(&dup_def).is_err());
     }
 }

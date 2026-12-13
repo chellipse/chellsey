@@ -14,7 +14,7 @@ use crate::hir;
 
 pub fn lower(prog: &hir::Program) -> Program {
     let funcs = prog.funcs.iter().map(function).collect();
-    Program { funcs, data: Vec::new() }
+    Program { decls: prog.decls.clone(), funcs, data: Vec::new() }
 }
 
 fn function(func: &hir::Function) -> Function {
@@ -37,9 +37,7 @@ fn function(func: &hir::Function) -> Function {
     e.region(&func.body);
 
     Function {
-        name: func.name.clone(),
-        params: func.locals[..func.params].iter().map(|l| l.ty).collect(),
-        ret_ty: func.ret_ty,
+        id: func.id,
         slots: func.locals.iter().map(|l| l.ty).collect(),
         blocks: e.blocks,
         span: func.body.span.clone(),
@@ -345,11 +343,10 @@ impl Elab {
             hir::InstKind::StorePtr { addr, val, ty, .. } => {
                 InstKind::StorePtr { addr: value(addr), val: value(val), ty: *ty }
             }
-            hir::InstKind::Call { dst, callee, args, ty } => InstKind::Call {
+            hir::InstKind::Call { dst, callee, args } => InstKind::Call {
                 dst: dst.map(|d| d.0),
-                callee: callee.clone(),
+                callee: *callee,
                 args: args.iter().map(value).collect(),
-                ty: *ty,
             },
         };
         self.emit(kind, span);

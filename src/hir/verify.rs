@@ -13,13 +13,23 @@
 //! scalar; a call defines a result exactly when it returns non-`void`, and a
 //! `void` function's `ret` carries no value.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::types::*;
 
 pub fn verify(program: &Program) -> Result<(), String> {
+    let mut defined: IdMap<FuncId, ()> = IdMap::new();
     for func in &program.funcs {
-        verify_fn(func).map_err(|e| format!("in @{}: {e}", func.name))?;
+        let Some(decl) = program.decls.get(func.id) else {
+            return Err(format!(
+                "function references nonexistent declaration {}",
+                func.id
+            ));
+        };
+        if defined.insert(func.id, ()).is_some() {
+            return Err(format!("function @{} defined more than once", decl.name));
+        }
+        verify_fn(&program.decls, decl, func).map_err(|e| format!("in @{}: {e}", decl.name))?;
     }
     Ok(())
 }
@@ -30,10 +40,42 @@ struct SwitchFrame {
     cases: HashSet<i64>,
 }
 
+// Coarse value shape tracked per defined temp so call arguments and returns
+// can be checked against `Signature` without re-implementing C typing.
+#[derive(Clone, Copy)]
+enum ValShape {
+    IntPtr(usize),
+    Float(Type),
+}
+
+impl ValShape {
+    fn of_type(ty: Type) -> Result<Self, String> {
+        if ty.is_float() {
+            Ok(Self::Float(ty))
+        } else if matches!(ty, Type::Void | Type::Agg { .. }) {
+            Err(format!("non-scalar value type {ty}"))
+        } else {
+            Ok(Self::IntPtr(ty.size()))
+        }
+    }
+
+    fn fits(self, target: Type) -> bool {
+        if target.is_agg() || matches!(target, Type::Void) {
+            return false;
+        }
+        match self {
+            Self::Float(ty) => target.is_float() && ty == target,
+            Self::IntPtr(bytes) => !target.is_float() && bytes <= target.size(),
+        }
+    }
+}
+
 struct Checker<'a> {
+    decls: &'a IdTable<FuncId, FuncDecl>,
+    decl: &'a FuncDecl,
     func: &'a Function,
-    // whole-function single-assignment set
-    defined: HashSet<TempId>,
+    // whole-function single-assignment set and defining value shapes
+    defined: HashMap<TempId, ValShape>,
     // visibility stack: temps defined per open region, innermost last
     scopes: Vec<HashSet<TempId>>,
     // enclosing region ids (`break` targets), innermost last
@@ -43,19 +85,35 @@ struct Checker<'a> {
     switches: Vec<SwitchFrame>,
 }
 
-fn verify_fn(func: &Function) -> Result<(), String> {
-    if func.params > func.locals.len() {
+fn verify_fn(
+    decls: &IdTable<FuncId, FuncDecl>,
+    decl: &FuncDecl,
+    func: &Function,
+) -> Result<(), String> {
+    let params = &decl.sig.params;
+    if params.len() > func.locals.len() {
         return Err(format!(
             "{} parameters but only {} locals",
-            func.params,
+            params.len(),
             func.locals.len()
         ));
+    }
+    for (i, param) in params.iter().enumerate() {
+        if func.locals[i].ty != param.ty() {
+            return Err(format!(
+                "parameter {i} has type {} but local ${i} has type {}",
+                param.ty(),
+                func.locals[i].ty
+            ));
+        }
     }
     let mut labels = HashSet::new();
     collect_labels(&func.body, &mut labels)?;
     let mut checker = Checker {
+        decls,
+        decl,
         func,
-        defined: HashSet::new(),
+        defined: HashMap::new(),
         scopes: Vec::new(),
         enclosing: Vec::new(),
         seen_regions: HashSet::new(),
@@ -163,10 +221,14 @@ impl Checker<'_> {
                 Ok(())
             }
             Item::Ret(v) => {
-                if v.is_some() && matches!(self.func.ret_ty, Type::Void) {
+                if v.is_some() && self.decl.sig.ret.is_none() {
                     return Err("ret with a value in a void function".into());
                 }
-                self.uses(&v.iter().collect::<Vec<_>>())
+                self.uses(&v.iter().collect::<Vec<_>>())?;
+                if let (Some(v), Some(ret)) = (v, self.decl.sig.ret) {
+                    self.check_value_param(v, ret, "return value")?;
+                }
+                Ok(())
             }
         }
     }
@@ -186,27 +248,81 @@ impl Checker<'_> {
             return Err(format!("scalar access to aggregate local {local}"));
         }
         match kind {
-            InstKind::IBin { dst, .. }
-            | InstKind::ICmp { dst, .. }
-            | InstKind::Convert { dst, .. }
-            | InstKind::LoadLocal { dst, .. }
-            | InstKind::AddrLocal { dst, .. }
-            | InstKind::LoadPtr { dst, .. } => self.define(*dst),
-            // a call defines a result exactly when it returns one
-            InstKind::Call { dst, ty, .. } => match (dst, ty) {
-                (None, Type::Void) => Ok(()),
-                (Some(dst), ty) if !matches!(ty, Type::Void) => self.define(*dst),
-                _ => Err("call result does not match its return type".into()),
-            },
+            InstKind::IBin { dst, ty, .. } => self.define(*dst, ValShape::of_type(*ty)?),
+            InstKind::ICmp { dst, .. } => self.define(*dst, ValShape::IntPtr(1)),
+            InstKind::Convert { dst, kind, .. } => {
+                let bytes = match kind {
+                    CastKind::Sext8 | CastKind::Zext8 => 1,
+                    CastKind::Sext16 | CastKind::Zext16 => 2,
+                    CastKind::Sext32 | CastKind::Zext32 => 4,
+                };
+                self.define(*dst, ValShape::IntPtr(bytes))
+            }
+            InstKind::LoadLocal { dst, ty, .. } | InstKind::LoadPtr { dst, ty, .. } => {
+                self.define(*dst, ValShape::of_type(*ty)?)
+            }
+            InstKind::AddrLocal { dst, .. } => {
+                self.define(*dst, ValShape::IntPtr(Type::Ptr.size()))
+            }
+            // a call defines a result exactly when its declaration returns one
+            InstKind::Call { dst, callee, args } => {
+                let Some(callee_decl) = self.decls.get(*callee) else {
+                    return Err(format!("call to nonexistent declaration {callee}"));
+                };
+                let params = &callee_decl.sig.params;
+                if args.len() != params.len() {
+                    return Err(format!(
+                        "call to @{} expects {} argument(s), got {}",
+                        callee_decl.name,
+                        params.len(),
+                        args.len()
+                    ));
+                }
+                for (i, (arg, param)) in args.iter().zip(params).enumerate() {
+                    self.check_value_param(
+                        arg,
+                        *param,
+                        &format!("argument {i} of call to @{}", callee_decl.name),
+                    )?;
+                }
+                match (dst, callee_decl.sig.ret) {
+                    (None, None) => Ok(()),
+                    (Some(dst), Some(ret)) => self.define(*dst, ValShape::of_type(ret.ty())?),
+                    _ => Err("call result does not match its return type".into()),
+                }
+            }
             InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } => Ok(()),
         }
     }
 
-    fn define(&mut self, dst: TempId) -> Result<(), String> {
+    fn check_value_param(&self, v: &Value, param: AbiParam, ctx: &str) -> Result<(), String> {
+        let target = param.ty();
+        if target.is_agg() {
+            return Err(format!("{ctx} has non-scalar parameter type {target}"));
+        }
+        match *v {
+            Value::Const(_) if target.is_float() => {
+                Err(format!("{ctx}: integer constant passed for {target}"))
+            }
+            Value::FConst(_) if !target.is_float() => {
+                Err(format!("{ctx}: float constant passed for {target}"))
+            }
+            Value::Temp(t) => {
+                let shape = self.defined[&t];
+                if !shape.fits(target) {
+                    return Err(format!("{ctx}: temp {t} does not match {target}"));
+                }
+                Ok(())
+            }
+            Value::Const(_) | Value::FConst(_) => Ok(()),
+        }
+    }
+
+    fn define(&mut self, dst: TempId, shape: ValShape) -> Result<(), String> {
         if dst.0 >= self.func.temps {
             return Err(format!("temp {dst} outside the function's temp count"));
         }
-        if !self.defined.insert(dst) {
+        if self.defined.insert(dst, shape).is_some() {
             return Err(format!("temp {dst} defined more than once"));
         }
         self.scopes.last_mut().unwrap().insert(dst);
@@ -218,7 +334,7 @@ impl Checker<'_> {
             if let Value::Temp(t) = v
                 && !self.scopes.iter().any(|s| s.contains(t))
             {
-                return Err(if self.defined.contains(t) {
+                return Err(if self.defined.contains_key(t) {
                     format!("temp {t} used outside the region that defines it")
                 } else {
                     format!("use of undefined temp {t}")
@@ -263,7 +379,7 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
 mod tests {
     use super::*;
     use crate::diagnostic::Span;
-    use crate::types::{IBinOp, UbFlags};
+    use crate::types::{IBinOp, Id, UbFlags};
 
     fn span() -> Span {
         Span { start: 0, end: 0, src: 0 }
@@ -290,18 +406,16 @@ mod tests {
     }
 
     fn func(locals: usize, body: Region) -> Program {
+        let mut decls = IdTable::new();
+        let id = decls.push(FuncDecl {
+            name: "f".into(),
+            sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
+        });
         let locals = (0..locals)
             .map(|_| LocalDecl { ty: Type::I32, addr_taken: false, volatile: false })
             .collect();
-        let f = Function {
-            name: "f".into(),
-            params: 0,
-            ret_ty: Type::I32,
-            locals,
-            temps: 8,
-            body,
-        };
-        Program { funcs: vec![f] }
+        let f = Function { id, locals, temps: 8, body };
+        Program { decls, funcs: vec![f] }
     }
 
     #[test]
@@ -450,5 +564,217 @@ mod tests {
             vec![Item::Region(switch), Item::Ret(Some(Value::Const(0)))],
         );
         assert!(verify(&func(0, body)).is_ok());
+    }
+
+    #[test]
+    fn accepts_typed_external_call_with_widening_and_bool_icmp() {
+        let mut decls = IdTable::new();
+        let ext = decls.push(FuncDecl {
+            name: "ext".into(),
+            sig: Signature {
+                params: vec![AbiParam::unsigned(NarrowInt::I8), AbiParam::i64()],
+                ret: Some(AbiParam::signed(NarrowInt::I16)),
+            },
+        });
+        let f_id = decls.push(FuncDecl {
+            name: "f".into(),
+            sig: Signature {
+                params: vec![AbiParam::signed(NarrowInt::I8)],
+                ret: Some(AbiParam::signed(NarrowInt::I32)),
+            },
+        });
+        let load = InstKind::LoadLocal {
+            dst: TempId(0),
+            local: LocalId(0),
+            ty: Type::I8,
+            signed: true,
+            volatile: false,
+        };
+        let cmp = InstKind::ICmp {
+            dst: TempId(1),
+            pred: IPred::Ne,
+            lhs: Value::Temp(TempId(0)),
+            rhs: Value::Const(0),
+            ty: Type::I8,
+        };
+        let call = InstKind::Call {
+            dst: Some(TempId(2)),
+            callee: ext,
+            args: vec![Value::Temp(TempId(1)), Value::Temp(TempId(0))],
+        };
+        let body = block(
+            0,
+            vec![
+                Item::Inst(Inst { kind: load, span: span() }),
+                Item::Inst(Inst { kind: cmp, span: span() }),
+                Item::Inst(Inst { kind: call, span: span() }),
+                Item::Ret(Some(Value::Temp(TempId(2)))),
+            ],
+        );
+        let prog = Program {
+            decls,
+            funcs: vec![Function {
+                id: f_id,
+                locals: vec![LocalDecl { ty: Type::I8, addr_taken: false, volatile: false }],
+                temps: 3,
+                body,
+            }],
+        };
+        assert!(verify(&prog).is_ok());
+    }
+
+    #[test]
+    fn rejects_malformed_calls_and_declarations() {
+        // Nonexistent callee declaration.
+        let mut prog = func(0, block(0, vec![]));
+        let missing = FuncId::from_index(99);
+        prog.funcs[0].body = block(
+            0,
+            vec![Item::Inst(Inst {
+                kind: InstKind::Call { dst: None, callee: missing, args: vec![] },
+                span: span(),
+            })],
+        );
+        assert!(verify(&prog).is_err());
+
+        // Wrong argument count.
+        let mut decls = IdTable::new();
+        let ext = decls.push(FuncDecl {
+            name: "ext".into(),
+            sig: Signature {
+                params: vec![
+                    AbiParam::signed(NarrowInt::I8),
+                    AbiParam::signed(NarrowInt::I32),
+                ],
+                ret: Some(AbiParam::signed(NarrowInt::I32)),
+            },
+        });
+        let f_id = decls.push(FuncDecl {
+            name: "f".into(),
+            sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
+        });
+        let wrong_arity = Program {
+            decls: decls.clone(),
+            funcs: vec![Function {
+                id: f_id,
+                locals: vec![],
+                temps: 4,
+                body: block(
+                    0,
+                    vec![Item::Inst(Inst {
+                        kind: InstKind::Call {
+                            dst: Some(TempId(0)),
+                            callee: ext,
+                            args: vec![Value::Const(1)],
+                        },
+                        span: span(),
+                    })],
+                ),
+            }],
+        };
+        assert!(verify(&wrong_arity).is_err());
+
+        // Non-void call missing dst.
+        let missing_dst = Program {
+            decls: decls.clone(),
+            funcs: vec![Function {
+                id: f_id,
+                locals: vec![],
+                temps: 4,
+                body: block(
+                    0,
+                    vec![Item::Inst(Inst {
+                        kind: InstKind::Call {
+                            dst: None,
+                            callee: ext,
+                            args: vec![Value::Const(1), Value::Const(2)],
+                        },
+                        span: span(),
+                    })],
+                ),
+            }],
+        };
+        assert!(verify(&missing_dst).is_err());
+
+        // Passing an un-narrowed i64 temp to an i8 parameter.
+        let wide_to_narrow = Program {
+            decls: decls.clone(),
+            funcs: vec![Function {
+                id: f_id,
+                locals: vec![LocalDecl { ty: Type::I64, addr_taken: false, volatile: false }],
+                temps: 4,
+                body: block(
+                    0,
+                    vec![
+                        Item::Inst(Inst {
+                            kind: InstKind::LoadLocal {
+                                dst: TempId(0),
+                                local: LocalId(0),
+                                ty: Type::I64,
+                                signed: true,
+                                volatile: false,
+                            },
+                            span: span(),
+                        }),
+                        Item::Inst(Inst {
+                            kind: InstKind::Call {
+                                dst: Some(TempId(1)),
+                                callee: ext,
+                                args: vec![Value::Temp(TempId(0)), Value::Const(2)],
+                            },
+                            span: span(),
+                        }),
+                    ],
+                ),
+            }],
+        };
+        assert!(verify(&wide_to_narrow).is_err());
+
+        // Passing a float constant to an integer parameter.
+        let float_to_int = Program {
+            decls: decls.clone(),
+            funcs: vec![Function {
+                id: f_id,
+                locals: vec![],
+                temps: 4,
+                body: block(
+                    0,
+                    vec![Item::Inst(Inst {
+                        kind: InstKind::Call {
+                            dst: Some(TempId(0)),
+                            callee: ext,
+                            args: vec![Value::FConst(1.5), Value::Const(2)],
+                        },
+                        span: span(),
+                    })],
+                ),
+            }],
+        };
+        assert!(verify(&float_to_int).is_err());
+
+        // Parameter local type disagrees with declaration signature.
+        let bad_param_local = Program {
+            decls: decls.clone(),
+            funcs: vec![Function {
+                id: ext,
+                locals: vec![
+                    LocalDecl { ty: Type::I64, addr_taken: false, volatile: false },
+                    LocalDecl { ty: Type::I32, addr_taken: false, volatile: false },
+                ],
+                temps: 1,
+                body: block(0, vec![Item::Ret(Some(Value::Const(0)))]),
+            }],
+        };
+        assert!(verify(&bad_param_local).is_err());
+
+        // Duplicate function definition for the same FuncId.
+        let dup_def = Program {
+            decls,
+            funcs: vec![
+                Function { id: f_id, locals: vec![], temps: 1, body: block(0, vec![]) },
+                Function { id: f_id, locals: vec![], temps: 1, body: block(0, vec![]) },
+            ],
+        };
+        assert!(verify(&dup_def).is_err());
     }
 }

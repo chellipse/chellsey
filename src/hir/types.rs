@@ -15,10 +15,13 @@
 use std::fmt;
 
 use crate::diagnostic::Span;
-// The machine-type lattice and operator vocabulary are cross-stage
-// (`src/types.rs`); re-exported so this module stays the one-stop import for
-// HIR consumers.
-pub use crate::types::{CastKind, IBinOp, IPred, LabelId, Type, UbFlags};
+// The machine-type lattice, ids, signatures, and operator vocabulary are
+// cross-stage (`src/types.rs`); re-exported so this module stays the one-stop
+// import for HIR consumers.
+pub use crate::types::{
+    AbiParam, CastKind, FuncDecl, FuncId, IBinOp, IPred, IdMap, IdTable, LabelId, NarrowInt,
+    Signature, Signedness, Type, UbFlags,
+};
 
 /// A single-assignment temporary, `%n`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -162,14 +165,13 @@ pub enum InstKind {
         ty: Type,
         volatile: bool,
     },
-    // `%dst = call <ty> @callee(args...)` — language-level (hir_design.org
-    // §9): args already explicitly converted; ABI slots come at the cliff.
-    // A `void` call defines no temp: `dst` is present iff `ty` isn't `void`.
+    // `%dst = call <ret> @callee(<param> arg, ...)` — language-level
+    // (hir_design.org §9): callee's signature lives in `Program.decls[callee]`.
+    // A `void` call defines no temp: `dst` is present iff `sig.ret` is `Some`.
     Call {
         dst: Option<TempId>,
-        callee: String,
+        callee: FuncId,
         args: Vec<Value>,
-        ty: Type,
     },
 }
 
@@ -228,10 +230,8 @@ pub struct LocalDecl {
 
 #[derive(Debug)]
 pub struct Function {
-    pub name: String,
-    // the first `params` locals are the parameters, in order
-    pub params: usize,
-    pub ret_ty: Type,
+    pub id: FuncId,
+    // the first `decls[id].sig.params.len()` locals are the parameters, in order
     pub locals: Vec<LocalDecl>,
     // how many temps hir-gen handed out; elaboration numbers its own fresh
     // values from here
@@ -241,6 +241,7 @@ pub struct Function {
 
 #[derive(Debug)]
 pub struct Program {
+    pub decls: IdTable<FuncId, FuncDecl>,
     pub funcs: Vec<Function>,
 }
 
@@ -250,67 +251,111 @@ const INDENT: usize = 4;
 
 impl fmt::Display for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut defined: IdMap<FuncId, ()> = IdMap::new();
         for func in &self.funcs {
-            writeln!(f, "{func}")?;
+            defined.insert(func.id, ());
+        }
+        let mut printed_decl = false;
+        for (id, decl) in self.decls.iter() {
+            if !defined.contains(id) {
+                writeln!(f, "{decl}")?;
+                printed_decl = true;
+            }
+        }
+        if printed_decl && !self.funcs.is_empty() {
+            writeln!(f)?;
+        }
+        for func in &self.funcs {
+            fmt_func(f, &self.decls, func)?;
+            writeln!(f)?;
         }
         Ok(())
     }
 }
 
-impl fmt::Display for Function {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "fn @{}(", self.name)?;
-        for i in 0..self.params {
-            if i > 0 {
-                write!(f, ", ")?;
+fn fmt_func(
+    f: &mut fmt::Formatter<'_>,
+    decls: &IdTable<FuncId, FuncDecl>,
+    func: &Function,
+) -> fmt::Result {
+    let params_len = match decls.get(func.id) {
+        Some(decl) => {
+            write!(f, "fn @{}(", decl.name)?;
+            for (i, param) in decl.sig.params.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "${i}: {param}")?;
             }
-            write!(f, "${i}: {}", self.locals[i].ty)?;
+            write!(f, ") -> ")?;
+            match decl.sig.ret {
+                Some(ret) => writeln!(f, "{ret} {{")?,
+                None => writeln!(f, "void {{")?,
+            }
+            decl.sig.params.len()
         }
-        writeln!(f, ") -> {} {{", self.ret_ty)?;
-        for (i, local) in self.locals.iter().enumerate().skip(self.params) {
-            writeln!(f, "{:INDENT$}${i}: {}", "", local.ty)?;
+        None => {
+            writeln!(f, "fn {} {{", func.id)?;
+            0
         }
-        fmt_region(f, &self.body, 1)?;
-        write!(f, "\n}}")
+    };
+    for (i, local) in func.locals.iter().enumerate().skip(params_len) {
+        writeln!(f, "{:INDENT$}${i}: {}", "", local.ty)?;
     }
+    fmt_region(f, decls, &func.body, 1)?;
+    write!(f, "\n}}")
 }
 
 /// Print a region at `depth` (no trailing newline; the caller writes it).
-fn fmt_region(f: &mut fmt::Formatter<'_>, region: &Region, depth: usize) -> fmt::Result {
+fn fmt_region(
+    f: &mut fmt::Formatter<'_>,
+    decls: &IdTable<FuncId, FuncDecl>,
+    region: &Region,
+    depth: usize,
+) -> fmt::Result {
     let pad = depth * INDENT;
     write!(f, "{:pad$}{}: ", "", region.id)?;
     match &region.kind {
         RegionKind::Block { body } => {
             writeln!(f, "block {{")?;
-            fmt_items(f, body, depth + 1)?;
+            fmt_items(f, decls, body, depth + 1)?;
         }
         RegionKind::Loop { body } => {
             writeln!(f, "loop {{")?;
-            fmt_items(f, body, depth + 1)?;
+            fmt_items(f, decls, body, depth + 1)?;
         }
         RegionKind::If { cond, then, els } => {
             writeln!(f, "if {cond} {{")?;
-            fmt_items(f, then, depth + 1)?;
+            fmt_items(f, decls, then, depth + 1)?;
             if !els.is_empty() {
                 writeln!(f, "{:pad$}}} else {{", "")?;
-                fmt_items(f, els, depth + 1)?;
+                fmt_items(f, decls, els, depth + 1)?;
             }
         }
         RegionKind::Switch { ty, scrut, body } => {
             writeln!(f, "switch {ty} {scrut} {{")?;
-            fmt_items(f, body, depth + 1)?;
+            fmt_items(f, decls, body, depth + 1)?;
         }
     }
     write!(f, "{:pad$}}}", "")
 }
 
-fn fmt_items(f: &mut fmt::Formatter<'_>, items: &[Item], depth: usize) -> fmt::Result {
+fn fmt_items(
+    f: &mut fmt::Formatter<'_>,
+    decls: &IdTable<FuncId, FuncDecl>,
+    items: &[Item],
+    depth: usize,
+) -> fmt::Result {
     let pad = depth * INDENT;
     for item in items {
         match item {
-            Item::Inst(inst) => writeln!(f, "{:pad$}{}", "", inst.kind)?,
+            Item::Inst(inst) => {
+                write!(f, "{:pad$}", "")?;
+                fmt_inst(f, decls, &inst.kind)?;
+                writeln!(f)?;
+            }
             Item::Region(region) => {
-                fmt_region(f, region, depth)?;
+                fmt_region(f, decls, region, depth)?;
                 writeln!(f)?;
             }
             Item::Break(r) => writeln!(f, "{:pad$}break {r}", "")?,
@@ -356,59 +401,84 @@ impl fmt::Display for Value {
     }
 }
 
-impl fmt::Display for InstKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            InstKind::IBin { dst, op, lhs, rhs, ty, .. } => {
-                write!(f, "{dst} = {op} {ty} {lhs}, {rhs}")
+fn fmt_inst(
+    f: &mut fmt::Formatter<'_>,
+    decls: &IdTable<FuncId, FuncDecl>,
+    kind: &InstKind,
+) -> fmt::Result {
+    match kind {
+        InstKind::IBin { dst, op, lhs, rhs, ty, .. } => {
+            write!(f, "{dst} = {op} {ty} {lhs}, {rhs}")
+        }
+        InstKind::ICmp { dst, pred, lhs, rhs, ty } => {
+            write!(f, "{dst} = icmp {pred} {ty} {lhs}, {rhs}")
+        }
+        InstKind::Convert { dst, kind, val } => write!(f, "{dst} = {kind} {val}"),
+        InstKind::LoadLocal { dst, local, ty, signed, volatile } => {
+            let v = if *volatile { "volatile " } else { "" };
+            let ext = if ty.size() == 8 {
+                ""
+            } else if *signed {
+                "sext "
+            } else {
+                "zext "
+            };
+            write!(f, "{dst} = load {v}{ext}{ty} {local}")
+        }
+        InstKind::StoreLocal { local, val, ty, volatile } => {
+            let v = if *volatile { "volatile " } else { "" };
+            write!(f, "store {v}{ty} {val}, {local}")
+        }
+        InstKind::AddrLocal { dst, local } => write!(f, "{dst} = addr {local}"),
+        InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
+            let v = if *volatile { "volatile " } else { "" };
+            let ext = if ty.size() == 8 {
+                ""
+            } else if *signed {
+                "sext "
+            } else {
+                "zext "
+            };
+            write!(f, "{dst} = load {v}{ext}{ty} [{addr}]")
+        }
+        InstKind::StorePtr { addr, val, ty, volatile } => {
+            let v = if *volatile { "volatile " } else { "" };
+            write!(f, "store {v}{ty} {val}, [{addr}]")
+        }
+        InstKind::Call { dst, callee, args } => {
+            if let Some(dst) = dst {
+                write!(f, "{dst} = ")?;
             }
-            InstKind::ICmp { dst, pred, lhs, rhs, ty } => {
-                write!(f, "{dst} = icmp {pred} {ty} {lhs}, {rhs}")
-            }
-            InstKind::Convert { dst, kind, val } => write!(f, "{dst} = {kind} {val}"),
-            InstKind::LoadLocal { dst, local, ty, signed, volatile } => {
-                let v = if *volatile { "volatile " } else { "" };
-                let ext = if ty.size() == 8 {
-                    ""
-                } else if *signed {
-                    "sext "
-                } else {
-                    "zext "
-                };
-                write!(f, "{dst} = load {v}{ext}{ty} {local}")
-            }
-            InstKind::StoreLocal { local, val, ty, volatile } => {
-                let v = if *volatile { "volatile " } else { "" };
-                write!(f, "store {v}{ty} {val}, {local}")
-            }
-            InstKind::AddrLocal { dst, local } => write!(f, "{dst} = addr {local}"),
-            InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
-                let v = if *volatile { "volatile " } else { "" };
-                let ext = if ty.size() == 8 {
-                    ""
-                } else if *signed {
-                    "sext "
-                } else {
-                    "zext "
-                };
-                write!(f, "{dst} = load {v}{ext}{ty} [{addr}]")
-            }
-            InstKind::StorePtr { addr, val, ty, volatile } => {
-                let v = if *volatile { "volatile " } else { "" };
-                write!(f, "store {v}{ty} {val}, [{addr}]")
-            }
-            InstKind::Call { dst, callee, args, ty } => {
-                if let Some(dst) = dst {
-                    write!(f, "{dst} = ")?;
-                }
-                write!(f, "call {ty} @{callee}(")?;
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
+            match decls.get(*callee) {
+                Some(decl) => {
+                    write!(f, "call ")?;
+                    match decl.sig.ret {
+                        Some(ret) => write!(f, "{ret}")?,
+                        None => f.write_str("void")?,
                     }
-                    write!(f, "{a}")?;
+                    write!(f, " @{}(", decl.name)?;
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        if let Some(param) = decl.sig.params.get(i) {
+                            write!(f, "{param} {a}")?;
+                        } else {
+                            write!(f, "{a}")?;
+                        }
+                    }
+                    write!(f, ")")
                 }
-                write!(f, ")")
+                None => {
+                    write!(f, "call {callee}(")?;
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{a}")?;
+                    }
+                    write!(f, ")")
+                }
             }
         }
     }
