@@ -82,7 +82,7 @@ impl<'a> Preprocessor<'a> {
     /// `#undef` takes effect mid-file). Conditional groups must balance
     /// within the file: the `Cond` stack is per `run` call.
     fn run(&mut self, content: &[&'a char]) -> Result<Vec<PPToken>> {
-        let mut tokens = self.pp_tokenize(content);
+        let mut tokens = self.pp_tokenize(content)?;
 
         let mut conds: Vec<Cond> = Vec::new();
         let mut i = 0;
@@ -322,7 +322,7 @@ impl<'a> Preprocessor<'a> {
         Ok(())
     }
 
-    fn pp_tokenize(&self, s: &[&char]) -> Vec<PPToken> {
+    fn pp_tokenize(&self, s: &[&char]) -> Result<Vec<PPToken>> {
         let (src, content) = self.sm.latest();
         super::pp_tokenize(s, content, src)
     }

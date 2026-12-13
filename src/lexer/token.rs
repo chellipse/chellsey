@@ -423,6 +423,30 @@ impl PPToken {
     /// conversion by shape. Digit separators (`'`) are stripped up front.
     /// `pub(crate)` for the `#if` evaluator's `atom()`.
     pub(crate) fn convert_pp_number(&self) -> Result<TokenKind, Error> {
+        let bytes = self.text.as_bytes();
+        let hex = self.text.starts_with("0x") || self.text.starts_with("0X");
+        for (i, &byte) in bytes.iter().enumerate() {
+            if byte != b'\'' {
+                continue;
+            }
+            let exponent = bytes[..i].iter().any(|c| {
+                if hex {
+                    matches!(c, b'p' | b'P')
+                } else {
+                    matches!(c, b'e' | b'E')
+                }
+            });
+            let digit = |c: u8| {
+                if hex && !exponent {
+                    c.is_ascii_hexdigit()
+                } else {
+                    c.is_ascii_digit()
+                }
+            };
+            if i == 0 || i + 1 == bytes.len() || !digit(bytes[i - 1]) || !digit(bytes[i + 1]) {
+                return Err(self.err("invalid digit separator"));
+            }
+        }
         let text: String = self.text.chars().filter(|&c| c != '\'').collect();
         let t = text.as_str();
 
@@ -605,11 +629,8 @@ impl PPToken {
                             .ok_or_else(|| self.err("truncated universal character name"))?;
                         v = v.wrapping_mul(16).wrapping_add(d);
                     }
-                    // 6.4.3: below A0 only $ @ ` are allowed; from_u32
-                    // rejects surrogates and > 0x10FFFF
-                    if v < 0xA0 && !matches!(v, 0x24 | 0x40 | 0x60) {
-                        return Err(self.err("universal character name out of range"));
-                    }
+                    // 6.4.3p2 excludes only surrogates and values above
+                    // 0x10FFFF, which is what `from_u32` rejects
                     CChar::Char(
                         char::from_u32(v)
                             .ok_or_else(|| self.err("invalid universal character name"))?,

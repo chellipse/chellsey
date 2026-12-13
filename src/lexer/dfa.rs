@@ -62,12 +62,13 @@ pub fn dfa_pp_number<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
             (St::Ent, x) if DIGIT.contains(x) => St::Cont,
             (St::Ent, '.') => St::Period,
             (St::Period, x) if DIGIT.contains(x) => St::Cont,
-            (St::Cont, x) if SIGN_LETTERS.contains(x) => St::SignLetter,
+            (St::Cont | St::SignLetter, x) if SIGN_LETTERS.contains(x) => St::SignLetter,
             (St::SignLetter, x) if SIGNS.contains(x) => St::Cont,
             (St::Cont | St::SignLetter, x) if IDENT_CONT.contains(x) => St::Cont,
-            (St::Cont, '\'') => St::Apostrophe,
+            (St::Cont | St::SignLetter, '\'') => St::Apostrophe,
+            (St::Apostrophe, x) if SIGN_LETTERS.contains(x) => St::SignLetter,
             (St::Apostrophe, x) if DIGIT_AND_NON_DIGIT.contains(x) => St::Cont,
-            (St::Cont, '.') => St::Cont,
+            (St::Cont | St::SignLetter, '.') => St::Cont,
             _ => break,
         };
 
@@ -434,6 +435,7 @@ pub fn dfa_comment<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
             (St::Slash, '*') => St::MLC,
             (St::MLC, '*') => St::EMLC,
             (St::MLC, _) => St::MLC,
+            (St::EMLC, '*') => St::EMLC,
             (St::EMLC, '/') => St::Term,
             (St::EMLC, _) => St::MLC,
             _ => break,
@@ -469,6 +471,23 @@ mod tests {
                 "f({input:?}) -> {result:?} != {expected:?}",
             )
         }
+    }
+
+    #[test]
+    fn comment_and_number_boundaries() {
+        for text in ["/* a **/", "/***/", "/****/"] {
+            assert_eq!(
+                dfa_comment(&text.chars().collect::<Vec<_>>()),
+                Ok(text.len())
+            );
+        }
+        for text in ["0xbe'ef", "0xee+1", "1e.2", "1e'2", "1'e+2"] {
+            assert_eq!(
+                dfa_pp_number(&text.chars().collect::<Vec<_>>()),
+                Ok(text.len())
+            );
+        }
+        assert!(dfa_comment(&"/*".chars().collect::<Vec<_>>()).is_err());
     }
 
     #[test]

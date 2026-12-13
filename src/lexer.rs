@@ -47,7 +47,6 @@ const VA_OPT: &str = "__VA_OPT__";
 const LPAREN: &str = "(";
 const RPAREN: &str = ")";
 const COMMA: &str = ",";
-const SPACE: &char = &' ';
 
 pub struct Lexer<'a> {
     sm: &'a SourceManager,
@@ -91,7 +90,7 @@ fn promote_all(tokens: Vec<PPToken>) -> Result<Vec<Token>> {
     Ok(result)
 }
 
-// TODO: make this not run inside string literals
+// N3220 5.1.1.2: splice lines before recognizing preprocessing tokens.
 fn filter_esc_nl_and_rep_comments<'a>(
     mut iter: Peekable<impl Iterator<Item = &'a char>>,
 ) -> Vec<&'a char> {
@@ -101,20 +100,17 @@ fn filter_esc_nl_and_rep_comments<'a>(
             (Some('\\'), Some('\n')) => {
                 iter.next();
             }
+            (Some('\r'), Some('\n')) => {}
+            (Some('\\'), Some('\r')) => {
+                iter.next();
+                if matches!(iter.peek(), Some('\n')) {
+                    iter.next();
+                }
+            }
             (Some(c), _) => {
                 vec.push(c);
             }
             (None, _) => break,
-        }
-    }
-
-    // partial phase 3, replacing comments with spaces
-    let mut i = 0;
-    while i < vec.len() {
-        if let Some(l) = dfa::dfa_comment(&vec[i..]).ok() {
-            vec.splice(i..i + l, std::iter::once(SPACE));
-        } else {
-            i += 1;
         }
     }
 
@@ -143,7 +139,7 @@ fn get_span(slice: &[&char], content: &[char], src: usize) -> Result<Span> {
     Ok(Span { start, end, src })
 }
 
-fn pp_tokenize(s: &[&char], content: &[char], src: usize) -> Vec<PPToken> {
+fn pp_tokenize(s: &[&char], content: &[char], src: usize) -> Result<Vec<PPToken>> {
     let mut i = 0;
     let mut options: Vec<(usize, PPKind)> = Vec::new();
     let mut result: Vec<PPToken> = Vec::new();
@@ -152,6 +148,20 @@ fn pp_tokenize(s: &[&char], content: &[char], src: usize) -> Vec<PPToken> {
 
     while i < s.len() {
         let slice = &s[i..];
+
+        if matches!(slice, ['/', '*' | '/', ..]) {
+            let len = dfa::dfa_comment(slice).map_err(|_| {
+                Span {
+                    start: get_index(content, slice[0]).unwrap_or(0),
+                    end: content.len().saturating_sub(1),
+                    src,
+                }
+                .into_error(anyhow!("unterminated comment"))
+            })?;
+            ws = true;
+            i += len;
+            continue;
+        }
 
         // TODO: need more line state here
         if let [
@@ -227,7 +237,7 @@ fn pp_tokenize(s: &[&char], content: &[char], src: usize) -> Vec<PPToken> {
         options.clear();
     }
 
-    result
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -238,7 +248,7 @@ mod tests {
         let fv: elsa::FrozenVec<Box<[char]>> = Default::default();
         fv.push(s.chars().collect::<Vec<char>>().into_boxed_slice());
         let vec = filter_esc_nl_and_rep_comments(fv[0].iter().peekable());
-        pp_tokenize(&vec, &fv[0], 0)
+        pp_tokenize(&vec, &fv[0], 0).unwrap()
     }
 
     /// `span` and `hs` are ignored by `PPToken`'s `PartialEq`, so use dummies.
