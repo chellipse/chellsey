@@ -1,0 +1,5 @@
+-- Every dependency comes from the GHC package set of the flake's
+-- `fuzzgen` devShell; never consult Hackage.
+packages: .
+active-repositories: :none
+tests: True

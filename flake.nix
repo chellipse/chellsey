@@ -128,6 +128,36 @@
               CHELLSEY_FUZZ_SHELL = "1";
             }
           );
+          # fuzz/gen: the Haskell random C program generator (see
+          # fuzz/gen/README.md), with the same REFCC/REFCLANG references it
+          # calibrates its C model against.
+          fuzzgen = pkgs.mkShell (
+            shellAttrs [
+              (pkgs.haskellPackages.ghcWithPackages (
+                hp: with hp; [
+                  QuickCheck
+                  prettyprinter
+                  async
+                  optparse-applicative
+                  containers
+                  process
+                  directory
+                  filepath
+                ]
+              ))
+              pkgs.cabal-install
+              pkgs.haskell-language-server
+              pkgs.hlint
+              pkgs.haskellPackages.fourmolu
+              pkgs.clang
+            ]
+            // {
+              # The cc-wrapper's hardening flags would change the language
+              # clang compiles: "strictoverflow" injects -fwrapv, which makes
+              # signed overflow defined and silences UBSan's overflow check.
+              hardeningDisable = [ "all" ];
+            }
+          );
         }
       );
     };

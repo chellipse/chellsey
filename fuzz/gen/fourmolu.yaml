@@ -1,0 +1,8 @@
+indentation: 2
+column-limit: 120
+function-arrows: trailing
+comma-style: leading
+import-export-style: leading
+record-brace-space: true
+haddock-style: single-line
+indent-wheres: true
