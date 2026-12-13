@@ -1031,4 +1031,568 @@ mod tests {
         };
         assert!(verify(&dup_def).is_err());
     }
+
+    fn expect_err(prog: &Program, needle: &str) {
+        let e = verify(prog).expect_err("expected verifier error");
+        assert!(e.contains(needle), "expected {needle:?} in {e:?}");
+    }
+
+    fn inst(kind: InstKind) -> Inst {
+        Inst { kind, span: span() }
+    }
+
+    fn load(dst: u32, slot: u32, ty: Type) -> Inst {
+        inst(InstKind::Load { dst, slot: SlotId(slot), ty, signed: true })
+    }
+
+    fn call_inst(dst: Option<u32>, callee: FuncId, args: Vec<Value>) -> Inst {
+        inst(InstKind::Call { dst, callee, args })
+    }
+
+    fn blk(id: u32, insts: Vec<Inst>, term: Terminator) -> Block {
+        Block { id: BlockId(id), insts, term }
+    }
+
+    fn i32_ret() -> Option<AbiParam> {
+        Some(AbiParam::signed(NarrowInt::I32))
+    }
+
+    fn custom(
+        params: Vec<AbiParam>,
+        ret: Option<AbiParam>,
+        slots: Vec<Type>,
+        blocks: Vec<Block>,
+    ) -> Program {
+        let mut decls = IdTable::new();
+        let id = decls.push(FuncDecl { name: "f".into(), sig: Signature { params, ret } });
+        Program {
+            decls,
+            funcs: vec![Function { id, slots, blocks, span: span() }],
+            data: vec![],
+        }
+    }
+
+    fn ext_prog(
+        ext_params: Vec<AbiParam>,
+        ext_ret: Option<AbiParam>,
+        f_ret: Option<AbiParam>,
+        f_slots: Vec<Type>,
+        make_blocks: impl FnOnce(FuncId) -> Vec<Block>,
+    ) -> Program {
+        let mut decls = IdTable::new();
+        let ext = decls.push(FuncDecl {
+            name: "ext".into(),
+            sig: Signature { params: ext_params, ret: ext_ret },
+        });
+        let f_id = decls.push(FuncDecl {
+            name: "f".into(),
+            sig: Signature { params: vec![], ret: f_ret },
+        });
+        let blocks = make_blocks(ext);
+        Program {
+            decls,
+            funcs: vec![Function { id: f_id, slots: f_slots, blocks, span: span() }],
+            data: vec![],
+        }
+    }
+
+    #[test]
+    fn accepts_loop_branch_and_call() {
+        let prog = ext_prog(
+            vec![AbiParam::signed(NarrowInt::I32)],
+            i32_ret(),
+            i32_ret(),
+            vec![Type::I32],
+            |ext| {
+                vec![
+                    blk(
+                        0,
+                        vec![
+                            load(0, 0, Type::I32),
+                            call_inst(Some(1), ext, vec![Value::Reg(0)]),
+                        ],
+                        Terminator::Br(BlockId(1)),
+                    ),
+                    blk(
+                        1,
+                        vec![inst(InstKind::ICmp {
+                            dst: 2,
+                            pred: IPred::Ne,
+                            lhs: Value::Reg(1),
+                            rhs: Value::Const(0),
+                            ty: Type::I32,
+                        })],
+                        Terminator::CondBr {
+                            cond: Value::Reg(2),
+                            then_bb: BlockId(2),
+                            else_bb: BlockId(3),
+                        },
+                    ),
+                    blk(
+                        2,
+                        vec![ibin(3, Value::Reg(1), Value::Const(1))],
+                        Terminator::Br(BlockId(1)),
+                    ),
+                    blk(3, vec![], Terminator::Ret(Some(Value::Reg(1)))),
+                ]
+            },
+        );
+        assert!(verify(&prog).is_ok(), "loop+branch+call should verify");
+    }
+
+    #[test]
+    fn rejects_nonexistent_function_decl() {
+        let mut prog = func(
+            vec![],
+            vec![blk(0, vec![], Terminator::Ret(Some(Value::Const(0))))],
+        );
+        prog.funcs[0].id = FuncId::from_index(99);
+        expect_err(&prog, "function references nonexistent declaration f99");
+    }
+
+    #[test]
+    fn rejects_too_few_slots_for_params() {
+        let prog = custom(
+            vec![AbiParam::signed(NarrowInt::I32)],
+            None,
+            vec![],
+            vec![blk(0, vec![], Terminator::Ret(None))],
+        );
+        expect_err(&prog, "1 parameters but only 0 stack slots");
+    }
+
+    #[test]
+    fn rejects_block_id_index_mismatch() {
+        let prog = func(
+            vec![],
+            vec![blk(1, vec![], Terminator::Ret(Some(Value::Const(0))))],
+        );
+        expect_err(&prog, "block bb1 is stored at index 0");
+    }
+
+    #[test]
+    fn rejects_ibin_and_icmp_invalid_operand_types() {
+        let void_ibin = func(
+            vec![],
+            vec![blk(
+                0,
+                vec![inst(InstKind::IBin {
+                    dst: 0,
+                    op: IBinOp::Add,
+                    lhs: Value::Const(1),
+                    rhs: Value::Const(2),
+                    ty: Type::Void,
+                    flags: UbFlags::default(),
+                })],
+                Terminator::Ret(None),
+            )],
+        );
+        expect_err(&void_ibin, "invalid integer operand type void");
+        let agg_icmp = func(
+            vec![],
+            vec![blk(
+                0,
+                vec![inst(InstKind::ICmp {
+                    dst: 0,
+                    pred: IPred::Eq,
+                    lhs: Value::Const(1),
+                    rhs: Value::Const(2),
+                    ty: Type::Agg { size: 4, align: 4 },
+                })],
+                Terminator::Ret(None),
+            )],
+        );
+        expect_err(&agg_icmp, "invalid integer operand type agg(4, align 4)");
+    }
+
+    #[test]
+    fn rejects_scalar_access_to_aggregate_slot() {
+        let agg = Type::Agg { size: 4, align: 4 };
+        let load_prog = func(
+            vec![agg],
+            vec![blk(0, vec![load(0, 0, Type::I32)], Terminator::Ret(None))],
+        );
+        expect_err(&load_prog, "scalar access to aggregate slot $0");
+        let store_prog = func(
+            vec![agg],
+            vec![blk(
+                0,
+                vec![inst(InstKind::Store {
+                    slot: SlotId(0),
+                    val: Value::Const(1),
+                    ty: Type::I32,
+                })],
+                Terminator::Ret(None),
+            )],
+        );
+        expect_err(&store_prog, "scalar access to aggregate slot $0");
+    }
+
+    #[test]
+    fn rejects_invalid_scalar_memory_access_types() {
+        let void_load = func(
+            vec![Type::I32],
+            vec![blk(0, vec![load(0, 0, Type::Void)], Terminator::Ret(None))],
+        );
+        expect_err(&void_load, "invalid scalar memory access type void");
+        let agg_store = func(
+            vec![Type::I32],
+            vec![blk(
+                0,
+                vec![inst(InstKind::Store {
+                    slot: SlotId(0),
+                    val: Value::Const(1),
+                    ty: Type::Agg { size: 4, align: 4 },
+                })],
+                Terminator::Ret(None),
+            )],
+        );
+        expect_err(
+            &agg_store,
+            "invalid scalar memory access type agg(4, align 4)",
+        );
+        let agg_load_ptr = func(
+            vec![],
+            vec![blk(
+                0,
+                vec![inst(InstKind::LoadPtr {
+                    dst: 0,
+                    addr: Value::Const(0),
+                    ty: Type::Agg { size: 4, align: 4 },
+                    signed: false,
+                })],
+                Terminator::Ret(None),
+            )],
+        );
+        expect_err(
+            &agg_load_ptr,
+            "invalid scalar memory access type agg(4, align 4)",
+        );
+        let void_store_ptr = func(
+            vec![],
+            vec![blk(
+                0,
+                vec![inst(InstKind::StorePtr {
+                    addr: Value::Const(0),
+                    val: Value::Const(1),
+                    ty: Type::Void,
+                })],
+                Terminator::Ret(None),
+            )],
+        );
+        expect_err(&void_store_ptr, "invalid scalar memory access type void");
+    }
+
+    #[test]
+    fn rejects_dangling_condbr_target() {
+        let prog = func(
+            vec![],
+            vec![blk(
+                0,
+                vec![],
+                Terminator::CondBr {
+                    cond: Value::Const(1),
+                    then_bb: BlockId(0),
+                    else_bb: BlockId(7),
+                },
+            )],
+        );
+        expect_err(&prog, "bb0 branches to nonexistent bb7");
+    }
+
+    #[test]
+    fn rejects_ret_value_in_void_function() {
+        let prog = custom(
+            vec![],
+            None,
+            vec![],
+            vec![blk(0, vec![], Terminator::Ret(Some(Value::Const(0))))],
+        );
+        expect_err(&prog, "bb0 returns a value from a void function");
+    }
+
+    #[test]
+    fn rejects_nonvoid_call_missing_dst() {
+        let prog = ext_prog(vec![], i32_ret(), i32_ret(), vec![], |ext| {
+            vec![blk(
+                0,
+                vec![call_inst(None, ext, vec![])],
+                Terminator::Ret(Some(Value::Const(0))),
+            )]
+        });
+        expect_err(&prog, "call result does not match its return type");
+    }
+
+    #[test]
+    fn rejects_call_int_const_for_float_param() {
+        let prog = ext_prog(
+            vec![AbiParam::wide(Type::F64).unwrap()],
+            None,
+            i32_ret(),
+            vec![],
+            |ext| {
+                vec![blk(
+                    0,
+                    vec![call_inst(None, ext, vec![Value::Const(1)])],
+                    Terminator::Ret(Some(Value::Const(0))),
+                )]
+            },
+        );
+        expect_err(
+            &prog,
+            "argument 0 of call to @ext: integer constant passed for f64",
+        );
+    }
+
+    #[test]
+    fn rejects_call_agg_param() {
+        let prog = ext_prog(
+            vec![AbiParam::wide(Type::Agg { size: 4, align: 4 }).unwrap()],
+            None,
+            i32_ret(),
+            vec![],
+            |ext| {
+                vec![blk(
+                    0,
+                    vec![call_inst(None, ext, vec![Value::Const(1)])],
+                    Terminator::Ret(Some(Value::Const(0))),
+                )]
+            },
+        );
+        expect_err(
+            &prog,
+            "argument 0 of call to @ext has non-scalar parameter type agg(4, align 4)",
+        );
+    }
+
+    #[test]
+    fn rejects_call_float_reg_for_int_param() {
+        let prog = ext_prog(
+            vec![AbiParam::signed(NarrowInt::I32)],
+            None,
+            i32_ret(),
+            vec![Type::F64],
+            |ext| {
+                vec![blk(
+                    0,
+                    vec![
+                        load(0, 0, Type::F64),
+                        call_inst(None, ext, vec![Value::Reg(0)]),
+                    ],
+                    Terminator::Ret(Some(Value::Const(0))),
+                )]
+            },
+        );
+        expect_err(
+            &prog,
+            "argument 0 of call to @ext: register %0 does not match i32",
+        );
+    }
+
+    #[test]
+    fn rejects_call_arg_undefined_reg() {
+        let prog = ext_prog(
+            vec![AbiParam::signed(NarrowInt::I32)],
+            i32_ret(),
+            i32_ret(),
+            vec![],
+            |ext| {
+                vec![blk(
+                    0,
+                    vec![call_inst(Some(0), ext, vec![Value::Reg(9)])],
+                    Terminator::Ret(Some(Value::Reg(0))),
+                )]
+            },
+        );
+        expect_err(&prog, "use of undefined register %9");
+    }
+
+    #[test]
+    fn rejects_slotaddr_out_of_range_slot() {
+        let prog = func(
+            vec![],
+            vec![blk(
+                0,
+                vec![inst(InstKind::SlotAddr { dst: 0, slot: SlotId(9) })],
+                Terminator::Ret(None),
+            )],
+        );
+        expect_err(&prog, "access to nonexistent stack slot $9");
+    }
+
+    #[test]
+    fn rejects_condbr_cond_undefined_reg() {
+        let prog = func(
+            vec![],
+            vec![blk(
+                0,
+                vec![],
+                Terminator::CondBr {
+                    cond: Value::Reg(9),
+                    then_bb: BlockId(0),
+                    else_bb: BlockId(0),
+                },
+            )],
+        );
+        expect_err(&prog, "use of undefined register %9");
+    }
+
+    #[test]
+    fn rejects_return_value_type_mismatches() {
+        let int_for_float = custom(
+            vec![],
+            AbiParam::wide(Type::F64),
+            vec![],
+            vec![blk(0, vec![], Terminator::Ret(Some(Value::Const(1))))],
+        );
+        expect_err(
+            &int_for_float,
+            "return value: integer constant passed for f64",
+        );
+        let float_for_int = func(
+            vec![],
+            vec![blk(0, vec![], Terminator::Ret(Some(Value::FConst(1.0))))],
+        );
+        expect_err(
+            &float_for_int,
+            "return value: float constant passed for i32",
+        );
+        let wide_reg = func(
+            vec![Type::I64],
+            vec![blk(
+                0,
+                vec![load(0, 0, Type::I64)],
+                Terminator::Ret(Some(Value::Reg(0))),
+            )],
+        );
+        expect_err(&wide_reg, "return value: register %0 does not match i32");
+        let agg_ret = custom(
+            vec![],
+            AbiParam::wide(Type::Agg { size: 4, align: 4 }),
+            vec![],
+            vec![blk(0, vec![], Terminator::Ret(Some(Value::Const(1))))],
+        );
+        expect_err(
+            &agg_ret,
+            "return value has non-scalar parameter type agg(4, align 4)",
+        );
+    }
+
+    #[test]
+    #[ignore = "verifier gap: Ret(None) in a non-void function is accepted (src/ir/verify.rs return check covers only Ret(Some))"]
+    fn gap_ret_none_in_nonvoid_function() {
+        let prog = func(vec![], vec![blk(0, vec![], Terminator::Ret(None))]);
+        expect_err(
+            &prog,
+            "bb0 returns without a value from a non-void function",
+        );
+    }
+
+    #[test]
+    #[ignore = "verifier gap: entry block bb0 may have predecessors (src/ir/verify.rs compute_dominators seeds dom[0] unconditionally)"]
+    fn gap_entry_block_has_predecessor() {
+        let prog = func(
+            vec![],
+            vec![
+                blk(0, vec![], Terminator::Br(BlockId(1))),
+                blk(1, vec![], Terminator::Br(BlockId(0))),
+            ],
+        );
+        expect_err(&prog, "entry block bb0 has predecessors");
+    }
+
+    #[test]
+    #[ignore = "verifier gap: IBin with a float ty is accepted, only Void/Agg are rejected (src/ir/verify.rs IBin arm)"]
+    fn gap_ibin_float_ty() {
+        let prog = func(
+            vec![],
+            vec![blk(
+                0,
+                vec![inst(InstKind::IBin {
+                    dst: 0,
+                    op: IBinOp::Add,
+                    lhs: Value::FConst(1.0),
+                    rhs: Value::FConst(2.0),
+                    ty: Type::F64,
+                    flags: UbFlags::default(),
+                })],
+                Terminator::Ret(Some(Value::Const(0))),
+            )],
+        );
+        expect_err(&prog, "invalid integer operand type f64");
+    }
+
+    #[test]
+    #[ignore = "verifier gap: Load ty is not checked against the slot ty (src/ir/verify.rs Load arm)"]
+    fn gap_load_ty_mismatches_slot_ty() {
+        let prog = func(
+            vec![Type::I64],
+            vec![blk(
+                0,
+                vec![load(0, 0, Type::I8)],
+                Terminator::Ret(Some(Value::Reg(0))),
+            )],
+        );
+        expect_err(&prog, "load of slot $0 has type i8 but slot has type i64");
+    }
+
+    #[test]
+    #[ignore = "verifier gap: Store value shape/ty are not checked against the slot (src/ir/verify.rs Store arm)"]
+    fn gap_store_fconst_to_i32_slot() {
+        let prog = func(
+            vec![Type::I32],
+            vec![blk(
+                0,
+                vec![inst(InstKind::Store {
+                    slot: SlotId(0),
+                    val: Value::FConst(1.5),
+                    ty: Type::I32,
+                })],
+                Terminator::Ret(Some(Value::Const(0))),
+            )],
+        );
+        expect_err(&prog, "stored value: float constant passed for i32");
+    }
+
+    #[test]
+    #[ignore = "verifier gap: CondBr cond shape is not checked (src/ir/verify.rs term_uses/check_value_param never applied to CondBr)"]
+    fn gap_condbr_float_cond() {
+        let prog = func(
+            vec![Type::F64],
+            vec![
+                blk(
+                    0,
+                    vec![load(0, 0, Type::F64)],
+                    Terminator::CondBr {
+                        cond: Value::Reg(0),
+                        then_bb: BlockId(1),
+                        else_bb: BlockId(1),
+                    },
+                ),
+                blk(1, vec![], Terminator::Ret(Some(Value::Const(0)))),
+            ],
+        );
+        expect_err(&prog, "register %0 does not match i32");
+    }
+
+    #[test]
+    #[ignore = "verifier gap: a use in an unreachable block of a reg defined in a disjoint unreachable block is accepted (src/ir/verify.rs check_availability skips unreachable use blocks)"]
+    fn gap_unreachable_use_of_disjoint_def() {
+        let prog = func(
+            vec![],
+            vec![
+                blk(0, vec![], Terminator::Ret(Some(Value::Const(0)))),
+                blk(
+                    1,
+                    vec![ibin(0, Value::Const(1), Value::Const(2))],
+                    Terminator::Br(BlockId(2)),
+                ),
+                blk(2, vec![], Terminator::Ret(Some(Value::Reg(0)))),
+            ],
+        );
+        expect_err(
+            &prog,
+            "register %0 used in bb2 is not available on all paths from entry (defined in bb1)",
+        );
+    }
 }

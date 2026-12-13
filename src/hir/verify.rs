@@ -11,7 +11,9 @@
 //! with no duplicate values and at most one default per switch; every local
 //! reference is in range, and no aggregate local is loaded or stored as a
 //! scalar; a call defines a result exactly when it returns non-`void`, and a
-//! `void` function's `ret` carries no value.
+//! `void` function's `ret` carries no value (a non-`void` function's carries
+//! one); integer instruction operands fit their `ty`; a local load/store's
+//! `ty` is its local's type and a stored value fits it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -224,6 +226,9 @@ impl Checker<'_> {
                 if v.is_some() && self.decl.sig.ret.is_none() {
                     return Err("ret with a value in a void function".into());
                 }
+                if v.is_none() && self.decl.sig.ret.is_some() {
+                    return Err("ret without a value in a non-void function".into());
+                }
                 self.uses(&v.iter().collect::<Vec<_>>())?;
                 if let (Some(v), Some(ret)) = (v, self.decl.sig.ret) {
                     self.check_value_param(v, ret, "return value")?;
@@ -248,8 +253,14 @@ impl Checker<'_> {
             return Err(format!("scalar access to aggregate local {local}"));
         }
         match kind {
-            InstKind::IBin { dst, ty, .. } => self.define(*dst, ValShape::of_type(*ty)?),
-            InstKind::ICmp { dst, .. } => self.define(*dst, ValShape::IntPtr(1)),
+            InstKind::IBin { dst, ty, lhs, rhs, .. } => {
+                self.check_int_operands(&[lhs, rhs], *ty, "ibin operand")?;
+                self.define(*dst, ValShape::of_type(*ty)?)
+            }
+            InstKind::ICmp { dst, ty, lhs, rhs, .. } => {
+                self.check_int_operands(&[lhs, rhs], *ty, "icmp operand")?;
+                self.define(*dst, ValShape::IntPtr(1))
+            }
             InstKind::Convert { dst, kind, .. } => {
                 let bytes = match kind {
                     CastKind::Sext8 | CastKind::Zext8 => 1,
@@ -258,9 +269,16 @@ impl Checker<'_> {
                 };
                 self.define(*dst, ValShape::IntPtr(bytes))
             }
-            InstKind::LoadLocal { dst, ty, .. } | InstKind::LoadPtr { dst, ty, .. } => {
+            InstKind::LoadLocal { dst, local, ty, .. } => {
+                let local_ty = self.func.locals[local.0 as usize].ty;
+                if *ty != local_ty {
+                    return Err(format!(
+                        "load of local {local} has type {ty} but local has type {local_ty}"
+                    ));
+                }
                 self.define(*dst, ValShape::of_type(*ty)?)
             }
+            InstKind::LoadPtr { dst, ty, .. } => self.define(*dst, ValShape::of_type(*ty)?),
             InstKind::AddrLocal { dst, .. } => {
                 self.define(*dst, ValShape::IntPtr(Type::Ptr.size()))
             }
@@ -291,12 +309,26 @@ impl Checker<'_> {
                     _ => Err("call result does not match its return type".into()),
                 }
             }
-            InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } => Ok(()),
+            InstKind::StoreLocal { local, val, ty, .. } => {
+                let local_ty = self.func.locals[local.0 as usize].ty;
+                if *ty != local_ty {
+                    return Err(format!(
+                        "store to local {local} has type {ty} but local has type {local_ty}"
+                    ));
+                }
+                self.check_value_shape(val, *ty, "stored value")
+            }
+            InstKind::StorePtr { .. } => Ok(()),
         }
     }
 
     fn check_value_param(&self, v: &Value, param: AbiParam, ctx: &str) -> Result<(), String> {
-        let target = param.ty();
+        self.check_value_shape(v, param.ty(), ctx)
+    }
+
+    // The shape check behind `check_value_param`, against a bare target type
+    // (an instruction's `ty`, a local's type) rather than a signature slot.
+    fn check_value_shape(&self, v: &Value, target: Type, ctx: &str) -> Result<(), String> {
         if target.is_agg() {
             return Err(format!("{ctx} has non-scalar parameter type {target}"));
         }
@@ -316,6 +348,18 @@ impl Checker<'_> {
             }
             Value::Const(_) | Value::FConst(_) => Ok(()),
         }
+    }
+
+    // An integer instruction's `ty` must be a non-float scalar, and each
+    // operand must fit it (the same widening rule calls and returns use).
+    fn check_int_operands(&self, operands: &[&Value], ty: Type, ctx: &str) -> Result<(), String> {
+        if matches!(ty, Type::Void | Type::Agg { .. }) || ty.is_float() {
+            return Err(format!("invalid integer operand type {ty}"));
+        }
+        for operand in operands {
+            self.check_value_shape(operand, ty, ctx)?;
+        }
+        Ok(())
     }
 
     fn define(&mut self, dst: TempId, shape: ValShape) -> Result<(), String> {
@@ -776,5 +820,538 @@ mod tests {
             ],
         };
         assert!(verify(&dup_def).is_err());
+    }
+
+    fn expect_err(prog: &Program, needle: &str) {
+        let e = verify(prog).expect_err("expected verifier error");
+        assert!(e.contains(needle), "expected {needle:?} in {e:?}");
+    }
+
+    fn inst(kind: InstKind) -> Item {
+        Item::Inst(Inst { kind, span: span() })
+    }
+
+    fn load_local(dst: u32, local: u32, ty: Type) -> Item {
+        inst(InstKind::LoadLocal {
+            dst: TempId(dst),
+            local: LocalId(local),
+            ty,
+            signed: true,
+            volatile: false,
+        })
+    }
+
+    fn call_item(dst: Option<u32>, callee: FuncId, args: Vec<Value>) -> Item {
+        inst(InstKind::Call { dst: dst.map(TempId), callee, args })
+    }
+
+    fn custom(
+        params: Vec<AbiParam>,
+        ret: Option<AbiParam>,
+        local_tys: Vec<Type>,
+        temps: u32,
+        body: Region,
+    ) -> Program {
+        let mut decls = IdTable::new();
+        let id = decls.push(FuncDecl { name: "f".into(), sig: Signature { params, ret } });
+        let locals = local_tys
+            .into_iter()
+            .map(|ty| LocalDecl { ty, addr_taken: false, volatile: false })
+            .collect();
+        Program { decls, funcs: vec![Function { id, locals, temps, body }] }
+    }
+
+    fn i32_ret() -> Option<AbiParam> {
+        Some(AbiParam::signed(NarrowInt::I32))
+    }
+
+    fn ext_prog(
+        ext_params: Vec<AbiParam>,
+        ext_ret: Option<AbiParam>,
+        f_ret: Option<AbiParam>,
+        f_local_tys: Vec<Type>,
+        temps: u32,
+        make_body: impl FnOnce(FuncId) -> Region,
+    ) -> Program {
+        let mut decls = IdTable::new();
+        let ext = decls.push(FuncDecl {
+            name: "ext".into(),
+            sig: Signature { params: ext_params, ret: ext_ret },
+        });
+        let f_id = decls.push(FuncDecl {
+            name: "f".into(),
+            sig: Signature { params: vec![], ret: f_ret },
+        });
+        let body = make_body(ext);
+        let locals = f_local_tys
+            .into_iter()
+            .map(|ty| LocalDecl { ty, addr_taken: false, volatile: false })
+            .collect();
+        Program { decls, funcs: vec![Function { id: f_id, locals, temps, body }] }
+    }
+
+    fn switch_region(scrut: Value, body: Vec<Item>) -> Region {
+        Region {
+            id: RegionId(1),
+            kind: RegionKind::Switch { ty: Type::I32, scrut, body },
+            span: span(),
+        }
+    }
+
+    #[test]
+    fn accepts_loop_branch_and_call() {
+        let prog = ext_prog(
+            vec![AbiParam::signed(NarrowInt::I32)],
+            i32_ret(),
+            i32_ret(),
+            vec![],
+            8,
+            |ext| {
+                let if_region = Region {
+                    id: RegionId(2),
+                    kind: RegionKind::If {
+                        cond: Value::Const(1),
+                        then: vec![
+                            call_item(Some(0), ext, vec![Value::Const(3)]),
+                            Item::Break(RegionId(1)),
+                        ],
+                        els: vec![ibin(1, Value::Const(0), Value::Const(1))],
+                    },
+                    span: span(),
+                };
+                let looped = Region {
+                    id: RegionId(1),
+                    kind: RegionKind::Loop { body: vec![Item::Region(if_region)] },
+                    span: span(),
+                };
+                block(
+                    0,
+                    vec![Item::Region(looped), Item::Ret(Some(Value::Const(0)))],
+                )
+            },
+        );
+        assert!(verify(&prog).is_ok(), "loop+branch+call should verify");
+    }
+
+    #[test]
+    fn rejects_nonexistent_function_decl() {
+        let mut prog = func(0, block(0, vec![]));
+        prog.funcs[0].id = FuncId::from_index(99);
+        expect_err(&prog, "function references nonexistent declaration f99");
+    }
+
+    #[test]
+    fn rejects_too_few_locals_for_params() {
+        let prog = custom(
+            vec![
+                AbiParam::signed(NarrowInt::I32),
+                AbiParam::signed(NarrowInt::I32),
+            ],
+            i32_ret(),
+            vec![Type::I32],
+            8,
+            block(0, vec![]),
+        );
+        expect_err(&prog, "2 parameters but only 1 locals");
+    }
+
+    #[test]
+    fn rejects_duplicate_label() {
+        let prog = func(
+            0,
+            block(0, vec![Item::Label(LabelId(0)), Item::Label(LabelId(0))]),
+        );
+        expect_err(&prog, "label L0 defined more than once");
+    }
+
+    #[test]
+    fn rejects_duplicate_region() {
+        let prog = func(0, block(0, vec![Item::Region(block(0, vec![]))]));
+        expect_err(&prog, "region r0 defined more than once");
+    }
+
+    #[test]
+    fn rejects_duplicate_case() {
+        let prog = func(
+            0,
+            block(
+                0,
+                vec![Item::Region(switch_region(
+                    Value::Const(1),
+                    vec![Item::Case { value: 1 }, Item::Case { value: 1 }],
+                ))],
+            ),
+        );
+        expect_err(&prog, "duplicate case 1: in one switch");
+    }
+
+    #[test]
+    fn rejects_default_outside_switch() {
+        let prog = func(0, block(0, vec![Item::Default]));
+        expect_err(&prog, "default: outside a switch");
+    }
+
+    #[test]
+    fn rejects_duplicate_default() {
+        let prog = func(
+            0,
+            block(
+                0,
+                vec![Item::Region(switch_region(
+                    Value::Const(1),
+                    vec![Item::Default, Item::Default],
+                ))],
+            ),
+        );
+        expect_err(&prog, "duplicate default: in one switch");
+    }
+
+    #[test]
+    fn rejects_ret_value_in_void_function() {
+        let prog = custom(
+            vec![],
+            None,
+            vec![],
+            8,
+            block(0, vec![Item::Ret(Some(Value::Const(0)))]),
+        );
+        expect_err(&prog, "ret with a value in a void function");
+    }
+
+    #[test]
+    fn rejects_temp_outside_temps_count() {
+        let prog = func(0, block(0, vec![ibin(8, Value::Const(1), Value::Const(2))]));
+        expect_err(&prog, "temp %8 outside the function's temp count");
+    }
+
+    #[test]
+    fn rejects_nonexistent_local() {
+        let prog = func(0, block(0, vec![load_local(0, 9, Type::I32)]));
+        expect_err(&prog, "access to nonexistent local $9");
+    }
+
+    #[test]
+    fn rejects_scalar_access_to_aggregate_local() {
+        let agg = Type::Agg { size: 4, align: 4 };
+        let load_prog = custom(
+            vec![],
+            i32_ret(),
+            vec![agg],
+            8,
+            block(0, vec![load_local(0, 0, Type::I32)]),
+        );
+        expect_err(&load_prog, "scalar access to aggregate local $0");
+        let store_prog = custom(
+            vec![],
+            i32_ret(),
+            vec![agg],
+            8,
+            block(
+                0,
+                vec![inst(InstKind::StoreLocal {
+                    local: LocalId(0),
+                    val: Value::Const(1),
+                    ty: Type::I32,
+                    volatile: false,
+                })],
+            ),
+        );
+        expect_err(&store_prog, "scalar access to aggregate local $0");
+    }
+
+    #[test]
+    fn rejects_nonscalar_value_types() {
+        let void_ibin = func(
+            0,
+            block(
+                0,
+                vec![inst(InstKind::IBin {
+                    dst: TempId(0),
+                    op: IBinOp::Add,
+                    lhs: Value::Const(1),
+                    rhs: Value::Const(2),
+                    ty: Type::Void,
+                    flags: UbFlags::default(),
+                })],
+            ),
+        );
+        expect_err(&void_ibin, "invalid integer operand type void");
+        let agg_load = func(
+            1,
+            block(0, vec![load_local(0, 0, Type::Agg { size: 4, align: 4 })]),
+        );
+        expect_err(
+            &agg_load,
+            "load of local $0 has type agg(4, align 4) but local has type i32",
+        );
+        let agg_call = ext_prog(
+            vec![],
+            AbiParam::wide(Type::Agg { size: 4, align: 4 }),
+            i32_ret(),
+            vec![],
+            8,
+            |ext| block(0, vec![call_item(Some(0), ext, vec![])]),
+        );
+        expect_err(&agg_call, "non-scalar value type agg(4, align 4)");
+    }
+
+    #[test]
+    fn rejects_void_call_with_dst() {
+        let prog = ext_prog(vec![], None, i32_ret(), vec![], 8, |ext| {
+            block(0, vec![call_item(Some(0), ext, vec![])])
+        });
+        expect_err(&prog, "call result does not match its return type");
+    }
+
+    #[test]
+    fn rejects_call_int_const_for_float_param() {
+        let prog = ext_prog(
+            vec![AbiParam::wide(Type::F64).unwrap()],
+            None,
+            i32_ret(),
+            vec![],
+            8,
+            |ext| block(0, vec![call_item(None, ext, vec![Value::Const(1)])]),
+        );
+        expect_err(
+            &prog,
+            "argument 0 of call to @ext: integer constant passed for f64",
+        );
+    }
+
+    #[test]
+    fn rejects_call_agg_param() {
+        let prog = ext_prog(
+            vec![AbiParam::wide(Type::Agg { size: 4, align: 4 }).unwrap()],
+            None,
+            i32_ret(),
+            vec![],
+            8,
+            |ext| block(0, vec![call_item(None, ext, vec![Value::Const(1)])]),
+        );
+        expect_err(
+            &prog,
+            "argument 0 of call to @ext has non-scalar parameter type agg(4, align 4)",
+        );
+    }
+
+    #[test]
+    fn rejects_call_float_temp_for_int_param() {
+        let prog = ext_prog(
+            vec![AbiParam::signed(NarrowInt::I32)],
+            None,
+            i32_ret(),
+            vec![Type::F64],
+            8,
+            |ext| {
+                block(
+                    0,
+                    vec![
+                        load_local(0, 0, Type::F64),
+                        call_item(None, ext, vec![Value::Temp(TempId(0))]),
+                    ],
+                )
+            },
+        );
+        expect_err(
+            &prog,
+            "argument 0 of call to @ext: temp %0 does not match i32",
+        );
+    }
+
+    #[test]
+    fn rejects_return_value_type_mismatches() {
+        let int_for_float = custom(
+            vec![],
+            AbiParam::wide(Type::F64),
+            vec![],
+            8,
+            block(0, vec![Item::Ret(Some(Value::Const(1)))]),
+        );
+        expect_err(
+            &int_for_float,
+            "return value: integer constant passed for f64",
+        );
+        let float_for_int = func(0, block(0, vec![Item::Ret(Some(Value::FConst(1.0)))]));
+        expect_err(
+            &float_for_int,
+            "return value: float constant passed for i32",
+        );
+        let wide_temp = custom(
+            vec![],
+            i32_ret(),
+            vec![Type::I64],
+            8,
+            block(
+                0,
+                vec![
+                    load_local(0, 0, Type::I64),
+                    Item::Ret(Some(Value::Temp(TempId(0)))),
+                ],
+            ),
+        );
+        expect_err(&wide_temp, "return value: temp %0 does not match i32");
+        let agg_ret = custom(
+            vec![],
+            AbiParam::wide(Type::Agg { size: 4, align: 4 }),
+            vec![],
+            8,
+            block(0, vec![Item::Ret(Some(Value::Const(1)))]),
+        );
+        expect_err(
+            &agg_ret,
+            "return value has non-scalar parameter type agg(4, align 4)",
+        );
+    }
+
+    #[test]
+    fn rejects_undefined_if_cond_and_switch_scrut() {
+        let if_prog = func(
+            0,
+            block(
+                0,
+                vec![Item::Region(Region {
+                    id: RegionId(1),
+                    kind: RegionKind::If {
+                        cond: Value::Temp(TempId(9)),
+                        then: vec![],
+                        els: vec![],
+                    },
+                    span: span(),
+                })],
+            ),
+        );
+        expect_err(&if_prog, "use of undefined temp %9");
+        let switch_prog = func(
+            0,
+            block(
+                0,
+                vec![Item::Region(switch_region(Value::Temp(TempId(9)), vec![]))],
+            ),
+        );
+        expect_err(&switch_prog, "use of undefined temp %9");
+    }
+
+    #[test]
+    fn rejects_self_use_before_def() {
+        let prog = func(
+            0,
+            block(0, vec![ibin(0, Value::Temp(TempId(0)), Value::Const(1))]),
+        );
+        expect_err(&prog, "use of undefined temp %0");
+    }
+
+    #[test]
+    fn rejects_temp_defined_in_then_used_in_else() {
+        let if_region = Region {
+            id: RegionId(1),
+            kind: RegionKind::If {
+                cond: Value::Const(1),
+                then: vec![ibin(0, Value::Const(1), Value::Const(2))],
+                els: vec![ibin(1, Value::Temp(TempId(0)), Value::Const(1))],
+            },
+            span: span(),
+        };
+        let prog = func(0, block(0, vec![Item::Region(if_region)]));
+        expect_err(&prog, "temp %0 used outside the region that defines it");
+    }
+
+    #[test]
+    fn rejects_ret_none_in_nonvoid_function() {
+        let prog = func(0, block(0, vec![Item::Ret(None)]));
+        expect_err(&prog, "ret without a value in a non-void function");
+    }
+
+    #[test]
+    fn rejects_float_temp_in_int_ibin() {
+        let prog = custom(
+            vec![],
+            i32_ret(),
+            vec![Type::F64],
+            8,
+            block(
+                0,
+                vec![
+                    load_local(0, 0, Type::F64),
+                    ibin(1, Value::Temp(TempId(0)), Value::Const(1)),
+                    Item::Ret(Some(Value::Temp(TempId(1)))),
+                ],
+            ),
+        );
+        expect_err(&prog, "ibin operand: temp %0 does not match i32");
+    }
+
+    #[test]
+    fn rejects_icmp_void_ty() {
+        let prog = func(
+            0,
+            block(
+                0,
+                vec![
+                    inst(InstKind::ICmp {
+                        dst: TempId(0),
+                        pred: IPred::Eq,
+                        lhs: Value::Const(1),
+                        rhs: Value::Const(2),
+                        ty: Type::Void,
+                    }),
+                    Item::Ret(Some(Value::Temp(TempId(0)))),
+                ],
+            ),
+        );
+        expect_err(&prog, "invalid integer operand type void");
+    }
+
+    #[test]
+    fn rejects_store_fconst_to_i32_local() {
+        let prog = func(
+            1,
+            block(
+                0,
+                vec![inst(InstKind::StoreLocal {
+                    local: LocalId(0),
+                    val: Value::FConst(1.5),
+                    ty: Type::I32,
+                    volatile: false,
+                })],
+            ),
+        );
+        expect_err(&prog, "stored value: float constant passed for i32");
+    }
+
+    #[test]
+    #[ignore = "verifier gap: goto jumping over a def makes the later use non-dominating but is accepted; needs CFG dominance over the region tree, not sequential scopes (src/hir/verify.rs uses/scoped)"]
+    fn gap_goto_skips_def() {
+        let prog = func(
+            0,
+            block(
+                0,
+                vec![
+                    Item::Goto(LabelId(0)),
+                    ibin(0, Value::Const(1), Value::Const(2)),
+                    Item::Label(LabelId(0)),
+                    Item::Ret(Some(Value::Temp(TempId(0)))),
+                ],
+            ),
+        );
+        expect_err(&prog, "temp %0 used outside the region that defines it");
+    }
+
+    #[test]
+    fn rejects_load_ty_mismatches_local_ty() {
+        let prog = custom(
+            vec![],
+            i32_ret(),
+            vec![Type::I64],
+            8,
+            block(
+                0,
+                vec![
+                    load_local(0, 0, Type::I8),
+                    Item::Ret(Some(Value::Temp(TempId(0)))),
+                ],
+            ),
+        );
+        expect_err(&prog, "load of local $0 has type i8 but local has type i64");
     }
 }
