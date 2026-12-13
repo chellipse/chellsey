@@ -3,6 +3,7 @@ use std::{borrow::Cow, fmt, rc::Rc, str::FromStr as _};
 use strum_macros::{AsRefStr, EnumString};
 
 use crate::diagnostic::{Error, Span};
+use crate::types::{LangMode, Std};
 
 #[derive(Debug, Clone, PartialEq, EnumString, AsRefStr)]
 #[allow(non_camel_case_types)]
@@ -82,6 +83,23 @@ pub enum Kw {
     _Generic,
     _Imaginary,
     _Noreturn,
+}
+
+// The keyword `text` spells in `mode`. C23 made these spellings keywords
+// (N3220 6.4.1); before it they are ordinary identifiers, except that gcc's
+// GNU modes already reserve `typeof`. The `_Bool`-style spellings are
+// keywords in every mode.
+fn keyword(text: &str, mode: LangMode) -> Option<Kw> {
+    let c23_spelling = match text {
+        "alignas" | "alignof" | "bool" | "constexpr" | "false" | "nullptr" | "static_assert"
+        | "thread_local" | "true" | "typeof_unqual" => true,
+        "typeof" => !mode.gnu,
+        _ => false,
+    };
+    if c23_spelling && mode.std < Std::C23 {
+        return None;
+    }
+    Kw::from_str(text).ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -446,12 +464,12 @@ impl PPToken {
         self.punct() == Some(p)
     }
 
-    pub fn promote(&self) -> Result<Token, Error> {
+    pub fn promote(&self, mode: LangMode) -> Result<Token, Error> {
         let kind = match self.kind {
             PPKind::Header => return Err(self.err("unexpected header name token")),
-            PPKind::Ident => match Kw::from_str(&self.text) {
-                Ok(kw) => TokenKind::Kw(kw),
-                Err(_) => TokenKind::Ident { value: self.text.clone() },
+            PPKind::Ident => match keyword(&self.text, mode) {
+                Some(kw) => TokenKind::Kw(kw),
+                None => TokenKind::Ident { value: self.text.clone() },
             },
             PPKind::PPNumber => self.convert_pp_number()?,
             PPKind::CharConst => self.convert_char_const()?,

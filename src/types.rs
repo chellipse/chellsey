@@ -2,11 +2,13 @@
 //! lattice, and the operator vocabulary. Sema, HIR, the BB-form IR, and
 //! (later) the value graph share these definitions so no second stage
 //! re-declares them; everything *stage-shaped* stays in its stage's module.
+//! The frontend stages also share the language mode, which stops at sema.
 
 use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::ops::{Index, IndexMut};
+use std::str::FromStr;
 
 /// A dense index into an `IdTable` or `IdMap`. Each name space defines its own
 /// newtype so an id from one name space cannot index another's table.
@@ -597,9 +599,86 @@ impl fmt::Display for IPred {
     }
 }
 
+/// The `-std=` language mode. Per XC-5 (middle_end_design.org) it is an input
+/// to the lexer, the preprocessor, and sema only: every dialect delta resolves
+/// there, so nothing from HIR generation down can see which mode compiled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LangMode {
+    pub std: Std,
+    // `gnu*`: GNU extensions stay available in every mode (XC-6); this only
+    // changes keyword spelling and `__STRICT_ANSI__`
+    pub gnu: bool,
+}
+
+/// The ISO C revision a mode follows; C17 is C11 plus defect fixes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Std {
+    C11,
+    C17,
+    C23,
+}
+
+impl LangMode {
+    // N3220 6.10.10.2p1 and its C11/C17 counterparts
+    pub fn stdc_version(self) -> &'static str {
+        match self.std {
+            Std::C11 => "201112L",
+            Std::C17 => "201710L",
+            Std::C23 => "202311L",
+        }
+    }
+}
+
+// gcc 15's default mode.
+impl Default for LangMode {
+    fn default() -> Self {
+        Self { std: Std::C23, gnu: true }
+    }
+}
+
+// gcc's `-std=` spellings of the supported revisions, aliases included.
+impl FromStr for LangMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (std, gnu) = match s {
+            "c11" | "c1x" | "iso9899:2011" => (Std::C11, false),
+            "c17" | "c18" | "iso9899:2017" | "iso9899:2018" => (Std::C17, false),
+            "c23" | "c2x" | "iso9899:2024" => (Std::C23, false),
+            "gnu11" | "gnu1x" => (Std::C11, true),
+            "gnu17" | "gnu18" => (Std::C17, true),
+            "gnu23" | "gnu2x" => (Std::C23, true),
+            _ => {
+                return Err(format!(
+                    "unsupported language standard `{s}` (expected c11, c17, c23, gnu11, gnu17, or gnu23)"
+                ));
+            }
+        };
+        Ok(Self { std, gnu })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lang_mode_spellings() {
+        for (s, std, gnu) in [
+            ("c11", Std::C11, false),
+            ("iso9899:2011", Std::C11, false),
+            ("c18", Std::C17, false),
+            ("gnu18", Std::C17, true),
+            ("c2x", Std::C23, false),
+            ("gnu23", Std::C23, true),
+        ] {
+            assert_eq!(s.parse(), Ok(LangMode { std, gnu }), "{s}");
+        }
+        assert_eq!(LangMode::default(), "gnu23".parse().unwrap());
+        for bad in ["c99", "gnu89", "c++17", "C11", ""] {
+            assert!(bad.parse::<LangMode>().is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn id_table_assigns_dense_ids_and_iterates_in_order() {

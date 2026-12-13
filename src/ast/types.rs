@@ -576,8 +576,14 @@ pub struct Param {
 pub enum Derived {
     Ptr(Quals),
     Array(ArrayDim),
-    // a function declarator's parameter list `(params)`
-    Func { params: Vec<Param>, varargs: bool, span: Span },
+    // a function declarator's parameter list `(params)`; `empty_parens` marks
+    // `()`, which sema reads per language mode (no prototype before C23)
+    Func {
+        params: Vec<Param>,
+        varargs: bool,
+        empty_parens: bool,
+        span: Span,
+    },
 }
 
 /// One array suffix `[size]` of a declarator (6.7.6.2). The size is an
@@ -596,6 +602,7 @@ pub struct FuncHeader {
     pub name: String,
     pub params: Vec<Param>,
     pub varargs: bool,
+    pub empty_parens: bool,
     pub storage: Option<StorageClass>,
 }
 
@@ -821,10 +828,11 @@ impl fmt::Debug for Derived {
         match self {
             Derived::Ptr(q) => write!(f, "Ptr({q})"),
             Derived::Array(dim) => f.debug_tuple("Array").field(dim).finish(),
-            Derived::Func { params, varargs, .. } => f
+            Derived::Func { params, varargs, empty_parens, .. } => f
                 .debug_struct("Func")
                 .field("params", params)
                 .field("varargs", varargs)
+                .field("empty_parens", empty_parens)
                 .finish(),
         }
     }

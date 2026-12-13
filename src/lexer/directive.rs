@@ -1371,6 +1371,7 @@ impl<'a> Expander<'a> {
 #[cfg(test)]
 mod tests {
     use super::{super::tests::*, *};
+    use crate::types::LangMode;
 
     /// Parse a full `#define` line (everything after `#`).
     fn parse_def(src: &str) -> Result<Macros> {
@@ -1536,7 +1537,7 @@ mod tests {
             &DummyLoc,
         )
         .unwrap();
-        let promoted = super::super::promote_all(toks).unwrap();
+        let promoted = super::super::promote_all(toks, LangMode::default()).unwrap();
         assert_eq!(promoted.len(), 1);
         assert!(matches!(
             &promoted[0].kind,

@@ -20,6 +20,12 @@ error never counts), and gcc cross-checks the label:
   tbd:    valid GNU C we don't support yet — so plain gcc must accept it
 A `tbd:` case that starts compiling has graduated: move it to a positive test.
 
+A `// std: <mode>` line among a test's leading `//` comment lines (a whole
+file's, or one diagnostic case's) passes `-std=<mode>` to gcc and to our
+compiler alike; an `error:` case is then cross-checked with
+`gcc -std=<mode> -pedantic-errors`, a `tbd:` case with `gcc -std=<mode>`.
+Without one, both compilers run at their default (gnu23).
+
 Exit codes are distinct per failure stage so callers can tell what broke:
   0  OK (match)
   1  usage error
@@ -153,9 +159,21 @@ def exit_desc(code: int) -> str:
 
 
 CASE_HEADER = re.compile(r"// (error|tbd): (.+)")
+STD_HEADER = re.compile(r"// std: (\S+)[ \t]*$")
 # A UBSan report line, or an ASan (and kin) error banner.
 SANITIZER_REPORT = re.compile(r"^\S+:\d+:\d+: runtime error: |^==\d+==ERROR: \w+Sanitizer", re.M)
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def std_flags(text: str) -> list[str]:
+    """`-std=<mode>` from a `// std: <mode>` line among the leading `//`
+    comment lines of `text`, or [] to keep both compilers' defaults."""
+    for line in text.lstrip("\n").splitlines():
+        if not line.startswith("//"):
+            break
+        if m := STD_HEADER.match(line):
+            return [f"-std={m[1]}"]
+    return []
 
 
 def diagnostic_cases(text: str):
@@ -179,13 +197,16 @@ def check_diagnostics(src: Path, cases, our_cmd, refcc, refcc_flags) -> int:
         for i, (kind, want, program) in enumerate(cases, 1):
             case = Path(tmp) / f"case{i}.c"
             case.write_text(program)
-            first = next(ln for ln in program.splitlines()[1:] if ln.strip())
-            hdr(f"case {i} ({kind}: {want})")
+            first = next(
+                ln for ln in program.splitlines()[1:] if ln.strip() and not STD_HEADER.match(ln)
+            )
+            std = std_flags(program)
+            hdr(f"case {i} ({kind}: {want})" + (f" [{std[0]}]" if std else ""))
             print(f"  {first}")
             problems = []
 
             ours = run_bounded(
-                [*our_cmd, str(case), "-o", str(Path(tmp) / "case.o")],
+                [*our_cmd, *std, str(case), "-o", str(Path(tmp) / "case.o")],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             )
             # A rejection is exactly exit status 1 — what the driver returns
@@ -204,9 +225,13 @@ def check_diagnostics(src: Path, cases, our_cmd, refcc, refcc_flags) -> int:
                 problems.append(f"{CRATE_NAME}'s diagnostic lacks the expected text")
 
             # the label's cross-check: an `error:` is invalid ISO C, a `tbd:`
-            # valid GNU C (the dialect the differential suite runs). gcc too
-            # rejects with exactly 1; e.g. its ICEs exit 4.
-            flags = ["-std=c23", "-pedantic-errors"] if kind == "error" else []
+            # valid GNU C (the dialect the differential suite runs), each in
+            # the case's mode. gcc too rejects with exactly 1; e.g. its ICEs
+            # exit 4.
+            if kind == "error":
+                flags = [*(std or ["-std=c23"]), "-pedantic-errors"]
+            else:
+                flags = std
             ref = subprocess.run(
                 [refcc, *refcc_flags, *flags, "-fsyntax-only", str(case)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -252,8 +277,9 @@ def main() -> int:
     # building on demand with cargo.
     cc = os.environ.get("CC_BIN")
 
+    text = src.read_text()
     try:
-        cases = diagnostic_cases(src.read_text())
+        cases = diagnostic_cases(text)
     except ValueError as e:
         print(f"{src}: {e}", file=sys.stderr)
         return 1
@@ -268,23 +294,24 @@ def main() -> int:
         # Our compiler drops the object here (via -o) in a fresh temp dir, so a
         # run can never accidentally link a stale `.o` left by a prior compile.
         obj = Path(tmp) / "ours.o"
+        std = std_flags(text)
 
         # fmt: off
         stage(2, "reference compile", [
-            refcc, *refcc_flags, "-fuse-ld=mold", "-O0", "-g", str(src), "-o", str(ref_bin),
+            refcc, *refcc_flags, *std, "-fuse-ld=mold", "-O0", "-g", str(src), "-o", str(ref_bin),
         ])
         # The UB screen: a test is only a reference if its behavior is
         # defined, so the sanitizers must find nothing, and the reference
         # must behave identically when gcc may exploit UB (-O2). Not a proof
         # — e.g. arithmetic past an object can slip through — but automatic.
         stage(2, "reference UB screen compile", [
-            refcc, *refcc_flags, "-fuse-ld=mold", "-O2", "-g",
+            refcc, *refcc_flags, *std, "-fuse-ld=mold", "-O2", "-g",
             "-fsanitize=undefined,address", "-fno-sanitize-recover=all",
             str(src), "-o", str(screen_bin),
         ])
         our_compile = (
-            [cc, str(src), "-o", str(obj)] if cc
-            else ["cargo", "run", "--quiet", "--", str(src), "-o", str(obj)]
+            [cc, *std, str(src), "-o", str(obj)] if cc
+            else ["cargo", "run", "--quiet", "--", *std, str(src), "-o", str(obj)]
         )
         stage(3, f"{CRATE_NAME} compile", our_compile)
         # The temp dir is empty, so a compiler that exits 0 without writing the

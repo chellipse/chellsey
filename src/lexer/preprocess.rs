@@ -15,14 +15,15 @@ use anyhow::{Result, anyhow};
 
 use super::{HideSet, LogicalSource, PPKind, PPToken, Punct, TokenizedSource, directive};
 use crate::diagnostic::{SourceId, SourceManager, Span};
+use crate::types::{LangMode, Std};
 
 const MAX_INCLUDE_DEPTH: usize = 200;
 const MAX_IF_EXPR_DEPTH: usize = 256;
 
 // N3220 6.10.10.2. This compiler supplies a freestanding environment.
+// `__STDC_VERSION__` follows the language mode (`Preprocessor::new`).
 const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
     ("__STDC__", "1"),
-    ("__STDC_VERSION__", "202311L"),
     ("__STDC_HOSTED__", "0"),
     ("__STDC_EMBED_NOT_FOUND__", "0"),
     ("__STDC_EMBED_FOUND__", "1"),
@@ -175,7 +176,7 @@ enum Directive<'t> {
 }
 
 impl<'t> Directive<'t> {
-    fn parse(tokens: &'t [PPToken], eol_phys: usize) -> Self {
+    fn parse(tokens: &'t [PPToken], eol_phys: usize, mode: LangMode) -> Self {
         let Some((name, rest)) = tokens.split_first() else {
             return Self::Null;
         };
@@ -183,6 +184,9 @@ impl<'t> Directive<'t> {
             return Self::Unknown(name);
         }
         match name.text.as_str() {
+            // C23 directives that gcc's GNU modes also accept earlier; in
+            // strict C11/C17 they are unknown, so a skipped group ignores them
+            "elifdef" | "elifndef" if mode.std < Std::C23 && !mode.gnu => Self::Unknown(name),
             "if" => Self::Conditional { kind: Conditional::If(Condition::Expression), name, rest },
             "ifdef" => Self::Conditional { kind: Conditional::If(Condition::Defined), name, rest },
             "ifndef" => {
@@ -361,6 +365,7 @@ impl directive::ExpansionLoc for PresumedLocation<'_> {
 
 pub struct Preprocessor<'a> {
     sm: &'a SourceManager,
+    mode: LangMode,
     // N3220 6.10.3: included definitions remain visible in the includer.
     macros: directive::Macros,
     loaded: HashMap<PathBuf, SourceId>,
@@ -370,9 +375,10 @@ pub struct Preprocessor<'a> {
 }
 
 impl<'a> Preprocessor<'a> {
-    pub fn new(sm: &'a SourceManager) -> Self {
+    pub fn new(sm: &'a SourceManager, mode: LangMode) -> Self {
         let mut macros = directive::Macros::default();
-        for &(name, value) in PREDEFINED_NUMBERS {
+        let version = ("__STDC_VERSION__", mode.stdc_version());
+        for (name, value) in PREDEFINED_NUMBERS.iter().copied().chain([version]) {
             macros.insert(
                 name.to_owned(),
                 directive::MacroDef::predefined_token(PPKind::PPNumber, value.to_owned()),
@@ -399,12 +405,26 @@ impl<'a> Preprocessor<'a> {
             "__FILE__".to_owned(),
             directive::MacroDef::predefined_file(),
         );
-        Self { sm, macros, loaded: HashMap::new(), once_files: HashSet::new() }
+        Self {
+            sm,
+            mode,
+            macros,
+            loaded: HashMap::new(),
+            once_files: HashSet::new(),
+        }
     }
 
     /// Preprocess `path` and everything it includes into one pp-token stream.
     /// The span is the root file's end, for diagnostics at end of input.
     pub fn process(mut self, path: impl AsRef<Path>) -> Result<(Vec<PPToken>, Span)> {
+        // gcc's ISO (`c*`) modes define `__STRICT_ANSI__` as an ordinary
+        // macro, one a program may `#undef` or redefine
+        if !self.mode.gnu {
+            let builtin = self
+                .sm
+                .add_source("#define __STRICT_ANSI__ 1\n", PathBuf::from("<built-in>"));
+            self.run_file(builtin, 0, &mut Vec::new())?;
+        }
         let path = fs::canonicalize(path)?;
         let src = self.load_file(&path)?;
         let eof = self.sm.eof_span(src);
@@ -434,7 +454,8 @@ impl<'a> Preprocessor<'a> {
     /// under per-file conditional state and expanding live text lines into
     /// `out`.
     fn run_file(&mut self, src: SourceId, depth: usize, out: &mut Vec<PPToken>) -> Result<()> {
-        let tokenized = LogicalSource::from_physical(src, self.sm.chars(src)).tokenize()?;
+        let tokenized =
+            LogicalSource::from_physical(src, self.sm.chars(src)).tokenize(self.mode)?;
         let mut presumed = PresumedLocation::for_source(self.sm, src);
         let mut conds = CondStack::new();
         let mut lines = LineCursor::new(&tokenized);
@@ -442,7 +463,7 @@ impl<'a> Preprocessor<'a> {
         while let Some(line) = lines.next() {
             match line {
                 Line::Directive { tokens, eol_phys } => {
-                    let dir = Directive::parse(tokens, eol_phys);
+                    let dir = Directive::parse(tokens, eol_phys, self.mode);
                     // gcc honours `#pragma once` even in a skipped group.
                     if let Directive::Pragma { rest, .. } = &dir
                         && rest
@@ -457,9 +478,12 @@ impl<'a> Preprocessor<'a> {
                     match dir {
                         Directive::Null => {}
                         Directive::Unknown(name) => {
-                            return Err(name
-                                .err("unknown or malformed preprocessing directive")
-                                .into());
+                            let msg = if matches!(name.text.as_str(), "elifdef" | "elifndef") {
+                                format!("`#{}` is a C23 directive (or GNU extension)", name.text)
+                            } else {
+                                "unknown or malformed preprocessing directive".to_owned()
+                            };
+                            return Err(name.err(msg).into());
                         }
                         Directive::Conditional { kind, name, rest } => {
                             conds.step(kind, name, rest, |c| {
@@ -1538,9 +1562,10 @@ impl<'t, 'p> Eval<'t, 'p> {
             }
             PPKind::CharConst => Ok(PPInt::Signed(t.convert_char_const_value()? as i64)),
             PPKind::Ident => match t.text.as_str() {
-                // 6.10.1p6: boolean literals; p13: every identifier that
-                // survives expansion evaluates as 0
-                "true" => Ok(PPInt::Signed(1)),
+                // 6.10.1p6: boolean literals (C23; before it `true` is an
+                // ordinary identifier); p13: every identifier that survives
+                // expansion evaluates as 0
+                "true" => Ok(PPInt::Signed((self.pp.mode.std >= Std::C23) as i64)),
                 "false" => Ok(PPInt::Signed(0)),
                 "defined" => Err(t
                     .err(if t.hs.is_empty() {
@@ -1570,7 +1595,7 @@ mod tests {
         let sm = SourceManager::new();
         let src = sm.add_source(s, std::path::PathBuf::from("test.c"));
         let mut out = Vec::new();
-        Preprocessor::new(&sm).run_file(src, 0, &mut out)?;
+        Preprocessor::new(&sm, LangMode::default()).run_file(src, 0, &mut out)?;
         Ok(out)
     }
 
@@ -1930,9 +1955,10 @@ __LINE__
         assert_eq!(toks[3].kind, PPKind::StrLit);
 
         // Verify `__FILE__` promotes and participates in phase-6 concatenation.
-        let promoted = super::super::promote_all(preprocess_str(
-            "#line 1 \"dir\\\\file.c\"\n__FILE__ \":1\"\n",
-        ))
+        let promoted = super::super::promote_all(
+            preprocess_str("#line 1 \"dir\\\\file.c\"\n__FILE__ \":1\"\n"),
+            LangMode::default(),
+        )
         .unwrap();
         assert_eq!(promoted.len(), 1);
         assert!(matches!(
@@ -1974,7 +2000,9 @@ __LINE__
             .unwrap();
 
             let sm = SourceManager::new();
-            let (toks, _) = Preprocessor::new(&sm).process(&outer).unwrap();
+            let (toks, _) = Preprocessor::new(&sm, LangMode::default())
+                .process(&outer)
+                .unwrap();
             let inner_lit = quote_file_name(&fs::canonicalize(&inner).unwrap());
             assert_eq!(
                 texts(&toks),
@@ -2002,7 +2030,7 @@ __LINE__
             PathBuf::from("real.c"),
         );
         let mut out = Vec::new();
-        let err = Preprocessor::new(&sm)
+        let err = Preprocessor::new(&sm, LangMode::default())
             .run_file(src, 0, &mut out)
             .unwrap_err();
         let diag = err.downcast_ref::<crate::diagnostic::Error>().unwrap();
@@ -2068,7 +2096,9 @@ X
             fs::write(&main, "#include \"unbalanced.h\"\n#endif\n").unwrap();
 
             let sm = SourceManager::new();
-            let err = Preprocessor::new(&sm).process(&main).unwrap_err();
+            let err = Preprocessor::new(&sm, LangMode::default())
+                .process(&main)
+                .unwrap_err();
             assert!(
                 err.to_string()
                     .contains("unterminated conditional directive")
@@ -2121,9 +2151,11 @@ X
         assert!(hour < 24 && min < 60 && sec < 60);
 
         // Verify both promote to valid StrLit tokens.
-        let promoted = super::super::promote_all(vec![toks[0].clone()]).unwrap();
+        let promoted =
+            super::super::promote_all(vec![toks[0].clone()], LangMode::default()).unwrap();
         assert!(matches!(&promoted[0].kind, TokenKind::StrLit { value, .. } if value.len() == 11));
-        let promoted = super::super::promote_all(vec![toks[1].clone()]).unwrap();
+        let promoted =
+            super::super::promote_all(vec![toks[1].clone()], LangMode::default()).unwrap();
         assert!(matches!(&promoted[0].kind, TokenKind::StrLit { value, .. } if value.len() == 8));
 
         for bad in [
@@ -2242,7 +2274,9 @@ attr0
             );
             fs::write(&main, src).unwrap();
             let sm = SourceManager::new();
-            let (toks, _) = Preprocessor::new(&sm).process(&main).unwrap();
+            let (toks, _) = Preprocessor::new(&sm, LangMode::default())
+                .process(&main)
+                .unwrap();
             assert_eq!(
                 texts(&toks),
                 [
@@ -2259,12 +2293,18 @@ attr0
             let bad_utf8 = dir.join("bad.c");
             fs::write(&bad_utf8, b"int main(void) { return 0; } \xff\xfe\n").unwrap();
             let sm = SourceManager::new();
-            assert!(Preprocessor::new(&sm).process(&bad_utf8).is_err());
+            assert!(
+                Preprocessor::new(&sm, LangMode::default())
+                    .process(&bad_utf8)
+                    .is_err()
+            );
 
             // Self-including file hits include depth bound cleanly.
             let self_inc = dir.join("self.c");
             fs::write(&self_inc, "#include \"self.c\"\n").unwrap();
-            let err = Preprocessor::new(&sm).process(&self_inc).unwrap_err();
+            let err = Preprocessor::new(&sm, LangMode::default())
+                .process(&self_inc)
+                .unwrap_err();
             assert!(err.to_string().contains("include nesting exceeds"), "{err}");
 
             // Empty file and 2MB `#embed` file.
@@ -2274,18 +2314,24 @@ attr0
             fs::write(&big_bin, vec![b'A'; 2 * 1024 * 1024]).unwrap();
             let emb_empty = dir.join("emb_empty.c");
             fs::write(&emb_empty, "#embed \"empty.bin\" if_empty(42)\n").unwrap();
-            let (toks, _) = Preprocessor::new(&sm).process(&emb_empty).unwrap();
+            let (toks, _) = Preprocessor::new(&sm, LangMode::default())
+                .process(&emb_empty)
+                .unwrap();
             assert_eq!(texts(&toks), ["42"]);
 
             let emb_big = dir.join("emb_big.c");
             fs::write(&emb_big, "#embed \"big.bin\"\n").unwrap();
-            let (toks, _) = Preprocessor::new(&sm).process(&emb_big).unwrap();
+            let (toks, _) = Preprocessor::new(&sm, LangMode::default())
+                .process(&emb_big)
+                .unwrap();
             assert_eq!(toks.len(), 2 * 2 * 1024 * 1024 - 1);
 
             // Lone CR directives and no final newline.
             let cr = dir.join("cr.c");
             fs::write(&cr, "#define X 7\rX").unwrap();
-            let (toks, _) = Preprocessor::new(&sm).process(&cr).unwrap();
+            let (toks, _) = Preprocessor::new(&sm, LangMode::default())
+                .process(&cr)
+                .unwrap();
             assert_eq!(texts(&toks), ["7"]);
         });
 

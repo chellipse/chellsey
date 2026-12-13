@@ -144,7 +144,7 @@ impl Parser {
             if !matches!(derived.first(), Some(Derived::Func { .. })) {
                 return Err(self.error("expected ';'"));
             }
-            let Derived::Func { params, varargs, .. } = derived.remove(0) else {
+            let Derived::Func { params, varargs, empty_parens, .. } = derived.remove(0) else {
                 unreachable!("just matched");
             };
             let header = FuncHeader {
@@ -152,6 +152,7 @@ impl Parser {
                 name,
                 params,
                 varargs,
+                empty_parens,
                 storage,
             };
             let body = self.parse_comp_stmt()?;
@@ -385,7 +386,14 @@ impl Parser {
                 derived.push(Derived::Array(ArrayDim { size, span: self.spanned(lo) }));
             } else if self.at(TokenKind::Punct(Punct::LParen)) {
                 let (params, varargs) = self.parse_params()?;
-                derived.push(Derived::Func { params, varargs, span: self.spanned(lo) });
+                // `( )`: nothing between the parentheses
+                let empty_parens = self.cursor - lo == 2;
+                derived.push(Derived::Func {
+                    params,
+                    varargs,
+                    empty_parens,
+                    span: self.spanned(lo),
+                });
             } else {
                 break;
             }
@@ -456,9 +464,34 @@ impl Parser {
     fn parse_params(&mut self) -> Result<(Vec<Param>, bool)> {
         self.consume_expect(TokenKind::Punct(Punct::LParen))?;
 
-        // `()` — an unprototyped declarator; treated as no parameters here.
+        // `()` — no parameters; whether it is a prototype is sema's call.
         if self.eat(TokenKind::Punct(Punct::RParen)) {
             return Ok((Vec::new(), false));
+        }
+        // An identifier list (C17 6.7.6.3p3), since no typedef names exist to
+        // start a parameter declaration instead: an old-style definition's
+        // head (gcc accepts it in every mode), never valid in a declaration.
+        if matches!(self.peek()?.kind, TokenKind::Ident { .. })
+            && matches!(
+                self.peek2().map(|t| &t.kind),
+                Some(TokenKind::Punct(Punct::Comma | Punct::RParen))
+            )
+        {
+            let lo = self.cursor;
+            while !self.eat(TokenKind::Punct(Punct::RParen)) {
+                self.consume(1);
+                self.peek()?;
+            }
+            let definition = self.at(TokenKind::Punct(Punct::LBrace))
+                || self.peek().is_ok_and(|t| is_type_start(&t.kind));
+            return Err(self.spanned(lo).into_error(anyhow!(
+                "{}",
+                if definition {
+                    "old-style (K&R) function definitions are not yet supported (TBD)"
+                } else {
+                    "parameter names without types in a function declaration"
+                }
+            )));
         }
         // `(void)` — an explicit empty parameter list.
         if self.at(TokenKind::Kw(Kw::void))
@@ -1100,6 +1133,8 @@ fn is_type_kw(kw: &Kw) -> bool {
             | Kw::_enum
             | Kw::_BitInt
             | Kw::_Complex
+            | Kw::_typeof
+            | Kw::typeof_unqual
             | Kw::auto
             | Kw::register
             | Kw::_static
@@ -1128,7 +1163,7 @@ fn is_type_start(kind: &TokenKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{diagnostic::SourceManager, lexer::Lexer, sema::Sema};
+    use crate::{diagnostic::SourceManager, lexer::Lexer, sema::Sema, types::LangMode};
 
     fn parse(source: &str) -> Result<TranslationUnit> {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1140,7 +1175,9 @@ mod tests {
         ));
         std::fs::write(&path, source).unwrap();
         let sources = SourceManager::new();
-        let tokens = Lexer::new(&sources).lex(&path).unwrap();
+        let tokens = Lexer::new(&sources, LangMode::default())
+            .lex(&path)
+            .unwrap();
         std::fs::remove_file(path).unwrap();
         Parser::new(tokens).parse()
     }
@@ -1176,7 +1213,7 @@ mod tests {
             ("int f(void), x;", "x"),
         ] {
             let unit = parse(source).unwrap();
-            let error = Sema::new().analyze(unit).unwrap_err();
+            let error = Sema::new(LangMode::default()).analyze(unit).unwrap_err();
             let start = source.rfind(declarator).unwrap();
             assert_eq!(
                 (error.span.start, error.span.end),

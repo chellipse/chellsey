@@ -13,6 +13,7 @@ pub mod sema;
 pub mod types;
 
 use diagnostic::SourceManager;
+use types::LangMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum DumpStage {
@@ -32,10 +33,18 @@ struct Cli {
     // Comma-separated compiler stages to print to stdout.
     #[arg(long = "dump", value_delimiter = ',')]
     dump: Vec<DumpStage>,
+    // Language mode, spelled as gcc's `-std=` (gcc 15's default).
+    #[arg(long = "std", value_name = "MODE", default_value = "gnu23")]
+    std: LangMode,
 }
 
 fn main() {
-    let cli = Cli::parse();
+    // gcc spells it `-std=c11`, a single-dash long option clap cannot declare.
+    let args = std::env::args_os().map(|arg| match arg.to_str() {
+        Some(s) if s.starts_with("-std=") => format!("-{s}").into(),
+        _ => arg,
+    });
+    let cli = Cli::parse_from(args);
     if cli.output.is_some() && cli.input.len() > 1 {
         eprintln!("error: -o cannot be given with multiple input files");
         std::process::exit(1);
@@ -47,7 +56,7 @@ fn main() {
             .output
             .clone()
             .unwrap_or_else(|| path.with_extension("o"));
-        if let Err(e) = compile(&sources, path, &out, &cli.dump) {
+        if let Err(e) = compile(&sources, path, &out, cli.std, &cli.dump) {
             // A span-carrying error resolves against the source store;
             // anything else (e.g. a failed file open) has no source location.
             match e.downcast_ref::<diagnostic::Error>() {
@@ -66,11 +75,14 @@ fn compile(
     sources: &SourceManager,
     path: &Path,
     out: &Path,
+    mode: LangMode,
     dumps: &[DumpStage],
 ) -> anyhow::Result<()> {
     let dump = |stage: DumpStage| dumps.contains(&stage);
 
-    let tokens = lexer::Lexer::new(sources).lex(path)?;
+    // The mode feeds the lexer and sema only (XC-5): the parser sees its
+    // keyword set through the tokens, and the checked program carries none.
+    let tokens = lexer::Lexer::new(sources, mode).lex(path)?;
     if dump(DumpStage::Tokens) {
         println!("Tokens:\n{tokens:?}\n");
     }
@@ -82,7 +94,7 @@ fn compile(
 
     // Sema consumes the syntactic AST and returns a checked program; HIR
     // generation accepts nothing else.
-    let checked = sema::Sema::new().analyze(ast)?;
+    let checked = sema::Sema::new(mode).analyze(ast)?;
 
     // The frontend's terminal form: fully desugared and explicit (hir_design.org).
     let hir = hir::build(&checked);

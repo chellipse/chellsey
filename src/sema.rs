@@ -12,7 +12,9 @@ use crate::checked::{
     Place, Program, ProgramInfo, PtrStepDir, ScalarCType, ScalarTy, UpdateYield, ValExpr, VoidExpr,
 };
 use crate::diagnostic::{Error, Span};
-use crate::types::{DeclId, FuncId, IBinOp, IPred, Id, LabelId, LoopId, ObjId, SwitchId};
+use crate::types::{
+    DeclId, FuncId, IBinOp, IPred, Id, LabelId, LangMode, LoopId, ObjId, Std, SwitchId,
+};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -35,9 +37,15 @@ struct QFuncTy {
     ret: Option<CType>,
     params: Vec<CType>,
     varargs: bool,
+    // false for `()` before C23 (no parameters, no `varargs`): calls may not
+    // pass arguments until default argument promotions exist (TBD)
+    prototyped: bool,
 }
 
 impl QFuncTy {
+    // Pairings of `()` with a non-empty parameter list are diagnosed before
+    // this is reached (`unprototyped_tbd`); what remains composes as `(void)`
+    // and keeps the prototype, if either side has one (C17 6.2.7p3).
     fn composite(&self, other: &Self) -> Option<Self> {
         if self.varargs != other.varargs || self.params.len() != other.params.len() {
             return None;
@@ -53,7 +61,29 @@ impl QFuncTy {
             .zip(&other.params)
             .map(|(a, b)| a.composite(b))
             .collect::<Option<Vec<_>>>()?;
-        Some(Self { ret, params, varargs: self.varargs })
+        Some(Self {
+            ret,
+            params,
+            varargs: self.varargs,
+            prototyped: self.prototyped || other.prototyped,
+        })
+    }
+
+    // C17 6.7.6.3p15: a `()` that is not a definition is compatible with a
+    // non-variadic parameter list whose types the default argument promotions
+    // leave unchanged; composing the two is TBD. A `()` definition must agree
+    // in parameter count, so it falls through to `composite`'s mismatch.
+    fn unprototyped_tbd(&self, self_defined: bool, other: &Self) -> bool {
+        !self.prototyped
+            && !self_defined
+            && other.prototyped
+            && !other.varargs
+            && !other.params.is_empty()
+            && other.params.iter().all(|p| match p {
+                CType::Int(i) => i.promote() == *i,
+                CType::Float => false,
+                _ => true,
+            })
     }
 }
 
@@ -516,6 +546,9 @@ struct ProtoParam {
 
 #[derive(Default)]
 pub struct Sema {
+    // The last stage that sees the language mode (XC-5): every dialect
+    // delta resolves here, never in the checked program.
+    mode: LangMode,
     info: ProgramInfo,
     unevaluated: bool,
     scopes: OrdinaryScopes,
@@ -545,8 +578,8 @@ pub struct Sema {
 }
 
 impl Sema {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(mode: LangMode) -> Self {
+        Self { mode, ..Self::default() }
     }
 
     // N3220 6.2.7p4: each body sees the composite of declarations visible
@@ -682,7 +715,13 @@ impl Sema {
         let (param_tys, proto_params) = self.resolve_func_params(header.params)?;
         check_function_pointer(&ret, span)?;
         let ret_scalar = resolve_return_type(ret, span)?;
-        let ty = QFuncTy { ret: ret_scalar, params: param_tys, varargs: header.varargs };
+        let ty = QFuncTy {
+            ret: ret_scalar,
+            params: param_tys,
+            varargs: header.varargs,
+            // C23 reads `()` as `(void)` (N3220 6.7.7.4p13)
+            prototyped: !header.empty_parens || self.mode.std >= Std::C23,
+        };
 
         let name = header.name;
         // 5.1.2.3.2 constrains the definition; gcc accepts a mismatched
@@ -710,6 +749,13 @@ impl Sema {
             }
             Some(func_id) => {
                 let prev = self.qual_funcs[&func_id].clone();
+                // an unprototyped entity that is defined was defined with `()`
+                let prev_defined = self.info.funcs()[func_id].defined();
+                if prev.unprototyped_tbd(prev_defined, &ty) || ty.unprototyped_tbd(defined, &prev) {
+                    return Err(span.clone().into_error(anyhow!(
+                        "redeclaring `{name}` between `()` and a parameter list is not yet supported (TBD)"
+                    )));
+                }
                 let Some(entity_comp) = prev.composite(&ty) else {
                     return Err(span
                         .clone()
@@ -770,7 +816,9 @@ impl Sema {
             ty = match d {
                 Derived::Ptr(quals) => CType::qualified(quals, CType::Ptr(Box::new(ty))),
                 Derived::Array(dim) => self.array_of(ty, dim)?,
-                Derived::Func { params, varargs, span } => {
+                // A nested `()` needs no prototype flag yet: every such type
+                // is a function pointer (TBD) or misused (`sizeof`, return).
+                Derived::Func { params, varargs, span, .. } => {
                     if matches!(ty.unqual_top(), CType::Array(..) | CType::Func(_)) {
                         return Err(
                             span.into_error(anyhow!("function returning an array or function"))
@@ -1629,6 +1677,11 @@ impl Sema {
 
     fn check_call(&mut self, name: &str, args: Vec<Expr>, span: Span) -> Result<CheckedOptVal> {
         let (func_id, param_tys, varargs, ret) = match self.scopes.lookup(name) {
+            Some(ScopeEntry::Func { ty, .. }) if !ty.prototyped && !args.is_empty() => {
+                return Err(span.into_error(anyhow!(
+                    "passing arguments to `{name}`, declared without a prototype, is not yet supported (TBD)"
+                )));
+            }
             Some(ScopeEntry::Func { id, ty }) => {
                 (*id, ty.params.clone(), ty.varargs, ty.ret.clone())
             }
@@ -2134,7 +2187,7 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
             item.name
         )));
     }
-    let Derived::Func { params, varargs, .. } = item.ty.derived.remove(0) else {
+    let Derived::Func { params, varargs, empty_parens, .. } = item.ty.derived.remove(0) else {
         unreachable!("just matched");
     };
     Ok(ExtItem::Func(
@@ -2143,6 +2196,7 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
             name: item.name,
             params,
             varargs,
+            empty_parens,
             storage: item.storage,
         },
         item.span,
@@ -2529,10 +2583,12 @@ mod tests {
         ));
         std::fs::write(&path, source).unwrap();
         let sources = SourceManager::new();
-        let tokens = Lexer::new(&sources).lex(&path).unwrap();
+        let tokens = Lexer::new(&sources, LangMode::default())
+            .lex(&path)
+            .unwrap();
         std::fs::remove_file(path).unwrap();
         let unit = Parser::new(tokens).parse().unwrap();
-        Sema::new().analyze(unit)
+        Sema::new(LangMode::default()).analyze(unit)
     }
 
     #[test]

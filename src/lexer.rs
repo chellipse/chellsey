@@ -12,6 +12,7 @@ mod token;
 pub use token::*;
 
 use crate::diagnostic::{SourceId, SourceManager, Span};
+use crate::types::{LangMode, Std};
 
 // 6.4.2
 
@@ -50,31 +51,32 @@ pub struct TokenStream {
 
 pub struct Lexer<'a> {
     sm: &'a SourceManager,
+    mode: LangMode,
 }
 
 impl<'a> Lexer<'a> {
-    pub fn new(sm: &'a SourceManager) -> Self {
-        Self { sm }
+    pub fn new(sm: &'a SourceManager, mode: LangMode) -> Self {
+        Self { sm, mode }
     }
 
     pub fn lex(self, path: impl AsRef<Path>) -> Result<TokenStream> {
         // translation phases 1–4 live in the `Preprocessor`
-        let (tokens, eof) = preprocess::Preprocessor::new(self.sm).process(path)?;
+        let (tokens, eof) = preprocess::Preprocessor::new(self.sm, self.mode).process(path)?;
 
-        Ok(TokenStream { tokens: promote_all(tokens)?, eof })
+        Ok(TokenStream { tokens: promote_all(tokens, self.mode)?, eof })
     }
 }
 
 /// Phases 5–7: promote each preprocessing token into a real token, and
 /// (phase 6) concatenate adjacent string literals into one token whose span
 /// covers the whole run.
-fn promote_all(tokens: Vec<PPToken>) -> Result<Vec<Token>> {
+fn promote_all(tokens: Vec<PPToken>, mode: LangMode) -> Result<Vec<Token>> {
     let mut result: Vec<Token> = Vec::with_capacity(tokens.len());
 
     for pp in tokens {
         // `promote` yields a span-carrying `diagnostic::Error`; `?` folds it
         // into `anyhow`, and `main` resolves it against `SOURCES`.
-        let token = pp.promote()?;
+        let token = pp.promote(mode)?;
 
         if let TokenKind::StrLit { value, .. } = &token.kind
             && let Some(Token { kind: TokenKind::StrLit { value: prev, .. }, span }) =
@@ -301,7 +303,7 @@ impl LogicalSource {
 
     /// Translation phase 3 (N3220 5.1.1.2p3): replace comments with single
     /// spaces and decompose the logical source into preprocessing tokens.
-    pub(crate) fn tokenize(&self) -> Result<TokenizedSource> {
+    pub(crate) fn tokenize(&self, lang: LangMode) -> Result<TokenizedSource> {
         let mut i = 0;
         let mut tokens: Vec<PPToken> = Vec::new();
         let mut lines: Vec<LineRange> = Vec::new();
@@ -346,10 +348,19 @@ impl LogicalSource {
                     } else {
                         dfa::scan_character_constant(slice)
                     };
+                    // the `'` that ended a pp-number before C23 (see below)
+                    let separator = lang.std < Std::C23
+                        && !ws
+                        && tokens.last().is_some_and(|t| t.kind == PPKind::PPNumber);
                     let unterminated = |len: usize| {
                         self.span(i, len.max(1)).into_error(anyhow!(
-                            "unterminated {} literal: missing terminating {quote} character",
-                            if quote == '"' { "string" } else { "character" }
+                            "unterminated {} literal: missing terminating {quote} character{}",
+                            if quote == '"' { "string" } else { "character" },
+                            if separator {
+                                " (digit separators require C23)"
+                            } else {
+                                ""
+                            }
                         ))
                     };
                     match scan {
@@ -394,7 +405,23 @@ impl LogicalSource {
                 LexMode::Normal
             };
 
-            if let Some((len, kind)) = lex_pp_token_with(slice, mode, i, Some(&mut lit_skip)) {
+            if let Some((mut len, mut kind)) =
+                lex_pp_token_with(slice, mode, i, Some(&mut lit_skip))
+            {
+                // Before C23 (C17 6.4.8, 6.4.4.4) a pp-number has no digit
+                // separators, so it ends at a `'`, and `u8'x'` is the
+                // identifier `u8` followed by a character constant.
+                if lang.std < Std::C23 {
+                    match kind {
+                        PPKind::PPNumber => {
+                            len = slice[..len].iter().position(|&c| c == '\'').unwrap_or(len);
+                        }
+                        PPKind::CharConst if slice.starts_with(&['u', '8']) => {
+                            (len, kind) = (2, PPKind::Ident);
+                        }
+                        _ => {}
+                    }
+                }
                 let span = self.span(i, len);
                 let (text, spelling) = if kind == PPKind::Ident {
                     let text = dfa::normalize_ident(&slice[..len]);
@@ -453,7 +480,7 @@ mod tests {
         let sm = SourceManager::new();
         let src = sm.add_source(s, PathBuf::from("<test>"));
         LogicalSource::from_physical(src, sm.chars(src))
-            .tokenize()
+            .tokenize(LangMode::default())
             .unwrap()
             .into_tokens()
     }
@@ -553,8 +580,54 @@ mod tests {
         assert_eq!(result, expected, "{result:?} != {expected:?}");
     }
 
+    #[test]
+    fn pre_c23_lexing() {
+        let c11 = LangMode { std: Std::C11, gnu: false };
+        let gnu11 = LangMode { std: Std::C11, gnu: true };
+        let lex = |s: &str, mode| {
+            let sm = SourceManager::new();
+            let src = sm.add_source(s, PathBuf::from("<test>"));
+            let toks = LogicalSource::from_physical(src, sm.chars(src)).tokenize(mode)?;
+            promote_all(toks.into_tokens(), mode)
+        };
+        // no digit separators or `u8` character constants: `1'0'` is `1` and
+        // `'0'`, `u8'a'` is `u8` and `'a'`
+        let toks = lex("1'0' u8'a' bool _Bool typeof", c11).unwrap();
+        let kinds = kinds(&toks);
+        assert!(matches!(
+            kinds[..2],
+            [
+                TokenKind::IntConst { value: 1, .. },
+                TokenKind::CharConst { value: 48, .. }
+            ]
+        ));
+        assert!(matches!(
+            kinds[2..4],
+            [
+                TokenKind::Ident { .. },
+                TokenKind::CharConst { value: 97, .. }
+            ]
+        ));
+        assert!(matches!(
+            kinds[4..],
+            [
+                TokenKind::Ident { .. },
+                TokenKind::Kw(Kw::bool),
+                TokenKind::Ident { .. }
+            ]
+        ));
+        assert!(matches!(
+            lex("typeof", gnu11).unwrap()[0].kind,
+            TokenKind::Kw(Kw::_typeof)
+        ));
+        let err = lex("1'000", c11).unwrap_err().to_string();
+        assert!(err.contains("digit separators require C23"), "{err}");
+        // C23 reads `1'0` as one pp-number, leaving an unterminated `'`
+        assert!(lex("1'0'", LangMode::default()).is_err());
+    }
+
     fn lex_str(s: &str) -> Vec<Token> {
-        promote_all(tokenize(s)).unwrap()
+        promote_all(tokenize(s), LangMode::default()).unwrap()
     }
 
     fn kinds(tokens: &[Token]) -> Vec<&TokenKind> {
@@ -631,7 +704,10 @@ mod tests {
             // wb in every valid order/case: still rejected (TBD), not junk
             for wb in ["wb", "WB"] {
                 for s in [format!("1{u}{wb}"), format!("1{wb}{u}")] {
-                    assert!(tokenize(&s)[0].promote().is_err(), "`{s}` is TBD");
+                    assert!(
+                        tokenize(&s)[0].promote(LangMode::default()).is_err(),
+                        "`{s}` is TBD"
+                    );
                 }
             }
         }
@@ -665,7 +741,10 @@ mod tests {
         ] {
             let pp = tokenize(src);
             assert_eq!(pp.len(), 1, "{src} should be one pp-token");
-            assert!(pp[0].promote().is_err(), "`{src}` should be rejected");
+            assert!(
+                pp[0].promote(LangMode::default()).is_err(),
+                "`{src}` should be rejected"
+            );
         }
     }
 
@@ -696,7 +775,7 @@ mod tests {
         let id = sm.add_source(src_text, PathBuf::from("splice.c"));
         let phys = sm.chars(id);
         let toks = LogicalSource::from_physical(id, phys)
-            .tokenize()
+            .tokenize(LangMode::default())
             .unwrap()
             .into_tokens();
 
@@ -726,7 +805,7 @@ mod tests {
         let sm = SourceManager::new();
         let id = sm.add_source(src_text, PathBuf::from("comment.c"));
         let toks = LogicalSource::from_physical(id, sm.chars(id))
-            .tokenize()
+            .tokenize(LangMode::default())
             .unwrap()
             .into_tokens();
         assert_eq!(
@@ -763,7 +842,7 @@ mod tests {
         let sm = SourceManager::new();
         let id = sm.add_source(src_text, PathBuf::from("crlf.c"));
         let toks = LogicalSource::from_physical(id, sm.chars(id))
-            .tokenize()
+            .tokenize(LangMode::default())
             .unwrap()
             .into_tokens();
         assert_eq!(sm.line_of_start(&toks[1].span), 1);
@@ -773,7 +852,7 @@ mod tests {
         let bad = "a /\\\n* unclosed";
         let id2 = sm.add_source(bad, PathBuf::from("unclosed.c"));
         let err = LogicalSource::from_physical(id2, sm.chars(id2))
-            .tokenize()
+            .tokenize(LangMode::default())
             .err()
             .expect("unterminated spliced comment must error");
         let diag = err.downcast_ref::<crate::diagnostic::Error>().unwrap();
@@ -813,7 +892,7 @@ mod tests {
         let try_tokenize = |s: &str| {
             let sm = SourceManager::new();
             let id = sm.add_source(s, PathBuf::from("<test>"));
-            LogicalSource::from_physical(id, sm.chars(id)).tokenize()
+            LogicalSource::from_physical(id, sm.chars(id)).tokenize(LangMode::default())
         };
         let many_str = format!("int {}", "\\\"".repeat(10_000));
         assert!(try_tokenize(&many_str).is_err());
@@ -840,7 +919,10 @@ mod tests {
         // rejected cleanly during promotion.
         for bad in ["\0", "int x\\"] {
             let toks = tokenize(bad);
-            assert!(promote_all(toks).is_err(), "{bad:?} must fail promote");
+            assert!(
+                promote_all(toks, LangMode::default()).is_err(),
+                "{bad:?} must fail promote"
+            );
         }
         assert!(tokenize("").is_empty());
     }
