@@ -1181,10 +1181,11 @@ mod tests {
 
     #[test]
     fn prefixed_char_constants() {
-        let lex_mode = |s: &str, mode| {
+        let lex_mode = |s: &str, mode: LangMode| {
             let sm = SourceManager::new();
             let src = sm.add_source(s, PathBuf::from("<test>"));
-            let toks = LogicalSource::from_physical(src, sm.chars(src)).tokenize(mode)?;
+            let toks = LogicalSource::from_physical(src, sm.chars(src), mode.trigraphs())
+                .tokenize(mode)?;
             promote_all(toks.into_tokens(), mode)
         };
         let c17 = LangMode { std: Std::C17, gnu: false };
@@ -1242,10 +1243,11 @@ mod tests {
 
     #[test]
     fn prefixed_string_literals_and_concat() {
-        let lex_mode = |s: &str, mode| {
+        let lex_mode = |s: &str, mode: LangMode| {
             let sm = SourceManager::new();
             let src = sm.add_source(s, PathBuf::from("<test>"));
-            let toks = LogicalSource::from_physical(src, sm.chars(src)).tokenize(mode)?;
+            let toks = LogicalSource::from_physical(src, sm.chars(src), mode.trigraphs())
+                .tokenize(mode)?;
             promote_all(toks.into_tokens(), mode)
         };
         let c17 = LangMode { std: Std::C17, gnu: false };
