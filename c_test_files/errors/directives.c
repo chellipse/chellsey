@@ -219,3 +219,38 @@ int main(void) { return 0; }
 // error: cannot read embed resource
 #embed "c_test_files"
 int main(void) { return 0; }
+// ---
+// error: invalid `#pragma push_macro` directive
+#pragma push_macro X
+int main(void) { return 0; }
+// ---
+// error: invalid `#pragma pop_macro` directive
+#pragma pop_macro("X"
+int main(void) { return 0; }
+// ---
+// error: invalid `#pragma push_macro` directive
+#define NAME "X"
+#pragma push_macro(NAME)
+int main(void) { return 0; }
+// ---
+// error: invalid `#pragma pop_macro` directive
+_Pragma("pop_macro(X)")
+int main(void) { return 0; }
+// ---
+// error: `_Pragma` takes a parenthesized string literal
+_Pragma(1)
+int main(void) { return 0; }
+// ---
+// error: `_Pragma` takes a parenthesized string literal
+int x = 1 _Pragma;
+int main(void) { return 0; }
+// ---
+// tbd: a directive within a `_Pragma` operand
+_Pragma("chellsey_unknown"
+#define Y
+)
+int main(void) { return 0; }
+// ---
+// error: `_Pragma` cannot be used as a macro name
+#define _Pragma(x)
+int main(void) { return 0; }

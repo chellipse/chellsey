@@ -96,6 +96,24 @@ fn quote_file_name(path: &Path) -> String {
     out
 }
 
+// N3220 6.10.9p1: destringize a string literal's spelling: drop any encoding
+// prefix and the quotes, and unescape `\"` and `\\`.
+fn destringize(literal: &str) -> String {
+    let body = literal
+        .split_once('"')
+        .and_then(|(_, rest)| rest.strip_suffix('"'))
+        .unwrap_or_default();
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match chars.next_if(|&next| ch == '\\' && matches!(next, '"' | '\\')) {
+            Some(escaped) => out.push(escaped),
+            None => out.push(ch),
+        }
+    }
+    out
+}
+
 // N3220 6.10p1: a preprocessing file is a sequence of directive lines and text
 // lines. Because classification happens on phase-3 lines before macro
 // expansion, a `#` produced by expansion can never be treated as a directive
@@ -379,6 +397,9 @@ pub struct Preprocessor<'a> {
     mode: LangMode,
     // N3220 6.10.3: included definitions remain visible in the includer.
     macros: directive::Macros,
+    // Saved macro states for `#pragma push_macro` / `#pragma pop_macro`
+    // (`None` records that the macro was undefined when pushed).
+    macro_stacks: HashMap<String, Vec<Option<directive::MacroDef>>>,
     loaded: HashMap<PathBuf, SourceId>,
     // Canonical paths of files that contained `#pragma once` (gcc
     // extension): later inclusions of the same file are skipped.
@@ -423,6 +444,7 @@ impl<'a> Preprocessor<'a> {
             sm,
             mode,
             macros,
+            macro_stacks: HashMap::new(),
             loaded: HashMap::new(),
             once_files: HashSet::new(),
             events: None,
@@ -537,10 +559,11 @@ impl<'a> Preprocessor<'a> {
                             directive::undef(&mut self.macros, name, rest)?;
                         }
                         Directive::Pragma { name, rest } => {
-                            self.pragma(name, rest)?;
-                            if !once && let Some(events) = &mut self.events {
+                            let consumed = self.pragma(src, name, rest)?;
+                            if !consumed && let Some(events) = &mut self.events {
                                 let line = presumed.line(&name.span);
-                                let pragma = PrintEvent::Pragma { line, tokens: rest.to_vec() };
+                                let tokens = rest.to_vec();
+                                let pragma = PrintEvent::Pragma { line, tokens, operator: false };
                                 events.push((out.len(), pragma));
                             }
                         }
@@ -571,7 +594,10 @@ impl<'a> Preprocessor<'a> {
                 }
                 Line::Text(tokens) => {
                     if conds.is_active() {
-                        directive::expand_from(tokens, &mut lines, &self.macros, &presumed, out)?;
+                        let mut text = directive::TextExpansion::new(tokens, &mut lines, &presumed);
+                        while let Some(op) = text.run(&self.macros, out)? {
+                            self.pragma_operator(src, op, &presumed, out.len())?;
+                        }
                     }
                 }
             }
@@ -605,10 +631,24 @@ impl<'a> Preprocessor<'a> {
         }
     }
 
-    fn pragma(&self, name: &PPToken, rest: &[PPToken]) -> Result<()> {
-        // N3220 6.10.8: unknown non-STDC pragmas have no effect.
-        if rest.first().is_none_or(|t| t.text != "STDC") {
-            return Ok(());
+    // Execute a `#pragma` (or `_Pragma` payload). Returns `true` if the
+    // pragma was consumed by the preprocessor (and must not be emitted in `-E`).
+    fn pragma(&mut self, current_src: SourceId, name: &PPToken, rest: &[PPToken]) -> Result<bool> {
+        let Some(first) = rest.first().filter(|t| t.kind == PPKind::Ident) else {
+            return Ok(false);
+        };
+        match first.text.as_str() {
+            "once" => {
+                self.once_files.insert(self.file_key(current_src));
+                return Ok(true);
+            }
+            "push_macro" | "pop_macro" => {
+                self.pragma_macro_stack(first, &rest[1..])?;
+                return Ok(true);
+            }
+            "STDC" => {}
+            // N3220 6.10.8: unknown non-STDC pragmas have no effect.
+            _ => return Ok(false),
         }
         let valid = match rest {
             [_, kind, value] => match kind.text.as_str() {
@@ -646,6 +686,87 @@ impl<'a> Preprocessor<'a> {
         }
         // Floating and complex arithmetic are not implemented; these controls
         // have no effect on the supported integer translation subset.
+        Ok(false)
+    }
+
+    // gcc's `#pragma push_macro("NAME")` saves the definition of NAME (or
+    // that it is undefined); `#pragma pop_macro("NAME")` restores the most
+    // recently saved one, and is a no-op with none saved.
+    fn pragma_macro_stack(&mut self, kind_tok: &PPToken, args: &[PPToken]) -> Result<()> {
+        let [lparen, string, rparen, extra @ ..] = args else {
+            let at = args.first().unwrap_or(kind_tok);
+            return Err(at
+                .err(format!("invalid `#pragma {}` directive", kind_tok.text))
+                .into());
+        };
+        if !lparen.is_punct(Punct::LParen)
+            || string.kind != PPKind::StrLit
+            || !rparen.is_punct(Punct::RParen)
+        {
+            return Err(lparen
+                .err(format!("invalid `#pragma {}` directive", kind_tok.text))
+                .into());
+        }
+        if let Some(extra) = extra.first() {
+            self.sm.display(
+                &extra.span,
+                Some("extra tokens at end of `#pragma` directive".into()),
+                crate::diagnostic::Level::WARNING,
+            );
+        }
+        let name = destringize(&string.text);
+        // Predefined macros can be neither redefined nor undefined, so
+        // saving and restoring them is moot.
+        if self
+            .macros
+            .get(&name)
+            .is_some_and(directive::MacroDef::is_predefined)
+        {
+            return Ok(());
+        }
+        if kind_tok.text == "push_macro" {
+            let saved = self.macros.get(&name).cloned();
+            self.macro_stacks.entry(name).or_default().push(saved);
+        } else if let Some(saved) = self.macro_stacks.get_mut(&name).and_then(Vec::pop) {
+            match saved {
+                Some(def) => self.macros.insert(name, def),
+                None => self.macros.remove(&name),
+            };
+        }
+        Ok(())
+    }
+
+    // N3220 6.10.9: execute a `_Pragma` operator met in text: destringize its
+    // operand and process the result as the tokens of a `#pragma` line. Under
+    // `-E`, a pragma the preprocessor does not consume prints on its own line.
+    fn pragma_operator(
+        &mut self,
+        current_src: SourceId,
+        op: directive::PragmaOp,
+        presumed: &PresumedLocation<'_>,
+        at: usize,
+    ) -> Result<()> {
+        let id = self
+            .sm
+            .add_source(&destringize(&op.string.text), PathBuf::from("<_Pragma>"));
+        // A string literal holds no new-line, so this is one logical line.
+        let tokenized = LogicalSource::from_physical(id, self.sm.chars(id)).tokenize(self.mode)?;
+        let mut rest = tokenized
+            .line(0)
+            .map(|l| l.tokens.to_vec())
+            .unwrap_or_default();
+        // Diagnostics point at the operand, as the pragma's source text.
+        for tok in &mut rest {
+            tok.span = op.string.span.clone();
+        }
+        let consumed = self.pragma(current_src, &op.op, &rest)?;
+        if !consumed && let Some(events) = &mut self.events {
+            let line = presumed.line(&op.op.span);
+            events.push((
+                at,
+                PrintEvent::Pragma { line, tokens: rest, operator: true },
+            ));
+        }
         Ok(())
     }
 
@@ -892,10 +1013,11 @@ impl<'a> Preprocessor<'a> {
 }
 
 // What `-E` prints besides the tokens: a gcc line marker (`# line "file"
-// flag`, after which `loc` places the tokens) or a `#pragma` line.
+// flag`, after which `loc` places the tokens) or a `#pragma` line (from a
+// directive, or from a `_Pragma` operator within line `line`).
 enum PrintEvent<'a> {
     Mark { loc: PresumedLocation<'a>, line: u64, flag: &'static str },
-    Pragma { line: u64, tokens: Vec<PPToken> },
+    Pragma { line: u64, tokens: Vec<PPToken>, operator: bool },
 }
 
 // `-E` output: each token in its source spelling, the tokens of one source
@@ -957,7 +1079,7 @@ impl<'a> Printer<'a> {
                 self.loc = Some(loc);
                 self.line = line;
             }
-            PrintEvent::Pragma { line, tokens } => {
+            PrintEvent::Pragma { line, tokens, operator } => {
                 self.advance(line);
                 self.end_line();
                 self.word("#pragma", false);
@@ -965,6 +1087,16 @@ impl<'a> Printer<'a> {
                     self.word(token.spelling_text(), i == 0 || token.ws);
                 }
                 self.end_line();
+                // The rest of a `_Pragma`'s line follows on a new output
+                // line, which a marker places back on its source line.
+                if operator {
+                    if self.markers
+                        && let Some(loc) = &self.loc
+                    {
+                        self.text += &format!("# {line} {}\n", loc.file);
+                    }
+                    self.line = line;
+                }
             }
         }
     }
@@ -2582,6 +2714,25 @@ attr0
         Preprocessor::new(&sm, LangMode::default())
             .print_source(src, markers)
             .unwrap()
+    }
+
+    #[test]
+    fn print_pragma_operator_and_macro_stack() {
+        // as gcc -E -P: an unconsumed `_Pragma` prints as a `#pragma` line of
+        // its own; `push_macro`/`pop_macro` are executed, not printed
+        let src = r#"#define X 1
+#define DO(x) _Pragma(#x)
+#pragma push_macro("X")
+#undef X
+a X _Pragma("weird \"s\" \\ t") b DO(pack(1)) c
+#pragma pop_macro("X")
+X _Pragma("push_macro(\"X\")")
+"#;
+        assert_eq!(
+            print_str(src, false),
+            "a X\n#pragma weird \"s\" \\ t\nb\n#pragma pack(1)\nc\n1\n"
+        );
+        assert_eq!(destringize(r#"L"a\"b\\c\n""#), r#"a"b\c\n"#);
     }
 
     #[test]

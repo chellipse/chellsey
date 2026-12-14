@@ -7,6 +7,9 @@ use crate::diagnostic::Span;
 
 const DEFINED: &str = "defined";
 const MAX_MACRO_DEPTH: usize = 256;
+// N3220 6.10.9: the pragma operator. Like gcc, it tests as defined and may not
+// be `#define`d or `#undef`ed.
+const PRAGMA_OP: &str = "_Pragma";
 
 // N3220 6.10.2: conditional inclusion feature-test operators. They test as
 // defined under `defined`/`#ifdef` and may not be `#define`d or `#undef`ed.
@@ -19,7 +22,7 @@ pub(crate) fn is_cond_op(name: &str) -> bool {
 /// Whether `name` is considered defined by `defined`, `#ifdef`, `#ifndef`,
 /// `#elifdef`, or `#elifndef` (N3220 6.10.2).
 pub fn is_defined(macros: &Macros, name: &str) -> bool {
-    macros.contains_key(name) || is_cond_op(name)
+    macros.contains_key(name) || is_cond_op(name) || name == PRAGMA_OP
 }
 
 /// The macro table, keyed by macro name. Threaded through preprocessing so
@@ -62,16 +65,16 @@ impl TokenSource for ClosedSource {
 /// enforced by construction. Expansion can still fail on invocation-time
 /// constraints (arity mismatch, unterminated argument list, invalid paste or
 /// stringize result).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MacroDef(MacroBody);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum MacroBody {
     User { kind: UserKind, identity: Vec<IdentityToken> },
     Predefined(Predefined),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Predefined {
     Fixed { kind: PPKind, text: String },
     Line,
@@ -80,20 +83,20 @@ enum Predefined {
 
 /// Canonical token for 6.10.5p2 redefinition equivalence: spelling, kind, and
 /// white-space separation (normalized to `false` on token 0).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct IdentityToken {
     kind: PPKind,
     text: String,
     ws: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum UserKind {
     Object(Vec<Item<PPToken>>),
     Function(FuncKind),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum FuncKind {
     Fixed { params: Vec<String>, body: Vec<Item<BaseAtom<ParamIdx>>> },
     Variadic { fixed_params: Vec<String>, body: Vec<Item<VarAtom>> },
@@ -113,7 +116,7 @@ enum VaParam {
 /// One replacement-list unit, owning the white-space separation before it in
 /// its enclosing sequence (always `false` on index 0, so replacement lists and
 /// `__VA_OPT__` bodies never carry definition-site leading white space).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Item<A> {
     ws: bool,
     kind: ItemKind<A>,
@@ -121,14 +124,14 @@ struct Item<A> {
 
 /// Standalone atom or `##` paste chain of at least two atoms. Leading,
 /// trailing, and consecutive `##` (6.10.5.3p1) are unrepresentable.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum ItemKind<A> {
     Single(A),
     Paste(PasteChain<A>),
 }
 
 /// Two or more atoms joined by `##`, carrying each operator's span.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PasteChain<A> {
     first: A,
     second: (Span, A),
@@ -139,7 +142,7 @@ struct PasteChain<A> {
 /// legal parameter reference type (`ParamIdx` in fixed macros, `VaParam` in
 /// variadic macros and `__VA_OPT__` bodies). Literal tokens have `ws = false`;
 /// enclosing `Item.ws` is the single owner of leading white space.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum BaseAtom<P> {
     Literal(PPToken),
     Param(P),
@@ -149,7 +152,7 @@ enum BaseAtom<P> {
 /// Top-level atom of a variadic function-like macro. `__VA_OPT__` holds
 /// `Item<BaseAtom<VaParam>>`, making nested `__VA_OPT__` (6.10.5.1p3)
 /// unrepresentable.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum VarAtom {
     Base(BaseAtom<VaParam>),
     VaOpt(Vec<Item<BaseAtom<VaParam>>>),
@@ -222,8 +225,8 @@ fn parse_macro_name<'a>(cur: &mut Cursor<'a>, dir_tok: &PPToken) -> Result<&'a P
         return Err(name_tok.err("macro name must be an identifier").into());
     }
     // 6.10.9p2 / 6.10.2: `defined` and the conditional feature-test operators
-    // shall not be the subject of `#define` or `#undef`.
-    if name_tok.text == DEFINED || is_cond_op(&name_tok.text) {
+    // shall not be the subject of `#define` or `#undef`; nor shall `_Pragma`.
+    if name_tok.text == DEFINED || name_tok.text == PRAGMA_OP || is_cond_op(&name_tok.text) {
         return Err(name_tok
             .err(format!(
                 "`{}` cannot be used as a macro name",
@@ -1085,8 +1088,23 @@ fn unterminated_invocation(name_tok: &PPToken) -> anyhow::Error {
         .into()
 }
 
-/// Expand `initial` into `out`, pulling continuation text lines from `source`
-/// when a function-like macro invocation spans lines (N3220 6.10.5).
+/// A `_Pragma ( string-literal )` operator met while rescanning a text line
+/// (N3220 6.10.9): `op` is the `_Pragma` token, `string` its operand.
+pub struct PragmaOp {
+    pub op: PPToken,
+    pub string: PPToken,
+}
+
+fn pragma_operand_error(at: &PPToken) -> anyhow::Error {
+    at.err("`_Pragma` takes a parenthesized string literal")
+        .into()
+}
+
+/// Expansion of one text line into the output, pulling continuation text
+/// lines from its source when a function-like macro invocation or a `_Pragma`
+/// operand spans lines (N3220 6.10.5). It stops at each `_Pragma` operator so
+/// the caller can execute the pragma, which may change the macro table
+/// (`push_macro`/`pop_macro`), before the rest is rescanned.
 ///
 /// Termination (Prosser's hide-set algorithm, 6.10.5.4): the macro table is
 /// finite, argument prescanning recurses on strictly shorter token sequences,
@@ -1095,26 +1113,40 @@ fn unterminated_invocation(name_tok: &PPToken) -> anyhow::Error {
 /// individual hide sets can shrink, but a macro name can drop out only when a
 /// call consumes a `)` that originated outside that macro's expansion, which is
 /// bounded by the finite surrounding token stream.
-pub fn expand_from(
-    initial: &[PPToken],
-    source: &mut dyn TokenSource,
-    macros: &Macros,
-    loc: &dyn ExpansionLoc,
-    out: &mut Vec<PPToken>,
-) -> Result<()> {
-    let mut expander = Expander::new(macros, loc, source, 0);
-    expander.push_front(initial);
-    expander.run(out)
+pub struct TextExpansion<'a>(Expander<'a>);
+
+impl<'a> TextExpansion<'a> {
+    pub fn new(
+        initial: &[PPToken],
+        source: &'a mut dyn TokenSource,
+        loc: &'a dyn ExpansionLoc,
+    ) -> Self {
+        let mut expander = Expander::new(loc, source, 0);
+        expander.push_front(initial);
+        Self(expander)
+    }
+
+    /// Expand into `out` up to the next `_Pragma` operator (returned) or the
+    /// end of the line (`None`).
+    pub fn run(&mut self, macros: &Macros, out: &mut Vec<PPToken>) -> Result<Option<PragmaOp>> {
+        self.0.run(macros, out)
+    }
 }
 
 /// Expand a closed token sequence (directive operand) with no continuation
 /// lines. Diagnoses any function-like invocation left without its closing `)`.
+/// `_Pragma` is not interpreted within directives (as in gcc).
 pub fn expand(tokens: &[PPToken], macros: &Macros, loc: &dyn ExpansionLoc) -> Result<Vec<PPToken>> {
     let mut out = Vec::with_capacity(tokens.len());
-    expand_from(tokens, &mut ClosedSource, macros, loc, &mut out)?;
+    let mut source = ClosedSource;
+    let mut expander = Expander::new(loc, &mut source, 0);
+    expander.push_front(tokens);
+    expander.run_plain(macros, &mut out)?;
     Ok(out)
 }
 
+// Argument prescan leaves `_Pragma` operators in place: like gcc, they are
+// executed when the substituted argument is rescanned (and so once per use).
 fn expand_seq(
     tokens: &[PPToken],
     macros: &Macros,
@@ -1122,10 +1154,10 @@ fn expand_seq(
     depth: usize,
 ) -> Result<TokenSeq> {
     let mut source = ClosedSource;
-    let mut expander = Expander::new(macros, loc, &mut source, depth);
+    let mut expander = Expander::new(loc, &mut source, depth);
     expander.push_front(tokens);
     let mut out = Vec::with_capacity(tokens.len());
-    expander.run(&mut out)?;
+    expander.run_plain(macros, &mut out)?;
     Ok(TokenSeq { tokens: out, trailing_ws: expander.trailing_ws })
 }
 
@@ -1146,34 +1178,39 @@ enum NextTok {
     End,
 }
 
+// Progress through `_Pragma ( string-literal )`, carrying the `_Pragma` token
+// and then the string literal. The operand tokens are taken after macro
+// replacement, as gcc does.
+enum PragmaScan {
+    LParen(PPToken),
+    Str(PPToken),
+    RParen(PPToken, PPToken),
+}
+
 /// Single macro-expansion engine using a LIFO pending-token stack (top = next
 /// token to inspect) feeding an append-only output vector in O(1) amortized
 /// time per token push/pop.
 struct Expander<'a> {
-    macros: &'a Macros,
     loc: &'a dyn ExpansionLoc,
     source: &'a mut dyn TokenSource,
     pending: Vec<PPToken>,
     trailing_ws: bool,
     depth: usize,
     blocked_no_rparen: bool,
+    // An unfinished `_Pragma` operator (text lines only, see `run`).
+    pragma: Option<PragmaScan>,
 }
 
 impl<'a> Expander<'a> {
-    fn new(
-        macros: &'a Macros,
-        loc: &'a dyn ExpansionLoc,
-        source: &'a mut dyn TokenSource,
-        depth: usize,
-    ) -> Self {
+    fn new(loc: &'a dyn ExpansionLoc, source: &'a mut dyn TokenSource, depth: usize) -> Self {
         Self {
-            macros,
             loc,
             source,
             pending: Vec::new(),
             trailing_ws: false,
             depth,
             blocked_no_rparen: false,
+            pragma: None,
         }
     }
 
@@ -1272,99 +1309,153 @@ impl<'a> Expander<'a> {
         self.push_front_owned(produced.tokens);
     }
 
-    fn run(&mut self, out: &mut Vec<PPToken>) -> Result<()> {
-        while let Some(name_tok) = self.pending.pop() {
-            if name_tok.kind != PPKind::Ident || name_tok.hs.hides(&name_tok.text) {
-                out.push(name_tok);
-                continue;
+    // Expand a text line, interpreting `_Pragma` operators (6.10.9) and
+    // stopping after each one.
+    fn run(&mut self, macros: &Macros, out: &mut Vec<PPToken>) -> Result<Option<PragmaOp>> {
+        while let Some(tok) = self.next_scanned()? {
+            if let Some(tok) = self.replace(macros, tok)?
+                && let Some(op) = self.emit(tok, out)?
+            {
+                return Ok(Some(op));
             }
-            let Some(def) = self.macros.get(&name_tok.text) else {
-                out.push(name_tok);
-                continue;
-            };
+        }
+        Ok(None)
+    }
 
-            let leading_ws = name_tok.ws;
-            let call_span = name_tok.span.clone();
-            let (hs, mut produced) = match &def.0 {
-                MacroBody::Predefined(pre) => {
-                    let (kind, text) = match pre {
-                        Predefined::Fixed { kind, text } => (*kind, text.clone()),
-                        Predefined::Line => {
-                            (PPKind::PPNumber, self.loc.line(&call_span).to_string())
-                        }
-                        Predefined::File => (PPKind::StrLit, self.loc.file().to_owned()),
-                    };
-                    let hs = name_tok.hs.with(&name_tok.text);
-                    let tok = PPToken {
-                        spelling: None,
-                        text,
-                        kind,
-                        nl: false,
-                        ws: false,
-                        span: call_span,
-                        hs: HideSet::default(),
-                    };
-                    (hs, TokenSeq::single(tok))
-                }
-                MacroBody::User { kind: UserKind::Object(body), .. } => {
-                    let hs = name_tok.hs.with(&name_tok.text);
-                    let produced = eval_items(body, &call_span, &mut |t, _| {
-                        let mut tok = t.clone();
-                        tok.span = call_span.clone();
-                        Ok(TokenSeq::single(tok))
-                    })?;
-                    (hs, produced)
-                }
-                MacroBody::User { kind: UserKind::Function(func), .. } => {
-                    let CallScan::Complete(call) = self.take_call_args(&name_tok)? else {
-                        out.push(name_tok);
-                        continue;
-                    };
-                    let hs = name_tok.hs.intersect(&call.rparen_hs).with(&name_tok.text);
-                    let produced = match func {
-                        FuncKind::Fixed { params, body } => {
-                            let mut args = collect_fixed_args(call.inner, params.len(), &name_tok)?;
-                            eval_items(body, &call_span, &mut |a, mode| {
-                                eval_base_atom(
-                                    a,
-                                    mode,
-                                    &mut args,
-                                    self.macros,
-                                    self.loc,
-                                    self.depth,
-                                    &call_span,
-                                )
-                            })?
-                        }
-                        FuncKind::Variadic { fixed_params, body } => {
-                            let mut args =
-                                collect_var_args(&call.inner, fixed_params.len(), &name_tok)?;
-                            eval_items(body, &call_span, &mut |a, mode| {
-                                eval_var_atom(
-                                    a,
-                                    mode,
-                                    &mut args,
-                                    self.macros,
-                                    self.loc,
-                                    self.depth,
-                                    &call_span,
-                                )
-                            })?
-                        }
-                    };
-                    (hs, produced)
-                }
-            };
-
-            // 6.10.5.4: paint every produced token with the invocation hide set, and
-            // clear `nl` so macro output can never be mistaken for a directive start.
-            for token in &mut produced.tokens {
-                token.nl = false;
-                token.hs = token.hs.union(&hs);
+    // Expand without interpreting `_Pragma`: directive operands and argument
+    // prescan. This loop is on the prescan recursion path, so it stays lean.
+    fn run_plain(&mut self, macros: &Macros, out: &mut Vec<PPToken>) -> Result<()> {
+        while let Some(tok) = self.pending.pop() {
+            if let Some(tok) = self.replace(macros, tok)? {
+                out.push(tok);
             }
-            self.push_replacement(leading_ws, produced);
         }
         Ok(())
+    }
+
+    fn next_scanned(&mut self) -> Result<Option<PPToken>> {
+        if let Some(tok) = self.pending.pop() {
+            return Ok(Some(tok));
+        }
+        let Some(PragmaScan::LParen(op) | PragmaScan::Str(op) | PragmaScan::RParen(op, _)) =
+            &self.pragma
+        else {
+            return Ok(None);
+        };
+        // An unfinished `_Pragma` operand may continue on following lines.
+        let op = op.clone();
+        match self.pop_or_refill() {
+            NextTok::Tok(tok) => Ok(Some(tok)),
+            // gcc executes such a directive and continues the operand after it
+            NextTok::Directive => Err(op
+                .err("a directive within a `_Pragma` operand is not yet supported (TBD)")
+                .into()),
+            NextTok::End => Err(pragma_operand_error(&op)),
+        }
+    }
+
+    // Output a token that is not macro-replaced, or consume it into a
+    // `_Pragma` operator, returning the operator once complete (6.10.9).
+    fn emit(&mut self, tok: PPToken, out: &mut Vec<PPToken>) -> Result<Option<PragmaOp>> {
+        let scan = match (self.pragma.take(), tok) {
+            (None, tok) if tok.kind == PPKind::Ident && tok.text == PRAGMA_OP => {
+                PragmaScan::LParen(tok)
+            }
+            (None, tok) => {
+                out.push(tok);
+                return Ok(None);
+            }
+            (Some(PragmaScan::LParen(op)), tok) if tok.is_punct(Punct::LParen) => {
+                PragmaScan::Str(op)
+            }
+            (Some(PragmaScan::Str(op)), tok) if tok.kind == PPKind::StrLit => {
+                PragmaScan::RParen(op, tok)
+            }
+            (Some(PragmaScan::RParen(op, string)), tok) if tok.is_punct(Punct::RParen) => {
+                return Ok(Some(PragmaOp { op, string }));
+            }
+            (Some(_), tok) => return Err(pragma_operand_error(&tok)),
+        };
+        self.pragma = Some(scan);
+        Ok(None)
+    }
+
+    // Macro-replace `name_tok` if it names a macro to expand here, pushing the
+    // replacement back for rescanning; otherwise return it for output.
+    fn replace(&mut self, macros: &Macros, name_tok: PPToken) -> Result<Option<PPToken>> {
+        if name_tok.kind != PPKind::Ident || name_tok.hs.hides(&name_tok.text) {
+            return Ok(Some(name_tok));
+        }
+        let Some(def) = macros.get(&name_tok.text) else {
+            return Ok(Some(name_tok));
+        };
+
+        let leading_ws = name_tok.ws;
+        let call_span = name_tok.span.clone();
+        let (hs, mut produced) = match &def.0 {
+            MacroBody::Predefined(pre) => {
+                let (kind, text) = match pre {
+                    Predefined::Fixed { kind, text } => (*kind, text.clone()),
+                    Predefined::Line => (PPKind::PPNumber, self.loc.line(&call_span).to_string()),
+                    Predefined::File => (PPKind::StrLit, self.loc.file().to_owned()),
+                };
+                let hs = name_tok.hs.with(&name_tok.text);
+                let tok = PPToken {
+                    spelling: None,
+                    text,
+                    kind,
+                    nl: false,
+                    ws: false,
+                    span: call_span,
+                    hs: HideSet::default(),
+                };
+                (hs, TokenSeq::single(tok))
+            }
+            MacroBody::User { kind: UserKind::Object(body), .. } => {
+                let hs = name_tok.hs.with(&name_tok.text);
+                let produced = eval_items(body, &call_span, &mut |t, _| {
+                    let mut tok = t.clone();
+                    tok.span = call_span.clone();
+                    Ok(TokenSeq::single(tok))
+                })?;
+                (hs, produced)
+            }
+            MacroBody::User { kind: UserKind::Function(func), .. } => {
+                let CallScan::Complete(call) = self.take_call_args(&name_tok)? else {
+                    return Ok(Some(name_tok));
+                };
+                let hs = name_tok.hs.intersect(&call.rparen_hs).with(&name_tok.text);
+                let produced = match func {
+                    FuncKind::Fixed { params, body } => {
+                        let mut args = collect_fixed_args(call.inner, params.len(), &name_tok)?;
+                        eval_items(body, &call_span, &mut |a, mode| {
+                            eval_base_atom(
+                                a, mode, &mut args, macros, self.loc, self.depth, &call_span,
+                            )
+                        })?
+                    }
+                    FuncKind::Variadic { fixed_params, body } => {
+                        let mut args =
+                            collect_var_args(&call.inner, fixed_params.len(), &name_tok)?;
+                        eval_items(body, &call_span, &mut |a, mode| {
+                            eval_var_atom(
+                                a, mode, &mut args, macros, self.loc, self.depth, &call_span,
+                            )
+                        })?
+                    }
+                };
+                (hs, produced)
+            }
+        };
+
+        // 6.10.5.4: paint every produced token with the invocation hide set, and
+        // clear `nl` so macro output can never be mistaken for a directive start.
+        for token in &mut produced.tokens {
+            token.nl = false;
+            token.hs = token.hs.union(&hs);
+        }
+        self.push_replacement(leading_ws, produced);
+        Ok(None)
     }
 }
 
