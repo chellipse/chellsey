@@ -3557,6 +3557,26 @@ impl Sema {
         name: &str,
         span: &Span,
     ) -> Result<CType> {
+        // An initializer cannot complete a record or enum type, and
+        // flattening one would presuppose its layout: reject an
+        // incomplete such type here, as the automatic-local path does,
+        // before `static_initializer` runs. An unknown-bound array is
+        // exempt: its initializer completes the bound (6.7.10p25).
+        if init.is_some() {
+            match ty.unqual_top() {
+                CType::Record(_) if ty.layout().is_none() => {
+                    return Err(span.clone().into_error(anyhow!(
+                        "storage size of `{name}` isn't known (incomplete type `{ty}`)"
+                    )));
+                }
+                CType::Enum(e) if e.0.underlying().is_none() => {
+                    return Err(span.clone().into_error(anyhow!(
+                        "variable `{name}` declared with incomplete type `{ty}`"
+                    )));
+                }
+                _ => {}
+            }
+        }
         let (ty, image) = match init {
             None => (ty, GlobalInit::Zero),
             Some(init) => self.static_initializer(ty, init, name)?,
