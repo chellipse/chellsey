@@ -95,6 +95,9 @@ impl RecordKind {
 pub struct Record {
     pub kind: RecordKind,
     pub tag: Option<String>,
+    // declared under C23, whose tag compatibility rule (6.2.7p1) can make
+    // it compatible with a same-tag record of another scope
+    pub c23: bool,
     def: OnceCell<RecordDef>,
 }
 
@@ -117,8 +120,8 @@ pub struct Member {
 }
 
 impl Record {
-    pub fn new(kind: RecordKind, tag: Option<String>) -> Self {
-        Self { kind, tag, def: OnceCell::new() }
+    pub fn new(kind: RecordKind, tag: Option<String>, c23: bool) -> Self {
+        Self { kind, tag, c23, def: OnceCell::new() }
     }
 
     pub fn def(&self) -> Option<&RecordDef> {

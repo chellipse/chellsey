@@ -1110,7 +1110,8 @@ impl Sema {
         }
         self.check_attrs(&spec.attrs)?;
         let span = &spec.span;
-        let new = |tag: Option<String>| RecordRef(Rc::new(Record::new(spec.kind, tag)));
+        let c23 = self.mode.std >= Std::C23;
+        let new = |tag: Option<String>| RecordRef(Rc::new(Record::new(spec.kind, tag, c23)));
         let wrong_kind = |tag: &str| {
             span.clone()
                 .into_error(anyhow!("`{tag}` defined as wrong kind of tag"))
@@ -2266,7 +2267,7 @@ impl Sema {
             }
             other => opt_ctype(&other),
         };
-        Err(span.into_error(anyhow!("incompatible types assigning `{src}` to `{dst}`")))
+        Err(span.into_error(incompatible_assign(&src, dst)))
     }
 
     /// Check an expression evaluated strictly for its side effects (N3220 6.3.2.2).
@@ -3704,13 +3705,41 @@ fn convert_assign(dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
         _ => false,
     };
     if !ok {
-        return Err(src.span().clone().into_error(anyhow!(
-            "incompatible types assigning `{}` to `{}`",
-            src.to_ctype(),
-            dst
-        )));
+        return Err(src
+            .span()
+            .clone()
+            .into_error(incompatible_assign(&src.to_ctype(), dst)));
     }
     Ok(convert_val(src, dst.clone()))
+}
+
+// The diagnostic for assigning `src` to `dst` without a compatible type.
+// C23 also makes two complete records with one tag and the same members
+// compatible across scopes (6.2.7p1); that rule is TBD.
+fn incompatible_assign(src: &CType, dst: &CType) -> anyhow::Error {
+    fn same_tag(a: &CType, b: &CType) -> bool {
+        match (a.unqual_top(), b.unqual_top()) {
+            (CType::Ptr(x), CType::Ptr(y)) | (CType::Array(x, _), CType::Array(y, _)) => {
+                same_tag(x, y)
+            }
+            (CType::Record(x), CType::Record(y)) => {
+                x != y
+                    && x.0.c23
+                    && y.0.c23
+                    && x.0.kind == y.0.kind
+                    && x.0.tag.is_some()
+                    && x.0.tag == y.0.tag
+            }
+            _ => false,
+        }
+    }
+    if same_tag(src, dst) {
+        anyhow!(
+            "C23 compatibility of same-tag records from different scopes (`{src}` and `{dst}`) is not yet supported (TBD)"
+        )
+    } else {
+        anyhow!("incompatible types assigning `{src}` to `{dst}`")
+    }
 }
 
 /// Resolve an integer arithmetic, bitwise, or shift operator once for both

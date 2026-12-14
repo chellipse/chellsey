@@ -152,6 +152,23 @@ int main(void) { return 0; }
 struct p { int x; };
 int main(void) { return __builtin_offsetof(struct p, z); }
 // ---
+// tbd: C23 compatibility of same-tag records from different scopes
+struct p { int x; };
+int f(struct p *q) {
+    struct p { int x; } *r = q;
+    return r->x;
+}
+int main(void) { struct p a; a.x = 0; return f(&a); }
+// ---
+// error: incompatible types assigning `struct p *` to `struct p *`
+// std: c17
+struct p { int x; };
+int f(struct p *q) {
+    struct p { int x; } *r = q;
+    return r->x;
+}
+int main(void) { struct p a; a.x = 0; return f(&a); }
+// ---
 // tbd: bit-fields are not yet supported (TBD)
 struct p { int x : 3; };
 int main(void) { return 0; }
