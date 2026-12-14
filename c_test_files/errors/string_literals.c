@@ -21,6 +21,3 @@ int main(void) { struct { char s[2]; int n; } v = {"abc", 1}; return v.n; }
 // ---
 // error: invalid initializer: an array needs a braced list
 int main(void) { int s[3] = "ab"; return s[0]; }
-// ---
-// tbd: encoding-prefixed
-int main(void) { return sizeof u8"x"; }

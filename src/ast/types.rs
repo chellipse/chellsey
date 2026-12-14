@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::diagnostic::Span;
 use crate::lexer::{IntLen, IntSuf};
-use crate::types::{CastKind, F80};
+use crate::types::{CastKind, F80, StrEnc};
 
 /// Type qualifiers (N3220 6.7.4) as a bitset: a type carries one `Quals` at
 /// each derivation level instead of a bool per qualifier, so adding
@@ -1235,7 +1235,7 @@ pub enum ExprKind {
     FloatLit { value: f64, ty: CType },
     // a plain string literal's decoded bytes, adjacent literals already
     // concatenated (6.4.5p5) and without the terminating null character
-    StrLit { value: Vec<u8> },
+    StrLit { value: Vec<u8>, enc: StrEnc },
     // an `L`-suffixed floating constant, of type `long double`
     LongDoubleLit { value: F80 },
     Ident { name: String },

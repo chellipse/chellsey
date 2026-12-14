@@ -1274,6 +1274,46 @@ impl fmt::Display for IPred {
     }
 }
 
+/// Encoding prefix of a string literal (C17 6.4.5, C23 6.4.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StrEnc {
+    Plain,
+    Utf8,
+    Wide,
+    Utf16,
+    Utf32,
+}
+
+impl StrEnc {
+    pub fn unit_bytes(self) -> usize {
+        match self {
+            Self::Plain | Self::Utf8 => 1,
+            Self::Utf16 => 2,
+            Self::Wide | Self::Utf32 => 4,
+        }
+    }
+
+    pub fn decode_lossy_utf8(self, bytes: &[u8]) -> String {
+        match self {
+            Self::Plain | Self::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+            Self::Utf16 => {
+                let units: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            }
+            Self::Wide | Self::Utf32 => bytes
+                .chunks_exact(4)
+                .map(|c| {
+                    let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    char::from_u32(v).unwrap_or(char::REPLACEMENT_CHARACTER)
+                })
+                .collect(),
+        }
+    }
+}
+
 /// The `-std=` language mode. Per XC-5 (middle_end_design.org) it is an input
 /// to the lexer, the preprocessor, and sema only: every dialect delta resolves
 /// there, so nothing from HIR generation down can see which mode compiled it.

@@ -21,7 +21,7 @@ use crate::checked::{
 use crate::diagnostic::{Error, Span};
 use crate::types::{
     DataReloc, DeclId, F80, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred, Id,
-    IdTable, LabelId, LangMode, Linkage, LoopId, ObjId, RelocTarget, Std, SwitchId,
+    IdTable, LabelId, LangMode, Linkage, LoopId, ObjId, RelocTarget, Std, StrEnc, SwitchId,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -932,7 +932,7 @@ pub struct Sema {
     // Identical string literals in one translation unit denote one
     // object (6.4.5p7 leaves sharing unspecified; gcc merges them, and
     // the static-initializer folder's pointer differences rely on it).
-    string_literals: HashMap<Vec<u8>, GlobalId>,
+    string_literals: HashMap<(StrEnc, Vec<u8>), GlobalId>,
     // Statics whose symbol chellsey invents (block-scope statics without an
     // asm label, and string literals): (entity, name stem). Their final
     // symbols are chosen at the end of the translation unit, skipping
@@ -2761,18 +2761,21 @@ impl Sema {
         let name = item.name;
         let ty = self.resolve_type(item.ty, &item.span)?;
         let mut init = item.init;
-        // a string literal completes a character array's unknown bound with
-        // its own size, terminator included (6.7.10p14, p25)
+        // a string literal completes a compatible character array's unknown
+        // bound with its own length, terminator included (6.7.10p14–p15, p25)
         let ty = match (ty.unqual_top(), &init) {
-            (CType::Array(elem, None), Some(Initializer::Expr(e))) if is_char_array(&ty) => {
-                match &e.kind {
-                    ExprKind::StrLit { value } => CType::qualified(
-                        ty.quals(),
-                        CType::Array(elem.clone(), Some(value.len() as u64 + 1)),
-                    ),
-                    _ => ty,
+            (CType::Array(elem, None), Some(Initializer::Expr(e))) => match &e.kind {
+                ExprKind::StrLit { value, enc } if can_init_array_from_string(&ty, *enc) => {
+                    let count = (value.len() / enc.unit_bytes()) as u64 + 1;
+                    CType::qualified(ty.quals(), CType::Array(elem.clone(), Some(count)))
                 }
-            }
+                ExprKind::StrLit { .. } => {
+                    return Err(e.span.clone().into_error(anyhow!(
+                        "cannot initialize array of `{elem}` from a string literal"
+                    )));
+                }
+                _ => ty,
+            },
             _ => ty,
         };
         // An unknown bound is completed by the initializer's element count
@@ -2843,7 +2846,11 @@ impl Sema {
                         Some(stores)
                     }
                     (None, Some(Initializer::Expr(e)))
-                        if is_char_array(&qual_ty) && matches!(e.kind, ExprKind::StrLit { .. }) =>
+                        if matches!(
+                            &e.kind,
+                            ExprKind::StrLit { enc, .. }
+                                if can_init_array_from_string(&qual_ty, *enc)
+                        ) =>
                     {
                         let mut stores = Vec::new();
                         let mut rest = Vec::new().into_iter().peekable();
@@ -3048,10 +3055,11 @@ impl Sema {
         // (6.7.10p14): `char s[] = {"ab"}`
         if let [only] = items.as_slice()
             && only.designators.is_empty()
-            && let Initializer::Expr(Expr { kind: ExprKind::StrLit { value }, span }) = &only.init
-            && is_char_array(ty)
+            && let Initializer::Expr(Expr { kind: ExprKind::StrLit { value, enc }, span }) =
+                &only.init
+            && can_init_array_from_string(ty, *enc)
         {
-            return self.init_string(ty, offset, value, span, out);
+            return self.init_string(ty, offset, value, *enc, span, out);
         }
         let mut rest = items.into_iter().peekable();
         if ty.record().is_some() {
@@ -3131,11 +3139,11 @@ impl Sema {
                 clear_range(out, offset, layout_of(ty).size);
                 self.init_braced(ty, offset, items, &span, out)?;
             }
-            Initializer::Expr(Expr { kind: ExprKind::StrLit { value }, span })
-                if is_char_array(ty) =>
+            Initializer::Expr(Expr { kind: ExprKind::StrLit { value, enc }, span })
+                if can_init_array_from_string(ty, enc) =>
             {
                 clear_range(out, offset, layout_of(ty).size);
-                self.init_string(ty, offset, &value, &span, out)?;
+                self.init_string(ty, offset, &value, enc, &span, out)?;
             }
             Initializer::Expr(e) => {
                 let span = e.span.clone();
@@ -3146,37 +3154,61 @@ impl Sema {
         Ok(())
     }
 
-    /// A character array from a string literal (6.7.10p14): successive
-    /// bytes, then the null terminator if there is room for it; returns the
-    /// element count, which completes an unknown bound.
+    /// A character or wide-character array from a compatible string literal
+    /// (6.7.10p14–p15): successive code units, then the null terminator if
+    /// there is room for it; returns the element count, completing an unknown
+    /// bound.
     fn init_string(
         &mut self,
         ty: &CType,
         offset: u64,
         bytes: &[u8],
+        enc: StrEnc,
         span: &Span,
         out: &mut Vec<(u64, InitValue)>,
     ) -> Result<u64> {
         let CType::Array(elem, len) = ty.unqual_top() else {
-            unreachable!("is_char_array checked the type");
+            unreachable!("can_init_array_from_string checked the type");
         };
         let elem = elem.int().expect("a character element");
-        let len = len.unwrap_or(bytes.len() as u64 + 1);
-        if bytes.len() as u64 > len {
+        let unit_bytes = enc.unit_bytes();
+        let count = (bytes.len() / unit_bytes) as u64;
+        let len = len.unwrap_or(count + 1);
+        if count > len {
             return Err(span.clone().into_error(anyhow!(
-                "initializer-string for array of `char` is too long"
+                "initializer-string for array of `{elem}` is too long"
             )));
         }
-        let terminated = bytes.iter().copied().chain(std::iter::once(0));
-        for (i, b) in terminated.take(len as usize).enumerate() {
-            // the byte's value as the element type (signed `char` here)
-            let v = if elem.is_signed() {
-                i64::from(b as i8)
-            } else {
-                i64::from(b)
-            };
+        let units = (0..count as usize)
+            .map(|i| match unit_bytes {
+                1 => {
+                    let b = bytes[i];
+                    if elem.is_signed() {
+                        i64::from(b as i8)
+                    } else {
+                        i64::from(b)
+                    }
+                }
+                2 => i64::from(u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])),
+                4 => {
+                    let u = u32::from_le_bytes([
+                        bytes[4 * i],
+                        bytes[4 * i + 1],
+                        bytes[4 * i + 2],
+                        bytes[4 * i + 3],
+                    ]);
+                    if elem.is_signed() {
+                        i64::from(u as i32)
+                    } else {
+                        i64::from(u)
+                    }
+                }
+                _ => unreachable!(),
+            })
+            .chain(std::iter::once(0));
+        for (i, v) in units.take(len as usize).enumerate() {
             let lit = ValExpr::int_lit(v, elem, span.clone());
-            out.push((offset + i as u64, InitValue::Scalar(lit)));
+            out.push((offset + (i * unit_bytes) as u64, InitValue::Scalar(lit)));
         }
         Ok(len)
     }
@@ -3731,10 +3763,11 @@ impl Sema {
         let span = init.span().clone();
         let string = matches!(
             &init,
-            Initializer::Expr(Expr { kind: ExprKind::StrLit { .. }, .. })
-        ) && is_char_array(&ty);
+            Initializer::Expr(Expr { kind: ExprKind::StrLit { enc, .. }, .. })
+                if can_init_array_from_string(&ty, *enc)
+        );
         let init = match init {
-            // a braced list, or a string literal for a character array,
+            // a braced list, or a string literal for a compatible array,
             // flattens as an automatic object's does (6.7.10p11); every
             // store must then be constant
             Initializer::Expr(e) if !string => e,
@@ -3747,10 +3780,10 @@ impl Sema {
                                 self.init_braced(&ty, 0, items, &span, &mut stores)?
                             }
                             Initializer::Expr(Expr {
-                                kind: ExprKind::StrLit { value },
+                                kind: ExprKind::StrLit { value, enc },
                                 span,
                                 ..
-                            }) => self.init_string(&ty, 0, &value, &span, &mut stores)?,
+                            }) => self.init_string(&ty, 0, &value, enc, &span, &mut stores)?,
                             Initializer::Expr(_) => unreachable!("only a string flattens"),
                         };
                         if len == 0 {
@@ -4264,7 +4297,7 @@ impl Sema {
                 }
                 place
             }
-            ExprKind::StrLit { value } => self.string_literal(value, span),
+            ExprKind::StrLit { value, enc } => self.string_literal(value, enc, span),
             ExprKind::Generic { ctrl, ctrl_span, assocs } => {
                 let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
                 return self.check_place(selected, non_lvalue_msg, outer_span, allow_func);
@@ -4428,13 +4461,14 @@ impl Sema {
         }
     }
 
-    // A string literal is an lvalue designating a static array of `char`
-    // holding its bytes and a null terminator (N3220 6.4.5p6): one
-    // read-only object per distinct contents in the translation unit.
-    fn string_literal(&mut self, mut value: Vec<u8>, span: Span) -> CheckedPlace {
-        let ty = string_literal_type(&value);
-        value.push(0);
-        let id = match self.string_literals.get(&value) {
+    // A string literal is an lvalue designating a static array of its element
+    // type holding its encoded code units and a null terminator (N3220 6.4.5p6):
+    // one read-only object per distinct (encoding, contents) in the TU.
+    fn string_literal(&mut self, mut value: Vec<u8>, enc: StrEnc, span: Span) -> CheckedPlace {
+        let ty = string_literal_type(&value, enc, self.mode);
+        value.resize(value.len() + enc.unit_bytes(), 0);
+        let key = (enc, value);
+        let id = match self.string_literals.get(&key) {
             Some(id) => *id,
             None => {
                 let symbol = format!(".Lstr.{}", self.info.statics().next_id().index());
@@ -4450,9 +4484,9 @@ impl Sema {
                 self.info.set_static_layout(id, ty.layout(), true);
                 self.info.define_static(
                     id,
-                    GlobalInit::Bytes { bytes: value.clone(), relocs: Vec::new() },
+                    GlobalInit::Bytes { bytes: key.1.clone(), relocs: Vec::new() },
                 );
-                self.string_literals.insert(value, id);
+                self.string_literals.insert(key, id);
                 id
             }
         };
@@ -4555,7 +4589,9 @@ impl Sema {
                     _ => Ok(rvalue_conversion(self.check_ident(&name, span)?)?),
                 }
             }
-            ExprKind::StrLit { value } => Ok(rvalue_conversion(self.string_literal(value, span))?),
+            ExprKind::StrLit { value, enc } => {
+                Ok(rvalue_conversion(self.string_literal(value, enc, span))?)
+            }
             ExprKind::LongDoubleLit { value } => {
                 let val = ValExpr::long_double_lit(value, span);
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
@@ -5321,7 +5357,7 @@ impl Sema {
                 .check_member(*inner, &name, arrow, span)?
                 .ty
                 .into_ctype()),
-            ExprKind::StrLit { value } => Ok(string_literal_type(&value)),
+            ExprKind::StrLit { value, enc } => Ok(string_literal_type(&value, enc, self.mode)),
             _ => Ok(opt_ctype(
                 &self.check_maybe_void(Expr { kind: expr.kind, span })?,
             )),
@@ -7234,23 +7270,45 @@ fn member_has_name(m: &Member, name: &str) -> bool {
     }
 }
 
-/// An array of a character type, which a string literal may initialize
-/// (N3220 6.7.10p14).
-fn is_char_array(ty: &CType) -> bool {
-    matches!(
-        ty.unqual_top(),
-        CType::Array(elem, _)
-            if matches!(elem.unqual_top(), CType::Int(IntTy::Char | IntTy::SChar | IntTy::UChar))
-    )
+/// Whether an array type may be initialized from a string literal of encoding
+/// `enc` (C17 6.7.9p14–p15, C23 6.7.10p15–p16): narrow/UTF-8 literals initialize
+/// any character-type array (`char`, `signed char`, `unsigned char`); wide/UTF-16/
+/// UTF-32 literals require an element type compatible with `wchar_t`/`char16_t`/
+/// `char32_t` respectively (ignoring top-level element qualifiers).
+fn can_init_array_from_string(ty: &CType, enc: StrEnc) -> bool {
+    let CType::Array(elem, _) = ty.unqual_top() else {
+        return false;
+    };
+    match (enc, elem.unqual_top()) {
+        (StrEnc::Plain | StrEnc::Utf8, CType::Int(IntTy::Char | IntTy::SChar | IntTy::UChar)) => {
+            true
+        }
+        (StrEnc::Wide, CType::Int(IntTy::Int)) => true,
+        (StrEnc::Utf16, CType::Int(IntTy::UShort)) => true,
+        (StrEnc::Utf32, CType::Int(IntTy::UInt)) => true,
+        _ => false,
+    }
 }
 
-/// A plain string literal's type: `char[N]`, its null terminator counted
-/// (N3220 6.4.5p6).
-fn string_literal_type(value: &[u8]) -> CType {
-    CType::Array(
-        Box::new(CType::Int(IntTy::Char)),
-        Some(value.len() as u64 + 1),
-    )
+/// A string literal's array type, its null terminator counted (C17 6.4.5p6,
+/// C23 6.4.5p6): `u8"..."` is `char[N]` before C23 and `unsigned char[N]`
+/// (`char8_t`) from C23.
+fn string_literal_type(value: &[u8], enc: StrEnc, mode: LangMode) -> CType {
+    let elem = match enc {
+        StrEnc::Plain => IntTy::Char,
+        StrEnc::Utf8 => {
+            if mode.std >= Std::C23 {
+                IntTy::UChar
+            } else {
+                IntTy::Char
+            }
+        }
+        StrEnc::Wide => IntTy::Int,
+        StrEnc::Utf16 => IntTy::UShort,
+        StrEnc::Utf32 => IntTy::UInt,
+    };
+    let count = (value.len() / enc.unit_bytes()) as u64 + 1;
+    CType::Array(Box::new(CType::Int(elem)), Some(count))
 }
 
 /// The declared type of an object with static storage duration, within the
@@ -8595,5 +8653,38 @@ mod tests {
             lit.init(),
             Some(&GlobalInit::Bytes { bytes: b"hi\0".to_vec(), relocs: vec![] })
         );
+    }
+
+    #[test]
+    fn prefixed_string_literals_intern_with_element_alignment() {
+        let program = analyze(
+            "int main(void) {\n\
+                 return (L\"a\" == L\"a\") + (u\"a\" == u\"a\") + (U\"a\" == U\"a\")\n\
+                     + (int)(unsigned long)\"\\x61\\0\\0\";\n\
+             }",
+        )
+        .unwrap();
+        let lits: Vec<_> = program
+            .info()
+            .statics()
+            .iter()
+            .filter(|(_, o)| o.symbol().starts_with(".Lstr."))
+            .map(|(_, o)| (o.layout(), o.init()))
+            .collect();
+        // L"a" (interned once, align 4, 8 bytes), u"a" (interned once, align 2, 4 bytes),
+        // U"a" (interned once, align 4, 8 bytes), "\x61\0\0" (align 1, 4 bytes — distinct from u"a"!).
+        assert_eq!(lits.len(), 4);
+        assert!(lits.contains(&(
+            Some(Layout { size: 8, align: 4 }),
+            Some(&GlobalInit::Bytes { bytes: vec![b'a', 0, 0, 0, 0, 0, 0, 0], relocs: vec![] }),
+        )));
+        assert!(lits.contains(&(
+            Some(Layout { size: 4, align: 2 }),
+            Some(&GlobalInit::Bytes { bytes: vec![b'a', 0, 0, 0], relocs: vec![] }),
+        )));
+        assert!(lits.contains(&(
+            Some(Layout { size: 4, align: 1 }),
+            Some(&GlobalInit::Bytes { bytes: vec![b'a', 0, 0, 0], relocs: vec![] }),
+        )));
     }
 }

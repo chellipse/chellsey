@@ -337,19 +337,19 @@ impl Parser {
             kinds.push(tok.kind);
             self.consume(1);
         }
-        let mut string: Option<Vec<u8>> = Some(Vec::new());
+        let mut string: Option<String> = Some(String::new());
         for kind in &kinds {
             match kind {
-                TokenKind::StrLit { value, .. } => {
-                    if let Some(bytes) = string.as_mut() {
-                        bytes.extend(value);
+                TokenKind::StrLit { value, enc } => {
+                    if let Some(s) = string.as_mut() {
+                        s.push_str(&enc.decode_lossy_utf8(value));
                     }
                 }
                 _ => string = None,
             }
         }
         Ok(match string {
-            Some(bytes) => AttrArgs::StringLit(String::from_utf8_lossy(&bytes).into_owned()),
+            Some(s) => AttrArgs::StringLit(s),
             None => AttrArgs::Other,
         })
     }
@@ -404,17 +404,17 @@ impl Parser {
     /// One or more adjacent string literals, concatenated (6.4.5p3) into the
     /// decoded message text.
     fn parse_string_literal(&mut self) -> Result<String> {
-        let mut value = Vec::new();
+        let mut out = String::new();
         let mut seen = false;
-        while let TokenKind::StrLit { value: part, .. } = &self.peek()?.kind {
-            value.extend(part.iter().copied());
+        while let TokenKind::StrLit { value: part, enc } = &self.peek()?.kind {
+            out.push_str(&enc.decode_lossy_utf8(part));
             seen = true;
             self.consume(1);
         }
         if !seen {
             return Err(self.error("expected a string literal"));
         }
-        Ok(String::from_utf8_lossy(&value).into_owned())
+        Ok(out)
     }
 
     fn parse_ext_decl(&mut self) -> Result<ExtDecl> {
@@ -1351,7 +1351,9 @@ impl Parser {
                 self.consume(1);
                 self.consume_expect(TokenKind::Punct(Punct::LParen))?;
                 let label = match self.peek()?.kind.clone() {
-                    TokenKind::StrLit { value, .. } => String::from_utf8_lossy(&value).into_owned(),
+                    TokenKind::StrLit { value, enc: StrEnc::Plain } => {
+                        String::from_utf8_lossy(&value).into_owned()
+                    }
                     _ => return Err(self.error("expected a string literal in asm label")),
                 };
                 self.consume(1);
@@ -2419,9 +2421,9 @@ impl Parser {
                 Ok(Expr { kind: ExprKind::IntLit { value, ty }, span: self.spanned(lo) })
             }
             // phase 6 already joined adjacent literals into this one token
-            TokenKind::StrLit { value, enc: StrEnc::Plain } => {
+            TokenKind::StrLit { value, enc } => {
                 self.consume(1);
-                Ok(Expr { kind: ExprKind::StrLit { value }, span: self.spanned(lo) })
+                Ok(Expr { kind: ExprKind::StrLit { value, enc }, span: self.spanned(lo) })
             }
             // `true`/`false` are constants of type `bool`, values 1/0 (6.4.4.6).
             TokenKind::Kw(kw @ (Kw::_true | Kw::_false)) => {

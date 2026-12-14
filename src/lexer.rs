@@ -92,24 +92,42 @@ impl<'a> Lexer<'a> {
 
 /// Phases 5–7: promote each preprocessing token into a real token, and
 /// (phase 6) concatenate adjacent string literals into one token whose span
-/// covers the whole run.
+/// covers the whole run. Mixed prefixes follow 6.4.5p5: unprefixed adopts the
+/// other's prefix, conflicting prefixes are an error, and each token's escapes
+/// decode separately under the combined encoding.
 fn promote_all(tokens: Vec<PPToken>, mode: LangMode) -> Result<Vec<Token>> {
     let mut result: Vec<Token> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
 
-    for pp in tokens {
-        // `promote` yields a span-carrying `diagnostic::Error`; `?` folds it
-        // into `anyhow`, and `main` resolves it against `SOURCES`.
-        let token = pp.promote(mode)?;
-
-        if let TokenKind::StrLit { value, .. } = &token.kind
-            && let Some(Token { kind: TokenKind::StrLit { value: prev, .. }, span }) =
-                result.last_mut()
-        {
-            prev.extend_from_slice(value);
-            *span = span.union(&token.span);
-        } else {
-            result.push(token);
+    while i < tokens.len() {
+        if tokens[i].kind != PPKind::StrLit {
+            // `promote` yields a span-carrying `diagnostic::Error`; `?` folds it
+            // into `anyhow`, and `main` resolves it against `SOURCES`.
+            result.push(tokens[i].promote(mode)?);
+            i += 1;
+            continue;
         }
+        let start = i;
+        let mut enc = StrEnc::Plain;
+        while i < tokens.len() && tokens[i].kind == PPKind::StrLit {
+            let (tok_enc, _) = tokens[i].str_lit_parts();
+            if tok_enc != StrEnc::Plain {
+                if enc == StrEnc::Plain {
+                    enc = tok_enc;
+                } else if enc != tok_enc {
+                    return Err(tokens[i]
+                        .err("unsupported non-standard concatenation of string literals")
+                        .into());
+                }
+            }
+            i += 1;
+        }
+        let mut value = Vec::new();
+        for tok in &tokens[start..i] {
+            tok.encode_str_lit(enc, mode, &mut value)?;
+        }
+        let span = tokens[start].span.union(&tokens[i - 1].span);
+        result.push(Token { kind: TokenKind::StrLit { value, enc }, span });
     }
 
     Ok(result)
@@ -1123,6 +1141,76 @@ mod tests {
             r#"U'\x100000000'"#,
         ] {
             assert!(lex_mode(bad, c23).is_err(), "{bad} must fail");
+        }
+    }
+
+    #[test]
+    fn prefixed_string_literals_and_concat() {
+        let lex_mode = |s: &str, mode| {
+            let sm = SourceManager::new();
+            let src = sm.add_source(s, PathBuf::from("<test>"));
+            let toks = LogicalSource::from_physical(src, sm.chars(src)).tokenize(mode)?;
+            promote_all(toks.into_tokens(), mode)
+        };
+        let c17 = LangMode { std: Std::C17, gnu: false };
+
+        // UTF-8, UTF-16 (with surrogate pair for U+1F600), UTF-32, wide
+        let toks = lex_mode(
+            r#"u8"é" 0 u"a😀" 0 U"é😀" 0 L"\777\x12345678" 0 "\x1234" L"a" 0 "é" u"!" 0 "a" u8"b""#,
+            c17,
+        )
+        .unwrap();
+        let lits: Vec<_> = toks
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TokenKind::StrLit { value, enc } => Some((value.as_slice(), *enc)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lits.len(), 7);
+        assert_eq!(lits[0], (&[0xC3, 0xA9][..], StrEnc::Utf8));
+        assert_eq!(
+            lits[1],
+            (&[0x61, 0x00, 0x3D, 0xD8, 0x00, 0xDE][..], StrEnc::Utf16)
+        );
+        assert_eq!(
+            lits[2],
+            (
+                &[0xE9, 0x00, 0x00, 0x00, 0x00, 0xF6, 0x01, 0x00][..],
+                StrEnc::Utf32
+            )
+        );
+        assert_eq!(
+            lits[3],
+            (
+                &[0xFF, 0x01, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12][..],
+                StrEnc::Wide
+            )
+        );
+        // Mixed-prefix concatenation adopts prefix before escape decoding
+        assert_eq!(
+            lits[4],
+            (
+                &[0x34, 0x12, 0x00, 0x00, 0x61, 0x00, 0x00, 0x00][..],
+                StrEnc::Wide
+            )
+        );
+        assert_eq!(lits[5], (&[0xE9, 0x00, 0x21, 0x00][..], StrEnc::Utf16));
+        assert_eq!(lits[6], (&b"ab"[..], StrEnc::Utf8));
+
+        for bad in [
+            r#"L"a" u"b""#,
+            r#"u"a" U"b""#,
+            r#"u8"a" L"b""#,
+            r#"u8"a" u"b""#,
+            r#"u8"a" U"b""#,
+            r#"u"\x10000""#,
+            r#"L"\x100000000""#,
+            r#"U"\x100000000""#,
+            r#"u8"\400""#,
+            r#"u8"\x100""#,
+        ] {
+            assert!(lex_mode(bad, c17).is_err(), "{bad} must fail");
         }
     }
 }

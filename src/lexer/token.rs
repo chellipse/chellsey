@@ -167,10 +167,7 @@ pub enum CharEnc {
     Utf32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum StrEnc {
-    Plain,
-}
+pub use crate::types::StrEnc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, AsRefStr)]
 pub enum Punct {
@@ -826,13 +823,62 @@ impl PPToken {
         Ok((enc, &s[prefix_len + 1..s.len() - 1]))
     }
 
-    /// The contents between the quotes. Errors on encoding prefixes (TBD).
-    fn literal_body(&self, quote: char) -> Result<&str, Error> {
+    /// Split a string literal token into its encoding prefix and body.
+    pub(crate) fn str_lit_parts(&self) -> (StrEnc, &str) {
         let s = self.text.as_str();
-        if !s.starts_with(quote) {
-            return Err(self.err("encoding-prefixed literals are TBD"));
+        let (enc, prefix_len) = if s.starts_with("u8\"") {
+            (StrEnc::Utf8, 2)
+        } else if s.starts_with("L\"") {
+            (StrEnc::Wide, 1)
+        } else if s.starts_with("u\"") {
+            (StrEnc::Utf16, 1)
+        } else if s.starts_with("U\"") {
+            (StrEnc::Utf32, 1)
+        } else {
+            (StrEnc::Plain, 0)
+        };
+        (enc, &s[prefix_len + 1..s.len() - 1])
+    }
+
+    /// Decode this string literal token's escapes and source characters into
+    /// `out` using `enc` (which may come from an adjacent prefixed token in
+    /// phase 6 concatenation, C17 6.4.5p5).
+    pub(crate) fn encode_str_lit(
+        &self,
+        enc: StrEnc,
+        mode: LangMode,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let (_, body) = self.str_lit_parts();
+        let max_escape = match enc {
+            StrEnc::Plain | StrEnc::Utf8 => 0xFF,
+            StrEnc::Utf16 => 0xFFFF,
+            StrEnc::Wide | StrEnc::Utf32 => 0xFFFF_FFFF,
+        };
+        for c in self.decode_escapes(body, max_escape, mode)? {
+            match (enc, c) {
+                (StrEnc::Plain | StrEnc::Utf8, CChar::Unit(u)) => out.push(u as u8),
+                (StrEnc::Plain | StrEnc::Utf8, CChar::Char(ch)) => {
+                    out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                (StrEnc::Utf16, CChar::Unit(u)) => {
+                    out.extend_from_slice(&(u as u16).to_le_bytes());
+                }
+                (StrEnc::Utf16, CChar::Char(ch)) => {
+                    let mut buf = [0u16; 2];
+                    for unit in ch.encode_utf16(&mut buf) {
+                        out.extend_from_slice(&unit.to_le_bytes());
+                    }
+                }
+                (StrEnc::Wide | StrEnc::Utf32, CChar::Unit(u)) => {
+                    out.extend_from_slice(&u.to_le_bytes());
+                }
+                (StrEnc::Wide | StrEnc::Utf32, CChar::Char(ch)) => {
+                    out.extend_from_slice(&(ch as u32).to_le_bytes());
+                }
+            }
         }
-        Ok(&s[1..s.len() - 1])
+        Ok(())
     }
 
     /// 6.4.4.4 / 6.4.5 escape decoding, shared by char constants and string
@@ -991,15 +1037,10 @@ impl PPToken {
     }
 
     fn convert_str_lit(&self, mode: LangMode) -> Result<TokenKind, Error> {
-        let body = self.literal_body('"')?;
+        let (enc, _) = self.str_lit_parts();
         let mut value = Vec::new();
-        for c in self.decode_escapes(body, 0xFF, mode)? {
-            match c {
-                CChar::Unit(u) => value.push(u as u8),
-                CChar::Char(c) => value.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
-            }
-        }
-        Ok(TokenKind::StrLit { value, enc: StrEnc::Plain })
+        self.encode_str_lit(enc, mode, &mut value)?;
+        Ok(TokenKind::StrLit { value, enc })
     }
 
     /// Integer-suffix per 6.4.4.1: at most one `u`/`U` and one length
