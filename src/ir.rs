@@ -1,3 +1,4 @@
+pub(crate) mod analysis;
 mod lower;
 mod types;
 mod verify;
