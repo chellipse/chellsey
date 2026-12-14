@@ -297,7 +297,57 @@ fn is_ident_start(ch: char) -> bool {
 }
 
 fn is_ident_continue(ch: char) -> bool {
-    matches!(ch, '_' | '$') || ch.is_alphanumeric()
+    matches!(ch, '_' | '$') || ch.is_alphanumeric() || is_combining_mark(ch)
+}
+
+// XID_Continue's Mn/Mc marks and Other_ID_Continue characters that std's
+// Alphabetic/Alphanumeric properties miss (the principal combining
+// blocks, variation selectors, middle dots, and ZWJ/ZWNJ, which gcc
+// accepts in identifiers), approximated by block ranges.
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0711
+            | 0x0730..=0x074A
+            | 0x07A6..=0x07B0
+            | 0x0816..=0x082D
+            | 0x0859..=0x085B
+            | 0x08D3..=0x0902
+            | 0x093A
+            | 0x093C
+            | 0x0941..=0x0948
+            | 0x094D
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0981
+            | 0x09BC
+            | 0x09C1..=0x09C4
+            | 0x09CD
+            | 0x09E2..=0x09E3
+            | 0x20D0..=0x20F0
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x00B7
+            | 0x0387
+            | 0x1369..=0x1371
+            | 0x19DA
+            | 0xFF65
+            | 0x200C
+            | 0x200D
+    )
 }
 
 /// Normalize an identifier's spelling by decoding UCNs to their Unicode scalar
@@ -726,6 +776,12 @@ mod tests {
         assert_eq("\\U000000e9", Some("\\U000000e9"));
         assert_eq("é", Some("é"));
         assert_eq("a\\u00e91", Some("a\\u00e91"));
+        // combining marks (Mn) continue an identifier, by UCN or plain
+        assert_eq("a\\u0301", Some("a\\u0301"));
+        assert_eq("a\u{301}", Some("a\u{301}"));
+        assert_eq("a\\u20d0", Some("a\\u20d0"));
+        assert_eq("a\\u00b7", Some("a\\u00b7"));
+        assert_eq("\\u0301a", None);
         assert_eq("\\u0041", None);
         // `$` is an identifier character here, spelled plain or by UCN
         assert_eq("\\u0024", Some("\\u0024"));

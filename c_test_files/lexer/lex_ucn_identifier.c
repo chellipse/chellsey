@@ -15,6 +15,10 @@ int main(void) {
        `$` (gcc accepts; 6.4.3p2 allows $ below 0x00A0) */
     int \u0024x = 1;
     int a\u0024b = 2;
+    /* combining marks continue an identifier (XID_Continue) */
+    int a\u0301 = 1;
+    int b\u20d0 = 2;
     return é + \U000000e9 - 20 + aé1 + CAT(a, \u00e91) - 7 + α + 中
-         + é_mac + \u03b1_mac + WRAP(4) + \u0024x + a\u0024b - 3;
+         + é_mac + \u03b1_mac + WRAP(4) + \u0024x + a\u0024b - 3
+         + a\u0301 + b\u20d0 - 3;
 }
