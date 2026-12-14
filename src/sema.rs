@@ -1694,6 +1694,9 @@ impl Sema {
         if *elem.unqual_top() == CType::Void {
             return Err(err("declaration of an array of `void`"));
         }
+        if has_flexible_member(&elem) {
+            return Err(err("invalid use of structure with flexible array member"));
+        }
         let Some(layout) = elem.layout() else {
             return Err(err("array type has incomplete element type"));
         };
@@ -2197,6 +2200,11 @@ impl Sema {
             if name.is_none() && !anonymous {
                 // a nested tag declaration, or a declaration of nothing
                 continue;
+            }
+            if has_flexible_member(&ty) {
+                return Err(err(
+                    "invalid use of structure with flexible array member".into()
+                ));
             }
             let shown = name.as_deref().unwrap_or("<anonymous>");
             if let CType::Func(_) = ty.unqual_top() {
@@ -8329,6 +8337,13 @@ fn can_init_array_from_string(ty: &CType, enc: StrEnc) -> bool {
 /// A string literal's array type, its null terminator counted (C17 6.4.5p6,
 /// C23 6.4.5p6): `u8"..."` is `char[N]` before C23 and `unsigned char[N]`
 /// (`char8_t`) from C23.
+/// A structure or union type carrying a flexible array member
+/// (6.7.2.1p18): such a type may not be a member of a structure or an
+/// element of an array.
+fn has_flexible_member(ty: &CType) -> bool {
+    matches!(ty.unqual_top(), CType::Record(r) if r.0.def().is_some_and(|d| d.flexible))
+}
+
 fn string_literal_type(value: &[u8], enc: StrEnc, mode: LangMode) -> CType {
     let elem = match enc {
         StrEnc::Plain => IntTy::Char,
