@@ -1278,6 +1278,8 @@ pub enum ExprKind {
     Call { callee: Box<Expr>, args: Vec<Expr> },
     // `(ty) expr` (6.5.4)
     Cast { ty: ParsedType, expr: Box<Expr> },
+    // `(ty){ init-list }` (6.5.2.5); a storage-class specifier is C23's
+    CompoundLit(ParsedType, StorageSpecs, Box<Initializer>),
     // `&expr` (6.5.3.2)
     AddrOf { expr: Box<Expr> },
     // `*expr` (6.5.3.2)

@@ -2571,6 +2571,7 @@ impl Sema {
                 Ok(())
             }
             ExprKind::TypesCompatible { .. } => Ok(()),
+            ExprKind::CompoundLit(_, _, init) => self.collect_labels_init(init, func),
             ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::Assign { lhs, rhs }
             | ExprKind::CompoundAssign { lhs, rhs, .. }
@@ -4897,6 +4898,9 @@ impl Sema {
             }
             ExprKind::Unary { op, expr: inner } => self.check_unary(op, *inner, span),
             ExprKind::Cast { ty, expr: inner } => self.check_cast(ty, *inner, span),
+            ExprKind::CompoundLit(..) => {
+                Err(span.into_error(anyhow!("compound literals are not yet supported (TBD)")))
+            }
             ExprKind::Binary { op, lhs, rhs } => self.check_binary(op, *lhs, *rhs, span),
             ExprKind::SizeofExpr { expr: inner } => self.check_sizeof_expr(*inner, span),
             ExprKind::SizeofType { ty } => self.check_sizeof_or_alignof_type(ty, false, span),
@@ -6798,6 +6802,9 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
         }
         ExprKind::Cast { ty, expr } | ExprKind::VaArg { ap: expr, ty } => {
             type_mentions(ty, name) || expr_mentions(expr, name)
+        }
+        ExprKind::CompoundLit(ty, _, init) => {
+            type_mentions(ty, name) || initializer_mentions(init, name)
         }
         ExprKind::TypesCompatible { lhs, rhs } => {
             type_mentions(lhs, name) || type_mentions(rhs, name)

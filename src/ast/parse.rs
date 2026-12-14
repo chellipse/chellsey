@@ -1556,22 +1556,52 @@ impl Parser {
     fn type_name_ahead(&self) -> bool {
         match self.peek2().map(|t| &t.kind) {
             Some(TokenKind::Kw(Kw::attribute)) => true,
+            // C23 compound literals may carry `static` or `constexpr`
+            Some(TokenKind::Kw(Kw::_static | Kw::constexpr | Kw::thread_local)) => true,
             Some(kind) => self.is_type_start(kind),
             None => false,
         }
     }
 
     fn parse_type_name(&mut self) -> Result<ParsedType> {
+        Ok(self.parse_type_name_storage(false)?.0)
+    }
+
+    // A type name plus any storage-class specifier in its run, when the
+    // caller allows one (only a compound literal's type name may carry
+    // one, and only in C23; sema checks the mode)
+    fn parse_type_name_storage(
+        &mut self,
+        allow_storage: bool,
+    ) -> Result<(ParsedType, StorageSpecs)> {
         if self.at_c23_attr_start() {
             return Err(self.error("expected a type specifier"));
         }
-        let (_, _, base_ty, quals, spec_attrs, _) = self.parse_type_specifiers(false, false)?;
+        let lo = self.cursor;
+        let (storage, func_specs, base_ty, quals, spec_attrs, _) =
+            self.parse_type_specifiers(allow_storage, false)?;
+        if allow_storage {
+            // only a compound literal's `static`/`constexpr` may join the
+            // type name; other storage and function specifiers keep the
+            // errors a plain type name gives them
+            if func_specs.inline || func_specs.noreturn {
+                return Err(self.error_at(lo, "function specifier in a type name"));
+            }
+            let invalid = match storage.class {
+                None => matches!(base_ty, ParsedBase::Auto(_)),
+                Some(StorageClass::Static | StorageClass::Constexpr) => false,
+                Some(_) => true,
+            };
+            if invalid {
+                return Err(self.error_at(lo, "storage class specifier in a type name"));
+            }
+        }
         let base = qualified_base(quals, base_ty);
         let (_, derived, trailing) = self.parse_declarator(Naming::Abstract)?;
         self.pending_asm = None;
         let mut attrs = spec_attrs;
         attrs.extend(trailing);
-        Ok(ParsedType { base, derived, attrs })
+        Ok((ParsedType { base, derived, attrs }, storage))
     }
 
     fn parse_ident(&mut self) -> Result<String> {
@@ -2146,10 +2176,20 @@ impl Parser {
         if self.at(TokenKind::Punct(Punct::LParen)) && self.type_name_ahead() {
             let lo = self.cursor;
             self.consume(1);
-            let ty = self.parse_type_name()?;
+            let (ty, storage) = self.parse_type_name_storage(true)?;
             self.consume_expect(TokenKind::Punct(Punct::RParen))?;
             if self.at(TokenKind::Punct(Punct::LBrace)) {
-                return Err(self.error("compound literals are not yet supported (TBD)"));
+                // a compound literal (6.5.2.5) is a postfix expression, so
+                // subscript, member, and call operators may follow it
+                let init = self.nested("initializer", Self::parse_initializer)?;
+                let expr = Expr {
+                    kind: ExprKind::CompoundLit(ty, storage, Box::new(init)),
+                    span: self.spanned(lo),
+                };
+                return self.parse_postfix_tail(expr, lo);
+            }
+            if storage != StorageSpecs::default() {
+                return Err(self.error_at(lo, "storage class specifier in a type name"));
             }
             let expr = self.nested("expression", Self::parse_cast_expr)?;
             return Ok(Expr {
@@ -2206,8 +2246,23 @@ impl Parser {
                 self.consume(1);
                 if self.at(TokenKind::Punct(Punct::LParen)) && self.type_name_ahead() {
                     self.consume(1);
-                    let ty = self.parse_type_name()?;
+                    let (ty, storage) = self.parse_type_name_storage(true)?;
                     self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                    if self.at(TokenKind::Punct(Punct::LBrace)) {
+                        // `sizeof` of a compound literal: the operand is
+                        // the literal, not the type name before it
+                        let init = self.nested("initializer", Self::parse_initializer)?;
+                        let expr = Expr {
+                            kind: ExprKind::CompoundLit(ty, storage, Box::new(init)),
+                            span: self.spanned(lo),
+                        };
+                        let expr = self.parse_postfix_tail(expr, lo)?;
+                        let kind = ExprKind::SizeofExpr { expr: Box::new(expr) };
+                        return Ok(Expr { kind, span: self.spanned(lo) });
+                    }
+                    if storage != StorageSpecs::default() {
+                        return Err(self.error_at(lo, "storage class specifier in a type name"));
+                    }
                     let kind = ExprKind::SizeofType { ty };
                     return Ok(Expr { kind, span: self.spanned(lo) });
                 }
@@ -2237,9 +2292,15 @@ impl Parser {
     /// and is built as exactly that pair of nodes.
     fn parse_postfix(&mut self) -> Result<Expr> {
         let lo = self.cursor;
-        // a left-nested fold, like the comma operator's
+        let expr = self.parse_primary()?;
+        self.parse_postfix_tail(expr, lo)
+    }
+
+    // The postfix chain after a primary, or after a compound literal whose
+    // head `parse_cast_expr` built: a left-nested fold, like the comma
+    // operator's.
+    fn parse_postfix_tail(&mut self, mut expr: Expr, lo: usize) -> Result<Expr> {
         let base = self.depth;
-        let mut expr = self.parse_primary()?;
         loop {
             let kind = match self.peek().ok().map(|t| t.kind.clone()) {
                 Some(TokenKind::Punct(Punct::LParen)) => {
