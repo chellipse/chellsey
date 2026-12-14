@@ -641,6 +641,15 @@ impl<'a> FuncSel<'a> {
                 code.push(MInst::Store { addr: Mem::Indirect(Reg::Rcx), src: Reg::Rax, width });
                 Ok(())
             }
+            // nothing is live in registers between instructions, so the
+            // string-move registers are free (and DF is clear, psABI §3.2.1)
+            InstKind::Copy { dst, src, size } => {
+                self.load_val(src, Reg::Rsi, code)?;
+                self.load_val(dst, Reg::Rdi, code)?;
+                code.push(MInst::MovImm { dst: Reg::Rcx, imm: *size as i64 });
+                code.push(MInst::RepMovsb);
+                Ok(())
+            }
             InstKind::Call { dst, callee, args } => {
                 let call_plan = &self.call_plans[*callee];
                 let callee_name = &self.decls[*callee].name;

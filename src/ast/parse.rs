@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use anyhow::anyhow;
 
@@ -27,6 +29,8 @@ pub struct Parser {
     // typedef `T` and vice versa; `false` is recorded explicitly because an
     // absent name and a shadowed name must both read as "not a type".
     scopes: Vec<HashMap<String, bool>>,
+    // the next `RecordSpec::id`
+    next_record: u32,
 }
 
 impl Parser {
@@ -37,6 +41,7 @@ impl Parser {
             cursor: 0,
             depth: 0,
             scopes: vec![HashMap::new()],
+            next_record: 0,
         }
     }
 
@@ -413,7 +418,13 @@ impl Parser {
             self.cursor = save;
         }
         let (storage, func_specs, base, spec_attrs, item_lo, name, mut derived, trailing_attrs) =
-            self.parse_decl_head()?;
+            match self.parse_decl_head()? {
+                DeclHead::Tag(spec, attrs) => {
+                    let kind = ExtDeclKind::TagDecl(spec, attrs);
+                    return Ok(ExtDecl { kind, span: self.spanned(lo) });
+                }
+                DeclHead::Item(item) => item,
+            };
 
         // `{` opens a function definition when the sole declarator derives a
         // function first (6.9.2).
@@ -485,27 +496,23 @@ impl Parser {
 
     /// Parse `declaration-specifiers` and the first declarator (6.7.1), shared
     /// by external declarations, function definitions, and block declarations.
-    fn parse_decl_head(
-        &mut self,
-    ) -> Result<(
-        Option<StorageClass>,
-        FuncSpecs,
-        ParsedBase,
-        Vec<Attr>,
-        usize,
-        String,
-        Vec<Derived>,
-        Vec<Attr>,
-    )> {
+    fn parse_decl_head(&mut self) -> Result<DeclHead> {
         let (storage, func_specs, base_ty, quals, spec_attrs) = self.parse_type_specifiers(true)?;
         let base = qualified_base(quals, base_ty);
         if self.at(TokenKind::Punct(Punct::SemiColon)) {
+            // `struct S;`, `struct S { ... };`: the declaration is the tag's
+            // (N3220 6.7.3.4p7), and a storage class on it is useless but
+            // harmless; nothing else may declare no declarator
+            if let ParsedBase::Record { spec, .. } = base {
+                self.consume(1);
+                return Ok(DeclHead::Tag(spec, spec_attrs));
+            }
             return Err(self.error("declaration must declare an identifier"));
         }
         let item_lo = self.cursor;
         let (name, derived, trailing_attrs) = self.parse_declarator(Naming::Required)?;
         let name = name.ok_or_else(|| self.error("expected an identifier"))?;
-        Ok((
+        Ok(DeclHead::Item((
             storage,
             func_specs,
             base,
@@ -514,7 +521,7 @@ impl Parser {
             name,
             derived,
             trailing_attrs,
-        ))
+        )))
     }
 
     /// Parse an optional initializer for the first declarator, any remaining
@@ -632,6 +639,8 @@ impl Parser {
     )> {
         // the base-type keyword, at most one of: void bool char int float double
         let mut base: Option<Kw> = None;
+        // a struct/union specifier, which excludes every other type specifier
+        let mut record: Option<Rc<RecordSpec>> = None;
         // attribute specifiers anywhere in the run (6.7.13)
         let mut attrs: Vec<Attr> = Vec::new();
         // type qualifiers (6.7.4), in any position and any number of times
@@ -670,6 +679,7 @@ impl Parser {
                 // declarator's name — `int T;` and `T T;` declare a variable
                 // `T`, they do not repeat the type.
                 if typedef_name.is_some()
+                    || record.is_some()
                     || base.is_some()
                     || signed.is_some()
                     || short
@@ -747,6 +757,13 @@ impl Parser {
                 Kw::alignas => {
                     return Err(self.error("`alignas` is not yet supported (TBD)"));
                 }
+                Kw::_struct | Kw::union => {
+                    if record.is_some() {
+                        return Err(self.error("two base types in one specifier run"));
+                    }
+                    record = Some(self.parse_record_spec()?);
+                    continue;
+                }
                 kw if is_type_kw(kw) => {
                     return Err(self.error("this type specifier is not yet supported (TBD)"));
                 }
@@ -755,6 +772,13 @@ impl Parser {
             self.consume(1);
         }
         self.reject_tbd_syntax()?;
+        if let Some(spec) = record {
+            if typedef_name.is_some() || base.is_some() || signed.is_some() || short || longs > 0 {
+                return Err(self.error("two base types in one specifier run"));
+            }
+            let base = ParsedBase::Record { quals: Quals::NONE, spec };
+            return Ok((storage, func_specs, base, quals, attrs));
+        }
 
         // A typedef name *is* the type: a keyword specifier after it
         // (`T int`, `T unsigned`) puts two type specifiers in one run.
@@ -817,6 +841,108 @@ impl Parser {
             Some(_) => unreachable!("base is only set to a base-type keyword"),
         };
         Ok((storage, func_specs, ParsedBase::Type(ty), quals, attrs))
+    }
+
+    /// `struct-or-union identifier? { member-declaration-list }` or
+    /// `struct-or-union identifier` (N3220 6.7.3.2), from the keyword on.
+    fn parse_record_spec(&mut self) -> Result<Rc<RecordSpec>> {
+        let lo = self.cursor;
+        let kind = if self.at(TokenKind::Kw(Kw::_struct)) {
+            RecordKind::Struct
+        } else {
+            RecordKind::Union
+        };
+        self.consume(1);
+        // attributes between the keyword and the tag appertain to the type
+        let attrs = if self.at_attr_start() {
+            self.parse_attrs()?
+        } else {
+            Vec::new()
+        };
+        let tag = match self.peek()?.kind {
+            TokenKind::Ident { .. } => Some(self.parse_ident()?),
+            _ => None,
+        };
+        let members = if self.at(TokenKind::Punct(Punct::LBrace)) {
+            Some(RefCell::new(
+                self.nested("declaration", Self::parse_member_decls)?,
+            ))
+        } else if tag.is_none() {
+            return Err(self.error("expected `{` or a tag name"));
+        } else {
+            None
+        };
+        let id = self.next_record;
+        self.next_record += 1;
+        Ok(Rc::new(RecordSpec {
+            id,
+            kind,
+            tag,
+            members,
+            attrs,
+            span: self.spanned(lo),
+        }))
+    }
+
+    /// `{ member-declaration-list }` (N3220 6.7.3.2): member declarations,
+    /// each a specifier run and declarators that may carry `: width`, or a
+    /// `_Static_assert`.
+    fn parse_member_decls(&mut self) -> Result<Vec<MemberDecl>> {
+        self.consume_expect(TokenKind::Punct(Punct::LBrace))?;
+        let mut members = Vec::new();
+        while !self.eat(TokenKind::Punct(Punct::RBrace)) {
+            let lo = self.cursor;
+            if self.at(TokenKind::Kw(Kw::static_assert)) {
+                let (expr, message) = self.parse_static_assert()?;
+                members.push(MemberDecl::StaticAssert { expr, message, span: self.spanned(lo) });
+                continue;
+            }
+            if !self.is_type_start(&self.peek()?.kind) && !self.at_attr_start() {
+                return Err(self.error("expected a member declaration"));
+            }
+            // Member names live in the record's own name space (6.2.3), so
+            // they are never bound in the lexer-hack scopes: `T T;` declares
+            // a member `T` and leaves the typedef `T` visible.
+            let (_, _, base_ty, quals, spec_attrs) = self.parse_type_specifiers(false)?;
+            let base = qualified_base(quals, base_ty);
+            // specifiers alone: an anonymous member, or a nested tag declaration
+            if self.eat(TokenKind::Punct(Punct::SemiColon)) {
+                let ty = ParsedType { base, derived: Vec::new(), attrs: spec_attrs };
+                let span = self.spanned(lo);
+                let attrs = Vec::new();
+                members.push(MemberDecl::Field { ty, name: None, bits: None, attrs, span });
+                continue;
+            }
+            loop {
+                let item_lo = self.cursor;
+                let (name, derived, mut attrs) = if self.at(TokenKind::Punct(Punct::Colon)) {
+                    (None, Vec::new(), Vec::new())
+                } else {
+                    self.parse_declarator(Naming::Required)?
+                };
+                let bits = if self.eat(TokenKind::Punct(Punct::Colon)) {
+                    Some(self.parse_cond()?)
+                } else {
+                    None
+                };
+                if self.at_attr_start() {
+                    attrs.extend(self.parse_attrs()?);
+                }
+                self.reject_tbd_syntax()?;
+                members.push(MemberDecl::Field {
+                    ty: ParsedType { base: base.clone(), derived, attrs: spec_attrs.clone() },
+                    name,
+                    bits,
+                    attrs,
+                    span: self.spanned(item_lo),
+                });
+                if !self.eat(TokenKind::Punct(Punct::Comma)) {
+                    break;
+                }
+            }
+            self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
+        }
+        Ok(members)
     }
 
     /// A declarator (6.7.6) — or, under `Naming::Abstract`, an abstract one
@@ -1145,7 +1271,13 @@ impl Parser {
     fn parse_decl(&mut self) -> Result<Stmt> {
         let lo = self.cursor;
         let (storage, func_specs, base, spec_attrs, item_lo, name, derived, trailing_attrs) =
-            self.parse_decl_head()?;
+            match self.parse_decl_head()? {
+                DeclHead::Tag(spec, attrs) => {
+                    let kind = StmtKind::TagDecl(spec);
+                    return Ok(Stmt { kind, attrs, span: self.spanned(lo) });
+                }
+                DeclHead::Item(item) => item,
+            };
         let declarators = self.parse_init_declarator_list(
             storage,
             func_specs,
@@ -1668,6 +1800,12 @@ impl Parser {
                     let (inc, expr) = (p == Punct::PlusPlus, Box::new(expr));
                     ExprKind::IncDec { pre: false, inc, expr }
                 }
+                Some(TokenKind::Punct(p @ (Punct::Dot | Punct::Arrow))) => {
+                    self.deepen("expression", 1)?;
+                    self.consume(1);
+                    let name = self.parse_ident()?;
+                    ExprKind::Member { expr: Box::new(expr), name, arrow: p == Punct::Arrow }
+                }
                 _ => {
                     self.depth = base;
                     return Ok(expr);
@@ -1723,6 +1861,30 @@ impl Parser {
                 let inner = self.parse_expr()?;
                 self.consume_expect(TokenKind::Punct(Punct::RParen))?;
                 Ok(inner)
+            }
+            TokenKind::Ident { value }
+                if value == "__builtin_offsetof"
+                    && matches!(
+                        self.peek2().map(|t| &t.kind),
+                        Some(TokenKind::Punct(Punct::LParen))
+                    ) =>
+            {
+                self.consume(2);
+                let ty = self.parse_type_name()?;
+                self.consume_expect(TokenKind::Punct(Punct::Comma))?;
+                let mut path = vec![OffsetofStep::Member(self.parse_ident()?)];
+                loop {
+                    if self.eat(TokenKind::Punct(Punct::Dot)) {
+                        path.push(OffsetofStep::Member(self.parse_ident()?));
+                    } else if self.eat(TokenKind::Punct(Punct::LBracket)) {
+                        path.push(OffsetofStep::Index(self.parse_expr()?));
+                        self.consume_expect(TokenKind::Punct(Punct::RBracket))?;
+                    } else {
+                        break;
+                    }
+                }
+                self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                Ok(Expr { kind: ExprKind::Offsetof { ty, path }, span: self.spanned(lo) })
             }
             TokenKind::Ident { value } => {
                 self.consume(1);
@@ -1927,8 +2089,30 @@ fn qualified_base(quals: Quals, base: ParsedBase) -> ParsedBase {
     match base {
         ParsedBase::Typedef(name, _) => ParsedBase::Typedef(name, quals),
         ParsedBase::Type(ty) => ParsedBase::Type(CType::qualified(quals, ty)),
+        ParsedBase::Record { spec, .. } => ParsedBase::Record { quals, spec },
     }
 }
+
+/// A declaration's specifiers and first declarator, or a declaration of a
+/// struct/union tag alone (N3220 6.7.1).
+enum DeclHead {
+    Tag(Rc<RecordSpec>, Vec<Attr>),
+    Item(DeclItem),
+}
+
+// The storage class, function specifiers, base type, specifier attributes,
+// the declarator's first token, its name, its derivations, and the
+// attributes after it.
+type DeclItem = (
+    Option<StorageClass>,
+    FuncSpecs,
+    ParsedBase,
+    Vec<Attr>,
+    usize,
+    String,
+    Vec<Derived>,
+    Vec<Attr>,
+);
 
 /// Whether a declarator names what it declares: always in a declaration,
 /// optionally in a parameter, never in a type name (6.7.7).

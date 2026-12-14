@@ -1,4 +1,6 @@
+use std::cell::{OnceCell, RefCell};
 use std::fmt;
+use std::rc::Rc;
 
 use crate::diagnostic::Span;
 use crate::lexer::{IntLen, IntSuf};
@@ -67,6 +69,133 @@ pub enum CType {
     Array(Box<CType>, Option<u64>),
     Func(Box<FuncTy>),
     Qual(Quals, Box<CType>),
+    Record(RecordRef),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    Struct,
+    Union,
+}
+
+impl RecordKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            RecordKind::Struct => "struct",
+            RecordKind::Union => "union",
+        }
+    }
+}
+
+/// A structure or union type (N3220 6.7.3.2). Each declaration that
+/// introduces a record creates one, and the type's identity is that
+/// declaration: two `RecordRef`s are the same type iff they share the
+/// `Record` (6.7.3.4p5). The members arrive once, when the definition's `}`
+/// completes the type (6.7.3.2p8); until then it is incomplete.
+pub struct Record {
+    pub kind: RecordKind,
+    pub tag: Option<String>,
+    def: OnceCell<RecordDef>,
+}
+
+/// A completed record: its members at their byte offsets and its layout
+/// (x86-64 psABI §3.1.2). `flexible` marks a trailing flexible array member.
+#[derive(Debug)]
+pub struct RecordDef {
+    pub members: Vec<Member>,
+    pub layout: Layout,
+    pub flexible: bool,
+}
+
+/// One member; an anonymous structure or union member has no name and its
+/// members are found through it (6.7.3.2p15).
+#[derive(Debug)]
+pub struct Member {
+    pub name: Option<String>,
+    pub ty: CType,
+    pub offset: u64,
+}
+
+impl Record {
+    pub fn new(kind: RecordKind, tag: Option<String>) -> Self {
+        Self { kind, tag, def: OnceCell::new() }
+    }
+
+    pub fn def(&self) -> Option<&RecordDef> {
+        self.def.get()
+    }
+
+    /// Complete the type; a record is completed at most once.
+    pub fn complete(&self, def: RecordDef) {
+        if self.def.set(def).is_err() {
+            panic!("record completed twice");
+        }
+    }
+
+    /// The member called `name`, searching anonymous members too, with its
+    /// byte offset from the start of this record.
+    pub fn member(&self, name: &str) -> Option<(&CType, u64)> {
+        for m in &self.def()?.members {
+            match &m.name {
+                Some(n) if n == name => return Some((&m.ty, m.offset)),
+                Some(_) => {}
+                None => {
+                    let CType::Record(inner) = m.ty.unqual_top() else {
+                        continue;
+                    };
+                    if let Some((ty, off)) = inner.0.member(name) {
+                        return Some((ty, m.offset + off));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Does any member, at any depth, have a `const`-qualified type? Such a
+    /// record is not a modifiable lvalue (N3220 6.3.2.1p1).
+    pub fn has_const_member(&self) -> bool {
+        self.def().is_some_and(|d| {
+            d.members.iter().any(|m| {
+                let mut ty = &m.ty;
+                while let CType::Array(elem, _) = ty.unqual_top() {
+                    ty = elem;
+                }
+                ty.quals().contains(Quals::CONST)
+                    || matches!(ty.unqual_top(), CType::Record(r) if r.0.has_const_member())
+            })
+        })
+    }
+}
+
+/// A shared handle on a `Record`, compared by identity. A self-referential
+/// record (`struct node { struct node *next; }`) forms an `Rc` cycle; types
+/// live as long as the compilation, so the cycle is never collected.
+#[derive(Clone)]
+pub struct RecordRef(pub Rc<Record>);
+
+impl PartialEq for RecordRef {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for RecordRef {}
+
+impl fmt::Display for RecordRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0.tag {
+            Some(tag) => write!(f, "{} {tag}", self.0.kind.name()),
+            None => write!(f, "{} <anonymous>", self.0.kind.name()),
+        }
+    }
+}
+
+// Members are omitted: a self-referential record would recurse forever.
+impl fmt::Debug for RecordRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")
+    }
 }
 
 // Parameter types are stored adjusted, which is what function compatibility
@@ -288,6 +417,7 @@ impl CType {
                 let elem = elem.layout()?;
                 Some(Layout { size: elem.size * n, align: elem.align })
             }
+            CType::Record(r) => r.0.def().map(|d| d.layout),
             CType::Qual(..) => unreachable!("unqual_top peels the wrapper"),
         }
     }
@@ -331,8 +461,31 @@ impl CType {
     pub fn is_object(&self) -> bool {
         matches!(
             self.unqual_top(),
-            CType::Int(_) | CType::Float | CType::Double | CType::Ptr(_) | CType::Array(..)
+            CType::Int(_)
+                | CType::Float
+                | CType::Double
+                | CType::Ptr(_)
+                | CType::Array(..)
+                | CType::Record(_)
         )
+    }
+
+    /// This type with `quals` added at its own level; an array's qualifiers
+    /// are its element's (N3220 6.7.4.1p10). Used to qualify a member by
+    /// the qualifiers of the record it is accessed through (6.5.3.4p3).
+    pub fn add_quals(&self, quals: Quals) -> CType {
+        match self.unqual_top() {
+            CType::Array(elem, n) => CType::Array(Box::new(elem.add_quals(quals)), *n),
+            inner => CType::qualified(self.quals() | quals, inner.clone()),
+        }
+    }
+
+    /// The record type, if this is a structure or union.
+    pub fn record(&self) -> Option<&RecordRef> {
+        match self.unqual_top() {
+            CType::Record(r) => Some(r),
+            _ => None,
+        }
     }
 
     /// This type with every derivation level's qualifiers removed.
@@ -509,6 +662,7 @@ impl fmt::Display for CType {
             CType::Float => f.write_str("float")?,
             CType::Double => f.write_str("double")?,
             CType::Func(sig) => return write!(f, "{} (function)", sig.ret),
+            CType::Record(r) => write!(f, "{r}")?,
             CType::Ptr(_) | CType::Array(..) | CType::Qual(..) => unreachable!("peeled above"),
         }
         match decl.chars().next() {
@@ -596,11 +750,54 @@ pub struct ParsedType {
 /// the run named, carrying the run's qualifiers for sema to apply to the
 /// type the name denotes — `const P` qualifies the pointer `P` names, not
 /// whatever `P`'s own specifiers said. The parser tracks *that* a name is a
-/// typedef (the lexer hack); what type it names is sema's, by scope.
+/// typedef (the lexer hack); what type it names is sema's, by scope. A
+/// struct/union specifier likewise is sema's to resolve (its tag is scoped).
 #[derive(Debug, Clone)]
 pub enum ParsedBase {
     Type(CType),
     Typedef(String, Quals),
+    Record { quals: Quals, spec: Rc<RecordSpec> },
+}
+
+/// A `struct`/`union` specifier (N3220 6.7.3.2): `members` is `None` without
+/// a `{ ... }` body. The declarators of one declaration share the specifier,
+/// so `id` lets sema resolve (and define) it once per declaration — taking
+/// the member declarations out as it does.
+#[derive(Debug)]
+pub struct RecordSpec {
+    pub id: u32,
+    pub kind: RecordKind,
+    pub tag: Option<String>,
+    pub members: Option<RefCell<Vec<MemberDecl>>>,
+    // attributes between the keyword and the tag (6.7.3.2p1)
+    pub attrs: Vec<Attr>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub enum MemberDecl {
+    // a member declarator; `name` is `None` for an anonymous record member
+    // or a specifier-only declaration, `bits` is a bit-field width, `attrs`
+    // follow the declarator
+    Field {
+        ty: ParsedType,
+        name: Option<String>,
+        bits: Option<Expr>,
+        attrs: Vec<Attr>,
+        span: Span,
+    },
+    StaticAssert {
+        expr: Expr,
+        message: Option<String>,
+        span: Span,
+    },
+}
+
+/// One step of `__builtin_offsetof`'s member designator (GCC; N3220 7.21p3).
+#[derive(Debug)]
+pub enum OffsetofStep {
+    Member(String),
+    Index(Expr),
 }
 
 /// A storage-class specifier (N3220 6.7.2). Parsed once, in
@@ -702,6 +899,9 @@ pub enum ExtDeclKind {
     FuncDef { header: FuncHeader, body: Stmt },
     // `specifiers init-declarator-list ;` (N3220 6.7.1, 6.9)
     Decl(Vec<InitDeclarator>),
+    // `struct-or-union-specifier ;`: declares or defines only the tag
+    // (6.7.3.4), with the specifier run's attributes
+    TagDecl(Rc<RecordSpec>, Vec<Attr>),
 }
 
 #[derive(Debug)]
@@ -812,6 +1012,7 @@ pub enum StmtKind {
         body: Option<Box<Stmt>>,
     },
     Decl(Vec<InitDeclarator>),
+    TagDecl(Rc<RecordSpec>),
     // a block-scope `_Static_assert` declaration (6.7.12); checked in sema, emits no code
     StaticAssert {
         expr: Expr,
@@ -863,6 +1064,10 @@ pub enum ExprKind {
     SizeofType { ty: ParsedType },
     // `alignof ( type-name )` / `_Alignof ( type-name )` (6.5.4.5)
     Alignof { ty: ParsedType },
+    // `expr.name` / `expr->name` (6.5.3.4)
+    Member { expr: Box<Expr>, name: String, arrow: bool },
+    // `__builtin_offsetof ( type-name , member-designator )` (GCC)
+    Offsetof { ty: ParsedType, path: Vec<OffsetofStep> },
 }
 
 /// Binary operators (FE-19). The full set is defined; only `+ - * / %` are

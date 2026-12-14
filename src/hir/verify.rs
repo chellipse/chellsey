@@ -345,6 +345,13 @@ impl Checker<'_> {
                 self.check_value_shape(val, *ty, "stored value")
             }
             InstKind::StorePtr { .. } => Ok(()),
+            InstKind::Copy { dst, src, size, .. } => {
+                if *size == 0 {
+                    return Err("copy of zero bytes".into());
+                }
+                self.check_value_shape(dst, Type::Ptr, "copy destination")?;
+                self.check_value_shape(src, Type::Ptr, "copy source")
+            }
         }
     }
 
@@ -439,6 +446,7 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::StoreLocal { val, .. }
         | InstKind::LoadPtr { addr: val, .. } => vec![val],
         InstKind::StorePtr { addr, val, .. } => vec![addr, val],
+        InstKind::Copy { dst, src, .. } => vec![dst, src],
         InstKind::LoadLocal { .. } | InstKind::AddrLocal { .. } => vec![],
         InstKind::Call { args, .. } => args.iter().collect(),
     }
@@ -459,6 +467,7 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::Convert { .. }
         | InstKind::LoadPtr { .. }
         | InstKind::StorePtr { .. }
+        | InstKind::Copy { .. }
         | InstKind::Call { .. } => None,
     }
 }

@@ -311,6 +311,12 @@ fn verify_inst_contract(
             }
             Ok(None)
         }
+        InstKind::Copy { size, .. } => {
+            if *size == 0 {
+                return Err("copy of zero bytes".into());
+            }
+            Ok(None)
+        }
         InstKind::Call { dst, callee, args } => {
             let Some(callee_decl) = decls.get(*callee) else {
                 return Err(format!("call to nonexistent declaration {callee}"));
@@ -361,6 +367,10 @@ fn verify_inst_operands(
         InstKind::StorePtr { addr, val, ty } => {
             check_int_ptr_value(addr, def_shape, "pointer store address")?;
             check_store_value(val, *ty, def_shape, "pointer store value")
+        }
+        InstKind::Copy { dst, src, .. } => {
+            check_int_ptr_value(dst, def_shape, "copy destination")?;
+            check_int_ptr_value(src, def_shape, "copy source")
         }
         InstKind::Call { callee, args, .. } => {
             let callee_decl = &decls[*callee];
@@ -664,6 +674,7 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::Store { val, .. }
         | InstKind::LoadPtr { addr: val, .. } => vec![val],
         InstKind::StorePtr { addr, val, .. } => vec![addr, val],
+        InstKind::Copy { dst, src, .. } => vec![dst, src],
         InstKind::Load { .. } | InstKind::SlotAddr { .. } => vec![],
         InstKind::Call { args, .. } => args.iter().collect(),
     }
@@ -683,6 +694,7 @@ fn inst_slot(kind: &InstKind) -> Option<SlotId> {
         | InstKind::Convert { .. }
         | InstKind::LoadPtr { .. }
         | InstKind::StorePtr { .. }
+        | InstKind::Copy { .. }
         | InstKind::Call { .. } => None,
     }
 }

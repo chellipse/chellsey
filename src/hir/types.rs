@@ -80,7 +80,7 @@ impl Inst {
             | InstKind::AddrLocal { dst, .. }
             | InstKind::LoadPtr { dst, .. } => Some(*dst),
             InstKind::Call { dst, .. } => *dst,
-            InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } => None,
+            InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } | InstKind::Copy { .. } => None,
         }
     }
 }
@@ -98,6 +98,8 @@ impl InstKind {
             | InstKind::AddrLocal { .. } => Effect::Pure,
             InstKind::LoadLocal { .. } | InstKind::LoadPtr { .. } => Effect::Read,
             InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } => Effect::Write,
+            // reads `src` as well, but the write is what orders it
+            InstKind::Copy { .. } => Effect::Write,
             InstKind::Call { .. } => Effect::Opaque,
         }
     }
@@ -194,6 +196,15 @@ pub enum InstKind {
         addr: Value,
         val: Value,
         ty: Type,
+        volatile: bool,
+    },
+    // `copy size, [dst], [src]` — an aggregate move (structure assignment,
+    // hir_design.org §6.1): `size` bytes from `src` to `dst`, which are
+    // either identical or disjoint.
+    Copy {
+        dst: Value,
+        src: Value,
+        size: usize,
         volatile: bool,
     },
     // `%dst = call <ret> @callee(<param> arg, ...)` — language-level
@@ -489,6 +500,10 @@ fn fmt_inst(
         InstKind::StorePtr { addr, val, ty, volatile } => {
             let v = if *volatile { "volatile " } else { "" };
             write!(f, "store {v}{ty} {val}, [{addr}]")
+        }
+        InstKind::Copy { dst, src, size, volatile } => {
+            let v = if *volatile { "volatile " } else { "" };
+            write!(f, "copy {v}{size}, [{dst}], [{src}]")
         }
         InstKind::Call { dst, callee, args } => {
             if let Some(dst) = dst {

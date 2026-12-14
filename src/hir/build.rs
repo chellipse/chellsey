@@ -13,7 +13,7 @@
 use super::types::*;
 use crate::ast::{Conv, IntTy, Layout};
 use crate::checked::{
-    self, ArrayInit, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind,
+    self, AggExpr, AggExprKind, ArrayInit, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind,
     LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, Place, PlaceKind, PtrStepDir, ScalarTy,
     Stmt, StmtKind, UpdateOp, UpdateYield, ValExpr, ValExprKind, VoidExpr, VoidExprKind,
 };
@@ -192,11 +192,95 @@ impl FnGen {
     }
 
     /// Lower a checked place, evaluating any address computation once.
-    fn place(&mut self, items: &mut Vec<Item>, place: &Place) -> HirPlace {
+    fn place(&mut self, items: &mut Vec<Item>, place: &Place, span: &Span) -> HirPlace {
         match place.kind() {
             PlaceKind::Local(obj) => HirPlace::Slot(self.local_slots[*obj]),
             PlaceKind::Deref(ptr) => HirPlace::Mem(self.val(items, ptr)),
+            // `s.f`: the record's address plus the folded member offset
+            PlaceKind::Member { base, offset } => {
+                let base = self.place(items, base, span);
+                let addr = self.place_addr(items, &base, span);
+                HirPlace::Mem(self.offset_addr(items, addr, *offset, span))
+            }
+            PlaceKind::Agg(agg) => HirPlace::Mem(self.agg(items, agg)),
         }
+    }
+
+    fn offset_addr(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        offset: u64,
+        span: &Span,
+    ) -> Value {
+        if offset == 0 {
+            return addr;
+        }
+        let dst = self.new_temp();
+        self.emit(
+            items,
+            InstKind::IBin {
+                dst,
+                op: IBinOp::Add,
+                lhs: addr,
+                rhs: Value::Const(offset as i64),
+                ty: Type::Ptr,
+                flags: UbFlags::default(),
+            },
+            span,
+        );
+        Value::Temp(dst)
+    }
+
+    /// Evaluate an aggregate expression to the address of storage holding
+    /// its value.
+    fn agg(&mut self, items: &mut Vec<Item>, e: &AggExpr) -> Value {
+        let span = &e.span;
+        match e.kind() {
+            AggExprKind::Place(place) => {
+                let p = self.place(items, place, span);
+                self.place_addr(items, &p, span)
+            }
+            // `rhs` first, as for scalar assignment
+            AggExprKind::Assign { lhs, rhs } => {
+                let src = self.agg(items, rhs);
+                let p = self.place(items, lhs, span);
+                let dst = self.place_addr(items, &p, span);
+                self.copy(items, dst, src, e.layout(), span);
+                dst
+            }
+            AggExprKind::Comma { lhs, rhs } => {
+                self.void_expr(items, lhs);
+                self.agg(items, rhs)
+            }
+            // the arms' addresses join like scalar `?:` arms do
+            AggExprKind::Cond { cond, then, els } => {
+                let join = self.new_local(Type::Ptr);
+                let c = self.val(items, cond);
+                let mut then_items = Vec::new();
+                let t = self.agg(&mut then_items, then);
+                self.store(&mut then_items, join, t, Type::Ptr, span);
+                let mut els_items = Vec::new();
+                let v = self.agg(&mut els_items, els);
+                self.store(&mut els_items, join, v, Type::Ptr, span);
+                let id = self.new_region_id();
+                items.push(Item::Region(Region {
+                    id,
+                    kind: RegionKind::If { cond: c, then: then_items, els: els_items },
+                    span: span.clone(),
+                }));
+                Value::Temp(self.load(items, join, ScalarTy::Ptr, span))
+            }
+        }
+    }
+
+    fn copy(&mut self, items: &mut Vec<Item>, dst: Value, src: Value, layout: Layout, span: &Span) {
+        let size = layout.size as usize;
+        self.emit(
+            items,
+            InstKind::Copy { dst, src, size, volatile: false },
+            span,
+        );
     }
 
     /// The address a place designates: a local's slot address (marking it
@@ -515,6 +599,9 @@ impl FnGen {
             let ty = match decl.kind() {
                 LocalKind::Scalar { ty, .. } => ty.machine_ty(),
                 LocalKind::Array { layout, .. } => array_storage_ty(*layout),
+                LocalKind::Record { layout, .. } => {
+                    Type::Agg { size: layout.size as usize, align: layout.align as usize }
+                }
             };
             let local = self.new_local(ty);
             // Binding precedes initializer (N3220 6.2.1p7), matching sema.
@@ -526,6 +613,11 @@ impl FnGen {
                 }
                 LocalKind::Array { layout, init: Some(init) } => {
                     self.init_array(items, local, layout.size, init, &decl.span);
+                }
+                LocalKind::Record { layout, init: Some(init) } => {
+                    let src = self.agg(items, init);
+                    let dst = self.place_addr(items, &HirPlace::Slot(local), &decl.span);
+                    self.copy(items, dst, src, *layout, &decl.span);
                 }
                 _ => {}
             }
@@ -840,6 +932,9 @@ impl FnGen {
             VoidExprKind::Discard(val) => {
                 self.val(items, val);
             }
+            VoidExprKind::DiscardAgg(agg) => {
+                self.agg(items, agg);
+            }
             VoidExprKind::Cast(inner) => self.void_expr(items, inner),
             VoidExprKind::Call { callee, args } => {
                 let arg_vals = self.eval_args(items, args);
@@ -914,11 +1009,11 @@ impl FnGen {
                 Value::Temp(dst)
             }
             ValExprKind::Load(place) => {
-                let p = self.place(items, place);
+                let p = self.place(items, place, span);
                 Value::Temp(self.read_place(items, &p, ty, span))
             }
             ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => {
-                let p = self.place(items, place);
+                let p = self.place(items, place, span);
                 self.place_addr(items, &p, span)
             }
             ValExprKind::Convert(expr) => {
@@ -1031,7 +1126,7 @@ impl FnGen {
             // evaluating `rhs` before resolving `lhs` keeps generated code stable.
             ValExprKind::Assign { lhs, rhs } => {
                 let v = self.val(items, rhs);
-                let place = self.place(items, lhs);
+                let place = self.place(items, lhs, span);
                 self.write_place(items, &place, v, ty.machine_ty(), span);
                 v
             }
@@ -1107,7 +1202,7 @@ impl FnGen {
         ty: ScalarTy,
         span: &Span,
     ) -> Value {
-        let place = self.place(items, lhs);
+        let place = self.place(items, lhs, span);
         let cur = self.read_place(items, &place, ty, span);
         let next = match op {
             UpdateOp::Int { op, comp_ty, rhs } => {

@@ -52,7 +52,7 @@ impl Inst {
             | InstKind::SlotAddr { dst, .. }
             | InstKind::LoadPtr { dst, .. } => Some(*dst),
             InstKind::Call { dst, .. } => *dst,
-            InstKind::Store { .. } | InstKind::StorePtr { .. } => None,
+            InstKind::Store { .. } | InstKind::StorePtr { .. } | InstKind::Copy { .. } => None,
         }
     }
 }
@@ -142,6 +142,13 @@ pub enum InstKind {
         addr: Value,
         val: Value,
         ty: Type,
+    },
+    // `copy size, [dst], [src]` — move `size` bytes between identical or
+    // disjoint memory (an aggregate copy).
+    Copy {
+        dst: Value,
+        src: Value,
+        size: usize,
     },
     // `%dst = call <ret> @callee(<param> arg, ...)` — a direct call; the
     // callee's name and signature live in `Program.decls[callee]`. A `void`
@@ -329,6 +336,7 @@ fn fmt_inst(
             write!(f, "{dst} = load {ext}{ty} [{addr}]")
         }
         InstKind::StorePtr { addr, val, ty } => write!(f, "store {ty} {val}, [{addr}]"),
+        InstKind::Copy { dst, src, size } => write!(f, "copy {size}, [{dst}], [{src}]"),
         InstKind::Call { dst, callee, args } => {
             if let Some(dst) = dst {
                 write!(f, "{dst} = ")?;

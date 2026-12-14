@@ -1,15 +1,18 @@
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use anyhow::anyhow;
 
 use crate::ast::{
     self, ArrayDim, BinOp, CType, Derived, Designator, Expr, ExprKind, ExtDeclKind, FuncHeader,
     FuncSpecs, FuncTy, InitDeclarator, InitItem, Initializer, IntTy, Layout, MAX_OBJECT_SIZE,
-    ParsedBase, ParsedType, Quals, SIZE_T, Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
+    Member, MemberDecl, OffsetofStep, ParsedBase, ParsedType, Quals, Record, RecordDef, RecordKind,
+    RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
 };
 use crate::checked::{
-    self, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy,
-    Place, Program, ProgramInfo, PtrStepDir, ScalarCType, ScalarTy, UpdateYield, ValExpr, VoidExpr,
+    self, AggExpr, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl, LogicOp,
+    ObjectTy, Place, Program, ProgramInfo, PtrStepDir, ScalarCType, ScalarTy, UpdateYield, ValExpr,
+    VoidExpr,
 };
 use crate::diagnostic::{Error, Span};
 use crate::types::{
@@ -134,6 +137,39 @@ impl OrdinaryScopes {
             .last_mut()
             .unwrap()
             .insert(name, ScopeEntry::Func { id, ty });
+    }
+}
+
+// One binding in the tag name space (N3220 6.2.3): struct and union tags
+// (enum tags join them in the same name space).
+#[derive(Clone)]
+enum TagEntry {
+    Record(RecordRef),
+}
+
+// Lexical scopes of the tag name space, pushed and popped with the
+// ordinary scopes (6.2.1p4): scope 0 is file scope.
+struct TagScopes {
+    scopes: Vec<HashMap<String, TagEntry>>,
+}
+
+impl Default for TagScopes {
+    fn default() -> Self {
+        Self { scopes: vec![HashMap::new()] }
+    }
+}
+
+impl TagScopes {
+    fn lookup(&self, tag: &str) -> Option<&TagEntry> {
+        self.scopes.iter().rev().find_map(|s| s.get(tag))
+    }
+
+    fn lookup_current(&self, tag: &str) -> Option<&TagEntry> {
+        self.scopes.last().unwrap().get(tag)
+    }
+
+    fn bind(&mut self, tag: String, entry: TagEntry) {
+        self.scopes.last_mut().unwrap().insert(tag, entry);
     }
 }
 
@@ -504,6 +540,8 @@ enum PlaceTy {
     Scalar(CType),
     Array { elem: Box<CType>, len: Option<u64> },
     Void,
+    // a structure or union, qualifiers included (complete or not)
+    Record(CType),
 }
 
 impl PlaceTy {
@@ -511,6 +549,7 @@ impl PlaceTy {
         match ty.unqual_top() {
             CType::Array(elem, len) => Self::Array { elem: elem.clone(), len: *len },
             CType::Void => Self::Void,
+            CType::Record(_) => Self::Record(ty.clone()),
             _ => Self::Scalar(ty.clone()),
         }
     }
@@ -519,6 +558,7 @@ impl PlaceTy {
         match ty.unqual_top() {
             CType::Void => Self::Void,
             CType::Array(elem, len) => Self::Array { elem: elem.clone(), len: *len },
+            CType::Record(_) => Self::Record(ty),
             CType::Int(_) | CType::Ptr(_) | CType::Float | CType::Double => Self::Scalar(ty),
             CType::Func(_) | CType::Nullptr => {
                 unreachable!("validated pointers only point to void, arrays, or supported scalars")
@@ -529,7 +569,7 @@ impl PlaceTy {
 
     fn into_ctype(self) -> CType {
         match self {
-            Self::Scalar(s) => s,
+            Self::Scalar(s) | Self::Record(s) => s,
             Self::Array { elem, len } => CType::Array(elem, len),
             Self::Void => CType::Void,
         }
@@ -544,6 +584,9 @@ struct CheckedPlace {
     // (6.7.2p5): its address may not be taken, and a `register` array
     // may not decay (6.3.2.1p3). Dereferenced places are never register.
     register: bool,
+    // false for a member of a non-lvalue structure (`f().m`, 6.5.3.4p3):
+    // it designates storage but may be neither assigned nor addressed
+    lvalue: bool,
 }
 
 struct CheckedVoid {
@@ -551,9 +594,16 @@ struct CheckedVoid {
     const_void: ConstVoid,
 }
 
+// A checked structure or union expression and its unqualified type.
+struct CheckedAgg {
+    expr: AggExpr,
+    ty: CType,
+}
+
 enum CheckedOptVal {
     Val(CheckedVal),
     Void(CheckedVoid),
+    Agg(CheckedAgg),
 }
 
 enum ExtItem {
@@ -602,6 +652,12 @@ pub struct Sema {
     // are recorded here when promoted to objects (6.9.2p6).
     register_objs: HashSet<ObjId>,
     register_decls: HashSet<DeclId>,
+    tags: TagScopes,
+    // each struct/union specifier's type, by `RecordSpec::id`: the
+    // declarators of one declaration share (and define) it once
+    record_specs: HashMap<u32, RecordRef>,
+    // records whose definitions are being checked, innermost last
+    defining: Vec<RecordRef>,
 }
 
 impl Sema {
@@ -622,6 +678,10 @@ impl Sema {
                 ExtDeclKind::AttrDecl(attrs) => {
                     self.check_attrs(&attrs)?;
                     check_no_fallthrough(&attrs)?;
+                }
+                ExtDeclKind::TagDecl(spec, attrs) => {
+                    self.check_attrs(&attrs)?;
+                    self.resolve_record(&spec, true)?;
                 }
                 ExtDeclKind::Decl(items) => {
                     for item in items {
@@ -689,7 +749,9 @@ impl Sema {
 
     fn in_scope<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.scopes.push();
+        self.tags.scopes.push(HashMap::new());
         let res = f(self);
+        self.tags.scopes.pop();
         self.scopes.pop();
         res
     }
@@ -753,7 +815,10 @@ impl Sema {
     // accepted and ignored — no attribute here has a codegen effect.
     fn check_attrs(&mut self, attrs: &[ast::Attr]) -> Result<()> {
         for attr in attrs {
-            if attr.style == ast::AttrStyle::Gnu && gnu_attr_is_tbd(&attr.name) {
+            // `[[gnu::packed]]` is the GNU attribute too
+            let gnu = attr.style == ast::AttrStyle::Gnu
+                || matches!(attr.prefix.as_deref(), Some("gnu" | "__gnu__"));
+            if gnu && gnu_attr_is_tbd(&attr.name) {
                 return Err(attr.span.clone().into_error(anyhow!(
                     "`{}` attribute is not yet supported (TBD)",
                     attr.name
@@ -920,20 +985,7 @@ impl Sema {
     // return type, cast target) through the typed validators below.
     fn resolve_type(&mut self, parsed: ParsedType, span: &Span) -> Result<CType> {
         self.check_attrs(&parsed.attrs)?;
-        let mut ty = match parsed.base {
-            ParsedBase::Type(ty) => ty,
-            ParsedBase::Typedef(name, quals) => {
-                let resolved = match self.scopes.lookup(&name) {
-                    Some(ScopeEntry::Typedef(ty)) => ty.clone(),
-                    _ => {
-                        return Err(span
-                            .clone()
-                            .into_error(anyhow!("`{name}` is not a typedef name")));
-                    }
-                };
-                qualify_typedef(quals, resolved)
-            }
-        };
+        let mut ty = self.resolve_base(parsed.base, span)?;
         for d in parsed.derived.into_iter().rev() {
             ty = match d {
                 Derived::Ptr(quals, pattrs) => {
@@ -990,6 +1042,12 @@ impl Sema {
                     ObjectTy::Array { elem: Box::new(elem.erase_quals()), len, layout },
                 ))
             }
+            CType::Record(record) => match ty.layout() {
+                Some(layout) => Ok((ty, ObjectTy::Record { ty: CType::Record(record), layout })),
+                None => Err(span.clone().into_error(anyhow!(
+                    "storage size of `{name}` isn't known (incomplete type `{ty}`)"
+                ))),
+            },
             _ => match into_supported_scalar(ty.clone()) {
                 Ok(scalar) => Ok((ty, ObjectTy::Scalar(erase_scalar(&scalar)))),
                 Err(ty) => Err(span
@@ -1019,6 +1077,221 @@ impl Sema {
             return Err(err("size of array is too large"));
         }
         Ok(CType::Array(Box::new(elem), n))
+    }
+
+    fn resolve_base(&mut self, base: ParsedBase, span: &Span) -> Result<CType> {
+        match base {
+            ParsedBase::Type(ty) => Ok(ty),
+            ParsedBase::Typedef(name, quals) => {
+                let resolved = match self.scopes.lookup(&name) {
+                    Some(ScopeEntry::Typedef(ty)) => ty.clone(),
+                    _ => {
+                        return Err(span
+                            .clone()
+                            .into_error(anyhow!("`{name}` is not a typedef name")));
+                    }
+                };
+                Ok(qualify_typedef(quals, resolved))
+            }
+            ParsedBase::Record { quals, spec } => {
+                let record = self.resolve_record(&spec, false)?;
+                Ok(CType::qualified(quals, CType::Record(record)))
+            }
+        }
+    }
+
+    // The type a struct/union specifier denotes (N3220 6.7.3.4). A body, or
+    // a bare `struct S;` (`standalone`), declares the tag in the current
+    // scope; any other `struct S` refers to the visible declaration, or
+    // declares a new incomplete type in the current scope if none is visible.
+    fn resolve_record(&mut self, spec: &RecordSpec, standalone: bool) -> Result<RecordRef> {
+        if let Some(r) = self.record_specs.get(&spec.id) {
+            return Ok(r.clone());
+        }
+        self.check_attrs(&spec.attrs)?;
+        let span = &spec.span;
+        let new = |tag: Option<String>| RecordRef(Rc::new(Record::new(spec.kind, tag)));
+        let wrong_kind = |tag: &str| {
+            span.clone()
+                .into_error(anyhow!("`{tag}` defined as wrong kind of tag"))
+        };
+        let record = match &spec.tag {
+            None => {
+                let record = new(None);
+                if let Some(members) = &spec.members {
+                    self.define_record(&record, members.take(), span)?;
+                }
+                record
+            }
+            Some(tag) if spec.members.is_some() || standalone => {
+                let existing = match self.tags.lookup_current(tag) {
+                    Some(TagEntry::Record(r)) if r.0.kind == spec.kind => Some(r.clone()),
+                    Some(_) => return Err(wrong_kind(tag)),
+                    None => None,
+                };
+                let record = match existing {
+                    Some(r) => r,
+                    None => {
+                        let r = new(Some(tag.clone()));
+                        self.tags.bind(tag.clone(), TagEntry::Record(r.clone()));
+                        r
+                    }
+                };
+                if let Some(members) = &spec.members {
+                    if record.0.def().is_none() {
+                        self.define_record(&record, members.take(), span)?;
+                    } else {
+                        // C23 lets a tag be redefined with the same content,
+                        // which denotes the same type (6.7.3.4p1, 6.2.7p1)
+                        let again = new(Some(tag.clone()));
+                        self.define_record(&again, members.take(), span)?;
+                        if self.mode.std < Std::C23 || !same_content(&record, &again) {
+                            return Err(span
+                                .clone()
+                                .into_error(anyhow!("redefinition of `{record}`")));
+                        }
+                    }
+                }
+                record
+            }
+            Some(tag) => match self.tags.lookup(tag) {
+                Some(TagEntry::Record(r)) if r.0.kind == spec.kind => r.clone(),
+                Some(_) => return Err(wrong_kind(tag)),
+                None => {
+                    let r = new(Some(tag.clone()));
+                    self.tags.bind(tag.clone(), TagEntry::Record(r.clone()));
+                    r
+                }
+            },
+        };
+        self.record_specs.insert(spec.id, record.clone());
+        Ok(record)
+    }
+
+    // Lay out a record's members and complete it (N3220 6.7.3.2, psABI
+    // §3.1.2): each member at the next offset aligned for it (a union's all
+    // at 0), the record aligned for its strictest member and padded to a
+    // multiple of that.
+    fn define_record(
+        &mut self,
+        record: &RecordRef,
+        decls: Vec<MemberDecl>,
+        span: &Span,
+    ) -> Result<()> {
+        if self.defining.contains(record) {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("nested redefinition of `{record}`")));
+        }
+        self.defining.push(record.clone());
+        let result = self.lay_out_record(record, decls, span);
+        self.defining.pop();
+        result
+    }
+
+    fn lay_out_record(
+        &mut self,
+        record: &RecordRef,
+        decls: Vec<MemberDecl>,
+        span: &Span,
+    ) -> Result<()> {
+        let union = record.0.kind == RecordKind::Union;
+        let mut members: Vec<Member> = Vec::new();
+        let (mut size, mut align) = (0u64, 1u64);
+        let mut flexible: Option<Span> = None;
+        for decl in decls {
+            let (ty, name, bits, span) = match decl {
+                MemberDecl::StaticAssert { expr, message, span } => {
+                    self.check_static_assert(expr, message, &span)?;
+                    continue;
+                }
+                MemberDecl::Field { ty, name, bits, attrs, span } => {
+                    self.check_attrs(&attrs)?;
+                    (ty, name, bits, span)
+                }
+            };
+            let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
+            if bits.is_some() {
+                return Err(err("bit-fields are not yet supported (TBD)".into()));
+            }
+            // C11 anonymous members are untagged struct/union definitions
+            // without a declarator (6.7.3.2p15)
+            let anonymous = name.is_none()
+                && ty.derived.is_empty()
+                && matches!(&ty.base, ParsedBase::Record { spec, .. }
+                    if spec.tag.is_none() && spec.members.is_some());
+            let ty = self.resolve_type(ty, &span)?;
+            if name.is_none() && !anonymous {
+                // a nested tag declaration, or a declaration of nothing
+                continue;
+            }
+            let shown = name.as_deref().unwrap_or("<anonymous>");
+            if let Some(fam) = &flexible {
+                return Err(fam
+                    .clone()
+                    .into_error(anyhow!("flexible array member not at end of struct")));
+            }
+            if let CType::Func(_) = ty.unqual_top() {
+                return Err(err(format!("member `{shown}` declared as a function")));
+            }
+            check_function_pointer(&ty, &span)?;
+            let layout = match ty.unqual_top() {
+                CType::Func(_) => unreachable!("rejected above"),
+                CType::Array(elem, None) => {
+                    if union {
+                        return Err(err("flexible array member in union".into()));
+                    }
+                    if members.is_empty() {
+                        return Err(err(
+                            "flexible array member in a struct with no named members".into(),
+                        ));
+                    }
+                    flexible = Some(span.clone());
+                    let elem = elem.layout().expect("array_of checks the element");
+                    Layout { size: 0, align: elem.align }
+                }
+                _ => match ty.layout() {
+                    Some(layout) => layout,
+                    None => {
+                        return Err(err(format!("member `{shown}` has incomplete type `{ty}`")));
+                    }
+                },
+            };
+            if !supported_object(&ty) {
+                return Err(err(format!("`{ty}` members are not yet supported (TBD)")));
+            }
+            let mut names = Vec::new();
+            match &name {
+                Some(n) => names.push(n.clone()),
+                None => collect_member_names(&ty, &mut names),
+            }
+            for n in names {
+                if members.iter().any(|m| member_has_name(m, &n)) {
+                    return Err(err(format!("duplicate member `{n}`")));
+                }
+            }
+            let offset = if union {
+                0
+            } else {
+                size.next_multiple_of(layout.align)
+            };
+            size = size.max(offset + layout.size);
+            align = align.max(layout.align);
+            if size > MAX_OBJECT_SIZE {
+                return Err(err(format!("`{record}` is too large")));
+            }
+            members.push(Member { name, ty, offset });
+        }
+        if members.is_empty() {
+            return Err(span.clone().into_error(anyhow!(
+                "structures or unions without named members are not yet supported (TBD)"
+            )));
+        }
+        let layout = Layout { size: size.next_multiple_of(align), align };
+        record
+            .0
+            .complete(RecordDef { members, layout, flexible: flexible.is_some() });
+        Ok(())
     }
 
     fn resolve_func_params(
@@ -1393,6 +1666,18 @@ impl Sema {
                 };
                 Ok(LocalDecl::array(obj, layout, stores, item.span))
             }
+            ObjectTy::Record { layout, .. } => {
+                let init = match init {
+                    Some(Initializer::Expr(e)) => Some(self.check_agg(e, &qual_ty)?),
+                    Some(Initializer::List { span, .. }) => {
+                        return Err(span.into_error(anyhow!(
+                            "structure and union brace initializers are not yet supported (TBD)"
+                        )));
+                    }
+                    None => None,
+                };
+                Ok(LocalDecl::record(obj, layout, init, item.span))
+            }
             ObjectTy::Scalar(scalar) => {
                 let init = match init {
                     Some(init) => {
@@ -1508,6 +1793,11 @@ impl Sema {
         rest: &mut InitItems,
         out: &mut Vec<(u64, ValExpr)>,
     ) -> Result<()> {
+        if ty.record().is_some() {
+            return Err(init.span().clone().into_error(anyhow!(
+                "structure and union brace initializers are not yet supported (TBD)"
+            )));
+        }
         match (ty.unqual_top(), init) {
             (_, Initializer::List { items, span }) => {
                 self.init_braced(ty, offset, items, &span, out)?;
@@ -1715,6 +2005,10 @@ impl Sema {
                 self.check_static_assert(expr, message, &span)?;
                 Ok(checked::Stmt::empty(span))
             }
+            StmtKind::TagDecl(spec) => {
+                self.resolve_record(&spec, true)?;
+                Ok(checked::Stmt::empty(span))
+            }
             StmtKind::Decl(decls) => {
                 let locals = self.declare_locals(func, decls)?;
                 if locals.is_empty() {
@@ -1827,6 +2121,10 @@ impl Sema {
                         this.check_static_assert(expr, message, &init.span)?;
                         None
                     }
+                    StmtKind::TagDecl(spec) => {
+                        this.resolve_record(&spec, true)?;
+                        None
+                    }
                     StmtKind::Decl(decls) => {
                         let locals = this.declare_locals(func, decls)?;
                         if locals.is_empty() {
@@ -1906,9 +2204,9 @@ impl Sema {
                 let expr_span = expr.span.clone();
                 match self.check_maybe_void(expr)? {
                     CheckedOptVal::Void(v) => Ok(checked::Stmt::ret_void(v.expr, span)),
-                    CheckedOptVal::Val(_) => Err(expr_span.into_error(anyhow!(
-                        "`return` with a value in a function returning `void`"
-                    ))),
+                    CheckedOptVal::Val(_) | CheckedOptVal::Agg(_) => Err(expr_span.into_error(
+                        anyhow!("`return` with a value in a function returning `void`"),
+                    )),
                 }
             }
             (Some(expr), Some(ret)) => {
@@ -1943,13 +2241,37 @@ impl Sema {
             CheckedOptVal::Void(_) => {
                 Err(span.into_error(anyhow!("void value not ignored as it ought to be")))
             }
+            CheckedOptVal::Agg(a) => {
+                Err(span.into_error(anyhow!("`{}` value used where a scalar is required", a.ty)))
+            }
         }
+    }
+
+    /// Check an expression initializing or assigned to an object of
+    /// structure or union type `dst` (N3220 6.5.16.1p1, 6.7.10p13): it must
+    /// have a compatible type.
+    fn check_agg(&mut self, expr: Expr, dst: &CType) -> Result<AggExpr> {
+        let span = expr.span.clone();
+        let src = match self.check_maybe_void(expr)? {
+            CheckedOptVal::Agg(a) if a.ty.compatible(&dst.without_top_quals()) => {
+                return Ok(a.expr);
+            }
+            other => opt_ctype(&other),
+        };
+        Err(span.into_error(anyhow!("incompatible types assigning `{src}` to `{dst}`")))
     }
 
     /// Check an expression evaluated strictly for its side effects (N3220 6.3.2.2).
     fn check_void(&mut self, expr: Expr) -> Result<CheckedVoid> {
         match self.check_maybe_void(expr)? {
             CheckedOptVal::Void(v) => Ok(v),
+            CheckedOptVal::Agg(a) => {
+                let span = a.expr.span.clone();
+                Ok(CheckedVoid {
+                    expr: VoidExpr::discard_agg(a.expr, span),
+                    const_void: ConstVoid::NotIce,
+                })
+            }
             CheckedOptVal::Val(v) => {
                 let const_void = if v.const_val.is_ice_syntax() {
                     ConstVoid::Valid
@@ -1982,8 +2304,99 @@ impl Sema {
                 _ => self.check_ident(&name, span),
             },
             ExprKind::Deref { expr: inner } => self.check_deref(*inner, span),
+            ExprKind::Member { expr: inner, name, arrow } => {
+                let place = self.check_member(*inner, &name, arrow, span)?;
+                if !place.lvalue {
+                    return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}")));
+                }
+                Ok(place)
+            }
             _ => Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}"))),
         }
+    }
+
+    // `s.name` / `p->name` (N3220 6.5.3.4): the member of a structure or
+    // union designated by an lvalue, a non-lvalue, or a pointer, qualified
+    // by the qualifiers of the record it is accessed through (p3, p4).
+    fn check_member(
+        &mut self,
+        base: Expr,
+        name: &str,
+        arrow: bool,
+        span: Span,
+    ) -> Result<CheckedPlace> {
+        let not_record = |ty: &dyn std::fmt::Display| {
+            span.clone().into_error(anyhow!(
+                "request for member `{name}` in something not a structure or union (have `{ty}`)"
+            ))
+        };
+        let base = if arrow {
+            let ptr = match self.check_maybe_void(base)? {
+                CheckedOptVal::Val(v) => v,
+                other => {
+                    return Err(span.clone().into_error(anyhow!(
+                        "invalid type argument of `->` (have `{}`)",
+                        opt_ctype(&other)
+                    )));
+                }
+            };
+            let ty = ptr.to_ctype();
+            match ptr.into_ptr() {
+                Ok((val, pointee)) if pointee.record().is_some() => CheckedPlace {
+                    place: Place::deref(val),
+                    ty: PlaceTy::Record(pointee),
+                    span: span.clone(),
+                    register: false,
+                    lvalue: true,
+                },
+                _ => {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("invalid type argument of `->` (have `{ty}`)")));
+                }
+            }
+        } else {
+            let base_span = base.span.clone();
+            match base.kind {
+                ExprKind::Ident { .. } | ExprKind::Deref { .. } => self.check_place(
+                    base,
+                    "request for member in something not a structure or union",
+                    &base_span,
+                    false,
+                )?,
+                ExprKind::Member { expr, name, arrow } => {
+                    self.check_member(*expr, &name, arrow, base_span)?
+                }
+                kind => match self.check_maybe_void(Expr { kind, span: base_span.clone() })? {
+                    CheckedOptVal::Agg(a) => CheckedPlace {
+                        place: Place::agg(a.expr),
+                        ty: PlaceTy::Record(a.ty),
+                        span: base_span,
+                        register: false,
+                        lvalue: false,
+                    },
+                    other => return Err(not_record(&opt_ctype(&other))),
+                },
+            }
+        };
+        let PlaceTy::Record(rty) = &base.ty else {
+            return Err(not_record(&base.ty.into_ctype()));
+        };
+        let record = rty.record().expect("a record place has record type");
+        if record.0.def().is_none() {
+            return Err(span.into_error(anyhow!("invalid use of incomplete type `{rty}`")));
+        }
+        let Some((mty, offset)) = record.0.member(name) else {
+            return Err(span.into_error(anyhow!("`{rty}` has no member named `{name}`")));
+        };
+        let mty = mty.add_quals(rty.quals());
+        Ok(CheckedPlace {
+            place: Place::member(base.place, offset),
+            ty: PlaceTy::from_object(&mty),
+            span,
+            register: base.register,
+            lvalue: base.lvalue,
+        })
     }
 
     fn check_ident(&self, ident: &str, span: Span) -> Result<CheckedPlace> {
@@ -2000,7 +2413,7 @@ impl Sema {
             ScopeEntry::Obj(obj_id) => {
                 let ty = PlaceTy::from_object(&self.qual_objs[&obj_id]);
                 let register = self.register_objs.contains(&obj_id);
-                Ok(CheckedPlace { place: Place::local(obj_id), ty, span, register })
+                Ok(CheckedPlace { place: Place::local(obj_id), ty, span, register, lvalue: true })
             }
             ScopeEntry::ProtoParam(decl_id) => {
                 assert!(
@@ -2015,9 +2428,10 @@ impl Sema {
                         ScalarTy::Ptr,
                         span.clone(),
                     )),
-                    ty: PlaceTy::Scalar(self.qual_decls[&decl_id].clone()),
+                    ty: PlaceTy::from_object(&self.qual_decls[&decl_id]),
                     span,
                     register,
+                    lvalue: true,
                 })
             }
         }
@@ -2041,6 +2455,7 @@ impl Sema {
                 ty: PlaceTy::from_pointee(pointee),
                 span,
                 register: false,
+                lvalue: true,
             }),
             Err(other) => Err(span.into_error(anyhow!(
                 "invalid type argument of unary `*` (have `{other}`)"
@@ -2125,11 +2540,28 @@ impl Sema {
                             const_val,
                         }))
                     }
+                    CheckedOptVal::Agg(rhs) => Ok(CheckedOptVal::Agg(CheckedAgg {
+                        expr: AggExpr::comma(lhs.expr, rhs.expr, span),
+                        ty: rhs.ty,
+                    })),
                 }
             }
+            ExprKind::Member { expr: inner, name, arrow } => Ok(rvalue_conversion(
+                self.check_member(*inner, &name, arrow, span)?,
+            )?),
+            ExprKind::Offsetof { ty, path } => self.check_offsetof(ty, path, span),
             ExprKind::Assign { lhs, rhs } => {
                 let target =
                     self.check_place(*lhs, "left operand of `=` is not assignable", &span, false)?;
+                if let PlaceTy::Record(_) = target.ty {
+                    // structure assignment copies the whole object (6.5.16.1p2)
+                    let place_ty = check_modifiable(&target)?;
+                    let rhs = self.check_agg(*rhs, &place_ty)?;
+                    return Ok(CheckedOptVal::Agg(CheckedAgg {
+                        expr: AggExpr::assign(target.place, rhs, span),
+                        ty: place_ty.without_top_quals(),
+                    }));
+                }
                 let rhs = self.check_val(*rhs)?;
                 let place_ty = check_modifiable(&target)?;
                 let rhs = convert_assign(&place_ty, rhs)?;
@@ -2174,11 +2606,75 @@ impl Sema {
                 }
             },
             ExprKind::Deref { expr: inner } => Ok(self.check_deref(*inner, span)?.ty.into_ctype()),
-            _ => match self.check_maybe_void(Expr { kind: expr.kind, span })? {
-                CheckedOptVal::Val(v) => Ok(v.to_ctype()),
-                CheckedOptVal::Void(_) => Ok(CType::Void),
-            },
+            ExprKind::Member { expr: inner, name, arrow } => Ok(self
+                .check_member(*inner, &name, arrow, span)?
+                .ty
+                .into_ctype()),
+            _ => Ok(opt_ctype(
+                &self.check_maybe_void(Expr { kind: expr.kind, span })?,
+            )),
         }
+    }
+
+    // `__builtin_offsetof(type, designator)` (GCC; N3220 7.21p3): the byte
+    // offset of the designated member, an integer constant of type `size_t`.
+    fn check_offsetof(
+        &mut self,
+        parsed: ParsedType,
+        path: Vec<OffsetofStep>,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        let mut ty = self.resolve_type(parsed, &span)?;
+        let mut offset: u64 = 0;
+        let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
+        for step in path {
+            match step {
+                OffsetofStep::Member(name) => {
+                    let Some(record) = ty.record() else {
+                        return Err(err(format!(
+                            "request for member `{name}` in something not a structure or union"
+                        )));
+                    };
+                    if record.0.def().is_none() {
+                        return Err(err(format!("invalid use of incomplete type `{ty}`")));
+                    }
+                    let Some((mty, off)) = record.0.member(&name) else {
+                        return Err(err(format!("`{ty}` has no member named `{name}`")));
+                    };
+                    offset += off;
+                    ty = mty.clone();
+                }
+                OffsetofStep::Index(index) => {
+                    let CType::Array(elem, _) = ty.unqual_top().clone() else {
+                        return Err(err(format!("subscripted value `{ty}` is not an array")));
+                    };
+                    let checked = self.check_unevaluated_val(index)?;
+                    let (Some(_), Some(i)) =
+                        (checked.scalar_ty().int(), checked.const_val.into_ice()?)
+                    else {
+                        return Err(err(
+                            "array index in `offsetof` is not an integer constant expression (TBD)"
+                                .into(),
+                        ));
+                    };
+                    let size = elem.layout().expect("array elements are complete").size;
+                    let Some(next) = i
+                        .checked_mul(size as i64)
+                        .and_then(|d| (offset as i64).checked_add(d))
+                        .filter(|o| *o >= 0)
+                    else {
+                        return Err(err("`offsetof` index out of range".into()));
+                    };
+                    offset = next as u64;
+                    ty = *elem;
+                }
+            }
+        }
+        let value = offset as i64;
+        Ok(CheckedOptVal::Val(CheckedVal::int(
+            ValExpr::int_lit(value, SIZE_T, span),
+            ConstVal::Known(value),
+        )))
     }
 
     fn check_sizeof_expr(&mut self, inner: Expr, span: Span) -> Result<CheckedOptVal> {
@@ -2279,6 +2775,19 @@ impl Sema {
                     const_void: ConstVoid::NotIce,
                 }))
             }
+            // two arms of compatible structure or union type (6.5.15p3)
+            (CheckedOptVal::Agg(t), CheckedOptVal::Agg(e)) if t.ty.compatible(&e.ty) => {
+                Ok(CheckedOptVal::Agg(CheckedAgg {
+                    expr: AggExpr::cond(cond.val, t.expr, e.expr, span),
+                    ty: t.ty,
+                }))
+            }
+            (t @ CheckedOptVal::Agg(_), e) | (t, e @ CheckedOptVal::Agg(_)) => Err(span
+                .into_error(anyhow!(
+                    "type mismatch in conditional expression (`{}` vs `{}`)",
+                    opt_ctype(&t),
+                    opt_ctype(&e)
+                ))),
             (CheckedOptVal::Void(_), CheckedOptVal::Val(v)) => Err(span.into_error(anyhow!(
                 "type mismatch in conditional expression (`void` vs `{}`)",
                 v.to_ctype()
@@ -2916,7 +3425,15 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
         | ExprKind::IncDec { expr, .. }
         | ExprKind::AddrOf { expr }
         | ExprKind::Deref { expr }
-        | ExprKind::SizeofExpr { expr } => expr_mentions(expr, name),
+        | ExprKind::SizeofExpr { expr }
+        | ExprKind::Member { expr, .. } => expr_mentions(expr, name),
+        ExprKind::Offsetof { ty, path } => {
+            type_mentions(ty, name)
+                || path.iter().any(|step| match step {
+                    OffsetofStep::Index(e) => expr_mentions(e, name),
+                    OffsetofStep::Member(_) => false,
+                })
+        }
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Assign { lhs, rhs }
         | ExprKind::CompoundAssign { lhs, rhs, .. }
@@ -3029,6 +3546,12 @@ fn resolve_cast_target(ty: CType, span: &Span) -> Result<CastTarget> {
             .clone()
             .into_error(anyhow!("cast specifies array type `{ty}`")));
     }
+    // a cast names a scalar or `void` type (6.5.5p2)
+    if ty.record().is_some() {
+        return Err(span
+            .clone()
+            .into_error(anyhow!("conversion to non-scalar type `{ty}` requested")));
+    }
     match into_supported_scalar(ty) {
         Ok(scalar) => Ok(CastTarget::Scalar(scalar)),
         Err(ty) => Err(span
@@ -3065,6 +3588,26 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
                 ConstVal::NotIce,
             )))
         }
+        // a structure's value is its object's contents; reading it needs a
+        // complete type (6.3.2.1p2)
+        PlaceTy::Record(ty) => {
+            let Some(layout) = ty.layout() else {
+                return Err(span.into_error(anyhow!("invalid use of incomplete type `{ty}`")));
+            };
+            Ok(CheckedOptVal::Agg(CheckedAgg {
+                expr: AggExpr::place(target.place, layout, span),
+                ty: ty.without_top_quals(),
+            }))
+        }
+    }
+}
+
+// The type of a checked expression of any category, for diagnostics.
+fn opt_ctype(v: &CheckedOptVal) -> CType {
+    match v {
+        CheckedOptVal::Val(v) => v.to_ctype(),
+        CheckedOptVal::Void(_) => CType::Void,
+        CheckedOptVal::Agg(a) => a.ty.clone(),
     }
 }
 
@@ -3107,6 +3650,7 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool) -> bool {
         }
         (CType::Int(a), CType::Int(b)) => a == b,
         (CType::Float, CType::Float) | (CType::Double, CType::Double) => true,
+        (a @ CType::Record(_), b @ CType::Record(_)) => a.compatible(b),
         (CType::Func(a), CType::Func(b)) => {
             a.ret.erase_quals() == b.ret.erase_quals()
                 && a.params.iter().map(CType::erase_quals).collect::<Vec<_>>()
@@ -3394,13 +3938,47 @@ fn into_supported_scalar(ty: CType) -> std::result::Result<CType, CType> {
     }
 }
 
-/// A supported scalar, or an array (of any rank) of one.
+/// A supported scalar, a structure or union (whose members were checked
+/// when it was defined), or an array (of any rank) of one.
 fn supported_object(ty: &CType) -> bool {
     match ty.unqual_top() {
         CType::Array(elem, _) => supported_object(elem),
         CType::Ptr(inner) => *inner.unqual_top() == CType::Void || supported_object(inner),
-        CType::Int(_) | CType::Float | CType::Double => true,
+        CType::Int(_) | CType::Float | CType::Double | CType::Record(_) => true,
         _ => false,
+    }
+}
+
+// Two definitions of one tag with the same members in the same order: same
+// names, compatible types (C23 6.2.7p1), hence the same layout.
+fn same_content(a: &RecordRef, b: &RecordRef) -> bool {
+    let (Some(a), Some(b)) = (a.0.def(), b.0.def()) else {
+        return false;
+    };
+    a.members.len() == b.members.len()
+        && a.members
+            .iter()
+            .zip(&b.members)
+            .all(|(x, y)| x.name == y.name && x.ty.compatible(&y.ty))
+}
+
+// The names an anonymous member contributes to its enclosing record.
+fn collect_member_names(ty: &CType, out: &mut Vec<String>) {
+    let Some(def) = ty.record().and_then(|r| r.0.def()) else {
+        return;
+    };
+    for m in &def.members {
+        match &m.name {
+            Some(n) => out.push(n.clone()),
+            None => collect_member_names(&m.ty, out),
+        }
+    }
+}
+
+fn member_has_name(m: &Member, name: &str) -> bool {
+    match &m.name {
+        Some(n) => n == name,
+        None => m.ty.record().is_some_and(|r| r.0.member(name).is_some()),
     }
 }
 
@@ -3426,6 +4004,21 @@ fn check_modifiable(lv: &CheckedPlace) -> Result<CType> {
             .clone()
             .into_error(anyhow!("assignment of read-only lvalue of type `{scalar}`"))),
         PlaceTy::Scalar(scalar) => Ok(scalar.clone()),
+        // nor, for a structure or union, complete with a `const` member at
+        // any depth
+        PlaceTy::Record(ty) => {
+            let record = ty.record().expect("a record place has record type");
+            let msg = if ty.quals().contains(Quals::CONST) {
+                format!("assignment of read-only lvalue of type `{ty}`")
+            } else if record.0.def().is_none() {
+                format!("invalid use of incomplete type `{ty}`")
+            } else if record.0.has_const_member() {
+                format!("assignment of `{ty}`, which has a read-only member")
+            } else {
+                return Ok(ty.clone());
+            };
+            Err(lv.span.clone().into_error(anyhow!("{msg}")))
+        }
     }
 }
 

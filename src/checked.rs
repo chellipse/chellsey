@@ -11,6 +11,8 @@
 //!   `ObjectTy` excludes `void`, functions, and incomplete arrays.
 //! - `CheckedFuncTy` parameters are scalars and its return type is `void`
 //!   (`None`) or a scalar (`Some`).
+//! - Aggregates (`AggExpr`) are a category of their own: they never produce a
+//!   scalar value, only the storage holding them.
 //! - Value categories (`Place`, `ValExpr`, `VoidExpr`) are distinct types with
 //!   explicit reads (`Load`), address-taking (`AddrOf`), and array decay
 //!   (`ArrayDecay`, N3220 6.3.2.1).
@@ -176,6 +178,8 @@ impl ScalarCType {
 pub enum ObjectTy {
     Scalar(ScalarCType),
     Array { elem: Box<CType>, len: u64, layout: Layout },
+    // a complete structure or union (N3220 6.7.3.2)
+    Record { ty: CType, layout: Layout },
 }
 
 impl ObjectTy {
@@ -183,6 +187,7 @@ impl ObjectTy {
         match self {
             Self::Scalar(s) => s.to_ctype(),
             Self::Array { elem, len, .. } => CType::Array(elem.clone(), Some(*len)),
+            Self::Record { ty, .. } => ty.clone(),
         }
     }
 }
@@ -559,6 +564,7 @@ impl Param {
 pub enum LocalKind {
     Scalar { ty: ScalarTy, init: Option<ValExpr> },
     Array { layout: Layout, init: Option<ArrayInit> },
+    Record { layout: Layout, init: Option<AggExpr> },
 }
 
 /// A brace initializer flattened to scalar element stores (N3220 6.7.10):
@@ -623,6 +629,17 @@ impl LocalDecl {
             ArrayInit { stores, zero_fill }
         });
         Self { obj, kind: LocalKind::Array { layout, init }, span }
+    }
+
+    pub(crate) fn record(obj: ObjId, layout: Layout, init: Option<AggExpr>, span: Span) -> Self {
+        if let Some(ref expr) = init {
+            assert_eq!(
+                expr.layout(),
+                layout,
+                "local initializer must match record layout"
+            );
+        }
+        Self { obj, kind: LocalKind::Record { layout, init }, span }
     }
 
     pub fn obj(&self) -> ObjId {
@@ -808,11 +825,24 @@ pub struct Place {
 pub enum PlaceKind {
     Local(ObjId),
     Deref(Box<ValExpr>),
+    // a member at a byte offset within a structure or union place (6.5.3.4)
+    Member { base: Box<Place>, offset: u64 },
+    // the storage holding a non-lvalue aggregate (a member of one is not an
+    // lvalue either; sema never assigns through it)
+    Agg(Box<AggExpr>),
 }
 
 impl Place {
     pub(crate) fn local(obj: ObjId) -> Self {
         Self { kind: PlaceKind::Local(obj) }
+    }
+
+    pub(crate) fn member(base: Place, offset: u64) -> Self {
+        Self { kind: PlaceKind::Member { base: Box::new(base), offset } }
+    }
+
+    pub(crate) fn agg(expr: AggExpr) -> Self {
+        Self { kind: PlaceKind::Agg(Box::new(expr)) }
     }
 
     pub(crate) fn deref(ptr: ValExpr) -> Self {
@@ -827,7 +857,7 @@ impl Place {
     pub(crate) fn into_deref_ptr(self) -> ValExpr {
         match self.kind {
             PlaceKind::Deref(ptr) => *ptr,
-            PlaceKind::Local(_) => panic!("into_deref_ptr requires PlaceKind::Deref"),
+            _ => panic!("into_deref_ptr requires PlaceKind::Deref"),
         }
     }
 
@@ -1277,6 +1307,73 @@ pub enum ValExprKind {
     },
 }
 
+/// A checked expression of structure or union type (N3220 6.2.5p25). An
+/// aggregate never flows as a value: it evaluates to the address of storage
+/// holding it — the object itself for an lvalue, otherwise the storage its
+/// producer wrote — which a copy, member access, or discard consumes.
+#[derive(Debug)]
+pub struct AggExpr {
+    kind: AggExprKind,
+    layout: Layout,
+    pub(crate) span: Span,
+}
+
+impl AggExpr {
+    pub(crate) fn place(place: Place, layout: Layout, span: Span) -> Self {
+        Self { kind: AggExprKind::Place(place), layout, span }
+    }
+
+    // structure assignment (6.5.16.1p2): copies `rhs` into `lhs`, yielding
+    // the assigned value, which `lhs` now holds
+    pub(crate) fn assign(lhs: Place, rhs: AggExpr, span: Span) -> Self {
+        let layout = rhs.layout;
+        Self {
+            kind: AggExprKind::Assign { lhs, rhs: Box::new(rhs) },
+            layout,
+            span,
+        }
+    }
+
+    pub(crate) fn comma(lhs: VoidExpr, rhs: AggExpr, span: Span) -> Self {
+        let layout = rhs.layout;
+        Self {
+            kind: AggExprKind::Comma { lhs: Box::new(lhs), rhs: Box::new(rhs) },
+            layout,
+            span,
+        }
+    }
+
+    pub(crate) fn cond(cond: ValExpr, then: AggExpr, els: AggExpr, span: Span) -> Self {
+        assert_eq!(then.layout, els.layout, "Cond arms must have equal layouts");
+        let layout = then.layout;
+        Self {
+            kind: AggExprKind::Cond {
+                cond: Box::new(cond),
+                then: Box::new(then),
+                els: Box::new(els),
+            },
+            layout,
+            span,
+        }
+    }
+
+    pub fn kind(&self) -> &AggExprKind {
+        &self.kind
+    }
+
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+}
+
+#[derive(Debug)]
+pub enum AggExprKind {
+    Place(Place),
+    Assign { lhs: Place, rhs: Box<AggExpr> },
+    Comma { lhs: Box<VoidExpr>, rhs: Box<AggExpr> },
+    Cond { cond: Box<ValExpr>, then: Box<AggExpr>, els: Box<AggExpr> },
+}
+
 /// A checked expression evaluated strictly for side effects, yielding no value
 /// (N3220 6.3.2.2).
 #[derive(Debug)]
@@ -1288,6 +1385,10 @@ pub struct VoidExpr {
 impl VoidExpr {
     pub(crate) fn discard(val: ValExpr, span: Span) -> Self {
         Self { kind: VoidExprKind::Discard(val), span }
+    }
+
+    pub(crate) fn discard_agg(agg: AggExpr, span: Span) -> Self {
+        Self { kind: VoidExprKind::DiscardAgg(agg), span }
     }
 
     pub(crate) fn cast(inner: VoidExpr, span: Span) -> Self {
@@ -1320,6 +1421,7 @@ impl VoidExpr {
 #[derive(Debug)]
 pub enum VoidExprKind {
     Discard(ValExpr),
+    DiscardAgg(AggExpr),
     Cast(Box<VoidExpr>),
     Call { callee: FuncId, args: Vec<ValExpr> },
     Comma { lhs: Box<VoidExpr>, rhs: Box<VoidExpr> },

@@ -427,6 +427,8 @@ pub enum MInst {
     CvtFToInt { width: FloatWidth, dst: Reg, src: Xmm },
     // `cvtss2sd` (`to: F64`) / `cvtsd2ss` (`to: F32`)
     CvtFToF { to: FloatWidth, dst: Xmm, src: Xmm },
+    // `rep movsb`: copy `rcx` bytes from `[rsi]` to `[rdi]`
+    RepMovsb,
 }
 
 /// Selected machine code for one function — the artifact shared by assembly
@@ -616,6 +618,10 @@ impl InstSink for Encoder {
                 self.le32(size.bytes());
             }
             MInst::Leave => self.b(0xC9),
+            MInst::RepMovsb => {
+                self.b(0xF3);
+                self.b(0xA4);
+            }
             MInst::Ret => self.b(0xC3),
             MInst::MovImm { dst, imm } => {
                 if let Ok(imm32) = i32::try_from(imm) {
@@ -881,6 +887,7 @@ impl InstSink for AsmRenderer {
                 let _ = write!(self.out, "sub rsp, {}", size.bytes());
             }
             MInst::Leave => self.out.push_str("leave"),
+            MInst::RepMovsb => self.out.push_str("rep movsb"),
             MInst::Ret => self.out.push_str("ret"),
             MInst::MovImm { dst, imm } => {
                 let _ = write!(self.out, "mov {}, {imm}", dst.name64());
@@ -1332,6 +1339,7 @@ mod tests {
         insts.push(MInst::Jmp(LabelId(1)));
         insts.push(MInst::Label(LabelId(1)));
         insts.push(MInst::Call { callee: "ext_fn".into() });
+        insts.push(MInst::RepMovsb);
         insts.push(MInst::Leave);
         insts.push(MInst::Ret);
 
