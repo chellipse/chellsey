@@ -1,0 +1,53 @@
+// error: compound literal of incomplete type
+struct s;
+int main(void) { return (struct s){1}.a; }
+// ---
+// error: compound literal of function type
+int main(void) { return ((int(void)){0})(1); }
+// ---
+// error: compound literal of `void` type
+int main(void) { (void){0}; return 0; }
+// ---
+// error: excess elements in array initializer
+int main(void) { return (int[2]){1, 2, 3}[0]; }
+// ---
+// error: excess elements in struct initializer
+struct s { int a; };
+int main(void) { struct s v = (struct s){1, 2}; return v.a; }
+// ---
+// error: excess elements in scalar initializer
+int main(void) { return (int){1, 2}; }
+// ---
+// error: variable-length arrays are TBD
+int main(void) { int n = 3; return ((int[n]){1})[0]; }
+// ---
+// error: initializer element is not constant
+int n;
+int *p = (int[]){n};
+int main(void) { return p[0]; }
+// ---
+// error: initializer element is not constant
+int x = ((int[]){1, 2})[0];
+int main(void) { return x; }
+// ---
+// error: initializer element is not constant
+int main(void) { static int *p = (int[]){1}; return p[0]; }
+// ---
+// error: assignment of read-only lvalue
+int main(void) { (const int){1} = 2; return 0; }
+// ---
+// error: is not assignable
+int main(void) { (int[]){1} = (int[]){2}; return 0; }
+// ---
+// error: invalid initializer: an array needs a braced list
+int main(void) { int a[2] = (int[]){1, 2}; return a[0]; }
+// ---
+// error: `static` compound literal requires C23
+// std: c17
+int main(void) { int *p = (static int[]){1}; return p[0]; }
+// ---
+// error: compound literal implicitly auto and declared `_Thread_local`
+int main(void) { int *p = (thread_local int[]){1}; return p[0]; }
+// ---
+// tbd: `constexpr` compound literals are not yet supported (TBD)
+int main(void) { return (constexpr int){0}; }
