@@ -1206,6 +1206,8 @@ impl Parser {
         let mut members = Vec::new();
         while !self.eat(TokenKind::Punct(Punct::RBrace)) {
             let lo = self.cursor;
+            // GNU `__extension__` before a member declaration changes nothing.
+            while self.eat(TokenKind::Kw(Kw::extension)) {}
             if self.at(TokenKind::Kw(Kw::static_assert)) {
                 let (expr, message) = self.parse_static_assert()?;
                 members.push(MemberDecl::StaticAssert { expr, message, span: self.spanned(lo) });
