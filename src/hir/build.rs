@@ -19,7 +19,7 @@ use crate::checked::{
     ValueTy, VoidExpr, VoidExprKind,
 };
 use crate::diagnostic::Span;
-use crate::types::AggBytes;
+use crate::types::{AggBytes, BitField};
 use crate::types::{LoopId, ObjId, SwitchId};
 
 /// A lowered place: where a read loads from and a write stores to. `Mem`
@@ -28,6 +28,8 @@ use crate::types::{LoopId, ObjId, SwitchId};
 enum HirPlace {
     Slot(LocalId),
     Mem(Value),
+    // a bit-field in the access unit at an already-evaluated address
+    Bits(Value, BitField),
 }
 
 pub fn build(program: &checked::Program) -> Program {
@@ -121,7 +123,17 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
     match ty.unqual_top() {
         CType::Record(r) => {
             for m in &r.0.def().expect("by-value records are complete").members {
-                agg_bytes(&m.ty, offset + m.offset, bytes);
+                let Some(bits) = m.bits else {
+                    agg_bytes(&m.ty, offset + m.offset, bytes);
+                    continue;
+                };
+                // a bit-field, named or not, makes the bytes holding its
+                // bits integer ones (as gcc classifies them)
+                let first = (offset + m.offset) * 8 + u64::from(bits.shift);
+                let last = first + u64::from(bits.width) - 1;
+                for b in first / 8..=(last / 8).min(15) {
+                    bytes.int |= 1 << b;
+                }
             }
         }
         CType::Array(elem, n) => {
@@ -286,6 +298,11 @@ impl<'a> FnGen<'a> {
                 let addr = self.place_addr(items, &base, span);
                 HirPlace::Mem(self.offset_addr(items, addr, *offset, span))
             }
+            PlaceKind::BitField { base, offset, bits } => {
+                let base = self.place(items, base, span);
+                let addr = self.place_addr(items, &base, span);
+                HirPlace::Bits(self.offset_addr(items, addr, *offset, span), *bits)
+            }
             PlaceKind::Agg(agg) => HirPlace::Mem(self.agg(items, agg)),
         }
     }
@@ -412,7 +429,132 @@ impl<'a> FnGen<'a> {
                 Value::Temp(dst)
             }
             HirPlace::Mem(addr) => *addr,
+            HirPlace::Bits(..) => unreachable!("sema rejects the address of a bit-field"),
         }
+    }
+
+    /// `lhs op rhs` at 64 bits, folded when both are constants.
+    fn ibin64(
+        &mut self,
+        items: &mut Vec<Item>,
+        op: IBinOp,
+        lhs: Value,
+        rhs: Value,
+        span: &Span,
+    ) -> Value {
+        if let (Value::Const(l), Value::Const(r)) = (lhs, rhs) {
+            let folded = match op {
+                IBinOp::And => Some(l & r),
+                IBinOp::Or => Some(l | r),
+                IBinOp::Shl => Some(((l as u64) << r) as i64),
+                IBinOp::LShr => Some(((l as u64) >> r) as i64),
+                IBinOp::AShr => Some(l >> r),
+                _ => None,
+            };
+            if let Some(v) = folded {
+                return Value::Const(v);
+            }
+        }
+        let dst = self.new_temp();
+        let flags = UbFlags::default();
+        let kind = InstKind::IBin { dst, op, lhs, rhs, ty: Type::I64, flags };
+        self.emit(items, kind, span);
+        Value::Temp(dst)
+    }
+
+    /// Reduce a canonical 64-bit value to a bit-field's width, extended
+    /// back per its signedness: shift the field's top bit to bit 63, then
+    /// back down.
+    fn extend_bits(
+        &mut self,
+        items: &mut Vec<Item>,
+        val: Value,
+        bits: BitField,
+        span: &Span,
+    ) -> Value {
+        if let Value::Const(c) = val {
+            return Value::Const(bits.truncate(c));
+        }
+        let up = 64 - bits.width;
+        if up == 0 {
+            return val;
+        }
+        let high = self.ibin64(items, IBinOp::Shl, val, Value::Const(i64::from(up)), span);
+        let down = if bits.signed {
+            IBinOp::AShr
+        } else {
+            IBinOp::LShr
+        };
+        self.ibin64(items, down, high, Value::Const(i64::from(up)), span)
+    }
+
+    fn load_unit(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        bits: BitField,
+        span: &Span,
+    ) -> Value {
+        let dst = self.new_temp();
+        let kind = InstKind::LoadPtr { dst, addr, ty: bits.unit, signed: false, volatile: false };
+        self.emit(items, kind, span);
+        Value::Temp(dst)
+    }
+
+    /// A bit-field's value: its unit loaded, the field's bits moved to the
+    /// top and shifted back down, sign- or zero-extending them.
+    fn read_bits(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        bits: BitField,
+        span: &Span,
+    ) -> Value {
+        let unit = self.load_unit(items, addr, bits, span);
+        let top = 64 - bits.shift - bits.width;
+        let high = if top == 0 {
+            unit
+        } else {
+            self.ibin64(items, IBinOp::Shl, unit, Value::Const(i64::from(top)), span)
+        };
+        let down = 64 - bits.width;
+        if down == 0 {
+            return high;
+        }
+        let op = if bits.signed {
+            IBinOp::AShr
+        } else {
+            IBinOp::LShr
+        };
+        self.ibin64(items, op, high, Value::Const(i64::from(down)), span)
+    }
+
+    /// Store `val` into a bit-field, rewriting only its bits of the unit
+    /// (unless it fills the unit), and yield the value it now holds.
+    fn write_bits(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        val: Value,
+        bits: BitField,
+        span: &Span,
+    ) -> Value {
+        let unit_bits = bits.unit.size() as u32 * 8;
+        let merged = if bits.width == unit_bits {
+            val
+        } else {
+            let mask = bits.mask();
+            let keep = !(mask << bits.shift) as i64;
+            let unit = self.load_unit(items, addr, bits, span);
+            let cleared = self.ibin64(items, IBinOp::And, unit, Value::Const(keep), span);
+            let field = self.ibin64(items, IBinOp::And, val, Value::Const(mask as i64), span);
+            let shift = Value::Const(i64::from(bits.shift));
+            let placed = self.ibin64(items, IBinOp::Shl, field, shift, span);
+            self.ibin64(items, IBinOp::Or, cleared, placed, span)
+        };
+        let kind = InstKind::StorePtr { addr, val: merged, ty: bits.unit, volatile: false };
+        self.emit(items, kind, span);
+        self.extend_bits(items, val, bits, span)
     }
 
     fn read_place(
@@ -421,12 +563,17 @@ impl<'a> FnGen<'a> {
         place: &HirPlace,
         ty: ScalarTy,
         span: &Span,
-    ) -> TempId {
+    ) -> Value {
         match place {
             HirPlace::Slot(local)
                 if !matches!(self.locals[local.0 as usize].ty, Type::Agg { .. }) =>
             {
-                self.load(items, *local, ty, span)
+                Value::Temp(self.load(items, *local, ty, span))
+            }
+            HirPlace::Bits(addr, bits) => {
+                let v = self.read_bits(items, *addr, *bits, span);
+                let wide = ScalarTy::Int(IntTy::LongLong);
+                self.apply_conv(items, v, wide, ty.wrap(), span)
             }
             _ => {
                 let addr = self.place_addr(items, place, span);
@@ -442,11 +589,13 @@ impl<'a> FnGen<'a> {
                     },
                     span,
                 );
-                dst
+                Value::Temp(dst)
             }
         }
     }
 
+    /// Store `val` and yield the value the place now holds: `val` itself,
+    /// or for a bit-field `val` reduced to its width.
     fn write_place(
         &mut self,
         items: &mut Vec<Item>,
@@ -454,12 +603,27 @@ impl<'a> FnGen<'a> {
         val: Value,
         ty: Type,
         span: &Span,
-    ) {
+    ) -> Value {
         match place {
             HirPlace::Slot(local)
                 if !matches!(self.locals[local.0 as usize].ty, Type::Agg { .. }) =>
             {
                 self.store(items, *local, val, ty, span)
+            }
+            HirPlace::Bits(addr, bits) => {
+                let stored = self.write_bits(items, *addr, val, *bits, span);
+                // back to the declared type's width (its value is unchanged)
+                let kind = match (ty, bits.signed) {
+                    (Type::I8, true) => CastKind::Sext8,
+                    (Type::I8, false) => CastKind::Zext8,
+                    (Type::I16, true) => CastKind::Sext16,
+                    (Type::I16, false) => CastKind::Zext16,
+                    (Type::I32, true) => CastKind::Sext32,
+                    (Type::I32, false) => CastKind::Zext32,
+                    _ => return stored,
+                };
+                let wide = ScalarTy::Int(IntTy::LongLong);
+                return self.apply_conv(items, stored, wide, Conv::Wrap(kind), span);
             }
             _ => {
                 let addr = self.place_addr(items, place, span);
@@ -470,6 +634,7 @@ impl<'a> FnGen<'a> {
                 );
             }
         }
+        val
     }
 
     /// Carry out a scalar `Conv`, folding constants in place.
@@ -772,13 +937,8 @@ impl<'a> FnGen<'a> {
             match decl.kind() {
                 LocalKind::Scalar { ty, init: Some(init) } => {
                     let val = self.val(items, init);
-                    self.write_place(
-                        items,
-                        &HirPlace::Slot(local),
-                        val,
-                        ty.machine_ty(),
-                        &decl.span,
-                    );
+                    let slot = HirPlace::Slot(local);
+                    self.write_place(items, &slot, val, ty.machine_ty(), &decl.span);
                 }
                 LocalKind::Array { layout, init: Some(init) }
                 | LocalKind::Record { layout, init: Some(init) } => {
@@ -1256,7 +1416,7 @@ impl<'a> FnGen<'a> {
             }
             ValExprKind::Load(place) => {
                 let p = self.place(items, place, span);
-                Value::Temp(self.read_place(items, &p, ty, span))
+                self.read_place(items, &p, ty, span)
             }
             ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => {
                 let p = self.place(items, place, span);
@@ -1378,8 +1538,7 @@ impl<'a> FnGen<'a> {
             ValExprKind::Assign { lhs, rhs } => {
                 let place = self.place(items, lhs, span);
                 let v = self.val(items, rhs);
-                self.write_place(items, &place, v, ty.machine_ty(), span);
-                v
+                self.write_place(items, &place, v, ty.machine_ty(), span)
             }
             ValExprKind::Update { lhs, op, yield_val } => {
                 self.lower_update(items, lhs, op, *yield_val, ty, span)
@@ -1482,29 +1641,23 @@ impl<'a> FnGen<'a> {
         let next = match op {
             UpdateOp::Int { op, comp_ty, .. } => {
                 let comp_scalar = ScalarTy::Int(*comp_ty);
-                let cur_c = self.apply_conv(
-                    items,
-                    Value::Temp(cur),
-                    ty,
-                    ty.conversion(comp_scalar),
-                    span,
-                );
+                let cur_c = self.apply_conv(items, cur, ty, ty.conversion(comp_scalar), span);
                 let res = self.emit_int_bin(items, *op, cur_c, operand, comp_scalar, span);
                 self.apply_conv(items, res, comp_scalar, comp_scalar.conversion(ty), span)
             }
             UpdateOp::PtrStep { dir, elem_size, .. } => {
-                self.emit_ptr_step(items, Value::Temp(cur), operand, *dir, *elem_size, span)
+                self.emit_ptr_step(items, cur, operand, *dir, *elem_size, span)
             }
             UpdateOp::Float { op, comp_ty, .. } => {
-                let cur_c = self.convert(items, Value::Temp(cur), ty, *comp_ty, span);
+                let cur_c = self.convert(items, cur, ty, *comp_ty, span);
                 let res = self.emit_float_bin(items, *op, cur_c, operand, *comp_ty, span);
                 self.convert(items, res, *comp_ty, ty, span)
             }
         };
-        self.write_place(items, &place, next, ty.machine_ty(), span);
+        let stored = self.write_place(items, &place, next, ty.machine_ty(), span);
         match yield_val {
-            UpdateYield::Old => Value::Temp(cur),
-            UpdateYield::New => next,
+            UpdateYield::Old => cur,
+            UpdateYield::New => stored,
         }
     }
 

@@ -53,8 +53,8 @@
 use crate::ast::{CType, Conv, IntTy, Layout, PTRDIFF};
 use crate::diagnostic::Span;
 use crate::types::{
-    DeclId, F80, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred, IdTable, LabelId,
-    Linkage, LoopId, ObjId, SwitchId, Type,
+    BitField, DeclId, F80, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred, IdTable,
+    LabelId, Linkage, LoopId, ObjId, SwitchId, Type,
 };
 
 /// A scalar value type that can flow through a checked expression
@@ -1064,6 +1064,9 @@ pub enum PlaceKind {
     Deref(Box<ValExpr>),
     // a member at a byte offset within a structure or union place (6.5.3.4)
     Member { base: Box<Place>, offset: u64 },
+    // a bit-field member: its access unit at `offset` within the record
+    // place; it has no address (6.5.4.2p1)
+    BitField { base: Box<Place>, offset: u64, bits: BitField },
     // the storage holding a non-lvalue aggregate (a member of one is not an
     // lvalue either; sema never assigns through it)
     Agg(Box<AggExpr>),
@@ -1080,6 +1083,19 @@ impl Place {
 
     pub(crate) fn member(base: Place, offset: u64) -> Self {
         Self { kind: PlaceKind::Member { base: Box::new(base), offset } }
+    }
+
+    pub(crate) fn bit_field(base: Place, offset: u64, bits: BitField) -> Self {
+        Self {
+            kind: PlaceKind::BitField { base: Box::new(base), offset, bits },
+        }
+    }
+
+    pub fn bits(&self) -> Option<BitField> {
+        match self.kind {
+            PlaceKind::BitField { bits, .. } => Some(bits),
+            _ => None,
+        }
     }
 
     pub(crate) fn agg(expr: AggExpr) -> Self {

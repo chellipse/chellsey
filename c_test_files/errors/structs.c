@@ -178,8 +178,8 @@ int f(struct p *q) {
 }
 int main(void) { struct p a; a.x = 0; return f(&a); }
 // ---
-// tbd: bit-fields are not yet supported (TBD)
-struct p { int x : 3; };
+// tbd: bit-fields wider than `int` but narrower than their type are not yet supported (TBD)
+struct p { long x : 40; };
 int main(void) { return 0; }
 // ---
 // tbd: `struct p` parameters are not yet supported (TBD)

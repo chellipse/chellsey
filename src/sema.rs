@@ -20,8 +20,9 @@ use crate::checked::{
 };
 use crate::diagnostic::{Error, Span};
 use crate::types::{
-    DataReloc, DeclId, F80, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred, Id,
-    IdTable, LabelId, LangMode, Linkage, LoopId, ObjId, RelocTarget, Std, StrEnc, SwitchId,
+    BitField, DataReloc, DeclId, F80, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred,
+    Id, IdTable, LabelId, LangMode, Linkage, LoopId, ObjId, RelocTarget, Std, StrEnc, SwitchId,
+    Type,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -639,12 +640,15 @@ struct CheckedVal {
     // lvalue conversion drops them, so ordinary loads have none)
     quals: Quals,
     const_val: ConstVal,
+    // the narrow bit-field type of a bit-field's value (then `val` is that
+    // value promoted to `int`): only `_Generic` and `sizeof` tell them apart
+    bit_field: Option<NarrowBits>,
 }
 
 impl CheckedVal {
     fn int(val: ValExpr, const_val: ConstVal) -> Self {
         debug_assert!(ValExpr::ty(&val).int().is_some());
-        Self { val, ptr: None, quals: Quals::NONE, const_val }
+        Self { val, ptr: None, quals: Quals::NONE, const_val, bit_field: None }
     }
 
     fn ptr(val: ValExpr, pointee: CType, is_void_ptr_npc: bool) -> Self {
@@ -655,6 +659,7 @@ impl CheckedVal {
             ptr: Some(PtrMeta { pointee, is_void_ptr_npc, is_nullptr: false }),
             quals: Quals::NONE,
             const_val: ConstVal::NotIce,
+            bit_field: None,
         }
     }
 
@@ -668,6 +673,7 @@ impl CheckedVal {
             ptr: Some(PtrMeta { pointee: CType::Void, is_void_ptr_npc: false, is_nullptr: true }),
             quals: Quals::NONE,
             const_val: ConstVal::Known(0),
+            bit_field: None,
         }
     }
 
@@ -675,13 +681,14 @@ impl CheckedVal {
         let quals = ty.quals();
         match ty.without_top_quals() {
             CType::Int(_) | CType::Enum(_) | CType::Float | CType::Double | CType::LongDouble => {
-                Self { val, ptr: None, quals, const_val }
+                Self { val, ptr: None, quals, const_val, bit_field: None }
             }
             CType::Ptr(pointee) => Self {
                 val,
                 ptr: Some(PtrMeta { pointee: *pointee, is_void_ptr_npc: false, is_nullptr: false }),
                 quals,
                 const_val,
+                bit_field: None,
             },
             other => unreachable!("from_scalar takes a scalar type, not `{other}`"),
         }
@@ -2026,7 +2033,10 @@ impl Sema {
     ) -> Result<()> {
         let union = record.0.kind == RecordKind::Union;
         let mut members: Vec<Member> = Vec::new();
-        let (mut size, mut align) = (0u64, 1u64);
+        // the size so far in bits: a structure's next member starts there
+        // (rounded up to a byte boundary unless it is a bit-field); wide
+        // enough that no object size overflows it
+        let (mut size_bits, mut align) = (0u128, 1u64);
         let mut flexible: Option<Span> = None;
         // resolved `alignas` values by specifier-run group, so the run
         // shared by one declaration's declarators resolves only once
@@ -2043,9 +2053,6 @@ impl Sema {
                 }
             };
             let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
-            if bits.is_some() {
-                return Err(err("bit-fields are not yet supported (TBD)".into()));
-            }
             // C11 anonymous members are untagged struct/union definitions
             // without a declarator (6.7.3.2p15)
             let anonymous = name.is_none()
@@ -2066,16 +2073,60 @@ impl Sema {
                 },
                 None => None,
             };
+            if bits.is_some() || name.is_some() || anonymous {
+                if let Some(fam) = &flexible {
+                    return Err(fam
+                        .clone()
+                        .into_error(anyhow!("flexible array member not at end of struct")));
+                }
+            }
+            if let Some(width) = bits {
+                let shown = name.as_deref().unwrap_or("<anonymous>");
+                if let Some((_, align_span)) = &member_align {
+                    return Err(align_span.clone().into_error(anyhow!(
+                        "`alignas` cannot be applied to bit-field `{shown}`"
+                    )));
+                }
+                let width = self.bit_field_width(width, &ty, name.as_deref(), &span)?;
+                if let Some(n) = &name
+                    && members.iter().any(|m| member_has_name(m, n))
+                {
+                    return Err(err(format!("duplicate member `{n}`")));
+                }
+                let unit = ty.layout().expect("bit-field types are complete integers");
+                let unit_bits = u128::from(unit.size * 8);
+                if width == 0 {
+                    // the next member starts in a fresh unit of the type;
+                    // the record's alignment is unaffected (psABI §3.1.2)
+                    if !union {
+                        size_bits = size_bits.next_multiple_of(unit_bits);
+                    }
+                    continue;
+                }
+                // a bit-field never straddles a unit of its type
+                let start = match size_bits {
+                    _ if union => 0,
+                    s if s / unit_bits != (s + u128::from(width) - 1) / unit_bits => {
+                        s.next_multiple_of(unit_bits)
+                    }
+                    s => s,
+                };
+                size_bits = size_bits.max(start + u128::from(width));
+                if name.is_some() {
+                    align = align.max(unit.align);
+                }
+                if size_bits.div_ceil(8) > u128::from(MAX_OBJECT_SIZE) {
+                    return Err(err(format!("`{record}` is too large")));
+                }
+                let (offset, bits) = place_bit_field(start as u64, width, &ty);
+                members.push(Member { name, ty, offset, bits: Some(bits) });
+                continue;
+            }
             if name.is_none() && !anonymous {
                 // a nested tag declaration, or a declaration of nothing
                 continue;
             }
             let shown = name.as_deref().unwrap_or("<anonymous>");
-            if let Some(fam) = &flexible {
-                return Err(fam
-                    .clone()
-                    .into_error(anyhow!("flexible array member not at end of struct")));
-            }
             if let CType::Func(_) = ty.unqual_top() {
                 return Err(err(format!("member `{shown}` declared as a function")));
             }
@@ -2085,7 +2136,7 @@ impl Sema {
                     if union {
                         return Err(err("flexible array member in union".into()));
                     }
-                    if members.is_empty() {
+                    if members.iter().all(Member::is_unnamed_bit_field) {
                         return Err(err(
                             "flexible array member in a struct with no named members".into(),
                         ));
@@ -2131,25 +2182,80 @@ impl Sema {
             let offset = if union {
                 0
             } else {
-                size.next_multiple_of(layout.align)
+                size_bits
+                    .div_ceil(8)
+                    .next_multiple_of(u128::from(layout.align))
             };
-            size = size.max(offset + layout.size);
+            size_bits = size_bits.max((offset + u128::from(layout.size)) * 8);
             align = align.max(layout.align);
-            if size > MAX_OBJECT_SIZE {
+            if size_bits.div_ceil(8) > u128::from(MAX_OBJECT_SIZE) {
                 return Err(err(format!("`{record}` is too large")));
             }
-            members.push(Member { name, ty, offset });
+            members.push(Member { name, ty, offset: offset as u64, bits: None });
         }
-        if members.is_empty() {
+        if members.iter().all(Member::is_unnamed_bit_field) {
             return Err(span.clone().into_error(anyhow!(
                 "structures or unions without named members are not yet supported (TBD)"
             )));
         }
+        let size = size_bits.div_ceil(8) as u64;
         let layout = Layout { size: size.next_multiple_of(align), align };
         record
             .0
             .complete(RecordDef { members, layout, flexible: flexible.is_some() });
         Ok(())
+    }
+
+    // A bit-field's width (N3220 6.7.3.2p2–p5): a nonnegative integer
+    // constant expression no greater than the precision of its integer
+    // type (gcc takes every integer and enumerated type), zero only for an
+    // unnamed bit-field.
+    fn bit_field_width(
+        &mut self,
+        width: Expr,
+        ty: &CType,
+        name: Option<&str>,
+        span: &Span,
+    ) -> Result<u32> {
+        let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
+        let shown = name.unwrap_or("<anonymous>");
+        let ity = match ty.unqual_top() {
+            CType::Enum(_) if ty.int().is_none() => {
+                return Err(err(format!(
+                    "bit-field `{shown}` has incomplete type `{ty}`"
+                )));
+            }
+            _ => match ty.int() {
+                Some(ity) => ity,
+                None => return Err(err(format!("bit-field `{shown}` has invalid type `{ty}`"))),
+            },
+        };
+        let checked = self.check_unevaluated_val(width)?;
+        let (Some(wty), Some(w)) = (checked.scalar_ty().int(), checked.const_val.into_ice()?)
+        else {
+            return Err(err(format!(
+                "bit-field `{shown}` width not an integer constant expression"
+            )));
+        };
+        let negative = wty.is_signed() && w < 0;
+        if negative {
+            return Err(err(format!("negative width in bit-field `{shown}`")));
+        }
+        // canonical form: an unsigned 64-bit width reads back as `u64`
+        let precision = bit_precision(ity);
+        if w as u64 > u64::from(precision) {
+            return Err(err(format!("width of `{shown}` exceeds its type")));
+        }
+        let w = w as u32;
+        if w == 0 && name.is_some() {
+            return Err(err(format!("zero width for bit-field `{shown}`")));
+        }
+        if w > 32 && w < precision {
+            return Err(err(format!(
+                "bit-fields wider than `int` but narrower than their type are not yet supported (TBD)"
+            )));
+        }
+        Ok(w)
     }
 
     fn resolve_func_params(
@@ -3316,6 +3422,11 @@ impl Sema {
         let record = ty.record().expect("a record type");
         let def = record.0.def().expect("objects are complete");
         let member = &def.members[index];
+        if member.bits.is_some() {
+            return Err(span.clone().into_error(anyhow!(
+                "initializing bit-fields is not yet supported (TBD)"
+            )));
+        }
         if matches!(member.ty.unqual_top(), CType::Array(_, None)) {
             return Err(span.clone().into_error(anyhow!(
                 "non-static initialization of a flexible array member"
@@ -4385,12 +4496,16 @@ impl Sema {
         if record.0.def().is_none() {
             return Err(span.into_error(anyhow!("invalid use of incomplete type `{rty}`")));
         }
-        let Some((mty, offset)) = record.0.member(name) else {
+        let Some(found) = record.0.member(name) else {
             return Err(span.into_error(anyhow!("`{rty}` has no member named `{name}`")));
         };
-        let mty = mty.add_quals(rty.quals());
+        let mty = found.ty.add_quals(rty.quals());
+        let place = match found.bits {
+            Some(bits) => Place::bit_field(base.place, found.offset, bits),
+            None => Place::member(base.place, found.offset),
+        };
         Ok(CheckedPlace {
-            place: Place::member(base.place, offset),
+            place,
             ty: PlaceTy::from_object(&mty),
             span,
             register: base.register,
@@ -4613,6 +4728,9 @@ impl Sema {
                         span.into_error(anyhow!("address of a `register` object requested"))
                     );
                 }
+                if target.place.bits().is_some() {
+                    return Err(span.into_error(anyhow!("cannot take the address of a bit-field")));
+                }
                 // `&f` is the pointer a designator decays to anyway (p3)
                 if matches!(target.ty, PlaceTy::Func(_)) {
                     return rvalue_conversion(CheckedPlace { span, ..target });
@@ -4641,12 +4759,14 @@ impl Sema {
                         let const_val = ConstVal::comma(lhs.const_void, rhs.const_val);
                         let ptr = rhs.ptr;
                         let quals = rhs.quals;
+                        let bit_field = rhs.bit_field;
                         let val = ValExpr::comma(lhs.expr, rhs.val, span);
                         Ok(CheckedOptVal::Val(CheckedVal {
                             val,
                             ptr,
                             quals,
                             const_val,
+                            bit_field,
                         }))
                     }
                     CheckedOptVal::Agg(rhs) => Ok(CheckedOptVal::Agg(CheckedAgg {
@@ -4686,7 +4806,12 @@ impl Sema {
                 let rhs = self.check_val(*rhs)?;
                 let place_ty = check_modifiable(&target)?;
                 let rhs = convert_assign(&place_ty, rhs)?;
+                let bits = target.place.bits();
                 let val = ValExpr::assign(target.place, rhs.val, span);
+                // a bit-field yields the value it now holds, truncated
+                if let Some(bits) = bits {
+                    return Ok(CheckedOptVal::Val(bit_field_value(val, &place_ty, bits)));
+                }
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                     val,
                     place_ty,
@@ -4741,6 +4866,7 @@ impl Sema {
                         ptr: v.ptr,
                         quals: v.quals,
                         const_val: ConstVal::NotIce,
+                        bit_field: v.bit_field,
                     })),
                     CheckedOptVal::Void(v) => {
                         checked.push(checked::Stmt::expr(v.expr, tail_stmt.span));
@@ -5353,14 +5479,20 @@ impl Sema {
                 ))),
             },
             ExprKind::Deref { expr: inner } => Ok(self.check_deref(*inner, span)?.ty.into_ctype()),
-            ExprKind::Member { expr: inner, name, arrow } => Ok(self
-                .check_member(*inner, &name, arrow, span)?
-                .ty
-                .into_ctype()),
+            ExprKind::Member { expr: inner, name, arrow } => {
+                let place = self.check_member(*inner, &name, arrow, span.clone())?;
+                if place.place.bits().is_some() {
+                    return Err(span.into_error(anyhow!("`sizeof` applied to a bit-field")));
+                }
+                Ok(place.ty.into_ctype())
+            }
             ExprKind::StrLit { value, enc } => Ok(string_literal_type(&value, enc, self.mode)),
-            _ => Ok(opt_ctype(
-                &self.check_maybe_void(Expr { kind: expr.kind, span })?,
-            )),
+            _ => match self.check_maybe_void(Expr { kind: expr.kind, span })? {
+                CheckedOptVal::Val(CheckedVal { bit_field: Some(narrow), .. }) => {
+                    Ok(narrow.sized_like())
+                }
+                other => Ok(opt_ctype(&other)),
+            },
         }
     }
 
@@ -5386,11 +5518,16 @@ impl Sema {
                     if record.0.def().is_none() {
                         return Err(err(format!("invalid use of incomplete type `{ty}`")));
                     }
-                    let Some((mty, off)) = record.0.member(&name) else {
+                    let Some(found) = record.0.member(&name) else {
                         return Err(err(format!("`{ty}` has no member named `{name}`")));
                     };
-                    offset += off;
-                    ty = mty.clone();
+                    if found.bits.is_some() {
+                        return Err(err(format!(
+                            "cannot apply `offsetof` to bit-field `{name}`"
+                        )));
+                    }
+                    offset += found.offset;
+                    ty = found.ty.clone();
                 }
                 OffsetofStep::Index(index) => {
                     let CType::Array(elem, _) = ty.unqual_top().clone() else {
@@ -5463,8 +5600,9 @@ impl Sema {
     // conversion and array/function decay, with top-level qualifiers
     // dropped (6.5.1.1p2). Place expressions keep their place type here so
     // an enum object still selects its enum type rather than the integer
-    // type its value evaluates to; anything else rides the checked value.
-    fn generic_ctrl_ty(&mut self, expr: Expr) -> Result<CType> {
+    // type its value evaluates to; anything else rides the checked value. A
+    // bit-field's narrow type (`Err`) is compatible with no type name.
+    fn generic_ctrl_ty(&mut self, expr: Expr) -> Result<std::result::Result<CType, NarrowBits>> {
         fn place_ty(place: PlaceTy) -> CType {
             match place {
                 PlaceTy::Scalar(ty) | PlaceTy::Record(ty) => ty.without_top_quals(),
@@ -5485,38 +5623,45 @@ impl Sema {
             Ok(())
         }
         let expr_span = expr.span.clone();
-        match expr.kind {
+        let ty = match expr.kind {
             ExprKind::Ident { name } => match self.scopes.lookup(&name) {
                 Some(ScopeEntry::Obj(obj_id)) => {
                     let place = PlaceTy::from_object(&self.qual_objs[obj_id]);
                     check_decay(self.register_objs.contains(&obj_id), &place, &expr_span)?;
-                    Ok(place_ty(place))
+                    place_ty(place)
                 }
                 Some(ScopeEntry::ProtoParam(decl_id)) => {
-                    Ok(place_ty(PlaceTy::from_object(&self.qual_decls[decl_id])))
+                    place_ty(PlaceTy::from_object(&self.qual_decls[decl_id]))
                 }
-                Some(ScopeEntry::Static { ty, .. }) => Ok(place_ty(PlaceTy::from_object(&ty))),
-                Some(ScopeEntry::Func { ty, .. }) => Ok(place_ty(PlaceTy::Func(ty.func_ty()))),
-                Some(ScopeEntry::Enum { ty, .. }) => Ok(CType::Int(*ty)),
+                Some(ScopeEntry::Static { ty, .. }) => place_ty(PlaceTy::from_object(&ty)),
+                Some(ScopeEntry::Func { ty, .. }) => place_ty(PlaceTy::Func(ty.func_ty())),
+                Some(ScopeEntry::Enum { ty, .. }) => CType::Int(*ty),
                 _ => {
                     let rebuilt = Expr { kind: ExprKind::Ident { name }, span: expr_span };
-                    Ok(opt_ctype(&self.check_maybe_void(rebuilt)?))
+                    opt_ctype(&self.check_maybe_void(rebuilt)?)
                 }
             },
             ExprKind::Deref { expr: inner } => {
                 let place = self.check_deref(*inner, expr_span.clone())?;
                 check_decay(place.register, &place.ty, &expr_span)?;
-                Ok(place_ty(place.ty))
+                place_ty(place.ty)
             }
             ExprKind::Member { expr: inner, name, arrow } => {
                 let place = self.check_member(*inner, &name, arrow, expr_span.clone())?;
                 check_decay(place.register, &place.ty, &expr_span)?;
-                Ok(place_ty(place.ty))
+                if let Some(bits) = place.place.bits() {
+                    return Ok(bit_field_ty(&place.ty.into_ctype(), bits.width));
+                }
+                place_ty(place.ty)
             }
-            kind => Ok(opt_ctype(
-                &self.check_maybe_void(Expr { kind, span: expr_span })?,
-            )),
-        }
+            kind => match self.check_maybe_void(Expr { kind, span: expr_span })? {
+                CheckedOptVal::Val(CheckedVal { bit_field: Some(narrow), .. }) => {
+                    return Ok(Err(narrow));
+                }
+                other => opt_ctype(&other),
+            },
+        };
+        Ok(Ok(ty))
     }
 
     fn resolve_generic(
@@ -5527,13 +5672,17 @@ impl Sema {
         span: &Span,
     ) -> Result<Expr> {
         let ctrl_ty = match ctrl {
-            GenericCtrl::Type(parsed) => self.resolve_type(parsed, &ctrl_span)?,
+            GenericCtrl::Type(parsed) => Ok(self.resolve_type(parsed, &ctrl_span)?),
             GenericCtrl::Expr(expr) => {
                 let previous = std::mem::replace(&mut self.unevaluated, true);
                 let res = self.generic_ctrl_ty(*expr);
                 self.unevaluated = previous;
                 res?
             }
+        };
+        let shown = match &ctrl_ty {
+            Ok(ty) => ty.to_string(),
+            Err(narrow) => narrow.to_string(),
         };
 
         let mut seen_types: Vec<CType> = Vec::new();
@@ -5558,10 +5707,10 @@ impl Sema {
                             "duplicate compatible type `{ty}` in `_Generic` association"
                         )));
                     }
-                    if ctrl_ty.compatible(&ty) {
+                    if ctrl_ty.as_ref().is_ok_and(|c| c.compatible(&ty)) {
                         if matched_idx.is_some() {
                             return Err(assoc.span.into_error(anyhow!(
-                                "controlling type `{ctrl_ty}` is compatible with more than one `_Generic` association"
+                                "controlling type `{shown}` is compatible with more than one `_Generic` association"
                             )));
                         }
                         matched_idx = Some(idx);
@@ -5574,7 +5723,7 @@ impl Sema {
 
         let Some(selected_idx) = matched_idx.or(default_idx) else {
             return Err(span.clone().into_error(anyhow!(
-                "controlling type `{ctrl_ty}` is not compatible with any `_Generic` association"
+                "controlling type `{shown}` is not compatible with any `_Generic` association"
             )));
         };
 
@@ -5938,6 +6087,13 @@ impl Sema {
         span: Span,
     ) -> Result<CheckedOptVal> {
         let place_ty = check_modifiable(&target)?;
+        // a bit-field computes as the type it reads as and yields the value
+        // it now holds (the old one for postfix `++`/`--`)
+        let bits = target.place.bits();
+        let result = |val: ValExpr, ty: CType| match bits {
+            Some(bits) => bit_field_value(val, &place_ty, bits),
+            None => CheckedVal::from_scalar(val, ty, ConstVal::NotIce),
+        };
         match (place_ty.unqual_top(), rhs.val_ty()) {
             (CType::Ptr(pointee), ValTy::Int(_)) if matches!(op, BinOp::Add | BinOp::Sub) => {
                 let elem_size = resolve_ptr_step(pointee, &span)?;
@@ -5979,15 +6135,19 @@ impl Sema {
                     yield_val,
                     span,
                 );
-                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                Ok(CheckedOptVal::Val(result(
                     val,
                     place_ty.without_top_quals(),
-                    ConstVal::NotIce,
                 )))
             }
             (lt, ValTy::Int(r_ity)) if lt.int().is_some() => {
                 let l_ity = lt.int().unwrap();
-                let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, l_ity, r_ity);
+                let read_ity = match bits.map(|b| bit_field_ty(&place_ty, b.width)) {
+                    Some(Ok(ty)) => ty.int().expect("bit-fields read as integers"),
+                    Some(Err(_)) => IntTy::Int,
+                    None => l_ity,
+                };
+                let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, read_ity, r_ity);
                 let rhs = convert_val(rhs, CType::Int(rhs_ty));
                 let val = ValExpr::int_update(
                     target.place,
@@ -5998,7 +6158,7 @@ impl Sema {
                     yield_val,
                     span,
                 );
-                Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)))
+                Ok(CheckedOptVal::Val(result(val, CType::Int(l_ity))))
             }
             _ => Err(span.into_error(anyhow!(
                 "invalid operands to `{op}=` (`{place_ty}` and `{}`)",
@@ -6772,7 +6932,11 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
             )))
         }
         PlaceTy::Scalar(scalar) => {
+            let bits = target.place.bits();
             let val = ValExpr::load(target.place, scalar_ty_of(&scalar), span);
+            if let Some(bits) = bits {
+                return Ok(CheckedOptVal::Val(bit_field_value(val, &scalar, bits)));
+            }
             Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                 val,
                 scalar.without_top_quals(),
@@ -7247,7 +7411,99 @@ fn same_content(a: &RecordRef, b: &RecordRef) -> bool {
         && a.members
             .iter()
             .zip(&b.members)
-            .all(|(x, y)| x.name == y.name && x.ty.compatible(&y.ty))
+            .all(|(x, y)| x.name == y.name && x.bits == y.bits && x.ty.compatible(&y.ty))
+}
+
+// The access unit of a bit-field of declared type `ty` occupying `width`
+// bits from bit `start` of its record: the smallest naturally aligned
+// power-of-two unit holding them all — at most a unit of the type, which
+// holds them since a bit-field never straddles one.
+fn place_bit_field(start: u64, width: u32, ty: &CType) -> (u64, BitField) {
+    let (first, last) = (start / 8, (start + u64::from(width) - 1) / 8);
+    let size = [1, 2, 4, 8]
+        .into_iter()
+        .find(|s| first / s == last / s)
+        .expect("a bit-field lies within one aligned eightbyte");
+    let unit = match size {
+        1 => Type::I8,
+        2 => Type::I16,
+        4 => Type::I32,
+        _ => Type::I64,
+    };
+    let offset = first / size * size;
+    let signed = ty.int().is_some_and(IntTy::is_signed);
+    let shift = (start - offset * 8) as u32;
+    (offset, BitField { unit, shift, width, signed })
+}
+
+// The precision of a bit-field's declared integer type: its width, or one
+// value bit for `bool`.
+fn bit_precision(ity: IntTy) -> u32 {
+    if ity == IntTy::Bool { 1 } else { ity.bits() }
+}
+
+// gcc's type for a bit-field of `width` bits whose values fit in `int`
+// without being one of the standard types (N3220 6.7.3.2p11: "a signed or
+// unsigned integer type consisting of the specified number of bits"): it
+// promotes to `int`, matches no `_Generic` association, and its `sizeof`
+// is the smallest power-of-two number of bytes holding it.
+#[derive(Debug, Clone, Copy)]
+struct NarrowBits {
+    width: u32,
+    signed: bool,
+}
+
+impl NarrowBits {
+    // a standard type of the same size, for `sizeof`
+    fn sized_like(self) -> CType {
+        CType::Int(match self.width {
+            0..=8 => IntTy::UChar,
+            9..=16 => IntTy::UShort,
+            _ => IntTy::UInt,
+        })
+    }
+}
+
+impl std::fmt::Display for NarrowBits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sign = if self.signed { "" } else { "unsigned " };
+        write!(f, "{sign}int:{}", self.width)
+    }
+}
+
+// The type a bit-field of declared type `declared` reads as (gcc): the
+// declared type when the width is its precision, else the standard type
+// of exactly that width and signedness, else the narrow N-bit type.
+fn bit_field_ty(declared: &CType, width: u32) -> std::result::Result<CType, NarrowBits> {
+    let declared = declared.without_top_quals();
+    let ity = declared.int().expect("bit-fields have integer types");
+    if width == bit_precision(ity) {
+        return Ok(declared);
+    }
+    let signed = ity.is_signed();
+    let std = match width {
+        8 if signed => IntTy::SChar,
+        8 => IntTy::UChar,
+        16 if signed => IntTy::Short,
+        16 => IntTy::UShort,
+        32 if signed => IntTy::Int,
+        32 => IntTy::UInt,
+        64 if signed => IntTy::Long,
+        64 => IntTy::ULong,
+        _ => return Err(NarrowBits { width, signed }),
+    };
+    Ok(CType::Int(std))
+}
+
+// The value of a bit-field read or stored, `val` being of its declared
+// type: converted to the type it reads as, a narrow one promoted to `int`
+// at once (gcc promotes every bit-field narrower than `int` to `int`).
+fn bit_field_value(val: ValExpr, declared: &CType, bits: BitField) -> CheckedVal {
+    let v = CheckedVal::from_scalar(val, declared.without_top_quals(), ConstVal::NotIce);
+    match bit_field_ty(declared, bits.width) {
+        Ok(ty) => convert_val(v, ty),
+        Err(narrow) => CheckedVal { bit_field: Some(narrow), ..convert_val(v, CType::INT) },
+    }
 }
 
 // The names an anonymous member contributes to its enclosing record.
@@ -7563,7 +7819,7 @@ fn static_place(place: &Place, statics: &IdTable<GlobalId, StaticObj>) -> Option
             StaticConst::Int(v) => Some(StaticConst::Int(v.wrapping_add(*offset as i64))),
             StaticConst::Float(_) | StaticConst::LongDouble(_) => None,
         },
-        PlaceKind::Local(_) | PlaceKind::Agg(_) => None,
+        PlaceKind::Local(_) | PlaceKind::Agg(_) | PlaceKind::BitField { .. } => None,
     }
 }
 

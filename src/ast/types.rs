@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::diagnostic::Span;
 use crate::lexer::{IntLen, IntSuf};
-use crate::types::{CastKind, F80, StrEnc};
+use crate::types::{BitField, CastKind, F80, StrEnc};
 
 /// Type qualifiers (N3220 6.7.4) as a bitset: a type carries one `Quals` at
 /// each derivation level instead of a bool per qualifier, so adding
@@ -120,12 +120,32 @@ pub struct RecordDef {
 }
 
 /// One member; an anonymous structure or union member has no name and its
-/// members are found through it (6.7.3.2p15).
+/// members are found through it (6.7.3.2p15). A bit-field's `offset` is its
+/// access unit's, and `bits` places it there; an unnamed one is kept only
+/// for the ABI's classification and tag compatibility — it is no member
+/// an initializer or a name reaches (6.7.3.2p13, 6.7.10p9).
 #[derive(Debug)]
 pub struct Member {
     pub name: Option<String>,
     pub ty: CType,
     pub offset: u64,
+    pub bits: Option<BitField>,
+}
+
+impl Member {
+    // an unnamed bit-field: padding as far as the program can tell
+    pub fn is_unnamed_bit_field(&self) -> bool {
+        self.name.is_none() && self.bits.is_some()
+    }
+}
+
+/// A member found by name, with its byte offset from the start of the
+/// record searched (through any anonymous members).
+#[derive(Debug, Clone, Copy)]
+pub struct FoundMember<'a> {
+    pub ty: &'a CType,
+    pub offset: u64,
+    pub bits: Option<BitField>,
 }
 
 impl Record {
@@ -146,17 +166,20 @@ impl Record {
 
     /// The member called `name`, searching anonymous members too, with its
     /// byte offset from the start of this record.
-    pub fn member(&self, name: &str) -> Option<(&CType, u64)> {
+    pub fn member(&self, name: &str) -> Option<FoundMember<'_>> {
         for m in &self.def()?.members {
             match &m.name {
-                Some(n) if n == name => return Some((&m.ty, m.offset)),
+                Some(n) if n == name => {
+                    return Some(FoundMember { ty: &m.ty, offset: m.offset, bits: m.bits });
+                }
                 Some(_) => {}
+                None if m.bits.is_some() => {}
                 None => {
                     let CType::Record(inner) = m.ty.unqual_top() else {
                         continue;
                     };
-                    if let Some((ty, off)) = inner.0.member(name) {
-                        return Some((ty, m.offset + off));
+                    if let Some(found) = inner.0.member(name) {
+                        return Some(FoundMember { offset: m.offset + found.offset, ..found });
                     }
                 }
             }

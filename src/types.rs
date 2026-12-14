@@ -325,6 +325,38 @@ impl Type {
     }
 }
 
+/// Where a bit-field member lives (N3220 6.7.3.2p11, psABI §3.1.2): the
+/// `width` bits starting `shift` bits above the least significant bit of a
+/// naturally aligned little-endian access `unit` (`I8`..`I64`) at the
+/// member's byte offset, read sign- or zero-extended per `signed`. The unit
+/// is the smallest aligned one holding all the bits, never wider than the
+/// declared type, so a store rewrites no byte outside that type's unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitField {
+    pub unit: Type,
+    pub shift: u32,
+    pub width: u32,
+    pub signed: bool,
+}
+
+impl BitField {
+    /// The field's value bits, right-aligned.
+    pub fn mask(self) -> u64 {
+        u64::MAX >> (64 - self.width)
+    }
+
+    /// A value reduced to the field's width and extended back to 64 bits:
+    /// what a store keeps (modulo 2^width, as gcc converts).
+    pub fn truncate(self, v: i64) -> i64 {
+        let up = 64 - self.width;
+        if self.signed {
+            (v << up) >> up
+        } else {
+            ((v as u64) << up >> up) as i64
+        }
+    }
+}
+
 /// An x87 binary64-extended value, the `f80` constant form: sign and 15-bit
 /// biased exponent, and a 64-bit significand whose top (integer) bit is
 /// explicit — exactly the ten bytes `fld`/`fstp tbyte` move, little-endian
