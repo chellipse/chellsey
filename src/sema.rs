@@ -2904,12 +2904,7 @@ impl Sema {
                 Some(c) => Some(StaticConst::Int(c)),
                 None => static_const(&v.val),
             },
-            ScalarTy::Ptr => static_const(&v.val),
-            ScalarTy::Float | ScalarTy::Double => {
-                return Err(span.into_error(anyhow!(
-                    "floating initializers of static objects are not yet supported (TBD)"
-                )));
-            }
+            ScalarTy::Ptr | ScalarTy::Float | ScalarTy::Double => static_const(&v.val),
         };
         let Some(value) = value else {
             return Err(span.into_error(anyhow!("initializer element is not constant")));
@@ -5285,39 +5280,95 @@ fn is_readonly(ty: &CType) -> bool {
 }
 
 /// The value of a static initializer (N3220 6.6p7–p9): an arithmetic
-/// constant, or an address constant — a static object's address plus a byte
-/// offset.
+/// constant — an integer in canonical form, or a floating value held as an
+/// `f64` exactly representable in its C type, as `FloatLit` is — or an
+/// address constant: a static object's address plus a byte offset.
 #[derive(Clone, Copy)]
 enum StaticConst {
     Int(i64),
+    Float(f64),
     Addr(GlobalId, i64),
 }
 
-/// Fold a pointer-valued static initializer to an address constant, or
-/// `None` if it is not one. Integer operands (array indexes, `?:`
-/// conditions) fold through the same `ConstVal` rules as integer constant
-/// expressions; anything reading an object's value is not constant.
+/// Fold a static initializer to an arithmetic or address constant, or
+/// `None` if it is not one. Integer operations fold through the same
+/// `ConstVal` rules as integer constant expressions; floating ones are
+/// evaluated in their own type with IEEE round-to-nearest, as at run time
+/// (FLT_EVAL_METHOD 0); anything reading an object's value is not constant.
 fn static_const(e: &ValExpr) -> Option<StaticConst> {
     let int = |e: &ValExpr| match static_const(e)? {
         StaticConst::Int(v) => Some(v),
+        StaticConst::Float(_) | StaticConst::Addr(..) => None,
+    };
+    let float = |e: &ValExpr| match static_const(e)? {
+        StaticConst::Float(x) => Some(x),
+        StaticConst::Int(_) | StaticConst::Addr(..) => None,
+    };
+    // a scalar tested against zero (`!`, `&&`, `||`, `?:`)
+    let truth = |e: &ValExpr| match static_const(e)? {
+        StaticConst::Int(v) => Some(v != 0),
+        StaticConst::Float(x) => Some(x != 0.0),
         StaticConst::Addr(..) => None,
     };
     let known = |c: ConstVal| match c {
         ConstVal::Known(v) => Some(StaticConst::Int(v)),
         _ => None,
     };
+    // round an exact or `f64` result into the expression's floating type
+    let in_type = |x: f64| match e.ty() {
+        ScalarTy::Float => Some(StaticConst::Float(f64::from(x as f32))),
+        ScalarTy::Double => Some(StaticConst::Float(x)),
+        ScalarTy::Int(_) | ScalarTy::Ptr => None,
+    };
     match e.kind() {
         ValExprKind::IntLit(v) => Some(StaticConst::Int(*v)),
-        ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => static_place(place),
-        // floating values fold through `ConstVal`, never into addresses
-        ValExprKind::Convert(inner)
-            if matches!(inner.ty(), ScalarTy::Float | ScalarTy::Double)
-                || matches!(e.ty(), ScalarTy::Float | ScalarTy::Double) =>
-        {
-            None
+        ValExprKind::FloatLit(x) => Some(StaticConst::Float(*x)),
+        ValExprKind::FloatNeg(expr) => Some(StaticConst::Float(-float(expr)?)),
+        // `f32` operands are exact in `f64`, whose 53 bits make one more
+        // rounding to `f32` of a +, -, *, / result innocuous
+        ValExprKind::FloatBin { op, lhs, rhs } => {
+            let (l, r) = (float(lhs)?, float(rhs)?);
+            in_type(match op {
+                FBinOp::Add => l + r,
+                FBinOp::Sub => l - r,
+                FBinOp::Mul => l * r,
+                FBinOp::Div => l / r,
+            })
         }
+        ValExprKind::FloatCmp { pred, lhs, rhs } => {
+            let (l, r) = (float(lhs)?, float(rhs)?);
+            let holds = match pred {
+                FPred::OEq => l == r,
+                FPred::UNe => l != r,
+                FPred::OLt => l < r,
+                FPred::OLe => l <= r,
+                FPred::OGt => l > r,
+                FPred::OGe => l >= r,
+            };
+            Some(StaticConst::Int(holds as i64))
+        }
+        ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => static_place(place),
         ValExprKind::Convert(inner) => match static_const(inner)? {
-            StaticConst::Int(v) => Some(StaticConst::Int(inner.ty().conversion(e.ty()).apply(v))),
+            // to `float` directly, never through `double`: one rounding
+            StaticConst::Int(v) => match (inner.ty(), e.ty()) {
+                (ScalarTy::Int(i), ScalarTy::Float) if !i.is_signed() => {
+                    Some(StaticConst::Float(f64::from(v as u64 as f32)))
+                }
+                (ScalarTy::Int(_), ScalarTy::Float) => {
+                    Some(StaticConst::Float(f64::from(v as f32)))
+                }
+                (ScalarTy::Int(i), ScalarTy::Double) if !i.is_signed() => {
+                    Some(StaticConst::Float(v as u64 as f64))
+                }
+                (ScalarTy::Int(_), ScalarTy::Double) => Some(StaticConst::Float(v as f64)),
+                (from, to) => Some(StaticConst::Int(from.conversion(to).apply(v))),
+            },
+            StaticConst::Float(x) => match e.ty() {
+                ScalarTy::Float | ScalarTy::Double => in_type(x),
+                ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int((x != 0.0) as i64)),
+                ScalarTy::Int(i) => float_to_int(x, i).map(StaticConst::Int),
+                ScalarTy::Ptr => None,
+            },
             // an address survives a cast to a pointer, or (GNU C) to an
             // integer type wide enough to hold it; a narrowing cast truncates
             // it to bits only the loader knows
@@ -5333,6 +5384,7 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
             match static_const(ptr)? {
                 StaticConst::Int(v) => Some(StaticConst::Int(v.wrapping_add(step))),
                 StaticConst::Addr(id, off) => Some(StaticConst::Addr(id, off.checked_add(step)?)),
+                StaticConst::Float(_) => None,
             }
         }
         // GNU C folds the distance between two addresses in one object
@@ -5348,7 +5400,7 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
         ValExprKind::IntUn { op, expr } => {
             known(ConstVal::Known(int(expr)?).int_un(*op, e.ty().int()?, e.span()))
         }
-        ValExprKind::LogNot(expr) => known(ConstVal::Known(int(expr)?).log_not()),
+        ValExprKind::LogNot(expr) => Some(StaticConst::Int(!truth(expr)? as i64)),
         ValExprKind::IntBin { op, lhs, rhs } => known(ConstVal::Known(int(lhs)?).int_bin(
             ConstVal::Known(int(rhs)?),
             *op,
@@ -5360,15 +5412,15 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
             known(ConstVal::Known(int(lhs)?).cmp(ConstVal::Known(int(rhs)?), *pred))
         }
         ValExprKind::Logic { op, lhs, rhs } => {
-            let l = int(lhs)? != 0;
+            let l = truth(lhs)?;
             if l == (*op == LogicOp::Or) {
                 Some(StaticConst::Int(l as i64))
             } else {
-                Some(StaticConst::Int((int(rhs)? != 0) as i64))
+                Some(StaticConst::Int(truth(rhs)? as i64))
             }
         }
         ValExprKind::Cond { cond, then, els } => {
-            if int(cond)? != 0 {
+            if truth(cond)? {
                 static_const(then)
             } else {
                 static_const(els)
@@ -5391,25 +5443,50 @@ fn static_place(place: &Place) -> Option<StaticConst> {
                 off.checked_add(i64::try_from(*offset).ok()?)?,
             )),
             StaticConst::Int(v) => Some(StaticConst::Int(v.wrapping_add(*offset as i64))),
+            StaticConst::Float(_) => None,
         },
         PlaceKind::Local(_) | PlaceKind::Agg(_) => None,
     }
 }
 
-/// The byte image of a scalar static object (little-endian; an address is
-/// an 8-byte `R_X86_64_64`-style relocation over zero bytes). An all-zero
-/// value is `Zero`, so it lands in `.bss` like an uninitialized object.
+/// A floating value converted to an integer type (6.3.1.4p1): truncated
+/// toward zero; one out of the type's range (or NaN) is undefined, so not a
+/// constant.
+fn float_to_int(x: f64, ty: IntTy) -> Option<i64> {
+    let t = x.trunc();
+    if !t.is_finite() || t.abs() >= 2f64.powi(100) {
+        return None;
+    }
+    let n = t as i128;
+    let (lo, hi) = ty.range();
+    // canonical form: an unsigned 64-bit value keeps its bit pattern
+    (lo <= n && n <= hi).then_some(n as i64)
+}
+
+/// The byte image of a scalar static object (little-endian; a floating
+/// value in its IEEE 754 binary32/binary64 encoding; an address an 8-byte
+/// `R_X86_64_64`-style relocation over zero bytes). An all-zero image is
+/// `Zero`, so it lands in `.bss` like an uninitialized object (`-0.0` is not
+/// all zero bits).
 fn scalar_image(ty: ScalarTy, value: StaticConst) -> GlobalInit {
-    match value {
-        StaticConst::Int(0) => GlobalInit::Zero,
-        StaticConst::Int(v) => GlobalInit::Bytes {
-            bytes: v.to_le_bytes()[..ty.machine_ty().size()].to_vec(),
+    let bits = match value {
+        StaticConst::Addr(target, addend) => {
+            return GlobalInit::Bytes {
+                bytes: vec![0; 8],
+                relocs: vec![DataReloc { offset: 0, target, addend }],
+            };
+        }
+        StaticConst::Int(v) => v,
+        StaticConst::Float(x) if ty == ScalarTy::Float => i64::from((x as f32).to_bits()),
+        StaticConst::Float(x) => x.to_bits() as i64,
+    };
+    if bits == 0 {
+        GlobalInit::Zero
+    } else {
+        GlobalInit::Bytes {
+            bytes: bits.to_le_bytes()[..ty.machine_ty().size()].to_vec(),
             relocs: Vec::new(),
-        },
-        StaticConst::Addr(target, addend) => GlobalInit::Bytes {
-            bytes: vec![0; 8],
-            relocs: vec![DataReloc { offset: 0, target, addend }],
-        },
+        }
     }
 }
 
