@@ -206,3 +206,86 @@ int exported_zero(void) {
     );
     assert!(gnu_stack.data.is_empty(), "`.note.GNU-stack` must be empty");
 }
+
+#[test]
+fn inline_definition_binding_follows_file_scope_declarations() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "{}-inline-{}-{nonce}",
+        env!("CARGO_PKG_NAME"),
+        std::process::id()
+    )));
+    fs::create_dir(&scratch.0).unwrap();
+
+    let src = scratch.0.join("inline.c");
+    let obj_path = scratch.0.join("inline.o");
+    fs::write(
+        &src,
+        r#"
+inline int local_add(int a, int b) { return a + b; }
+[[nodiscard]] inline int local_attr(int x) { return x; }
+typedef int Score;
+inline Score local_score(int x) { return x; }
+int ext_attr(int x);
+__attribute__((noinline)) inline int ext_attr(int x) { return x; }
+inline int unused_inline(int x) { return x; }
+int plain_add(int a, int b) { return a + b; }
+int ext_decl(int x);
+inline int ext_decl(int x) { return x; }
+extern inline int ext_inline(int x) { return x; }
+inline int only_declared(int x);
+int main(void) {
+    inline int local_add(int, int);
+    return local_add(1, 2) + local_attr(1) + local_score(1) + ext_attr(1) + plain_add(1, 2) +
+           ext_decl(1) + ext_inline(1) + only_declared(1);
+}
+"#,
+    )
+    .unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj_path)
+        .status()
+        .expect("run chellsey");
+    assert!(status.success(), "chellsey failed: {status}");
+
+    let bytes = fs::read(&obj_path).unwrap();
+    let (_sections, symbols) = parse_elf64(&bytes);
+    let binding = |name: &str| {
+        symbols
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing symbol `{name}`"))
+            .st_info
+            >> 4
+    };
+
+    // 6.7.4p7: every file-scope declaration is `inline` and none is
+    // `extern`, so these definitions have no external definition and are
+    // emitted locally (a block-scope declaration does not count).
+    for name in ["local_add", "local_attr", "local_score", "unused_inline"] {
+        assert_eq!(binding(name), elf::STB_LOCAL, "`{name}` must be STB_LOCAL");
+    }
+    // A plain definition, a prior non-inline declaration, and `extern
+    // inline` each make an external definition: STB_GLOBAL.
+    for name in ["plain_add", "ext_decl", "ext_inline", "ext_attr"] {
+        assert_eq!(
+            binding(name),
+            elf::STB_GLOBAL,
+            "`{name}` must be STB_GLOBAL"
+        );
+    }
+    // Declared `inline` but never defined here: an ordinary undefined
+    // external reference.
+    let only = symbols
+        .iter()
+        .find(|s| s.name == "only_declared")
+        .expect("missing `only_declared`");
+    assert_eq!(only.st_shndx, elf::SHN_UNDEF);
+    assert_eq!(only.st_info >> 4, elf::STB_GLOBAL);
+}

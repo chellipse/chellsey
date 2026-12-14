@@ -516,6 +516,9 @@ pub struct Signature {
 pub struct FuncDecl {
     pub name: String,
     pub sig: Signature,
+    // emit a defined function with local (STB_LOCAL) instead of global
+    // binding: an inline definition with no external declaration (6.7.4p7)
+    pub local_binding: bool,
 }
 
 impl fmt::Display for DeclId {
@@ -856,6 +859,7 @@ mod tests {
                 ],
                 ret: Some(AbiParam::unsigned(NarrowInt::I32)),
             },
+            local_binding: false,
         };
         assert_eq!(
             decl.to_string(),

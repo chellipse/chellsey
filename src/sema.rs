@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use anyhow::anyhow;
 
 use crate::ast::{
-    self, ArrayDim, BinOp, CType, Derived, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncTy,
-    InitDeclarator, IntTy, Layout, MAX_OBJECT_SIZE, ParsedBase, ParsedType, Quals, SIZE_T, Stmt,
-    StmtKind, StorageClass, TranslationUnit, UnOp,
+    self, ArrayDim, BinOp, CType, Derived, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncSpecs,
+    FuncTy, InitDeclarator, IntTy, Layout, MAX_OBJECT_SIZE, ParsedBase, ParsedType, Quals, SIZE_T,
+    Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
 };
 use crate::checked::{
     self, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy,
@@ -638,6 +638,12 @@ impl Sema {
                             && !matches!(item.ty.derived.first(), Some(Derived::Func { .. }))
                         {
                             check_storage_class(item.storage, StorageCtx::File, false, &item.span)?;
+                            check_func_specs(
+                                item.func_specs,
+                                "variable",
+                                Some(&item.name),
+                                &item.span,
+                            )?;
                         }
                         if let Some(header) = func_header {
                             if item.init.is_some() {
@@ -801,6 +807,20 @@ impl Sema {
         };
 
         let name = header.name;
+        if name == "main" && header.func_specs.inline {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("cannot inline function `main`")));
+        }
+        if name == "main" && header.func_specs.noreturn {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("`main` declared `_Noreturn`")));
+        }
+        // 6.7.4p7: a file-scope declaration that is not `inline`, or that
+        // carries `extern`, makes the definition an external definition.
+        let external_decl = file_scope
+            && (!header.func_specs.inline || header.storage == Some(StorageClass::Extern));
         // 5.1.2.3.2 constrains the definition; gcc accepts a mismatched
         // declaration alone, and a later definition must agree with it anyway
         if name == "main" && defined {
@@ -817,9 +837,14 @@ impl Sema {
 
         let (func_id, visible_ty) = match self.extern_funcs.get(&name).copied() {
             None => {
-                let (_, func_id) =
-                    self.info
-                        .insert_func(name.clone(), erase_func_ty(&ty), defined, span.clone());
+                let (_, func_id) = self.info.insert_func(
+                    name.clone(),
+                    erase_func_ty(&ty),
+                    defined,
+                    defined && header.func_specs.inline,
+                    external_decl,
+                    span.clone(),
+                );
                 self.extern_funcs.insert(name.clone(), func_id);
                 self.qual_funcs.insert(func_id, ty.clone());
                 (func_id, ty)
@@ -846,6 +871,12 @@ impl Sema {
                         return Err(span.clone().into_error(anyhow!("redefinition of `{name}`")));
                     }
                     prev.mark_defined();
+                    if header.func_specs.inline {
+                        prev.note_inline_definition();
+                    }
+                }
+                if external_decl {
+                    prev.note_external_decl();
                 }
                 // Composite only with a lexically visible prior declaration of
                 // the same function (6.2.7p4).
@@ -1001,6 +1032,7 @@ impl Sema {
             for p in params {
                 this.check_attrs(&p.attrs)?;
                 check_storage_class(p.storage, StorageCtx::Param, false, &p.span)?;
+                check_func_specs(p.func_specs, "parameter", p.name.as_deref(), &p.span)?;
                 let register = p.storage == Some(StorageClass::Register);
                 let raw_ty = this.resolve_type(p.ty, &p.span)?;
                 // Parameter adjustment (N3220 6.7.6.3p7–p8).
@@ -1168,6 +1200,7 @@ impl Sema {
     fn declare_typedef(&mut self, item: InitDeclarator) -> Result<()> {
         self.check_attrs(&item.attrs)?;
         let name = item.name.clone();
+        check_func_specs(item.func_specs, "typedef", Some(&name), &item.span)?;
         if item.init.is_some() {
             return Err(item
                 .span
@@ -1231,6 +1264,7 @@ impl Sema {
             name: None,
             storage: None,
             attrs: Vec::new(),
+            func_specs: FuncSpecs::default(),
             span: item.span.clone(),
         };
         Some(FuncHeader {
@@ -1248,6 +1282,7 @@ impl Sema {
             // declarator's ride as func attrs — as in `split_func_declarator`
             attrs: item.ty.attrs.clone(),
             func_attrs: item.attrs.clone(),
+            func_specs: item.func_specs,
         })
     }
 
@@ -1288,6 +1323,7 @@ impl Sema {
     fn declare_local(&mut self, func: FuncId, item: InitDeclarator) -> Result<LocalDecl> {
         self.check_attrs(&item.attrs)?;
         check_storage_class(item.storage, StorageCtx::Block, false, &item.span)?;
+        check_func_specs(item.func_specs, "variable", Some(&item.name), &item.span)?;
         let register = item.storage == Some(StorageClass::Register);
         let name = item.name;
         let (qual_ty, obj_ty) = self.resolve_complete_object(item.ty, &name, &item.span)?;
@@ -2466,6 +2502,24 @@ enum StorageCtx {
     Param,
 }
 
+// Function specifiers (6.7.4) belong on functions only: an object or
+// parameter carrying `inline`/`_Noreturn` is a constraint violation.
+fn check_func_specs(specs: FuncSpecs, kind: &str, name: Option<&str>, span: &Span) -> Result<()> {
+    let spec = if specs.inline {
+        Some("inline")
+    } else if specs.noreturn {
+        Some("_Noreturn")
+    } else {
+        None
+    };
+    let Some(spec) = spec else { return Ok(()) };
+    let msg = match name {
+        Some(name) => format!("{kind} `{name}` declared `{spec}`"),
+        None => format!("{kind} declared `{spec}`"),
+    };
+    Err(span.clone().into_error(anyhow!("{msg}")))
+}
+
 fn check_storage_class(
     storage: Option<StorageClass>,
     ctx: StorageCtx,
@@ -2605,6 +2659,7 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
             storage: item.storage,
             attrs: spec_attrs,
             func_attrs,
+            func_specs: item.func_specs,
         },
         item.span,
     ))

@@ -235,6 +235,11 @@ pub struct FuncSig {
     name: String,
     ty: CheckedFuncTy,
     defined: bool,
+    // the definition carried `inline` (6.7.4p6)
+    inline_definition: bool,
+    // some file-scope declaration lacked `inline` or carried `extern`
+    // (6.7.4p7), so the definition is an external definition
+    external_decl: bool,
     span: Span,
 }
 
@@ -265,6 +270,20 @@ impl FuncSig {
 
     pub(crate) fn mark_defined(&mut self) {
         self.defined = true;
+    }
+
+    pub(crate) fn note_inline_definition(&mut self) {
+        self.inline_definition = true;
+    }
+
+    pub(crate) fn note_external_decl(&mut self) {
+        self.external_decl = true;
+    }
+
+    // An inline definition with no external declaration (6.7.4p7) has no
+    // external definition: codegen emits it with local binding.
+    pub fn local_binding(&self) -> bool {
+        self.defined && self.inline_definition && !self.external_decl
     }
 }
 
@@ -382,6 +401,8 @@ impl ProgramInfo {
         name: String,
         ty: CheckedFuncTy,
         defined: bool,
+        inline_definition: bool,
+        external_decl: bool,
         span: Span,
     ) -> (DeclId, FuncId) {
         let func_id = self.funcs.next_id();
@@ -390,9 +411,15 @@ impl ProgramInfo {
             kind: DeclKind::Func(func_id),
             span: span.clone(),
         });
-        let pushed = self
-            .funcs
-            .push(FuncSig { decl: decl_id, name, ty, defined, span });
+        let pushed = self.funcs.push(FuncSig {
+            decl: decl_id,
+            name,
+            ty,
+            defined,
+            inline_definition,
+            external_decl,
+            span,
+        });
         debug_assert_eq!(pushed, func_id);
         (decl_id, func_id)
     }

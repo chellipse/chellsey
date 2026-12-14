@@ -37,8 +37,14 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
             size: func.bytes.len() as u64,
             kind: SymbolKind::Text,
             // External-linkage C functions must be GLOBAL DEFAULT (`Dynamic`),
-            // not `Linkage` which `object` writes as STV_HIDDEN.
-            scope: SymbolScope::Dynamic,
+            // not `Linkage` which `object` writes as STV_HIDDEN. An inline
+            // definition with no external declaration (6.7.4p7) is `Compilation`
+            // (STB_LOCAL) instead, so TU-local calls still resolve.
+            scope: if func.local_binding {
+                SymbolScope::Compilation
+            } else {
+                SymbolScope::Dynamic
+            },
             weak: false,
             section: SymbolSection::Section(text),
             flags: SymbolFlags::None,

@@ -412,7 +412,7 @@ impl Parser {
             }
             self.cursor = save;
         }
-        let (storage, base, spec_attrs, item_lo, name, mut derived, trailing_attrs) =
+        let (storage, func_specs, base, spec_attrs, item_lo, name, mut derived, trailing_attrs) =
             self.parse_decl_head()?;
 
         // `{` opens a function definition when the sole declarator derives a
@@ -448,6 +448,7 @@ impl Parser {
                 storage,
                 attrs: spec_attrs,
                 func_attrs,
+                func_specs,
             };
             // The function's own name is an ordinary identifier from here on
             // (shadowing any outer typedef of the same name), and its
@@ -471,6 +472,7 @@ impl Parser {
 
         let decls = self.parse_init_declarator_list(
             storage,
+            func_specs,
             base,
             spec_attrs,
             item_lo,
@@ -487,6 +489,7 @@ impl Parser {
         &mut self,
     ) -> Result<(
         Option<StorageClass>,
+        FuncSpecs,
         ParsedBase,
         Vec<Attr>,
         usize,
@@ -494,7 +497,7 @@ impl Parser {
         Vec<Derived>,
         Vec<Attr>,
     )> {
-        let (storage, base_ty, quals, spec_attrs) = self.parse_type_specifiers(true)?;
+        let (storage, func_specs, base_ty, quals, spec_attrs) = self.parse_type_specifiers(true)?;
         let base = qualified_base(quals, base_ty);
         if self.at(TokenKind::Punct(Punct::SemiColon)) {
             return Err(self.error("declaration must declare an identifier"));
@@ -504,6 +507,7 @@ impl Parser {
         let name = name.ok_or_else(|| self.error("expected an identifier"))?;
         Ok((
             storage,
+            func_specs,
             base,
             spec_attrs,
             item_lo,
@@ -518,6 +522,7 @@ impl Parser {
     fn parse_init_declarator_list(
         &mut self,
         storage: Option<StorageClass>,
+        func_specs: FuncSpecs,
         base: ParsedBase,
         spec_attrs: Vec<Attr>,
         mut item_lo: usize,
@@ -550,6 +555,7 @@ impl Parser {
                 span: self.spanned(item_lo),
                 storage,
                 attrs: item_attrs,
+                func_specs,
             });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
                 break;
@@ -572,7 +578,13 @@ impl Parser {
     fn parse_type_specifiers(
         &mut self,
         allow_storage: bool,
-    ) -> Result<(Option<StorageClass>, ParsedBase, Quals, Vec<Attr>)> {
+    ) -> Result<(
+        Option<StorageClass>,
+        FuncSpecs,
+        ParsedBase,
+        Quals,
+        Vec<Attr>,
+    )> {
         // the base-type keyword, at most one of: void bool char int float double
         let mut base: Option<Kw> = None;
         // attribute specifiers anywhere in the run (6.7.13)
@@ -586,8 +598,12 @@ impl Parser {
         // type names (casts, `sizeof`) carry none (6.7.7.4)
         let mut storage: Option<StorageClass> = None;
         // a typedef name (6.7.2p2), at most one, and never together with any
-        // other type specifier — qualifiers and a storage class may join it
+        // other type specifier — qualifiers, a storage class, and function
+        // specifiers may join it
         let mut typedef_name: Option<String> = None;
+        // the function specifiers (6.7.4), in any position and any number of
+        // times; sema decides where each is allowed
+        let mut func_specs = FuncSpecs::default();
 
         self.reject_tbd_syntax()?;
         loop {
@@ -674,7 +690,14 @@ impl Parser {
                     storage = Some(class);
                 }
                 Kw::inline | Kw::_Noreturn => {
-                    return Err(self.error("function specifiers are not yet supported (TBD)"));
+                    if !allow_storage {
+                        return Err(self.error("function specifier in a type name"));
+                    }
+                    if *kw == Kw::inline {
+                        func_specs.inline = true;
+                    } else {
+                        func_specs.noreturn = true;
+                    }
                 }
                 Kw::alignas => {
                     return Err(self.error("`alignas` is not yet supported (TBD)"));
@@ -699,6 +722,7 @@ impl Parser {
             }
             return Ok((
                 storage,
+                func_specs,
                 ParsedBase::Typedef(typedef_name.unwrap(), quals),
                 quals,
                 attrs,
@@ -747,7 +771,7 @@ impl Parser {
             None => return Err(self.error("expected a type specifier")),
             Some(_) => unreachable!("base is only set to a base-type keyword"),
         };
-        Ok((storage, ParsedBase::Type(ty), quals, attrs))
+        Ok((storage, func_specs, ParsedBase::Type(ty), quals, attrs))
     }
 
     /// A declarator (6.7.6) — or, under `Naming::Abstract`, an abstract one
@@ -931,7 +955,7 @@ impl Parser {
         if self.at_c23_attr_start() {
             return Err(self.error("expected a type specifier"));
         }
-        let (_, base_ty, quals, spec_attrs) = self.parse_type_specifiers(false)?;
+        let (_, _, base_ty, quals, spec_attrs) = self.parse_type_specifiers(false)?;
         let base = qualified_base(quals, base_ty);
         let (_, derived, trailing) = self.parse_declarator(Naming::Abstract)?;
         let mut attrs = spec_attrs;
@@ -1008,7 +1032,8 @@ impl Parser {
                 return Err(self.error("variadic functions are not yet supported (TBD)"));
             }
             let lo = self.cursor;
-            let (storage, base_ty, quals, spec_attrs) = self.parse_type_specifiers(true)?;
+            let (storage, func_specs, base_ty, quals, spec_attrs) =
+                self.parse_type_specifiers(true)?;
             let base = qualified_base(quals, base_ty);
             let (name, derived, trailing_attrs) = self.parse_declarator(Naming::Optional)?;
             // The parameter's declarator is complete, so a name it declares
@@ -1021,6 +1046,7 @@ impl Parser {
                 name,
                 storage,
                 attrs: trailing_attrs,
+                func_specs,
                 span: self.spanned(lo),
             });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
@@ -1073,10 +1099,11 @@ impl Parser {
 
     fn parse_decl(&mut self) -> Result<Stmt> {
         let lo = self.cursor;
-        let (storage, base, spec_attrs, item_lo, name, derived, trailing_attrs) =
+        let (storage, func_specs, base, spec_attrs, item_lo, name, derived, trailing_attrs) =
             self.parse_decl_head()?;
         let declarators = self.parse_init_declarator_list(
             storage,
+            func_specs,
             base,
             spec_attrs,
             item_lo,

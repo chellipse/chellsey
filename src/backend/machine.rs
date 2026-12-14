@@ -434,6 +434,7 @@ pub enum MInst {
 #[derive(Debug, Clone)]
 pub struct MFunc {
     pub name: String,
+    pub local_binding: bool,
     pub insts: Vec<MInst>,
 }
 
@@ -490,6 +491,7 @@ pub struct Reloc {
 #[derive(Debug, Clone)]
 pub struct EncodedFunc {
     pub name: String,
+    pub local_binding: bool,
     pub bytes: Vec<u8>,
     pub relocs: Vec<Reloc>,
 }
@@ -503,6 +505,7 @@ pub struct EncodedProgram {
 
 struct Encoder {
     name: String,
+    local_binding: bool,
     out: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, LabelId)>,
@@ -510,9 +513,10 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn new(name: &str) -> Self {
+    fn new(name: &str, local_binding: bool) -> Self {
         Self {
             name: name.to_string(),
+            local_binding,
             out: Vec::new(),
             labels: Vec::new(),
             fixups: Vec::new(),
@@ -830,7 +834,12 @@ impl InstSink for Encoder {
                 .expect("jump displacement exceeded rel32 range");
             self.out[pos..pos + 4].copy_from_slice(&disp.to_le_bytes());
         }
-        EncodedFunc { name: self.name, bytes: self.out, relocs: self.relocs }
+        EncodedFunc {
+            name: self.name,
+            local_binding: self.local_binding,
+            bytes: self.out,
+            relocs: self.relocs,
+        }
     }
 }
 
@@ -838,7 +847,7 @@ pub fn encode_program(program: &MProgram) -> EncodedProgram {
     let funcs = program
         .funcs
         .iter()
-        .map(|f| f.consume(Encoder::new(&f.name)))
+        .map(|f| f.consume(Encoder::new(&f.name, f.local_binding)))
         .collect();
     EncodedProgram { funcs }
 }
@@ -1100,7 +1109,9 @@ mod tests {
             MInst::Leave,
             MInst::Ret,
         ];
-        let prog = MProgram { funcs: vec![MFunc { name: "all_ops".into(), insts }] };
+        let prog = MProgram {
+            funcs: vec![MFunc { name: "all_ops".into(), local_binding: false, insts }],
+        };
 
         let asm = render_asm(&prog);
         assert!(asm.starts_with("all_ops:\n"));
@@ -1139,7 +1150,9 @@ mod tests {
                 width: ScalarWidth::B8,
             },
         ];
-        let prog = MProgram { funcs: vec![MFunc { name: "stack_ops".into(), insts }] };
+        let prog = MProgram {
+            funcs: vec![MFunc { name: "stack_ops".into(), local_binding: false, insts }],
+        };
         let bytes = encode_program(&prog).funcs.pop().unwrap().bytes;
         assert_eq!(
             bytes,
@@ -1322,7 +1335,9 @@ mod tests {
         insts.push(MInst::Leave);
         insts.push(MInst::Ret);
 
-        let prog = MProgram { funcs: vec![MFunc { name: "exhaust".into(), insts }] };
+        let prog = MProgram {
+            funcs: vec![MFunc { name: "exhaust".into(), local_binding: false, insts }],
+        };
         let encoded = encode_program(&prog);
         let elf = emit_object(&encoded).unwrap();
         let asm = format!(

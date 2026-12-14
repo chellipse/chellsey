@@ -734,6 +734,7 @@ mod tests {
         let id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
+            local_binding: false,
         });
         let f = Function { id, slots, blocks, span: span() };
         Program { decls, funcs: vec![f], data: vec![] }
@@ -1072,6 +1073,7 @@ mod tests {
         let id = decls.push(FuncDecl {
             name: "bad_param".into(),
             sig: Signature { params: vec![AbiParam::signed(NarrowInt::I32)], ret: None },
+            local_binding: false,
         });
         let f = Function {
             id,
@@ -1110,14 +1112,17 @@ mod tests {
                 ],
                 ret: Some(AbiParam::signed(NarrowInt::I32)),
             },
+            local_binding: false,
         });
         let void_ext = decls.push(FuncDecl {
             name: "vext".into(),
             sig: Signature { params: vec![], ret: None },
+            local_binding: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
+            local_binding: false,
         });
 
         // Nonexistent callee declaration.
@@ -1310,7 +1315,11 @@ mod tests {
         blocks: Vec<Block>,
     ) -> Program {
         let mut decls = IdTable::new();
-        let id = decls.push(FuncDecl { name: "f".into(), sig: Signature { params, ret } });
+        let id = decls.push(FuncDecl {
+            name: "f".into(),
+            sig: Signature { params, ret },
+            local_binding: false,
+        });
         Program {
             decls,
             funcs: vec![Function { id, slots, blocks, span: span() }],
@@ -1329,10 +1338,12 @@ mod tests {
         let ext = decls.push(FuncDecl {
             name: "ext".into(),
             sig: Signature { params: ext_params, ret: ext_ret },
+            local_binding: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: f_ret },
+            local_binding: false,
         });
         let blocks = make_blocks(ext);
         Program {
@@ -2095,6 +2106,7 @@ mod tests {
         let eid = empty_name_decls.push(FuncDecl {
             name: String::new(),
             sig: Signature { params: vec![], ret: None },
+            local_binding: false,
         });
         assert!(
             verify(&Program {
@@ -2109,10 +2121,12 @@ mod tests {
         dup_name_decls.push(FuncDecl {
             name: "same".into(),
             sig: Signature { params: vec![], ret: None },
+            local_binding: false,
         });
         dup_name_decls.push(FuncDecl {
             name: "same".into(),
             sig: Signature { params: vec![], ret: None },
+            local_binding: false,
         });
         assert!(verify(&Program { decls: dup_name_decls, funcs: vec![], data: vec![] }).is_err());
     }

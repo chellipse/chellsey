@@ -498,6 +498,7 @@ mod tests {
         let id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
+            local_binding: false,
         });
         let locals = (0..locals)
             .map(|_| LocalDecl { ty: Type::I32, addr_taken: false, volatile: false })
@@ -663,6 +664,7 @@ mod tests {
                 params: vec![AbiParam::unsigned(NarrowInt::I8), AbiParam::i64()],
                 ret: Some(AbiParam::signed(NarrowInt::I16)),
             },
+            local_binding: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -670,6 +672,7 @@ mod tests {
                 params: vec![AbiParam::signed(NarrowInt::I8)],
                 ret: Some(AbiParam::signed(NarrowInt::I32)),
             },
+            local_binding: false,
         });
         let load = InstKind::LoadLocal {
             dst: TempId(0),
@@ -736,10 +739,12 @@ mod tests {
                 ],
                 ret: Some(AbiParam::signed(NarrowInt::I32)),
             },
+            local_binding: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
+            local_binding: false,
         });
         let wrong_arity = Program {
             decls: decls.clone(),
@@ -897,7 +902,11 @@ mod tests {
         body: Region,
     ) -> Program {
         let mut decls = IdTable::new();
-        let id = decls.push(FuncDecl { name: "f".into(), sig: Signature { params, ret } });
+        let id = decls.push(FuncDecl {
+            name: "f".into(),
+            sig: Signature { params, ret },
+            local_binding: false,
+        });
         let locals = local_tys
             .into_iter()
             .map(|ty| LocalDecl { ty, addr_taken: false, volatile: false })
@@ -921,10 +930,12 @@ mod tests {
         let ext = decls.push(FuncDecl {
             name: "ext".into(),
             sig: Signature { params: ext_params, ret: ext_ret },
+            local_binding: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: f_ret },
+            local_binding: false,
         });
         let body = make_body(ext);
         let locals = f_local_tys

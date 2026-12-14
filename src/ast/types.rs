@@ -631,6 +631,14 @@ impl StorageClass {
     }
 }
 
+// Function specifiers (6.7.4) in a declaration-specifier run: `inline`
+// and `_Noreturn`, carried to sema, which decides what each context allows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FuncSpecs {
+    pub inline: bool,
+    pub noreturn: bool,
+}
+
 /// One formal parameter of a function declarator. The name is optional in both
 /// prototypes and definitions (N3220 6.9.1p6).
 pub struct Param {
@@ -638,6 +646,7 @@ pub struct Param {
     pub name: Option<String>,
     pub storage: Option<StorageClass>,
     pub attrs: Vec<Attr>,
+    pub func_specs: FuncSpecs,
     pub span: Span,
 }
 
@@ -680,6 +689,7 @@ pub struct FuncHeader {
     pub storage: Option<StorageClass>,
     pub attrs: Vec<Attr>,
     pub func_attrs: Vec<Attr>,
+    pub func_specs: FuncSpecs,
 }
 
 #[derive(Debug)]
@@ -702,6 +712,7 @@ pub struct InitDeclarator {
     pub init: Option<Expr>,
     pub storage: Option<StorageClass>,
     pub attrs: Vec<Attr>,
+    pub func_specs: FuncSpecs,
 }
 
 // Case values are integer constant expressions (6.8.4.2p3). Statements

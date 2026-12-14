@@ -31,7 +31,11 @@ enum HirPlace {
 pub fn build(program: &checked::Program) -> Program {
     let mut decls = IdTable::new();
     for (id, sig) in program.info().funcs().iter() {
-        let pushed = decls.push(FuncDecl { name: sig.name().to_owned(), sig: lower_sig(sig.ty()) });
+        let pushed = decls.push(FuncDecl {
+            name: sig.name().to_owned(),
+            sig: lower_sig(sig.ty()),
+            local_binding: sig.local_binding(),
+        });
         debug_assert_eq!(pushed, id);
     }
     let funcs = program

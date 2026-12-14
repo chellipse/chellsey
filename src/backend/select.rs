@@ -216,7 +216,11 @@ fn select_function<C: CallConv<Reg = Reg>>(
     let next_label = Cell::new(func.blocks.len() as u32);
     let sel = FuncSel { func, decls, frame, plan, call_plans, next_label };
     let insts = sel.select()?;
-    Ok(MFunc { name: decl.name.clone(), insts })
+    Ok(MFunc {
+        name: decl.name.clone(),
+        local_binding: decl.local_binding,
+        insts,
+    })
 }
 
 struct FuncSel<'a> {
@@ -801,18 +805,22 @@ mod tests {
                 params: vec![AbiParam::signed(NarrowInt::I32); 7],
                 ret: Some(AbiParam::signed(NarrowInt::I32)),
             },
+            local_binding: false,
         });
         let ext7_id = decls.push(FuncDecl {
             name: "ext7".into(),
             sig: Signature { params: vec![AbiParam::signed(NarrowInt::I32); 7], ret: None },
+            local_binding: false,
         });
         let ext9_id = decls.push(FuncDecl {
             name: "ext9".into(),
             sig: Signature { params: vec![AbiParam::signed(NarrowInt::I32); 9], ret: None },
+            local_binding: false,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None },
+            local_binding: false,
         });
         let callee = Function {
             id: seven_id,
@@ -868,10 +876,12 @@ mod tests {
         let ext7_id = decls.push(FuncDecl {
             name: "ext7".into(),
             sig: Signature { params: vec![AbiParam::signed(NarrowInt::I32); 7], ret: None },
+            local_binding: false,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None },
+            local_binding: false,
         });
         let call = Inst {
             kind: InstKind::Call { dst: None, callee: ext7_id, args: vec![Value::Const(7); 7] },
@@ -895,10 +905,12 @@ mod tests {
         let narrow_id = decls.push(FuncDecl {
             name: "narrow_stack".into(),
             sig: Signature { params, ret: None },
+            local_binding: false,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None },
+            local_binding: false,
         });
         let mut slots = vec![Type::I64; 6];
         slots.push(Type::I8);
@@ -955,10 +967,12 @@ mod tests {
         let narrow_id = decls.push(FuncDecl {
             name: "narrow".into(),
             sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I8)) },
+            local_binding: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I8)) },
+            local_binding: false,
         });
         let call = Inst {
             kind: InstKind::Call { dst: Some(RegId(0)), callee: narrow_id, args: vec![] },
@@ -999,6 +1013,7 @@ mod tests {
         let _unused_fp = decls.push(FuncDecl {
             name: "unused_fp".into(),
             sig: Signature { params: vec![AbiParam::wide(Type::F64).unwrap()], ret: None },
+            local_binding: false,
         });
         let ext_a = decls.push(FuncDecl {
             name: "ext_a".into(),
@@ -1006,6 +1021,7 @@ mod tests {
                 params: vec![AbiParam::signed(NarrowInt::I8)],
                 ret: Some(AbiParam::unsigned(NarrowInt::I16)),
             },
+            local_binding: false,
         });
         let ext_b = decls.push(FuncDecl {
             name: "ext_b".into(),
@@ -1021,10 +1037,12 @@ mod tests {
                 ],
                 ret: None,
             },
+            local_binding: false,
         });
         let caller = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None },
+            local_binding: false,
         });
         let func = Function {
             id: caller,
@@ -1113,8 +1131,11 @@ mod tests {
     #[test]
     fn diagnoses_overflowing_frame_and_unsupported_float_insts_without_panicking() {
         let mut decls = IdTable::new();
-        let f_id =
-            decls.push(FuncDecl { name: "f".into(), sig: Signature { params: vec![], ret: None } });
+        let f_id = decls.push(FuncDecl {
+            name: "f".into(),
+            sig: Signature { params: vec![], ret: None },
+            local_binding: false,
+        });
 
         // Spill register u32::MAX must diagnose frame overflow, never panic on `d + 1`.
         let huge_reg = Function {

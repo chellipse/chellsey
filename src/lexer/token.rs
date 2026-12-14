@@ -46,6 +46,7 @@ pub enum Kw {
     goto,
     #[strum(serialize = "if")]
     _if,
+    #[strum(serialize = "__inline", serialize = "__inline__", to_string = "inline")]
     inline,
     int,
     long,
