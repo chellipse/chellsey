@@ -305,6 +305,9 @@ enum CfEntry {
 struct SwitchAcc {
     id: SwitchId,
     ty: IntTy,
+    // a wide (>32) narrow bit-field discriminant type: case labels
+    // convert to it (wrap at its width) before dispatch
+    narrow: Option<NarrowBits>,
     ranges: BTreeMap<i128, i128>,
     has_default: bool,
 }
@@ -2361,11 +2364,6 @@ impl Sema {
         if w == 0 && name.is_some() {
             return Err(err(format!("zero width for bit-field `{shown}`")));
         }
-        if w > 32 && w < precision {
-            return Err(err(format!(
-                "bit-fields wider than `int` but narrower than their type are not yet supported (TBD)"
-            )));
-        }
         Ok(w)
     }
 
@@ -4304,7 +4302,12 @@ impl Sema {
         None
     }
 
-    fn eval_case_const(&mut self, value: Expr, switch_ty: IntTy) -> Result<(i64, Span)> {
+    fn eval_case_const(
+        &mut self,
+        value: Expr,
+        switch_ty: IntTy,
+        narrow: Option<NarrowBits>,
+    ) -> Result<(i64, Span)> {
         // The label converts to the promoted controlling type, the type it
         // dispatches in (6.8.4.2p5), and must be an integer constant
         // expression (p3).
@@ -4317,6 +4320,13 @@ impl Sema {
         }
         let from_ty = checked.scalar_ty();
         let converted = checked.const_val.convert(from_ty, ScalarTy::Int(switch_ty));
+        let converted = match (converted, narrow) {
+            (ConstVal::Known(v), Some(n)) => ConstVal::Known(
+                BitField { unit: Type::I64, shift: 0, width: n.width, signed: n.signed }
+                    .truncate(v),
+            ),
+            (other, _) => other,
+        };
         let Some(v) = converted.into_ice()? else {
             return Err(
                 span.into_error(anyhow!("case label is not an integer constant expression"))
@@ -4328,25 +4338,27 @@ impl Sema {
     fn check_label(&mut self, kind: ast::LabelKind, span: &Span) -> Result<Option<LabelKind>> {
         match kind {
             ast::LabelKind::Case(value) => {
-                let Some(switch_ty) = self.current_switch_mut().map(|acc| acc.ty) else {
+                let Some(acc) = self.current_switch_mut().map(|acc| (acc.ty, acc.narrow)) else {
                     return Err(span
                         .clone()
                         .into_error(anyhow!("`case` label not within a switch")));
                 };
-                let (v, val_span) = self.eval_case_const(value, switch_ty)?;
+                let (switch_ty, narrow) = acc;
+                let (v, val_span) = self.eval_case_const(value, switch_ty, narrow)?;
                 let m = switch_math_val(v, switch_ty);
                 let acc = self.current_switch_mut().unwrap();
                 insert_case_range(acc, m, m, &val_span)?;
                 Ok(Some(LabelKind::Case(v)))
             }
             ast::LabelKind::CaseRange(lo_expr, hi_expr) => {
-                let Some(switch_ty) = self.current_switch_mut().map(|acc| acc.ty) else {
+                let Some(acc) = self.current_switch_mut().map(|acc| (acc.ty, acc.narrow)) else {
                     return Err(span
                         .clone()
                         .into_error(anyhow!("`case` label not within a switch")));
                 };
-                let (lo, _) = self.eval_case_const(lo_expr, switch_ty)?;
-                let (hi, _) = self.eval_case_const(hi_expr, switch_ty)?;
+                let (switch_ty, narrow) = acc;
+                let (lo, _) = self.eval_case_const(lo_expr, switch_ty, narrow)?;
+                let (hi, _) = self.eval_case_const(hi_expr, switch_ty, narrow)?;
                 let mlo = switch_math_val(lo, switch_ty);
                 let mhi = switch_math_val(hi, switch_ty);
                 // GNU accepts empty ranges (warning only) and never matches them.
@@ -4614,13 +4626,16 @@ impl Sema {
                 .clone()
                 .into_error(anyhow!("switch quantity is not an integer")));
         };
-        // it undergoes the integer promotions (6.8.4.2p5)
+        // it undergoes the integer promotions (6.8.4.2p5); a wide
+        // narrow type is unpromoted, so labels convert to it instead
+        let narrow = checked.bit_field.filter(|n| n.width > 32);
         let promoted = ity.promote();
         let disc = convert_val(checked, CType::Int(promoted)).val;
         let id = self.next_switch_id();
         self.cf.push(CfEntry::Switch(SwitchAcc {
             id,
             ty: promoted,
+            narrow,
             ranges: BTreeMap::new(),
             has_default: false,
         }));
@@ -6661,8 +6676,22 @@ impl Sema {
                 // Pointer arms take the composite pointer type, a null pointer
                 // constant absorbed into the other, or `void *` (6.5.15p6);
                 // arithmetic arms balance under UAC (p5).
+                // a wide narrow arm wins or loses by gcc's N-bit rules
+                let wide_winner = match (wide_bits(&t), wide_bits(&v)) {
+                    (Some(_), _) | (_, Some(_))
+                        if matches!(t.val_ty(), ValTy::Int(_))
+                            && matches!(v.val_ty(), ValTy::Int(_)) =>
+                    {
+                        Some(uac_winner(uac_kind(&t), uac_kind(&v)))
+                    }
+                    _ => None,
+                };
                 let result_ty = match (t.val_ty(), v.val_ty()) {
-                    (ValTy::Int(lt), ValTy::Int(rt)) => CType::Int(IntTy::usual_arith(lt, rt)),
+                    (ValTy::Int(lt), ValTy::Int(rt)) => match wide_winner {
+                        Some(UacKind::Std(common)) => CType::Int(common),
+                        Some(UacKind::Wide(w)) => CType::Int(w.rep),
+                        None => CType::Int(IntTy::usual_arith(lt, rt)),
+                    },
                     (ValTy::Float(_), ValTy::Int(_) | ValTy::Float(_))
                     | (ValTy::Int(_), ValTy::Float(_)) => {
                         float_ctype(float_common(t.scalar_ty(), v.scalar_ty()))
@@ -6714,13 +6743,20 @@ impl Sema {
                         )));
                     }
                 };
-                let t = convert_val(t, result_ty.clone());
-                let v = convert_val(v, result_ty.clone());
+                let (t, v) = match wide_winner {
+                    Some(UacKind::Wide(w)) => (wrap_wide(t, &w), wrap_wide(v, &w)),
+                    _ => (
+                        convert_val(t, result_ty.clone()),
+                        convert_val(v, result_ty.clone()),
+                    ),
+                };
                 let const_val = cond.const_val.cond(t.const_val, v.const_val);
                 let val = ValExpr::cond(cond.val, t.val, v.val, span);
-                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
-                    val, result_ty, const_val,
-                )))
+                let mut res = CheckedVal::from_scalar(val, result_ty, const_val);
+                if let Some(UacKind::Wide(w)) = wide_winner {
+                    res.bit_field = Some(w.narrow);
+                }
+                Ok(CheckedOptVal::Val(res))
             }
         }
     }
@@ -6842,24 +6878,47 @@ impl Sema {
             }
             (lt, ValTy::Int(r_ity)) if lt.int().is_some() => {
                 let l_ity = lt.int().unwrap();
-                let read_ity = match bits.map(|b| bit_field_ty(&place_ty, b.width)) {
-                    Some(Ok(ty)) => ty.int().expect("bit-fields read as integers"),
-                    Some(Err(_)) => IntTy::Int,
-                    None => l_ity,
+                // a wide bit-field lhs computes as under gcc's binary
+                // rules against the rhs (or, for shifts, in its declared
+                // type, where the store truncates the result anyway)
+                let wide_lhs = bits.and_then(|b| match bit_field_ty(&place_ty, b.width) {
+                    Err(n) if n.width > 32 => Some(WideBits { narrow: n, rep: l_ity }),
+                    _ => None,
+                });
+                let (ibin, comp_ty, rhs) = match (wide_lhs, op) {
+                    (Some(w), BinOp::Shl | BinOp::Shr) => {
+                        let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, w.rep, r_ity);
+                        (ibin, comp_ty, convert_val(rhs, CType::Int(rhs_ty)).val)
+                    }
+                    (Some(w), _) => {
+                        let rhs_kind = match wide_bits(&rhs) {
+                            Some(rw) => UacKind::Wide(rw),
+                            None => UacKind::Std(r_ity),
+                        };
+                        match uac_winner(UacKind::Wide(w), rhs_kind) {
+                            UacKind::Std(common) => {
+                                let (ibin, _, _) = resolve_int_op(op, common, common);
+                                (ibin, common, convert_val(rhs, CType::Int(common)).val)
+                            }
+                            UacKind::Wide(w) => {
+                                let (ibin, comp_ty, _) = resolve_int_op(op, w.rep, w.rep);
+                                (ibin, comp_ty, wrap_wide(rhs, &w).val)
+                            }
+                        }
+                    }
+                    _ => {
+                        let read_ity = match bits.map(|b| bit_field_ty(&place_ty, b.width)) {
+                            Some(Ok(ty)) => ty.int().expect("bit-fields read as integers"),
+                            Some(Err(_)) => IntTy::Int,
+                            None => l_ity,
+                        };
+                        let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, read_ity, r_ity);
+                        (ibin, comp_ty, convert_val(rhs, CType::Int(rhs_ty)).val)
+                    }
                 };
-                let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, read_ity, r_ity);
-                let rhs = convert_val(rhs, CType::Int(rhs_ty));
                 let val = wrap_val(
                     prelude,
-                    ValExpr::int_update(
-                        place,
-                        l_ity,
-                        ibin,
-                        comp_ty,
-                        rhs.val,
-                        yield_val,
-                        span.clone(),
-                    ),
+                    ValExpr::int_update(place, l_ity, ibin, comp_ty, rhs, yield_val, span.clone()),
                     &span,
                 );
                 Ok(CheckedOptVal::Val(result(val, CType::Int(l_ity))))
@@ -6905,6 +6964,24 @@ impl Sema {
                     };
                     return Err(span.into_error(anyhow!("{msg}")));
                 };
+                // a wide narrow type is not promoted: `-x`/`~x` compute
+                // (and wrap) in it, gcc-style
+                if let Some(w) = wide_bits(&operand) {
+                    if op == UnOp::Plus {
+                        let mut operand = operand;
+                        operand.val = ValExpr::with_span(operand.val, span);
+                        return Ok(CheckedOptVal::Val(operand));
+                    }
+                    let uop = if op == UnOp::Neg {
+                        IntUnOp::Neg
+                    } else {
+                        IntUnOp::BitNot
+                    };
+                    let const_val = operand.const_val.int_un(uop, w.rep, &span);
+                    let val = ValExpr::int_un(uop, operand.val, span);
+                    let res = CheckedVal::from_scalar(val, CType::Int(w.rep), const_val);
+                    return Ok(CheckedOptVal::Val(wrap_wide(res, &w)));
+                }
                 let promoted = ity.promote();
                 let operand = convert_val(operand, CType::Int(promoted));
                 let (val, const_val) = match op {
@@ -7023,6 +7100,77 @@ impl Sema {
             (ValTy::Int(lt), ValTy::Int(rt)) => (lt, rt),
             _ => return self.check_ptr_binary(op, l, r, span),
         };
+
+        // a wide (>32) narrow bit-field operand computes under gcc's
+        // N-bit typing: when the narrow type wins the usual arithmetic
+        // conversions both operands convert to it (wrap at its width)
+        // and the result wraps there; a 64-bit standard winner is plain.
+        let lw = wide_bits(&l);
+        let rw = wide_bits(&r);
+        if lw.is_some() || rw.is_some() {
+            if matches!(op, BinOp::Shl | BinOp::Shr) {
+                if let Some(lw) = lw {
+                    let (ibin, _, rhs_ty) = resolve_int_op(op, lw.rep, r_ity);
+                    let r = convert_val(r, CType::Int(rhs_ty));
+                    let const_val = l
+                        .const_val
+                        .int_bin(r.const_val, ibin, lw.rep, rhs_ty, &span);
+                    let val = ValExpr::int_bin(ibin, l.val, r.val, span);
+                    let res = CheckedVal::from_scalar(val, CType::Int(lw.rep), const_val);
+                    return Ok(CheckedOptVal::Val(if op == BinOp::Shl {
+                        wrap_wide(res, &lw)
+                    } else {
+                        CheckedVal { bit_field: Some(lw.narrow), ..res }
+                    }));
+                }
+                // a wide shift count alone promotes ordinarily below
+            } else {
+                let winner = uac_winner(uac_kind(&l), uac_kind(&r));
+                if is_comparison(op) {
+                    return Ok(match winner {
+                        UacKind::Std(common) => {
+                            let pred = resolve_cmp_pred(op, common.is_signed());
+                            let l = convert_val(l, CType::Int(common));
+                            let r = convert_val(r, CType::Int(common));
+                            let const_val = l.const_val.cmp(r.const_val, pred);
+                            let val = ValExpr::cmp(pred, l.val, r.val, span);
+                            CheckedOptVal::Val(CheckedVal::int(val, const_val))
+                        }
+                        UacKind::Wide(w) => {
+                            let l = wrap_wide(l, &w);
+                            let r = wrap_wide(r, &w);
+                            let pred = resolve_cmp_pred(op, w.narrow.signed);
+                            let const_val = l.const_val.cmp(r.const_val, pred);
+                            let val = ValExpr::cmp(pred, l.val, r.val, span);
+                            CheckedOptVal::Val(CheckedVal::int(val, const_val))
+                        }
+                    });
+                }
+                return Ok(match winner {
+                    UacKind::Std(common) => {
+                        let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, common, common);
+                        let l = convert_val(l, CType::Int(comp_ty));
+                        let r = convert_val(r, CType::Int(rhs_ty));
+                        let const_val =
+                            l.const_val
+                                .int_bin(r.const_val, ibin, comp_ty, rhs_ty, &span);
+                        let val = ValExpr::int_bin(ibin, l.val, r.val, span);
+                        CheckedOptVal::Val(CheckedVal::int(val, const_val))
+                    }
+                    UacKind::Wide(w) => {
+                        let l = wrap_wide(l, &w);
+                        let r = wrap_wide(r, &w);
+                        let (ibin, comp_ty, _) = resolve_int_op(op, w.rep, w.rep);
+                        let const_val =
+                            l.const_val
+                                .int_bin(r.const_val, ibin, comp_ty, w.rep, &span);
+                        let val = ValExpr::int_bin(ibin, l.val, r.val, span);
+                        let res = CheckedVal::from_scalar(val, CType::Int(w.rep), const_val);
+                        CheckedOptVal::Val(wrap_wide(res, &w))
+                    }
+                });
+            }
+        }
 
         if is_comparison(op) {
             let common = IntTy::usual_arith(l_ity, r_ity);
@@ -8303,7 +8451,8 @@ impl NarrowBits {
         CType::Int(match self.width {
             0..=8 => IntTy::UChar,
             9..=16 => IntTy::UShort,
-            _ => IntTy::UInt,
+            17..=32 => IntTy::UInt,
+            _ => IntTy::ULong,
         })
     }
 }
@@ -8342,12 +8491,120 @@ fn bit_field_ty(declared: &CType, width: u32) -> std::result::Result<CType, Narr
 // The value of a bit-field read or stored, `val` being of its declared
 // type: converted to the type it reads as, a narrow one promoted to `int`
 // at once (gcc promotes every bit-field narrower than `int` to `int`).
+// A wide (>32) narrow value does not fit `int`, so it is not promoted: it
+// rides in its declared type (loads, assignments and updates already
+// yield the field's sign- or zero-extended value there), tagged with its
+// N-bit type so arithmetic can wrap at `width` where gcc's typing of the
+// N-bit type is observable.
 fn bit_field_value(val: ValExpr, declared: &CType, bits: BitField) -> CheckedVal {
     let v = CheckedVal::from_scalar(val, declared.without_top_quals(), ConstVal::NotIce);
     match bit_field_ty(declared, bits.width) {
         Ok(ty) => convert_val(v, ty),
+        Err(narrow) if narrow.width > 32 => CheckedVal { bit_field: Some(narrow), ..v },
         Err(narrow) => CheckedVal { bit_field: Some(narrow), ..convert_val(v, CType::INT) },
     }
+}
+
+// A wide (>32) narrow bit-field value in an arithmetic context: its N-bit
+// type plus the declared integer type carrying its value.
+#[derive(Debug, Clone, Copy)]
+struct WideBits {
+    narrow: NarrowBits,
+    rep: IntTy,
+}
+
+fn wide_bits(v: &CheckedVal) -> Option<WideBits> {
+    let narrow = v.bit_field.filter(|n| n.width > 32)?;
+    Some(WideBits {
+        narrow,
+        rep: v.scalar_ty().int().expect("wide bit-fields are integers"),
+    })
+}
+
+// The usual-arithmetic-conversion winner for a wide bit-field operand
+// (gcc): a standard operand of its promoted type, or a wide narrow type.
+#[derive(Clone, Copy)]
+enum UacKind {
+    Std(IntTy),
+    Wide(WideBits),
+}
+
+fn uac_kind(v: &CheckedVal) -> UacKind {
+    match wide_bits(v) {
+        Some(w) => UacKind::Wide(w),
+        None => UacKind::Std(v.scalar_ty().int().expect("integer operand")),
+    }
+}
+
+// gcc ranks a wide narrow type by its precision against a standard type's
+// promoted precision (so it beats `int`/`unsigned`, at 32 bits, and loses
+// to every 64-bit standard type), and two narrow types by the usual rules
+// with width as rank. Standard-vs-standard keeps `IntTy::usual_arith`.
+fn uac_winner(a: UacKind, b: UacKind) -> UacKind {
+    match (a, b) {
+        (UacKind::Std(x), UacKind::Std(y)) => UacKind::Std(IntTy::usual_arith(x, y)),
+        (UacKind::Wide(w), UacKind::Std(y)) => {
+            if w.narrow.width > y.promote().bits() {
+                UacKind::Wide(w)
+            } else {
+                UacKind::Std(y.promote())
+            }
+        }
+        (UacKind::Std(x), UacKind::Wide(w)) => uac_winner(UacKind::Wide(w), UacKind::Std(x)),
+        (UacKind::Wide(x), UacKind::Wide(y)) => {
+            if x.narrow.signed == y.narrow.signed {
+                UacKind::Wide(if x.narrow.width >= y.narrow.width {
+                    x
+                } else {
+                    y
+                })
+            } else {
+                let (s, u) = if x.narrow.signed { (x, y) } else { (y, x) };
+                // the unsigned wins at equal or greater width; below it
+                // the signed type holds every unsigned value
+                UacKind::Wide(if u.narrow.width >= s.narrow.width {
+                    u
+                } else {
+                    s
+                })
+            }
+        }
+    }
+}
+
+// Convert `v` to a wide narrow type: to its representative declared type,
+// then reduced modulo 2^width (sign-extended per signedness), tagged.
+fn wrap_wide(v: CheckedVal, w: &WideBits) -> CheckedVal {
+    let span = v.span().clone();
+    let mut v = convert_val(v, CType::Int(w.rep));
+    let up = 64 - w.narrow.width;
+    let lit = |x: i64| ValExpr::int_lit(x, w.rep, span.clone());
+    v.val = if w.narrow.signed {
+        ValExpr::int_bin(
+            IBinOp::AShr,
+            ValExpr::int_bin(IBinOp::Shl, v.val, lit(i64::from(up)), span.clone()),
+            lit(i64::from(up)),
+            span,
+        )
+    } else {
+        ValExpr::int_bin(
+            IBinOp::And,
+            v.val,
+            lit(((1u64 << w.narrow.width) - 1) as i64),
+            span,
+        )
+    };
+    if let ConstVal::Known(x) = v.const_val {
+        let bits = BitField {
+            unit: Type::I64,
+            shift: 0,
+            width: w.narrow.width,
+            signed: w.narrow.signed,
+        };
+        v.const_val = ConstVal::Known(bits.truncate(x));
+    }
+    v.bit_field = Some(w.narrow);
+    v
 }
 
 // The names an anonymous member contributes to its enclosing record.
