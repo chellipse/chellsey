@@ -200,6 +200,24 @@ struct LiteralSkip {
 /// token consuming all of `slice` (6.10.5.3p3).
 /// The quote opening a (possibly prefixed) string/character literal at the
 /// start of `slice`, with the prefix length: `None` for ordinary tokens.
+/// Whether an identifier spelling contains a UCN decoding to `$`.
+fn contains_dollar_ucn(slice: &[char]) -> bool {
+    let mut i = 0;
+    while i < slice.len() {
+        if slice[i] == '\\'
+            && let Some((ch, len)) = dfa::decode_ucn(&slice[i..])
+        {
+            if ch == '$' {
+                return true;
+            }
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn literal_quote(slice: &[char], lang: LangMode) -> Option<(char, usize)> {
     match slice {
         [q @ ('"' | '\''), ..] => Some((*q, 0)),
@@ -510,6 +528,20 @@ impl LogicalSource {
                         }
                         _ => {}
                     }
+                }
+                // C23 identifiers are XID only: a UCN naming `$` is invalid
+                // there (plain `$` remains a GNU extension in every mode,
+                // and pre-C23 a UCN may name it, 6.4.3p2)
+                if kind == PPKind::Ident
+                    && lang.std >= Std::C23
+                    && contains_dollar_ucn(&slice[..len])
+                {
+                    return Err(self
+                        .span(i, len)
+                        .into_error(anyhow!(
+                            "universal character `$` is not valid in an identifier"
+                        ))
+                        .into());
                 }
                 let span = self.span(i, len);
                 let (text, spelling) = if kind == PPKind::Ident {
