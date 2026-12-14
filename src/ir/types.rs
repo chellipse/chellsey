@@ -444,32 +444,46 @@ impl Terminator {
     // The edges leaving the block, in successor order (a switch's cases in
     // order, then its default): the one enumeration of a block's successors.
     pub fn edges(&self) -> impl Iterator<Item = &BlockCall> {
-        let edges: Vec<&BlockCall> = match self {
-            Terminator::Ret(_) => Vec::new(),
-            Terminator::Br(edge) => vec![edge],
-            Terminator::CondBr { then_bb, else_bb, .. } => vec![then_bb, else_bb],
-            Terminator::Switch { cases, default, .. } => cases
-                .iter()
-                .map(|(_, _, edge)| edge)
-                .chain([default])
-                .collect(),
+        // Allocation-free: the fixed slots hold Ret/Br/CondBr's edges, the
+        // slice and trailing slot a Switch's cases and default.
+        let (fixed, cases, default): (
+            [Option<&BlockCall>; 2],
+            &[(i64, i64, BlockCall)],
+            Option<&BlockCall>,
+        ) = match self {
+            Terminator::Ret(_) => ([None, None], &[], None),
+            Terminator::Br(edge) => ([Some(edge), None], &[], None),
+            Terminator::CondBr { then_bb, else_bb, .. } => {
+                ([Some(then_bb), Some(else_bb)], &[], None)
+            }
+            Terminator::Switch { cases, default, .. } => ([None, None], cases, Some(default)),
         };
-        edges.into_iter()
+        fixed
+            .into_iter()
+            .flatten()
+            .chain(cases.iter().map(|(_, _, edge)| edge))
+            .chain(default)
     }
 
     #[allow(dead_code)]
     pub fn edges_mut(&mut self) -> impl Iterator<Item = &mut BlockCall> {
-        let edges: Vec<&mut BlockCall> = match self {
-            Terminator::Ret(_) => Vec::new(),
-            Terminator::Br(edge) => vec![edge],
-            Terminator::CondBr { then_bb, else_bb, .. } => vec![then_bb, else_bb],
-            Terminator::Switch { cases, default, .. } => cases
-                .iter_mut()
-                .map(|(_, _, edge)| edge)
-                .chain([default])
-                .collect(),
+        let (fixed, cases, default): (
+            [Option<&mut BlockCall>; 2],
+            &mut [(i64, i64, BlockCall)],
+            Option<&mut BlockCall>,
+        ) = match self {
+            Terminator::Ret(_) => ([None, None], &mut [], None),
+            Terminator::Br(edge) => ([Some(edge), None], &mut [], None),
+            Terminator::CondBr { then_bb, else_bb, .. } => {
+                ([Some(then_bb), Some(else_bb)], &mut [], None)
+            }
+            Terminator::Switch { cases, default, .. } => ([None, None], cases, Some(default)),
         };
-        edges.into_iter()
+        fixed
+            .into_iter()
+            .flatten()
+            .chain(cases.iter_mut().map(|(_, _, edge)| edge))
+            .chain(default)
     }
 
     // The values the terminator reads: its own operand (returned value,
@@ -486,27 +500,28 @@ impl Terminator {
 
     #[allow(dead_code)]
     pub fn uses_mut(&mut self) -> impl Iterator<Item = &mut Value> {
-        // Each arm borrows disjoint fields apart and collects them in order:
-        // the terminator's own operand first, then the edges' arguments.
-        let values: Vec<&mut Value> = match self {
-            Terminator::Ret(v) => v.iter_mut().collect(),
-            Terminator::Br(_) => Vec::new(),
+        // Allocation-free, like `edges_mut`: the terminator's own operand
+        // first, then every edge's arguments in edge order. Each arm borrows
+        // disjoint fields apart.
+        let (own, fixed, cases, default): (
+            Option<&mut Value>,
+            [Option<&mut BlockCall>; 2],
+            &mut [(i64, i64, BlockCall)],
+            Option<&mut BlockCall>,
+        ) = match self {
+            Terminator::Ret(v) => (v.as_mut(), [None, None], &mut [], None),
+            Terminator::Br(edge) => (None, [Some(edge), None], &mut [], None),
             Terminator::CondBr { cond, then_bb, else_bb } => {
-                let mut values = vec![cond];
-                values.extend(then_bb.args.iter_mut());
-                values.extend(else_bb.args.iter_mut());
-                values
+                (Some(cond), [Some(then_bb), Some(else_bb)], &mut [], None)
             }
             Terminator::Switch { scrut, cases, default, .. } => {
-                let mut values = vec![scrut];
-                for (_, _, edge) in cases.iter_mut() {
-                    values.extend(edge.args.iter_mut());
-                }
-                values.extend(default.args.iter_mut());
-                values
+                (Some(scrut), [None, None], cases, Some(default))
             }
         };
-        values.into_iter()
+        own.into_iter()
+            .chain(fixed.into_iter().flatten().flat_map(|edge| &mut edge.args))
+            .chain(cases.iter_mut().flat_map(|(_, _, edge)| &mut edge.args))
+            .chain(default.into_iter().flat_map(|edge| &mut edge.args))
     }
 }
 

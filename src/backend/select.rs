@@ -1727,31 +1727,19 @@ impl<'a> FuncSel<'a> {
         default: LabelId,
         code: &mut Vec<MInst>,
     ) -> Result<()> {
-        for (lo, hi, edge) in cases {
-            self.load_val(scrut, Reg::Rax, code)?;
-            self.load_val(&Value::Const(*lo), Reg::Rcx, code)?;
-            if lo == hi {
-                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-                code.push(MInst::JmpCc { cc: Cc::E, target: LabelId::from(edge.block) });
-            } else {
-                code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
-                let span = (*hi as u64).wrapping_sub(*lo as u64) as i64;
-                self.load_val(&Value::Const(span), Reg::Rcx, code)?;
-                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-                code.push(MInst::JmpCc { cc: Cc::Be, target: LabelId::from(edge.block) });
-            }
+        for case in cases {
+            self.switch_case_test(scrut, case, code)?;
         }
         code.push(MInst::Jmp(default));
         Ok(())
     }
 
     // One case test against a fresh load of the discriminant: jump to the
-    // case edge on a hit, to `miss` otherwise. Never falls through.
-    fn switch_test(
+    // case edge on a hit, fall through on a miss.
+    fn switch_case_test(
         &self,
         scrut: &Value,
         case: &(i64, i64, BlockCall),
-        miss: LabelId,
         code: &mut Vec<MInst>,
     ) -> Result<()> {
         let (lo, hi, edge) = case;
@@ -1767,6 +1755,19 @@ impl<'a> FuncSel<'a> {
             code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
             code.push(MInst::JmpCc { cc: Cc::Be, target: LabelId::from(edge.block) });
         }
+        Ok(())
+    }
+
+    // One case test that never falls through: a miss jumps to `miss`
+    // (the search-tree leaf form of `switch_case_test`).
+    fn switch_test(
+        &self,
+        scrut: &Value,
+        case: &(i64, i64, BlockCall),
+        miss: LabelId,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        self.switch_case_test(scrut, case, code)?;
         code.push(MInst::Jmp(miss));
         Ok(())
     }
