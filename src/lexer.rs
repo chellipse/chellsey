@@ -677,6 +677,52 @@ mod tests {
     }
 
     #[test]
+    fn float_constants_round_once_to_their_own_type() {
+        let value = |s: &str| match lex_str(s)[0].kind {
+            TokenKind::FloatConst { value, .. } => value,
+            ref other => panic!("{s}: {other:?}"),
+        };
+        // 2^-24 + 2^-60 + 1: a decimal->f64->f32 detour ties to even (1.0);
+        // rounding the digits straight to f32 sees the bit above the tie
+        let s = "1.0000000596046448789620666e0";
+        assert_eq!(value(&format!("{s}f")), 1.0 + f64::from(f32::EPSILON));
+        assert_eq!(value(s) as f32, 1.0);
+        // hex: ties to even, sticky digits past the u128, subnormals, overflow
+        assert_eq!(value("0x1.000001p0f"), 1.0); // exact tie -> even
+        assert_eq!(value("0x1.000003p0f"), 1.0 + 2.0 * f64::from(f32::EPSILON));
+        let long_tie = format!("0x1.0000010{}1p0f", "0".repeat(40));
+        assert_eq!(value(&long_tie), 1.0 + f64::from(f32::EPSILON));
+        assert_eq!(value("0x1p-1074"), f64::from_bits(1));
+        assert_eq!(value("0x1p-1075"), 0.0); // tie -> even (zero)
+        assert_eq!(value("0x1.8p-1075"), f64::from_bits(1));
+        assert_eq!(value("0x1.fffffffffffffp1023"), f64::MAX);
+        assert_eq!(value("0x1.fffffffffffff8p1023"), f64::INFINITY);
+        assert_eq!(value("0x1p-149f"), f64::from(f32::from_bits(1)));
+        assert_eq!(value("0x1.fffffep127f"), f64::from(f32::MAX));
+        assert_eq!(value("0x1.ffffffp127f"), f64::INFINITY);
+        assert_eq!(value("0x1p99999999999999"), f64::INFINITY);
+        assert_eq!(value("0x1p-99999999999999"), 0.0);
+
+        for (s, msg) in [
+            ("1.0df", "suffix `df` is not yet supported (TBD)"),
+            ("1.0DD", "suffix `DD` is not yet supported (TBD)"),
+            ("1.0d", "suffix `d` is not yet supported (TBD)"),
+            ("1.0f32", "suffix `f32` is not yet supported (TBD)"),
+            ("1.0if", "suffix `if` is not yet supported (TBD)"),
+            ("1.0i", "suffix `i` is not yet supported (TBD)"),
+            ("1.0fl", "invalid suffix `fl` on floating constant"),
+            ("1.0ii", "invalid suffix `ii` on floating constant"),
+            ("1e", "invalid floating constant"),
+            ("0x1.8", "require a `p` exponent"),
+        ] {
+            let err = promote_all(tokenize(s), LangMode::default())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(msg), "{s}: {err}");
+        }
+    }
+
+    #[test]
     fn promote_chars() {
         let toks = lex_str(r#"'a' '\n' '\0' '\x41' '\'' '\102'"#);
         insta::assert_debug_snapshot!(kinds(&toks));

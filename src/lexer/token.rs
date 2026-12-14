@@ -597,30 +597,78 @@ impl PPToken {
     }
 
     fn convert_float(&self, t: &str, hex: bool) -> Result<ParsedPPNumber, Error> {
-        // suffix chars can't occur in a valid body: decimal bodies hold
-        // digits/./e/±, and a hex mantissa `f` only appears in constants that
-        // are missing their (required) `p` exponent and error anyway
-        let (body, suf) = if t.ends_with(['f', 'F']) {
-            (&t[..t.len() - 1], FloatSuf::Float)
-        } else if t.ends_with(['l', 'L']) {
-            (&t[..t.len() - 1], FloatSuf::LongDouble)
-        } else {
-            (t, FloatSuf::Double)
+        // The suffix is whatever follows the significand and the exponent
+        // (a hex significand's `a`-`f` are digits; its `p` exponent is
+        // mandatory, so a hex suffix can only follow that).
+        let b = t.as_bytes();
+        let mut end = if hex { 2 } else { 0 };
+        while end < b.len()
+            && (b[end] == b'.' || b[end].is_ascii_digit() || (hex && b[end].is_ascii_hexdigit()))
+        {
+            end += 1;
+        }
+        if end < b.len() && matches!((hex, b[end]), (false, b'e' | b'E') | (true, b'p' | b'P')) {
+            end += 1;
+            if end < b.len() && matches!(b[end], b'+' | b'-') {
+                end += 1;
+            }
+            while end < b.len() && b[end].is_ascii_digit() {
+                end += 1;
+            }
+        }
+        let (body, suffix) = t.split_at(end);
+        let suf = match suffix {
+            "" => FloatSuf::Double,
+            "f" | "F" => FloatSuf::Float,
+            "l" | "L" => FloatSuf::LongDouble,
+            _ => return Err(self.float_suffix_err(suffix)),
         };
-
+        // `f32` is correctly rounded from the digits directly: going through
+        // `f64` first could round twice
+        let single = matches!(suf, FloatSuf::Float);
+        let invalid = |_| self.err("invalid floating constant");
         let value = if hex {
-            self.parse_hex_float(body)?
+            self.parse_hex_float(body, single)?
+        } else if single {
+            body.parse::<f32>().map(f64::from).map_err(invalid)?
         } else {
-            body.parse::<f64>()
-                .map_err(|_| self.err("invalid floating constant"))?
+            body.parse::<f64>().map_err(invalid)?
         };
         Ok(ParsedPPNumber::Float { value, suf })
     }
 
-    /// `0x h.h p±d` (6.4.4.2): mantissa hex digits accumulate into a u128
-    /// (exact well past f64's 53 bits — overflow only drops sub-ulp digits),
-    /// then one correctly-rounded `as f64` and an exact power-of-two scale.
-    fn parse_hex_float(&self, s: &str) -> Result<f64, Error> {
+    // The suffixes GCC accepts beyond `f`/`l` (decimal floats, `_FloatN`,
+    // `__bf16`, GNU `d`, and imaginary `i`/`j` on any real suffix) are TBD;
+    // anything else is malformed.
+    fn float_suffix_err(&self, suffix: &str) -> Error {
+        const EXTRA: [&str; 24] = [
+            "d", "D", "df", "DF", "dd", "DD", "dl", "DL", "f16", "F16", "f32", "F32", "f64", "F64",
+            "f128", "F128", "f32x", "F32x", "f64x", "F64x", "f128x", "F128x", "bf16", "BF16",
+        ];
+        let real: String = suffix
+            .chars()
+            .filter(|c| !matches!(c, 'i' | 'I' | 'j' | 'J'))
+            .collect();
+        let known = |s: &str| EXTRA.contains(&s) || matches!(s, "" | "f" | "F" | "l" | "L");
+        let accepted = if real.len() + 1 == suffix.len() {
+            known(&real)
+        } else {
+            real.len() == suffix.len() && EXTRA.contains(&suffix)
+        };
+        if accepted {
+            self.err(format!(
+                "floating constant suffix `{suffix}` is not yet supported (TBD)"
+            ))
+        } else {
+            self.err(format!("invalid suffix `{suffix}` on floating constant"))
+        }
+    }
+
+    /// `0x h.h p±d` (6.4.4.2), rounded once, to nearest-even, straight to
+    /// `f32` (`single`) or `f64` — subnormals and overflow included. The
+    /// significand accumulates exactly in a u128; digits past its ~120 bits
+    /// survive as a sticky bit, all rounding needs of them.
+    fn parse_hex_float(&self, s: &str, single: bool) -> Result<f64, Error> {
         let s = &s[2..]; // the 0x prefix
         let (mant, exp) = s
             .split_once(['p', 'P'])
@@ -630,8 +678,11 @@ impl PPToken {
             return Err(self.err("hexadecimal floating constant needs mantissa digits"));
         }
 
+        // value = (m + sticky) * 2^scale, `sticky` standing for nonzero
+        // digits below m's last bit
         let mut m: u128 = 0;
-        let mut scale: i32 = 0;
+        let mut scale: i64 = 0;
+        let mut sticky = false;
         for (c, frac) in int_part
             .chars()
             .zip(std::iter::repeat(false))
@@ -641,38 +692,70 @@ impl PPToken {
                 .to_digit(16)
                 .ok_or_else(|| self.err(format!("invalid hex digit `{c}`")))?
                 as u128;
-            if m > (u128::MAX - 15) / 16 {
-                // saturated: dropped integer digits still scale the value;
-                // dropped fraction digits are beyond representable precision
+            if m >> 120 != 0 {
+                sticky |= d != 0;
                 if !frac {
-                    scale = scale.saturating_add(4);
+                    scale += 4;
                 }
             } else {
                 m = m * 16 + d;
                 if frac {
-                    scale = scale.saturating_sub(4);
+                    scale -= 4;
                 }
             }
         }
 
         let (sign, digits) = match exp.as_bytes().first() {
-            Some(b'+') => (1i32, &exp[1..]),
+            Some(b'+') => (1i64, &exp[1..]),
             Some(b'-') => (-1, &exp[1..]),
             _ => (1, exp),
         };
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err(self.err("invalid exponent in hexadecimal floating constant"));
         }
-        let e: i32 = digits
-            .parse()
-            .map_err(|_| self.err("floating constant exponent out of range"))?;
-
+        // past ±2^20 every result is 0 or infinity anyway
+        let e = digits
+            .bytes()
+            .fold(0i64, |e, b| (e * 10 + i64::from(b - b'0')).min(1 << 20));
         if m == 0 {
             return Ok(0.0);
         }
-        // beyond ±5000 the result is inf/0 regardless (f64 spans ~2^±1074)
-        let e = (sign * e).saturating_add(scale).clamp(-5000, 5000);
-        Ok(m as f64 * 2f64.powi(e))
+        let e2 = sign * e + scale;
+
+        // Round to `p` significant bits, or to the subnormal quantum
+        // 2^(emin-p+1) below the normal range.
+        let (p, emin, emax) = if single {
+            (24, -126, 127)
+        } else {
+            (53, -1022, 1023)
+        };
+        let top = e2 + i64::from(128 - m.leading_zeros()) - 1; // leading bit's exponent
+        let q = (top - p + 1).max(emin - p + 1); // the result's quantum exponent
+        let shift = q - e2;
+        let r = if shift <= 0 {
+            m << -shift // exact: at most `p` bits
+        } else if shift > 128 {
+            0 // below half the quantum
+        } else {
+            let kept = m.checked_shr(shift as u32).unwrap_or(0);
+            let rem = m & (u128::MAX >> (128 - shift));
+            let half = 1u128 << (shift - 1);
+            let up = rem > half || (rem == half && (sticky || kept & 1 == 1));
+            kept + u128::from(up)
+        };
+        if r == 0 {
+            return Ok(0.0);
+        }
+        if q + i64::from(128 - r.leading_zeros()) - 1 > emax {
+            return Ok(f64::INFINITY);
+        }
+        // r <= 2^p and q >= -1074, so both factors and the product are exact
+        let pow2 = if q >= -1022 {
+            f64::from_bits(((q + 1023) as u64) << 52)
+        } else {
+            f64::from_bits(1u64 << (q + 1074))
+        };
+        Ok(r as f64 * pow2)
     }
 
     /// The contents between the quotes. Errors on encoding prefixes (TBD).
