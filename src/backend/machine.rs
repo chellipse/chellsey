@@ -503,6 +503,7 @@ impl Cc {
 /// One selected x86-64 machine instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MInst {
+    FrameEvent(FrameEvent),
     PushRbp,
     MovRbpRsp,
     SubRsp(FrameSize),
@@ -578,6 +579,20 @@ pub enum MInst {
     // store / load the x87 control word (rounding control lives there)
     Fnstcw { addr: Mem },
     Fldcw { addr: Mem },
+}
+
+/// Zero-byte unwind anchors. An event after an instruction takes effect at
+/// the next byte. An epilogue saves the body unwind state on entry and
+/// restores that state in layout order after its ret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameEvent {
+    PushRbp,
+    EstablishRbp,
+    Save(Reg, FrameOffset),
+    BeginEpilogue,
+    Restore(Reg),
+    Leave,
+    EndEpilogue,
 }
 
 /// Selected machine code for one function — the artifact shared by assembly
@@ -803,6 +818,7 @@ impl InstSink for Encoder {
 
     fn emit(&mut self, inst: &MInst) {
         match *inst {
+            MInst::FrameEvent(_) => {}
             MInst::PushRbp => self.b(0x55),
             MInst::MovRbpRsp => {
                 self.rex_w(RSP_CODE, RBP_CODE);
@@ -1193,8 +1209,12 @@ impl InstSink for AsmRenderer {
             let _ = writeln!(self.out, "bb{n}:");
             return;
         }
+        if matches!(inst, MInst::FrameEvent(_)) {
+            return;
+        }
         self.out.push_str("    ");
         match inst {
+            MInst::FrameEvent(_) => unreachable!("handled above"),
             MInst::PushRbp => self.out.push_str("push rbp"),
             MInst::MovRbpRsp => self.out.push_str("mov rbp, rsp"),
             MInst::SubRsp(size) => {

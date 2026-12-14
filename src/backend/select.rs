@@ -15,9 +15,9 @@ use super::abi::{
     ArgLoc, CallConv, Eightbyte, RetLoc, ScalarPass, StackSlot, SysV64, TransportPlan,
 };
 use super::machine::{
-    AluOp, Cc, DataRelocRecord, DataSection, EncodedData, Extend, FAluOp, FloatWidth, FrameOffset,
-    FrameSize, IncomingOffset, LabelId, LoadMode, MFunc, MInst, MProgram, Mem, NarrowWidth,
-    OutgoingOffset, Reg, ScalarWidth, ShiftOp, X87Mem, Xmm,
+    AluOp, Cc, DataRelocRecord, DataSection, EncodedData, Extend, FAluOp, FloatWidth, FrameEvent,
+    FrameOffset, FrameSize, IncomingOffset, LabelId, LoadMode, MFunc, MInst, MProgram, Mem,
+    NarrowWidth, OutgoingOffset, Reg, RegSet, ScalarWidth, ShiftOp, X87Mem, Xmm,
 };
 use super::regalloc::{live_intervals, pack_slots};
 use crate::diagnostic::{Error, Span};
@@ -50,13 +50,28 @@ impl LocalLoc {
     }
 }
 
+/// A spill home named by its index within a size/alignment class.
+#[derive(Debug, Clone, Copy)]
+pub enum SpillSlot {
+    Scalar(usize),
+    Wide(usize),
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SpillSlots {
+    pub scalar: usize,
+    pub wide: usize,
+}
+
 /// Single owner of stack-frame offsets for one function. Values use eightbyte
 /// homes or aligned 16-byte f80 homes. Source locals, parameter homes and ABI
 /// buffers are separate. Incoming stack parameters are above rbp, and outgoing
 /// arguments and over-aligned locals use the stable rsp after realignment.
 #[derive(Debug, Clone)]
 pub struct FrameLayout {
-    spills: HashMap<RegId, FrameOffset>,
+    spills: SpillSlots,
+    wide_base: usize,
+    saved: Vec<(Reg, FrameOffset)>,
     x87_scratch: Option<FrameOffset>,
     locals: Vec<LocalLoc>,
     incoming_base: u32,
@@ -79,11 +94,11 @@ pub struct FrameLayout {
 // argument register (6 + 8).
 const STAGE_BYTES: usize = 8 * 14;
 
-fn value_homes(
+fn plan_value_homes(
     func: &ir::Function,
     share_spills: bool,
     too_large: impl Fn() -> Error,
-) -> Result<(HashMap<RegId, FrameOffset>, usize, bool)> {
+) -> Result<(HashMap<RegId, SpillSlot>, SpillSlots)> {
     let defs: Vec<_> = func
         .blocks
         .iter()
@@ -121,52 +136,44 @@ fn value_homes(
         let wide_count = wide.len();
         ((scalar, scalar_count), (wide, wide_count))
     };
-    let scalar_bytes = scalar_count
-        .checked_mul(SPILL_WIDTH.bytes())
-        .ok_or_else(&too_large)?;
-    let wide_base = if wide_count > 0 {
-        scalar_bytes
-            .checked_next_multiple_of(16)
-            .ok_or_else(&too_large)?
-    } else {
-        scalar_bytes
-    };
-    let bytes = wide_count
-        .checked_mul(16)
-        .and_then(|wide_bytes| wide_base.checked_add(wide_bytes))
-        .filter(|&total| i32::try_from(total).is_ok())
-        .ok_or_else(&too_large)?;
-    let offset = |base, size, slot| FrameOffset::new(-((base + size * (slot + 1usize)) as i32));
     let homes = scalar
         .into_iter()
-        .map(|(reg, slot)| (reg, offset(0, SPILL_WIDTH.bytes(), slot)))
+        .map(|(reg, slot)| (reg, SpillSlot::Scalar(slot)))
         .chain(
             wide.into_iter()
-                .map(|(reg, slot)| (reg, offset(wide_base, 16, slot))),
+                .map(|(reg, slot)| (reg, SpillSlot::Wide(slot))),
         )
         .collect();
-    Ok((homes, bytes, wide_count > 0))
+    Ok((homes, SpillSlots { scalar: scalar_count, wide: wide_count }))
 }
 
 impl FrameLayout {
-    pub fn compute<'a, C: CallConv>(
+    pub fn compute<'a>(
         func: &ir::Function,
         decls: &IdTable<FuncId, FuncDecl>,
-        _abi: &C,
-        callee: &TransportPlan<C::Reg>,
-        calls: impl IntoIterator<Item = &'a TransportPlan<C::Reg>>,
+        callee: &TransportPlan<Reg>,
+        calls: impl IntoIterator<Item = &'a TransportPlan<Reg>>,
         agg_calls: &[(RegId, usize)],
-        share_spills: bool,
-    ) -> Result<Self>
-    where
-        C::Reg: 'a,
-    {
+        spills: SpillSlots,
+        callee_saved: RegSet,
+    ) -> Result<Self> {
         let too_large = || diag(&func.span, "stack frame too large (over 2 GiB)");
-        let (spills, mut used, has_wide_spills) = value_homes(
-            func,
-            share_spills && !func.calls_returns_twice(decls),
-            too_large,
-        )?;
+        let scalar_bytes = spills
+            .scalar
+            .checked_mul(SPILL_WIDTH.bytes())
+            .ok_or_else(too_large)?;
+        let wide_base = if spills.wide == 0 {
+            scalar_bytes
+        } else {
+            scalar_bytes
+                .checked_next_multiple_of(16)
+                .ok_or_else(too_large)?
+        };
+        let mut used = spills
+            .wide
+            .checked_mul(16)
+            .and_then(|bytes| wide_base.checked_add(bytes))
+            .ok_or_else(too_large)?;
 
         // Frame and stack-argument accesses use disp32 relative to `rbp`/`rsp`;
         // accumulate with checked `usize` arithmetic so huge objects cannot wrap.
@@ -201,7 +208,7 @@ impl FrameLayout {
         };
         let insts = || func.blocks.iter().flat_map(|b| b.insts.iter());
         let sig = &decls[func.id].sig;
-        let x87 = has_wide_spills
+        let x87 = spills.wide != 0
             || sig_mentions_f80(sig)
             || insts().any(|i| mentions_f80(&i.kind, decls));
         let x87_scratch = if x87 { Some(slot16(&mut used)?) } else { None };
@@ -255,6 +262,16 @@ impl FrameLayout {
         for &(dst, size) in agg_calls {
             ret_bufs.insert(dst, reserve(size.next_multiple_of(8), 8)?);
         }
+        let mut saved = Vec::new();
+        for reg in callee_saved.iter() {
+            if !SysV64::CALLEE_SAVED_GPRS.contains(reg) {
+                return Err(diag(
+                    &func.span,
+                    "internal: caller-saved register in frame save set",
+                ));
+            }
+            saved.push((reg, reserve(8, 8)?));
+        }
         let uses_va_start = func
             .blocks
             .iter()
@@ -281,6 +298,8 @@ impl FrameLayout {
         let realign = (max_align > frame_align).then_some(-(max_align as i32));
         Ok(Self {
             spills,
+            wide_base,
+            saved,
             x87_scratch,
             locals,
             incoming_base,
@@ -310,8 +329,51 @@ impl FrameLayout {
         Some(FrameOffset::new(base + disp))
     }
 
-    pub fn spill(&self, reg: RegId) -> FrameOffset {
-        self.spills[&reg]
+    pub fn spill(&self, slot: SpillSlot) -> FrameOffset {
+        let bytes = match slot {
+            SpillSlot::Scalar(n) => {
+                assert!(n < self.spills.scalar);
+                (n + 1) * SPILL_WIDTH.bytes()
+            }
+            SpillSlot::Wide(n) => {
+                assert!(n < self.spills.wide);
+                self.wide_base + (n + 1) * 16
+            }
+        };
+        FrameOffset::new(-(bytes as i32))
+    }
+
+    pub fn emit_prologue(&self, code: &mut Vec<MInst>) {
+        code.extend([
+            MInst::PushRbp,
+            MInst::FrameEvent(FrameEvent::PushRbp),
+            MInst::MovRbpRsp,
+            MInst::FrameEvent(FrameEvent::EstablishRbp),
+        ]);
+        if let Some(size) = self.alloc_size() {
+            code.push(MInst::SubRsp(size));
+        }
+        if let Some(mask) = self.realign_mask() {
+            code.push(MInst::AndRsp(mask));
+        }
+        for &(reg, off) in &self.saved {
+            code.push(MInst::Store { addr: Mem::Frame(off), src: reg, width: ScalarWidth::B8 });
+            code.push(MInst::FrameEvent(FrameEvent::Save(reg, off)));
+        }
+    }
+
+    pub fn emit_epilogue(&self, code: &mut Vec<MInst>) {
+        code.push(MInst::FrameEvent(FrameEvent::BeginEpilogue));
+        for &(reg, off) in self.saved.iter().rev() {
+            code.push(MInst::Load { dst: reg, addr: Mem::Frame(off), mode: LoadMode::Qword });
+            code.push(MInst::FrameEvent(FrameEvent::Restore(reg)));
+        }
+        code.extend([
+            MInst::Leave,
+            MInst::FrameEvent(FrameEvent::Leave),
+            MInst::Ret,
+            MInst::FrameEvent(FrameEvent::EndEpilogue),
+        ]);
     }
 
     /// The x87 scratch slot, `byte` bytes in; only a function touching `f80`
@@ -514,17 +576,31 @@ fn select_function<C: CallConv<Reg = Reg>>(
             agg_calls.push((*dst, param.ty().size()));
         }
     }
+    let (value_homes, spills) = plan_value_homes(
+        func,
+        share_spills && !func.calls_returns_twice(decls),
+        || diag(&func.span, "stack frame too large (over 2 GiB)"),
+    )?;
     let frame = FrameLayout::compute(
         func,
         decls,
-        abi,
         &plan,
         call_plans.values(),
         &agg_calls,
-        share_spills,
+        spills,
+        RegSet::EMPTY,
     )?;
     let next_label = Cell::new(func.blocks.len() as u32);
-    let sel = FuncSel { func, decls, globals, frame, plan, call_plans, next_label };
+    let sel = FuncSel {
+        func,
+        decls,
+        globals,
+        frame,
+        value_homes,
+        plan,
+        call_plans,
+        next_label,
+    };
     let insts = sel.select()?;
     Ok(MFunc {
         name: decl.name.clone(),
@@ -539,6 +615,7 @@ struct FuncSel<'a> {
     decls: &'a IdTable<FuncId, FuncDecl>,
     globals: &'a IdTable<GlobalId, GlobalDecl>,
     frame: FrameLayout,
+    value_homes: HashMap<RegId, SpillSlot>,
     plan: TransportPlan<Reg>,
     call_plans: HashMap<Signature, TransportPlan<Reg>>,
     // labels for branches inside one instruction's expansion, numbered past
@@ -548,13 +625,8 @@ struct FuncSel<'a> {
 
 impl<'a> FuncSel<'a> {
     fn select(&self) -> Result<Vec<MInst>> {
-        let mut code = vec![MInst::PushRbp, MInst::MovRbpRsp];
-        if let Some(size) = self.frame.alloc_size() {
-            code.push(MInst::SubRsp(size));
-        }
-        if let Some(mask) = self.frame.realign_mask() {
-            code.push(MInst::AndRsp(mask));
-        }
+        let mut code = Vec::new();
+        self.frame.emit_prologue(&mut code);
         // Save register parameters before loading stack parameters through
         // `rax` so a convention that passes a register argument in `rax`
         // cannot be clobbered. Each parameter is stored at its scalar width;
@@ -875,12 +947,16 @@ impl<'a> FuncSel<'a> {
         })
     }
 
+    fn spill(&self, reg: RegId) -> FrameOffset {
+        self.frame.spill(self.value_homes[&reg])
+    }
+
     fn load_val(&self, v: &Value, reg: Reg, code: &mut Vec<MInst>) -> Result<()> {
         match *v {
             Value::Const(imm) => code.push(MInst::MovImm { dst: reg, imm }),
             Value::Reg(n) => code.push(MInst::Load {
                 dst: reg,
-                addr: Mem::Frame(self.frame.spill(n)),
+                addr: Mem::Frame(self.spill(n)),
                 mode: LoadMode::from_width(SPILL_WIDTH, Extend::Zero),
             }),
             Value::FConst(_) | Value::F80Const(_) => {
@@ -894,11 +970,7 @@ impl<'a> FuncSel<'a> {
     }
 
     fn store_spill(&self, dst: RegId, src: Reg, code: &mut Vec<MInst>) {
-        code.push(MInst::Store {
-            addr: Mem::Frame(self.frame.spill(dst)),
-            src,
-            width: SPILL_WIDTH,
-        });
+        code.push(MInst::Store { addr: Mem::Frame(self.spill(dst)), src, width: SPILL_WIDTH });
     }
 
     fn new_label(&self) -> LabelId {
@@ -937,7 +1009,7 @@ impl<'a> FuncSel<'a> {
                 code.push(MInst::MovqToXmm { dst, src: Reg::Rax });
             }
             Value::Reg(n) => {
-                code.push(MInst::FLoad { dst, addr: Mem::Frame(self.frame.spill(n)), width });
+                code.push(MInst::FLoad { dst, addr: Mem::Frame(self.spill(n)), width });
             }
             Value::Const(_) => {
                 return Err(diag(
@@ -956,7 +1028,7 @@ impl<'a> FuncSel<'a> {
     }
 
     fn store_fspill(&self, dst: RegId, src: Xmm, width: FloatWidth, code: &mut Vec<MInst>) {
-        code.push(MInst::FStore { addr: Mem::Frame(self.frame.spill(dst)), src, width });
+        code.push(MInst::FStore { addr: Mem::Frame(self.spill(dst)), src, width });
     }
 
     fn x87_scratch(&self, byte: i32) -> Result<FrameOffset> {
@@ -982,10 +1054,10 @@ impl<'a> FuncSel<'a> {
     /// its spill slot in its own format, a constant as its exact `f80`.
     fn fld(&self, v: &Value, ty: Type, code: &mut Vec<MInst>) -> Result<()> {
         let (addr, fmt) = match (*v, ty) {
-            (Value::Reg(n), Type::F80) => (Mem::Frame(self.frame.spill(n)), X87Mem::F80),
+            (Value::Reg(n), Type::F80) => (Mem::Frame(self.spill(n)), X87Mem::F80),
             (Value::Reg(n), _) => {
                 let width = fwidth(ty, &self.func.span)?;
-                (Mem::Frame(self.frame.spill(n)), X87Mem::from_float(width))
+                (Mem::Frame(self.spill(n)), X87Mem::from_float(width))
             }
             (Value::FConst(x), _) => (self.materialize_f80(F80::from_f64(x), code)?, X87Mem::F80),
             (Value::F80Const(x), Type::F80) => (self.materialize_f80(x, code)?, X87Mem::F80),
@@ -1001,7 +1073,7 @@ impl<'a> FuncSel<'a> {
     }
 
     fn fstp_spill(&self, dst: RegId, code: &mut Vec<MInst>) {
-        code.push(MInst::Fstp { addr: Mem::Frame(self.frame.spill(dst)), fmt: X87Mem::F80 });
+        code.push(MInst::Fstp { addr: Mem::Frame(self.spill(dst)), fmt: X87Mem::F80 });
     }
 
     // Pop st(0) into the qword at `dst`, truncated toward zero: `fistp`
@@ -1037,7 +1109,7 @@ impl<'a> FuncSel<'a> {
         code: &mut Vec<MInst>,
     ) -> Result<()> {
         let span = &self.func.span;
-        let out = Mem::Frame(self.frame.spill(dst));
+        let out = Mem::Frame(self.spill(dst));
         match kind {
             // `fild` reads the canonical qword as signed; a `u64` with its top
             // bit set came out 2^64 too small, and adding 2^64 is exact
@@ -1683,8 +1755,7 @@ impl<'a> FuncSel<'a> {
                         ));
                     }
                 }
-                code.push(MInst::Leave);
-                code.push(MInst::Ret);
+                self.frame.emit_epilogue(code);
             }
             Terminator::Br(edge) => code.push(MInst::Jmp(LabelId::from(edge.block))),
             Terminator::CondBr { cond, then_bb, else_bb } => {
@@ -1952,6 +2023,129 @@ mod tests {
 
     fn span() -> Span {
         Span { start: 0, end: 0, src: 0 }
+    }
+
+    #[test]
+    fn frame_resolves_spills_and_saves_registers_across_an_aligned_call() {
+        let mut decls = IdTable::new();
+        let sig = Signature { params: vec![], ret: None, variadic: false };
+        let callee = SysV64.classify(&sig).unwrap();
+        let call = SysV64
+            .classify(&Signature { params: vec![AbiParam::i64(); 7], ret: None, variadic: false })
+            .unwrap();
+        let id = decls.push(FuncDecl {
+            name: "framed".into(),
+            sig,
+            linkage: Linkage::External,
+            weak: false,
+            returns_twice: false,
+        });
+        let func = Function {
+            id,
+            slots: vec![Type::I64.into(), Type::Agg { size: 32, align: 32 }.into()],
+            blocks: vec![],
+            span: span(),
+        };
+        // Supply a duplicated and unsorted set to check unique saves in
+        // stable register order and restores in reverse order.
+        let frame = FrameLayout::compute(
+            &func,
+            &decls,
+            &callee,
+            [&call],
+            &[],
+            SpillSlots { scalar: 3, wide: 1 },
+            RegSet::from_regs(&[Reg::R15, Reg::Rbx, Reg::R12, Reg::Rbx]),
+        )
+        .unwrap();
+        let off = FrameOffset::new;
+        assert_eq!(frame.spill(SpillSlot::Scalar(2)), off(-24));
+        assert_eq!(frame.spill(SpillSlot::Wide(0)), off(-48));
+        assert_eq!(frame.x87_scratch(0), Some(off(-64)));
+        assert!(matches!(frame.try_local(SlotId(0)), Some(LocalLoc::Rbp(p)) if p == off(-72)));
+        assert!(matches!(frame.try_local(SlotId(1)), Some(LocalLoc::Rsp(p)) if p.disp() == 32));
+        assert_eq!(frame.outgoing, 8);
+        assert_eq!(
+            frame.saved,
+            [
+                (Reg::Rbx, off(-80)),
+                (Reg::R12, off(-88)),
+                (Reg::R15, off(-96))
+            ]
+        );
+
+        let mut code = Vec::new();
+        frame.emit_prologue(&mut code);
+        code.push(MInst::Call { callee: "callee".into() });
+        frame.emit_epilogue(&mut code);
+        frame.emit_epilogue(&mut code);
+        let save = |reg, disp| [FrameEvent::Save(reg, off(disp))];
+        let events: Vec<_> = code
+            .iter()
+            .filter_map(|inst| match inst {
+                MInst::FrameEvent(event) => Some(*event),
+                _ => None,
+            })
+            .collect();
+        let epilogue = [
+            FrameEvent::BeginEpilogue,
+            FrameEvent::Restore(Reg::R15),
+            FrameEvent::Restore(Reg::R12),
+            FrameEvent::Restore(Reg::Rbx),
+            FrameEvent::Leave,
+            FrameEvent::EndEpilogue,
+        ];
+        assert_eq!(
+            events,
+            [
+                &[FrameEvent::PushRbp, FrameEvent::EstablishRbp][..],
+                &save(Reg::Rbx, -80),
+                &save(Reg::R12, -88),
+                &save(Reg::R15, -96),
+                &epilogue,
+                &epilogue,
+            ]
+            .concat()
+        );
+        let mut rsp = 0x1018;
+        for inst in code.iter().take_while(|i| !matches!(i, MInst::Call { .. })) {
+            match inst {
+                MInst::PushRbp => rsp -= 8,
+                MInst::SubRsp(size) => rsp -= size.bytes(),
+                MInst::AndRsp(mask) => rsp &= mask,
+                _ => {}
+            }
+        }
+        assert_eq!(rsp % 32, 0);
+        let saves: Vec<_> = code
+            .iter()
+            .filter_map(|inst| match inst {
+                MInst::Store { addr: Mem::Frame(off), src, width: ScalarWidth::B8 } => {
+                    Some((*src, *off))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saves, frame.saved);
+        let restores: Vec<_> = code
+            .iter()
+            .filter_map(|inst| match inst {
+                MInst::Load { dst, addr: Mem::Frame(off), mode: LoadMode::Qword } => {
+                    Some((*dst, *off))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            restores,
+            saves
+                .iter()
+                .rev()
+                .copied()
+                .cycle()
+                .take(6)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
