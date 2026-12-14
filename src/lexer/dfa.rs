@@ -292,11 +292,11 @@ fn is_ucn_ident_char(ch: char) -> bool {
 // N3220 6.4.2.1: approximates XID_Start/XID_Continue with std's Unicode
 // Alphabetic/Alphanumeric properties so no external Unicode table is needed.
 fn is_ident_start(ch: char) -> bool {
-    ch == '_' || ch.is_alphabetic()
+    matches!(ch, '_' | '$') || ch.is_alphabetic()
 }
 
 fn is_ident_continue(ch: char) -> bool {
-    ch == '_' || ch.is_alphanumeric()
+    matches!(ch, '_' | '$') || ch.is_alphanumeric()
 }
 
 /// Normalize an identifier's spelling by decoding UCNs to their Unicode scalar
@@ -729,6 +729,11 @@ mod tests {
         assert_eq("\\u0024", None);
         assert_eq("\\uD800", None);
         assert_eq("\\u00a9", None);
+
+        // `$` is accepted as an identifier character (gcc/clang default)
+        assert_eq("$", Some("$"));
+        assert_eq("$foo$1", Some("$foo$1"));
+        assert_eq("a$b", Some("a$b"));
     }
 
     #[test]

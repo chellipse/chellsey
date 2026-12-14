@@ -563,7 +563,7 @@ mod tests {
             tok(".", PPKind::Punct, false, false),
             tok("member", PPKind::Ident, false, false),
             tok("@", PPKind::Other, false, false),
-            tok("$", PPKind::Other, false, false),
+            tok("$", PPKind::Ident, false, false),
         ];
 
         assert_eq!(result, expected, "{result:?} != {expected:?}");
