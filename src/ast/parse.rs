@@ -31,6 +31,8 @@ pub struct Parser {
     scopes: Vec<HashMap<String, bool>>,
     // the next `RecordSpec::id`
     next_record: u32,
+    // the next `EnumSpec::id`
+    next_enum: u32,
 }
 
 impl Parser {
@@ -42,6 +44,7 @@ impl Parser {
             depth: 0,
             scopes: vec![HashMap::new()],
             next_record: 0,
+            next_enum: 0,
         }
     }
 
@@ -98,6 +101,10 @@ impl Parser {
 
     fn consume(&mut self, n: usize) {
         self.cursor += n;
+    }
+
+    fn error_at(&self, lo: usize, msg: &str) -> Error {
+        self.tokens[lo].span.clone().into_error(anyhow!("{msg}"))
     }
 
     fn push_scope(&mut self) {
@@ -423,6 +430,10 @@ impl Parser {
                     let kind = ExtDeclKind::TagDecl(spec, attrs);
                     return Ok(ExtDecl { kind, span: self.spanned(lo) });
                 }
+                DeclHead::EnumTag(spec, attrs) => {
+                    let kind = ExtDeclKind::EnumDecl(spec, attrs);
+                    return Ok(ExtDecl { kind, span: self.spanned(lo) });
+                }
                 DeclHead::Item(item) => item,
             };
 
@@ -506,6 +517,10 @@ impl Parser {
             if let ParsedBase::Record { spec, .. } = base {
                 self.consume(1);
                 return Ok(DeclHead::Tag(spec, spec_attrs));
+            }
+            if let ParsedBase::Enum { spec, .. } = base {
+                self.consume(1);
+                return Ok(DeclHead::EnumTag(spec, spec_attrs));
             }
             return Err(self.error("declaration must declare an identifier"));
         }
@@ -641,6 +656,8 @@ impl Parser {
         let mut base: Option<Kw> = None;
         // a struct/union specifier, which excludes every other type specifier
         let mut record: Option<Rc<RecordSpec>> = None;
+        // an enumeration specifier (6.7.2.2), likewise exclusive
+        let mut enumeration: Option<Rc<EnumSpec>> = None;
         // attribute specifiers anywhere in the run (6.7.13)
         let mut attrs: Vec<Attr> = Vec::new();
         // type qualifiers (6.7.4), in any position and any number of times
@@ -680,6 +697,7 @@ impl Parser {
                 // `T`, they do not repeat the type.
                 if typedef_name.is_some()
                     || record.is_some()
+                    || enumeration.is_some()
                     || base.is_some()
                     || signed.is_some()
                     || short
@@ -764,6 +782,13 @@ impl Parser {
                     record = Some(self.parse_record_spec()?);
                     continue;
                 }
+                Kw::_enum => {
+                    if enumeration.is_some() {
+                        return Err(self.error("two base types in one specifier run"));
+                    }
+                    enumeration = Some(self.parse_enum_spec()?);
+                    continue;
+                }
                 kw if is_type_kw(kw) => {
                     return Err(self.error("this type specifier is not yet supported (TBD)"));
                 }
@@ -772,6 +797,19 @@ impl Parser {
             self.consume(1);
         }
         self.reject_tbd_syntax()?;
+        if let Some(spec) = enumeration {
+            if record.is_some()
+                || typedef_name.is_some()
+                || base.is_some()
+                || signed.is_some()
+                || short
+                || longs > 0
+            {
+                return Err(self.error("two base types in one specifier run"));
+            }
+            let base = ParsedBase::Enum { quals: Quals::NONE, spec };
+            return Ok((storage, func_specs, base, quals, attrs));
+        }
         if let Some(spec) = record {
             if typedef_name.is_some() || base.is_some() || signed.is_some() || short || longs > 0 {
                 return Err(self.error("two base types in one specifier run"));
@@ -879,6 +917,76 @@ impl Parser {
             kind,
             tag,
             members,
+            attrs,
+            span: self.spanned(lo),
+        }))
+    }
+
+    /// `enum identifier? (: type-specifiers)? ({ enumerator-list })?`
+    /// (N3220 6.7.2.2), from the keyword on. The fixed underlying type (a
+    /// C23 spelling gcc also accepts earlier) is a plain integer specifier
+    /// run of its own. Each enumerator joins the ordinary identifiers of
+    /// the enclosing scope for the lexer hack, once its value is parsed.
+    fn parse_enum_spec(&mut self) -> Result<Rc<EnumSpec>> {
+        let lo = self.cursor;
+        self.consume(1); // `enum`
+        let attrs = if self.at_attr_start() {
+            self.parse_attrs()?
+        } else {
+            Vec::new()
+        };
+        let tag = match self.peek()?.kind {
+            TokenKind::Ident { .. } => Some(self.parse_ident()?),
+            _ => None,
+        };
+        let fixed = if self.eat(TokenKind::Punct(Punct::Colon)) {
+            let (_, _, fixed_base, _, _) = self.parse_type_specifiers(false)?;
+            match fixed_base {
+                ParsedBase::Type(CType::Int(i)) => Some(i),
+                _ => return Err(self.error_at(lo, "invalid `enum` underlying type")),
+            }
+        } else {
+            None
+        };
+        let enumerators = if self.at(TokenKind::Punct(Punct::LBrace)) {
+            let list = self.nested("enum", |p| {
+                p.consume_expect(TokenKind::Punct(Punct::LBrace))?;
+                let mut list = Vec::new();
+                loop {
+                    if p.eat(TokenKind::Punct(Punct::RBrace)) {
+                        break;
+                    }
+                    let elo = p.cursor;
+                    let name = p.parse_ident()?;
+                    let attrs = p.parse_attrs()?;
+                    let value = if p.eat(TokenKind::Punct(Punct::Eq)) {
+                        Some(p.parse_cond()?)
+                    } else {
+                        None
+                    };
+                    p.bind_name(&name, false);
+                    list.push(Enumerator { name, value, attrs, span: p.spanned(elo) });
+                    if p.eat(TokenKind::Punct(Punct::Comma)) {
+                        continue;
+                    }
+                    p.consume_expect(TokenKind::Punct(Punct::RBrace))?;
+                    break;
+                }
+                Ok(list)
+            })?;
+            Some(RefCell::new(list))
+        } else if tag.is_none() {
+            return Err(self.error("unnamed enumeration must be a definition"));
+        } else {
+            None
+        };
+        let id = self.next_enum;
+        self.next_enum += 1;
+        Ok(Rc::new(EnumSpec {
+            id,
+            tag,
+            fixed,
+            enumerators,
             attrs,
             span: self.spanned(lo),
         }))
@@ -1274,6 +1382,10 @@ impl Parser {
             match self.parse_decl_head()? {
                 DeclHead::Tag(spec, attrs) => {
                     let kind = StmtKind::TagDecl(spec);
+                    return Ok(Stmt { kind, attrs, span: self.spanned(lo) });
+                }
+                DeclHead::EnumTag(spec, attrs) => {
+                    let kind = StmtKind::EnumDecl(spec);
                     return Ok(Stmt { kind, attrs, span: self.spanned(lo) });
                 }
                 DeclHead::Item(item) => item,
@@ -2086,6 +2198,7 @@ fn qualified_base(quals: Quals, base: ParsedBase) -> ParsedBase {
         ParsedBase::Typedef(name, _) => ParsedBase::Typedef(name, quals),
         ParsedBase::Type(ty) => ParsedBase::Type(CType::qualified(quals, ty)),
         ParsedBase::Record { spec, .. } => ParsedBase::Record { quals, spec },
+        ParsedBase::Enum { spec, .. } => ParsedBase::Enum { quals, spec },
     }
 }
 
@@ -2093,6 +2206,7 @@ fn qualified_base(quals: Quals, base: ParsedBase) -> ParsedBase {
 /// struct/union tag alone (N3220 6.7.1).
 enum DeclHead {
     Tag(Rc<RecordSpec>, Vec<Attr>),
+    EnumTag(Rc<EnumSpec>, Vec<Attr>),
     Item(DeclItem),
 }
 

@@ -4,10 +4,11 @@ use std::rc::Rc;
 use anyhow::anyhow;
 
 use crate::ast::{
-    self, ArrayDim, BinOp, CType, Derived, Designator, Expr, ExprKind, ExtDeclKind, FuncHeader,
-    FuncSpecs, FuncTy, InitDeclarator, InitItem, Initializer, IntTy, Layout, MAX_OBJECT_SIZE,
-    Member, MemberDecl, OffsetofStep, ParsedBase, ParsedType, Quals, Record, RecordDef, RecordKind,
-    RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
+    self, ArrayDim, BinOp, CType, Derived, Designator, Enum, EnumRef, EnumSpec, Expr, ExprKind,
+    ExtDeclKind, FuncHeader, FuncSpecs, FuncTy, InitDeclarator, InitItem, Initializer, IntTy,
+    Layout, MAX_OBJECT_SIZE, Member, MemberDecl, OffsetofStep, ParsedBase, ParsedType, Quals,
+    Record, RecordDef, RecordKind, RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass,
+    TranslationUnit, UnOp,
 };
 use crate::checked::{
     self, AggExpr, BreakTarget, CallArg, Callee, CheckedFuncTy, ForInit, InitValue, IntUnOp,
@@ -155,6 +156,7 @@ impl OrdinaryScopes {
 #[derive(Clone)]
 enum TagEntry {
     Record(RecordRef),
+    Enum(EnumRef),
 }
 
 // Lexical scopes of the tag name space, pushed and popped with the
@@ -473,7 +475,7 @@ impl CheckedVal {
     fn from_scalar(val: ValExpr, ty: CType, const_val: ConstVal) -> Self {
         let quals = ty.quals();
         match ty.without_top_quals() {
-            CType::Int(_) | CType::Float | CType::Double => {
+            CType::Int(_) | CType::Enum(_) | CType::Float | CType::Double => {
                 Self { val, ptr: None, quals, const_val }
             }
             CType::Ptr(pointee) => Self {
@@ -573,7 +575,9 @@ impl PlaceTy {
             CType::Void => Self::Void,
             CType::Array(elem, len) => Self::Array { elem: elem.clone(), len: *len },
             CType::Record(_) => Self::Record(ty),
-            CType::Int(_) | CType::Ptr(_) | CType::Float | CType::Double => Self::Scalar(ty),
+            CType::Int(_) | CType::Enum(_) | CType::Ptr(_) | CType::Float | CType::Double => {
+                Self::Scalar(ty)
+            }
             CType::Func(sig) => Self::Func((**sig).clone()),
             CType::Nullptr => {
                 unreachable!(
@@ -676,6 +680,8 @@ pub struct Sema {
     record_specs: HashMap<u32, RecordRef>,
     // records whose definitions are being checked, innermost last
     defining: Vec<RecordRef>,
+    // each enumeration specifier's type, by `EnumSpec::id`
+    enum_specs: HashMap<u32, EnumRef>,
 }
 
 impl Sema {
@@ -700,6 +706,10 @@ impl Sema {
                 ExtDeclKind::TagDecl(spec, attrs) => {
                     self.check_attrs(&attrs)?;
                     self.resolve_record(&spec, true)?;
+                }
+                ExtDeclKind::EnumDecl(spec, attrs) => {
+                    self.check_attrs(&attrs)?;
+                    self.resolve_enum(&spec, true)?;
                 }
                 ExtDeclKind::Decl(items) => {
                     for item in items {
@@ -1121,6 +1131,10 @@ impl Sema {
                 let record = self.resolve_record(&spec, false)?;
                 Ok(CType::qualified(quals, CType::Record(record)))
             }
+            ParsedBase::Enum { quals, spec } => {
+                let enumeration = self.resolve_enum(&spec, false)?;
+                Ok(CType::qualified(quals, CType::Enum(enumeration)))
+            }
         }
     }
 
@@ -1191,6 +1205,24 @@ impl Sema {
         };
         self.record_specs.insert(spec.id, record.clone());
         Ok(record)
+    }
+
+    // Stub until the enum resolution commit: one fresh type per specifier.
+    fn resolve_enum(&mut self, spec: &EnumSpec, standalone: bool) -> Result<EnumRef> {
+        let _ = standalone;
+        if let Some(e) = self.enum_specs.get(&spec.id) {
+            return Ok(e.clone());
+        }
+        let e = EnumRef(Rc::new(Enum::new(
+            spec.tag.clone(),
+            spec.fixed,
+            self.mode.std >= Std::C23,
+        )));
+        if let Some(tag) = &spec.tag {
+            self.tags.bind(tag.clone(), TagEntry::Enum(e.clone()));
+        }
+        self.enum_specs.insert(spec.id, e.clone());
+        Ok(e)
     }
 
     // Lay out a record's members and complete it (N3220 6.7.3.2, psABI
@@ -2249,6 +2281,10 @@ impl Sema {
                 self.resolve_record(&spec, true)?;
                 Ok(checked::Stmt::empty(span))
             }
+            StmtKind::EnumDecl(spec) => {
+                self.resolve_enum(&spec, true)?;
+                Ok(checked::Stmt::empty(span))
+            }
             StmtKind::Decl(decls) => {
                 let locals = self.declare_locals(func, decls)?;
                 if locals.is_empty() {
@@ -2363,6 +2399,10 @@ impl Sema {
                     }
                     StmtKind::TagDecl(spec) => {
                         this.resolve_record(&spec, true)?;
+                        None
+                    }
+                    StmtKind::EnumDecl(spec) => {
+                        this.resolve_enum(&spec, true)?;
                         None
                     }
                     StmtKind::Decl(decls) => {
@@ -4257,6 +4297,7 @@ fn check_restrict(ty: &CType, span: &Span) -> Result<()> {
 fn scalar_ty_of(ty: &CType) -> ScalarTy {
     match ty.unqual_top() {
         CType::Int(i) => ScalarTy::Int(*i),
+        CType::Enum(e) => ScalarTy::Int(e.0.underlying().expect("scalar enum type is complete")),
         CType::Ptr(_) => ScalarTy::Ptr,
         CType::Float => ScalarTy::Float,
         CType::Double => ScalarTy::Double,
@@ -4271,6 +4312,7 @@ fn scalar_ty_of(ty: &CType) -> ScalarTy {
 fn erase_scalar(ty: &CType) -> ScalarCType {
     match ty.erase_quals().unqual_top().clone() {
         CType::Int(i) => ScalarCType::Int(i),
+        CType::Enum(e) => ScalarCType::Int(e.0.underlying().expect("scalar enum type is complete")),
         CType::Ptr(inner) => ScalarCType::Ptr(inner),
         CType::Float => ScalarCType::Float,
         CType::Double => ScalarCType::Double,

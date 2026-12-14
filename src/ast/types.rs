@@ -70,6 +70,11 @@ pub enum CType {
     Func(Box<FuncTy>),
     Qual(Quals, Box<CType>),
     Record(RecordRef),
+    // A resolved enumeration type (6.7.2.2): distinct from every integer
+    // type, behaving as its underlying (fixed or compatible) integer type
+    // for layout and conversions. Like records, identity is the shared
+    // `Enum` itself, so completing the type completes every mention.
+    Enum(EnumRef),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +201,85 @@ impl fmt::Display for RecordRef {
 
 // Members are omitted: a self-referential record would recurse forever.
 impl fmt::Debug for RecordRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
+/// An enumeration type (N3220 6.7.2.2), identified by the declaration that
+/// introduced its tag: two `EnumRef`s are the same type iff they share the
+/// `Enum`. The definition (underlying type and enumerator values) arrives
+/// once, when the enumerator list's `}` completes the type; until then it
+/// is incomplete, unless a fixed underlying type already gives its size.
+pub struct Enum {
+    pub tag: Option<String>,
+    pub fixed: Option<IntTy>,
+    // whether any mention spelled a fixed underlying type: a later mention
+    // or definition must agree with that spelling (6.7.2.2)
+    pub fixed_declared: bool,
+    pub c23: bool,
+    def: OnceCell<EnumDef>,
+}
+
+/// A completed enumeration: its underlying integer type and enumerator
+/// values (mathematical, so a 64-bit unsigned maximum stays positive).
+#[derive(Debug)]
+pub struct EnumDef {
+    pub underlying: IntTy,
+    pub enumerators: Vec<(String, i128)>,
+}
+
+impl Enum {
+    pub fn new(tag: Option<String>, fixed: Option<IntTy>, c23: bool) -> Self {
+        Self {
+            tag,
+            fixed,
+            fixed_declared: fixed.is_some(),
+            c23,
+            def: OnceCell::new(),
+        }
+    }
+
+    pub fn def(&self) -> Option<&EnumDef> {
+        self.def.get()
+    }
+
+    /// Complete the type; an enumeration is completed at most once.
+    pub fn complete(&self, def: EnumDef) {
+        if self.def.set(def).is_err() {
+            panic!("enum completed twice");
+        }
+    }
+
+    /// The underlying integer type so far: the completed type's, else the
+    /// fixed type every mention agreed on, else not yet known.
+    pub fn underlying(&self) -> Option<IntTy> {
+        self.def.get().map(|d| d.underlying).or(self.fixed)
+    }
+}
+
+/// A shared handle on an `Enum`, compared by identity (see `RecordRef`).
+#[derive(Clone)]
+pub struct EnumRef(pub Rc<Enum>);
+
+impl PartialEq for EnumRef {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for EnumRef {}
+
+impl fmt::Display for EnumRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0.tag {
+            Some(tag) => write!(f, "enum {tag}"),
+            None => f.write_str("enum <anonymous>"),
+        }
+    }
+}
+
+impl fmt::Debug for EnumRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self}")
     }
@@ -421,6 +505,10 @@ impl CType {
                 Some(Layout { size: elem.size * n, align: elem.align })
             }
             CType::Record(r) => r.0.def().map(|d| d.layout),
+            CType::Enum(e) => {
+                e.0.underlying()
+                    .and_then(|u| scalar(u64::from(u.bits() / 8)))
+            }
             CType::Qual(..) => unreachable!("unqual_top peels the wrapper"),
         }
     }
@@ -470,6 +558,7 @@ impl CType {
                 | CType::Ptr(_)
                 | CType::Array(..)
                 | CType::Record(_)
+                | CType::Enum(_)
         )
     }
 
@@ -553,15 +642,24 @@ impl CType {
     }
 
     /// The integer type, if this is one.
+    /// The enumeration type, if this is one.
+    pub fn enumeration(&self) -> Option<&EnumRef> {
+        match self.unqual_top() {
+            CType::Enum(e) => Some(e),
+            _ => None,
+        }
+    }
+
     pub fn int(&self) -> Option<IntTy> {
         match self.unqual_top() {
             CType::Int(i) => Some(*i),
+            CType::Enum(e) => e.0.underlying(),
             _ => None,
         }
     }
 
     pub fn is_integer(&self) -> bool {
-        matches!(self.unqual_top(), CType::Int(_))
+        matches!(self.unqual_top(), CType::Int(_) | CType::Enum(_))
     }
 
     pub fn is_pointer(&self) -> bool {
@@ -676,6 +774,7 @@ impl fmt::Display for CType {
             CType::Float => f.write_str("float")?,
             CType::Double => f.write_str("double")?,
             CType::Record(r) => write!(f, "{r}")?,
+            CType::Enum(e) => write!(f, "{e}")?,
             CType::Ptr(_) | CType::Array(..) | CType::Func(_) | CType::Qual(..) => {
                 unreachable!("peeled above")
             }
@@ -772,6 +871,7 @@ pub enum ParsedBase {
     Type(CType),
     Typedef(String, Quals),
     Record { quals: Quals, spec: Rc<RecordSpec> },
+    Enum { quals: Quals, spec: Rc<EnumSpec> },
 }
 
 /// A `struct`/`union` specifier (N3220 6.7.3.2): `members` is `None` without
@@ -785,6 +885,30 @@ pub struct RecordSpec {
     pub tag: Option<String>,
     pub members: Option<RefCell<Vec<MemberDecl>>>,
     // attributes between the keyword and the tag (6.7.3.2p1)
+    pub attrs: Vec<Attr>,
+    pub span: Span,
+}
+
+/// An enumeration specifier (N3220 6.7.2.2): `enum tag? (: fixed-type)?
+/// ({ enumerator-list })?`. Like `RecordSpec`, the declarators of one
+/// declaration share the specifier, so `id` lets sema resolve it once;
+/// the enumerator expressions are taken out at that first resolution.
+#[derive(Debug)]
+pub struct EnumSpec {
+    pub id: u32,
+    pub tag: Option<String>,
+    pub fixed: Option<IntTy>,
+    pub enumerators: Option<RefCell<Vec<Enumerator>>>,
+    // attributes between the keyword and the tag (6.7.13)
+    pub attrs: Vec<Attr>,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub struct Enumerator {
+    pub name: String,
+    pub value: Option<Expr>,
+    // attributes after the enumerator name
     pub attrs: Vec<Attr>,
     pub span: Span,
 }
@@ -917,6 +1041,8 @@ pub enum ExtDeclKind {
     // `struct-or-union-specifier ;`: declares or defines only the tag
     // (6.7.3.4), with the specifier run's attributes
     TagDecl(Rc<RecordSpec>, Vec<Attr>),
+    // `enum-specifier ;`: declares or defines only the tag (6.7.2.2)
+    EnumDecl(Rc<EnumSpec>, Vec<Attr>),
 }
 
 #[derive(Debug)]
@@ -1028,6 +1154,7 @@ pub enum StmtKind {
     },
     Decl(Vec<InitDeclarator>),
     TagDecl(Rc<RecordSpec>),
+    EnumDecl(Rc<EnumSpec>),
     // a block-scope `_Static_assert` declaration (6.7.12); checked in sema, emits no code
     StaticAssert {
         expr: Expr,
