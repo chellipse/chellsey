@@ -50,6 +50,7 @@ impl Inst {
             | InstKind::Convert { dst, .. }
             | InstKind::Load { dst, .. }
             | InstKind::SlotAddr { dst, .. }
+            | InstKind::FuncAddr { dst, .. }
             | InstKind::LoadPtr { dst, .. } => Some(*dst),
             InstKind::Call { dst, .. } => *dst,
             InstKind::Store { .. } | InstKind::StorePtr { .. } | InstKind::Copy { .. } => None,
@@ -128,6 +129,12 @@ pub enum InstKind {
     SlotAddr {
         dst: RegId,
         slot: SlotId,
+    },
+    // `%dst = addr @func` — the address of a function in `Program.decls`,
+    // defined here or not (the backend's GOT-relative load).
+    FuncAddr {
+        dst: RegId,
+        func: FuncId,
     },
     // `%dst = load [sext|zext] <ty> [addr]` — a pointer read, with the same
     // access-width and canonical-extension semantics as `Load`.
@@ -325,6 +332,10 @@ fn fmt_inst(
         }
         InstKind::Store { slot, val, ty } => write!(f, "store {ty} {val}, {slot}"),
         InstKind::SlotAddr { dst, slot } => write!(f, "{dst} = addr {slot}"),
+        InstKind::FuncAddr { dst, func } => match decls.get(*func) {
+            Some(decl) => write!(f, "{dst} = addr @{}", decl.name),
+            None => write!(f, "{dst} = addr {func}"),
+        },
         InstKind::LoadPtr { dst, addr, ty, signed } => {
             let ext = if ty.size() == 8 || ty.is_float() {
                 ""

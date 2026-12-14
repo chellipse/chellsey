@@ -1,13 +1,44 @@
-// tbd: function pointers are not yet supported
-int main(void) { int (*f)(int); return 0; }
+// tbd: function types without a prototype are not yet supported
+// std: c17
+int main(void) { int (*f)(); return 0; }
 // ---
-// tbd: function pointers are not yet supported
-int f(int g(int));
-int main(void) { return 0; }
+// tbd: using a function declared without a prototype as a value is not yet supported
+// std: c17
+int f();
+int main(void) { return f == f; }
 // ---
-// tbd: function pointers are not yet supported
-int (*f(void))(int);
-int main(void) { return 0; }
+// tbd: arithmetic on a pointer to a function is not yet supported
+int f(void);
+int main(void) { int (*p)(void) = f; p++; return 0; }
+// ---
+// error: incompatible types assigning `int (*)(int)` to `int (*)(void)`
+int g(int);
+int main(void) { int (*p)(void) = g; return 0; }
+// ---
+// error: incompatible types assigning `int (*)(const int *)` to `int (*)(int *)`
+int g(const int *);
+int main(void) { int (*p)(int *) = &g; return 0; }
+// ---
+// error: left operand of `=` is not assignable
+int f(void);
+int main(void) { *f = 0; return 0; }
+// ---
+// error: operand of `++`/`--` is not a modifiable lvalue
+int f(void);
+int main(void) { int (*p)(void) = f; (*p)++; return 0; }
+// ---
+// error: invalid application of `sizeof` to a function type
+int f(void);
+int main(void) { return sizeof *f; }
+// ---
+// error: comparison of incompatible types `int (*)(void)` and `int (*)(int)`
+int f(void);
+int g(int);
+int main(void) { return f == g; }
+// ---
+// error: incompatible types assigning `int (*)(void)` to `int`
+int f(void);
+int main(void) { int x = f; return x; }
 // ---
 // error: `f` declared as a function returning an array
 int f(void)[3];

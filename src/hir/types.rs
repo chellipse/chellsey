@@ -78,6 +78,7 @@ impl Inst {
             | InstKind::Convert { dst, .. }
             | InstKind::LoadLocal { dst, .. }
             | InstKind::AddrLocal { dst, .. }
+            | InstKind::FuncAddr { dst, .. }
             | InstKind::LoadPtr { dst, .. } => Some(*dst),
             InstKind::Call { dst, .. } => *dst,
             InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } | InstKind::Copy { .. } => None,
@@ -95,7 +96,8 @@ impl InstKind {
             | InstKind::FCmp { .. }
             | InstKind::FNeg { .. }
             | InstKind::Convert { .. }
-            | InstKind::AddrLocal { .. } => Effect::Pure,
+            | InstKind::AddrLocal { .. }
+            | InstKind::FuncAddr { .. } => Effect::Pure,
             InstKind::LoadLocal { .. } | InstKind::LoadPtr { .. } => Effect::Read,
             InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } => Effect::Write,
             // reads `src` as well, but the write is what orders it
@@ -181,6 +183,12 @@ pub enum InstKind {
     AddrLocal {
         dst: TempId,
         local: LocalId,
+    },
+    // `%dst = addr @func` — the address of a declared or defined function:
+    // the value behind a function designator's decay (N3220 6.3.2.1p4).
+    FuncAddr {
+        dst: TempId,
+        func: FuncId,
     },
     // `%dst = load [sext|zext] <ty> [addr]` — a pointer read, with the same
     // access-width and canonical-extension semantics as `LoadLocal`.
@@ -486,6 +494,10 @@ fn fmt_inst(
             write!(f, "store {v}{ty} {val}, {local}")
         }
         InstKind::AddrLocal { dst, local } => write!(f, "{dst} = addr {local}"),
+        InstKind::FuncAddr { dst, func } => match decls.get(*func) {
+            Some(decl) => write!(f, "{dst} = addr @{}", decl.name),
+            None => write!(f, "{dst} = addr {func}"),
+        },
         InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
             let v = if *volatile { "volatile " } else { "" };
             let ext = if ty.size() == 8 || ty.is_float() {

@@ -49,6 +49,16 @@ struct QFuncTy {
 }
 
 impl QFuncTy {
+    // The function type a designator of this entity has (6.3.2.1p4): what
+    // `sizeof` rejects and function-to-pointer conversion points to.
+    fn func_ty(&self) -> FuncTy {
+        FuncTy {
+            ret: self.ret.clone().unwrap_or(CType::Void),
+            params: self.params.clone(),
+            varargs: self.varargs,
+        }
+    }
+
     // Pairings of `()` with a non-empty parameter list are diagnosed before
     // this is reached (`unprototyped_tbd`); what remains composes as `(void)`
     // and keeps the prototype, if either side has one (C17 6.2.7p3).
@@ -536,9 +546,13 @@ impl CheckedVal {
 }
 
 // Type of an lvalue before lvalue conversion or array decay (N3220 6.3.2.1).
+// A function designator rides along as `Func`: not an lvalue (6.3.2.1p1),
+// but its place is the dereference of the function's address, so decay,
+// `&`, and `*` treat it exactly like the other non-scalar designators.
 enum PlaceTy {
     Scalar(CType),
     Array { elem: Box<CType>, len: Option<u64> },
+    Func(FuncTy),
     Void,
     // a structure or union, qualifiers included (complete or not)
     Record(CType),
@@ -560,8 +574,11 @@ impl PlaceTy {
             CType::Array(elem, len) => Self::Array { elem: elem.clone(), len: *len },
             CType::Record(_) => Self::Record(ty),
             CType::Int(_) | CType::Ptr(_) | CType::Float | CType::Double => Self::Scalar(ty),
-            CType::Func(_) | CType::Nullptr => {
-                unreachable!("validated pointers only point to void, arrays, or supported scalars")
+            CType::Func(sig) => Self::Func((**sig).clone()),
+            CType::Nullptr => {
+                unreachable!(
+                    "validated pointers only point to void, arrays, functions, or supported scalars"
+                )
             }
             CType::Qual(..) => unreachable!("unqual_top peels the wrapper"),
         }
@@ -571,6 +588,7 @@ impl PlaceTy {
         match self {
             Self::Scalar(s) | Self::Record(s) => s,
             Self::Array { elem, len } => CType::Array(elem, len),
+            Self::Func(sig) => CType::Func(Box::new(sig)),
             Self::Void => CType::Void,
         }
     }
@@ -861,7 +879,6 @@ impl Sema {
             )));
         }
         let (param_tys, proto_params) = self.resolve_func_params(header.params)?;
-        check_function_pointer(&ret, span)?;
         let ret_scalar = resolve_return_type(ret, span)?;
         let ty = QFuncTy {
             ret: ret_scalar,
@@ -993,17 +1010,25 @@ impl Sema {
                     CType::qualified(quals, CType::Ptr(Box::new(ty)))
                 }
                 Derived::Array(dim) => self.array_of(ty, dim)?,
-                // A nested `()` needs no prototype flag yet: every such type
-                // is a function pointer (TBD) or misused (`sizeof`, return).
-                Derived::Func { params, varargs, span, attrs: fattrs, .. } => {
+                // `FuncTy` carries no prototype flag, so a nested `()` is
+                // representable only where it means `(void)` (C23 6.7.7.4p13).
+                Derived::Func { params, varargs, empty_parens, span, attrs: fattrs } => {
                     self.check_attrs(&fattrs)?;
                     if matches!(ty.unqual_top(), CType::Array(..) | CType::Func(_)) {
                         return Err(
                             span.into_error(anyhow!("function returning an array or function"))
                         );
                     }
+                    if empty_parens && self.mode.std < Std::C23 {
+                        return Err(span.into_error(anyhow!(
+                            "function types without a prototype are not yet supported (TBD)"
+                        )));
+                    }
                     let (param_tys, _) = self.resolve_func_params(params)?;
-                    CType::Func(Box::new(FuncTy { ret: ty, params: param_tys, varargs }))
+                    // a qualified return type does not change the function
+                    // type, as `resolve_return_type` has it for declarations
+                    let ret = ty.without_top_quals();
+                    CType::Func(Box::new(FuncTy { ret, params: param_tys, varargs }))
                 }
             };
         }
@@ -1020,7 +1045,6 @@ impl Sema {
         name: &str,
         span: &Span,
     ) -> Result<(CType, ObjectTy)> {
-        check_function_pointer(&ty, span)?;
         match ty.unqual_top().clone() {
             CType::Array(_, None) => Err(span
                 .clone()
@@ -1235,7 +1259,6 @@ impl Sema {
             if let CType::Func(_) = ty.unqual_top() {
                 return Err(err(format!("member `{shown}` declared as a function")));
             }
-            check_function_pointer(&ty, &span)?;
             let layout = match ty.unqual_top() {
                 CType::Func(_) => unreachable!("rejected above"),
                 CType::Array(elem, None) => {
@@ -1317,7 +1340,6 @@ impl Sema {
                 if *ty.unqual_top() == CType::Void {
                     return Err(p.span.into_error(anyhow!("parameter has `void` type")));
                 }
-                check_function_pointer(&ty, &p.span)?;
                 let (scalar_cty, obj_ty, scalar) = if let Some(layout) = record_value_layout(&ty) {
                     let obj_ty = ObjectTy::Record { ty: ty.without_top_quals(), layout };
                     (ty, obj_ty, ParamTy::Record(layout))
@@ -1605,7 +1627,6 @@ impl Sema {
         let register = item.storage == Some(StorageClass::Register);
         let name = item.name;
         let ty = self.resolve_type(item.ty, &item.span)?;
-        check_function_pointer(&ty, &item.span)?;
         let mut init = item.init;
         // An unknown bound is completed by the initializer's element count
         // (6.7.10p25), which must be known before the object exists; the
@@ -2518,23 +2539,27 @@ impl Sema {
         allow_func: bool,
     ) -> Result<CheckedPlace> {
         let span = expr.span;
-        match expr.kind {
+        let target = match expr.kind {
             ExprKind::Ident { name } => match self.scopes.lookup(&name) {
                 Some(ScopeEntry::Func { .. }) if !allow_func => {
-                    Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}")))
+                    return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}")));
                 }
-                _ => self.check_ident(&name, span),
+                _ => self.check_ident(&name, span)?,
             },
-            ExprKind::Deref { expr: inner } => self.check_deref(*inner, span),
+            ExprKind::Deref { expr: inner } => self.check_deref(*inner, span)?,
             ExprKind::Member { expr: inner, name, arrow } => {
                 let place = self.check_member(*inner, &name, arrow, span)?;
                 if !place.lvalue {
                     return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}")));
                 }
-                Ok(place)
+                place
             }
-            _ => Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}"))),
+            _ => return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}"))),
+        };
+        if !allow_func && matches!(target.ty, PlaceTy::Func(_)) {
+            return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}")));
         }
+        Ok(target)
     }
 
     // `s.name` / `p->name` (N3220 6.5.3.4): the member of a structure or
@@ -2626,12 +2651,24 @@ impl Sema {
             return Err(span.into_error(anyhow!("use of undeclared identifier `{ident}`")));
         };
         match *entry {
-            ScopeEntry::Func { .. } => {
-                Err(span.into_error(anyhow!("function designators are not yet supported (TBD)")))
-            }
             ScopeEntry::Typedef(_) => {
                 Err(span.into_error(anyhow!("`{ident}` is a typedef name, not an object")))
             }
+            // `FuncTy` cannot say "no prototype", so the decayed pointer of
+            // a `()` function (before C23) would mistype as `(void)`
+            ScopeEntry::Func { ref ty, .. } if !ty.prototyped => Err(span.into_error(anyhow!(
+                "using a function declared without a prototype as a value is not yet supported (TBD)"
+            ))),
+            // A designator's place is the dereferenced address of the
+            // function, so `&f`, `*f`, and decay need no case of their own.
+            ScopeEntry::Func { id, ref ty } => Ok(CheckedPlace {
+                place: Place::deref(ValExpr::func_addr(id, span.clone())),
+                ty: PlaceTy::Func(ty.func_ty()),
+                span,
+                register: false,
+                // a function designator is not an lvalue (6.3.2.1p1)
+                lvalue: false,
+            }),
             ScopeEntry::Obj(obj_id) => {
                 let ty = PlaceTy::from_object(&self.qual_objs[&obj_id]);
                 let register = self.register_objs.contains(&obj_id);
@@ -2730,6 +2767,10 @@ impl Sema {
                         span.into_error(anyhow!("address of a `register` object requested"))
                     );
                 }
+                // `&f` is the pointer a designator decays to anyway (p3)
+                if matches!(target.ty, PlaceTy::Func(_)) {
+                    return rvalue_conversion(CheckedPlace { span, ..target });
+                }
                 let pointee = target.ty.into_ctype();
                 let val = ValExpr::addr_of(target.place, span);
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, pointee, false)))
@@ -2816,11 +2857,7 @@ impl Sema {
         match expr.kind {
             ExprKind::Ident { name } => match self.scopes.lookup(&name) {
                 None => Err(span.into_error(anyhow!("use of undeclared identifier `{name}`"))),
-                Some(ScopeEntry::Func { ty, .. }) => Ok(CType::Func(Box::new(FuncTy {
-                    ret: ty.ret.clone().unwrap_or(CType::Void),
-                    params: ty.params.clone(),
-                    varargs: ty.varargs,
-                }))),
+                Some(ScopeEntry::Func { ty, .. }) => Ok(CType::Func(Box::new(ty.func_ty()))),
                 Some(ScopeEntry::Obj(obj_id)) => Ok(self.qual_objs[obj_id].clone()),
                 Some(ScopeEntry::ProtoParam(decl_id)) => Ok(self.qual_decls[decl_id].clone()),
                 Some(ScopeEntry::Typedef(_)) => {
@@ -2925,7 +2962,6 @@ impl Sema {
                 span.into_error(anyhow!("invalid application of `{op}` to a function type"))
             );
         }
-        check_function_pointer(&ty, &span)?;
         let layout = require_layout(&ty, op, &span)?;
         let value = if align { layout.align } else { layout.size } as i64;
         Ok(CheckedOptVal::Val(CheckedVal::int(
@@ -3281,7 +3317,6 @@ impl Sema {
         if matches!(ty.unqual_top(), CType::Func(_)) {
             return Err(span.into_error(anyhow!("cast specifies function type")));
         }
-        check_function_pointer(&ty, &span)?;
         // a cast to `void` discards its operand's value, if any (6.3.2.2)
         if *ty.unqual_top() == CType::Void {
             let inner = self.check_void(inner)?;
@@ -3807,8 +3842,9 @@ fn resolve_cast_target(ty: CType, span: &Span) -> Result<CastTarget> {
 
 /// Explicit value-category conversion of an lvalue (N3220 6.3.2.1):
 /// scalar lvalues undergo lvalue conversion (`Load`), arrays decay to a
-/// pointer to their first element (`ArrayDecay`), and `*v` of a `void *`
-/// evaluates only the pointer (`Discard`). Lvalue conversion drops the
+/// pointer to their first element (`ArrayDecay`), a function designator
+/// becomes a pointer to the function, and `*v` of a `void *` evaluates
+/// only the pointer (`Discard`). Lvalue conversion drops the
 /// lvalue type's top-level qualifiers (6.3.2.1p2), while a pointee's
 /// qualifiers (`const int *`) survive in the resulting pointer type.
 fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
@@ -3824,6 +3860,16 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
         PlaceTy::Array { elem, .. } => {
             let val = ValExpr::array_decay(target.place, span);
             Ok(CheckedOptVal::Val(CheckedVal::ptr(val, *elem, false)))
+        }
+        // function-to-pointer conversion (6.3.2.1p4): the place is already
+        // the dereferenced pointer, so the value is that pointer
+        PlaceTy::Func(sig) => {
+            let val = ValExpr::with_span(target.place.into_deref_ptr(), span);
+            Ok(CheckedOptVal::Val(CheckedVal::ptr(
+                val,
+                CType::Func(Box::new(sig)),
+                false,
+            )))
         }
         PlaceTy::Scalar(scalar) => {
             let val = ValExpr::load(target.place, scalar_ty_of(&scalar), span);
@@ -3896,12 +3942,9 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool) -> bool {
         (CType::Int(a), CType::Int(b)) => a == b,
         (CType::Float, CType::Float) | (CType::Double, CType::Double) => true,
         (a @ CType::Record(_), b @ CType::Record(_)) => a.compatible(b),
-        (CType::Func(a), CType::Func(b)) => {
-            a.ret.erase_quals() == b.ret.erase_quals()
-                && a.params.iter().map(CType::erase_quals).collect::<Vec<_>>()
-                    == b.params.iter().map(CType::erase_quals).collect::<Vec<_>>()
-                && a.varargs == b.varargs
-        }
+        // function types carry no qualifiers of their own; their returns and
+        // (adjusted) parameters must be compatible (6.7.7.4p14)
+        (CType::Func(_), CType::Func(_)) => dst.compatible(src),
         _ => false,
     }
 }
@@ -4108,6 +4151,12 @@ fn resolve_ptr_step(pointee: &CType, span: &Span) -> Result<i64> {
             .clone()
             .into_error(anyhow!("arithmetic on `void *` is not yet supported (TBD)")));
     }
+    // GNU C steps a function pointer by 1 byte, like `void *`
+    if matches!(pointee.unqual_top(), CType::Func(_)) {
+        return Err(span.clone().into_error(anyhow!(
+            "arithmetic on a pointer to a function is not yet supported (TBD)"
+        )));
+    }
     let Some(layout) = pointee.layout() else {
         return Err(span
             .clone()
@@ -4116,8 +4165,6 @@ fn resolve_ptr_step(pointee: &CType, span: &Span) -> Result<i64> {
     Ok(layout.size as i64)
 }
 
-// Function types are represented for declarator constraints and compatibility;
-// calling through their pointers remains outside the supported subset.
 // Apply a specifier run's qualifiers to the type a typedef name denotes
 // (6.7.4): they qualify that type itself — `const P` for
 // `typedef int *P` is a constant pointer — except that an array type's
@@ -4132,16 +4179,6 @@ fn qualify_typedef(quals: Quals, ty: CType) -> CType {
             CType::Array(Box::new(qualify_typedef(quals | ty.quals(), *elem)), len)
         }
         _ => CType::qualified(quals, ty),
-    }
-}
-
-fn check_function_pointer(ty: &CType, span: &Span) -> Result<()> {
-    match ty.unqual_top() {
-        CType::Func(_) => Err(span
-            .clone()
-            .into_error(anyhow!("function pointers are not yet supported (TBD)"))),
-        CType::Ptr(inner) | CType::Array(inner, _) => check_function_pointer(inner, span),
-        _ => Ok(()),
     }
 }
 
@@ -4212,13 +4249,11 @@ fn record_value_layout(ty: &CType) -> Option<Layout> {
 
 /// Validate a `CType` as a scalar in the currently supported subset: integer
 /// types (`bool`..`long long`, both signednesses), `float`, `double`, and
-/// pointers to `void` or any supported object.
+/// pointers to `void`, any supported object, or a supported function.
 fn into_supported_scalar(ty: CType) -> std::result::Result<CType, CType> {
     match ty.unqual_top() {
         CType::Int(_) | CType::Float | CType::Double => Ok(ty),
-        CType::Ptr(inner) if *inner.unqual_top() == CType::Void || supported_object(inner) => {
-            Ok(ty)
-        }
+        CType::Ptr(inner) if supported_pointee(inner) => Ok(ty),
         _ => Err(ty),
     }
 }
@@ -4228,9 +4263,24 @@ fn into_supported_scalar(ty: CType) -> std::result::Result<CType, CType> {
 fn supported_object(ty: &CType) -> bool {
     match ty.unqual_top() {
         CType::Array(elem, _) => supported_object(elem),
-        CType::Ptr(inner) => *inner.unqual_top() == CType::Void || supported_object(inner),
+        CType::Ptr(inner) => supported_pointee(inner),
         CType::Int(_) | CType::Float | CType::Double | CType::Record(_) => true,
         _ => false,
+    }
+}
+
+// What a supported pointer may point to. A function type's parameters were
+// validated as it was formed (`resolve_func_params`); its return was not:
+// `void`, a supported scalar, or a complete structure or union.
+fn supported_pointee(ty: &CType) -> bool {
+    match ty.unqual_top() {
+        CType::Void => true,
+        CType::Func(sig) => {
+            *sig.ret.unqual_top() == CType::Void
+                || record_value_layout(&sig.ret).is_some()
+                || into_supported_scalar(sig.ret.clone()).is_ok()
+        }
+        _ => supported_object(ty),
     }
 }
 
@@ -4283,6 +4333,8 @@ fn check_modifiable(lv: &CheckedPlace) -> Result<CType> {
             .span
             .clone()
             .into_error(anyhow!("invalid use of void expression"))),
+        // `check_place` turns designators away before an update reaches here
+        PlaceTy::Func(_) => unreachable!("a function designator is not an lvalue"),
         // a modifiable lvalue is neither an array nor const-qualified (6.3.2.1p1)
         PlaceTy::Scalar(scalar) if scalar.quals().contains(Quals::CONST) => Err(lv
             .span
@@ -4423,6 +4475,29 @@ mod tests {
             panic!("expected call");
         };
         assert_eq!(*callee, f_id);
+    }
+
+    #[test]
+    fn function_designators_decay_to_one_func_addr() {
+        // `f`, `&f`, and `**f` are all the same pointer (6.3.2.1p4, 6.5.4.2p3)
+        let program = analyze(
+            "int f(int);
+             int main(void) { int (*a)(int) = f, (*b)(int) = &f, (*c)(int) = **f; return 0; }",
+        )
+        .unwrap();
+        let f_id = program.info().funcs().iter().next().unwrap().0;
+        let checked::StmtKind::Decls(decls) = program.funcs()[0].body()[0].kind() else {
+            panic!("expected declarations");
+        };
+        for decl in decls {
+            let LocalKind::Scalar { init: Some(init), .. } = decl.kind() else {
+                panic!("expected an initialized scalar");
+            };
+            let ValExprKind::FuncAddr(id) = init.kind() else {
+                panic!("expected the function's address, got {init:?}");
+            };
+            assert_eq!(*id, f_id);
+        }
     }
 
     #[test]

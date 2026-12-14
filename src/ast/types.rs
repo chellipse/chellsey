@@ -640,7 +640,7 @@ impl fmt::Display for CType {
                     };
                     quals = Quals::NONE;
                     decl.insert_str(0, &star);
-                    if matches!(inner.unqual_top(), CType::Array(..)) {
+                    if matches!(inner.unqual_top(), CType::Array(..) | CType::Func(_)) {
                         decl = format!("({decl})");
                     }
                     ty = inner;
@@ -651,6 +651,17 @@ impl fmt::Display for CType {
                         None => "[]".into(),
                     });
                     ty = inner;
+                }
+                CType::Func(sig) => {
+                    let mut params: Vec<String> =
+                        sig.params.iter().map(|p| p.to_string()).collect();
+                    if params.is_empty() && !sig.varargs {
+                        params.push("void".into());
+                    } else if sig.varargs {
+                        params.push("...".into());
+                    }
+                    decl.push_str(&format!("({})", params.join(", ")));
+                    ty = &sig.ret;
                 }
                 _ => break,
             }
@@ -664,9 +675,10 @@ impl fmt::Display for CType {
             CType::Int(i) => write!(f, "{i}")?,
             CType::Float => f.write_str("float")?,
             CType::Double => f.write_str("double")?,
-            CType::Func(sig) => return write!(f, "{} (function)", sig.ret),
             CType::Record(r) => write!(f, "{r}")?,
-            CType::Ptr(_) | CType::Array(..) | CType::Qual(..) => unreachable!("peeled above"),
+            CType::Ptr(_) | CType::Array(..) | CType::Func(_) | CType::Qual(..) => {
+                unreachable!("peeled above")
+            }
         }
         match decl.chars().next() {
             None => Ok(()),

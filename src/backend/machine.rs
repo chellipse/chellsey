@@ -399,6 +399,10 @@ pub enum MInst {
     Load { dst: Reg, addr: Mem, mode: LoadMode },
     Store { addr: Mem, src: Reg, width: ScalarWidth },
     LeaFrame { dst: Reg, offset: FrameOffset },
+    // `mov dst, [rip + sym@GOTPCREL]`: a function's address through the GOT,
+    // valid for defined and undefined symbols alike (the linker relaxes it
+    // to a `lea` when the definition is local)
+    LoadFuncAddr { dst: Reg, sym: String },
     Alu { op: AluOp, dst: Reg, src: Reg },
     IMul { dst: Reg, src: Reg },
     Cqo,
@@ -482,6 +486,7 @@ pub trait InstSink {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelocKind {
     PltRel32,
+    GotPcRelX,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -680,6 +685,19 @@ impl InstSink for Encoder {
                 self.rex_w(dst.code(), addr.base_code());
                 self.b(0x8D);
                 self.mem(dst.code(), addr);
+            }
+            MInst::LoadFuncAddr { dst, ref sym } => {
+                // ModRM mod=00 rm=101 is `[rip + disp32]`
+                self.rex_w(dst.code(), 0);
+                self.b(0x8B);
+                self.modrm(0b00, dst.code(), RBP_CODE);
+                self.relocs.push(Reloc {
+                    offset: self.out.len(),
+                    symbol: sym.clone(),
+                    kind: RelocKind::GotPcRelX,
+                    addend: -4,
+                });
+                self.le32(0);
             }
             MInst::Alu { op, dst, src } => {
                 self.rex_w(src.code(), dst.code());
@@ -938,6 +956,13 @@ impl InstSink for AsmRenderer {
             MInst::Lea { dst, addr } => {
                 let _ = write!(self.out, "lea {}, {addr}", dst.name64());
             }
+            MInst::LoadFuncAddr { dst, sym } => {
+                let _ = write!(
+                    self.out,
+                    "mov {}, qword ptr [rip + {sym}@GOTPCREL]",
+                    dst.name64()
+                );
+            }
             MInst::Alu { op, dst, src } => {
                 let _ = write!(
                     self.out,
@@ -1123,6 +1148,7 @@ mod tests {
             MInst::Jmp(LabelId(1)),
             MInst::Label(LabelId(1)),
             MInst::Call { callee: "helper".into() },
+            MInst::LoadFuncAddr { dst: Reg::Rdx, sym: "helper".into() },
             MInst::Leave,
             MInst::Ret,
         ];
@@ -1135,14 +1161,19 @@ mod tests {
         assert!(asm.contains("mov rax, qword ptr [rbp+16]\n"));
         assert!(asm.contains("mov qword ptr [rsp+8], rax\n"));
         assert!(asm.contains("call helper\n"));
+        assert!(asm.contains("mov rdx, qword ptr [rip + helper@GOTPCREL]\n"));
         assert!(asm.contains("jne bb1\n"));
 
         let encoded = encode_program(&prog);
         assert_eq!(encoded.funcs.len(), 1);
         assert!(!encoded.funcs[0].bytes.is_empty());
-        assert_eq!(encoded.funcs[0].relocs.len(), 1);
-        assert_eq!(encoded.funcs[0].relocs[0].symbol, "helper");
-        assert_eq!(encoded.funcs[0].relocs[0].addend, -4);
+        let relocs = &encoded.funcs[0].relocs;
+        assert_eq!(relocs.len(), 2);
+        assert_eq!(relocs[0].symbol, "helper");
+        assert_eq!(relocs[0].kind, RelocKind::PltRel32);
+        assert_eq!(relocs[0].addend, -4);
+        assert_eq!(relocs[1].kind, RelocKind::GotPcRelX);
+        assert_eq!(relocs[1].addend, -4);
 
         let elf = emit_object(&encoded).unwrap();
         assert_eq!(&elf[..4], b"\x7fELF");
@@ -1352,6 +1383,9 @@ mod tests {
         insts.push(MInst::RepMovsb);
         insts.push(MInst::Lea { dst: Reg::Rsi, addr: Mem::Incoming(IncomingOffset::new(24)) });
         insts.push(MInst::Lea { dst: Reg::Rdi, addr: Mem::Outgoing(OutgoingOffset::new(8)) });
+        for &dst in &all_regs {
+            insts.push(MInst::LoadFuncAddr { dst, sym: "ext_fn".into() });
+        }
         insts.push(MInst::Leave);
         insts.push(MInst::Ret);
 

@@ -308,6 +308,12 @@ impl Checker<'_> {
             InstKind::AddrLocal { dst, .. } => {
                 self.define(*dst, ValShape::IntPtr(Type::Ptr.size()))
             }
+            InstKind::FuncAddr { dst, func } => {
+                if self.decls.get(*func).is_none() {
+                    return Err(format!("address of nonexistent declaration {func}"));
+                }
+                self.define(*dst, ValShape::IntPtr(Type::Ptr.size()))
+            }
             // a call defines a result exactly when its declaration returns one
             InstKind::Call { dst, callee, args } => {
                 let Some(callee_decl) = self.decls.get(*callee) else {
@@ -457,7 +463,9 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::LoadPtr { addr: val, .. } => vec![val],
         InstKind::StorePtr { addr, val, .. } => vec![addr, val],
         InstKind::Copy { dst, src, .. } => vec![dst, src],
-        InstKind::LoadLocal { .. } | InstKind::AddrLocal { .. } => vec![],
+        InstKind::LoadLocal { .. } | InstKind::AddrLocal { .. } | InstKind::FuncAddr { .. } => {
+            vec![]
+        }
         InstKind::Call { args, .. } => args.iter().collect(),
     }
 }
@@ -475,6 +483,7 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::FCmp { .. }
         | InstKind::FNeg { .. }
         | InstKind::Convert { .. }
+        | InstKind::FuncAddr { .. }
         | InstKind::LoadPtr { .. }
         | InstKind::StorePtr { .. }
         | InstKind::Copy { .. }

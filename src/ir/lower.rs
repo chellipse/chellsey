@@ -359,6 +359,9 @@ impl Elab {
             hir::InstKind::AddrLocal { dst, local } => {
                 InstKind::SlotAddr { dst: RegId(dst.0), slot: SlotId(local.0) }
             }
+            hir::InstKind::FuncAddr { dst, func } => {
+                InstKind::FuncAddr { dst: RegId(dst.0), func: *func }
+            }
             hir::InstKind::LoadPtr { dst, addr, ty, signed, .. } => {
                 InstKind::LoadPtr { dst: RegId(dst.0), addr: value(addr), ty: *ty, signed: *signed }
             }

@@ -7,7 +7,8 @@
 //!   parameter (only storage-bearing objects receive an `ObjId`).
 //! - `StmtKind::Continue(LoopId)` cannot target a `switch`; `BreakTarget` can
 //!   target only a loop or switch.
-//! - `ScalarTy` and `ScalarCType` exclude `void`, arrays, and functions;
+//! - `ScalarTy` and `ScalarCType` exclude `void`, arrays, and functions
+//!   (a function is reached only through a pointer: `FuncAddr`);
 //!   `ObjectTy` excludes `void`, functions, and incomplete arrays.
 //! - `CheckedFuncTy` parameters are scalars and its return type is `void`
 //!   (`None`) or a scalar (`Some`).
@@ -1063,6 +1064,10 @@ impl ValExpr {
         Self { kind: ValExprKind::ArrayDecay(place), ty: ScalarTy::Ptr, span }
     }
 
+    pub(crate) fn func_addr(func: FuncId, span: Span) -> Self {
+        Self { kind: ValExprKind::FuncAddr(func), ty: ScalarTy::Ptr, span }
+    }
+
     pub(crate) fn convert(expr: ValExpr, to: ScalarTy, span: Span) -> Self {
         Self { kind: ValExprKind::Convert(Box::new(expr)), ty: to, span }
     }
@@ -1306,6 +1311,8 @@ pub enum ValExprKind {
     Load(Place),
     AddrOf(Place),
     ArrayDecay(Place),
+    // a function designator converted to a pointer to the function (6.3.2.1p4)
+    FuncAddr(FuncId),
     Convert(Box<ValExpr>),
     IntUn {
         op: IntUnOp,

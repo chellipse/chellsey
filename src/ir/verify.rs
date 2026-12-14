@@ -299,6 +299,12 @@ fn verify_inst_contract(
             Ok(None)
         }
         InstKind::SlotAddr { dst, .. } => Ok(Some((*dst, ValShape::IntPtr(Type::Ptr.size())))),
+        InstKind::FuncAddr { dst, func } => {
+            if decls.get(*func).is_none() {
+                return Err(format!("address of nonexistent declaration {func}"));
+            }
+            Ok(Some((*dst, ValShape::IntPtr(Type::Ptr.size()))))
+        }
         InstKind::LoadPtr { dst, ty, .. } => {
             if matches!(ty, Type::Void | Type::Agg { .. }) {
                 return Err(format!("invalid scalar memory access type {ty}"));
@@ -362,7 +368,7 @@ fn verify_inst_operands(
             Some(t) => check_float_value(val, t, def_shape, "float conversion operand"),
             None => check_int_ptr_value(val, def_shape, "integer conversion operand"),
         },
-        InstKind::Load { .. } | InstKind::SlotAddr { .. } => Ok(()),
+        InstKind::Load { .. } | InstKind::SlotAddr { .. } | InstKind::FuncAddr { .. } => Ok(()),
         InstKind::Store { val, ty, .. } => check_store_value(val, *ty, def_shape, "store value"),
         InstKind::LoadPtr { addr, .. } => {
             check_int_ptr_value(addr, def_shape, "pointer load address")
@@ -680,7 +686,7 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::LoadPtr { addr: val, .. } => vec![val],
         InstKind::StorePtr { addr, val, .. } => vec![addr, val],
         InstKind::Copy { dst, src, .. } => vec![dst, src],
-        InstKind::Load { .. } | InstKind::SlotAddr { .. } => vec![],
+        InstKind::Load { .. } | InstKind::SlotAddr { .. } | InstKind::FuncAddr { .. } => vec![],
         InstKind::Call { args, .. } => args.iter().collect(),
     }
 }
@@ -697,6 +703,7 @@ fn inst_slot(kind: &InstKind) -> Option<SlotId> {
         | InstKind::FCmp { .. }
         | InstKind::FNeg { .. }
         | InstKind::Convert { .. }
+        | InstKind::FuncAddr { .. }
         | InstKind::LoadPtr { .. }
         | InstKind::StorePtr { .. }
         | InstKind::Copy { .. }

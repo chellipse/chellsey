@@ -79,10 +79,5 @@ int main(void) { for (typedef int U;;) { return 3; } U x = 1; return x; }
 typedef int T;
 int main(void) { T T = (T)5; return T; }
 // ---
-// tbd: function pointers are not yet supported (TBD)
-typedef int F(int);
-int f(F h) { return h(2); }
-int main(void) { return 0; }
-// ---
 // tbd: variable-length arrays are TBD
 int main(void) { int n = 2; typedef int V[n]; return 0; }

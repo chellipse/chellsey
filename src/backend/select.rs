@@ -721,6 +721,12 @@ impl<'a> FuncSel<'a> {
                 self.store_spill(*dst, Reg::Rax, code);
                 Ok(())
             }
+            InstKind::FuncAddr { dst, func } => {
+                let sym = self.decls[*func].name.clone();
+                code.push(MInst::LoadFuncAddr { dst: Reg::Rax, sym });
+                self.store_spill(*dst, Reg::Rax, code);
+                Ok(())
+            }
             InstKind::LoadPtr { dst, addr, ty, signed } => {
                 let mode = mem_load_mode(*ty, *signed)
                     .ok_or_else(|| diag(&inst.span, "unsupported scalar load type (TBD)"))?;

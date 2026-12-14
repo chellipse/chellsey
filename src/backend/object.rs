@@ -73,6 +73,9 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
                     encoding: RelocationEncoding::Generic,
                     size: 32,
                 },
+                RelocKind::GotPcRelX => {
+                    RelocationFlags::Elf { r_type: object::elf::R_X86_64_REX_GOTPCRELX }
+                }
             };
             obj.add_relocation(
                 text,

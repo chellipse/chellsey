@@ -1093,6 +1093,11 @@ impl FnGen {
                 let p = self.place(items, place, span);
                 self.place_addr(items, &p, span)
             }
+            ValExprKind::FuncAddr(func) => {
+                let dst = self.new_temp();
+                self.emit(items, InstKind::FuncAddr { dst, func: *func }, span);
+                Value::Temp(dst)
+            }
             ValExprKind::Convert(expr) => {
                 let v = self.val(items, expr);
                 self.convert(items, v, expr.ty(), ty, span)
