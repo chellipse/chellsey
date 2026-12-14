@@ -435,6 +435,8 @@ pub enum MInst {
     RepMovsb,
     // `lea dst, addr` for any memory operand
     Lea { dst: Reg, addr: Mem },
+    // `call target`: through a function pointer held in a register
+    CallIndirect { target: Reg },
 }
 
 /// Selected machine code for one function — the artifact shared by assembly
@@ -849,6 +851,12 @@ impl InstSink for Encoder {
                 self.out.extend_from_slice(&[0x0F, 0x5A]);
                 self.modrm(0b11, dst.code(), src.code());
             }
+            MInst::CallIndirect { target } => {
+                // `FF /2`: call r/m64 (64-bit operand size by default)
+                self.rex(false, 0, target.code(), false);
+                self.b(0xFF);
+                self.modrm(0b11, 2, target.code());
+            }
         }
     }
 
@@ -1057,6 +1065,9 @@ impl InstSink for AsmRenderer {
                 };
                 let _ = write!(self.out, "{op} {dst}, {src}");
             }
+            MInst::CallIndirect { target } => {
+                let _ = write!(self.out, "call {}", target.name64());
+            }
         }
         self.out.push('\n');
     }
@@ -1149,6 +1160,7 @@ mod tests {
             MInst::Label(LabelId(1)),
             MInst::Call { callee: "helper".into() },
             MInst::LoadFuncAddr { dst: Reg::Rdx, sym: "helper".into() },
+            MInst::CallIndirect { target: Reg::R9 },
             MInst::Leave,
             MInst::Ret,
         ];
@@ -1162,6 +1174,7 @@ mod tests {
         assert!(asm.contains("mov qword ptr [rsp+8], rax\n"));
         assert!(asm.contains("call helper\n"));
         assert!(asm.contains("mov rdx, qword ptr [rip + helper@GOTPCREL]\n"));
+        assert!(asm.contains("call r9\n"));
         assert!(asm.contains("jne bb1\n"));
 
         let encoded = encode_program(&prog);
@@ -1385,6 +1398,7 @@ mod tests {
         insts.push(MInst::Lea { dst: Reg::Rdi, addr: Mem::Outgoing(OutgoingOffset::new(8)) });
         for &dst in &all_regs {
             insts.push(MInst::LoadFuncAddr { dst, sym: "ext_fn".into() });
+            insts.push(MInst::CallIndirect { target: dst });
         }
         insts.push(MInst::Leave);
         insts.push(MInst::Ret);

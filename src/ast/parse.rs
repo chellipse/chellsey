@@ -1758,7 +1758,7 @@ impl Parser {
         Ok(Expr { kind, span: self.spanned(lo) })
     }
 
-    /// `parse_postfix` — a chain of postfix operators on a primary: a direct
+    /// `parse_postfix` — a chain of postfix operators on a primary: a
     /// function call `f(args)`, a subscript, or a postfix `++`/`--` (yielding
     /// the old value). `e1[e2]` is identical to `(*((e1)+(e2)))` (6.5.2.1p2)
     /// and is built as exactly that pair of nodes.
@@ -1770,14 +1770,10 @@ impl Parser {
         loop {
             let kind = match self.peek().ok().map(|t| t.kind.clone()) {
                 Some(TokenKind::Punct(Punct::LParen)) => {
-                    // The callee is a bare name in this subset — calling
-                    // through an arbitrary expression (a function pointer) is
-                    // a later item.
-                    let ExprKind::Ident { name } = expr.kind else {
-                        return Err(self.error("only named functions can be called (TBD)"));
-                    };
+                    // `f()()` nests a call inside its callee
+                    self.deepen("expression", 1)?;
                     let args = self.parse_args()?;
-                    ExprKind::Call { callee: name, args }
+                    ExprKind::Call { callee: Box::new(expr), args }
                 }
                 Some(TokenKind::Punct(Punct::LBracket)) => {
                     self.deepen("expression", 2)?;

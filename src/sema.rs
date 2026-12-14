@@ -10,9 +10,9 @@ use crate::ast::{
     RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
 };
 use crate::checked::{
-    self, AggExpr, BreakTarget, CallArg, CheckedFuncTy, ForInit, InitValue, IntUnOp, LabelKind,
-    LocalDecl, LogicOp, ObjectTy, ParamTy, Place, Program, ProgramInfo, PtrStepDir, ScalarCType,
-    ScalarTy, UpdateYield, ValExpr, ValueTy, VoidExpr,
+    self, AggExpr, BreakTarget, CallArg, Callee, CheckedFuncTy, ForInit, InitValue, IntUnOp,
+    LabelKind, LocalDecl, LogicOp, ObjectTy, ParamTy, Place, Program, ProgramInfo, PtrStepDir,
+    ScalarCType, ScalarTy, UpdateYield, ValExpr, ValExprKind, ValueTy, VoidExpr,
 };
 use crate::diagnostic::{Error, Span};
 use crate::types::{
@@ -2775,7 +2775,7 @@ impl Sema {
                 let val = ValExpr::addr_of(target.place, span);
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, pointee, false)))
             }
-            ExprKind::Call { callee, args } => self.check_call(&callee, args, span),
+            ExprKind::Call { callee, args } => self.check_call(*callee, args, span),
             ExprKind::Cond { cond, then, els } => self.check_cond(*cond, *then, *els, span),
             ExprKind::Comma { lhs, rhs } => {
                 // `lhs` is evaluated and discarded; the result is `rhs` (6.5.17)
@@ -2970,32 +2970,79 @@ impl Sema {
         )))
     }
 
-    fn check_call(&mut self, name: &str, args: Vec<Expr>, span: Span) -> Result<CheckedOptVal> {
-        let (func_id, param_tys, varargs, ret) = match self.scopes.lookup(name) {
-            Some(ScopeEntry::Func { ty, .. }) if !ty.prototyped && !args.is_empty() => {
-                return Err(span.into_error(anyhow!(
-                    "passing arguments to `{name}`, declared without a prototype, is not yet supported (TBD)"
-                )));
-            }
-            Some(ScopeEntry::Func { id, ty }) => {
-                (*id, ty.params.clone(), ty.varargs, ty.ret.clone())
-            }
-            Some(ScopeEntry::Obj(_) | ScopeEntry::ProtoParam(_) | ScopeEntry::Typedef(_)) => {
-                return Err(span.into_error(anyhow!("called object `{name}` is not a function")));
-            }
-            None => {
-                return Err(span.into_error(anyhow!("call to undeclared function `{name}`")));
-            }
+    // A call names its function directly when the callee is a function's
+    // identifier, or when the callee value is (after `&`/`*`/parentheses)
+    // just that function's address; anything else calls through the
+    // pointer value, its pointed-to type checking the call (6.5.2.2p1–p2).
+    fn check_call(&mut self, callee: Expr, args: Vec<Expr>, span: Span) -> Result<CheckedOptVal> {
+        let name = match &callee.kind {
+            ExprKind::Ident { name } => Some(name.clone()),
+            _ => None,
         };
-        if args.len() < param_tys.len() || (!varargs && args.len() > param_tys.len()) {
+        if let Some(name) = &name {
+            match self.scopes.lookup(name) {
+                Some(ScopeEntry::Func { ty, .. }) if !ty.prototyped && !args.is_empty() => {
+                    return Err(span.into_error(anyhow!(
+                        "passing arguments to `{name}`, declared without a prototype, is not yet supported (TBD)"
+                    )));
+                }
+                Some(ScopeEntry::Func { id, ty }) => {
+                    let (id, sig) = (*id, ty.func_ty());
+                    let what = format!("`{name}`");
+                    return self.finish_call(Callee::Direct(id), &sig, &what, args, span);
+                }
+                None => {
+                    return Err(span.into_error(anyhow!("call to undeclared function `{name}`")));
+                }
+                Some(ScopeEntry::Typedef(_)) => {
+                    return Err(
+                        span.into_error(anyhow!("called object `{name}` is not a function"))
+                    );
+                }
+                Some(ScopeEntry::Obj(_) | ScopeEntry::ProtoParam(_)) => {}
+            }
+        }
+        let ptr = self.check_val(callee)?;
+        let sig = match ptr.val_ty() {
+            ValTy::Ptr(pointee) if !ptr.is_nullptr() => match pointee.unqual_top() {
+                CType::Func(sig) => Some((**sig).clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(sig) = sig else {
+            let what = name.map_or(String::new(), |n| format!(" `{n}`"));
             return Err(span.into_error(anyhow!(
-                "`{name}` takes {} argument(s), but {} given",
-                param_tys.len(),
+                "called object{what} is not a function or function pointer (have `{}`)",
+                ptr.to_ctype()
+            )));
+        };
+        let target = match ptr.val.kind() {
+            ValExprKind::FuncAddr(id) => Callee::Direct(*id),
+            _ => Callee::indirect(ptr.val, erase_sig(&sig)),
+        };
+        let what = name.map_or("the called function".into(), |n| format!("`{n}`"));
+        self.finish_call(target, &sig, &what, args, span)
+    }
+
+    fn finish_call(
+        &mut self,
+        target: Callee,
+        sig: &FuncTy,
+        what: &str,
+        args: Vec<Expr>,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        let params = &sig.params;
+        if args.len() < params.len() || (!sig.varargs && args.len() > params.len()) {
+            return Err(span.into_error(anyhow!(
+                "{what} takes {} argument(s), but {} given",
+                params.len(),
                 args.len()
             )));
         }
         let mut checked_args = Vec::with_capacity(args.len());
-        for (arg, pty) in args.into_iter().zip(&param_tys) {
+        for (arg, pty) in args.into_iter().zip(params) {
             // each argument converts to its parameter's type as if by assignment (6.5.2.2p4)
             if pty.record().is_some() {
                 checked_args.push(CallArg::Agg(self.check_agg(arg, pty)?));
@@ -3004,20 +3051,22 @@ impl Sema {
             let v = self.check_val(arg)?;
             checked_args.push(CallArg::Val(convert_assign(pty, v)?.val));
         }
-        match ret {
-            None => Ok(CheckedOptVal::Void(CheckedVoid {
-                expr: VoidExpr::call(func_id, checked_args, span),
+        match sig.ret.unqual_top() {
+            CType::Void => Ok(CheckedOptVal::Void(CheckedVoid {
+                expr: VoidExpr::call(target, checked_args, span),
                 const_void: ConstVoid::NotIce,
             })),
-            Some(ret) if ret.record().is_some() => {
+            _ if sig.ret.record().is_some() => {
+                let ret = sig.ret.without_top_quals();
                 let layout = ret.layout().expect("by-value records are complete");
                 Ok(CheckedOptVal::Agg(CheckedAgg {
-                    expr: AggExpr::call(func_id, checked_args, layout, span),
+                    expr: AggExpr::call(target, checked_args, layout, span),
                     ty: ret,
                 }))
             }
-            Some(ret) => {
-                let val = ValExpr::call(func_id, checked_args, scalar_ty_of(&ret), span);
+            _ => {
+                let ret = sig.ret.without_top_quals();
+                let val = ValExpr::call(target, checked_args, scalar_ty_of(&ret), span);
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                     val,
                     ret,
@@ -3716,7 +3765,7 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
             expr_mentions(cond, name) || expr_mentions(then, name) || expr_mentions(els, name)
         }
         ExprKind::Call { callee, args } => {
-            callee == name || args.iter().any(|a| expr_mentions(a, name))
+            expr_mentions(callee, name) || args.iter().any(|a| expr_mentions(a, name))
         }
         ExprKind::Cast { ty, expr } => type_mentions(ty, name) || expr_mentions(expr, name),
         ExprKind::SizeofType { ty } | ExprKind::Alignof { ty } => type_mentions(ty, name),
@@ -4229,14 +4278,23 @@ fn erase_scalar(ty: &CType) -> ScalarCType {
     }
 }
 
-fn erase_func_ty(ty: &QFuncTy) -> CheckedFuncTy {
+// The erased signature of a call through a pointer, as `erase_func_ty` is
+// of a function entity's.
+fn erase_sig(sig: &FuncTy) -> CheckedFuncTy {
     let erase = |ty: &CType| match record_value_layout(ty) {
         Some(layout) => ValueTy::Record { ty: ty.without_top_quals(), layout },
         None => ValueTy::Scalar(erase_scalar(ty)),
     };
-    let ret = ty.ret.as_ref().map(erase);
-    let params = ty.params.iter().map(erase).collect();
-    CheckedFuncTy::new(ret, params, ty.varargs)
+    let ret = match sig.ret.unqual_top() {
+        CType::Void => None,
+        _ => Some(erase(&sig.ret)),
+    };
+    let params = sig.params.iter().map(erase).collect();
+    CheckedFuncTy::new(ret, params, sig.varargs)
+}
+
+fn erase_func_ty(ty: &QFuncTy) -> CheckedFuncTy {
+    erase_sig(&ty.func_ty())
 }
 
 // The layout of a structure or union passed or returned by value. One
@@ -4474,7 +4532,7 @@ mod tests {
         let ValExprKind::Call { callee, .. } = call.kind() else {
             panic!("expected call");
         };
-        assert_eq!(*callee, f_id);
+        assert!(matches!(callee, Callee::Direct(id) if *id == f_id));
     }
 
     #[test]
@@ -5000,7 +5058,9 @@ mod tests {
         let LocalKind::Scalar { init: Some(p_init), .. } = p_decl[0].kind() else {
             panic!("expected p init");
         };
-        assert!(matches!(p_init.kind(), ValExprKind::Call { callee, .. } if *callee == g_id));
+        assert!(
+            matches!(p_init.kind(), ValExprKind::Call { callee: Callee::Direct(id), .. } if *id == g_id)
+        );
 
         let main_body = program.funcs()[1].body();
         let checked::StmtKind::Decls(q_decl) = main_body[0].kind() else {
@@ -5009,7 +5069,9 @@ mod tests {
         let LocalKind::Scalar { init: Some(q_init), .. } = q_decl[0].kind() else {
             panic!("expected q init");
         };
-        assert!(matches!(q_init.kind(), ValExprKind::Call { callee, .. } if *callee == g_id));
+        assert!(
+            matches!(q_init.kind(), ValExprKind::Call { callee: Callee::Direct(id), .. } if *id == g_id)
+        );
 
         // Out-of-scope block declaration is not visible after its block closes.
         let err = analyze("int main(void) { { int h(void); } return h(); }").unwrap_err();

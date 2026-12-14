@@ -300,11 +300,12 @@ impl FnGen {
             // an aggregate result's storage belongs to the call (the ABI
             // decides where it lives); its `dst` is that storage's address
             AggExprKind::Call { callee, args } => {
+                let callee = self.callee(items, callee);
                 let arg_vals = self.eval_args(items, args);
                 let dst = self.new_temp();
                 self.emit(
                     items,
-                    InstKind::Call { dst: Some(dst), callee: *callee, args: arg_vals },
+                    InstKind::Call { dst: Some(dst), callee, args: arg_vals },
                     span,
                 );
                 Value::Temp(dst)
@@ -1007,10 +1008,11 @@ impl FnGen {
             }
             VoidExprKind::Cast(inner) => self.void_expr(items, inner),
             VoidExprKind::Call { callee, args } => {
+                let callee = self.callee(items, callee);
                 let arg_vals = self.eval_args(items, args);
                 self.emit(
                     items,
-                    InstKind::Call { dst: None, callee: *callee, args: arg_vals },
+                    InstKind::Call { dst: None, callee, args: arg_vals },
                     span,
                 );
             }
@@ -1030,6 +1032,17 @@ impl FnGen {
                     kind: RegionKind::If { cond: c, then: then_items, els: els_items },
                     span: span.clone(),
                 }));
+            }
+        }
+    }
+
+    // The callee and the arguments are unsequenced (N3220 6.5.2.2p10); the
+    // pointer is evaluated first, keeping generated code stable.
+    fn callee(&mut self, items: &mut Vec<Item>, callee: &checked::Callee) -> Callee {
+        match callee {
+            checked::Callee::Direct(id) => Callee::Direct(*id),
+            checked::Callee::Indirect { ptr, ty } => {
+                Callee::Indirect { ptr: self.val(items, ptr), sig: lower_sig(ty) }
             }
         }
     }
@@ -1223,11 +1236,12 @@ impl FnGen {
                 self.lower_cond(items, cond, then, els, ty, span)
             }
             ValExprKind::Call { callee, args } => {
+                let callee = self.callee(items, callee);
                 let arg_vals = self.eval_args(items, args);
                 let dst = self.new_temp();
                 self.emit(
                     items,
-                    InstKind::Call { dst: Some(dst), callee: *callee, args: arg_vals },
+                    InstKind::Call { dst: Some(dst), callee, args: arg_vals },
                     span,
                 );
                 Value::Temp(dst)

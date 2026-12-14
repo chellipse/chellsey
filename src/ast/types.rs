@@ -1065,8 +1065,8 @@ pub enum ExprKind {
     Comma { lhs: Box<Expr>, rhs: Box<Expr> },
     // `cond ? then : els` (6.5.15)
     Cond { cond: Box<Expr>, then: Box<Expr>, els: Box<Expr> },
-    // `callee(args)` — a direct call to a named function (6.5.2.2)
-    Call { callee: String, args: Vec<Expr> },
+    // `callee(args)` (6.5.2.2): a function designator or a pointer to one
+    Call { callee: Box<Expr>, args: Vec<Expr> },
     // `(ty) expr` (6.5.4)
     Cast { ty: ParsedType, expr: Box<Expr> },
     // `&expr` (6.5.3.2)

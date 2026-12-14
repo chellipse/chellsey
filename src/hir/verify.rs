@@ -316,14 +316,22 @@ impl Checker<'_> {
             }
             // a call defines a result exactly when its declaration returns one
             InstKind::Call { dst, callee, args } => {
-                let Some(callee_decl) = self.decls.get(*callee) else {
-                    return Err(format!("call to nonexistent declaration {callee}"));
+                let (name, sig) = match callee {
+                    Callee::Direct(id) => {
+                        let Some(decl) = self.decls.get(*id) else {
+                            return Err(format!("call to nonexistent declaration {id}"));
+                        };
+                        (format!("@{}", decl.name), &decl.sig)
+                    }
+                    Callee::Indirect { ptr, sig } => {
+                        self.check_value_shape(ptr, Type::Ptr, "indirect callee")?;
+                        (format!("[{ptr}]"), sig)
+                    }
                 };
-                let params = &callee_decl.sig.params;
+                let params = &sig.params;
                 if args.len() != params.len() {
                     return Err(format!(
-                        "call to @{} expects {} argument(s), got {}",
-                        callee_decl.name,
+                        "call to {name} expects {} argument(s), got {}",
                         params.len(),
                         args.len()
                     ));
@@ -332,10 +340,10 @@ impl Checker<'_> {
                     self.check_value_param(
                         arg,
                         *param,
-                        &format!("argument {i} of call to @{}", callee_decl.name),
+                        &format!("argument {i} of call to {name}"),
                     )?;
                 }
-                match (dst, callee_decl.sig.ret) {
+                match (dst, sig.ret) {
                     (None, None) => Ok(()),
                     // an aggregate result is the address of its storage
                     (Some(dst), Some(ret)) if ret.ty().is_agg() => {
@@ -466,7 +474,10 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         InstKind::LoadLocal { .. } | InstKind::AddrLocal { .. } | InstKind::FuncAddr { .. } => {
             vec![]
         }
-        InstKind::Call { args, .. } => args.iter().collect(),
+        InstKind::Call { callee, args, .. } => match callee {
+            Callee::Direct(_) => args.iter().collect(),
+            Callee::Indirect { ptr, .. } => std::iter::once(ptr).chain(args).collect(),
+        },
     }
 }
 
@@ -718,7 +729,7 @@ mod tests {
         };
         let call = InstKind::Call {
             dst: Some(TempId(2)),
-            callee: ext,
+            callee: Callee::Direct(ext),
             args: vec![Value::Temp(TempId(1)), Value::Temp(TempId(0))],
         };
         let body = block(
@@ -750,7 +761,7 @@ mod tests {
         prog.funcs[0].body = block(
             0,
             vec![Item::Inst(Inst {
-                kind: InstKind::Call { dst: None, callee: missing, args: vec![] },
+                kind: InstKind::Call { dst: None, callee: Callee::Direct(missing), args: vec![] },
                 span: span(),
             })],
         );
@@ -785,7 +796,7 @@ mod tests {
                     vec![Item::Inst(Inst {
                         kind: InstKind::Call {
                             dst: Some(TempId(0)),
-                            callee: ext,
+                            callee: Callee::Direct(ext),
                             args: vec![Value::Const(1)],
                         },
                         span: span(),
@@ -807,7 +818,7 @@ mod tests {
                     vec![Item::Inst(Inst {
                         kind: InstKind::Call {
                             dst: None,
-                            callee: ext,
+                            callee: Callee::Direct(ext),
                             args: vec![Value::Const(1), Value::Const(2)],
                         },
                         span: span(),
@@ -840,7 +851,7 @@ mod tests {
                         Item::Inst(Inst {
                             kind: InstKind::Call {
                                 dst: Some(TempId(1)),
-                                callee: ext,
+                                callee: Callee::Direct(ext),
                                 args: vec![Value::Temp(TempId(0)), Value::Const(2)],
                             },
                             span: span(),
@@ -863,7 +874,7 @@ mod tests {
                     vec![Item::Inst(Inst {
                         kind: InstKind::Call {
                             dst: Some(TempId(0)),
-                            callee: ext,
+                            callee: Callee::Direct(ext),
                             args: vec![Value::FConst(1.5), Value::Const(2)],
                         },
                         span: span(),
@@ -919,7 +930,7 @@ mod tests {
     }
 
     fn call_item(dst: Option<u32>, callee: FuncId, args: Vec<Value>) -> Item {
-        inst(InstKind::Call { dst: dst.map(TempId), callee, args })
+        inst(InstKind::Call { dst: dst.map(TempId), callee: Callee::Direct(callee), args })
     }
 
     fn custom(

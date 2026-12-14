@@ -157,14 +157,33 @@ pub enum InstKind {
         src: Value,
         size: usize,
     },
-    // `%dst = call <ret> @callee(<param> arg, ...)` — a direct call; the
-    // callee's name and signature live in `Program.decls[callee]`. A `void`
-    // call defines no register.
+    // `%dst = call <ret> @callee(<param> arg, ...)` — a direct call, whose
+    // callee's name and signature live in `Program.decls[callee]`, or
+    // `call <ret> [ptr](...)` through a pointer carrying its own signature.
+    // A `void` call defines no register.
     Call {
         dst: Option<RegId>,
-        callee: FuncId,
+        callee: Callee,
         args: Vec<Value>,
     },
+}
+
+/// What a `Call` invokes: a declared function, or the function a pointer
+/// value addresses, called with the signature it carries.
+#[derive(Debug)]
+pub enum Callee {
+    Direct(FuncId),
+    Indirect { ptr: Value, sig: Signature },
+}
+
+impl Callee {
+    /// The signature this call passes arguments by, if its declaration exists.
+    pub fn sig<'a>(&'a self, decls: &'a IdTable<FuncId, FuncDecl>) -> Option<&'a Signature> {
+        match self {
+            Callee::Direct(id) => decls.get(*id).map(|d| &d.sig),
+            Callee::Indirect { sig, .. } => Some(sig),
+        }
+    }
 }
 
 /// A basic block's exit. Defined as an enum so `Br`/`CondBr`/`Switch` slot in
@@ -352,19 +371,22 @@ fn fmt_inst(
             if let Some(dst) = dst {
                 write!(f, "{dst} = ")?;
             }
-            match decls.get(*callee) {
-                Some(decl) => {
+            match callee.sig(decls) {
+                Some(sig) => {
                     write!(f, "call ")?;
-                    match decl.sig.ret {
+                    match sig.ret {
                         Some(ret) => write!(f, "{ret}")?,
                         None => f.write_str("void")?,
                     }
-                    write!(f, " @{}(", decl.name)?;
+                    match callee {
+                        Callee::Direct(id) => write!(f, " @{}(", decls[*id].name)?,
+                        Callee::Indirect { ptr, .. } => write!(f, " [{ptr}](")?,
+                    }
                     for (i, a) in args.iter().enumerate() {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
-                        if let Some(param) = decl.sig.params.get(i) {
+                        if let Some(param) = sig.params.get(i) {
                             write!(f, "{param} {a}")?;
                         } else {
                             write!(f, "{a}")?;
@@ -373,6 +395,9 @@ fn fmt_inst(
                     write!(f, ")")
                 }
                 None => {
+                    let Callee::Direct(callee) = callee else {
+                        unreachable!("an indirect callee carries its signature")
+                    };
                     write!(f, "call {callee}(")?;
                     for (i, a) in args.iter().enumerate() {
                         if i > 0 {

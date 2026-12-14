@@ -1271,7 +1271,7 @@ impl ValExpr {
         }
     }
 
-    pub(crate) fn call(callee: FuncId, args: Vec<CallArg>, ret: ScalarTy, span: Span) -> Self {
+    pub(crate) fn call(callee: Callee, args: Vec<CallArg>, ret: ScalarTy, span: Span) -> Self {
         Self { kind: ValExprKind::Call { callee, args }, ty: ret, span }
     }
 
@@ -1365,9 +1365,29 @@ pub enum ValExprKind {
         els: Box<ValExpr>,
     },
     Call {
-        callee: FuncId,
+        callee: Callee,
         args: Vec<CallArg>,
     },
+}
+
+/// What a call invokes (N3220 6.5.2.2): a function entity by name, or a
+/// pointer value whose pointed-to function type, erased like a function
+/// entity's, governs the arguments and result.
+#[derive(Debug)]
+pub enum Callee {
+    Direct(FuncId),
+    Indirect { ptr: Box<ValExpr>, ty: CheckedFuncTy },
+}
+
+impl Callee {
+    pub(crate) fn indirect(ptr: ValExpr, ty: CheckedFuncTy) -> Self {
+        assert_eq!(
+            ptr.ty(),
+            ScalarTy::Ptr,
+            "an indirect callee must be a pointer"
+        );
+        Self::Indirect { ptr: Box::new(ptr), ty }
+    }
 }
 
 /// One converted call argument: a scalar value, or a structure or union
@@ -1430,7 +1450,7 @@ impl AggExpr {
 
     // a call returning a structure or union: its value lands in storage
     // the call provides
-    pub(crate) fn call(callee: FuncId, args: Vec<CallArg>, layout: Layout, span: Span) -> Self {
+    pub(crate) fn call(callee: Callee, args: Vec<CallArg>, layout: Layout, span: Span) -> Self {
         Self { kind: AggExprKind::Call { callee, args }, layout, span }
     }
 
@@ -1449,7 +1469,7 @@ pub enum AggExprKind {
     Assign { lhs: Place, rhs: Box<AggExpr> },
     Comma { lhs: Box<VoidExpr>, rhs: Box<AggExpr> },
     Cond { cond: Box<ValExpr>, then: Box<AggExpr>, els: Box<AggExpr> },
-    Call { callee: FuncId, args: Vec<CallArg> },
+    Call { callee: Callee, args: Vec<CallArg> },
 }
 
 /// A checked expression evaluated strictly for side effects, yielding no value
@@ -1473,7 +1493,7 @@ impl VoidExpr {
         Self { kind: VoidExprKind::Cast(Box::new(inner)), span }
     }
 
-    pub(crate) fn call(callee: FuncId, args: Vec<CallArg>, span: Span) -> Self {
+    pub(crate) fn call(callee: Callee, args: Vec<CallArg>, span: Span) -> Self {
         Self { kind: VoidExprKind::Call { callee, args }, span }
     }
 
@@ -1501,7 +1521,7 @@ pub enum VoidExprKind {
     Discard(ValExpr),
     DiscardAgg(AggExpr),
     Cast(Box<VoidExpr>),
-    Call { callee: FuncId, args: Vec<CallArg> },
+    Call { callee: Callee, args: Vec<CallArg> },
     Comma { lhs: Box<VoidExpr>, rhs: Box<VoidExpr> },
     Cond { cond: ValExpr, then: Box<VoidExpr>, els: Box<VoidExpr> },
 }

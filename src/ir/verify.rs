@@ -324,18 +324,21 @@ fn verify_inst_contract(
             Ok(None)
         }
         InstKind::Call { dst, callee, args } => {
-            let Some(callee_decl) = decls.get(*callee) else {
-                return Err(format!("call to nonexistent declaration {callee}"));
+            let Some(sig) = callee.sig(decls) else {
+                let Callee::Direct(id) = callee else {
+                    unreachable!("an indirect callee carries its signature")
+                };
+                return Err(format!("call to nonexistent declaration {id}"));
             };
-            if args.len() != callee_decl.sig.params.len() {
+            if args.len() != sig.params.len() {
                 return Err(format!(
-                    "call to @{} expects {} argument(s), got {}",
-                    callee_decl.name,
-                    callee_decl.sig.params.len(),
+                    "call to {} expects {} argument(s), got {}",
+                    callee_name(decls, callee),
+                    sig.params.len(),
                     args.len()
                 ));
             }
-            match (dst, callee_decl.sig.ret) {
+            match (dst, sig.ret) {
                 (None, None) => Ok(None),
                 (Some(dst), Some(ret)) if ret.ty().is_agg() => {
                     Ok(Some((*dst, ValShape::of_type(Type::Ptr)?)))
@@ -382,17 +385,28 @@ fn verify_inst_operands(
             check_int_ptr_value(src, def_shape, "copy source")
         }
         InstKind::Call { callee, args, .. } => {
-            let callee_decl = &decls[*callee];
-            for (arg_idx, (arg, param)) in args.iter().zip(&callee_decl.sig.params).enumerate() {
+            if let Callee::Indirect { ptr, .. } = callee {
+                check_value_param(ptr, AbiParam::ptr(), def_shape, "indirect callee")?;
+            }
+            let sig = callee.sig(decls).expect("checked by verify_inst_contract");
+            let name = callee_name(decls, callee);
+            for (arg_idx, (arg, param)) in args.iter().zip(&sig.params).enumerate() {
                 check_value_param(
                     arg,
                     *param,
                     def_shape,
-                    &format!("argument {arg_idx} of call to @{}", callee_decl.name),
+                    &format!("argument {arg_idx} of call to {name}"),
                 )?;
             }
             Ok(())
         }
+    }
+}
+
+fn callee_name(decls: &IdTable<FuncId, FuncDecl>, callee: &Callee) -> String {
+    match callee {
+        Callee::Direct(id) => format!("@{}", decls[*id].name),
+        Callee::Indirect { ptr, .. } => format!("[{ptr}]"),
     }
 }
 
@@ -687,7 +701,10 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         InstKind::StorePtr { addr, val, .. } => vec![addr, val],
         InstKind::Copy { dst, src, .. } => vec![dst, src],
         InstKind::Load { .. } | InstKind::SlotAddr { .. } | InstKind::FuncAddr { .. } => vec![],
-        InstKind::Call { args, .. } => args.iter().collect(),
+        InstKind::Call { callee, args, .. } => match callee {
+            Callee::Direct(_) => args.iter().collect(),
+            Callee::Indirect { ptr, .. } => std::iter::once(ptr).chain(args).collect(),
+        },
     }
 }
 
@@ -1159,7 +1176,11 @@ mod tests {
                 blocks: vec![Block {
                     id: BlockId(0),
                     insts: vec![Inst {
-                        kind: InstKind::Call { dst: None, callee: missing, args: vec![] },
+                        kind: InstKind::Call {
+                            dst: None,
+                            callee: Callee::Direct(missing),
+                            args: vec![],
+                        },
                         span: span(),
                     }],
                     term: Terminator::Ret(Some(Value::Const(0))),
@@ -1181,7 +1202,7 @@ mod tests {
                     insts: vec![Inst {
                         kind: InstKind::Call {
                             dst: Some(RegId(0)),
-                            callee: ext,
+                            callee: Callee::Direct(ext),
                             args: vec![Value::Const(1)],
                         },
                         span: span(),
@@ -1205,7 +1226,7 @@ mod tests {
                     insts: vec![Inst {
                         kind: InstKind::Call {
                             dst: Some(RegId(0)),
-                            callee: void_ext,
+                            callee: Callee::Direct(void_ext),
                             args: vec![],
                         },
                         span: span(),
@@ -1239,7 +1260,7 @@ mod tests {
                         Inst {
                             kind: InstKind::Call {
                                 dst: Some(RegId(1)),
-                                callee: ext,
+                                callee: Callee::Direct(ext),
                                 args: vec![reg(0), Value::Const(2)],
                             },
                             span: span(),
@@ -1264,7 +1285,7 @@ mod tests {
                     insts: vec![Inst {
                         kind: InstKind::Call {
                             dst: Some(RegId(0)),
-                            callee: ext,
+                            callee: Callee::Direct(ext),
                             args: vec![Value::FConst(2.0), Value::Const(2)],
                         },
                         span: span(),
@@ -1321,7 +1342,7 @@ mod tests {
     }
 
     fn call_inst(dst: Option<u32>, callee: FuncId, args: Vec<Value>) -> Inst {
-        inst(InstKind::Call { dst: dst.map(RegId), callee, args })
+        inst(InstKind::Call { dst: dst.map(RegId), callee: Callee::Direct(callee), args })
     }
 
     fn blk(id: u32, insts: Vec<Inst>, term: Terminator) -> Block {
