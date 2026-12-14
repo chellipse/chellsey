@@ -7,9 +7,6 @@ int main(void) { switch (0) { case 1 / 0: break; } return 0; }
 // error: shift count `32` is out of range for `int`
 int main(void) { switch (0) { case 1 << 32: break; } return 0; }
 // ---
-// error: left shift of negative value `-1`
-int main(void) { switch (0) { case -1 << 1: break; } return 0; }
-// ---
 // error: integer overflow in constant expression of type `int`
 int main(void) { switch (0) { case (-2147483647 - 1) % -1: break; } return 0; }
 // ---

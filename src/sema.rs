@@ -442,9 +442,10 @@ impl ConstVal {
                     return ub(format!("shift count `{b}` is out of range for `{ty}`"));
                 }
                 match op {
-                    IBinOp::Shl if !ty.is_signed() => Self::Known(wrap(a << b)),
-                    IBinOp::Shl if a < 0 => ub(format!("left shift of negative value `{a}`")),
-                    IBinOp::Shl => exact_int((a as i128) << b, ty, span),
+                    // gcc folds a signed left shift whose result overflows
+                    // (or whose operand is negative) by wrapping, even
+                    // under -pedantic-errors, unlike add/mul overflow
+                    IBinOp::Shl => Self::Known(wrap(a << b)),
                     IBinOp::AShr => Self::Known(a >> b),
                     IBinOp::LShr => Self::Known(((a as u64) >> b) as i64),
                     _ => unreachable!(),
