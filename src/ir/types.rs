@@ -170,11 +170,13 @@ pub enum InstKind {
     // `%dst = call <ret> @callee(<param> arg, ...)` — a direct call, whose
     // callee's name and signature live in `Program.decls[callee]`, or
     // `call <ret> [ptr](...)` through a pointer carrying its own signature.
-    // A `void` call defines no register.
+    // A `void` call defines no register. `varargs` types the arguments past
+    // a variadic callee's fixed parameters.
     Call {
         dst: Option<RegId>,
         callee: Callee,
         args: Vec<Value>,
+        varargs: Vec<AbiParam>,
     },
 }
 
@@ -383,7 +385,7 @@ fn fmt_inst(
         }
         InstKind::StorePtr { addr, val, ty } => write!(f, "store {ty} {val}, [{addr}]"),
         InstKind::Copy { dst, src, size } => write!(f, "copy {size}, [{dst}], [{src}]"),
-        InstKind::Call { dst, callee, args } => {
+        InstKind::Call { dst, callee, args, varargs } => {
             if let Some(dst) = dst {
                 write!(f, "{dst} = ")?;
             }
@@ -398,11 +400,13 @@ fn fmt_inst(
                         Callee::Direct(id) => write!(f, " @{}(", decls[*id].name)?,
                         Callee::Indirect { ptr, .. } => write!(f, " [{ptr}](")?,
                     }
+                    let fixed = sig.params.len();
                     for (i, a) in args.iter().enumerate() {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
-                        if let Some(param) = sig.params.get(i) {
+                        let param = sig.params.get(i);
+                        if let Some(param) = param.or_else(|| varargs.get(i - fixed)) {
                             write!(f, "{param} {a}")?;
                         } else {
                             write!(f, "{a}")?;

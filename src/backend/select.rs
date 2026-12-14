@@ -22,7 +22,7 @@ use super::machine::{
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
     self, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit,
-    IBinOp, IPred, IdMap, IdTable, InstKind, RegId, Signature, SlotId, Terminator, Type, Value,
+    IBinOp, IPred, IdTable, InstKind, RegId, Signature, SlotId, Terminator, Type, Value,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -385,35 +385,24 @@ fn select_function<C: CallConv<Reg = Reg>>(
             "internal: function has fewer stack slots than ABI parameters",
         ));
     }
-    let mut call_plans: IdMap<FuncId, TransportPlan<Reg>> = IdMap::new();
-    // indirect calls are planned per distinct signature
-    let mut indirect_plans: Vec<(Signature, TransportPlan<Reg>)> = Vec::new();
-    for block in &func.blocks {
-        for inst in &block.insts {
-            match &inst.kind {
-                InstKind::Call { callee: Callee::Direct(callee), .. }
-                    if !call_plans.contains(*callee) =>
-                {
-                    let callee_decl = decls.get(*callee).ok_or_else(|| {
-                        diag(
-                            &inst.span,
-                            "internal: call references nonexistent declaration",
-                        )
-                    })?;
-                    let call_plan = abi
-                        .classify(&callee_decl.sig)
-                        .map_err(|e| diag(&inst.span, &e.to_string()))?;
-                    call_plans.insert(*callee, call_plan);
-                }
-                InstKind::Call { callee: Callee::Indirect { sig, .. }, .. }
-                    if !indirect_plans.iter().any(|(s, _)| s == sig) =>
-                {
-                    let call_plan = abi
-                        .classify(sig)
-                        .map_err(|e| diag(&inst.span, &e.to_string()))?;
-                    indirect_plans.push((sig.clone(), call_plan));
-                }
-                _ => {}
+    // One plan per distinct call-site signature, direct or indirect: a
+    // variadic callee's plan depends on what each call passes past its
+    // fixed parameters.
+    let mut call_plans: HashMap<Signature, TransportPlan<Reg>> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        if let InstKind::Call { callee, varargs, .. } = &inst.kind {
+            let sig = callee.sig(decls).ok_or_else(|| {
+                diag(
+                    &inst.span,
+                    "internal: call references nonexistent declaration",
+                )
+            })?;
+            let sig = sig.at_call(varargs);
+            if !call_plans.contains_key(&sig) {
+                let call_plan = abi
+                    .classify(&sig)
+                    .map_err(|e| diag(&inst.span, &e.to_string()))?;
+                call_plans.insert(sig, call_plan);
             }
         }
     }
@@ -426,21 +415,9 @@ fn select_function<C: CallConv<Reg = Reg>>(
             agg_calls.push((*dst, ret.ty().size()));
         }
     }
-    let all_plans = call_plans
-        .values()
-        .chain(indirect_plans.iter().map(|(_, p)| p));
-    let frame = FrameLayout::compute(func, decls, abi, &plan, all_plans, &agg_calls)?;
+    let frame = FrameLayout::compute(func, decls, abi, &plan, call_plans.values(), &agg_calls)?;
     let next_label = Cell::new(func.blocks.len() as u32);
-    let sel = FuncSel {
-        func,
-        decls,
-        globals,
-        frame,
-        plan,
-        call_plans,
-        indirect_plans,
-        next_label,
-    };
+    let sel = FuncSel { func, decls, globals, frame, plan, call_plans, next_label };
     let insts = sel.select()?;
     Ok(MFunc { name: decl.name.clone(), linkage: decl.linkage, insts })
 }
@@ -451,8 +428,7 @@ struct FuncSel<'a> {
     globals: &'a IdTable<GlobalId, GlobalDecl>,
     frame: FrameLayout,
     plan: TransportPlan<Reg>,
-    call_plans: IdMap<FuncId, TransportPlan<Reg>>,
-    indirect_plans: Vec<(Signature, TransportPlan<Reg>)>,
+    call_plans: HashMap<Signature, TransportPlan<Reg>>,
     // labels for branches inside one instruction's expansion, numbered past
     // the block labels
     next_label: Cell<u32>,
@@ -1150,18 +1126,12 @@ impl<'a> FuncSel<'a> {
                 code.push(MInst::RepMovsb);
                 Ok(())
             }
-            InstKind::Call { dst, callee, args } => {
-                let call_plan = match callee {
-                    Callee::Direct(id) => &self.call_plans[*id],
-                    Callee::Indirect { sig, .. } => {
-                        &self
-                            .indirect_plans
-                            .iter()
-                            .find(|(s, _)| s == sig)
-                            .expect("every indirect signature was planned")
-                            .1
-                    }
-                };
+            InstKind::Call { dst, callee, args, varargs } => {
+                let sig = callee
+                    .sig(self.decls)
+                    .expect("planned above")
+                    .at_call(varargs);
+                let call_plan = &self.call_plans[&sig];
                 if args.len() != call_plan.args().len() {
                     return Err(diag(
                         &inst.span,
@@ -1197,7 +1167,7 @@ impl<'a> FuncSel<'a> {
                 // registers so scratch use cannot clobber any register argument.
                 // `TransportPlan` guarantees all stack slots are disjoint and
                 // all argument registers are distinct.
-                let params = &callee.sig(self.decls).expect("planned above").params;
+                let params = &sig.params;
                 for (i, offset) in call_plan.x87_args() {
                     self.fld(&args[i], Type::F80, code)?;
                     let addr = Mem::Outgoing(self.frame.outgoing_x87(offset));
@@ -1232,17 +1202,23 @@ impl<'a> FuncSel<'a> {
                 if let (RetLoc::AggMemory { ptr, .. }, Some(buf)) = (call_plan.ret(), ret_buf) {
                     code.push(MInst::LeaFrame { dst: ptr, offset: buf });
                 }
+                // psABI §3.2.3: a variadic callee gets an upper bound on the
+                // vector registers used in `%al`. Neither `rax` nor `r11`
+                // carries an argument and nothing above leaves a value in
+                // them, so the target loads last without clobbering one —
+                // into `r11` when `%al` claims `rax`.
+                if sig.variadic {
+                    let used = call_plan.xmm_args().count() as i64;
+                    code.push(MInst::MovImm { dst: Reg::Rax, imm: used });
+                }
                 match callee {
                     Callee::Direct(id) => {
                         code.push(MInst::Call { callee: self.decls[*id].name.clone() });
                     }
-                    // `rax` carries no argument in this (non-variadic)
-                    // convention and nothing above leaves a value in it, so
-                    // the target loads last without clobbering one (a
-                    // variadic call would need `%al`)
                     Callee::Indirect { ptr, .. } => {
-                        self.load_val(ptr, Reg::Rax, code)?;
-                        code.push(MInst::CallIndirect { target: Reg::Rax });
+                        let target = if sig.variadic { Reg::R11 } else { Reg::Rax };
+                        self.load_val(ptr, target, code)?;
+                        code.push(MInst::CallIndirect { target });
                     }
                 }
                 match (*dst, call_plan.ret()) {
@@ -1444,7 +1420,10 @@ fn mentions_f80(kind: &InstKind, decls: &IdTable<FuncId, FuncDecl>) -> bool {
             let (from, to) = kind.float_sides();
             from == Some(Type::F80) || to == Some(Type::F80)
         }
-        InstKind::Call { callee, .. } => callee.sig(decls).is_some_and(sig_mentions_f80),
+        InstKind::Call { callee, varargs, .. } => {
+            callee.sig(decls).is_some_and(sig_mentions_f80)
+                || varargs.iter().any(|p| p.ty() == Type::F80)
+        }
         _ => false,
     }
 }
@@ -1493,22 +1472,31 @@ mod tests {
             sig: Signature {
                 params: vec![AbiParam::signed(NarrowInt::I32); 7],
                 ret: Some(AbiParam::signed(NarrowInt::I32)),
+                variadic: false,
             },
             linkage: Linkage::External,
         });
         let ext7_id = decls.push(FuncDecl {
             name: "ext7".into(),
-            sig: Signature { params: vec![AbiParam::signed(NarrowInt::I32); 7], ret: None },
+            sig: Signature {
+                params: vec![AbiParam::signed(NarrowInt::I32); 7],
+                ret: None,
+                variadic: false,
+            },
             linkage: Linkage::External,
         });
         let ext9_id = decls.push(FuncDecl {
             name: "ext9".into(),
-            sig: Signature { params: vec![AbiParam::signed(NarrowInt::I32); 9], ret: None },
+            sig: Signature {
+                params: vec![AbiParam::signed(NarrowInt::I32); 9],
+                ret: None,
+                variadic: false,
+            },
             linkage: Linkage::External,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
-            sig: Signature { params: vec![], ret: None },
+            sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
         });
         let callee = Function {
@@ -1527,6 +1515,7 @@ mod tests {
                     dst: None,
                     callee: Callee::Direct(ext7_id),
                     args: vec![Value::Const(1); 7],
+                    varargs: vec![],
                 },
                 span: span(),
             },
@@ -1535,6 +1524,7 @@ mod tests {
                     dst: None,
                     callee: Callee::Direct(ext9_id),
                     args: vec![Value::Const(2); 9],
+                    varargs: vec![],
                 },
                 span: span(),
             },
@@ -1576,12 +1566,16 @@ mod tests {
         let mut decls = IdTable::new();
         let ext7_id = decls.push(FuncDecl {
             name: "ext7".into(),
-            sig: Signature { params: vec![AbiParam::signed(NarrowInt::I32); 7], ret: None },
+            sig: Signature {
+                params: vec![AbiParam::signed(NarrowInt::I32); 7],
+                ret: None,
+                variadic: false,
+            },
             linkage: Linkage::External,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
-            sig: Signature { params: vec![], ret: None },
+            sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
         });
         let call = Inst {
@@ -1589,6 +1583,7 @@ mod tests {
                 dst: None,
                 callee: Callee::Direct(ext7_id),
                 args: vec![Value::Const(7); 7],
+                varargs: vec![],
             },
             span: span(),
         };
@@ -1610,12 +1605,12 @@ mod tests {
         params.push(AbiParam::signed(NarrowInt::I8));
         let narrow_id = decls.push(FuncDecl {
             name: "narrow_stack".into(),
-            sig: Signature { params, ret: None },
+            sig: Signature { params, ret: None, variadic: false },
             linkage: Linkage::External,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
-            sig: Signature { params: vec![], ret: None },
+            sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
         });
         let mut slots = vec![Type::I64; 6];
@@ -1636,6 +1631,7 @@ mod tests {
                         dst: None,
                         callee: Callee::Direct(narrow_id),
                         args: vec![Value::Const(-5); 7],
+                        varargs: vec![],
                     },
                     span: span(),
                 }],
@@ -1676,12 +1672,20 @@ mod tests {
         let mut decls = IdTable::new();
         let narrow_id = decls.push(FuncDecl {
             name: "narrow".into(),
-            sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I8)) },
+            sig: Signature {
+                params: vec![],
+                ret: Some(AbiParam::signed(NarrowInt::I8)),
+                variadic: false,
+            },
             linkage: Linkage::External,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
-            sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I8)) },
+            sig: Signature {
+                params: vec![],
+                ret: Some(AbiParam::signed(NarrowInt::I8)),
+                variadic: false,
+            },
             linkage: Linkage::External,
         });
         let call = Inst {
@@ -1689,6 +1693,7 @@ mod tests {
                 dst: Some(RegId(0)),
                 callee: Callee::Direct(narrow_id),
                 args: vec![],
+                varargs: vec![],
             },
             span: span(),
         };
@@ -1727,7 +1732,11 @@ mod tests {
         let mut decls = IdTable::new();
         let _unused_fp = decls.push(FuncDecl {
             name: "unused_fp".into(),
-            sig: Signature { params: vec![AbiParam::wide(Type::F64).unwrap()], ret: None },
+            sig: Signature {
+                params: vec![AbiParam::wide(Type::F64).unwrap()],
+                ret: None,
+                variadic: false,
+            },
             linkage: Linkage::External,
         });
         let ext_a = decls.push(FuncDecl {
@@ -1735,6 +1744,7 @@ mod tests {
             sig: Signature {
                 params: vec![AbiParam::signed(NarrowInt::I8)],
                 ret: Some(AbiParam::unsigned(NarrowInt::I16)),
+                variadic: false,
             },
             linkage: Linkage::External,
         });
@@ -1751,12 +1761,13 @@ mod tests {
                     AbiParam::unsigned(NarrowInt::I8),
                 ],
                 ret: None,
+                variadic: false,
             },
             linkage: Linkage::External,
         });
         let caller = decls.push(FuncDecl {
             name: "caller".into(),
-            sig: Signature { params: vec![], ret: None },
+            sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
         });
         let func = Function {
@@ -1770,6 +1781,7 @@ mod tests {
                             dst: Some(RegId(0)),
                             callee: Callee::Direct(ext_a),
                             args: vec![Value::Const(-1)],
+                            varargs: vec![],
                         },
                         span: span(),
                     },
@@ -1778,6 +1790,7 @@ mod tests {
                             dst: None,
                             callee: Callee::Direct(ext_b),
                             args: vec![Value::Const(1); 7],
+                            varargs: vec![],
                         },
                         span: span(),
                     },
@@ -1786,6 +1799,7 @@ mod tests {
                             dst: Some(RegId(1)),
                             callee: Callee::Direct(ext_a),
                             args: vec![Value::Const(-2)],
+                            varargs: vec![],
                         },
                         span: span(),
                     },
@@ -1849,7 +1863,7 @@ mod tests {
         let mut decls = IdTable::new();
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
-            sig: Signature { params: vec![], ret: None },
+            sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
         });
 
@@ -2042,6 +2056,7 @@ mod tests {
                             dst: None,
                             callee: Callee::Direct(f_id),
                             args: vec![Value::Const(1)],
+                            varargs: vec![],
                         },
                         span: span(),
                     }],

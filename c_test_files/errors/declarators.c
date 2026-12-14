@@ -84,10 +84,6 @@ int f(int (*)[3], int);
 int f(int (*m)[4], int n) { return n; }
 int main(void) { return 0; }
 // ---
-// tbd: variadic functions are not yet supported
-int f(int n, ...);
-int main(void) { return 0; }
-// ---
 // error: redeclaration of `x`
 void f(int x) { int x; }
 int main(void) { return 0; }

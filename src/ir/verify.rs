@@ -333,18 +333,24 @@ fn verify_inst_contract(
             }
             Ok(None)
         }
-        InstKind::Call { dst, callee, args } => {
+        InstKind::Call { dst, callee, args, varargs } => {
             let Some(sig) = callee.sig(decls) else {
                 let Callee::Direct(id) = callee else {
                     unreachable!("an indirect callee carries its signature")
                 };
                 return Err(format!("call to nonexistent declaration {id}"));
             };
-            if args.len() != sig.params.len() {
+            if !varargs.is_empty() && !sig.variadic {
+                return Err(format!(
+                    "variadic arguments passed to non-variadic {}",
+                    callee_name(decls, callee)
+                ));
+            }
+            if args.len() != sig.params.len() + varargs.len() {
                 return Err(format!(
                     "call to {} expects {} argument(s), got {}",
                     callee_name(decls, callee),
-                    sig.params.len(),
+                    sig.params.len() + varargs.len(),
                     args.len()
                 ));
             }
@@ -397,13 +403,14 @@ fn verify_inst_operands(
             check_int_ptr_value(dst, def_shape, "copy destination")?;
             check_int_ptr_value(src, def_shape, "copy source")
         }
-        InstKind::Call { callee, args, .. } => {
+        InstKind::Call { callee, args, varargs, .. } => {
             if let Callee::Indirect { ptr, .. } = callee {
                 check_value_param(ptr, AbiParam::ptr(), def_shape, "indirect callee")?;
             }
             let sig = callee.sig(decls).expect("checked by verify_inst_contract");
             let name = callee_name(decls, callee);
-            for (arg_idx, (arg, param)) in args.iter().zip(&sig.params).enumerate() {
+            let params = sig.params.iter().chain(varargs);
+            for (arg_idx, (arg, param)) in args.iter().zip(params).enumerate() {
                 check_value_param(
                     arg,
                     *param,
@@ -798,7 +805,11 @@ mod tests {
         let mut decls = IdTable::new();
         let id = decls.push(FuncDecl {
             name: "f".into(),
-            sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
+            sig: Signature {
+                params: vec![],
+                ret: Some(AbiParam::signed(NarrowInt::I32)),
+                variadic: false,
+            },
             linkage: Linkage::External,
         });
         let f = Function { id, slots, blocks, span: span() };
@@ -1137,7 +1148,11 @@ mod tests {
         let mut decls = IdTable::new();
         let id = decls.push(FuncDecl {
             name: "bad_param".into(),
-            sig: Signature { params: vec![AbiParam::signed(NarrowInt::I32)], ret: None },
+            sig: Signature {
+                params: vec![AbiParam::signed(NarrowInt::I32)],
+                ret: None,
+                variadic: false,
+            },
             linkage: Linkage::External,
         });
         let f = Function {
@@ -1176,17 +1191,22 @@ mod tests {
                     AbiParam::signed(NarrowInt::I32),
                 ],
                 ret: Some(AbiParam::signed(NarrowInt::I32)),
+                variadic: false,
             },
             linkage: Linkage::External,
         });
         let void_ext = decls.push(FuncDecl {
             name: "vext".into(),
-            sig: Signature { params: vec![], ret: None },
+            sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
-            sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
+            sig: Signature {
+                params: vec![],
+                ret: Some(AbiParam::signed(NarrowInt::I32)),
+                variadic: false,
+            },
             linkage: Linkage::External,
         });
 
@@ -1205,6 +1225,7 @@ mod tests {
                             dst: None,
                             callee: Callee::Direct(missing),
                             args: vec![],
+                            varargs: vec![],
                         },
                         span: span(),
                     }],
@@ -1229,6 +1250,7 @@ mod tests {
                             dst: Some(RegId(0)),
                             callee: Callee::Direct(ext),
                             args: vec![Value::Const(1)],
+                            varargs: vec![],
                         },
                         span: span(),
                     }],
@@ -1253,6 +1275,7 @@ mod tests {
                             dst: Some(RegId(0)),
                             callee: Callee::Direct(void_ext),
                             args: vec![],
+                            varargs: vec![],
                         },
                         span: span(),
                     }],
@@ -1287,6 +1310,7 @@ mod tests {
                                 dst: Some(RegId(1)),
                                 callee: Callee::Direct(ext),
                                 args: vec![reg(0), Value::Const(2)],
+                                varargs: vec![],
                             },
                             span: span(),
                         },
@@ -1312,6 +1336,7 @@ mod tests {
                             dst: Some(RegId(0)),
                             callee: Callee::Direct(ext),
                             args: vec![Value::FConst(2.0), Value::Const(2)],
+                            varargs: vec![],
                         },
                         span: span(),
                     }],
@@ -1366,7 +1391,8 @@ mod tests {
     }
 
     fn call_inst(dst: Option<u32>, callee: FuncId, args: Vec<Value>) -> Inst {
-        inst(InstKind::Call { dst: dst.map(RegId), callee: Callee::Direct(callee), args })
+        let callee = Callee::Direct(callee);
+        inst(InstKind::Call { dst: dst.map(RegId), callee, args, varargs: vec![] })
     }
 
     fn blk(id: u32, insts: Vec<Inst>, term: Terminator) -> Block {
@@ -1386,7 +1412,7 @@ mod tests {
         let mut decls = IdTable::new();
         let id = decls.push(FuncDecl {
             name: "f".into(),
-            sig: Signature { params, ret },
+            sig: Signature { params, ret, variadic: false },
             linkage: Linkage::External,
         });
         Program {
@@ -1406,12 +1432,12 @@ mod tests {
         let mut decls = IdTable::new();
         let ext = decls.push(FuncDecl {
             name: "ext".into(),
-            sig: Signature { params: ext_params, ret: ext_ret },
+            sig: Signature { params: ext_params, ret: ext_ret, variadic: false },
             linkage: Linkage::External,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
-            sig: Signature { params: vec![], ret: f_ret },
+            sig: Signature { params: vec![], ret: f_ret, variadic: false },
             linkage: Linkage::External,
         });
         let blocks = make_blocks(ext);
@@ -2191,7 +2217,7 @@ mod tests {
         let mut empty_name_decls = IdTable::new();
         let eid = empty_name_decls.push(FuncDecl {
             name: String::new(),
-            sig: Signature { params: vec![], ret: None },
+            sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
         });
         assert!(
@@ -2206,12 +2232,12 @@ mod tests {
         let mut dup_name_decls = IdTable::new();
         dup_name_decls.push(FuncDecl {
             name: "same".into(),
-            sig: Signature { params: vec![], ret: None },
+            sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
         });
         dup_name_decls.push(FuncDecl {
             name: "same".into(),
-            sig: Signature { params: vec![], ret: None },
+            sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
         });
         assert!(

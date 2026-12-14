@@ -13,9 +13,11 @@ pub use super::abi::{Extend, FloatWidth, NarrowWidth, ScalarWidth};
 use crate::ir::BlockId;
 use crate::types::{Linkage, Type};
 
-/// Allocatable general-purpose registers (scratch and SysV argument registers).
-/// Frame registers (`rsp`/`rbp`) are excluded so `Mem::Indirect` never collides
-/// with the ModRM `rm=4` (SIB) or `rm=5` (RIP-relative) escapes.
+/// Allocatable general-purpose registers (scratch and SysV argument registers,
+/// plus `r11`, a call-clobbered scratch that carries no argument). Frame
+/// registers (`rsp`/`rbp`) are excluded, and so are `r12`/`r13`, so
+/// `Mem::Indirect` never collides with the ModRM `rm=4` (SIB) or `rm=5`
+/// (RIP-relative) escapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reg {
     Rax,
@@ -25,10 +27,11 @@ pub enum Reg {
     Rdi,
     R8,
     R9,
+    R11,
 }
 
 impl Reg {
-    pub const ALL: [Reg; 7] = [
+    pub const ALL: [Reg; 8] = [
         Reg::Rax,
         Reg::Rcx,
         Reg::Rdx,
@@ -36,6 +39,7 @@ impl Reg {
         Reg::Rdi,
         Reg::R8,
         Reg::R9,
+        Reg::R11,
     ];
 
     /// Hardware register number; values >= 8 set REX.R or REX.B.
@@ -48,6 +52,7 @@ impl Reg {
             Reg::Rdi => 7,
             Reg::R8 => 8,
             Reg::R9 => 9,
+            Reg::R11 => 11,
         }
     }
 
@@ -60,6 +65,7 @@ impl Reg {
             Reg::Rdi => "rdi",
             Reg::R8 => "r8",
             Reg::R9 => "r9",
+            Reg::R11 => "r11",
         }
     }
 
@@ -72,6 +78,7 @@ impl Reg {
             Reg::Rdi => "edi",
             Reg::R8 => "r8d",
             Reg::R9 => "r9d",
+            Reg::R11 => "r11d",
         }
     }
 
@@ -84,6 +91,7 @@ impl Reg {
             Reg::Rdi => "di",
             Reg::R8 => "r8w",
             Reg::R9 => "r9w",
+            Reg::R11 => "r11w",
         }
     }
 
@@ -96,6 +104,7 @@ impl Reg {
             Reg::Rdi => "dil",
             Reg::R8 => "r8b",
             Reg::R9 => "r9b",
+            Reg::R11 => "r11b",
         }
     }
 }

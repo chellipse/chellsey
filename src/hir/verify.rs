@@ -348,7 +348,7 @@ impl Checker<'_> {
                 self.define(*dst, ValShape::IntPtr(Type::Ptr.size()))
             }
             // a call defines a result exactly when its declaration returns one
-            InstKind::Call { dst, callee, args } => {
+            InstKind::Call { dst, callee, args, varargs } => {
                 let (name, sig) = match callee {
                     Callee::Direct(id) => {
                         let Some(decl) = self.decls.get(*id) else {
@@ -361,7 +361,10 @@ impl Checker<'_> {
                         (format!("[{ptr}]"), sig)
                     }
                 };
-                let params = &sig.params;
+                if !varargs.is_empty() && !sig.variadic {
+                    return Err(format!("variadic arguments passed to non-variadic {name}"));
+                }
+                let params = sig.at_call(varargs).params;
                 if args.len() != params.len() {
                     return Err(format!(
                         "call to {name} expects {} argument(s), got {}",
@@ -370,11 +373,7 @@ impl Checker<'_> {
                     ));
                 }
                 for (i, (arg, param)) in args.iter().zip(params).enumerate() {
-                    self.check_value_param(
-                        arg,
-                        *param,
-                        &format!("argument {i} of call to {name}"),
-                    )?;
+                    self.check_value_param(arg, param, &format!("argument {i} of call to {name}"))?;
                 }
                 match (dst, sig.ret) {
                     (None, None) => Ok(()),
@@ -574,7 +573,11 @@ mod tests {
         let mut decls = IdTable::new();
         let id = decls.push(FuncDecl {
             name: "f".into(),
-            sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
+            sig: Signature {
+                params: vec![],
+                ret: Some(AbiParam::signed(NarrowInt::I32)),
+                variadic: false,
+            },
             linkage: Linkage::External,
         });
         let locals = (0..locals)
@@ -740,6 +743,7 @@ mod tests {
             sig: Signature {
                 params: vec![AbiParam::unsigned(NarrowInt::I8), AbiParam::i64()],
                 ret: Some(AbiParam::signed(NarrowInt::I16)),
+                variadic: false,
             },
             linkage: Linkage::External,
         });
@@ -748,6 +752,7 @@ mod tests {
             sig: Signature {
                 params: vec![AbiParam::signed(NarrowInt::I8)],
                 ret: Some(AbiParam::signed(NarrowInt::I32)),
+                variadic: false,
             },
             linkage: Linkage::External,
         });
@@ -769,6 +774,7 @@ mod tests {
             dst: Some(TempId(2)),
             callee: Callee::Direct(ext),
             args: vec![Value::Temp(TempId(1)), Value::Temp(TempId(0))],
+            varargs: vec![],
         };
         let body = block(
             0,
@@ -800,7 +806,12 @@ mod tests {
         prog.funcs[0].body = block(
             0,
             vec![Item::Inst(Inst {
-                kind: InstKind::Call { dst: None, callee: Callee::Direct(missing), args: vec![] },
+                kind: InstKind::Call {
+                    dst: None,
+                    callee: Callee::Direct(missing),
+                    args: vec![],
+                    varargs: vec![],
+                },
                 span: span(),
             })],
         );
@@ -816,12 +827,17 @@ mod tests {
                     AbiParam::signed(NarrowInt::I32),
                 ],
                 ret: Some(AbiParam::signed(NarrowInt::I32)),
+                variadic: false,
             },
             linkage: Linkage::External,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
-            sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
+            sig: Signature {
+                params: vec![],
+                ret: Some(AbiParam::signed(NarrowInt::I32)),
+                variadic: false,
+            },
             linkage: Linkage::External,
         });
         let wrong_arity = Program {
@@ -838,6 +854,7 @@ mod tests {
                             dst: Some(TempId(0)),
                             callee: Callee::Direct(ext),
                             args: vec![Value::Const(1)],
+                            varargs: vec![],
                         },
                         span: span(),
                     })],
@@ -861,6 +878,7 @@ mod tests {
                             dst: None,
                             callee: Callee::Direct(ext),
                             args: vec![Value::Const(1), Value::Const(2)],
+                            varargs: vec![],
                         },
                         span: span(),
                     })],
@@ -895,6 +913,7 @@ mod tests {
                                 dst: Some(TempId(1)),
                                 callee: Callee::Direct(ext),
                                 args: vec![Value::Temp(TempId(0)), Value::Const(2)],
+                                varargs: vec![],
                             },
                             span: span(),
                         }),
@@ -919,6 +938,7 @@ mod tests {
                             dst: Some(TempId(0)),
                             callee: Callee::Direct(ext),
                             args: vec![Value::FConst(1.5), Value::Const(2)],
+                            varargs: vec![],
                         },
                         span: span(),
                     })],
@@ -975,7 +995,8 @@ mod tests {
     }
 
     fn call_item(dst: Option<u32>, callee: FuncId, args: Vec<Value>) -> Item {
-        inst(InstKind::Call { dst: dst.map(TempId), callee: Callee::Direct(callee), args })
+        let callee = Callee::Direct(callee);
+        inst(InstKind::Call { dst: dst.map(TempId), callee, args, varargs: vec![] })
     }
 
     fn custom(
@@ -988,7 +1009,7 @@ mod tests {
         let mut decls = IdTable::new();
         let id = decls.push(FuncDecl {
             name: "f".into(),
-            sig: Signature { params, ret },
+            sig: Signature { params, ret, variadic: false },
             linkage: Linkage::External,
         });
         let locals = local_tys
@@ -1017,12 +1038,12 @@ mod tests {
         let mut decls = IdTable::new();
         let ext = decls.push(FuncDecl {
             name: "ext".into(),
-            sig: Signature { params: ext_params, ret: ext_ret },
+            sig: Signature { params: ext_params, ret: ext_ret, variadic: false },
             linkage: Linkage::External,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
-            sig: Signature { params: vec![], ret: f_ret },
+            sig: Signature { params: vec![], ret: f_ret, variadic: false },
             linkage: Linkage::External,
         });
         let body = make_body(ext);

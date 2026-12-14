@@ -4640,13 +4640,19 @@ impl Sema {
         let params = &sig.params;
         if args.len() < params.len() || (!sig.varargs && args.len() > params.len()) {
             return Err(span.into_error(anyhow!(
-                "{what} takes {} argument(s), but {} given",
+                "{what} takes {}{} argument(s), but {} given",
+                if sig.varargs { "at least " } else { "" },
                 params.len(),
                 args.len()
             )));
         }
         let mut checked_args = Vec::with_capacity(args.len());
-        for (arg, pty) in args.into_iter().zip(params) {
+        for (i, arg) in args.into_iter().enumerate() {
+            let Some(pty) = params.get(i) else {
+                // past the `...`, the default argument promotions (6.5.2.2p7)
+                checked_args.push(self.check_variadic_arg(arg)?);
+                continue;
+            };
             // each argument converts to its parameter's type as if by assignment (6.5.2.2p4)
             if pty.record().is_some() {
                 checked_args.push(CallArg::Agg(self.check_agg(arg, pty)?));
@@ -4676,6 +4682,21 @@ impl Sema {
                     ret,
                     ConstVal::NotIce,
                 )))
+            }
+        }
+    }
+
+    // An argument matched by the `...`: it undergoes the default argument
+    // promotions (6.5.2.2p7) and is passed as its promoted type.
+    fn check_variadic_arg(&mut self, arg: Expr) -> Result<CallArg> {
+        let span = arg.span.clone();
+        match self.check_maybe_void(arg)? {
+            CheckedOptVal::Val(v) => Ok(CallArg::Val(default_promote(v).val)),
+            CheckedOptVal::Agg(_) => Err(span.into_error(anyhow!(
+                "passing a structure or union through `...` is not yet supported (TBD)"
+            ))),
+            CheckedOptVal::Void(_) => {
+                Err(span.into_error(anyhow!("void value not ignored as it ought to be")))
             }
         }
     }
@@ -5655,6 +5676,16 @@ fn convert_val(src: CheckedVal, to: CType) -> CheckedVal {
         ValExpr::convert(src.val, to_sty, span)
     };
     CheckedVal::from_scalar(val, to, const_val)
+}
+
+/// The default argument promotions (N3220 6.5.2.2p7): the integer promotions,
+/// and `float` to `double`. Pointers pass unchanged.
+fn default_promote(src: CheckedVal) -> CheckedVal {
+    match src.val_ty() {
+        ValTy::Int(i) => convert_val(src, CType::Int(i.promote())),
+        ValTy::Float(ScalarTy::Float) => convert_val(src, CType::Double),
+        ValTy::Float(_) | ValTy::Ptr(_) => src,
+    }
 }
 
 /// Can a pointer to `src` be assigned to a pointer to `dst` (N3220 6.5.16.1p2)?

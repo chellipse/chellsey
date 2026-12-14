@@ -231,10 +231,12 @@ pub enum InstKind {
     // (hir_design.org §9): a direct callee's signature lives in
     // `Program.decls[callee]`, an indirect one's in the call itself.
     // A `void` call defines no temp: `dst` is present iff `sig.ret` is `Some`.
+    // `varargs` types the arguments past a variadic callee's fixed parameters.
     Call {
         dst: Option<TempId>,
         callee: Callee,
         args: Vec<Value>,
+        varargs: Vec<AbiParam>,
     },
 }
 
@@ -569,7 +571,7 @@ fn fmt_inst(
             let v = if *volatile { "volatile " } else { "" };
             write!(f, "copy {v}{size}, [{dst}], [{src}]")
         }
-        InstKind::Call { dst, callee, args } => {
+        InstKind::Call { dst, callee, args, varargs } => {
             if let Some(dst) = dst {
                 write!(f, "{dst} = ")?;
             }
@@ -584,11 +586,13 @@ fn fmt_inst(
                         Callee::Direct(id) => write!(f, " @{}(", decls[*id].name)?,
                         Callee::Indirect { ptr, .. } => write!(f, " [{ptr}](")?,
                     }
+                    let fixed = sig.params.len();
                     for (i, a) in args.iter().enumerate() {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
-                        if let Some(param) = sig.params.get(i) {
+                        let param = sig.params.get(i);
+                        if let Some(param) = param.or_else(|| varargs.get(i - fixed)) {
                             write!(f, "{param} {a}")?;
                         } else {
                             write!(f, "{a}")?;

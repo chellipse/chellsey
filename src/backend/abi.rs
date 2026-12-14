@@ -669,6 +669,7 @@ mod tests {
                 AbiParam::unsigned(NarrowInt::I32),
             ],
             ret: Some(AbiParam::signed(NarrowInt::I16)),
+            variadic: false,
         };
         let plan = SysV64.classify(&sig).unwrap();
         assert_eq!(plan.stack_arg_bytes(), 0);
@@ -712,7 +713,7 @@ mod tests {
 
     #[test]
     fn classifies_void_and_narrow_returns() {
-        let void_sig = Signature { params: vec![], ret: None };
+        let void_sig = Signature { params: vec![], ret: None, variadic: false };
         let plan = SysV64.classify(&void_sig).unwrap();
         assert!(plan.args().is_empty());
         assert_eq!(plan.stack_arg_bytes(), 0);
@@ -738,7 +739,7 @@ mod tests {
             (AbiParam::i64(), ScalarPass::Wide),
             (AbiParam::ptr(), ScalarPass::Wide),
         ] {
-            let sig = Signature { params: vec![], ret: Some(ret) };
+            let sig = Signature { params: vec![], ret: Some(ret), variadic: false };
             let plan = SysV64.classify(&sig).unwrap();
             assert_eq!(
                 plan.ret(),
@@ -753,6 +754,7 @@ mod tests {
             let sig = Signature {
                 params: vec![AbiParam::signed(NarrowInt::I32); count],
                 ret: Some(AbiParam::signed(NarrowInt::I32)),
+                variadic: false,
             };
             let plan = SysV64.classify(&sig).unwrap();
             let stack_count = (count - 6) as u32;
@@ -780,7 +782,7 @@ mod tests {
             AbiParam::i64(),
             AbiParam::ptr(),
         ]);
-        let sig = Signature { params, ret: None };
+        let sig = Signature { params, ret: None, variadic: false };
         let plan = SysV64.classify(&sig).unwrap();
         assert_eq!(plan.stack_arg_bytes(), 40);
         assert_eq!(
@@ -826,7 +828,7 @@ mod tests {
         params.extend([AbiParam::i64(); 6]);
         params.extend([f64p; 6]);
         params.extend([f32p, f64p]);
-        let sig = Signature { params, ret: Some(f32p) };
+        let sig = Signature { params, ret: Some(f32p), variadic: false };
         let plan = SysV64.classify(&sig).unwrap();
         let xmms: Vec<_> = plan.xmm_args().collect();
         assert_eq!(xmms.len(), 8);
@@ -856,6 +858,7 @@ mod tests {
         let agg_ret = Signature {
             params: vec![],
             ret: Some(AbiParam::wide(Type::Agg { size: 16, align: 8 }).unwrap()),
+            variadic: false,
         };
         assert_eq!(
             SysV64.classify(&agg_ret),
@@ -877,6 +880,7 @@ mod tests {
         let sig = Signature {
             params: vec![agg(12, 4), agg(24, 8), agg(3, 1)],
             ret: Some(agg(24, 8)),
+            variadic: false,
         };
         let plan = SysV64.classify(&sig).unwrap();
         assert_eq!(
@@ -902,7 +906,7 @@ mod tests {
         let mut params = vec![AbiParam::i64(); 5];
         params.extend([agg(16, 8), AbiParam::i64()]);
         let plan = SysV64
-            .classify(&Signature { params, ret: Some(agg(16, 8)) })
+            .classify(&Signature { params, ret: Some(agg(16, 8)), variadic: false })
             .unwrap();
         assert_eq!(plan.args()[5], ArgLoc::AggStack { offset: 0, size: 16 });
         assert_eq!(
@@ -924,7 +928,11 @@ mod tests {
         let dd = AbiParam::agg(16, 8, AggBytes { int: 0, float: 0xffff, x87: 0 });
         let ffi = AbiParam::agg(12, 4, AggBytes { int: 0x0f00, float: 0x00ff, x87: 0 });
         let ld = AbiParam::agg(16, 8, AggBytes { int: 0x00ff, float: 0xff00, x87: 0 });
-        let sig = Signature { params: vec![dd, ffi, AbiParam::i64()], ret: Some(ld) };
+        let sig = Signature {
+            params: vec![dd, ffi, AbiParam::i64()],
+            ret: Some(ld),
+            variadic: false,
+        };
         let plan = SysV64.classify(&sig).unwrap();
         assert_eq!(
             plan.args(),
@@ -954,11 +962,13 @@ mod tests {
         // whole on the stack
         let mut params = vec![AbiParam::wide(Type::F64).unwrap(); 7];
         params.push(dd);
-        let plan = SysV64.classify(&Signature { params, ret: None }).unwrap();
+        let plan = SysV64
+            .classify(&Signature { params, ret: None, variadic: false })
+            .unwrap();
         assert_eq!(plan.args()[7], ArgLoc::AggStack { offset: 0, size: 16 });
         // an eightbyte holding no scalar at all is not supported
         let pad = AbiParam::agg(8, 8, AggBytes::NONE);
-        let sig = Signature { params: vec![pad], ret: None };
+        let sig = Signature { params: vec![pad], ret: None, variadic: false };
         assert_eq!(
             SysV64.classify(&sig),
             Err(AbiError::UnsupportedParamType(pad.ty()))
@@ -1042,7 +1052,7 @@ mod tests {
         params.extend([AbiParam::i64(); 5]);
         params.extend([AbiParam::i64(), f80, AbiParam::wide(Type::F64).unwrap()]);
         let plan = SysV64
-            .classify(&Signature { params, ret: Some(f80) })
+            .classify(&Signature { params, ret: Some(f80), variadic: false })
             .unwrap();
         assert_eq!(plan.args()[0], ArgLoc::X87 { offset: 0 });
         assert_eq!(plan.x87_args().collect::<Vec<_>>(), vec![(0, 0), (8, 32)]);
@@ -1072,7 +1082,11 @@ mod tests {
         let mixed = AbiParam::agg(16, 16, AggBytes { int: 0x000f, x87: 0xffff, float: 0 });
         assert_eq!(SysV64::classify_agg(lone), Some(AggClass::X87));
         assert_eq!(SysV64::classify_agg(mixed), Some(AggClass::Memory));
-        let sig = Signature { params: vec![AbiParam::i64(), lone], ret: Some(lone) };
+        let sig = Signature {
+            params: vec![AbiParam::i64(), lone],
+            ret: Some(lone),
+            variadic: false,
+        };
         let plan = SysV64.classify(&sig).unwrap();
         assert_eq!(
             plan.args()[0],
@@ -1081,7 +1095,7 @@ mod tests {
         assert_eq!(plan.args()[1], ArgLoc::AggStack { offset: 0, size: 16 });
         assert_eq!(plan.ret(), RetLoc::AggX87 { size: 16 });
         let plan = SysV64
-            .classify(&Signature { params: vec![], ret: Some(mixed) })
+            .classify(&Signature { params: vec![], ret: Some(mixed), variadic: false })
             .unwrap();
         assert!(matches!(plan.ret(), RetLoc::AggMemory { .. }));
     }

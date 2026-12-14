@@ -251,6 +251,10 @@ impl CheckedFuncTy {
         &self.params
     }
 
+    pub fn varargs(&self) -> bool {
+        self.varargs
+    }
+
     pub fn composite(&self, other: &Self) -> Option<Self> {
         if self.varargs != other.varargs || self.params.len() != other.params.len() {
             return None;

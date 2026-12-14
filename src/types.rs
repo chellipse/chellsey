@@ -267,7 +267,7 @@ impl<K, V: fmt::Debug> fmt::Debug for IdMap<K, V> {
 /// `Agg` is an opaque blob (hir_design.org §4): aggregates exist only as
 /// storage, reached through their address — they never flow as values and are
 /// never the width of a load or store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(dead_code)]
 pub enum Type {
     Void,
@@ -791,7 +791,7 @@ impl CastKind {
 }
 
 /// Integer signedness for narrow scalars crossing an ABI boundary (psABI §3.2.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Signedness {
     Signed,
     Unsigned,
@@ -810,7 +810,7 @@ pub enum NarrowInt {
 /// Narrow integers (`i8`/`i16`/`i32`) always carry signedness so the ABI
 /// classifier owns boundary normalization; `void` is represented by
 /// `Signature.ret == None` and cannot be constructed as an `AbiParam`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AbiParam {
     ty: Type,
     sign: Option<Signedness>,
@@ -822,7 +822,7 @@ pub struct AbiParam {
 /// which an x87 `long double` covers, padding included (`x87`), one bit per
 /// byte: the layout facts the psABI's eightbyte classification (§3.2.3)
 /// merges. Bytes beyond 16 are irrelevant to it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct AggBytes {
     pub int: u16,
     pub float: u16,
@@ -888,11 +888,23 @@ impl AbiParam {
 }
 
 /// Language-level function or call signature shared across HIR, BB IR, and
-/// ABI classification. `ret: None` denotes `void`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// ABI classification. `ret: None` denotes `void`. A `variadic` callee takes
+/// further arguments after `params`, typed per call (N3220 6.5.2.2p7).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Signature {
     pub params: Vec<AbiParam>,
     pub ret: Option<AbiParam>,
+    pub variadic: bool,
+}
+
+impl Signature {
+    /// The signature one call site passes: the callee's fixed parameters,
+    /// then its variadic arguments' (already promoted) types.
+    pub fn at_call(&self, varargs: &[AbiParam]) -> Signature {
+        let mut params = self.params.clone();
+        params.extend_from_slice(varargs);
+        Signature { params, ret: self.ret, variadic: self.variadic }
+    }
 }
 
 /// Symbol linkage across a translation unit (N3220 6.2.2): external linkage
@@ -1178,6 +1190,13 @@ impl fmt::Display for Signature {
             }
             write!(f, "{p}")?;
         }
+        if self.variadic {
+            f.write_str(if self.params.is_empty() {
+                "..."
+            } else {
+                ", ..."
+            })?;
+        }
         write!(f, ") -> ")?;
         match self.ret {
             Some(ret) => write!(f, "{ret}"),
@@ -1445,6 +1464,7 @@ mod tests {
                     AbiParam::ptr(),
                 ],
                 ret: Some(AbiParam::unsigned(NarrowInt::I32)),
+                variadic: false,
             },
             linkage: Linkage::External,
         };

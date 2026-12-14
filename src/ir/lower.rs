@@ -422,7 +422,7 @@ impl Elab {
             hir::InstKind::Copy { dst, src, size, .. } => {
                 InstKind::Copy { dst: value(dst), src: value(src), size: *size }
             }
-            hir::InstKind::Call { dst, callee, args } => InstKind::Call {
+            hir::InstKind::Call { dst, callee, args, varargs } => InstKind::Call {
                 dst: dst.map(|d| RegId(d.0)),
                 callee: match callee {
                     hir::Callee::Direct(id) => Callee::Direct(*id),
@@ -431,6 +431,7 @@ impl Elab {
                     }
                 },
                 args: args.iter().map(value).collect(),
+                varargs: varargs.clone(),
             },
         };
         self.emit(kind, span);

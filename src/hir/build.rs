@@ -58,7 +58,7 @@ pub fn build(program: &checked::Program) -> Program {
     let funcs = program
         .funcs()
         .iter()
-        .map(|f| function(&decls[f.id()], f))
+        .map(|f| function(&decls, f))
         .collect();
     Program { decls, globals, funcs }
 }
@@ -96,7 +96,7 @@ fn lower_sig(fty: &CheckedFuncTy) -> Signature {
     };
     let params = fty.params().iter().map(lower).collect();
     let ret = fty.ret().map(lower);
-    Signature { params, ret }
+    Signature { params, ret, variadic: fty.varargs() }
 }
 
 /// Mark which of the first 16 bytes of an object of type `ty` at byte
@@ -135,8 +135,9 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
     }
 }
 
-fn function(decl: &FuncDecl, func: &checked::Function) -> Function {
-    let mut g = FnGen::new();
+fn function(decls: &IdTable<FuncId, FuncDecl>, func: &checked::Function) -> Function {
+    let decl = &decls[func.id()];
+    let mut g = FnGen::new(decls);
 
     // Parameters occupy the leading locals in declaration order, including unnamed ones.
     for p in func.params() {
@@ -180,7 +181,8 @@ fn function(decl: &FuncDecl, func: &checked::Function) -> Function {
     }
 }
 
-struct FnGen {
+struct FnGen<'a> {
+    decls: &'a IdTable<FuncId, FuncDecl>,
     locals: Vec<LocalDecl>,
     local_slots: IdMap<ObjId, LocalId>,
     loop_regions: IdMap<LoopId, (RegionId, RegionId)>,
@@ -189,9 +191,10 @@ struct FnGen {
     next_region: u32,
 }
 
-impl FnGen {
-    fn new() -> Self {
+impl<'a> FnGen<'a> {
+    fn new(decls: &'a IdTable<FuncId, FuncDecl>) -> Self {
         Self {
+            decls,
             locals: Vec::new(),
             local_slots: IdMap::new(),
             loop_regions: IdMap::new(),
@@ -325,14 +328,8 @@ impl FnGen {
             // an aggregate result's storage belongs to the call (the ABI
             // decides where it lives); its `dst` is that storage's address
             AggExprKind::Call { callee, args } => {
-                let callee = self.callee(items, callee);
-                let arg_vals = self.eval_args(items, args);
                 let dst = self.new_temp();
-                self.emit(
-                    items,
-                    InstKind::Call { dst: Some(dst), callee, args: arg_vals },
-                    span,
-                );
+                self.call(items, Some(dst), callee, args, span);
                 Value::Temp(dst)
             }
             // the arms' addresses join like scalar `?:` arms do
@@ -1100,15 +1097,7 @@ impl FnGen {
                 self.agg(items, agg);
             }
             VoidExprKind::Cast(inner) => self.void_expr(items, inner),
-            VoidExprKind::Call { callee, args } => {
-                let callee = self.callee(items, callee);
-                let arg_vals = self.eval_args(items, args);
-                self.emit(
-                    items,
-                    InstKind::Call { dst: None, callee, args: arg_vals },
-                    span,
-                );
-            }
+            VoidExprKind::Call { callee, args } => self.call(items, None, callee, args, span),
             VoidExprKind::Comma { lhs, rhs } => {
                 self.void_expr(items, lhs);
                 self.void_expr(items, rhs);
@@ -1139,14 +1128,36 @@ impl FnGen {
     }
 
     // The callee and the arguments are unsequenced (N3220 6.5.2.2p10); the
-    // pointer is evaluated first, keeping generated code stable.
-    fn callee(&mut self, items: &mut Vec<Item>, callee: &checked::Callee) -> Callee {
-        match callee {
+    // pointer is evaluated first, keeping generated code stable. Arguments
+    // past the callee's fixed parameters carry their (promoted) ABI types.
+    fn call(
+        &mut self,
+        items: &mut Vec<Item>,
+        dst: Option<TempId>,
+        callee: &checked::Callee,
+        args: &[CallArg],
+        span: &Span,
+    ) {
+        let callee = match callee {
             checked::Callee::Direct(id) => Callee::Direct(*id),
             checked::Callee::Indirect { ptr, ty } => {
                 Callee::Indirect { ptr: self.val(items, ptr), sig: lower_sig(ty) }
             }
-        }
+        };
+        let fixed = callee
+            .sig(self.decls)
+            .expect("callee is declared")
+            .params
+            .len();
+        let varargs = args[fixed..]
+            .iter()
+            .map(|a| match a {
+                CallArg::Val(v) => abi_param(v.ty()),
+                CallArg::Agg(_) => unreachable!("sema rejects aggregates through `...`"),
+            })
+            .collect();
+        let args = self.eval_args(items, args);
+        self.emit(items, InstKind::Call { dst, callee, args, varargs }, span);
     }
 
     // An aggregate argument travels as the address of storage holding its
@@ -1339,14 +1350,8 @@ impl FnGen {
                 self.lower_cond(items, cond, then, els, ty, span)
             }
             ValExprKind::Call { callee, args } => {
-                let callee = self.callee(items, callee);
-                let arg_vals = self.eval_args(items, args);
                 let dst = self.new_temp();
-                self.emit(
-                    items,
-                    InstKind::Call { dst: Some(dst), callee, args: arg_vals },
-                    span,
-                );
+                self.call(items, Some(dst), callee, args, span);
                 Value::Temp(dst)
             }
             ValExprKind::StmtExpr { stmts, tail } => {

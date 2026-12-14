@@ -1334,7 +1334,8 @@ impl Parser {
     }
 
     /// A parameter list: `()`, `(void)`, or comma-separated parameter
-    /// declarations (names are optional, including in definitions). Varargs `...` is TBD. Returns `(params, varargs)`.
+    /// declarations (names are optional, including in definitions), optionally
+    /// ending in `...`. Returns `(params, varargs)`.
     fn parse_params(&mut self) -> Result<(Vec<Param>, bool)> {
         // A prototype scope (6.2.1p4): parameter names are ordinary
         // identifiers visible to later parameters (shadowing any outer
@@ -1387,9 +1388,13 @@ impl Parser {
         }
 
         let mut params = Vec::new();
+        let mut varargs = false;
         loop {
-            if self.at(TokenKind::Punct(Punct::Ellipsis)) {
-                return Err(self.error("variadic functions are not yet supported (TBD)"));
+            // `...` ends the list (6.7.6.3p1); C23 allows it alone, which gcc
+            // accepts in every mode.
+            if self.eat(TokenKind::Punct(Punct::Ellipsis)) {
+                varargs = true;
+                break;
             }
             let lo = self.cursor;
             let (storage, func_specs, base_ty, quals, spec_attrs, aligns) =
@@ -1424,7 +1429,7 @@ impl Parser {
         }
         self.consume_expect(TokenKind::Punct(Punct::RParen))?;
         self.pop_scope();
-        Ok((params, false))
+        Ok((params, varargs))
     }
 
     // ----- statements (FE-16 / FE-17) --------------------------------------
