@@ -44,12 +44,6 @@ int main(void) { return alignof(int[]); }
 // error: function type
 int main(void) { return alignof(int(void)); }
 // ---
-// error: expected a type specifier
-int main(void) {
-    int x = 0;
-    return alignof(x);
-}
-// ---
 // error: expected '('
 int main(void) { return alignof int; }
 // ---

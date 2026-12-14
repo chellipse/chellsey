@@ -2288,14 +2288,16 @@ impl Parser {
             }
             TokenKind::Kw(Kw::alignof) => {
                 self.consume(1);
-                if self.at(TokenKind::Punct(Punct::LParen)) && self.type_name_ahead() {
-                    self.consume(1);
+                let is_type = self.at(TokenKind::Punct(Punct::LParen)) && self.type_name_ahead();
+                self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+                if is_type {
                     let ty = self.parse_type_name()?;
                     self.consume_expect(TokenKind::Punct(Punct::RParen))?;
                     let kind = ExprKind::Alignof { ty };
                     return Ok(Expr { kind, span: self.spanned(lo) });
                 }
-                let expr = self.nested("expression", Self::parse_unary)?;
+                let expr = self.nested("expression", Self::parse_assign)?;
+                self.consume_expect(TokenKind::Punct(Punct::RParen))?;
                 let kind = ExprKind::AlignofExpr { expr: Box::new(expr) };
                 return Ok(Expr { kind, span: self.spanned(lo) });
             }
