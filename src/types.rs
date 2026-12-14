@@ -344,30 +344,7 @@ impl F80 {
     /// overflow to infinity included.
     pub fn round(neg: bool, m: u128, e2: i64, sticky: bool) -> Self {
         let sign = if neg { 0x8000 } else { 0 };
-        if m == 0 {
-            return Self { sign_exp: sign, mant: 0 };
-        }
-        // round to 64 significant bits, or to the subnormal quantum
-        // 2^(emin-63) below the normal range
-        let (p, emin, emax) = (64i64, 1 - Self::BIAS, Self::BIAS);
-        let top = e2 + i64::from(128 - m.leading_zeros()) - 1;
-        let mut q = (top - p + 1).max(emin - p + 1);
-        let shift = q - e2;
-        let mut r = if shift <= 0 {
-            m << -shift // exact: at most `p` bits
-        } else if shift > 128 {
-            0 // below half the quantum
-        } else {
-            let kept = m.checked_shr(shift as u32).unwrap_or(0);
-            let rem = m & (u128::MAX >> (128 - shift));
-            let half = 1u128 << (shift - 1);
-            let up = rem > half || (rem == half && (sticky || kept & 1 == 1));
-            kept + u128::from(up)
-        };
-        if r >> 64 != 0 {
-            r >>= 1; // rounded up to 2^64: still exact
-            q += 1;
-        }
+        let (r, q) = round_significand(m, e2, sticky, 64, 1 - Self::BIAS);
         if r == 0 {
             return Self { sign_exp: sign, mant: 0 };
         }
@@ -375,11 +352,216 @@ impl F80 {
             // subnormal: biased exponent 0, integer bit clear
             return Self { sign_exp: sign, mant: r as u64 };
         }
-        let exp = q + p - 1;
-        if exp > emax {
-            return Self { sign_exp: sign | Self::INF_EXP, mant: 1 << 63 };
+        let exp = q + 63;
+        if exp > Self::BIAS {
+            return Self::inf(neg);
         }
         Self { sign_exp: sign | (exp + Self::BIAS) as u16, mant: r as u64 }
+    }
+
+    // the default quiet NaN constant folding produces, as gcc's does
+    const NAN: Self = Self { sign_exp: Self::INF_EXP, mant: 0xC000_0000_0000_0000 };
+
+    fn inf(neg: bool) -> Self {
+        let sign = if neg { 0x8000 } else { 0 };
+        Self { sign_exp: sign | Self::INF_EXP, mant: 1 << 63 }
+    }
+
+    fn is_neg(self) -> bool {
+        self.sign_exp & 0x8000 != 0
+    }
+
+    fn is_nan(self) -> bool {
+        self.sign_exp & 0x7FFF == Self::INF_EXP && self.mant << 1 != 0
+    }
+
+    // a NaN operand propagates, quieted
+    fn quiet(self) -> Self {
+        Self { sign_exp: self.sign_exp, mant: self.mant | 1 << 62 }
+    }
+
+    // `(sign, m, e)` with value `m · 2^e`, or `None` for an infinity or NaN
+    fn finite(self) -> Option<(bool, u64, i64)> {
+        let biased = i64::from(self.sign_exp & 0x7FFF);
+        if biased == i64::from(Self::INF_EXP) {
+            return None;
+        }
+        Some((self.is_neg(), self.mant, biased.max(1) - Self::BIAS - 63))
+    }
+}
+
+// IEEE 754 arithmetic on `f80` constants, each result rounded once from the
+// exact one (round to nearest-even); a NaN operand propagates quieted, an
+// invalid operation gives the default NaN
+impl std::ops::Neg for F80 {
+    type Output = Self;
+
+    fn neg(self) -> Self {
+        Self { sign_exp: self.sign_exp ^ 0x8000, mant: self.mant }
+    }
+}
+
+impl std::ops::Add for F80 {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        if self.is_nan() || other.is_nan() {
+            return if self.is_nan() { self } else { other }.quiet();
+        }
+        let (Some((sa, ma, ea)), Some((sb, mb, eb))) = (self.finite(), other.finite()) else {
+            return match (self.finite(), other.finite()) {
+                (None, None) if self.is_neg() != other.is_neg() => Self::NAN,
+                (None, _) => self,
+                _ => other,
+            };
+        };
+        if mb == 0 {
+            // x + 0 is x, and -0 + -0 is -0; +0 + -0 is +0
+            return if ma == 0 && sa != sb {
+                Self::round(false, 0, 0, false)
+            } else {
+                self
+            };
+        }
+        if ma == 0 {
+            return other;
+        }
+        // `a` has the larger exponent; b's bits beyond 63 places below a's
+        // significand only matter as a sticky bit
+        let ((sa, ma, ea), (sb, mb, eb)) = if ea >= eb {
+            ((sa, ma, ea), (sb, mb, eb))
+        } else {
+            ((sb, mb, eb), (sa, ma, ea))
+        };
+        let d = ea - eb;
+        let (a, b, e, sticky) = if d <= 63 {
+            (u128::from(ma) << d, u128::from(mb), eb, false)
+        } else {
+            let s = d - 63;
+            let b = if s >= 64 { 0 } else { mb >> s };
+            let lost = s >= 64 || mb & ((1u64 << s) - 1) != 0;
+            (u128::from(ma) << 63, u128::from(b), ea - 63, lost)
+        };
+        if sa == sb {
+            return Self::round(sa, a + b, e, sticky);
+        }
+        // a - (b + f) with 0 < f < 1 is (a - b - 1) + (1 - f): still sticky
+        match a.cmp(&b) {
+            std::cmp::Ordering::Greater => Self::round(sa, a - b - u128::from(sticky), e, sticky),
+            std::cmp::Ordering::Less => Self::round(sb, b - a, e, false),
+            std::cmp::Ordering::Equal => Self::round(false, 0, 0, false),
+        }
+    }
+}
+
+impl std::ops::Sub for F80 {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        self + -other
+    }
+}
+
+impl std::ops::Mul for F80 {
+    type Output = Self;
+
+    fn mul(self, other: Self) -> Self {
+        if self.is_nan() || other.is_nan() {
+            return if self.is_nan() { self } else { other }.quiet();
+        }
+        let neg = self.is_neg() != other.is_neg();
+        match (self.finite(), other.finite()) {
+            (Some((_, ma, ea)), Some((_, mb, eb))) => {
+                Self::round(neg, u128::from(ma) * u128::from(mb), ea + eb, false)
+            }
+            // infinity times zero is invalid
+            _ if self.is_zero() || other.is_zero() => Self::NAN,
+            _ => Self::inf(neg),
+        }
+    }
+}
+
+impl std::ops::Div for F80 {
+    type Output = Self;
+
+    fn div(self, other: Self) -> Self {
+        if self.is_nan() || other.is_nan() {
+            return if self.is_nan() { self } else { other }.quiet();
+        }
+        let neg = self.is_neg() != other.is_neg();
+        let (Some((_, ma, ea)), Some((_, mb, eb))) = (self.finite(), other.finite()) else {
+            return match (self.finite(), other.finite()) {
+                (None, None) => Self::NAN,
+                (None, _) => Self::inf(neg),
+                _ => Self::round(neg, 0, 0, false),
+            };
+        };
+        match (ma == 0, mb == 0) {
+            (true, true) => return Self::NAN,
+            (false, true) => return Self::inf(neg),
+            (true, false) => return Self::round(neg, 0, 0, false),
+            (false, false) => {}
+        }
+        // normalized significands make the quotient 64..65 bits; two more
+        // and the remainder as sticky bit suffice for one rounding
+        let (za, zb) = (ma.leading_zeros(), mb.leading_zeros());
+        let (ma, mb) = (u128::from(ma << za), u128::from(mb << zb));
+        let (q1, r1) = ((ma << 64) / mb, (ma << 64) % mb);
+        let q = (q1 << 2) | ((r1 << 2) / mb);
+        let sticky = (r1 << 2) % mb != 0;
+        let e = (ea - i64::from(za)) - (eb - i64::from(zb)) - 66;
+        Self::round(neg, q, e, sticky)
+    }
+}
+
+impl F80 {
+    /// The order of two values, `None` if either is a NaN (`-0 == +0`).
+    pub fn compare(self, other: Self) -> Option<std::cmp::Ordering> {
+        if self.is_nan() || other.is_nan() {
+            return None;
+        }
+        let key = |x: Self| {
+            let mag = i128::from(x.sign_exp & 0x7FFF) << 64 | i128::from(x.mant);
+            if x.is_neg() { -mag } else { mag }
+        };
+        Some(key(self).cmp(&key(other)))
+    }
+
+    /// The value rounded once to binary32 (`single`) or binary64, as an
+    /// `f64` (exact in `f32` when `single`).
+    pub fn to_float(self, single: bool) -> f64 {
+        let (p, emin, emax) = if single {
+            (24, -126, 127)
+        } else {
+            (53, -1022, 1023)
+        };
+        let Some((neg, m, e)) = self.finite() else {
+            if self.is_nan() {
+                // the sign and the payload's top bits survive, quieted
+                let frac = (self.mant << 1 >> 12) | 1 << 51;
+                return f64::from_bits(u64::from(self.is_neg()) << 63 | 0x7FF << 52 | frac);
+            }
+            return if self.is_neg() {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        };
+        let (r, q) = round_significand(u128::from(m), e, false, p, emin);
+        let mag = if r == 0 {
+            0.0
+        } else if q + i64::from(128 - r.leading_zeros()) - 1 > emax {
+            f64::INFINITY
+        } else {
+            // r < 2^53 and q >= -1074: both factors and the product are exact
+            let pow2 = if q >= -1022 {
+                f64::from_bits(((q + 1023) as u64) << 52)
+            } else {
+                f64::from_bits(1u64 << (q + 1074))
+            };
+            r as f64 * pow2
+        };
+        if neg { -mag } else { mag }
     }
 
     /// The exact `f80` of a binary64 (every `f64` is one).
@@ -435,6 +617,35 @@ impl F80 {
             mag
         })
     }
+}
+
+// `(m + sticky) · 2^e2` rounded to nearest-even to `p` significant bits, or
+// to the subnormal quantum 2^(emin-p+1) below the normal range: `(r, q)`
+// with the result `r · 2^q`, `r < 2^p` (0 when it rounds away). The caller
+// checks the top against its maximum exponent.
+fn round_significand(m: u128, e2: i64, sticky: bool, p: i64, emin: i64) -> (u128, i64) {
+    if m == 0 {
+        return (0, 0);
+    }
+    let top = e2 + i64::from(128 - m.leading_zeros()) - 1;
+    let mut q = (top - p + 1).max(emin - p + 1);
+    let shift = q - e2;
+    let mut r = if shift <= 0 {
+        m << -shift // exact: at most `p` bits
+    } else if shift > 128 {
+        0 // below half the quantum
+    } else {
+        let kept = m.checked_shr(shift as u32).unwrap_or(0);
+        let rem = m & (u128::MAX >> (128 - shift));
+        let half = 1u128 << (shift - 1);
+        let up = rem > half || (rem == half && (sticky || kept & 1 == 1));
+        kept + u128::from(up)
+    };
+    if r >> p != 0 {
+        r >>= 1; // rounded up to 2^p: still exact
+        q += 1;
+    }
+    (r, q)
 }
 
 // LLVM's spelling of an x86 `fp80` constant: sign/exponent then significand
@@ -1092,6 +1303,38 @@ impl FromStr for LangMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // reference bits from gcc's folding of the same expressions
+    #[test]
+    fn f80_arithmetic_rounds_once() {
+        let bits = |x: F80| (x.sign_exp, x.mant);
+        let (one, three) = (F80::from_int(false, 1), F80::from_int(false, 3));
+        let tiny = F80::round(false, 1, -16445, false);
+        assert_eq!(bits(one / three), (0x3FFD, 0xAAAA_AAAA_AAAA_AAAB));
+        assert_eq!(
+            bits(F80::from_int(false, 2) / three),
+            (0x3FFE, 0xAAAA_AAAA_AAAA_AAAB)
+        );
+        let eps = |e| F80::round(false, 1, e, false);
+        assert_eq!(bits(one + eps(-64)), (0x3FFF, 1 << 63));
+        assert_eq!(bits(one + eps(-63) + eps(-64)), (0x3FFF, (1 << 63) | 2));
+        assert_eq!(bits(one - eps(-64)), (0x3FFE, u64::MAX));
+        assert_eq!(bits(one - eps(-16000)), (0x3FFF, 1 << 63));
+        assert_eq!(bits(tiny / F80::from_int(false, 2)), (0, 0));
+        assert_eq!(bits(tiny * F80::from_f64(1.5)), (0, 2));
+        let zero = F80::from_int(false, 0);
+        assert_eq!(bits(one / zero), (0x7FFF, 1 << 63));
+        assert_eq!(bits(zero / zero), (0x7FFF, 0xC000_0000_0000_0000));
+        assert_eq!(bits(-(zero / zero)), (0xFFFF, 0xC000_0000_0000_0000));
+        assert_eq!(bits(-zero + zero), (0, 0));
+        assert_eq!((one / three).to_float(false), 1.0 / 3.0);
+        assert_eq!(
+            (one + eps(-24) + eps(-60)).to_float(true),
+            1.0 + 2f64.powi(-23)
+        );
+        assert_eq!(zero.compare(-zero), Some(std::cmp::Ordering::Equal));
+        assert_eq!((zero / zero).compare(one), None);
+    }
 
     #[test]
     fn lang_mode_spellings() {

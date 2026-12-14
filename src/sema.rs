@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -2943,11 +2944,8 @@ impl Sema {
                 Some(c) => Some(StaticConst::Int(c)),
                 None => static_const(&v.val),
             },
-            ScalarTy::Ptr | ScalarTy::Float | ScalarTy::Double => static_const(&v.val),
-            ScalarTy::LongDouble => {
-                return Err(span.into_error(anyhow!(
-                    "`long double` objects with static storage duration are not yet supported (TBD)"
-                )));
+            ScalarTy::Ptr | ScalarTy::Float | ScalarTy::Double | ScalarTy::LongDouble => {
+                static_const(&v.val)
             }
         };
         let Some(value) = value else {
@@ -5349,14 +5347,15 @@ fn is_readonly(ty: &CType) -> bool {
 }
 
 /// The value of a static initializer (N3220 6.6p7–p9): an arithmetic
-/// constant — an integer in canonical form, or a floating value held as an
-/// `f64` exactly representable in its C type, as `FloatLit` is — or an
-/// address constant: a static object's or a function's address plus a byte
-/// offset.
+/// constant — an integer in canonical form, a `float`/`double` value held
+/// as an `f64` exactly representable in its C type, as `FloatLit` is, or a
+/// `long double` one as its exact `F80` — or an address constant: a static
+/// object's or a function's address plus a byte offset.
 #[derive(Clone, Copy)]
 enum StaticConst {
     Int(i64),
     Float(f64),
+    LongDouble(F80),
     Addr(RelocTarget, i64),
 }
 
@@ -5368,16 +5367,21 @@ enum StaticConst {
 fn static_const(e: &ValExpr) -> Option<StaticConst> {
     let int = |e: &ValExpr| match static_const(e)? {
         StaticConst::Int(v) => Some(v),
-        StaticConst::Float(_) | StaticConst::Addr(..) => None,
+        _ => None,
     };
     let float = |e: &ValExpr| match static_const(e)? {
         StaticConst::Float(x) => Some(x),
-        StaticConst::Int(_) | StaticConst::Addr(..) => None,
+        _ => None,
     };
-    // a scalar tested against zero (`!`, `&&`, `||`, `?:`)
+    let long_double = |e: &ValExpr| match static_const(e)? {
+        StaticConst::LongDouble(x) => Some(x),
+        _ => None,
+    };
+    // a scalar tested against zero (`!`, `&&`, `||`, `?:`); a NaN is true
     let truth = |e: &ValExpr| match static_const(e)? {
         StaticConst::Int(v) => Some(v != 0),
         StaticConst::Float(x) => Some(x != 0.0),
+        StaticConst::LongDouble(x) => Some(!x.is_zero()),
         StaticConst::Addr(..) => None,
     };
     let known = |c: ConstVal| match c {
@@ -5395,7 +5399,33 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
         // a function designator's address (6.3.2.1p4)
         ValExprKind::FuncAddr(id) => Some(StaticConst::Addr(RelocTarget::Func(*id), 0)),
         ValExprKind::FloatLit(x) => Some(StaticConst::Float(*x)),
+        ValExprKind::LongDoubleLit(x) => Some(StaticConst::LongDouble(*x)),
+        ValExprKind::FloatNeg(expr) if e.ty() == ScalarTy::LongDouble => {
+            Some(StaticConst::LongDouble(-long_double(expr)?))
+        }
         ValExprKind::FloatNeg(expr) => Some(StaticConst::Float(-float(expr)?)),
+        // `long double` arithmetic rounds once, from the exact result
+        ValExprKind::FloatBin { op, lhs, rhs } if e.ty() == ScalarTy::LongDouble => {
+            let (l, r) = (long_double(lhs)?, long_double(rhs)?);
+            Some(StaticConst::LongDouble(match op {
+                FBinOp::Add => l + r,
+                FBinOp::Sub => l - r,
+                FBinOp::Mul => l * r,
+                FBinOp::Div => l / r,
+            }))
+        }
+        ValExprKind::FloatCmp { pred, lhs, rhs } if lhs.ty() == ScalarTy::LongDouble => {
+            let order = long_double(lhs)?.compare(long_double(rhs)?);
+            let holds = match pred {
+                FPred::UNe => order != Some(Ordering::Equal),
+                FPred::OEq => order == Some(Ordering::Equal),
+                FPred::OLt => order == Some(Ordering::Less),
+                FPred::OLe => matches!(order, Some(Ordering::Less | Ordering::Equal)),
+                FPred::OGt => order == Some(Ordering::Greater),
+                FPred::OGe => matches!(order, Some(Ordering::Greater | Ordering::Equal)),
+            };
+            Some(StaticConst::Int(holds as i64))
+        }
         // `f32` operands are exact in `f64`, whose 53 bits make one more
         // rounding to `f32` of a +, -, *, / result innocuous
         ValExprKind::FloatBin { op, lhs, rhs } => {
@@ -5421,6 +5451,28 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
         }
         ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => static_place(place),
         ValExprKind::Convert(inner) => match static_const(inner)? {
+            // every 64-bit integer and every `f64` is exact in `f80`
+            StaticConst::Int(v) if e.ty() == ScalarTy::LongDouble => {
+                let neg = inner.ty().is_signed() && v < 0;
+                let mag = if neg { v.unsigned_abs() } else { v as u64 };
+                Some(StaticConst::LongDouble(F80::from_int(neg, mag)))
+            }
+            StaticConst::Float(x) if e.ty() == ScalarTy::LongDouble => {
+                Some(StaticConst::LongDouble(F80::from_f64(x)))
+            }
+            // from `long double`, rounded once straight to the target
+            StaticConst::LongDouble(x) => match e.ty() {
+                ScalarTy::LongDouble => Some(StaticConst::LongDouble(x)),
+                ScalarTy::Float => Some(StaticConst::Float(x.to_float(true))),
+                ScalarTy::Double => Some(StaticConst::Float(x.to_float(false))),
+                ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int(!x.is_zero() as i64)),
+                ScalarTy::Int(i) => {
+                    let t = x.trunc_i128()?;
+                    let (lo, hi) = i.range();
+                    (lo <= t && t <= hi).then_some(StaticConst::Int(t as i64))
+                }
+                ScalarTy::Ptr => None,
+            },
             // to `float` directly, never through `double`: one rounding
             StaticConst::Int(v) => match (inner.ty(), e.ty()) {
                 (ScalarTy::Int(i), ScalarTy::Float) if !i.is_signed() => {
@@ -5456,7 +5508,7 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
             match static_const(ptr)? {
                 StaticConst::Int(v) => Some(StaticConst::Int(v.wrapping_add(step))),
                 StaticConst::Addr(id, off) => Some(StaticConst::Addr(id, off.checked_add(step)?)),
-                StaticConst::Float(_) => None,
+                StaticConst::Float(_) | StaticConst::LongDouble(_) => None,
             }
         }
         // GNU C folds the distance between two addresses in one object
@@ -5515,7 +5567,7 @@ fn static_place(place: &Place) -> Option<StaticConst> {
                 off.checked_add(i64::try_from(*offset).ok()?)?,
             )),
             StaticConst::Int(v) => Some(StaticConst::Int(v.wrapping_add(*offset as i64))),
-            StaticConst::Float(_) => None,
+            StaticConst::Float(_) | StaticConst::LongDouble(_) => None,
         },
         PlaceKind::Local(_) | PlaceKind::Agg(_) => None,
     }
@@ -5580,6 +5632,15 @@ fn write_scalar(
 ) {
     let size = ty.machine_ty().size();
     relocs.retain(|r| r.offset + 8 <= offset || r.offset >= offset + size);
+    // x87 extended: the significand, then sign and exponent, then six zero
+    // bytes of padding (as gcc emits them)
+    if let StaticConst::LongDouble(x) = value {
+        let slot = &mut bytes[offset..offset + size];
+        slot[..8].copy_from_slice(&x.mant.to_le_bytes());
+        slot[8..10].copy_from_slice(&x.sign_exp.to_le_bytes());
+        slot[10..].fill(0);
+        return;
+    }
     let bits = match value {
         StaticConst::Addr(target, addend) => {
             relocs.push(DataReloc { offset, target, addend });
@@ -5588,6 +5649,7 @@ fn write_scalar(
         StaticConst::Int(v) => v,
         StaticConst::Float(x) if ty == ScalarTy::Float => i64::from((x as f32).to_bits()),
         StaticConst::Float(x) => x.to_bits() as i64,
+        StaticConst::LongDouble(_) => unreachable!("written above"),
     };
     bytes[offset..offset + size].copy_from_slice(&bits.to_le_bytes()[..size]);
 }
