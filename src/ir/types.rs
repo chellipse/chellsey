@@ -167,6 +167,56 @@ impl InstKind {
         }
     }
 
+    /// `slot`, for renumbering slots in place.
+    #[allow(dead_code)] // first non-test consumer: mem2reg (B3)
+    pub fn slot_mut(&mut self) -> Option<&mut SlotId> {
+        match self {
+            InstKind::Load { slot, .. }
+            | InstKind::Store { slot, .. }
+            | InstKind::SlotAddr { slot, .. } => Some(slot),
+            InstKind::IBin { .. }
+            | InstKind::ICmp { .. }
+            | InstKind::FBin { .. }
+            | InstKind::FCmp { .. }
+            | InstKind::FNeg { .. }
+            | InstKind::Convert { .. }
+            | InstKind::FuncAddr { .. }
+            | InstKind::GlobalAddr { .. }
+            | InstKind::LoadPtr { .. }
+            | InstKind::StorePtr { .. }
+            | InstKind::Copy { .. }
+            | InstKind::VaStart { .. }
+            | InstKind::VaArg { .. }
+            | InstKind::Trap
+            | InstKind::Call { .. } => None,
+        }
+    }
+
+    /// The register this instruction defines (`Inst::dst`), for renaming it.
+    #[allow(dead_code)] // first non-test consumer: mem2reg (B3)
+    pub fn dst_mut(&mut self) -> Option<&mut RegId> {
+        match self {
+            InstKind::IBin { dst, .. }
+            | InstKind::ICmp { dst, .. }
+            | InstKind::FBin { dst, .. }
+            | InstKind::FCmp { dst, .. }
+            | InstKind::FNeg { dst, .. }
+            | InstKind::Convert { dst, .. }
+            | InstKind::Load { dst, .. }
+            | InstKind::SlotAddr { dst, .. }
+            | InstKind::FuncAddr { dst, .. }
+            | InstKind::GlobalAddr { dst, .. }
+            | InstKind::LoadPtr { dst, .. }
+            | InstKind::VaArg { dst, .. } => Some(dst),
+            InstKind::Call { dst, .. } => dst.as_mut(),
+            InstKind::Store { .. }
+            | InstKind::StorePtr { .. }
+            | InstKind::Copy { .. }
+            | InstKind::Trap
+            | InstKind::VaStart { .. } => None,
+        }
+    }
+
     /// The machine type of the register this instruction defines, present
     /// exactly when `Inst::dst` is: the operation's result type. A 0/1
     /// comparison is an `i32` (C's `int`); a conversion yields its target,

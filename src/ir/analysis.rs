@@ -392,6 +392,273 @@ pub(crate) fn loop_depth(cfg: &Cfg, doms: &Dominators) -> Vec<u32> {
     depth
 }
 
+// ----- registers ------------------------------------------------------------
+
+/// One past the highest register a function defines or uses: the first id
+/// a pass may hand out fresh.
+#[allow(dead_code)] // consumer: mem2reg (B3)
+pub(crate) fn reg_bound(func: &Function) -> u32 {
+    let mut bound = 0;
+    let mut see = |v: &Value| {
+        if let Value::Reg(r) = v {
+            bound = bound.max(r.0 + 1);
+        }
+    };
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Some(dst) = inst.dst() {
+                see(&Value::Reg(dst));
+            }
+            inst.kind.uses().for_each(&mut see);
+        }
+        block.term.uses().for_each(&mut see);
+    }
+    bound
+}
+
+/// Where a register is defined or used: an instruction of a block, or
+/// (`inst: None`) its terminator.
+#[allow(dead_code)] // consumer: mem2reg (B3)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Site {
+    pub block: usize,
+    pub inst: Option<usize>,
+}
+
+/// Every register's definition and uses (one use per operand occurrence,
+/// in block and operand order). A snapshot: passes that rewrite operands
+/// rebuild it, or finish with one `Subst::apply`.
+#[allow(dead_code)] // consumer: mem2reg (B3)
+pub(crate) struct DefUse {
+    defs: Vec<Option<Site>>,
+    uses: Vec<Vec<Site>>,
+}
+
+#[allow(dead_code)] // consumer: mem2reg (B3)
+impl DefUse {
+    pub(crate) fn new(func: &Function) -> Self {
+        let bound = reg_bound(func) as usize;
+        let mut defs = vec![None; bound];
+        let mut uses = vec![Vec::new(); bound];
+        for (b, block) in func.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                let site = Site { block: b, inst: Some(i) };
+                if let Some(dst) = inst.dst() {
+                    defs[dst.0 as usize] = Some(site);
+                }
+                for v in inst.kind.uses() {
+                    if let Value::Reg(r) = v {
+                        uses[r.0 as usize].push(site);
+                    }
+                }
+            }
+            for v in block.term.uses() {
+                if let Value::Reg(r) = v {
+                    uses[r.0 as usize].push(Site { block: b, inst: None });
+                }
+            }
+        }
+        DefUse { defs, uses }
+    }
+
+    pub(crate) fn def(&self, r: RegId) -> Option<Site> {
+        self.defs.get(r.0 as usize).copied().flatten()
+    }
+
+    pub(crate) fn uses(&self, r: RegId) -> &[Site] {
+        self.uses.get(r.0 as usize).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Pending register replacements ("replace all uses of `%r` with `v`"),
+/// applied to a whole function in one sweep. Chains resolve to their end
+/// with path compression; a replacement that would close a cycle panics.
+/// Applying rewrites operands only: removing the replaced definitions is
+/// the caller's job.
+#[allow(dead_code)] // consumer: mem2reg (B3)
+#[derive(Default)]
+pub(crate) struct Subst {
+    map: Vec<Option<Value>>,
+}
+
+#[allow(dead_code)] // consumer: mem2reg (B3)
+impl Subst {
+    pub(crate) fn replace(&mut self, reg: RegId, with: Value) {
+        let to = self.resolve(with);
+        assert!(
+            to != Value::Reg(reg),
+            "substitution of {reg} closes a cycle"
+        );
+        let i = reg.0 as usize;
+        if i >= self.map.len() {
+            self.map.resize(i + 1, None);
+        }
+        self.map[i] = Some(to);
+    }
+
+    /// What `v` stands for once every replacement is applied.
+    pub(crate) fn resolve(&mut self, v: Value) -> Value {
+        let mut path = Vec::new();
+        let mut cur = v;
+        while let Value::Reg(r) = cur
+            && let Some(Some(next)) = self.map.get(r.0 as usize)
+        {
+            path.push(r);
+            cur = *next;
+        }
+        for r in path {
+            self.map[r.0 as usize] = Some(cur);
+        }
+        cur
+    }
+
+    pub(crate) fn apply(&mut self, func: &mut Function) {
+        for block in &mut func.blocks {
+            for inst in &mut block.insts {
+                for v in inst.kind.uses_mut() {
+                    *v = self.resolve(*v);
+                }
+            }
+            for v in block.term.uses_mut() {
+                *v = self.resolve(*v);
+            }
+        }
+    }
+}
+
+// ----- edits ----------------------------------------------------------------
+
+/// Delete the blocks unreachable from `bb0` and renumber the rest densely,
+/// keeping their order. Whether anything was removed.
+#[allow(dead_code)] // consumer: mem2reg (B3)
+pub(crate) fn remove_unreachable(func: &mut Function) -> bool {
+    let cfg = Cfg::new(func);
+    if cfg.rpo.len() == func.blocks.len() {
+        return false;
+    }
+    let mut new_id = vec![None; func.blocks.len()];
+    let mut next = 0;
+    for (b, id) in new_id.iter_mut().enumerate() {
+        if cfg.reachable(b) {
+            *id = Some(BlockId(next));
+            next += 1;
+        }
+    }
+    let blocks = std::mem::take(&mut func.blocks);
+    for (b, mut block) in blocks.into_iter().enumerate() {
+        let Some(id) = new_id[b] else {
+            continue;
+        };
+        block.id = id;
+        for edge in block.term.edges_mut() {
+            edge.block = new_id[edge.block.0 as usize].expect("a reachable block's successor");
+        }
+        func.blocks.push(block);
+    }
+    true
+}
+
+/// Renumber registers densely from `%0`, in order of definition (block,
+/// then instruction order).
+#[allow(dead_code)] // consumers: mem2reg (B3), before frame layout
+pub(crate) fn renumber_regs(func: &mut Function) {
+    let mut new_id: Vec<Option<RegId>> = vec![None; reg_bound(func) as usize];
+    let mut next = 0;
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        if let Some(dst) = inst.dst() {
+            new_id[dst.0 as usize] = Some(RegId(next));
+            next += 1;
+        }
+    }
+    let rename = |v: &mut Value| {
+        if let Value::Reg(r) = v {
+            *r = new_id[r.0 as usize].expect("every used register is defined");
+        }
+    };
+    for block in &mut func.blocks {
+        for inst in &mut block.insts {
+            if let Some(dst) = inst.kind.dst_mut() {
+                *dst = new_id[dst.0 as usize].expect("renamed above");
+            }
+            inst.kind.uses_mut().for_each(rename);
+        }
+        block.term.uses_mut().for_each(rename);
+    }
+}
+
+/// Drop the slots no instruction names and renumber the rest densely,
+/// keeping their order; the first `params` slots (the parameters, which the
+/// prologue writes) always stay, as `$0..$params`.
+#[allow(dead_code)] // consumer: mem2reg (B3)
+pub(crate) fn compact_slots(func: &mut Function, params: usize) {
+    let mut used = vec![false; func.slots.len()];
+    used[..params].fill(true);
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        if let Some(s) = inst.kind.slot() {
+            used[s.0 as usize] = true;
+        }
+    }
+    let mut new_id = vec![None; func.slots.len()];
+    let mut slots = Vec::new();
+    for (i, slot) in func.slots.iter().enumerate() {
+        if used[i] {
+            new_id[i] = Some(SlotId(slots.len() as u32));
+            slots.push(*slot);
+        }
+    }
+    func.slots = slots;
+    for inst in func.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Some(s) = inst.kind.slot_mut() {
+            *s = new_id[s.0 as usize].expect("a named slot is kept");
+        }
+    }
+}
+
+/// Point edge `edge` (in `Terminator::edges` order) of block `block` at
+/// `to`, arguments included.
+#[allow(dead_code)] // consumers: the CFG passes (B5/B6)
+pub(crate) fn retarget(func: &mut Function, block: usize, edge: usize, to: BlockCall) {
+    let slot = func.blocks[block]
+        .term
+        .edges_mut()
+        .nth(edge)
+        .expect("the block has that edge");
+    *slot = to;
+}
+
+/// Split each critical edge (from a block with several edges to one with
+/// several incoming edges) that `split` selects: a new block, appended,
+/// takes over the edge's target and arguments, and the edge branches to it
+/// instead. Returns how many edges were split.
+#[allow(dead_code)] // consumers: SSA destruction in the backend (B1, R*)
+pub(crate) fn split_critical_edges(
+    func: &mut Function,
+    mut split: impl FnMut(&BlockCall) -> bool,
+) -> usize {
+    let mut incoming = vec![0usize; func.blocks.len()];
+    for edge in func.blocks.iter().flat_map(|b| b.term.edges()) {
+        incoming[edge.block.0 as usize] += 1;
+    }
+    let mut added = Vec::new();
+    let first_new = func.blocks.len();
+    for block in &mut func.blocks {
+        if block.term.edges().count() < 2 {
+            continue;
+        }
+        for edge in block.term.edges_mut() {
+            if incoming[edge.block.0 as usize] < 2 || !split(edge) {
+                continue;
+            }
+            let id = BlockId((first_new + added.len()) as u32);
+            let target = std::mem::replace(edge, BlockCall::new(id));
+            added.push(Block { id, insts: Vec::new(), term: Terminator::Br(target) });
+        }
+    }
+    let count = added.len();
+    func.blocks.extend(added);
+    count
+}
+
 /// A builder for hand-written test functions, for this module's tests and
 /// later pass tests: `Builder::new` starts `@f` with its parameter slots and
 /// an empty `bb0`; `block` appends a block, `at` selects the block that
@@ -572,6 +839,155 @@ mod tests {
         assert_eq!(loop_depth(&cfg, &doms), vec![0, 0, 0, 0]);
     }
 
+    #[test]
+    fn remove_unreachable_renumbers_in_order() {
+        let mut prog = loop_program();
+        // make bb2 dead too: the header's back edge from bb2 disappears
+        prog.funcs[0].blocks[1].term = Terminator::cond_br(r(0), b(3), b(4));
+        assert!(remove_unreachable(&mut prog.funcs[0]));
+        assert!(!remove_unreachable(&mut prog.funcs[0]));
+        assert_eq!(
+            prog.to_string(),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    br bb1\n\
+             bb1:\n    condbr %0, bb2, bb3\nbb2:\n    br bb1\nbb3:\n    ret %0\n}\n"
+        );
+    }
+
+    #[test]
+    fn def_use_and_substitution() {
+        let mut f = Builder::new(&[], Some(AbiParam::i64()));
+        f.add(0, Value::Const(1), Value::Const(2))
+            .add(1, r(0), r(0))
+            .add(2, r(1), Value::Const(3))
+            .ret(Some(r(2)));
+        let mut prog = f.finish();
+        let func = &mut prog.funcs[0];
+        assert_eq!(reg_bound(func), 3);
+        let du = DefUse::new(func);
+        let at = |inst| Site { block: 0, inst };
+        assert_eq!(du.def(RegId(1)), Some(at(Some(1))));
+        assert_eq!(du.uses(RegId(0)), &[at(Some(1)), at(Some(1))]);
+        assert_eq!(du.uses(RegId(2)), &[at(None)]);
+        assert_eq!(du.def(RegId(9)), None);
+        assert!(du.uses(RegId(9)).is_empty());
+
+        let mut subst = Subst::default();
+        subst.replace(RegId(1), r(0));
+        subst.replace(RegId(0), Value::Const(7));
+        assert_eq!(subst.resolve(r(1)), Value::Const(7));
+        subst.apply(func);
+        let text = prog.to_string();
+        assert!(
+            text.contains("%1 = add i64 7, 7\n    %2 = add i64 7, 3\n    ret %2"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "closes a cycle")]
+    fn substitution_cycle_panics() {
+        let mut subst = Subst::default();
+        subst.replace(RegId(1), r(0));
+        subst.replace(RegId(0), r(1));
+    }
+
+    #[test]
+    fn renumber_registers_and_compact_slots() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        f.slot(Type::I32); // never named: compacted away
+        let used = f.slot(Type::I64);
+        f.load(9, SlotId(0))
+            .add(5, r(9), Value::Const(1))
+            .store(used, r(5));
+        let next = f.block();
+        f.br(next).at(next).load(7, used).ret(Some(r(7)));
+        let mut prog = f.finish();
+        renumber_regs(&mut prog.funcs[0]);
+        compact_slots(&mut prog.funcs[0], 1);
+        assert_eq!(
+            prog.to_string(),
+            "fn @f(i64) -> i64 {\n    $0: i64\n    $1: i64\nbb0:\n    %0 = load i64 $0\n    \
+             %1 = add i64 %0, 1\n    store i64 %1, $1\n    br bb1\n\
+             bb1:\n    %2 = load i64 $1\n    ret %2\n}\n"
+        );
+    }
+
+    #[test]
+    fn split_only_selected_critical_edges() {
+        let mut f = Builder::new(&[], None);
+        let (one, two, three) = (f.block(), f.block(), f.block());
+        f.term(Terminator::CondBr {
+            cond: Value::Const(1),
+            then_bb: BlockCall { block: two, args: vec![Value::Const(4)] },
+            else_bb: BlockCall::new(one),
+        });
+        f.at(one).cond_br(Value::Const(0), two, three);
+        let mut prog = f.finish();
+        let func = &mut prog.funcs[0];
+        assert_eq!(split_critical_edges(func, |e| !e.args.is_empty()), 1);
+        assert_eq!(split_critical_edges(func, |_| true), 1);
+        assert_eq!(split_critical_edges(func, |_| true), 0);
+        retarget(
+            func,
+            1,
+            1,
+            BlockCall { block: two, args: vec![Value::Const(5)] },
+        );
+        assert_eq!(
+            prog.to_string(),
+            "fn @f() -> void {\nbb0:\n    condbr 1, bb4, bb1\nbb1:\n    condbr 0, bb5, bb2(5)\n\
+             bb2:\n    ret void\nbb3:\n    ret void\nbb4:\n    br bb2(4)\nbb5:\n    br bb2\n}\n"
+        );
+    }
+
+    // A switch has one edge per case plus its default, several of them
+    // possibly to one block: every service sees each edge separately.
+    #[test]
+    fn switch_edges_reach_every_service() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let (one, two) = (f.block(), f.block());
+        f.load(0, SlotId(0)).term(Terminator::Switch {
+            scrut: r(0),
+            ty: Type::I64,
+            signed: true,
+            cases: vec![
+                (1, 1, BlockCall { block: one, args: vec![r(0)] }),
+                (2, 3, BlockCall::new(one)),
+                (7, 7, BlockCall::new(two)),
+            ],
+            default: BlockCall::new(two),
+        });
+        f.at(one).ret(Some(r(0)));
+        f.at(two).ret(Some(Value::Const(0)));
+        let mut prog = f.finish();
+        let func = &mut prog.funcs[0];
+        let cfg = Cfg::new(func);
+        assert_eq!(cfg.succs[0], vec![1, 1, 2, 2]);
+        assert_eq!(
+            (cfg.preds[1].clone(), cfg.preds[2].clone()),
+            (vec![0, 0], vec![0, 0])
+        );
+        let doms = Dominators::new(&cfg);
+        assert_eq!((doms.idom(1), doms.idom(2)), (Some(0), Some(0)));
+        assert!(doms.frontiers(&cfg).iter().all(Vec::is_empty));
+        assert_eq!(DefUse::new(func).uses(RegId(0)).len(), 3);
+
+        let mut subst = Subst::default();
+        subst.replace(RegId(0), Value::Const(9));
+        subst.apply(func);
+        assert_eq!(split_critical_edges(func, |e| !e.args.is_empty()), 1);
+        assert_eq!(split_critical_edges(func, |_| true), 3);
+        retarget(func, 0, 3, BlockCall::new(one));
+        assert!(remove_unreachable(func));
+        assert_eq!(
+            prog.to_string(),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    \
+             switch si64 9, default bb1, 1 -> bb3, 2..3 -> bb4, 7 -> bb5\n\
+             bb1:\n    ret 9\nbb2:\n    ret 0\nbb3:\n    br bb1(9)\nbb4:\n    br bb1\n\
+             bb5:\n    br bb2\n}\n"
+        );
+    }
+
     fn chain(n: usize) -> Function {
         let blocks = (0..n)
             .map(|i| {
@@ -659,9 +1075,18 @@ mod tests {
     fn random_function(rng: &mut XorShift, n: usize) -> Function {
         let mut func = chain(0);
         for i in 0..n {
-            let term = match rng.below(5) {
+            let term = match rng.below(6) {
                 0 => Terminator::Ret(None),
                 1 | 2 => Terminator::br(b(rng.below(n) as u32)),
+                5 => Terminator::Switch {
+                    scrut: Value::Const(0),
+                    ty: Type::I64,
+                    signed: true,
+                    cases: (0..1 + rng.below(4) as i64)
+                        .map(|v| (v, v, BlockCall::new(b(rng.below(n) as u32))))
+                        .collect(),
+                    default: BlockCall::new(b(rng.below(n) as u32)),
+                },
                 _ => Terminator::cond_br(
                     Value::Const(1),
                     b(rng.below(n) as u32),
@@ -705,7 +1130,7 @@ mod tests {
         let (mut irreducible, mut with_dead) = (0, 0);
         for _ in 0..10_000 {
             let n = 1 + rng.below(30);
-            let func = random_function(&mut rng, n);
+            let mut func = random_function(&mut rng, n);
             let cfg = Cfg::new(&func);
             let doms = Dominators::new(&cfg);
             let dom = naive_dominators(&cfg);
@@ -803,6 +1228,19 @@ mod tests {
                     })
                     .count();
                 assert_eq!(depth[x], count as u32, "depth of {x}");
+            }
+            // removing the unreachable blocks keeps the reachable graph
+            let old_succs = cfg.succs.clone();
+            remove_unreachable(&mut func);
+            let after = Cfg::new(&func);
+            assert_eq!(after.len(), reach.len());
+            assert_eq!(after.rpo.len(), reach.len());
+            for (new, &old) in reach.iter().enumerate() {
+                let mapped: Vec<usize> = old_succs[old]
+                    .iter()
+                    .map(|s| reach.binary_search(s).expect("kept"))
+                    .collect();
+                assert_eq!(after.succs[new], mapped);
             }
         }
         assert!(
