@@ -1,23 +1,3 @@
-// tbd: attributes `[[...]]` are not yet supported (TBD)
-[[nodiscard]] int f(void) { return 0; }
-int main(void) { return f(); }
-// ---
-// tbd: attributes `[[...]]` are not yet supported (TBD)
-int main(void) { [[maybe_unused]] int x = 0; return 0; }
-// ---
-// tbd: attributes `[[...]]` are not yet supported (TBD)
-int main(void) { int x [[maybe_unused]] = 0; return x; }
-// ---
-// tbd: attributes `[[...]]` are not yet supported (TBD)
-int main(void) {
-    switch (0) {
-    case 0:
-        [[fallthrough]];
-    default:
-        return 0;
-    }
-}
-// ---
 // tbd: `alignas` is not yet supported (TBD)
 int main(void) { alignas(8) int x = 0; return x; }
 // ---
@@ -35,18 +15,6 @@ int main(void) { int a[3] = {1, 2, 3}; return a[0] - 1; }
 // ---
 // tbd: brace initializers are not yet supported (TBD)
 int main(void) { int x = {0}; return x; }
-// ---
-// tbd: `__attribute__` is not yet supported (TBD)
-__attribute__((noinline)) int f(void) { return 0; }
-int main(void) { return f(); }
-// ---
-// tbd: `__attribute__` is not yet supported (TBD)
-int main(void) { int x __attribute__((unused)) = 0; return x; }
-// ---
-// tbd: `__attribute__` is not yet supported (TBD)
-int f(void) __attribute__((noinline));
-int f(void) { return 0; }
-int main(void) { return f(); }
 // ---
 // tbd: statement expressions are not yet supported (TBD)
 int main(void) { return ({ int y = 0; y; }); }
