@@ -8,7 +8,12 @@
 typedef __SIZE_TYPE__ size_t;
 typedef __PTRDIFF_TYPE__ ptrdiff_t;
 typedef __WCHAR_TYPE__ wchar_t;
+/* wint_t is not part of the public <stddef.h> definitions (gcc and
+   clang provide it only to a partial inclusion asking for it, the
+   __need_wint_t mechanism glibc's internal headers use) */
+#if defined(__need_wint_t)
 typedef __WINT_TYPE__ wint_t;
+#endif
 
 #ifndef NULL
 #define NULL ((void *)0)
