@@ -13,8 +13,12 @@ line if it has one (as in run.py), else c23. gcc's base64 form of a large `#embe
 (`#embed "." __gnu__::__base64__("...")`) is decoded back into the integer list
 both compilers print for small resources.
 
-Usage: ./pp_diff.py [-v] [PATH...]   (default: every c_test_files/**/*.c)
-Exit status is 0 iff every compared file matched.
+Usage: ./pp_diff.py [-v] [--fail-on-unexpected-skip] [PATH...]
+       (default: every c_test_files/**/*.c)
+Exit status is 0 iff every compared file matched. `--fail-on-unexpected-skip`
+(CI's mode) also fails when our compiler rejects a file outside errors/ and
+tbd/ — a positive test silently dropping out of the comparison — instead of
+merely skipping it.
 """
 
 import argparse
@@ -123,6 +127,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("paths", nargs="*", type=Path)
     ap.add_argument("-v", "--verbose", action="store_true", help="also list skipped files")
+    ap.add_argument(
+        "--fail-on-unexpected-skip", action="store_true",
+        help="fail if our compiler rejects a file outside errors/ and tbd/ (a silent coverage loss)",
+    )
     args = ap.parse_args()
 
     subprocess.run(["cargo", "build", "--quiet"], cwd=ROOT, check=True)
@@ -132,6 +140,7 @@ def main() -> int:
     gcc = [os.environ["REFCC"], *(f for f in shlex.split(os.environ["REFCC_FLAGS"]) if f.startswith("-I"))]
 
     matched, mismatched, skipped, gcc_failed, system_header = [], [], [], [], []
+    unexpected_skips = []
     for path in files:
         if includes_system_header(path):
             system_header.append(path)
@@ -139,7 +148,13 @@ def main() -> int:
         std = std_flag(path)
         ours = run([BIN, std, "-E", "-P", path])
         if ours.returncode != 0:
-            skipped.append(path)
+            rel = path.relative_to(ROOT)
+            area = rel.parts[1] if len(rel.parts) > 1 and rel.parts[0] == "c_test_files" else rel.parts[0]
+            if args.fail_on_unexpected_skip and area not in ("errors", "tbd"):
+                unexpected_skips.append(path)
+                print(f"UNEXPECTED SKIP {rel}\n{CRATE_NAME} rejects a test outside errors/ and tbd/")
+            else:
+                skipped.append(path)
             continue
         ref = run([*gcc, std, "-E", "-P", path])
         if ref.returncode != 0:
@@ -165,7 +180,9 @@ def main() -> int:
         f"({len(skipped)} skipped: {CRATE_NAME} rejects them; {len(gcc_failed)} skipped: gcc rejects them; "
         f"{len(system_header)} skipped: system header text differs by implementation)"
     )
-    return 0 if not mismatched else 1
+    if unexpected_skips:
+        print(f"{len(unexpected_skips)} unexpected skip(s): {CRATE_NAME} rejects positive tests")
+    return 0 if not mismatched and not unexpected_skips else 1
 
 
 if __name__ == "__main__":

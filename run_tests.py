@@ -38,7 +38,10 @@ and each (unit, mode) cell is counted as: all agree; (a) gcc != clang, with
 by a reference's UB screen (no evidence either way). (d) lists units whose
 compilers change verdict at different mode boundaries. It prints per-mode
 counts and the lists, writes target/matrix/report.json, and exits 0 unless a
-worker broke: it reports, it doesn't judge.
+worker broke: it reports, it doesn't judge. `--fail-on-alone` narrows that:
+exit 1 if any non-tbd unit is category (b) (we disagree with both references
+— the one verdict no dialect difference explains); CI's nightly matrix uses
+it as a gate.
 """
 
 import argparse
@@ -218,7 +221,7 @@ def print_entry(e: dict, tag: str = ""):
             print(f"      {k}: {shown}")
 
 
-def report_matrix(records: list[dict], versions: dict[str, str]) -> int:
+def report_matrix(records: list[dict], versions: dict[str, str], fail_on_alone: bool = False) -> int:
     """Print the matrix summary and lists; write the JSON report."""
     errors = [r for r in records if "error" in r]
     counts, entries = classify(records)
@@ -283,10 +286,15 @@ def report_matrix(records: list[dict], versions: dict[str, str]) -> int:
         "records": records,
     }, indent=1))
     print(f"\nJSON report: {REPORT.relative_to(ROOT)}")
-    return 1 if errors else 0
+    alone = [e for e in entries[ALONE] if not e["known_gap"]]
+    if fail_on_alone:
+        print(f"non-tbd units where {CRATE_NAME} disagrees with both references: {len(alone)}")
+        for e in alone:
+            print(f"  {e['unit']}")
+    return 1 if errors or (fail_on_alone and alone) else 0
 
 
-def run_matrix(files: list[Path], jobs: int) -> int:
+def run_matrix(files: list[Path], jobs: int, fail_on_alone: bool = False) -> int:
     """`--matrix`: every file under every -std= mode with gcc, clang and us."""
     if "REFCLANG" not in os.environ:
         print("--matrix needs REFCLANG/REFCLANG_FLAGS: re-enter `nix develop`", file=sys.stderr)
@@ -309,7 +317,7 @@ def run_matrix(files: list[Path], jobs: int) -> int:
             records.append(fut.result())
             if sys.stderr.isatty():
                 print(f"\r  {i}/{len(files)} files", end="", file=sys.stderr, flush=True)
-    return report_matrix(sorted(records, key=lambda r: r["file"]), versions)
+    return report_matrix(sorted(records, key=lambda r: r["file"]), versions, fail_on_alone)
 
 
 def main() -> int:
@@ -325,6 +333,10 @@ def main() -> int:
     ap.add_argument(
         "--failed-only", action="store_true",
         help="print only non-passing files (failures and unexpected tbd/ passes)",
+    )
+    ap.add_argument(
+        "--fail-on-alone", action="store_true",
+        help="with --matrix: exit 1 if any non-tbd unit disagrees with both gcc and clang",
     )
     ap.add_argument(
         "--matrix", action="store_true",
@@ -352,10 +364,12 @@ def main() -> int:
         return 1
     os.environ["CC_BIN"] = str(BIN)
 
+    if args.fail_on_alone and not args.matrix:
+        ap.error("--fail-on-alone needs --matrix")
     if args.jobs < 1:
         ap.error("-j/--jobs must be at least 1")
     if args.matrix:
-        return run_matrix(files, args.jobs)
+        return run_matrix(files, args.jobs, args.fail_on_alone)
 
     def is_tbd(rel: Path) -> bool:
         return bool(rel.parts) and rel.parts[0] == "tbd"
