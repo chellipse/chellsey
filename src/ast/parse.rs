@@ -1226,11 +1226,19 @@ impl Parser {
         // one: `(*(*p))` nests as deep as `**p`.
         let base = self.depth;
         let mut ptrs: Vec<(Quals, Vec<Attr>)> = Vec::new();
-        while self.at(TokenKind::Punct(Punct::Star)) {
+        // Attributes before a `*` (`int (__attribute__((x)) *)p`, in a
+        // named or abstract declarator alike) ride with that pointer.
+        let mut pending_attrs: Vec<Attr> = Vec::new();
+        while self.at(TokenKind::Punct(Punct::Star)) || self.at_attr_start() {
+            if self.at_attr_start() {
+                pending_attrs.extend(self.parse_attrs()?);
+                continue;
+            }
             self.deepen("declarator", 1)?;
             self.consume(1);
             let quals = self.parse_quals();
-            let pattrs = self.parse_attrs()?;
+            let mut pattrs = std::mem::take(&mut pending_attrs);
+            pattrs.extend(self.parse_attrs()?);
             ptrs.push((quals, pattrs));
         }
         self.reject_tbd_syntax()?;
@@ -1238,11 +1246,10 @@ impl Parser {
         // (`int * [[maybe_unused]] p`) ride with the last pointer, or as
         // trailing attributes when there is no pointer.
         let mut trailing: Vec<Attr> = Vec::new();
-        if self.at_attr_start() {
-            let mid = self.parse_attrs()?;
+        if !pending_attrs.is_empty() {
             match ptrs.last_mut() {
-                Some((_, pattrs)) => pattrs.extend(mid),
-                None => trailing.extend(mid),
+                Some((_, pattrs)) => pattrs.extend(pending_attrs),
+                None => trailing.extend(pending_attrs),
             }
         }
         let (name, mut derived, inner_trailing) = if self.nested_declarator(naming) {
@@ -1360,11 +1367,89 @@ impl Parser {
             return true;
         }
         match self.peek2().map(|t| &t.kind) {
-            Some(TokenKind::Punct(Punct::Star | Punct::LParen | Punct::LBracket)) => true,
+            Some(TokenKind::Punct(Punct::Star | Punct::LParen)) => true,
+            Some(TokenKind::Punct(Punct::LBracket)) => {
+                // a lone `[` opens an array declarator; `[[` opens an
+                // attribute run, judged by what follows it (below)
+                let c23_attr = matches!(
+                    self.tokens.get(self.cursor + 2).map(|t| &t.kind),
+                    Some(TokenKind::Punct(Punct::LBracket))
+                );
+                !c23_attr || self.attr_then_declarator_start(naming)
+            }
+            // Attributes may also introduce the nested declarator
+            // (`(__attribute__((x)) *)`, `([[x]] *)`): they open one iff
+            // what follows the attribute run can only begin a declarator,
+            // so a parameter list opening with an attribute before its
+            // type (`int (__attribute__((x)) int)`) stays a parameter list.
+            Some(TokenKind::Kw(Kw::attribute)) => self.attr_then_declarator_start(naming),
             // an identifier here is a nested declarator's name only when it
             // does not name a type: `int (T)` with `T` a typedef is a
             // function declarator whose parameter has type `T`, not a
             // parenthesized declarator naming the parameter `T`
+            Some(TokenKind::Ident { value }) => {
+                naming == Naming::Optional && !self.is_typedef_name(value)
+            }
+            _ => false,
+        }
+    }
+
+    // Does the attribute run at the token after the `(` here end at a
+    // token that can only begin a declarator (`*`, `(`, `[`, or a
+    // non-type identifier where names are allowed)? Skips whole GNU
+    // `__attribute__((...))` / C23 `[[...]]` sequences by balancing.
+    fn attr_then_declarator_start(&self, naming: Naming) -> bool {
+        let at = |i: usize, kind: &TokenKind| matches!(self.tokens.get(i), Some(tok) if tok.kind == *kind);
+        let mut i = self.cursor + 1;
+        loop {
+            if at(i, &TokenKind::Kw(Kw::attribute)) {
+                i += 1;
+                if !at(i, &TokenKind::Punct(Punct::LParen)) {
+                    return false;
+                }
+                let mut depth = 0usize;
+                while let Some(tok) = self.tokens.get(i) {
+                    match tok.kind {
+                        TokenKind::Punct(Punct::LParen) => depth += 1,
+                        TokenKind::Punct(Punct::RParen) => {
+                            depth -= 1;
+                            i += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if depth != 0 {
+                    return false;
+                }
+            } else if at(i, &TokenKind::Punct(Punct::LBracket))
+                && at(i + 1, &TokenKind::Punct(Punct::LBracket))
+            {
+                i += 2;
+                let mut closed = false;
+                while let Some(tok) = self.tokens.get(i) {
+                    if tok.kind == TokenKind::Punct(Punct::RBracket)
+                        && at(i + 1, &TokenKind::Punct(Punct::RBracket))
+                    {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return false;
+                }
+            } else {
+                break;
+            }
+        }
+        match self.tokens.get(i).map(|t| &t.kind) {
+            Some(TokenKind::Punct(Punct::Star | Punct::LParen | Punct::LBracket)) => true,
             Some(TokenKind::Ident { value }) => {
                 naming == Naming::Optional && !self.is_typedef_name(value)
             }
