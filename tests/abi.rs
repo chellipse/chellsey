@@ -1449,3 +1449,157 @@ int main(void) {{
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
 }
+
+// Variadic calls and `va_list`s crossing the boundary: GCC calling our
+// variadic functions and we calling GCC's, past the six integer and eight
+// vector registers, and each side consuming a `va_list` the other started.
+#[test]
+fn sysv_variadic_abi_matches_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    fs::write(
+        &chellsey_src,
+        r#"
+#define va_list __builtin_va_list
+#define va_start __builtin_va_start
+#define va_arg __builtin_va_arg
+#define va_end __builtin_va_end
+
+double gcc_vsum(const char *kinds, ...);
+double gcc_vlist(const char *kinds, va_list ap);
+
+/* kinds: i int, u unsigned, l long, p int pointer (pointee), d double */
+double ch_vlist(const char *kinds, va_list ap) {
+    double s = 0;
+    for (int i = 0; kinds[i]; i++) {
+        s *= 2;
+        if (kinds[i] == 'i')
+            s += va_arg(ap, int);
+        else if (kinds[i] == 'u')
+            s += va_arg(ap, unsigned);
+        else if (kinds[i] == 'l')
+            s += va_arg(ap, long);
+        else if (kinds[i] == 'p')
+            s += *va_arg(ap, int *);
+        else
+            s += va_arg(ap, double);
+    }
+    return s;
+}
+
+double ch_vsum(const char *kinds, ...) {
+    va_list ap;
+    va_start(ap, kinds);
+    double s = ch_vlist(kinds, ap);
+    va_end(ap);
+    return s;
+}
+
+double ch_via_gcc(const char *kinds, ...) {
+    va_list ap;
+    va_start(ap, kinds);
+    double s = gcc_vlist(kinds, ap);
+    va_end(ap);
+    return s;
+}
+
+double call_gcc_vsum(void) {
+    int x = -77;
+    return gcc_vsum("idididididididididlupd", -1, 0.5, 2, 1.25, -3, 2.0, 4, 0.125, -5,
+                    8.0, 6, 0.75, -7, 16.0, 8, 3.5, -9, 4.5f, -123456789012L, 4000000000u,
+                    &x, 9.75);
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        &driver_src,
+        r#"
+#include <stdarg.h>
+#include <stdio.h>
+
+double ch_vsum(const char *kinds, ...);
+double ch_via_gcc(const char *kinds, ...);
+double ch_vlist(const char *kinds, va_list ap);
+double call_gcc_vsum(void);
+
+double gcc_vlist(const char *kinds, va_list ap) {
+    double s = 0;
+    for (int i = 0; kinds[i]; i++) {
+        s *= 2;
+        if (kinds[i] == 'i')
+            s += va_arg(ap, int);
+        else if (kinds[i] == 'u')
+            s += va_arg(ap, unsigned);
+        else if (kinds[i] == 'l')
+            s += va_arg(ap, long);
+        else if (kinds[i] == 'p')
+            s += *va_arg(ap, int *);
+        else
+            s += va_arg(ap, double);
+    }
+    return s;
+}
+
+double gcc_vsum(const char *kinds, ...) {
+    va_list ap;
+    va_start(ap, kinds);
+    double s = gcc_vlist(kinds, ap);
+    va_end(ap);
+    return s;
+}
+
+double gcc_via_ch(const char *kinds, ...) {
+    va_list ap;
+    va_start(ap, kinds);
+    double s = ch_vlist(kinds, ap);
+    va_end(ap);
+    return s;
+}
+
+int main(void) {
+    int x = 31;
+    printf("%.4f\n", ch_vsum("iiiiiiiidddddddddd", 1, -2, 3, -4, 5, -6, 7, -8,
+                             0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5));
+    printf("%.4f\n", ch_vsum("dldupidididi", 0.25, -9000000000L, 3.0, 4000000000u, &x,
+                             -1, 2.0, 3, 4.0, -5, 6.0, 7));
+    printf("%.4f\n", ch_via_gcc("ididididididididdddd", 1, 0.5, 2, 1.5, 3, 2.5, 4, 3.5, 5,
+                                4.5, 6, 5.5, 7, 6.5, 8, 7.5, 8.5, 9.5, 10.5, 11.5));
+    printf("%.4f\n", gcc_via_ch("ididididididididdddd", 1, 0.5, 2, 1.5, 3, 2.5, 4, 3.5, 5,
+                                4.5, 6, 5.5, 7, 6.5, 8, 7.5, 8.5, 9.5, 10.5, 11.5));
+    printf("%.4f\n", call_gcc_vsum());
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=c23", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(input)
+            .arg("-o")
+            .arg(output));
+    }
+
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}
