@@ -1,0 +1,14 @@
+{
+ "name": "torture-20000211-1-sizetype-rejects-valid",
+ "kind": "rejects-valid",
+ "source": {
+  "repo": "https://github.com/gcc-mirror/gcc",
+  "commit": "07c7cc27efec1b9317a0d2dc4d73305390e56a23",
+  "path": "gcc/testsuite/gcc.c-torture/compile/20000211-1.c",
+  "sha256": "8857d7b246b4e87339cbca02f3227493203cad8f1c1172d1332172e32e5ae25b"
+ },
+ "result_sha256": "ace9c017255ebccae11f24ca228d78abb3bad8ee67e9e339d5a88a24f10e4f96",
+ "edits": [
+  [72, 102]
+ ]
+}

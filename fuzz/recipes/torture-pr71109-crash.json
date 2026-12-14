@@ -1,0 +1,16 @@
+{
+ "name": "torture-pr71109-crash",
+ "kind": "crash",
+ "source": {
+  "repo": "https://github.com/gcc-mirror/gcc",
+  "commit": "07c7cc27efec1b9317a0d2dc4d73305390e56a23",
+  "path": "gcc/testsuite/gcc.c-torture/compile/pr71109.c",
+  "sha256": "403c44805813ad63223b61e04c72472e45ffbc1838d431c83b49663697adb868"
+ },
+ "result_sha256": "324e1ef792e01637d39f4c88a8cb37201556f486e31e1e87cf34f08bbd6a11a6",
+ "edits": [
+  "// std: gnu17\nvoid foo();\nvoid bar() { foo(); }\n",
+  [263, 271],
+  "(int);\n"
+ ]
+}

@@ -1,0 +1,14 @@
+{
+ "name": "torture-20001116-1-strdiff-rejects-valid",
+ "kind": "rejects-valid",
+ "source": {
+  "repo": "https://github.com/gcc-mirror/gcc",
+  "commit": "07c7cc27efec1b9317a0d2dc4d73305390e56a23",
+  "path": "gcc/testsuite/gcc.c-torture/compile/20001116-1.c",
+  "sha256": "7ded169e35da3b8a01bd604d56a7f175baff56cf6a5c0040a7cc215b9926b6b1"
+ },
+ "result_sha256": "392115475297b0eac3741a8d2b15d706e2466f1bb34635a58fc8c71c4f57ddaa",
+ "edits": [
+  [49, 88]
+ ]
+}

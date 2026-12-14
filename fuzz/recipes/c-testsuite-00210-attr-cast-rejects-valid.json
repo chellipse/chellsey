@@ -1,0 +1,31 @@
+{
+ "name": "c-testsuite-00210-attr-cast-rejects-valid",
+ "kind": "rejects-valid",
+ "source": {
+  "repo": "https://github.com/c-testsuite/c-testsuite",
+  "commit": "5c7275656d751de0e68b2d340a95b5681858ed07",
+  "path": "tests/single-exec/00210.c",
+  "sha256": "853898afb39a62bfe78e49ec55c71d91a50b75f20ea9d1ffe5976663f45d48e1"
+ },
+ "result_sha256": "e210a25063812fa6c7f6f12a06eadfb69866443b2addc710bd8dd2b4e48d64df",
+ "edits": [
+  "// std: gnu17",
+  [430, 478],
+  "f(void) { ",
+  [505, 515],
+  " }",
+  [557, 567],
+  "void) { int (*fp)(",
+  [575, 579],
+  ")",
+  [597, 601],
+  "f; ",
+  [813, 822],
+  [823, 842],
+  "fp",
+  [860, 864],
+  " return",
+  [883, 885],
+  " - 42; }\n"
+ ]
+}

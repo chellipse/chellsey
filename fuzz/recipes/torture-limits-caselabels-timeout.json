@@ -1,0 +1,25 @@
+{
+ "name": "torture-limits-caselabels-timeout",
+ "kind": "crash",
+ "source": {
+  "repo": "https://github.com/gcc-mirror/gcc",
+  "commit": "07c7cc27efec1b9317a0d2dc4d73305390e56a23",
+  "path": "gcc/testsuite/gcc.c-torture/compile/limits-caselabels.c",
+  "sha256": "cd4aaab81ac06ab6265f81567297015b364c8c6e026e757fac87cc38faae868e"
+ },
+ "result_sha256": "efe2c2aaea7501378f002d29c7ff67f98d64cabd9876facd3e71d8c02a772b4e",
+ "edits": [
+  [0, 596],
+  [856, 863],
+  "f",
+  [872, 880],
+  " { ",
+  [885, 897],
+  " ",
+  [902, 906],
+  [907, 915],
+  " ",
+  [922, 928],
+  " } }\n"
+ ]
+}

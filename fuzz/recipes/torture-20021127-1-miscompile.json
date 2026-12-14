@@ -1,0 +1,33 @@
+{
+ "name": "torture-20021127-1-miscompile",
+ "kind": "miscompile",
+ "source": {
+  "repo": "https://github.com/gcc-mirror/gcc",
+  "commit": "07c7cc27efec1b9317a0d2dc4d73305390e56a23",
+  "path": "gcc/testsuite/gcc.c-torture/execute/20021127-1.c",
+  "sha256": "0991da41210a9a22fee12f7747b1f3a068d9ebce28fcfa782ae6ef1e25c41cf0"
+ },
+ "result_sha256": "9fb0105e566fecb3b98ec11add1d195464da3aedaec24369e2f4099b3afa649b",
+ "edits": [
+  "// std: c11",
+  [50, 66],
+  [67, 90],
+  [91, 102],
+  " ",
+  [103, 108],
+  "void) { ",
+  [114, 123],
+  "(-1",
+  [126, 133],
+  " ",
+  [138, 143],
+  "(); ",
+  [150, 159],
+  " ",
+  [160, 177],
+  [178, 191],
+  " { ",
+  [195, 200],
+  "(); }\n"
+ ]
+}

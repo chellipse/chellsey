@@ -1,0 +1,31 @@
+{
+ "name": "wacc-test-alignment-miscompile",
+ "kind": "miscompile",
+ "source": {
+  "repo": "https://github.com/nlsandler/writing-a-c-compiler-tests",
+  "commit": "ae12014d2dec14488f3f80d14df4b6d8e4634d7d",
+  "path": "tests/chapter_16/valid/strings_as_initializers/test_alignment.c",
+  "sha256": "1d46fe940be0e4807ad656d3fdd221910deacd5d7451e237d5ded94c0eec3978"
+ },
+ "result_sha256": "1f7988e9e0c70a30e001f0d9a3c382279e0d46c10dc2fa3c8c3c999415605188",
+ "edits": [
+  "// std: c17\nstatic",
+  [16, 22],
+  "a",
+  [297, 316],
+  [325, 330],
+  "b[24];\n",
+  [372, 388],
+  "\n  ",
+  [509, 513],
+  "(unsigned long)a % 16) ",
+  [561, 570],
+  "\n  ",
+  [582, 586],
+  "(unsigned long)b % 16) ",
+  [636, 645],
+  "\n  ",
+  [801, 812],
+  "\n"
+ ]
+}

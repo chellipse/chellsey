@@ -1,0 +1,16 @@
+{
+ "name": "torture-20001109-1-alignof-rejects-valid",
+ "kind": "rejects-valid",
+ "source": {
+  "repo": "https://github.com/gcc-mirror/gcc",
+  "commit": "07c7cc27efec1b9317a0d2dc4d73305390e56a23",
+  "path": "gcc/testsuite/gcc.c-torture/compile/20001109-1.c",
+  "sha256": "90cd95e088ef3a175999556f2f7863d973ad3ce73fbfe3b845bd213ea6e25fc9"
+ },
+ "result_sha256": "9cb85643776f2134ed477aeb392dbeef1e95c516153fdbf30509f413297f8b2b",
+ "edits": [
+  [68, 87],
+  [109, 114],
+  "];\n"
+ ]
+}

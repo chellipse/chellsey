@@ -1,0 +1,20 @@
+{
+ "name": "torture-pr47967-crash",
+ "kind": "crash",
+ "source": {
+  "repo": "https://github.com/gcc-mirror/gcc",
+  "commit": "07c7cc27efec1b9317a0d2dc4d73305390e56a23",
+  "path": "gcc/testsuite/gcc.c-torture/compile/pr47967.c",
+  "sha256": "846e5839572bd88016b1756ce29c2572449ddc80b3cf4527aa0012c41ff347c6"
+ },
+ "result_sha256": "2d7478010b0ba7919b4a4c77bf6264b9adba6c962017131c5f00e71ec7a3d349",
+ "edits": [
+  "// std: gnu17\nvoid bar();\nvoid foo() { ",
+  [172, 175],
+  [201, 205],
+  " }\nvoid ",
+  [221, 224],
+  [225, 232],
+  ");\n"
+ ]
+}

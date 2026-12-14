@@ -1,0 +1,15 @@
+{
+ "name": "torture-20080124-1-stdarg-rejects-valid",
+ "kind": "rejects-valid",
+ "source": {
+  "repo": "https://github.com/gcc-mirror/gcc",
+  "commit": "07c7cc27efec1b9317a0d2dc4d73305390e56a23",
+  "path": "gcc/testsuite/gcc.c-torture/compile/20080124-1.c",
+  "sha256": "7d96d032a32d0ef1bdf66140dba6cfcc1108706dc8f5a5230298e4785c019336"
+ },
+ "result_sha256": "ddc2e0b7222f54b14f8e6c8a3537c951eaa7cc71d5fe4da010e8a57b9e35b661",
+ "edits": [
+  [27, 46],
+  "\n"
+ ]
+}

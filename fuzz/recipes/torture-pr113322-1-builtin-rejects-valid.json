@@ -1,0 +1,16 @@
+{
+ "name": "torture-pr113322-1-builtin-rejects-valid",
+ "kind": "rejects-valid",
+ "source": {
+  "repo": "https://github.com/gcc-mirror/gcc",
+  "commit": "07c7cc27efec1b9317a0d2dc4d73305390e56a23",
+  "path": "gcc/testsuite/gcc.c-torture/compile/pr113322-1.c",
+  "sha256": "83dee965a4c7590fa3a01da0272ca58c5d698e032b7e2beed11cee1138b652ed"
+ },
+ "result_sha256": "e6e24e7456300641365a18cd45e5aaf9df7683b5bbde6620efe2bb58e8b883a4",
+ "edits": [
+  "void foo() { ",
+  [237, 252],
+  "(); }\n"
+ ]
+}
