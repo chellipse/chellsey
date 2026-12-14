@@ -67,7 +67,3 @@ int f() { return 0; }
 // tbd: this type specifier is not yet supported (TBD)
 // std: gnu11
 int main(void) { typeof(1) x = 0; return x; }
-// ---
-// tbd: encoding-prefixed literals are TBD
-// std: c23
-int main(void) { return u8'a' - 97; }

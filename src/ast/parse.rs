@@ -2405,15 +2405,18 @@ impl Parser {
                     span: self.spanned(lo),
                 })
             }
-            // A character constant is an `int` (6.4.4.4p10); the lexer already
-            // computed its value. (Binding `Plain` keeps a future encoding
-            // from silently flowing through this arm.)
-            TokenKind::CharConst { value, enc: CharEnc::Plain } => {
+            // A character constant's type is `int` (plain), `wchar_t`/`int` (`L`),
+            // `char8_t`/`unsigned char` (`u8`, C23), `char16_t`/`unsigned short` (`u`),
+            // or `char32_t`/`unsigned int` (`U`) (6.4.4.4).
+            TokenKind::CharConst { value, enc } => {
+                let (value, ty) = match enc {
+                    CharEnc::Plain | CharEnc::Wide => (value as i64 as u64, IntTy::Int),
+                    CharEnc::Utf8 => (u64::from(value as u8), IntTy::UChar),
+                    CharEnc::Utf16 => (u64::from(value as u16), IntTy::UShort),
+                    CharEnc::Utf32 => (u64::from(value as u32), IntTy::UInt),
+                };
                 self.consume(1);
-                Ok(Expr {
-                    kind: ExprKind::IntLit { value: value as i64 as u64, ty: IntTy::Int },
-                    span: self.spanned(lo),
-                })
+                Ok(Expr { kind: ExprKind::IntLit { value, ty }, span: self.spanned(lo) })
             }
             // phase 6 already joined adjacent literals into this one token
             TokenKind::StrLit { value, enc: StrEnc::Plain } => {

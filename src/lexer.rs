@@ -182,10 +182,11 @@ struct LiteralSkip {
 /// token consuming all of `slice` (6.10.5.3p3).
 /// The quote opening a (possibly prefixed) string/character literal at the
 /// start of `slice`, with the prefix length: `None` for ordinary tokens.
-fn literal_quote(slice: &[char]) -> Option<(char, usize)> {
+fn literal_quote(slice: &[char], lang: LangMode) -> Option<(char, usize)> {
     match slice {
         [q @ ('"' | '\''), ..] => Some((*q, 0)),
-        ['u', '8', q @ ('"' | '\''), ..] => Some((*q, 2)),
+        ['u', '8', '"', ..] => Some(('"', 2)),
+        ['u', '8', '\'', ..] if lang.std >= Std::C23 => Some(('\'', 2)),
         ['u' | 'U' | 'L', q @ ('"' | '\''), ..] => Some((*q, 1)),
         _ => None,
     }
@@ -359,7 +360,7 @@ impl LogicalSource {
             // skipped groups; validate here, not only at promotion.
             // Strictly-invalid but closed literals (`"\z"`, `''`) keep
             // the old decomposition (promotion diagnoses them if used).
-            if let Some((quote, prefix_len)) = literal_quote(slice) {
+            if let Some((quote, prefix_len)) = literal_quote(slice, lang) {
                 let until = if quote == '"' {
                     invalid_str_until
                 } else {
@@ -1062,5 +1063,66 @@ mod tests {
             );
         }
         assert!(tokenize("").is_empty());
+    }
+
+    #[test]
+    fn prefixed_char_constants() {
+        let lex_mode = |s: &str, mode| {
+            let sm = SourceManager::new();
+            let src = sm.add_source(s, PathBuf::from("<test>"));
+            let toks = LogicalSource::from_physical(src, sm.chars(src)).tokenize(mode)?;
+            promote_all(toks.into_tokens(), mode)
+        };
+        let c17 = LangMode { std: Std::C17, gnu: false };
+        let c23 = LangMode { std: Std::C23, gnu: false };
+
+        let toks = lex_mode(
+            r#"L'a' L'é' L'\777' L'\xffffffff' u'a' u'é' u'\xffff' U'😀' U'\xffffffff' u8'a' u8'\xff'"#,
+            c23,
+        )
+        .unwrap();
+        let expected = [
+            (97, CharEnc::Wide),
+            (0xE9, CharEnc::Wide),
+            (0x1FF, CharEnc::Wide),
+            (-1, CharEnc::Wide),
+            (97, CharEnc::Utf16),
+            (0xE9, CharEnc::Utf16),
+            (0xFFFF, CharEnc::Utf16),
+            (0x1F600, CharEnc::Utf32),
+            (-1, CharEnc::Utf32),
+            (97, CharEnc::Utf8),
+            (0xFF, CharEnc::Utf8),
+        ];
+        assert_eq!(toks.len(), expected.len());
+        for (tok, (v, enc)) in toks.iter().zip(expected) {
+            assert_eq!(tok.kind, TokenKind::CharConst { value: v, enc });
+        }
+
+        // UCN < 0xA0 except $, @, ` is forbidden in C17 but allowed in C23.
+        assert!(lex_mode(r#"L'\u0041'"#, c17).is_err());
+        assert!(lex_mode(r#"L'\u0041'"#, c23).is_ok());
+        assert!(lex_mode(r#"L'\u0024'"#, c17).is_ok());
+
+        for bad in [
+            "L''",
+            "u''",
+            "U''",
+            "u8''",
+            "L'ab'",
+            "u'ab'",
+            "U'ab'",
+            "u8'ab'",
+            "u'😀'",
+            r#"u'\U0001F600'"#,
+            "u8'é'",
+            r#"u8'\x100'"#,
+            r#"u8'\400'"#,
+            r#"u'\x10000'"#,
+            r#"L'\x100000000'"#,
+            r#"U'\x100000000'"#,
+        ] {
+            assert!(lex_mode(bad, c23).is_err(), "{bad} must fail");
+        }
     }
 }

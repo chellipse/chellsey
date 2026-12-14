@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Result, anyhow};
 
 use super::{
-    HideSet, LexMode, LogicalSource, PPKind, PPToken, Punct, TokenizedSource,
+    CharEnc, HideSet, LexMode, LogicalSource, PPKind, PPToken, Punct, TokenizedSource,
     directive::{self, ExpansionLoc as _},
     lex_pp_token,
 };
@@ -649,13 +649,20 @@ impl CondStack {
 struct PresumedLocation<'a> {
     sm: &'a SourceManager,
     src: SourceId,
+    mode: LangMode,
     line_offset: i64,
     file: String,
 }
 
 impl<'a> PresumedLocation<'a> {
-    fn for_source(sm: &'a SourceManager, src: SourceId) -> Self {
-        Self { sm, src, line_offset: 0, file: quote_file_name(sm.path(src)) }
+    fn for_source(sm: &'a SourceManager, src: SourceId, mode: LangMode) -> Self {
+        Self {
+            sm,
+            src,
+            mode,
+            line_offset: 0,
+            file: quote_file_name(sm.path(src)),
+        }
     }
 
     fn apply_line(&mut self, eol_phys: usize, new_line: u32, new_file: Option<String>) {
@@ -681,6 +688,10 @@ impl directive::ExpansionLoc for PresumedLocation<'_> {
 
     fn file(&self) -> &str {
         &self.file
+    }
+
+    fn mode(&self) -> LangMode {
+        self.mode
     }
 }
 
@@ -929,7 +940,7 @@ impl<'a> Preprocessor<'a> {
     fn run_file(&mut self, src: SourceId, depth: usize, out: &mut Vec<PPToken>) -> Result<()> {
         let tokenized =
             LogicalSource::from_physical(src, self.sm.chars(src)).tokenize(self.mode)?;
-        let mut presumed = PresumedLocation::for_source(self.sm, src);
+        let mut presumed = PresumedLocation::for_source(self.sm, src, self.mode);
         let mut conds = CondStack::new();
         let mut lines = LineCursor::new(&tokenized);
         self.mark(out.len(), &presumed, 1, if depth == 0 { "" } else { " 1" });
@@ -2381,7 +2392,15 @@ impl<'t, 'p> Eval<'t, 'p> {
                 // it untypable, and we take gcc's reading
                 Ok(PPInt::of(unsigned || value > i64::MAX as u64, value))
             }
-            PPKind::CharConst => Ok(PPInt::Signed(t.convert_char_const_value()? as i64)),
+            PPKind::CharConst => {
+                let (value, enc) = t.convert_char_const_value(self.pp.mode)?;
+                Ok(match enc {
+                    CharEnc::Plain | CharEnc::Wide => PPInt::Signed(value as i64),
+                    CharEnc::Utf8 => PPInt::Unsigned(u64::from(value as u8)),
+                    CharEnc::Utf16 => PPInt::Unsigned(u64::from(value as u16)),
+                    CharEnc::Utf32 => PPInt::Unsigned(u64::from(value as u32)),
+                })
+            }
             PPKind::Ident => match t.text.as_str() {
                 // 6.10.1p6: boolean literals (C23; before it `true` is an
                 // ordinary identifier); p13: every identifier that survives

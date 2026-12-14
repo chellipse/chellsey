@@ -4,6 +4,7 @@ use anyhow::Result;
 
 use super::{HideSet, PPKind, PPToken, Punct, VA_ARGS, VA_OPT, dfa};
 use crate::diagnostic::Span;
+use crate::types::{LangMode, Std};
 
 const DEFINED: &str = "defined";
 const MAX_MACRO_DEPTH: usize = 256;
@@ -34,6 +35,9 @@ pub type Macros = HashMap<String, MacroDef>;
 pub trait ExpansionLoc {
     fn line(&self, span: &Span) -> u64;
     fn file(&self) -> &str;
+    fn mode(&self) -> LangMode {
+        LangMode::default()
+    }
 }
 
 /// Result of requesting the next continuation text line during macro expansion.
@@ -1034,6 +1038,7 @@ enum EvalMode {
 fn eval_items<A>(
     items: &[Item<A>],
     call_span: &Span,
+    mode: LangMode,
     eval_atom: &mut impl FnMut(&A, EvalMode) -> Result<TokenSeq>,
 ) -> Result<TokenSeq> {
     let mut out = TokenSeq::default();
@@ -1044,7 +1049,7 @@ fn eval_items<A>(
                 let mut acc = eval_atom(&chain.first, EvalMode::Paste)?;
                 for (op_span, rhs_atom) in std::iter::once(&chain.second).chain(&chain.rest) {
                     let rhs = eval_atom(rhs_atom, EvalMode::Paste)?;
-                    acc = paste_sequences(acc, op_span, call_span, rhs)?;
+                    acc = paste_sequences(acc, op_span, call_span, mode, rhs)?;
                 }
                 acc
             }
@@ -1127,7 +1132,7 @@ fn eval_va_opt(
     {
         return Ok(TokenSeq::default());
     }
-    eval_items(body, call_span, &mut |a, mode| {
+    eval_items(body, call_span, loc.mode(), &mut |a, mode| {
         eval_base_atom(a, mode, args, macros, loc, depth, call_span)
     })
 }
@@ -1183,6 +1188,7 @@ fn paste_sequences(
     mut lhs: TokenSeq,
     op_span: &Span,
     call_span: &Span,
+    mode: LangMode,
     rhs: TokenSeq,
 ) -> Result<TokenSeq> {
     let Some(left) = lhs.tokens.pop() else {
@@ -1194,7 +1200,7 @@ fn paste_sequences(
         return Ok(lhs);
     };
 
-    let pasted = paste_pair(&left, &right, op_span, call_span)?;
+    let pasted = paste_pair(&left, &right, op_span, call_span, mode)?;
     lhs.tokens.push(pasted);
     lhs.tokens.extend(rhs_iter);
     lhs.trailing_ws = rhs.trailing_ws;
@@ -1208,16 +1214,22 @@ fn paste_pair(
     right: &PPToken,
     op_span: &Span,
     call_span: &Span,
+    mode: LangMode,
 ) -> Result<PPToken> {
     let combined = format!("{}{}", left.text, right.text);
     let chars: Vec<char> = combined.chars().collect();
-    let (_, kind) = super::lex_pp_token(&chars, super::LexMode::PasteSingle).ok_or_else(|| {
-        op_span.clone().into_error(anyhow::anyhow!(
-            "pasting `{}` and `{}` does not give a valid preprocessing token",
-            left.text,
-            right.text
-        ))
-    })?;
+    let (_, kind) = super::lex_pp_token(&chars, super::LexMode::PasteSingle)
+        .filter(|&(_, kind)| {
+            !(mode.std < Std::C23 && kind == PPKind::CharConst && chars.starts_with(&['u', '8']))
+                && !(mode.std < Std::C23 && kind == PPKind::PPNumber && chars.contains(&'\''))
+        })
+        .ok_or_else(|| {
+            op_span.clone().into_error(anyhow::anyhow!(
+                "pasting `{}` and `{}` does not give a valid preprocessing token",
+                left.text,
+                right.text
+            ))
+        })?;
 
     let text = if kind == PPKind::Ident {
         dfa::normalize_ident(&chars)
@@ -1572,7 +1584,7 @@ impl<'a> Expander<'a> {
             }
             MacroBody::User { kind: UserKind::Object(body), .. } => {
                 let hs = name_tok.hs.with(&name_tok.text);
-                let produced = eval_items(body, &call_span, &mut |t, _| {
+                let produced = eval_items(body, &call_span, self.loc.mode(), &mut |t, _| {
                     let mut tok = t.clone();
                     tok.span = call_span.clone();
                     Ok(TokenSeq::single(tok))
@@ -1587,7 +1599,7 @@ impl<'a> Expander<'a> {
                 let produced = match func {
                     FuncKind::Fixed { params, body } => {
                         let mut args = collect_fixed_args(call.inner, params.len(), &name_tok)?;
-                        eval_items(body, &call_span, &mut |a, mode| {
+                        eval_items(body, &call_span, self.loc.mode(), &mut |a, mode| {
                             eval_base_atom(
                                 a, mode, &mut args, macros, self.loc, self.depth, &call_span,
                             )
@@ -1596,7 +1608,7 @@ impl<'a> Expander<'a> {
                     FuncKind::Variadic { fixed_params, body } => {
                         let mut args =
                             collect_var_args(&call.inner, fixed_params.len(), &name_tok)?;
-                        eval_items(body, &call_span, &mut |a, mode| {
+                        eval_items(body, &call_span, self.loc.mode(), &mut |a, mode| {
                             eval_var_atom(
                                 a, mode, &mut args, macros, self.loc, self.depth, &call_span,
                             )

@@ -158,11 +158,13 @@ pub enum FloatSuf {
     Float,
 }
 
-/// `L`/`u`/`u8`-prefixed literals are TBD; the enum exists so adding them is
-/// a variant, not a reshape.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CharEnc {
     Plain,
+    Utf8,
+    Wide,
+    Utf16,
+    Utf32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -507,8 +509,8 @@ impl PPToken {
                 None => TokenKind::Ident { value: self.text.clone() },
             },
             PPKind::PPNumber => self.convert_pp_number()?,
-            PPKind::CharConst => self.convert_char_const()?,
-            PPKind::StrLit => self.convert_str_lit()?,
+            PPKind::CharConst => self.convert_char_const(mode)?,
+            PPKind::StrLit => self.convert_str_lit(mode)?,
             PPKind::Punct => TokenKind::Punct(self.punct().expect("PPToken invariant bug")),
             PPKind::UCN => {
                 return Err(self.err("invalid universal character name"));
@@ -804,6 +806,26 @@ impl PPToken {
         Ok((m, sign * e + scale, sticky))
     }
 
+    /// Split a character constant token into its encoding prefix and body.
+    fn char_const_parts(&self, mode: LangMode) -> Result<(CharEnc, &str), Error> {
+        let s = self.text.as_str();
+        let (enc, prefix_len) = if s.starts_with("u8'") {
+            if mode.std < Std::C23 {
+                return Err(self.err("UTF-8 character constants require C23"));
+            }
+            (CharEnc::Utf8, 2)
+        } else if s.starts_with("L'") {
+            (CharEnc::Wide, 1)
+        } else if s.starts_with("u'") {
+            (CharEnc::Utf16, 1)
+        } else if s.starts_with("U'") {
+            (CharEnc::Utf32, 1)
+        } else {
+            (CharEnc::Plain, 0)
+        };
+        Ok((enc, &s[prefix_len + 1..s.len() - 1]))
+    }
+
     /// The contents between the quotes. Errors on encoding prefixes (TBD).
     fn literal_body(&self, quote: char) -> Result<&str, Error> {
         let s = self.text.as_str();
@@ -814,9 +836,14 @@ impl PPToken {
     }
 
     /// 6.4.4.4 / 6.4.5 escape decoding, shared by char constants and string
-    /// literals. Numeric escapes are raw bytes; source characters and UCNs
-    /// are code points (UTF-8-encoded when they land in a string).
-    fn decode_escapes(&self, body: &str) -> Result<Vec<CChar>, Error> {
+    /// literals. Numeric escapes are raw code units bounded by `max_escape`;
+    /// source characters and UCNs are Unicode scalar values.
+    fn decode_escapes(
+        &self,
+        body: &str,
+        max_escape: u32,
+        mode: LangMode,
+    ) -> Result<Vec<CChar>, Error> {
         let mut out = Vec::new();
         let mut chars = body.chars().peekable();
         while let Some(c) = chars.next() {
@@ -828,17 +855,17 @@ impl PPToken {
                 .next()
                 .ok_or_else(|| self.err("lone `\\` in literal"))?;
             out.push(match e {
-                '\'' => CChar::Byte(b'\''),
-                '"' => CChar::Byte(b'"'),
-                '?' => CChar::Byte(b'?'),
-                '\\' => CChar::Byte(b'\\'),
-                'a' => CChar::Byte(7),
-                'b' => CChar::Byte(8),
-                'f' => CChar::Byte(12),
-                'n' => CChar::Byte(b'\n'),
-                'r' => CChar::Byte(b'\r'),
-                't' => CChar::Byte(b'\t'),
-                'v' => CChar::Byte(11),
+                '\'' => CChar::Unit(u32::from(b'\'')),
+                '"' => CChar::Unit(u32::from(b'"')),
+                '?' => CChar::Unit(u32::from(b'?')),
+                '\\' => CChar::Unit(u32::from(b'\\')),
+                'a' => CChar::Unit(7),
+                'b' => CChar::Unit(8),
+                'f' => CChar::Unit(12),
+                'n' => CChar::Unit(u32::from(b'\n')),
+                'r' => CChar::Unit(u32::from(b'\r')),
+                't' => CChar::Unit(u32::from(b'\t')),
+                'v' => CChar::Unit(11),
                 'x' => {
                     let mut v: u32 = 0;
                     let mut any = false;
@@ -848,13 +875,13 @@ impl PPToken {
                         v = v
                             .checked_mul(16)
                             .and_then(|v| v.checked_add(d))
-                            .filter(|&v| v <= 0xFF)
+                            .filter(|&v| v <= max_escape)
                             .ok_or_else(|| self.err("hex escape out of range"))?;
                     }
                     if !any {
                         return Err(self.err("`\\x` needs hex digits"));
                     }
-                    CChar::Byte(v as u8)
+                    CChar::Unit(v)
                 }
                 'u' | 'U' => {
                     let mut v: u32 = 0;
@@ -865,8 +892,11 @@ impl PPToken {
                             .ok_or_else(|| self.err("truncated universal character name"))?;
                         v = v.wrapping_mul(16).wrapping_add(d);
                     }
-                    // 6.4.3p2 excludes only surrogates and values above
-                    // 0x10FFFF, which is what `from_u32` rejects
+                    // C17 6.4.3p2 also forbids < 0xA0 except `$`, `@`, `` ` ``;
+                    // C23 (N2836) lifts that restriction inside literals.
+                    if mode.std < Std::C23 && v < 0xA0 && !matches!(v, 0x24 | 0x40 | 0x60) {
+                        return Err(self.err("invalid universal character name"));
+                    }
                     CChar::Char(
                         char::from_u32(v)
                             .ok_or_else(|| self.err("invalid universal character name"))?,
@@ -884,10 +914,10 @@ impl PPToken {
                         chars.next();
                         v = v * 8 + d;
                     }
-                    if v > 0xFF {
+                    if v > max_escape {
                         return Err(self.err("octal escape out of range"));
                     }
-                    CChar::Byte(v as u8)
+                    CChar::Unit(v)
                 }
             });
         }
@@ -895,49 +925,77 @@ impl PPToken {
     }
 
     /// `pub(crate)` for the `#if` evaluator's `atom()`.
-    pub(crate) fn convert_char_const_value(&self) -> Result<i32, Error> {
-        let body = self.literal_body('\'')?;
-        let decoded = self.decode_escapes(body)?;
-        let byte = |c: &CChar| -> Result<u32, Error> {
-            match c {
-                CChar::Byte(b) => Ok(u32::from(*b)),
-                CChar::Char(c) if c.is_ascii() => Ok(*c as u32),
-                // gcc packs a non-ASCII character's multibyte UTF-8 encoding into
-                // the `int` (with -Wmultichar); not modelled
-                CChar::Char(_) => Err(self.err("non-ASCII character constants are TBD")),
-            }
+    pub(crate) fn convert_char_const_value(&self, mode: LangMode) -> Result<(i32, CharEnc), Error> {
+        let (enc, body) = self.char_const_parts(mode)?;
+        let max_escape = match enc {
+            CharEnc::Plain | CharEnc::Utf8 => 0xFF,
+            CharEnc::Utf16 => 0xFFFF,
+            CharEnc::Wide | CharEnc::Utf32 => 0xFFFF_FFFF,
         };
-        // a single character is taken through `char` (signed) into `int`
-        // (6.4.4.4p13); a multi-character constant packs its bytes big-endian
-        // into the `int`, wrapping past four (6.4.5.5p13, gcc's definition)
-        let value = match decoded.as_slice() {
-            [] => return Err(self.err("empty character constant")),
-            [c] => match c {
-                // a numeric escape is a raw byte, taken through signed `char`
-                CChar::Byte(b) => *b as i8 as i32,
-                CChar::Char(_) => byte(c)? as i32,
-            },
-            many => {
-                let mut v: u32 = 0;
-                for c in many {
-                    v = v.wrapping_mul(256).wrapping_add(byte(c)?);
+        let decoded = self.decode_escapes(body, max_escape, mode)?;
+        if decoded.is_empty() {
+            return Err(self.err("empty character constant"));
+        }
+        if enc == CharEnc::Plain {
+            let byte = |c: &CChar| -> Result<u32, Error> {
+                match c {
+                    CChar::Unit(u) => Ok(*u),
+                    CChar::Char(c) if c.is_ascii() => Ok(*c as u32),
+                    // gcc packs a non-ASCII character's multibyte UTF-8 encoding into
+                    // the `int` (with -Wmultichar); not modelled
+                    CChar::Char(_) => Err(self.err("non-ASCII character constants are TBD")),
                 }
-                v as i32
-            }
+            };
+            // a single character is taken through `char` (signed) into `int`
+            // (6.4.4.4p13); a multi-character constant packs its bytes big-endian
+            // into the `int`, wrapping past four (6.4.5.5p13, gcc's definition)
+            let value = match decoded.as_slice() {
+                [c] => match c {
+                    CChar::Unit(u) => *u as u8 as i8 as i32,
+                    CChar::Char(_) => byte(c)? as i32,
+                },
+                many => {
+                    let mut v: u32 = 0;
+                    for c in many {
+                        v = v.wrapping_mul(256).wrapping_add(byte(c)?);
+                    }
+                    v as i32
+                }
+            };
+            return Ok((value, CharEnc::Plain));
+        }
+        let [only] = decoded.as_slice() else {
+            return Err(self.err("multi-character literal cannot have an encoding prefix"));
         };
-        Ok(value)
+        let value = match (enc, only) {
+            (CharEnc::Utf8, CChar::Unit(u)) => *u as i32,
+            (CharEnc::Utf8, CChar::Char(c)) if (*c as u32) <= 0x7F => *c as i32,
+            (CharEnc::Utf8, CChar::Char(_)) => {
+                return Err(self.err("character not encodable in a single UTF-8 code unit"));
+            }
+            (CharEnc::Utf16, CChar::Unit(u)) => *u as i32,
+            (CharEnc::Utf16, CChar::Char(c)) if (*c as u32) <= 0xFFFF => *c as i32,
+            (CharEnc::Utf16, CChar::Char(_)) => {
+                return Err(self.err("character not encodable in a single UTF-16 code unit"));
+            }
+            (CharEnc::Wide | CharEnc::Utf32, CChar::Unit(u)) => *u as i32,
+            (CharEnc::Wide | CharEnc::Utf32, CChar::Char(c)) => *c as u32 as i32,
+            (CharEnc::Plain, _) => unreachable!(),
+        };
+        Ok((value, enc))
     }
 
-    fn convert_char_const(&self) -> Result<TokenKind, Error> {
-        Ok(TokenKind::CharConst { value: self.convert_char_const_value()?, enc: CharEnc::Plain })
+    fn convert_char_const(&self, mode: LangMode) -> Result<TokenKind, Error> {
+        let (value, enc) = self.convert_char_const_value(mode)?;
+        Ok(TokenKind::CharConst { value, enc })
     }
 
-    fn convert_str_lit(&self) -> Result<TokenKind, Error> {
+    fn convert_str_lit(&self, mode: LangMode) -> Result<TokenKind, Error> {
         let body = self.literal_body('"')?;
         let mut value = Vec::new();
-        for c in self.decode_escapes(body)? {
+        for c in self.decode_escapes(body, 0xFF, mode)? {
             match c {
-                CChar::Byte(b) => value.push(b),
+                CChar::Unit(u) => value.push(u as u8),
                 CChar::Char(c) => value.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
             }
         }
@@ -1138,8 +1196,6 @@ enum ParsedPPNumber {
 
 /// One decoded element of a char constant or string literal.
 enum CChar {
-    /// a numeric escape — a raw byte, no encoding applied
-    Byte(u8),
-    /// a source character or UCN — a code point
+    Unit(u32),
     Char(char),
 }
