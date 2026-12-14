@@ -8,6 +8,15 @@ static int f(void) {
     return 7;
 }
 
+// A value whose high bits must not leak into the narrower builtins below:
+// as `unsigned int` it is 0x00001234, as `unsigned short` 0x1234.
+static unsigned long long wide(void) {
+    return 0xdeadbeef00001234ULL;
+}
+static long long negative(void) {
+    return -1LL;
+}
+
 struct S {
     int a;
 };
@@ -47,6 +56,15 @@ int main(void) {
     if (__builtin_bswap64(0x0123456789abcdefULL) != 0xefcdab8967452301ULL) return 26;
     if (__builtin_bswap32(f()) != 0x07000000U) return 27;
     if (__builtin_parity(0xff) != 0 || __builtin_parity(0x1ff) != 1) return 28;
+    if (__builtin_bswap16(wide()) != 0x3412) return 36;
+    if (__builtin_bswap32(wide()) != 0x34120000U) return 37;
+    if (__builtin_bswap16(f()) != 0x0700 || calls != 5) return 38;
+    if (__builtin_clz(wide()) != 19) return 39;
+    if (__builtin_ctz(wide()) != 2) return 40;
+    if (__builtin_popcount(wide()) != 5) return 41;
+    if (__builtin_parity(wide()) != 1) return 42;
+    if (__builtin_popcount(negative()) != 32) return 43;
+    if (__builtin_clz(negative()) != 0) return 44;
     if (__builtin_inf() <= 0) return 29;
     if (__builtin_huge_val() != __builtin_inf()) return 30;
     if (__builtin_inff() <= 0) return 31;

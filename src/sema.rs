@@ -4996,7 +4996,12 @@ impl Sema {
                 ConstVal::Known(v),
             )));
         }
-        let converted = convert_assign(&CType::Int(lib_param), raw)?;
+        // The argument converts to the builtin's own parameter type first
+        // (so a wider argument's high bits are dropped, as in a call to a
+        // function declared with that parameter), and only then to the
+        // wider type the libgcc helper takes.
+        let param = convert_assign(&CType::Int(param_ty), raw)?;
+        let converted = convert_assign(&CType::Int(lib_param), param)?;
         let qsig = QFuncTy {
             ret: Some(CType::Int(lib_ret)),
             params: vec![CType::Int(lib_param)],
@@ -5011,16 +5016,23 @@ impl Sema {
             ScalarTy::Int(lib_ret),
             span.clone(),
         );
-        // the 32-bit helpers run at 64 bits: only `clz` needs the width back
-        let adjusted = if kind == "clz32" {
-            ValExpr::int_bin(
+        // The helpers run wider than some builtins: `clz` on a zero-extended
+        // 32-bit value counts the extra 32 leading zeros, and `bswap16`'s
+        // 32-bit swap puts the swapped bytes in the high half.
+        let adjusted = match kind {
+            "clz32" => ValExpr::int_bin(
                 IBinOp::Sub,
                 call,
                 ValExpr::int_lit(32, IntTy::Int, span.clone()),
                 span.clone(),
-            )
-        } else {
-            call
+            ),
+            "bswap16" => ValExpr::int_bin(
+                IBinOp::LShr,
+                call,
+                ValExpr::int_lit(16, IntTy::UInt, span.clone()),
+                span.clone(),
+            ),
+            _ => call,
         };
         let result = if ret_ty == lib_ret {
             adjusted
