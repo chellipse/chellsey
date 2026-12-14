@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use anyhow::anyhow;
 
 use super::types::*;
@@ -18,11 +20,24 @@ pub struct Parser {
     eof: Span,
     // nesting levels open at the cursor, bounded by MAX_NESTING_DEPTH
     depth: usize,
+    // The lexer hack (6.7.2p3, 6.2.1): one scope stack mirroring the scopes
+    // sema will walk, mapping each ordinary identifier to whether it
+    // currently names a type (`true`) or an ordinary object/function
+    // (`false`). The innermost binding wins, so an ordinary `T` shadows a
+    // typedef `T` and vice versa; `false` is recorded explicitly because an
+    // absent name and a shadowed name must both read as "not a type".
+    scopes: Vec<HashMap<String, bool>>,
 }
 
 impl Parser {
     pub fn new(stream: TokenStream) -> Self {
-        Self { tokens: stream.tokens, eof: stream.eof, cursor: 0, depth: 0 }
+        Self {
+            tokens: stream.tokens,
+            eof: stream.eof,
+            cursor: 0,
+            depth: 0,
+            scopes: vec![HashMap::new()],
+        }
     }
 
     pub fn parse(mut self) -> Result<TranslationUnit> {
@@ -78,6 +93,52 @@ impl Parser {
 
     fn consume(&mut self, n: usize) {
         self.cursor += n;
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        debug_assert!(self.scopes.len() > 1, "cannot pop file scope");
+        self.scopes.pop();
+    }
+
+    /// Record what `name` now denotes in the innermost scope.
+    fn bind_name(&mut self, name: &str, is_typedef: bool) {
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(name.to_owned(), is_typedef);
+    }
+
+    fn is_typedef_name(&self, name: &str) -> bool {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Is the cursor on a named label (`ident :`)? Labels are their own
+    /// namespace, so this holds even when `ident` currently names a type.
+    fn at_named_label(&self) -> bool {
+        matches!(self.peek().map(|t| &t.kind), Ok(TokenKind::Ident { .. }))
+            && matches!(
+                self.peek2().map(|t| &t.kind),
+                Some(TokenKind::Punct(Punct::Colon))
+            )
+    }
+
+    /// Whether a token can begin a type specifier run: a type keyword, or an
+    /// identifier the lexer hack currently reads as a typedef name.
+    fn is_type_start(&self, kind: &TokenKind) -> bool {
+        match kind {
+            TokenKind::Kw(kw) => is_type_kw(kw),
+            TokenKind::Ident { value } => self.is_typedef_name(value),
+            _ => false,
+        }
     }
 
     /// Open `n` more nesting levels of `what`. Callers restore `depth` once
@@ -388,7 +449,20 @@ impl Parser {
                 attrs: spec_attrs,
                 func_attrs,
             };
+            // The function's own name is an ordinary identifier from here on
+            // (shadowing any outer typedef of the same name), and its
+            // parameters are ordinary identifiers in a scope enclosing the
+            // body's outermost block (6.2.1p4: they share that scope, which
+            // the compound statement then nests inside for parsing).
+            self.bind_name(&header.name, storage == Some(StorageClass::Typedef));
+            self.push_scope();
+            for param in &header.params {
+                if let Some(param_name) = &param.name {
+                    self.bind_name(param_name, false);
+                }
+            }
             let body = self.parse_comp_stmt()?;
+            self.pop_scope();
             return Ok(ExtDecl {
                 kind: ExtDeclKind::FuncDef { header, body },
                 span: self.spanned(lo),
@@ -413,7 +487,7 @@ impl Parser {
         &mut self,
     ) -> Result<(
         Option<StorageClass>,
-        CType,
+        ParsedBase,
         Vec<Attr>,
         usize,
         String,
@@ -421,18 +495,13 @@ impl Parser {
         Vec<Attr>,
     )> {
         let (storage, base_ty, quals, spec_attrs) = self.parse_type_specifiers(true)?;
-        let base = CType::qualified(quals, base_ty);
+        let base = qualified_base(quals, base_ty);
         if self.at(TokenKind::Punct(Punct::SemiColon)) {
             return Err(self.error("declaration must declare an identifier"));
         }
         let item_lo = self.cursor;
         let (name, derived, trailing_attrs) = self.parse_declarator(Naming::Required)?;
         let name = name.ok_or_else(|| self.error("expected an identifier"))?;
-        // `typedef` is rejected here rather than in sema: a later use of the
-        // new name would otherwise fail to parse as a type first.
-        if storage == Some(StorageClass::Typedef) {
-            return Err(self.error("`typedef` declarations are not yet supported (TBD)"));
-        }
         Ok((
             storage,
             base,
@@ -449,7 +518,7 @@ impl Parser {
     fn parse_init_declarator_list(
         &mut self,
         storage: Option<StorageClass>,
-        base: CType,
+        base: ParsedBase,
         spec_attrs: Vec<Attr>,
         mut item_lo: usize,
         mut name: String,
@@ -458,6 +527,13 @@ impl Parser {
     ) -> Result<Vec<InitDeclarator>> {
         let mut declarators = Vec::new();
         loop {
+            // The declarator is complete, so its name enters scope now —
+            // before the initializer (6.2.1p7): `T T = 5;` names a variable
+            // `T` whose initializer reads that variable, and a typedef name
+            // is visible to the declarators that follow it in this list.
+            // Sizes inside the declarator itself were parsed before this
+            // point and still saw any outer binding.
+            self.bind_name(&name, storage == Some(StorageClass::Typedef));
             let item_attrs = std::mem::take(&mut trailing_attrs);
             let init = if self.eat(TokenKind::Punct(Punct::Eq)) {
                 if self.at(TokenKind::Punct(Punct::LBrace)) {
@@ -496,7 +572,7 @@ impl Parser {
     fn parse_type_specifiers(
         &mut self,
         allow_storage: bool,
-    ) -> Result<(Option<StorageClass>, CType, Quals, Vec<Attr>)> {
+    ) -> Result<(Option<StorageClass>, ParsedBase, Quals, Vec<Attr>)> {
         // the base-type keyword, at most one of: void bool char int float double
         let mut base: Option<Kw> = None;
         // attribute specifiers anywhere in the run (6.7.13)
@@ -509,6 +585,9 @@ impl Parser {
         // the storage-class specifier (6.7.2), at most one per declaration;
         // type names (casts, `sizeof`) carry none (6.7.7.4)
         let mut storage: Option<StorageClass> = None;
+        // a typedef name (6.7.2p2), at most one, and never together with any
+        // other type specifier — qualifiers and a storage class may join it
+        let mut typedef_name: Option<String> = None;
 
         self.reject_tbd_syntax()?;
         loop {
@@ -516,8 +595,31 @@ impl Parser {
                 attrs.extend(self.parse_attrs()?);
                 continue;
             }
-            let Ok(Token { kind: TokenKind::Kw(kw), .. }) = self.peek() else {
-                break;
+            let Ok(tok) = self.peek() else { break };
+            let TokenKind::Kw(kw) = &tok.kind else {
+                // the lexer hack: an identifier that currently names a type
+                // is a type specifier; any other identifier ends the run and
+                // is the declarator's name
+                let TokenKind::Ident { value } = &tok.kind else {
+                    break;
+                };
+                // Only while no type specifier has been seen yet is an
+                // identifier a specifier at all: once a base keyword or a
+                // typedef name is in the run, the next identifier is the
+                // declarator's name — `int T;` and `T T;` declare a variable
+                // `T`, they do not repeat the type.
+                if typedef_name.is_some()
+                    || base.is_some()
+                    || signed.is_some()
+                    || short
+                    || longs > 0
+                    || !self.is_typedef_name(value)
+                {
+                    break;
+                }
+                typedef_name = Some(value.clone());
+                self.consume(1);
+                continue;
             };
             match kw {
                 Kw::void | Kw::bool | Kw::char | Kw::int | Kw::float | Kw::double => {
@@ -586,6 +688,23 @@ impl Parser {
         }
         self.reject_tbd_syntax()?;
 
+        // A typedef name *is* the type: a keyword specifier after it
+        // (`T int`, `T unsigned`) puts two type specifiers in one run.
+        if typedef_name.is_some() {
+            if base.is_some() || signed.is_some() || short || longs > 0 {
+                return Err(self.error("a typedef name cannot combine with other type specifiers"));
+            }
+            if storage == Some(StorageClass::Auto) {
+                return Err(self.error("`auto` cannot combine with a typedef name"));
+            }
+            return Ok((
+                storage,
+                ParsedBase::Typedef(typedef_name.unwrap(), quals),
+                quals,
+                attrs,
+            ));
+        }
+
         // Validate the combination and canonicalize. `signed` is the default
         // wherever the axis applies; `short`/`long` modify only `int` (alone or
         // spelled out); plain `char` is a third type beside `signed char` and
@@ -628,7 +747,7 @@ impl Parser {
             None => return Err(self.error("expected a type specifier")),
             Some(_) => unreachable!("base is only set to a base-type keyword"),
         };
-        Ok((storage, ty, quals, attrs))
+        Ok((storage, ParsedBase::Type(ty), quals, attrs))
     }
 
     /// A declarator (6.7.6) — or, under `Naming::Abstract`, an abstract one
@@ -783,7 +902,13 @@ impl Parser {
         }
         match self.peek2().map(|t| &t.kind) {
             Some(TokenKind::Punct(Punct::Star | Punct::LParen | Punct::LBracket)) => true,
-            Some(TokenKind::Ident { .. }) => naming == Naming::Optional,
+            // an identifier here is a nested declarator's name only when it
+            // does not name a type: `int (T)` with `T` a typedef is a
+            // function declarator whose parameter has type `T`, not a
+            // parenthesized declarator naming the parameter `T`
+            Some(TokenKind::Ident { value }) => {
+                naming == Naming::Optional && !self.is_typedef_name(value)
+            }
             _ => false,
         }
     }
@@ -797,7 +922,7 @@ impl Parser {
     fn type_name_ahead(&self) -> bool {
         match self.peek2().map(|t| &t.kind) {
             Some(TokenKind::Kw(Kw::attribute)) => true,
-            Some(kind) => is_type_start(kind),
+            Some(kind) => self.is_type_start(kind),
             None => false,
         }
     }
@@ -807,7 +932,7 @@ impl Parser {
             return Err(self.error("expected a type specifier"));
         }
         let (_, base_ty, quals, spec_attrs) = self.parse_type_specifiers(false)?;
-        let base = CType::qualified(quals, base_ty);
+        let base = qualified_base(quals, base_ty);
         let (_, derived, trailing) = self.parse_declarator(Naming::Abstract)?;
         let mut attrs = spec_attrs;
         attrs.extend(trailing);
@@ -827,16 +952,23 @@ impl Parser {
     /// A parameter list: `()`, `(void)`, or comma-separated parameter
     /// declarations (names are optional, including in definitions). Varargs `...` is TBD. Returns `(params, varargs)`.
     fn parse_params(&mut self) -> Result<(Vec<Param>, bool)> {
+        // A prototype scope (6.2.1p4): parameter names are ordinary
+        // identifiers visible to later parameters (shadowing any outer
+        // typedef of the same name), and the scope ends with this parameter
+        // list — a definition re-enters it for its body in `parse_ext_decl`.
+        self.push_scope();
         self.consume_expect(TokenKind::Punct(Punct::LParen))?;
 
         // `()` — no parameters; whether it is a prototype is sema's call.
         if self.eat(TokenKind::Punct(Punct::RParen)) {
+            self.pop_scope();
             return Ok((Vec::new(), false));
         }
-        // An identifier list (C17 6.7.6.3p3), since no typedef names exist to
-        // start a parameter declaration instead: an old-style definition's
-        // head (gcc accepts it in every mode), never valid in a declaration.
-        if matches!(self.peek()?.kind, TokenKind::Ident { .. })
+        // An identifier list (C17 6.7.6.3p3): bare identifiers that name no
+        // type — a typedef name instead starts an abstract parameter
+        // declaration of that type. An old-style definition's head (gcc
+        // accepts it in every mode), never valid in a declaration.
+        if matches!(&self.peek()?.kind, TokenKind::Ident { value } if !self.is_typedef_name(value))
             && matches!(
                 self.peek2().map(|t| &t.kind),
                 Some(TokenKind::Punct(Punct::Comma | Punct::RParen))
@@ -848,7 +980,7 @@ impl Parser {
                 self.peek()?;
             }
             let definition = self.at(TokenKind::Punct(Punct::LBrace))
-                || self.peek().is_ok_and(|t| is_type_start(&t.kind));
+                || self.peek().is_ok_and(|t| self.is_type_start(&t.kind));
             return Err(self.spanned(lo).into_error(anyhow!(
                 "{}",
                 if definition {
@@ -866,6 +998,7 @@ impl Parser {
             )
         {
             self.consume(2); // `void` `)`
+            self.pop_scope();
             return Ok((Vec::new(), false));
         }
 
@@ -876,8 +1009,13 @@ impl Parser {
             }
             let lo = self.cursor;
             let (storage, base_ty, quals, spec_attrs) = self.parse_type_specifiers(true)?;
-            let base = CType::qualified(quals, base_ty);
+            let base = qualified_base(quals, base_ty);
             let (name, derived, trailing_attrs) = self.parse_declarator(Naming::Optional)?;
+            // The parameter's declarator is complete, so a name it declares
+            // shadows any outer typedef for the parameters that follow.
+            if let Some(param_name) = &name {
+                self.bind_name(param_name, false);
+            }
             params.push(Param {
                 ty: ParsedType { base, derived, attrs: spec_attrs },
                 name,
@@ -890,6 +1028,7 @@ impl Parser {
             }
         }
         self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+        self.pop_scope();
         Ok((params, false))
     }
 
@@ -916,13 +1055,17 @@ impl Parser {
             if self.eat(TokenKind::Punct(Punct::SemiColon)) {
                 return Ok(Stmt { kind: StmtKind::AttrDecl, attrs, span: self.spanned(save) });
             }
-            let is_decl = is_type_start(&self.peek()?.kind);
+            // a typedef-named label (`[[maybe_unused]] T:`) is a label, not
+            // a declaration — labels are their own namespace
+            let is_decl = !self.at_named_label() && self.is_type_start(&self.peek()?.kind);
             self.cursor = save;
             if is_decl {
                 return self.parse_decl();
             }
         }
-        if is_type_start(&self.peek()?.kind) {
+        // a label may share a typedef name's spelling — labels live in
+        // their own namespace, so `T:` is a label even while `T` names a type
+        if !self.at_named_label() && self.is_type_start(&self.peek()?.kind) {
             return self.parse_decl();
         }
         self.nested("statement", |p| p.parse_stmt_context(true))
@@ -1047,7 +1190,7 @@ impl Parser {
             }
             // a declaration is a block item, not a statement (6.8.2), so it
             // cannot be the branch of an `if` — C requires the braces.
-            k if is_type_start(k) => {
+            k if self.is_type_start(k) => {
                 return Err(self.error("a declaration is not a statement; wrap it in `{ }`"));
             }
             // control flow, labels, ... are later items; everything else is an
@@ -1065,12 +1208,14 @@ impl Parser {
     fn parse_comp_stmt(&mut self) -> Result<Stmt> {
         let lo = self.cursor;
         self.consume_expect(TokenKind::Punct(Punct::LBrace))?;
+        self.push_scope();
         let mut stmts = Vec::new();
         while let Ok(tok) = self.peek()
             && tok.kind != TokenKind::Punct(Punct::RBrace)
         {
             stmts.push(self.parse_block_item()?);
         }
+        self.pop_scope();
         self.consume_expect(TokenKind::Punct(Punct::RBrace))?;
         Ok(Stmt {
             kind: StmtKind::Compound(stmts),
@@ -1106,6 +1251,10 @@ impl Parser {
         let lo = self.cursor;
         self.consume(1); // `for`
         self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+        // the `for` scope (6.8.5.3) encloses init, cond, step, and body:
+        // a name declared in the init clause — typedef included — is
+        // visible through all of them and nowhere past the loop
+        self.push_scope();
 
         let init = if self.eat(TokenKind::Punct(Punct::SemiColon)) {
             None
@@ -1128,7 +1277,7 @@ impl Parser {
                     attrs,
                     span: self.spanned(save),
                 }))
-            } else if is_type_start(&self.peek()?.kind) {
+            } else if self.is_type_start(&self.peek()?.kind) {
                 self.cursor = save;
                 Some(Box::new(self.parse_decl()?))
             } else {
@@ -1137,7 +1286,7 @@ impl Parser {
                 let span = expr.span.clone();
                 Some(Box::new(Stmt { kind: StmtKind::Expr(expr), attrs, span }))
             }
-        } else if is_type_start(&self.peek()?.kind) {
+        } else if self.is_type_start(&self.peek()?.kind) {
             // a declaration consumes its own `;`
             Some(Box::new(self.parse_decl()?))
         } else {
@@ -1166,6 +1315,7 @@ impl Parser {
         self.consume_expect(TokenKind::Punct(Punct::RParen))?;
 
         let body = Box::new(self.parse_stmt()?);
+        self.pop_scope();
         Ok(Stmt {
             kind: StmtKind::For { init, cond, step, body },
             attrs: Vec::new(),
@@ -1316,9 +1466,10 @@ impl Parser {
     }
 
     /// `parse_cast_expr` — `(type) expr`, disambiguated from a parenthesised
-    /// expression by peeking past the `(` for a type specifier (no typedefs
-    /// yet, so a keyword decides). The operand is itself a cast-expression
-    /// (6.5.4), so `(long)(int)x` nests and `(int)x + y` binds only `x`.
+    /// expression by peeking past the `(` for a type specifier (a keyword, or
+    /// an identifier the lexer hack reads as a typedef name). The operand is
+    /// itself a cast-expression (6.5.4), so `(long)(int)x` nests and
+    /// `(int)x + y` binds only `x`.
     fn parse_cast_expr(&mut self) -> Result<Expr> {
         if self.at(TokenKind::Punct(Punct::LParen)) && self.type_name_ahead() {
             let lo = self.cursor;
@@ -1697,6 +1848,16 @@ fn is_type_kw(kw: &Kw) -> bool {
     )
 }
 
+/// Fold a specifier run's qualifiers into its base: onto the spelled-out
+/// type directly, or beside a typedef name for sema to apply to the type
+/// the name denotes.
+fn qualified_base(quals: Quals, base: ParsedBase) -> ParsedBase {
+    match base {
+        ParsedBase::Typedef(name, _) => ParsedBase::Typedef(name, quals),
+        ParsedBase::Type(ty) => ParsedBase::Type(CType::qualified(quals, ty)),
+    }
+}
+
 /// Whether a declarator names what it declares: always in a declaration,
 /// optionally in a parameter, never in a type name (6.7.7).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1704,10 +1865,6 @@ enum Naming {
     Required,
     Optional,
     Abstract,
-}
-
-fn is_type_start(kind: &TokenKind) -> bool {
-    matches!(kind, TokenKind::Kw(kw) if is_type_kw(kw))
 }
 
 #[cfg(test)]

@@ -4,8 +4,8 @@ use anyhow::anyhow;
 
 use crate::ast::{
     self, ArrayDim, BinOp, CType, Derived, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncTy,
-    InitDeclarator, IntTy, Layout, MAX_OBJECT_SIZE, ParsedType, Quals, SIZE_T, Stmt, StmtKind,
-    StorageClass, TranslationUnit, UnOp,
+    InitDeclarator, IntTy, Layout, MAX_OBJECT_SIZE, ParsedBase, ParsedType, Quals, SIZE_T, Stmt,
+    StmtKind, StorageClass, TranslationUnit, UnOp,
 };
 use crate::checked::{
     self, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy,
@@ -27,6 +27,8 @@ enum ScopeEntry {
     Obj(ObjId),
     ProtoParam(DeclId),
     Func { id: FuncId, ty: QFuncTy },
+    // A typedef name and the (already resolved) type it denotes (6.7.2).
+    Typedef(CType),
 }
 
 // A function type with qualifiers intact (N3220 6.7.4), as sema checks it;
@@ -623,10 +625,30 @@ impl Sema {
                 }
                 ExtDeclKind::Decl(items) => {
                     for item in items {
+                        if item.storage == Some(StorageClass::Typedef) {
+                            self.declare_typedef(item)?;
+                            continue;
+                        }
+                        // `F f;` for a function typedef `F` declares a function
+                        // (6.7.2p3) though its declarator derives nothing.
+                        let func_header = self.typedef_func_header(&item);
                         // Function declarators are validated in `declare_func`;
                         // objects are validated here, at file scope.
-                        if !matches!(item.ty.derived.first(), Some(Derived::Func { .. })) {
+                        if func_header.is_none()
+                            && !matches!(item.ty.derived.first(), Some(Derived::Func { .. }))
+                        {
                             check_storage_class(item.storage, StorageCtx::File, false, &item.span)?;
+                        }
+                        if let Some(header) = func_header {
+                            if item.init.is_some() {
+                                return Err(item.span.clone().into_error(anyhow!(
+                                    "function `{}` cannot have an initializer",
+                                    item.name
+                                )));
+                            }
+                            let span = item.span.clone();
+                            self.declare_func(header, false, true, &span)?;
+                            continue;
                         }
                         match split_func_declarator(item)? {
                             ExtItem::Func(header, header_span) => {
@@ -643,6 +665,11 @@ impl Sema {
                     }
                 }
                 ExtDeclKind::FuncDef { header, body } => {
+                    if header.storage == Some(StorageClass::Typedef) {
+                        return Err(
+                            span.into_error(anyhow!("a `typedef` cannot define a function"))
+                        );
+                    }
                     let (id, visible_ty, proto_params) =
                         self.declare_func(header, true, true, &span)?;
                     let (params, checked_body, body_span) =
@@ -781,7 +808,7 @@ impl Sema {
         }
         if matches!(
             self.scopes.lookup_current(&name),
-            Some(ScopeEntry::Obj(_) | ScopeEntry::ProtoParam(_))
+            Some(ScopeEntry::Obj(_) | ScopeEntry::ProtoParam(_) | ScopeEntry::Typedef(_))
         ) {
             return Err(span
                 .clone()
@@ -862,7 +889,20 @@ impl Sema {
     // return type, cast target) through the typed validators below.
     fn resolve_type(&mut self, parsed: ParsedType, span: &Span) -> Result<CType> {
         self.check_attrs(&parsed.attrs)?;
-        let mut ty = parsed.base;
+        let mut ty = match parsed.base {
+            ParsedBase::Type(ty) => ty,
+            ParsedBase::Typedef(name, quals) => {
+                let resolved = match self.scopes.lookup(&name) {
+                    Some(ScopeEntry::Typedef(ty)) => ty.clone(),
+                    _ => {
+                        return Err(span
+                            .clone()
+                            .into_error(anyhow!("`{name}` is not a typedef name")));
+                    }
+                };
+                qualify_typedef(quals, resolved)
+            }
+        };
         for d in parsed.derived.into_iter().rev() {
             ty = match d {
                 Derived::Ptr(quals, pattrs) => {
@@ -1119,6 +1159,98 @@ impl Sema {
         }
     }
 
+    // A `typedef` declaration (6.7.2p3): the declarator's type, resolved in
+    // the scope the name will enter only after its own declarator, becomes
+    // what the name denotes from here to the end of that scope. Redefining
+    // the same name in the same scope is allowed (C11 and later) only when
+    // the type is the same — merely compatible does not count, so
+    // `typedef int A[]; typedef int A[3];` is an error.
+    fn declare_typedef(&mut self, item: InitDeclarator) -> Result<()> {
+        self.check_attrs(&item.attrs)?;
+        let name = item.name.clone();
+        if item.init.is_some() {
+            return Err(item
+                .span
+                .into_error(anyhow!("typedef `{name}` cannot have an initializer")));
+        }
+        let ty = self.resolve_type(item.ty, &item.span)?;
+        enum Prev {
+            SameTypedef,
+            OtherTypedef,
+            Ordinary,
+            Free,
+        }
+        let prev = match self.scopes.lookup_current(&name) {
+            Some(ScopeEntry::Typedef(prev)) if *prev == ty => Prev::SameTypedef,
+            Some(ScopeEntry::Typedef(_)) => Prev::OtherTypedef,
+            Some(_) => Prev::Ordinary,
+            None => Prev::Free,
+        };
+        match prev {
+            Prev::SameTypedef => Ok(()),
+            Prev::OtherTypedef => Err(item.span.into_error(anyhow!(
+                "redefinition of typedef `{name}` with different type"
+            ))),
+            Prev::Ordinary => Err(item.span.into_error(anyhow!("redeclaration of `{name}`"))),
+            Prev::Free => {
+                self.scopes.bind(name, ScopeEntry::Typedef(ty));
+                Ok(())
+            }
+        }
+    }
+
+    // The function header a bare declarator over a function typedef denotes
+    // (`F f;` for `typedef int F(int);`), synthesized from the already
+    // resolved — and already parameter-adjusted — signature with concrete
+    // bases, for `declare_func` to resolve and register as usual. `None`
+    // for every other declarator, including a qualified function typedef,
+    // which the object path rejects as a function-pointer type (TBD).
+    fn typedef_func_header(&self, item: &InitDeclarator) -> Option<FuncHeader> {
+        if !item.ty.derived.is_empty() {
+            return None;
+        }
+        let ParsedBase::Typedef(name, quals) = &item.ty.base else {
+            return None;
+        };
+        if !quals.is_empty() {
+            return None;
+        }
+        let ScopeEntry::Typedef(ty) = self.scopes.lookup(name)? else {
+            return None;
+        };
+        let CType::Func(sig) = ty.unqual_top() else {
+            return None;
+        };
+        let sig = (**sig).clone();
+        let param = |ty: &CType| ast::Param {
+            ty: ParsedType {
+                base: ParsedBase::Type(ty.clone()),
+                derived: Vec::new(),
+                attrs: Vec::new(),
+            },
+            name: None,
+            storage: None,
+            attrs: Vec::new(),
+            span: item.span.clone(),
+        };
+        Some(FuncHeader {
+            ret: ParsedType {
+                base: ParsedBase::Type(sig.ret),
+                derived: Vec::new(),
+                attrs: Vec::new(),
+            },
+            name: item.name.clone(),
+            params: sig.params.iter().map(param).collect(),
+            varargs: sig.varargs,
+            empty_parens: false,
+            storage: item.storage,
+            // the specifier run's attributes ride the header, the trailing
+            // declarator's ride as func attrs — as in `split_func_declarator`
+            attrs: item.ty.attrs.clone(),
+            func_attrs: item.attrs.clone(),
+        })
+    }
+
     fn declare_locals(
         &mut self,
         func: FuncId,
@@ -1126,6 +1258,21 @@ impl Sema {
     ) -> Result<Vec<LocalDecl>> {
         let mut out = Vec::with_capacity(declarators.len());
         for item in declarators {
+            if item.storage == Some(StorageClass::Typedef) {
+                self.declare_typedef(item)?;
+                continue;
+            }
+            if let Some(header) = self.typedef_func_header(&item) {
+                if item.init.is_some() {
+                    return Err(item.span.clone().into_error(anyhow!(
+                        "function `{}` cannot have an initializer",
+                        item.name
+                    )));
+                }
+                let span = item.span.clone();
+                self.declare_func(header, false, false, &span)?;
+                continue;
+            }
             match split_func_declarator(item)? {
                 ExtItem::Func(header, span) => {
                     self.declare_func(header, false, false, &span)?;
@@ -1574,6 +1721,9 @@ impl Sema {
             ScopeEntry::Func { .. } => {
                 Err(span.into_error(anyhow!("function designators are not yet supported (TBD)")))
             }
+            ScopeEntry::Typedef(_) => {
+                Err(span.into_error(anyhow!("`{ident}` is a typedef name, not an object")))
+            }
             ScopeEntry::Obj(obj_id) => {
                 let ty = PlaceTy::from_object(&self.qual_objs[&obj_id]);
                 let register = self.register_objs.contains(&obj_id);
@@ -1746,6 +1896,9 @@ impl Sema {
                 }))),
                 Some(ScopeEntry::Obj(obj_id)) => Ok(self.qual_objs[obj_id].clone()),
                 Some(ScopeEntry::ProtoParam(decl_id)) => Ok(self.qual_decls[decl_id].clone()),
+                Some(ScopeEntry::Typedef(_)) => {
+                    Err(span.into_error(anyhow!("`{name}` is a typedef name, not an object")))
+                }
             },
             ExprKind::Deref { expr: inner } => Ok(self.check_deref(*inner, span)?.ty.into_ctype()),
             _ => match self.check_maybe_void(Expr { kind: expr.kind, span })? {
@@ -1800,7 +1953,7 @@ impl Sema {
             Some(ScopeEntry::Func { id, ty }) => {
                 (*id, ty.params.clone(), ty.varargs, ty.ret.clone())
             }
-            Some(ScopeEntry::Obj(_) | ScopeEntry::ProtoParam(_)) => {
+            Some(ScopeEntry::Obj(_) | ScopeEntry::ProtoParam(_) | ScopeEntry::Typedef(_)) => {
                 return Err(span.into_error(anyhow!("called object `{name}` is not a function")));
             }
             None => {
@@ -2349,9 +2502,13 @@ fn check_storage_class(
             }
         }
         StorageClass::Extern if is_function => Ok(()),
+        // `typedef` declarations are handled by `declare_typedef` before
+        // this is consulted; one reaching here (a parameter, say, is caught
+        // above) names no object this context can declare.
+        StorageClass::Typedef => err("`typedef` is not allowed in this declaration".into()),
         // `static`/`extern`/`thread_local` objects need global data emission;
-        // `static` functions, `typedef`, and `constexpr` are likewise later
-        // items — all rejected here as TBD rather than silently accepted.
+        // `static` functions and `constexpr` are likewise later items — all
+        // rejected here as TBD rather than silently accepted.
         _ => err(format!(
             "`{}` declarations are not yet supported (TBD)",
             class.name()
@@ -2777,6 +2934,23 @@ fn resolve_ptr_step(pointee: &CType, span: &Span) -> Result<i64> {
 
 // Function types are represented for declarator constraints and compatibility;
 // calling through their pointers remains outside the supported subset.
+// Apply a specifier run's qualifiers to the type a typedef name denotes
+// (6.7.4): they qualify that type itself — `const P` for
+// `typedef int *P` is a constant pointer — except that an array type's
+// qualifiers are its element's (6.7.4.1p10), so `const A` for
+// `typedef int A[3]` is an array of `const int`.
+fn qualify_typedef(quals: Quals, ty: CType) -> CType {
+    if quals.is_empty() {
+        return ty;
+    }
+    match ty.unqual_top().clone() {
+        CType::Array(elem, len) => {
+            CType::Array(Box::new(qualify_typedef(quals | ty.quals(), *elem)), len)
+        }
+        _ => CType::qualified(quals, ty),
+    }
+}
+
 fn check_function_pointer(ty: &CType, span: &Span) -> Result<()> {
     match ty.unqual_top() {
         CType::Func(_) => Err(span

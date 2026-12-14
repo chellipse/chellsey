@@ -293,9 +293,14 @@ impl CType {
     }
 
     /// Wrap `ty` in its top-level qualifiers, or return it bare if none.
+    /// A type that already carries top-level qualifiers (a typedef expansion
+    /// gaining more, `const CI` for `typedef const int CI`) merges into the
+    /// one wrapper, so no type carries two `Qual` layers in a row.
     pub fn qualified(quals: Quals, ty: CType) -> CType {
         if quals.is_empty() {
             ty
+        } else if let CType::Qual(prev, inner) = ty {
+            CType::Qual(prev | quals, inner)
         } else {
             CType::Qual(quals, Box::new(ty))
         }
@@ -581,9 +586,21 @@ pub struct ExtDecl {
 /// derivations (N3220 6.7.6–6.7.7). Sema resolves this into a `CType`.
 #[derive(Debug)]
 pub struct ParsedType {
-    pub base: CType,
+    pub base: ParsedBase,
     pub derived: Vec<Derived>,
     pub attrs: Vec<Attr>,
+}
+
+/// The base half of a `ParsedType` (6.7.2p2): either the type the specifier
+/// run spelled out, already carrying the run's qualifiers, or a typedef name
+/// the run named, carrying the run's qualifiers for sema to apply to the
+/// type the name denotes — `const P` qualifies the pointer `P` names, not
+/// whatever `P`'s own specifiers said. The parser tracks *that* a name is a
+/// typedef (the lexer hack); what type it names is sema's, by scope.
+#[derive(Debug, Clone)]
+pub enum ParsedBase {
+    Type(CType),
+    Typedef(String, Quals),
 }
 
 /// A storage-class specifier (N3220 6.7.2). Parsed once, in
