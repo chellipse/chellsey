@@ -55,11 +55,16 @@ struct Cli {
     dump: Vec<DumpStage>,
     // Language mode, spelled as gcc's `-std=` (gcc 15's default).
     #[arg(long = "std", value_name = "MODE", default_value = "gnu23")]
+    // (repeated `-std` spellings are collapsed to the last by the scan,
+    // as gcc's driver lets the last one win)
     std: LangMode,
     // Preprocess only: print the translation unit after phase 4 to stdout
     // (or `-o`), as gcc's `-E`.
     #[arg(short = 'E')]
     preprocess: bool,
+    // `-include file`: process `file` before the main source, as gcc does.
+    #[arg(long = "forced-include", value_name = "FILE")]
+    include_file: Vec<PathBuf>,
     // With `-E`, omit line markers.
     #[arg(short = 'P')]
     no_line_markers: bool,
@@ -86,35 +91,400 @@ fn main() {
     }
 }
 
-// gcc spells some options as single-dash long options (`-std=c11`,
-// `-isystem DIR` or `-isystemDIR`), which clap cannot declare.
-fn gcc_long_option(arg: &str) -> Option<String> {
-    let option = arg.strip_prefix('-')?;
-    if option == "dM" {
-        return Some("--dM".to_owned());
+// One item of the eventual `cc` link command, in command-line order: a
+// positional input (by index into `Cli::input`) or link flags such as
+// `-lm`. Keeping the order is what makes `-l` placement meaningful, as
+// it is to every Unix linker.
+enum LinkItem {
+    Input(usize),
+    Flag(Vec<std::ffi::OsString>),
+}
+
+struct DriverScan {
+    // Arguments for clap, after gcc spellings it cannot declare have been
+    // rewritten (`-std=c11`, `-isystemDIR`, `-include file`, ...) and the
+    // accepted-and-ignored driver flags removed.
+    args: Vec<std::ffi::OsString>,
+    link_items: Vec<LinkItem>,
+    // Per positional input, whether `-x c` was in force for it.
+    forced_c: Vec<bool>,
+    pthread: bool,
+}
+
+// gcc lets the last `-std` win; drop earlier spellings from the clap
+// arguments (separate or `=`-joined) before pushing a new one.
+fn remove_std_args(args: &mut Vec<std::ffi::OsString>) {
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].to_str().unwrap_or("");
+        if s == "--std" {
+            args.remove(i);
+            if i < args.len() {
+                args.remove(i);
+            }
+        } else if s.starts_with("--std=") {
+            args.remove(i);
+        } else {
+            i += 1;
+        }
     }
-    if option.starts_with("std=") {
-        return Some(format!("-{arg}"));
+}
+
+fn scan_error(message: String) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(1);
+}
+
+// The `-f` spellings accepted and ignored: ones that only affect
+// optimisation or diagnostics (and `-fPIC`/`-fPIE`, whose code model the
+// backend does not vary yet). Anything else (`-ffast-math`,
+// `-fsanitize=...`, `-fopenmp`, ...) falls through to clap's
+// "unexpected argument" error rather than being silently swallowed,
+// because ignoring it could miscompile the program.
+fn f_flag_ignored(rest: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "PIC",
+        "PIE",
+        "pic",
+        "pie",
+        "no-pic",
+        "no-pie",
+        "no-PIC",
+        "no-PIE",
+        "strict-aliasing",
+        "no-strict-aliasing",
+        "wrapv",
+        "no-wrapv",
+        "common",
+        "no-common",
+        "ident",
+        "no-ident",
+        "visibility-inlines-hidden",
+        "signed-char",
+        "data-sections",
+        "function-sections",
+        "merge-all-constants",
+        "omit-frame-pointer",
+        "no-omit-frame-pointer",
+        "optimize-sibling-calls",
+        "no-optimize-sibling-calls",
+        "semantic-interposition",
+        "no-semantic-interposition",
+        "cf-protection",
+        "no-cf-protection",
+        "stack-clash-protection",
+        "no-stack-clash-protection",
+        "record-gcc-switches",
+        "builtin",
+        "no-builtin",
+        "lto",
+        "no-lto",
+        "rounding-math",
+        "no-rounding-math",
+        "canonical-system-headers",
+        "no-canonical-system-headers",
+        "test-coverage",
+        "profile-arcs",
+    ];
+    const PREFIX: &[&str] = &[
+        "stack-protector",
+        "no-stack-protector",
+        "visibility=",
+        "debug-prefix-map=",
+        "ffile-prefix-map=",
+        "macro-prefix-map=",
+        "profile-prefix-map=",
+        "fdebug-prefix-map=",
+        "builtin-",
+        "no-builtin-",
+        "lto-",
+        "excess-precision=",
+        "ipa-",
+        "coverage",
+        "profile-",
+    ];
+    EXACT.contains(&rest) || PREFIX.iter().any(|p| rest.starts_with(p))
+}
+
+// Driver flags accepted and ignored for now: optimisation levels, debug
+// info, warnings, and dependency-file generation (no `.d` files are
+// written). `-Wl,...` never reaches here; it is a link flag.
+fn driver_flag_ignored(arg: &str) -> bool {
+    if matches!(
+        arg,
+        "-w" | "-pedantic" | "-pedantic-errors" | "-pipe" | "-m64"
+    ) {
+        return true;
     }
-    ["iquote", "isystem", "idirafter"]
-        .into_iter()
-        .find_map(|name| {
-            let joined = option.strip_prefix(name)?;
-            Some(match joined {
-                "" => format!("--{name}"),
-                dir => format!("--{name}={dir}"),
-            })
-        })
+    if matches!(arg, "-MD" | "-MMD" | "-MP" | "-MM") {
+        return true;
+    }
+    if arg == "-O" {
+        return true;
+    }
+    if let Some(rest) = arg.strip_prefix("-O") {
+        return !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, 's' | 'g' | 'z'));
+    }
+    if arg == "-g" {
+        return true;
+    }
+    if let Some(rest) = arg.strip_prefix("-g") {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    }
+    if arg.starts_with("-W") && arg.len() > 2 {
+        return true;
+    }
+    if let Some(rest) = arg.strip_prefix("-f") {
+        return !rest.is_empty() && f_flag_ignored(rest);
+    }
+    arg.starts_with("-march=") || arg.starts_with("-mtune=") || arg.starts_with("-mcpu=")
+}
+
+// Scan the raw command line the way gcc's driver does, so build systems
+// can call chellsey as they call gcc: spellings clap cannot declare are
+// rewritten, accepted-and-ignored flags dropped, and link flags pulled
+// out in order (with the inputs they sit between) for the link step.
+// Anything unrecognised is passed through for clap to reject.
+fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
+    let mut scan = DriverScan {
+        args: Vec::new(),
+        link_items: Vec::new(),
+        forced_c: Vec::new(),
+        pthread: false,
+    };
+    let mut iter = argv.into_iter();
+    if let Some(argv0) = iter.next() {
+        scan.args.push(argv0);
+    }
+    let mut after_dashdash = false;
+    let mut x_c = false;
+    let mut positionals = 0usize;
+    while let Some(arg) = iter.next() {
+        let text = arg.to_str().map(|s| s.to_owned());
+        let s = text.as_deref().unwrap_or("");
+        if after_dashdash || s == "-" || !s.starts_with('-') || s.len() <= 1 {
+            scan.link_items.push(LinkItem::Input(positionals));
+            scan.forced_c.push(x_c);
+            positionals += 1;
+            scan.args.push(arg);
+            continue;
+        }
+        if s == "--" {
+            after_dashdash = true;
+            scan.args.push(arg);
+            continue;
+        }
+        // Link flags, kept in order for `cc`.
+        if s == "-pthread" {
+            scan.pthread = true;
+            scan.link_items.push(LinkItem::Flag(vec![arg]));
+            continue;
+        }
+        if matches!(
+            s,
+            "-shared"
+                | "-static"
+                | "-rdynamic"
+                | "-pie"
+                | "-no-pie"
+                | "-s"
+                | "-static-libgcc"
+                | "-static-libstdc++"
+        ) || s.starts_with("-Wl,")
+        {
+            scan.link_items.push(LinkItem::Flag(vec![arg]));
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("-l").filter(|_| s.starts_with("-l")) {
+            if rest.is_empty() {
+                match iter.next() {
+                    Some(lib) => scan.link_items.push(LinkItem::Flag(vec![arg, lib])),
+                    None => scan_error("missing argument to `-l`".to_owned()),
+                }
+            } else {
+                scan.link_items.push(LinkItem::Flag(vec![arg]));
+            }
+            continue;
+        }
+        if s.starts_with("-L") {
+            if s.len() == 2 {
+                match iter.next() {
+                    Some(dir) => scan.link_items.push(LinkItem::Flag(vec![arg, dir])),
+                    None => scan_error("missing argument to `-L`".to_owned()),
+                }
+            } else {
+                scan.link_items.push(LinkItem::Flag(vec![arg]));
+            }
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("-Xlinker") {
+            if rest.is_empty() {
+                match iter.next() {
+                    Some(next) => scan.link_items.push(LinkItem::Flag(vec![arg, next])),
+                    None => scan_error("missing argument to `-Xlinker`".to_owned()),
+                }
+            } else {
+                scan.link_items.push(LinkItem::Flag(vec![arg]));
+            }
+            continue;
+        }
+        // `-x language`: only C is supported, for the inputs that follow.
+        if s == "-x" {
+            match iter.next().and_then(|v| v.to_str().map(|v| v.to_owned())) {
+                Some(lang) if matches!(lang.as_str(), "c" | "c-header") => x_c = true,
+                Some(lang) if lang == "none" => x_c = false,
+                Some(lang) => scan_error(format!(
+                    "unsupported language `{lang}` for `-x` (only `c` is supported)"
+                )),
+                None => scan_error("missing argument to `-x`".to_owned()),
+            }
+            continue;
+        }
+        if s.starts_with("-x") && s.len() > 2 {
+            match &s[2..] {
+                "c" | "c-header" => x_c = true,
+                "none" => x_c = false,
+                lang => scan_error(format!(
+                    "unsupported language `{lang}` for `-x` (only `c` is supported)"
+                )),
+            }
+            continue;
+        }
+        // `-include file`, attached or detached.
+        if s == "-include" {
+            scan.args.push("--forced-include".into());
+            if let Some(file) = iter.next() {
+                scan.args.push(file);
+            }
+            continue;
+        }
+        if let Some(file) = s.strip_prefix("-include") {
+            if !file.is_empty() {
+                scan.args.push(format!("--forced-include={file}").into());
+                continue;
+            }
+        }
+        // Dependency-file flags: accepted, but no `.d` files are written.
+        if matches!(s, "-MF" | "-MT" | "-MQ") {
+            match iter.next() {
+                Some(_) => {}
+                None => scan_error(format!("missing argument to `{s}`")),
+            }
+            continue;
+        }
+        if (s.starts_with("-MF") || s.starts_with("-MT") || s.starts_with("-MQ")) && s.len() > 3 {
+            continue;
+        }
+        if driver_flag_ignored(s) {
+            continue;
+        }
+        // `--name value` spellings: pass the value through untouched.
+        if matches!(
+            s,
+            "--std" | "--iquote" | "--isystem" | "--idirafter" | "--forced-include" | "--dump"
+        ) {
+            if s == "--std" {
+                remove_std_args(&mut scan.args);
+            }
+            scan.args.push(arg);
+            if let Some(value) = iter.next() {
+                scan.args.push(value);
+            }
+            continue;
+        }
+        if s.starts_with("--std=") {
+            remove_std_args(&mut scan.args);
+            scan.args.push(arg);
+            continue;
+        }
+        // gcc's single-dash long options, rewritten for clap.
+        if s == "-dM" {
+            scan.args.push("--dM".into());
+            continue;
+        }
+        let mut handled = false;
+        for name in ["std", "iquote", "isystem", "idirafter"] {
+            let dashed = format!("-{name}");
+            if s == dashed {
+                if name == "std" {
+                    remove_std_args(&mut scan.args);
+                }
+                scan.args.push(format!("--{name}").into());
+                if let Some(value) = iter.next() {
+                    scan.args.push(value);
+                }
+                handled = true;
+                break;
+            }
+            if let Some(joined) = s.strip_prefix(&dashed) {
+                if let Some(dir) = joined.strip_prefix('=') {
+                    if name == "std" {
+                        remove_std_args(&mut scan.args);
+                    }
+                    scan.args.push(format!("--{name}={dir}").into());
+                    handled = true;
+                    break;
+                }
+                if !joined.is_empty() {
+                    if name == "std" {
+                        remove_std_args(&mut scan.args);
+                    }
+                    scan.args.push(format!("--{name}={joined}").into());
+                    handled = true;
+                    break;
+                }
+            }
+        }
+        if handled {
+            continue;
+        }
+        // Options clap declares, with a separate value: pass the value
+        // through untouched so it is never mistaken for an input.
+        if matches!(s, "-o" | "-I" | "-D" | "-U" | "--dump") {
+            scan.args.push(arg);
+            if let Some(value) = iter.next() {
+                scan.args.push(value);
+            }
+            continue;
+        }
+        scan.args.push(arg);
+    }
+    scan
 }
 
 fn run() {
-    let args = std::env::args_os().map(|arg| match arg.to_str().and_then(gcc_long_option) {
-        Some(long) => long.into(),
-        None => arg,
-    });
+    let scan = scan_driver_args(std::env::args_os().collect());
+    let DriverScan { args, link_items, forced_c, pthread } = scan;
     let matches = Cli::command().get_matches_from(args);
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    let options = pp_options(&cli, &matches);
+    let mut options = pp_options(&cli, &matches);
+    if pthread
+        && !options.macros.iter().any(|m| match m {
+            MacroOption::Define(d) => d == "_REENTRANT" || d.starts_with("_REENTRANT="),
+            MacroOption::Undef(u) => u == "_REENTRANT",
+        })
+    {
+        // gcc's `-pthread` defines `_REENTRANT` as well as linking pthread.
+        options
+            .macros
+            .push(MacroOption::Define("_REENTRANT".to_owned()));
+    }
+    // `-x c` marks inputs the scan saw; if clap's positional list ever
+    // disagrees with the scan's, fall back to extension-based detection.
+    let scan_agrees = forced_c.len() == cli.input.len();
+    let forced_c: Vec<bool> = if scan_agrees {
+        forced_c
+    } else {
+        vec![false; cli.input.len()]
+    };
+    let link_items: Vec<LinkItem> = if scan_agrees {
+        link_items
+    } else {
+        (0..cli.input.len()).map(LinkItem::Input).collect()
+    };
     // Backwards compatibility with the test harnesses, which predate linking:
     // a single input with an `-o` object path compiles only.
     let object_output = cli.input.len() == 1
@@ -129,22 +499,74 @@ fn run() {
     }
     let sources = SourceManager::new();
     let objects = link.then(ObjectDir::new);
-    let mut linker_inputs = Vec::new();
+    // Each input's object-file path, by input index, for the link step.
+    let mut object_paths: Vec<Option<PathBuf>> = vec![None; cli.input.len()];
+    let mut stdin_files: Vec<PathBuf> = Vec::new();
     let mut failed = false;
+    if !link {
+        for item in &link_items {
+            if let LinkItem::Flag(tokens) = item
+                && tokens.first().is_some_and(|t| {
+                    let t = t.to_string_lossy();
+                    t.starts_with("-l") || t.starts_with("-L") || t.starts_with("-Wl,")
+                })
+            {
+                eprintln!(
+                    "warning: {}: linker input unused because linking not done",
+                    tokens
+                        .iter()
+                        .map(|t| t.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            }
+        }
+    }
     for (i, path) in cli.input.iter().enumerate() {
-        if path
-            .extension()
-            .is_some_and(|e| ["o", "a", "so"].map(OsStr::new).contains(&e))
-        {
+        let is_linker_input = !forced_c[i]
+            && path
+                .extension()
+                .is_some_and(|e| ["o", "a", "so"].map(OsStr::new).contains(&e));
+        if is_linker_input {
             if !link {
                 eprintln!(
                     "warning: {}: linker input file unused because linking not done",
                     path.display()
                 );
             }
-            linker_inputs.push(path.clone());
+            object_paths[i] = Some(path.clone());
             continue;
         }
+        // `-` reads the source from stdin, materialised as a temporary
+        // file the lexer can open (removed after the loop).
+        let effective_path: PathBuf = if path == Path::new("-") {
+            let mut text = String::new();
+            {
+                use std::io::Read as _;
+                let mut stdin = std::io::stdin().lock();
+                if let Err(e) = stdin.read_to_string(&mut text) {
+                    eprintln!("error: cannot read standard input: {e}");
+                    failed = true;
+                    continue;
+                }
+            }
+            let tmp =
+                std::env::temp_dir().join(format!("chellsey-stdin-{}-{i}.c", std::process::id()));
+            match std::fs::write(&tmp, &text) {
+                Ok(()) => {
+                    stdin_files.push(tmp.clone());
+                    tmp
+                }
+                Err(e) => {
+                    eprintln!("error: cannot create {}: {e}", tmp.display());
+                    failed = true;
+                    continue;
+                }
+            }
+        } else {
+            path.clone()
+        };
+        let path = &effective_path;
         let result = if cli.preprocess || cli.dump_macros {
             let markers = !cli.no_line_markers;
             preprocess(
@@ -164,7 +586,7 @@ fn run() {
                     PathBuf::from(path.file_name().unwrap_or_default()).with_extension("o")
                 }
             };
-            linker_inputs.push(out.clone());
+            object_paths[i] = Some(out.clone());
             compile(&sources, path, &out, cli.std, &options, &cli.dump)
         };
         if let Err(e) = result {
@@ -177,9 +599,23 @@ fn run() {
             failed = true;
         }
     }
+    for file in &stdin_files {
+        let _ = std::fs::remove_file(file);
+    }
     if link && !failed {
         let out = cli.output.unwrap_or_else(|| PathBuf::from("a.out"));
-        failed = !link_executable(&linker_inputs, &out);
+        let mut link_args: Vec<std::ffi::OsString> = Vec::new();
+        for item in &link_items {
+            match item {
+                LinkItem::Input(index) => {
+                    if let Some(object) = &object_paths[*index] {
+                        link_args.push(object.clone().into());
+                    }
+                }
+                LinkItem::Flag(tokens) => link_args.extend(tokens.iter().cloned()),
+            }
+        }
+        failed = !link_executable(&link_args, &out);
     }
     drop(objects);
     if failed {
@@ -207,6 +643,7 @@ fn pp_options(cli: &Cli, matches: &clap::ArgMatches) -> PPOptions {
         isystem: cli.isystem.clone(),
         idirafter: cli.idirafter.clone(),
         macros: macros.into_iter().map(|(_, m)| m).collect(),
+        forced_includes: cli.include_file.clone(),
     }
 }
 
@@ -242,7 +679,7 @@ impl Drop for ObjectDir {
 
 // Link with the system C compiler driver, as gcc links through its own.
 // The driver reports its own errors; returns whether it succeeded.
-fn link_executable(inputs: &[PathBuf], out: &Path) -> bool {
+fn link_executable(inputs: &[std::ffi::OsString], out: &Path) -> bool {
     let status = std::process::Command::new("cc")
         .args(inputs)
         .arg("-o")

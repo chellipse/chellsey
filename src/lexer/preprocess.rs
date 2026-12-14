@@ -718,6 +718,10 @@ pub struct Preprocessor<'a> {
     // The chain index each file was found at, where `#include_next` resumes.
     found_in: HashMap<SourceId, usize>,
     command_line: Vec<MacroOption>,
+    forced_includes: Vec<PathBuf>,
+    // A source inside `<built-in>` serves as the includer anchor when the
+    // `-include` files are searched for as quoted names.
+    root_anchor: Option<SourceId>,
 }
 
 /// Preprocessor settings from the command line, as gcc's: include search
@@ -729,6 +733,9 @@ pub struct PPOptions {
     pub isystem: Vec<PathBuf>,
     pub idirafter: Vec<PathBuf>,
     pub macros: Vec<MacroOption>,
+    // `-include file`: files processed, as if by `#include "file"`, before
+    // the main source (gcc's forced includes), in command-line order.
+    pub forced_includes: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -808,6 +815,8 @@ impl<'a> Preprocessor<'a> {
             angle_start: 0,
             found_in: HashMap::new(),
             command_line: Vec::new(),
+            forced_includes: Vec::new(),
+            root_anchor: None,
         }
     }
 
@@ -821,6 +830,7 @@ impl<'a> Preprocessor<'a> {
             .collect();
         self.angle_start = options.iquote.len();
         self.command_line = options.macros.clone();
+        self.forced_includes = options.forced_includes.clone();
         self
     }
 
@@ -830,6 +840,7 @@ impl<'a> Preprocessor<'a> {
         let src = self.load_root(path)?;
         let eof = self.sm.eof_span(src);
         let mut out = Vec::new();
+        self.run_forced_includes(&mut out)?;
         self.run_file(src, 0, &mut out)?;
         Ok((out, eof))
     }
@@ -844,6 +855,7 @@ impl<'a> Preprocessor<'a> {
     fn print_source(mut self, src: SourceId, markers: bool) -> Result<String> {
         self.events = Some(Vec::new());
         let mut out = Vec::new();
+        self.run_forced_includes(&mut out)?;
         self.run_file(src, 0, &mut out)?;
         let events = self.events.take().unwrap_or_default();
         Ok(Printer::new(markers).print(&out, events))
@@ -854,6 +866,7 @@ impl<'a> Preprocessor<'a> {
     /// whose expansions are not fixed text, are omitted as in gcc).
     pub fn dump_macros(mut self, path: impl AsRef<Path>) -> Result<String> {
         let src = self.load_root(path)?;
+        self.run_forced_includes(&mut Vec::new())?;
         self.run_file(src, 0, &mut Vec::new())?;
         let mut names: Vec<&String> = self.macros.keys().collect();
         names.sort();
@@ -881,6 +894,7 @@ impl<'a> Preprocessor<'a> {
             builtin.push_str("#define __CHAR8_TYPE__ unsigned char\n");
         }
         let builtin_src = self.sm.add_source(&builtin, PathBuf::from("<built-in>"));
+        self.root_anchor = Some(builtin_src);
         self.run_file(builtin_src, 0, &mut Vec::new())?;
         // gcc's ISO (`c*`) modes define `__STRICT_ANSI__` as an ordinary
         // macro, one a program may `#undef` or redefine
@@ -902,6 +916,34 @@ impl<'a> Preprocessor<'a> {
         }
         let path = fs::canonicalize(path)?;
         self.load_file(&path)
+    }
+
+    // gcc's `-include file`: each file is processed before the main source,
+    // searched for as a quoted `#include` name would be.
+    fn run_forced_includes(&mut self, out: &mut Vec<PPToken>) -> Result<()> {
+        let Some(anchor) = self.root_anchor else {
+            return Ok(());
+        };
+        for file in self.forced_includes.clone() {
+            let header = HeaderName { name: file.to_string_lossy().into_owned(), quoted: true };
+            let (path, found) = self.find_include(anchor, &header, false);
+            let path = if is_builtin_path(&path) {
+                path
+            } else {
+                fs::canonicalize(&path)
+                    .map_err(|e| anyhow!("cannot include {}: {e}", path.display()))?
+            };
+            if self.once_files.contains(&path) {
+                continue;
+            }
+            let src = self.load_file(&path)?;
+            match found {
+                Some(found) => self.found_in.insert(src, found),
+                None => self.found_in.remove(&src),
+            };
+            self.run_file(src, 1, out)?;
+        }
+        Ok(())
     }
 
     fn mark(&mut self, at: usize, loc: &PresumedLocation<'a>, line: u64, flag: &'static str) {

@@ -285,3 +285,230 @@ int main(void) {
     chellsey(&s.0, &["--std", "c17", "defs.c", "main.c", "-o", "tls_mt"]);
     assert_eq!(exit_code(&s.0.join("tls_mt")), 0);
 }
+
+// The flags a real build system passes: `-std=` in gcc's spelling,
+// optimisation/debug/warning flags (accepted and ignored), dependency
+// flags (accepted; no `.d` files are written), and `-lm` at the link.
+#[test]
+fn gcc_style_build_flags() {
+    let s = Scratch::new("gccflags");
+    s.write(
+        "main.c",
+        "#include <math.h>\nint helper(int);\nint main(void) { return helper(41) == 42 && (int)sqrt(16.0) == 4 ? 0 : 1; }\n",
+    )
+    .write("helper.c", "int helper(int x) { return x + 1; }\n");
+    chellsey(
+        &s.0,
+        &[
+            "-std=c17",
+            "-O2",
+            "-g3",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unused-parameter",
+            "-w",
+            "-pedantic",
+            "-fno-strict-aliasing",
+            "-fwrapv",
+            "-fPIC",
+            "-pipe",
+            "-MD",
+            "-MF",
+            "main.d",
+            "-MT",
+            "main.o",
+            "-m64",
+            "-march=x86-64",
+            "main.c",
+            "helper.c",
+            "-lm",
+            "-o",
+            "prog",
+        ],
+    );
+    assert_eq!(exit_code(&s.0.join("prog")), 0);
+    // `-std` detached, and the last of repeated spellings wins.
+    chellsey(
+        &s.0,
+        &[
+            "-std",
+            "c11",
+            "--std=c17",
+            "main.c",
+            "helper.c",
+            "-lm",
+            "-o",
+            "prog2",
+        ],
+    );
+    assert_eq!(exit_code(&s.0.join("prog2")), 0);
+}
+
+// Link order is preserved relative to objects and `-l` flags: `fa`
+// needs `fb`, so `-lfa` must come (in the archive-resolution sense)
+// ahead of `-lfb`, and the reversed order must fail to link.
+#[test]
+fn link_flag_order_is_preserved() {
+    let s = Scratch::new("linkorder");
+    s.write("fa.c", "int fb(void); int fa(void) { return fb() + 1; }\n")
+        .write("fb.c", "int fb(void) { return 41; }\n")
+        .write(
+            "main.c",
+            "int fa(void); int main(void) { return fa() == 42 ? 0 : 1; }\n",
+        );
+    for (src, lib) in [("fa.c", "libfa.a"), ("fb.c", "libfb.a")] {
+        chellsey(&s.0, &["-std=c17", "-c", src, "-o", "tmp.o"]);
+        let ar = Command::new("ar")
+            .current_dir(&s.0)
+            .args(["rcs", lib, "tmp.o"])
+            .output()
+            .expect("run ar");
+        assert!(
+            ar.status.success(),
+            "ar: {}",
+            String::from_utf8_lossy(&ar.stderr)
+        );
+    }
+    chellsey(
+        &s.0,
+        &[
+            "-std=c17", "main.c", "-L", ".", "-lfa", "-lfb", "-o", "prog",
+        ],
+    );
+    assert_eq!(exit_code(&s.0.join("prog")), 0);
+    let reversed = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .current_dir(&s.0)
+        .args([
+            "-std=c17",
+            "main.c",
+            "-L.",
+            "-lfb",
+            "-lfa",
+            "-o",
+            "prog_reversed",
+        ])
+        .output()
+        .expect("execute compiler");
+    assert!(!reversed.status.success(), "reversed link order linked");
+}
+
+#[test]
+fn compile_only_with_several_inputs_and_forced_include() {
+    let s = Scratch::new("multic");
+    s.write("forced.h", "#define FORCED 7\n")
+        .write(
+            "main.c",
+            "int helper(void); int main(void) { return helper() == FORCED ? 0 : 1; }\n",
+        )
+        .write("helper.c", "int helper(void) { return 7; }\n");
+    chellsey(
+        &s.0,
+        &[
+            "-std=c17", "-c", "main.c", "helper.c", "-include", "forced.h",
+        ],
+    );
+    assert!(is_relocatable_object(&s.0.join("main.o")));
+    assert!(is_relocatable_object(&s.0.join("helper.o")));
+    chellsey(
+        &s.0,
+        &[
+            "-std=c17",
+            "main.c",
+            "helper.o",
+            "-includeforced.h",
+            "-o",
+            "prog",
+        ],
+    );
+    assert_eq!(exit_code(&s.0.join("prog")), 0);
+    // `-o` with `-c` and several inputs is an error, as in gcc.
+    let output = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .current_dir(&s.0)
+        .args(["-std=c17", "-c", "main.c", "helper.c", "-o", "both.o"])
+        .output()
+        .expect("execute compiler");
+    assert!(!output.status.success());
+}
+
+#[test]
+fn x_c_and_stdin_inputs() {
+    let s = Scratch::new("xcstdin");
+    s.write("prog.txt", "int main(void) { return 5; }\n");
+    chellsey(&s.0, &["-std=c17", "-x", "c", "prog.txt", "-o", "prog"]);
+    assert_eq!(exit_code(&s.0.join("prog")), 5);
+    chellsey(&s.0, &["-std=c17", "-xc", "prog.txt", "-o", "prog2"]);
+    assert_eq!(exit_code(&s.0.join("prog2")), 5);
+    // `-` reads the source from stdin.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .current_dir(&s.0)
+        .args(["-std=c17", "-x", "c", "-", "-o", "progstdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("execute compiler");
+    use std::io::Write as _;
+    child
+        .stdin
+        .as_mut()
+        .expect("piped stdin")
+        .write_all(b"int main(void) { return 9; }\n")
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait for compiler");
+    assert!(
+        out.status.success(),
+        "stdin compile: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(exit_code(&s.0.join("progstdin")), 9);
+}
+
+#[test]
+fn unknown_flags_are_errors() {
+    let s = Scratch::new("unknownflags");
+    s.write("m.c", "int main(void) { return 0; }\n");
+    for flag in ["-Zfrobnicate", "-ffast-math", "-m32", "-fsanitize=address"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(["-std=c17", flag, "m.c"])
+            .output()
+            .expect("execute compiler");
+        assert!(!output.status.success(), "{flag} was accepted");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("unexpected argument"), "{flag}: {stderr}");
+    }
+    for flag in ["-x", "-l"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(["-std=c17", flag])
+            .output()
+            .expect("execute compiler");
+        assert!(!output.status.success(), "bare {flag} was accepted");
+    }
+}
+
+#[test]
+fn shared_library_builds_and_links() {
+    let s = Scratch::new("shared");
+    s.write("lib.c", "int answer(void) { return 42; }\n").write(
+        "main.c",
+        "int answer(void); int main(void) { return answer() == 42 ? 0 : 1; }\n",
+    );
+    chellsey(
+        &s.0,
+        &["-std=c17", "-shared", "lib.c", "-o", "libanswer.so"],
+    );
+    chellsey(
+        &s.0,
+        &[
+            "-std=c17",
+            "main.c",
+            "libanswer.so",
+            "-Wl,-rpath,$ORIGIN",
+            "-o",
+            "prog",
+        ],
+    );
+    assert_eq!(exit_code(&s.0.join("prog")), 0);
+}
