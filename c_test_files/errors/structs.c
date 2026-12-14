@@ -232,6 +232,43 @@ int main(void) { return 0; }
 struct p { char c; __attribute__((aligned(16))) int i; };
 int main(void) { return 0; }
 // ---
-// tbd: brace initializers are not yet supported (TBD)
+// error: excess elements in struct initializer
 struct p { int x; };
-int main(void) { struct p a = { 1 }; return a.x; }
+int main(void) { struct p a = { 1, 2 }; return a.x; }
+// ---
+// error: excess elements in union initializer
+union u { int i; char c; };
+int main(void) { union u a = { 1, 2 }; return a.i; }
+// ---
+// error: excess elements in union initializer
+union u { int i; char c; };
+int main(void) { union u a = { .c = 1, 2 }; return a.i; }
+// ---
+// error: `struct p` has no member named `z`
+struct p { int x; };
+int main(void) { struct p a = { .z = 1 }; return a.x; }
+// ---
+// error: array index in non-array initializer
+struct p { int x; };
+int main(void) { struct p a = { [0] = 1 }; return a.x; }
+// ---
+// error: field name not in record or union initializer
+int main(void) { int a[2] = { .x = 1 }; return a[0]; }
+// ---
+// error: incompatible types assigning `struct q` to `int`
+struct p { int x; };
+struct q { int y; };
+int main(void) { struct q b = { 1 }; struct p a = { b }; return a.x; }
+// ---
+// error: incompatible types assigning `struct q` to `struct p`
+struct p { int x; };
+struct q { int y; };
+int main(void) { struct q b = { 1 }; struct p a = b; return a.x; }
+// ---
+// error: non-static initialization of a flexible array member
+struct b { int n; int d[]; };
+int main(void) { struct b x = { 1, { 2 } }; return x.n; }
+// ---
+// error: excess elements in scalar initializer
+struct p { int x; };
+int main(void) { struct p a = { { 1, 2 } }; return a.x; }
