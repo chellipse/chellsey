@@ -4,11 +4,11 @@ use std::rc::Rc;
 use anyhow::anyhow;
 
 use crate::ast::{
-    self, ArrayDim, BinOp, CType, Derived, Designator, Enum, EnumRef, EnumSpec, Expr, ExprKind,
-    ExtDeclKind, FuncHeader, FuncSpecs, FuncTy, InitDeclarator, InitItem, Initializer, IntTy,
-    Layout, MAX_OBJECT_SIZE, Member, MemberDecl, OffsetofStep, ParsedBase, ParsedType, Quals,
-    Record, RecordDef, RecordKind, RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass,
-    TranslationUnit, UnOp,
+    self, ArrayDim, BinOp, CType, Derived, Designator, Enum, EnumDef, EnumRef, EnumSpec,
+    Enumerator, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncSpecs, FuncTy, InitDeclarator,
+    InitItem, Initializer, IntTy, Layout, MAX_OBJECT_SIZE, Member, MemberDecl, OffsetofStep,
+    ParsedBase, ParsedType, Quals, Record, RecordDef, RecordKind, RecordRef, RecordSpec, SIZE_T,
+    Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
 };
 use crate::checked::{
     self, AggExpr, BreakTarget, CallArg, Callee, CheckedFuncTy, ForInit, InitValue, IntUnOp,
@@ -33,6 +33,9 @@ enum ScopeEntry {
     Func { id: FuncId, ty: QFuncTy },
     // A typedef name and the (already resolved) type it denotes (6.7.2).
     Typedef(CType),
+    // An enumerator constant (6.7.2.2): its mathematical value and the
+    // integer type it has in this scope.
+    Enum { value: i128, ty: IntTy },
 }
 
 // A function type with qualifiers intact (N3220 6.7.4), as sema checks it;
@@ -143,6 +146,13 @@ impl OrdinaryScopes {
         );
     }
 
+    // Overwrite a binding made moments ago in this same scope: an enum
+    // definition first binds its enumerators with their in-braces types,
+    // then settles them to their outside types once the enum completes.
+    fn replace(&mut self, name: String, entry: ScopeEntry) {
+        self.scopes.last_mut().unwrap().insert(name, entry);
+    }
+
     fn bind_func(&mut self, name: String, id: FuncId, ty: QFuncTy) {
         self.scopes
             .last_mut()
@@ -157,6 +167,14 @@ impl OrdinaryScopes {
 enum TagEntry {
     Record(RecordRef),
     Enum(EnumRef),
+}
+
+// One enumerator after evaluation: its name in the ordinary name space
+// and its mathematical value (outside the 64-bit canonical form, so an
+// `unsigned long long` maximum stays positive).
+struct EvalEnum {
+    name: String,
+    value: i128,
 }
 
 // Lexical scopes of the tag name space, pushed and popped with the
@@ -405,6 +423,50 @@ fn exact_int(r: i128, ty: IntTy, span: &Span) -> ConstVal {
         ConstVal::Ub(span.clone().into_error(anyhow!(
             "integer overflow in constant expression of type `{ty}`"
         )))
+    }
+}
+
+// The compatible type of an unfixed enumeration (6.7.2.2, gcc's choice):
+// the smallest unsigned type holding every value when none is negative,
+// else the smallest signed type holding them all. Values needing more
+// than 64 bits on either side fall back to `unsigned long long`, whose
+// wrap-around is what clang does there (gcc's `__int128` is out of scope).
+fn enum_compatible(values: &[i128]) -> IntTy {
+    let lo = *values.iter().min().unwrap_or(&0);
+    let hi = *values.iter().max().unwrap_or(&0);
+    let fits = |t: IntTy| {
+        let (tlo, thi) = t.range();
+        lo >= tlo && hi <= thi
+    };
+    if lo >= 0 {
+        [IntTy::UInt, IntTy::ULong, IntTy::ULongLong]
+            .into_iter()
+            .find(|t| fits(*t))
+            .unwrap_or(IntTy::ULongLong)
+    } else {
+        [IntTy::Int, IntTy::Long, IntTy::LongLong]
+            .into_iter()
+            .find(|t| fits(*t))
+            .unwrap_or(IntTy::ULongLong)
+    }
+}
+
+// The type an enumerator has inside its own braces (6.7.2.2): the fixed
+// underlying type of its enum, else `int` when its value fits there, else
+// the type of its value expression (or its compatible type, for an
+// implicit value). Outside the braces `complete_enum` settles every
+// enumerator to `int`, the compatible type, or the fixed type.
+fn enum_inside_ty(fixed: Option<IntTy>, value: i128, expr_ty: Option<IntTy>) -> IntTy {
+    if let Some(f) = fixed {
+        return f;
+    }
+    let (lo, hi) = IntTy::Int.range();
+    if (lo..=hi).contains(&value) {
+        return IntTy::Int;
+    }
+    match expr_ty {
+        Some(t) => t.promote(),
+        None => enum_compatible(&[value]),
     }
 }
 
@@ -682,6 +744,8 @@ pub struct Sema {
     defining: Vec<RecordRef>,
     // each enumeration specifier's type, by `EnumSpec::id`
     enum_specs: HashMap<u32, EnumRef>,
+    // enumerations whose definitions are being checked, innermost last
+    defining_enums: Vec<EnumRef>,
 }
 
 impl Sema {
@@ -920,7 +984,12 @@ impl Sema {
         }
         if matches!(
             self.scopes.lookup_current(&name),
-            Some(ScopeEntry::Obj(_) | ScopeEntry::ProtoParam(_) | ScopeEntry::Typedef(_))
+            Some(
+                ScopeEntry::Obj(_)
+                    | ScopeEntry::ProtoParam(_)
+                    | ScopeEntry::Typedef(_)
+                    | ScopeEntry::Enum { .. },
+            )
         ) {
             return Err(span
                 .clone()
@@ -1082,6 +1151,9 @@ impl Sema {
                     "storage size of `{name}` isn't known (incomplete type `{ty}`)"
                 ))),
             },
+            CType::Enum(e) if e.0.underlying().is_none() => Err(span.clone().into_error(anyhow!(
+                "variable `{name}` declared with incomplete type `{ty}`"
+            ))),
             _ => match into_supported_scalar(ty.clone()) {
                 Ok(scalar) => Ok((ty, ObjectTy::Scalar(erase_scalar(&scalar)))),
                 Err(ty) => Err(span
@@ -1207,22 +1279,273 @@ impl Sema {
         Ok(record)
     }
 
-    // Stub until the enum resolution commit: one fresh type per specifier.
+    // The type an enumeration specifier denotes (N3220 6.7.2.2), mirroring
+    // `resolve_record`: a body, or a bare `enum E;` (`standalone`), declares
+    // the tag in the current scope; any other `enum E` refers to the
+    // visible declaration, or declares a new incomplete type in the
+    // current scope if none is visible. Tags share the record name space:
+    // a record of the same name here is the wrong kind of tag.
     fn resolve_enum(&mut self, spec: &EnumSpec, standalone: bool) -> Result<EnumRef> {
-        let _ = standalone;
         if let Some(e) = self.enum_specs.get(&spec.id) {
             return Ok(e.clone());
         }
-        let e = EnumRef(Rc::new(Enum::new(
-            spec.tag.clone(),
-            spec.fixed,
-            self.mode.std >= Std::C23,
-        )));
-        if let Some(tag) = &spec.tag {
-            self.tags.bind(tag.clone(), TagEntry::Enum(e.clone()));
+        self.check_attrs(&spec.attrs)?;
+        let span = &spec.span;
+        let new = |tag: Option<String>| {
+            EnumRef(Rc::new(Enum::new(
+                tag,
+                spec.fixed,
+                self.mode.std >= Std::C23,
+            )))
+        };
+        let wrong_kind = |tag: &str| {
+            span.clone()
+                .into_error(anyhow!("`{tag}` defined as wrong kind of tag"))
+        };
+        let en = match &spec.tag {
+            None => {
+                let en = new(None);
+                if let Some(list) = &spec.enumerators {
+                    self.define_enum(&en, list.take(), spec.fixed, span)?;
+                }
+                en
+            }
+            Some(tag) if spec.enumerators.is_some() || standalone => {
+                let existing = match self.tags.lookup_current(tag) {
+                    Some(TagEntry::Enum(e)) => Some(e.clone()),
+                    Some(_) => return Err(wrong_kind(tag)),
+                    None => None,
+                };
+                let en = match existing {
+                    Some(e) => e,
+                    None => {
+                        let e = new(Some(tag.clone()));
+                        self.tags.bind(tag.clone(), TagEntry::Enum(e.clone()));
+                        e
+                    }
+                };
+                if let Some(list) = &spec.enumerators {
+                    if en.0.def().is_none() {
+                        self.check_enum_fixed(&en, spec.fixed, span)?;
+                        self.define_enum(&en, list.take(), spec.fixed, span)?;
+                    } else {
+                        // C23 lets a tag be redefined with identical content
+                        self.enum_redeclare(&en, spec.fixed, list.take(), span)?;
+                    }
+                }
+                en
+            }
+            Some(tag) => match self.tags.lookup(tag) {
+                Some(TagEntry::Enum(e)) => {
+                    self.check_enum_reference(&e, spec.fixed, span)?;
+                    e.clone()
+                }
+                Some(_) => return Err(wrong_kind(tag)),
+                None => {
+                    let e = new(Some(tag.clone()));
+                    self.tags.bind(tag.clone(), TagEntry::Enum(e.clone()));
+                    e
+                }
+            },
+        };
+        self.enum_specs.insert(spec.id, en.clone());
+        Ok(en)
+    }
+
+    // Evaluate an enumerator list and complete the enumeration with it
+    // (6.7.2.2): enumerators are bound in the enclosing ordinary scope as
+    // they are evaluated (so later values refer to them with their
+    // in-braces types), then settled to their outside types.
+    fn define_enum(
+        &mut self,
+        en: &EnumRef,
+        list: Vec<Enumerator>,
+        fixed: Option<IntTy>,
+        span: &Span,
+    ) -> Result<()> {
+        if self.defining_enums.contains(en) {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("nested redefinition of `{en}`")));
         }
-        self.enum_specs.insert(spec.id, e.clone());
-        Ok(e)
+        self.defining_enums.push(en.clone());
+        let result = self.complete_enum(en, list, fixed, span);
+        self.defining_enums.pop();
+        result
+    }
+
+    fn complete_enum(
+        &mut self,
+        en: &EnumRef,
+        list: Vec<Enumerator>,
+        fixed: Option<IntTy>,
+        span: &Span,
+    ) -> Result<()> {
+        if list.is_empty() {
+            return Err(span.clone().into_error(anyhow!("empty `enum` is invalid")));
+        }
+        let evaluated = self.eval_enumerators(list, fixed, true)?;
+        let values: Vec<i128> = evaluated.iter().map(|e| e.value).collect();
+        let underlying = fixed.unwrap_or_else(|| enum_compatible(&values));
+        let outside = match fixed {
+            Some(f) => f,
+            None => {
+                let (ilo, ihi) = IntTy::Int.range();
+                if values.iter().all(|v| (ilo..=ihi).contains(v)) {
+                    IntTy::Int
+                } else {
+                    underlying
+                }
+            }
+        };
+        for e in &evaluated {
+            self.scopes.replace(
+                e.name.clone(),
+                ScopeEntry::Enum { value: e.value, ty: outside },
+            );
+        }
+        en.0.complete(EnumDef {
+            underlying,
+            enumerators: evaluated
+                .iter()
+                .map(|e| (e.name.clone(), e.value))
+                .collect(),
+        });
+        Ok(())
+    }
+
+    // A second definition of a tag already complete in this scope: an error
+    // before C23, and from C23 on identical content may redeclare it
+    // (6.7.2.2). The enumerator expressions see the first definition's
+    // bindings; only the values are compared.
+    fn enum_redeclare(
+        &mut self,
+        en: &EnumRef,
+        fixed: Option<IntTy>,
+        list: Vec<Enumerator>,
+        span: &Span,
+    ) -> Result<()> {
+        if self.mode.std < Std::C23 {
+            return Err(span.clone().into_error(anyhow!("redefinition of `{en}`")));
+        }
+        self.check_enum_fixed(en, fixed, span)?;
+        let evaluated = self.eval_enumerators(list, fixed, false)?;
+        let again: Vec<(String, i128)> = evaluated
+            .iter()
+            .map(|e| (e.name.clone(), e.value))
+            .collect();
+        if again == en.0.def().expect("completed enum").enumerators {
+            Ok(())
+        } else {
+            Err(span
+                .clone()
+                .into_error(anyhow!("conflicting redefinition of `{en}`")))
+        }
+    }
+
+    // A definition's fixed-type spelling must match how its tag was
+    // declared: the same type, or the same absence of one (6.7.2.2).
+    fn check_enum_fixed(&self, en: &EnumRef, fixed: Option<IntTy>, span: &Span) -> Result<()> {
+        let err = |msg: String| Err(span.clone().into_error(anyhow!("{msg}")));
+        if en.0.fixed_declared && fixed.is_some() && en.0.fixed != fixed {
+            return err(format!(
+                "`{en}` underlying type is incompatible with its previous declaration"
+            ));
+        }
+        if en.0.fixed_declared != fixed.is_some() {
+            return err(format!(
+                "`{en}` declared both with and without a fixed underlying type"
+            ));
+        }
+        Ok(())
+    }
+
+    // Spelling a fixed type at a bare mention must agree with how the tag
+    // was first declared; omitting it at a mention is fine.
+    fn check_enum_reference(&self, en: &EnumRef, fixed: Option<IntTy>, span: &Span) -> Result<()> {
+        let Some(f) = fixed else {
+            return Ok(());
+        };
+        if en.0.fixed_declared && en.0.fixed != Some(f) {
+            return Err(span.clone().into_error(anyhow!(
+                "`{en}` underlying type `{f}` is incompatible with its previous declaration"
+            )));
+        }
+        if !en.0.fixed_declared {
+            return Err(span.clone().into_error(anyhow!(
+                "`{en}` declared both with and without a fixed underlying type"
+            )));
+        }
+        Ok(())
+    }
+
+    // Evaluate an enumerator list in order (6.7.2.2p3): each explicit value
+    // is an integer constant expression, each implicit value is its
+    // predecessor's plus one. In `bind` mode each enumerator is bound in
+    // the enclosing scope as it is evaluated, so later expressions refer
+    // to it with its in-braces type; the caller settles those types.
+    fn eval_enumerators(
+        &mut self,
+        list: Vec<Enumerator>,
+        fixed: Option<IntTy>,
+        bind: bool,
+    ) -> Result<Vec<EvalEnum>> {
+        let mut evaluated = Vec::with_capacity(list.len());
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut prev: Option<i128> = None;
+        for en in list {
+            let Enumerator { name, value, attrs, span } = en;
+            self.check_attrs(&attrs)?;
+            if !seen.insert(name.clone()) || (bind && self.scopes.lookup_current(&name).is_some()) {
+                return Err(span.into_error(anyhow!("redeclaration of enumerator `{name}`")));
+            }
+            let (value, expr_ty) = match value {
+                Some(expr) => {
+                    let checked = self.check_unevaluated_val(expr)?;
+                    let Some(ity) = checked.scalar_ty().int() else {
+                        return Err(span.into_error(anyhow!(
+                            "enumerator value for `{name}` is not an integer constant expression"
+                        )));
+                    };
+                    let Some(raw) = checked.const_val.into_ice()? else {
+                        return Err(span.into_error(anyhow!(
+                            "enumerator value for `{name}` is not an integer constant expression"
+                        )));
+                    };
+                    // Read the canonical 64-bit form back mathematically:
+                    // a 64-bit unsigned type holds values above `i64::MAX`.
+                    let value = if !ity.is_signed() && ity.bits() == 64 {
+                        i128::from(raw as u64)
+                    } else {
+                        i128::from(raw)
+                    };
+                    (value, Some(ity))
+                }
+                None => {
+                    let mut next = prev.map(|p| p + 1).unwrap_or(0);
+                    if fixed.is_none() && next > IntTy::ULongLong.range().1 {
+                        next -= 1 << 64;
+                    }
+                    (next, None)
+                }
+            };
+            if let Some(f) = fixed {
+                let (lo, hi) = f.range();
+                if value < lo || value > hi {
+                    return Err(span.into_error(anyhow!(
+                        "enumerator value `{value}` is not representable in the underlying type `{f}`"
+                    )));
+                }
+            }
+            if bind {
+                let ty = enum_inside_ty(fixed, value, expr_ty);
+                self.scopes
+                    .bind(name.clone(), ScopeEntry::Enum { value, ty });
+            }
+            prev = Some(value);
+            evaluated.push(EvalEnum { name, value });
+        }
+        Ok(evaluated)
     }
 
     // Lay out a record's members and complete it (N3220 6.7.3.2, psABI
@@ -1371,6 +1694,11 @@ impl Sema {
                 };
                 if *ty.unqual_top() == CType::Void {
                     return Err(p.span.into_error(anyhow!("parameter has `void` type")));
+                }
+                if matches!(ty.unqual_top(), CType::Enum(e) if e.0.underlying().is_none()) {
+                    return Err(p
+                        .span
+                        .into_error(anyhow!("parameter has incomplete type `{ty}`")));
                 }
                 let (scalar_cty, obj_ty, scalar) = if let Some(layout) = record_value_layout(&ty) {
                     let obj_ty = ObjectTy::Record { ty: ty.without_top_quals(), layout };
@@ -2584,6 +2912,9 @@ impl Sema {
                 Some(ScopeEntry::Func { .. }) if !allow_func => {
                     return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}")));
                 }
+                Some(ScopeEntry::Enum { .. }) => {
+                    return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}")));
+                }
                 _ => self.check_ident(&name, span)?,
             },
             ExprKind::Deref { expr: inner } => self.check_deref(*inner, span)?,
@@ -2694,6 +3025,9 @@ impl Sema {
             ScopeEntry::Typedef(_) => {
                 Err(span.into_error(anyhow!("`{ident}` is a typedef name, not an object")))
             }
+            ScopeEntry::Enum { .. } => {
+                Err(span.into_error(anyhow!("enumerator `{ident}` is not an lvalue")))
+            }
             // `FuncTy` cannot say "no prototype", so the decayed pointer of
             // a `()` function (before C23) would mistype as `(void)`
             ScopeEntry::Func { ref ty, .. } if !ty.prototyped => Err(span.into_error(anyhow!(
@@ -2793,7 +3127,19 @@ impl Sema {
                     ConstVal::NotIce,
                 )))
             }
-            ExprKind::Ident { name } => Ok(rvalue_conversion(self.check_ident(&name, span)?)?),
+            ExprKind::Ident { name } => match self.scopes.lookup(&name) {
+                // An enumerator designates a constant, never storage: its
+                // value is a literal of its (settled) integer type.
+                Some(ScopeEntry::Enum { value, ty }) => {
+                    let (value, ty) = (*value, *ty);
+                    let v = ty.wrap().apply(value as i64);
+                    Ok(CheckedOptVal::Val(CheckedVal::int(
+                        ValExpr::int_lit(v, ty, span),
+                        ConstVal::Known(v),
+                    )))
+                }
+                _ => Ok(rvalue_conversion(self.check_ident(&name, span)?)?),
+            },
             ExprKind::Deref { expr: inner } => {
                 Ok(rvalue_conversion(self.check_deref(*inner, span)?)?)
             }
@@ -2903,6 +3249,7 @@ impl Sema {
                 Some(ScopeEntry::Typedef(_)) => {
                     Err(span.into_error(anyhow!("`{name}` is a typedef name, not an object")))
                 }
+                Some(ScopeEntry::Enum { ty, .. }) => Ok(CType::Int(*ty)),
             },
             ExprKind::Deref { expr: inner } => Ok(self.check_deref(*inner, span)?.ty.into_ctype()),
             ExprKind::Member { expr: inner, name, arrow } => Ok(self
@@ -3034,7 +3381,7 @@ impl Sema {
                 None => {
                     return Err(span.into_error(anyhow!("call to undeclared function `{name}`")));
                 }
-                Some(ScopeEntry::Typedef(_)) => {
+                Some(ScopeEntry::Typedef(_) | ScopeEntry::Enum { .. }) => {
                     return Err(
                         span.into_error(anyhow!("called object `{name}` is not a function"))
                     );
@@ -3321,12 +3668,13 @@ impl Sema {
                     ConstVal::NotIce,
                 )))
             }
-            (CType::Int(l_ity), ValTy::Int(r_ity)) => {
-                let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, *l_ity, r_ity);
+            (lt, ValTy::Int(r_ity)) if lt.int().is_some() => {
+                let l_ity = lt.int().unwrap();
+                let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, l_ity, r_ity);
                 let rhs = convert_val(rhs, CType::Int(rhs_ty));
                 let val = ValExpr::int_update(
                     target.place,
-                    *l_ity,
+                    l_ity,
                     ibin,
                     comp_ty,
                     rhs.val,
@@ -3426,6 +3774,11 @@ impl Sema {
             && to != IntTy::Bool
         {
             return Err(span.into_error(anyhow!("cannot convert `nullptr` to `{to}`")));
+        }
+        if operand.is_nullptr()
+            && matches!(ty.unqual_top(), CType::Enum(e) if e.0.underlying() != Some(IntTy::Bool))
+        {
+            return Err(span.into_error(anyhow!("cannot convert `nullptr` to `{ty}`")));
         }
         let CastTarget::Scalar(target) = resolve_cast_target(ty, &span)? else {
             unreachable!("void cast handled above");
@@ -4029,6 +4382,7 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool) -> bool {
             (n.is_none() || m.is_none() || n == m) && pointee_assignable(a, b, add_quals)
         }
         (CType::Int(a), CType::Int(b)) => a == b,
+        (CType::Enum(a), CType::Enum(b)) => a == b,
         (CType::Float, CType::Float) | (CType::Double, CType::Double) => true,
         (a @ CType::Record(_), b @ CType::Record(_)) => a.compatible(b),
         // function types carry no qualifiers of their own; their returns and
@@ -4050,6 +4404,9 @@ fn convert_assign(dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
         (CType::Int(IntTy::Bool), ValTy::Ptr(_)) => true,
         (CType::Int(_), ValTy::Ptr(_)) => false,
         (CType::Int(_), ValTy::Int(_)) => true,
+        (CType::Enum(e), ValTy::Ptr(_)) => e.0.underlying() == Some(IntTy::Bool),
+        (CType::Enum(_), ValTy::Int(_)) => true,
+        (CType::Enum(_), ValTy::Float(_)) => true,
         // arithmetic types convert to one another (6.5.16.1p1)
         (CType::Int(_) | CType::Float | CType::Double, ValTy::Float(_))
         | (CType::Float | CType::Double, ValTy::Int(_)) => true,
@@ -4353,6 +4710,7 @@ fn record_value_layout(ty: &CType) -> Option<Layout> {
 fn into_supported_scalar(ty: CType) -> std::result::Result<CType, CType> {
     match ty.unqual_top() {
         CType::Int(_) | CType::Float | CType::Double => Ok(ty),
+        CType::Enum(e) if e.0.underlying().is_some() => Ok(ty),
         CType::Ptr(inner) if supported_pointee(inner) => Ok(ty),
         _ => Err(ty),
     }
@@ -4364,7 +4722,7 @@ fn supported_object(ty: &CType) -> bool {
     match ty.unqual_top() {
         CType::Array(elem, _) => supported_object(elem),
         CType::Ptr(inner) => supported_pointee(inner),
-        CType::Int(_) | CType::Float | CType::Double | CType::Record(_) => true,
+        CType::Int(_) | CType::Enum(_) | CType::Float | CType::Double | CType::Record(_) => true,
         _ => false,
     }
 }
