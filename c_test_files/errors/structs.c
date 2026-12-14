@@ -157,14 +157,30 @@ struct p { int x : 3; };
 int main(void) { return 0; }
 // ---
 // tbd: `struct p` parameters are not yet supported (TBD)
-struct p { int x; };
-int f(struct p a) { return a.x; }
+struct p;
+int f(struct p a);
 int main(void) { return 0; }
 // ---
 // tbd: `struct p` functions are not yet supported (TBD)
-struct p { int x; };
+struct p;
 struct p f(void);
 int main(void) { return 0; }
+// ---
+// error: incompatible types assigning `struct r` to `struct p`
+struct p { int x; };
+struct r { int x; };
+int f(struct p a) { return a.x; }
+int main(void) { struct r b; b.x = 1; return f(b); }
+// ---
+// error: incompatible types assigning `int` to `struct p`
+struct p { int x; };
+struct p f(void) { return 1; }
+int main(void) { return f().x; }
+// ---
+// error: value used where a scalar is required
+struct p { int x; };
+struct p f(void) { struct p a; a.x = 1; return a; }
+int main(void) { return f(); }
 // ---
 // tbd: structures or unions without named members are not yet supported (TBD)
 struct p { };
