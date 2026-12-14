@@ -64,32 +64,6 @@ int f();
 int main(void) { return f(1); }
 int f() { return 0; }
 // ---
-// tbd: passing arguments to `f`, declared without a prototype, is not yet supported (TBD)
-// std: c11
-int f();
-int main(void) { return f(1); }
-int f(int x) { return x - 1; }
-// ---
-// tbd: passing arguments to `f`, declared without a prototype, is not yet supported (TBD)
-// std: gnu17
-int f() { return 0; }
-int main(void) { return f(1); }
-// ---
-// tbd: redeclaring `f` between `()` and a parameter list is not yet supported (TBD)
-// std: c11
-int f();
-int f(int x) { return x; }
-int main(void) { return f(0); }
-// ---
-// tbd: old-style (K&R) function definitions are not yet supported (TBD)
-// std: c11
-int f(x) int x; { return x; }
-int main(void) { return 0; }
-// ---
-// tbd: old-style (K&R) function definitions are not yet supported (TBD)
-int f(x, y) int x; int y; { return x + y; }
-int main(void) { return 0; }
-// ---
 // tbd: this type specifier is not yet supported (TBD)
 // std: gnu11
 int main(void) { typeof(1) x = 0; return x; }
