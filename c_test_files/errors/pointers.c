@@ -1,21 +1,3 @@
-// tbd: arithmetic on `void *` is not yet supported
-int main(void) { int x; void *v = &x; v = v + 1; return 0; }
-// ---
-// tbd: arithmetic on `void *` is not yet supported
-int main(void) { int x; void *v = &x; v++; return 0; }
-// ---
-// tbd: arithmetic on `void *` is not yet supported
-int main(void) { int x; void *v = &x; v += 1; return 0; }
-// ---
-// tbd: arithmetic on `void *` is not yet supported
-int main(void) { int x; void *v = &x; return v - v; }
-// ---
-// tbd: arithmetic on `void *` is not yet supported
-int main(void) { int x; void *v = &x; --v; return 0; }
-// ---
-// tbd: arithmetic on `void *` is not yet supported
-int main(void) { int x; void *v = &x; return 1 + v != 0; }
-// ---
 // error: invalid operands to binary `+` (`void *` and `void *`)
 int main(void) { int x; void *v = &x; return (v + v) != 0; }
 // ---

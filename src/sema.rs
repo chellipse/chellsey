@@ -5257,12 +5257,16 @@ fn resolve_cmp_pred(op: BinOp, signed: bool) -> IPred {
 }
 
 /// Check `sizeof`/`alignof` operand constraints (N3220 6.5.4.5p1): reject
-/// function types and incomplete types (`void`, unknown-bound arrays).
+/// function types and incomplete types (`int[]`). GNU treats `void` as
+/// having size and alignment 1 across all `-std` modes (pedwarn only in gcc).
 fn require_layout(ty: &CType, op: &str, span: &Span) -> Result<Layout> {
     if matches!(ty, CType::Func(_)) {
         return Err(span
             .clone()
             .into_error(anyhow!("invalid application of `{op}` to a function type")));
+    }
+    if *ty.unqual_top() == CType::Void {
+        return Ok(Layout { size: 1, align: 1 });
     }
     let Some(layout) = ty.layout() else {
         return Err(span.clone().into_error(anyhow!(
@@ -5273,13 +5277,12 @@ fn require_layout(ty: &CType, op: &str, span: &Span) -> Result<Layout> {
 }
 
 /// Check that a pointer's pointee is a complete object type (N3220 6.5.6p2)
-/// and return its element stride in bytes. Shared by `+`, `-`, `+=`, `-=`,
+/// and return its element stride in bytes. GNU extends this to `void *` with
+/// a 1-byte stride across all `-std` modes. Shared by `+`, `-`, `+=`, `-=`,
 /// `++`, `--`.
 fn resolve_ptr_step(pointee: &CType, span: &Span) -> Result<i64> {
-    if *pointee == CType::Void {
-        return Err(span
-            .clone()
-            .into_error(anyhow!("arithmetic on `void *` is not yet supported (TBD)")));
+    if *pointee.unqual_top() == CType::Void {
+        return Ok(1);
     }
     // GNU C steps a function pointer by 1 byte, like `void *`
     if matches!(pointee.unqual_top(), CType::Func(_)) {

@@ -1,22 +1,6 @@
-// error: incomplete type `void`
-/* `sizeof` and `alignof` reject `void`, incomplete types, and functions
-   (N3220 6.5.4.5p1). */
-int main(void) { return sizeof(void); }
-// ---
-// error: incomplete type `void`
-int main(void) {
-    void *v = 0;
-    return sizeof(*v);
-}
-// ---
-// error: incomplete type `void`
-void f(void) {}
-int main(void) { return sizeof(f()); }
-// ---
-// error: incomplete type `void`
-int main(void) { return sizeof((void)0); }
-// ---
 // error: incomplete type `int[]`
+/* `sizeof` and `alignof` reject incomplete arrays and functions
+   (N3220 6.5.4.5p1). GNU allows `sizeof(void)` and `_Alignof(void)` as 1. */
 int main(void) { return sizeof(int[]); }
 // ---
 // error: incomplete type `int[]`
@@ -39,12 +23,6 @@ int main(void) { return sizeof f; }
 int f(void) { return 0; }
 int main(void) { return sizeof(f); }
 // ---
-// error: incomplete type `void`
-int main(void) {
-    void *v = 0;
-    return sizeof(*(1 ? v : (int *)0));
-}
-// ---
 // error: undeclared identifier
 int main(void) { return sizeof(missing); }
 // ---
@@ -59,12 +37,6 @@ int main(void) { return sizeof(1++); }
 // ---
 // error: expected ';'
 int main(void) { return sizeof(int) 0; }
-// ---
-// error: incomplete type `void`
-int main(void) { return alignof(void); }
-// ---
-// error: incomplete type `void`
-int main(void) { return _Alignof(void); }
 // ---
 // error: incomplete type `int[]`
 int main(void) { return alignof(int[]); }
