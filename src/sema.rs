@@ -5675,6 +5675,14 @@ impl Sema {
                 q(Some(CType::LongDouble), vec![CType::LongDouble], false),
             ),
             "__builtin_sqrt" => ("sqrt", q(Some(CType::Double), vec![CType::Double], false)),
+            // glibc's `signbit` macro expands to these; the plain names
+            // have no library function, only the `__signbit` forms
+            "__builtin_signbit" => ("__signbit", q(Some(int(Int)), vec![CType::Double], false)),
+            "__builtin_signbitf" => ("__signbitf", q(Some(int(Int)), vec![CType::Float], false)),
+            "__builtin_signbitl" => (
+                "__signbitl",
+                q(Some(int(Int)), vec![CType::LongDouble], false),
+            ),
             _ => return None,
         };
         Some((plain, ty))
@@ -5981,6 +5989,30 @@ impl Sema {
                     CType::LongDouble,
                     ConstVal::NotIce,
                 )))
+            }
+            // glibc's `__signbit` returns the sign byte (0x80), but the
+            // builtin (and C's `signbit`) must yield exactly 0 or 1:
+            // call the plain function, then normalize with `!= 0`
+            "__builtin_signbit" | "__builtin_signbitf" | "__builtin_signbitl" => {
+                arity(1, &args)?;
+                let (plain, qsig) =
+                    Self::library_builtin(name).expect("signbit is a library builtin");
+                let (id, visible) = self.builtin_func_id(plain, &qsig, span);
+                let sig = visible.func_ty();
+                let what = format!("`{name}`");
+                let call_ty = erase_func_ty(&visible);
+                let called =
+                    self.finish_call(Callee::Direct(id, call_ty), &sig, &what, args, span.clone())?;
+                let CheckedOptVal::Val(v) = called else {
+                    unreachable!("signbit returns int");
+                };
+                let val = ValExpr::cmp(
+                    IPred::Ne,
+                    v.val,
+                    ValExpr::int_lit(0, IntTy::Int, span.clone()),
+                    span.clone(),
+                );
+                Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)))
             }
             _ if Self::int_builtin_spec(name).is_some() => self.check_int_builtin(name, args, span),
             _ => {
@@ -9079,6 +9111,77 @@ mod tests {
             err.to_string(),
             "call to undeclared function `__builtin_wibble`"
         );
+    }
+
+    #[test]
+    fn tgmath_macros_select_by_argument_type() {
+        // Each function returns one tgmath call; the callee it lowers to
+        // is the float/double/long double form the arguments select
+        // (the full macro set is exercised once in `all` below; these are
+        // the differential cases the link-without-libm suite cannot run)
+        let program = analyze(
+            "#include <tgmath.h>\n\
+             float a(float x) { return sqrt(x); }\n\
+             double b(double x) { return sqrt(x); }\n\
+             long double c(long double x) { return sqrt(x); }\n\
+             double d(int x) { return sqrt(x); }\n\
+             float e(float x) { return pow(x, 2); }\n\
+             long double f(double x, long double y) { return pow(x, y); }\n\
+             float g(float x) { return fma(x, x, x); }\n\
+             int h(long double x) { return ilogb(x); }\n\
+             double i(double x, double *p) { return modf(x, p); }\n\
+             float j(float x, float *p) { return modf(x, p); }\n\
+             int k(float x) { return signbit(x); }\n\
+             double all(float x, double y, long double z, int *ip, double *dp) {\n\
+                 double s = 0;\n\
+                 s += acos(x); s += asin(y); s += atan(z); s += cos(x);\n\
+                 s += sin(y); s += tan(z); s += acosh(x); s += asinh(y);\n\
+                 s += atanh(z); s += cosh(x); s += sinh(y); s += tanh(z);\n\
+                 s += exp(x); s += exp2(y); s += expm1(z); s += log(x);\n\
+                 s += log10(y); s += log1p(z); s += log2(x); s += cbrt(y);\n\
+                 s += ceil(z); s += floor(x); s += trunc(y); s += round(z);\n\
+                 s += nearbyint(x); s += rint(y); s += fabs(z); s += logb(x);\n\
+                 s += erf(y); s += erfc(z); s += tgamma(x); s += lgamma(y);\n\
+                 s += atan2(x, y); s += hypot(y, z); s += fdim(x, y);\n\
+                 s += fmax(y, z); s += fmin(x, z); s += remainder(y, z);\n\
+                 s += copysign(x, y); s += nextafter(y, z);\n\
+                 s += nexttoward(x, z); s += frexp(y, ip); s += frexp(z, ip);\n\
+                 s += modf(y, dp); s += ldexp(x, 2); s += scalbn(z, 2);\n\
+                 s += scalbln(y, 2); s += fma(x, y, z); s += remquo(y, z, ip);\n\
+                 s += lrint(z); s += llrint(x); s += lround(y);\n\
+                 s += llround(z); s += ilogb(x); s += signbit(z);\n\
+                 return s;\n\
+             }",
+        )
+        .unwrap();
+        let callee = |idx: usize| -> String {
+            let body = program.funcs()[idx].body();
+            let checked::StmtKind::Return(Some(ret)) = body[0].kind() else {
+                panic!("expected a return at {idx}");
+            };
+            let ValExprKind::Call { callee, .. } = ret.kind() else {
+                panic!("expected a call at {idx}");
+            };
+            let Callee::Direct(id, _) = callee else {
+                panic!("expected a direct call at {idx}");
+            };
+            program.info().funcs()[*id].name().to_owned()
+        };
+        let expected = [
+            "sqrtf", "sqrt", "sqrtl", "sqrt", "powf", "powl", "fmaf", "ilogbl", "modf", "modff",
+        ];
+        for (idx, want) in expected.iter().enumerate() {
+            assert_eq!(callee(idx), *want, "function {idx}");
+        }
+        // signbit normalizes glibc's 0x80 to exactly 1 even for floats
+        let body = program.funcs()[10].body();
+        let checked::StmtKind::Return(Some(ret)) = body[0].kind() else {
+            panic!("expected a return");
+        };
+        assert!(matches!(
+            ret.kind(),
+            ValExprKind::Cmp { pred: IPred::Ne, .. }
+        ));
     }
 
     #[test]
