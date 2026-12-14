@@ -4,6 +4,7 @@
 pub mod abi;
 pub mod machine;
 pub mod object;
+pub mod regalloc;
 pub mod select;
 
 pub use abi::{
