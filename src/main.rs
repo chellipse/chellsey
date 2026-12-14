@@ -63,6 +63,9 @@ struct Cli {
     // With `-E`, omit line markers.
     #[arg(short = 'P')]
     no_line_markers: bool,
+    // Dump macro definitions (`-dM`), as gcc's.
+    #[arg(long = "dM")]
+    dump_macros: bool,
 }
 
 // The compiler's stages recurse over the syntax tree, whose nesting the
@@ -87,6 +90,9 @@ fn main() {
 // `-isystem DIR` or `-isystemDIR`), which clap cannot declare.
 fn gcc_long_option(arg: &str) -> Option<String> {
     let option = arg.strip_prefix('-')?;
+    if option == "dM" {
+        return Some("--dM".to_owned());
+    }
     if option.starts_with("std=") {
         return Some(format!("-{arg}"));
     }
@@ -116,7 +122,7 @@ fn run() {
             .output
             .as_ref()
             .is_some_and(|out| out.extension().is_some_and(|e| e == "o"));
-    let link = !cli.preprocess && !cli.compile_only && !object_output;
+    let link = !cli.preprocess && !cli.dump_macros && !cli.compile_only && !object_output;
     if !link && cli.output.is_some() && cli.input.len() > 1 {
         eprintln!("error: -o cannot be given with -c or -E and multiple input files");
         std::process::exit(1);
@@ -139,7 +145,7 @@ fn run() {
             linker_inputs.push(path.clone());
             continue;
         }
-        let result = if cli.preprocess {
+        let result = if cli.preprocess || cli.dump_macros {
             let markers = !cli.no_line_markers;
             preprocess(
                 &sources,
@@ -148,6 +154,7 @@ fn run() {
                 cli.std,
                 &options,
                 markers,
+                cli.dump_macros,
             )
         } else {
             let out = match (&objects, &cli.output) {
@@ -257,10 +264,14 @@ fn preprocess(
     mode: LangMode,
     options: &PPOptions,
     line_markers: bool,
+    dump_macros: bool,
 ) -> anyhow::Result<()> {
-    let text = lexer::Lexer::new(sources, mode)
-        .with_options(options)
-        .preprocess(path, line_markers)?;
+    let lexer = lexer::Lexer::new(sources, mode).with_options(options);
+    let text = if dump_macros {
+        lexer.dump_macros(path)?
+    } else {
+        lexer.preprocess(path, line_markers)?
+    };
     match out {
         Some(out) => std::fs::write(out, text)?,
         None => std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes())?,

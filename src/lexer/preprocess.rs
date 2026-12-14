@@ -24,17 +24,231 @@ use crate::types::{LangMode, Std};
 const MAX_INCLUDE_DEPTH: usize = 200;
 const MAX_IF_EXPR_DEPTH: usize = 256;
 
-// N3220 6.10.10.2. This compiler supplies a freestanding environment.
-// `__STDC_VERSION__` follows the language mode (`Preprocessor::new`).
+// N3220 6.10.10.2. `__STDC_VERSION__` follows the language mode
+// (`Preprocessor::new`).
 const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
     ("__STDC__", "1"),
-    ("__STDC_HOSTED__", "0"),
+    ("__STDC_HOSTED__", "1"),
     ("__STDC_EMBED_NOT_FOUND__", "0"),
     ("__STDC_EMBED_FOUND__", "1"),
     ("__STDC_EMBED_EMPTY__", "2"),
     ("__STDC_UTF_16__", "1"),
     ("__STDC_UTF_32__", "1"),
 ];
+
+// x86-64-linux-gnu (LP64) target macros gcc predefines, as `#define` lines
+// run over a built-in source before `-D`/`-U` (so they can be undefined or
+// redefined like gcc's). Values match `gcc -dM -E - </dev/null` on that
+// target, except `__GNUC__` and friends: like clang we claim GNU C 4.2.1,
+// the oldest dialect glibc's headers fully support, rather than diverting
+// them down newest-compiler extension paths. `linux`/`unix` (no leading
+// underscores) are GNU-mode only, and `__CHAR8_TYPE__` exists only from
+// C23; both are added in `load_root`.
+const TARGET_MACROS: &str = "\
+#define __STDC_IEC_559__ 1
+#define __STDC_IEC_559_COMPLEX__ 1
+#define __STDC_IEC_60559_BFP__ 201404L
+#define __STDC_IEC_60559_COMPLEX__ 201404L
+#define __STDC_ISO_10646__ 201706L
+#define __GNUC__ 4
+#define __GNUC_MINOR__ 2
+#define __GNUC_PATCHLEVEL__ 1
+#define __GNUC_STDC_INLINE__ 1
+#define __x86_64__ 1
+#define __x86_64 1
+#define __amd64__ 1
+#define __amd64 1
+#define __linux__ 1
+#define __linux 1
+#define __unix__ 1
+#define __unix 1
+#define __gnu_linux__ 1
+#define __ELF__ 1
+#define __LP64__ 1
+#define _LP64 1
+#define __ORDER_LITTLE_ENDIAN__ 1234
+#define __ORDER_BIG_ENDIAN__ 4321
+#define __ORDER_PDP_ENDIAN__ 3412
+#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__
+#define __FLOAT_WORD_ORDER__ __ORDER_LITTLE_ENDIAN__
+#define __SIZE_TYPE__ long unsigned int
+#define __PTRDIFF_TYPE__ long int
+#define __WCHAR_TYPE__ int
+#define __WINT_TYPE__ unsigned int
+#define __INTMAX_TYPE__ long int
+#define __UINTMAX_TYPE__ long unsigned int
+#define __INTPTR_TYPE__ long int
+#define __UINTPTR_TYPE__ long unsigned int
+#define __CHAR16_TYPE__ short unsigned int
+#define __CHAR32_TYPE__ unsigned int
+#define __SIG_ATOMIC_TYPE__ int
+#define __INT8_TYPE__ signed char
+#define __INT16_TYPE__ short int
+#define __INT32_TYPE__ int
+#define __INT64_TYPE__ long int
+#define __UINT8_TYPE__ unsigned char
+#define __UINT16_TYPE__ short unsigned int
+#define __UINT32_TYPE__ unsigned int
+#define __UINT64_TYPE__ long unsigned int
+#define __INT_LEAST8_TYPE__ signed char
+#define __INT_LEAST16_TYPE__ short int
+#define __INT_LEAST32_TYPE__ int
+#define __INT_LEAST64_TYPE__ long int
+#define __UINT_LEAST8_TYPE__ unsigned char
+#define __UINT_LEAST16_TYPE__ short unsigned int
+#define __UINT_LEAST32_TYPE__ unsigned int
+#define __UINT_LEAST64_TYPE__ long unsigned int
+#define __INT_FAST8_TYPE__ signed char
+#define __INT_FAST16_TYPE__ long int
+#define __INT_FAST32_TYPE__ long int
+#define __INT_FAST64_TYPE__ long int
+#define __UINT_FAST8_TYPE__ unsigned char
+#define __UINT_FAST16_TYPE__ long unsigned int
+#define __UINT_FAST32_TYPE__ long unsigned int
+#define __UINT_FAST64_TYPE__ long unsigned int
+#define __CHAR_BIT__ 8
+#define __SCHAR_MAX__ 0x7f
+#define __SCHAR_WIDTH__ 8
+#define __SHRT_MAX__ 0x7fff
+#define __SHRT_WIDTH__ 16
+#define __INT_MAX__ 0x7fffffff
+#define __INT_WIDTH__ 32
+#define __LONG_MAX__ 0x7fffffffffffffffL
+#define __LONG_WIDTH__ 64
+#define __LONG_LONG_MAX__ 0x7fffffffffffffffLL
+#define __LONG_LONG_WIDTH__ 64
+#define __WCHAR_MAX__ 0x7fffffff
+#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
+#define __WCHAR_WIDTH__ 32
+#define __WINT_MAX__ 0xffffffffU
+#define __WINT_MIN__ 0U
+#define __WINT_WIDTH__ 32
+#define __SIZE_MAX__ 0xffffffffffffffffUL
+#define __SIZE_WIDTH__ 64
+#define __PTRDIFF_MAX__ 0x7fffffffffffffffL
+#define __PTRDIFF_WIDTH__ 64
+#define __INTMAX_MAX__ 0x7fffffffffffffffL
+#define __INTMAX_WIDTH__ 64
+#define __UINTMAX_MAX__ 0xffffffffffffffffUL
+#define __INTPTR_MAX__ 0x7fffffffffffffffL
+#define __INTPTR_WIDTH__ 64
+#define __UINTPTR_MAX__ 0xffffffffffffffffUL
+#define __SIG_ATOMIC_MAX__ 0x7fffffff
+#define __SIG_ATOMIC_MIN__ (-__SIG_ATOMIC_MAX__ - 1)
+#define __SIG_ATOMIC_WIDTH__ 32
+#define __INT8_MAX__ 0x7f
+#define __INT16_MAX__ 0x7fff
+#define __INT32_MAX__ 0x7fffffff
+#define __INT64_MAX__ 0x7fffffffffffffffL
+#define __UINT8_MAX__ 0xff
+#define __UINT16_MAX__ 0xffff
+#define __UINT32_MAX__ 0xffffffffU
+#define __UINT64_MAX__ 0xffffffffffffffffUL
+#define __INT_LEAST8_MAX__ 0x7f
+#define __INT_LEAST8_WIDTH__ 8
+#define __INT_LEAST16_MAX__ 0x7fff
+#define __INT_LEAST16_WIDTH__ 16
+#define __INT_LEAST32_MAX__ 0x7fffffff
+#define __INT_LEAST32_WIDTH__ 32
+#define __INT_LEAST64_MAX__ 0x7fffffffffffffffL
+#define __INT_LEAST64_WIDTH__ 64
+#define __UINT_LEAST8_MAX__ 0xff
+#define __UINT_LEAST16_MAX__ 0xffff
+#define __UINT_LEAST32_MAX__ 0xffffffffU
+#define __UINT_LEAST64_MAX__ 0xffffffffffffffffUL
+#define __INT_FAST8_MAX__ 0x7f
+#define __INT_FAST8_WIDTH__ 8
+#define __INT_FAST16_MAX__ 0x7fffffffffffffffL
+#define __INT_FAST16_WIDTH__ 64
+#define __INT_FAST32_MAX__ 0x7fffffffffffffffL
+#define __INT_FAST32_WIDTH__ 64
+#define __INT_FAST64_MAX__ 0x7fffffffffffffffL
+#define __INT_FAST64_WIDTH__ 64
+#define __UINT_FAST8_MAX__ 0xff
+#define __UINT_FAST16_MAX__ 0xffffffffffffffffUL
+#define __UINT_FAST32_MAX__ 0xffffffffffffffffUL
+#define __UINT_FAST64_MAX__ 0xffffffffffffffffUL
+#define __INT8_C(c) c
+#define __INT16_C(c) c
+#define __INT32_C(c) c
+#define __INT64_C(c) c ## L
+#define __UINT8_C(c) c
+#define __UINT16_C(c) c
+#define __UINT32_C(c) c ## U
+#define __UINT64_C(c) c ## UL
+#define __INTMAX_C(c) c ## L
+#define __UINTMAX_C(c) c ## UL
+#define __SIZEOF_SHORT__ 2
+#define __SIZEOF_INT__ 4
+#define __SIZEOF_LONG__ 8
+#define __SIZEOF_LONG_LONG__ 8
+#define __SIZEOF_FLOAT__ 4
+#define __SIZEOF_DOUBLE__ 8
+#define __SIZEOF_LONG_DOUBLE__ 16
+#define __SIZEOF_FLOAT80__ 16
+#define __SIZEOF_FLOAT128__ 16
+#define __SIZEOF_INT128__ 16
+#define __SIZEOF_POINTER__ 8
+#define __SIZEOF_SIZE_T__ 8
+#define __SIZEOF_PTRDIFF_T__ 8
+#define __SIZEOF_WCHAR_T__ 4
+#define __SIZEOF_WINT_T__ 4
+#define __FLT_RADIX__ 2
+#define __FLT_EVAL_METHOD__ 0
+#define __FLT_MAX__ 3.40282346638528859811704183484516925e+38F
+#define __FLT_NORM_MAX__ 3.40282346638528859811704183484516925e+38F
+#define __FLT_MIN__ 1.17549435082228750796873653722224568e-38F
+#define __FLT_DENORM_MIN__ 1.40129846432481707092372958328991613e-45F
+#define __FLT_EPSILON__ 1.19209289550781250000000000000000000e-7F
+#define __FLT_MANT_DIG__ 24
+#define __FLT_MAX_EXP__ 128
+#define __FLT_MIN_EXP__ (-125)
+#define __FLT_MAX_10_EXP__ 38
+#define __FLT_MIN_10_EXP__ (-37)
+#define __FLT_DIG__ 6
+#define __FLT_DECIMAL_DIG__ 9
+#define __FLT_HAS_DENORM__ 1
+#define __FLT_HAS_INFINITY__ 1
+#define __FLT_HAS_QUIET_NAN__ 1
+#define __FLT_IS_IEC_60559__ 1
+#define __DBL_MAX__ ((double)1.79769313486231570814527423731704357e+308L)
+#define __DBL_NORM_MAX__ ((double)1.79769313486231570814527423731704357e+308L)
+#define __DBL_MIN__ ((double)2.22507385850720138309023271733240406e-308L)
+#define __DBL_DENORM_MIN__ ((double)4.94065645841246544176568792868221372e-324L)
+#define __DBL_EPSILON__ ((double)2.22044604925031308084726333618164062e-16L)
+#define __DBL_MANT_DIG__ 53
+#define __DBL_MAX_EXP__ 1024
+#define __DBL_MIN_EXP__ (-1021)
+#define __DBL_MAX_10_EXP__ 308
+#define __DBL_MIN_10_EXP__ (-307)
+#define __DBL_DIG__ 15
+#define __DBL_DECIMAL_DIG__ 17
+#define __DBL_HAS_DENORM__ 1
+#define __DBL_HAS_INFINITY__ 1
+#define __DBL_HAS_QUIET_NAN__ 1
+#define __DBL_IS_IEC_60559__ 1
+#define __LDBL_MAX__ 1.18973149535723176502126385303097021e+4932L
+#define __LDBL_NORM_MAX__ 1.18973149535723176502126385303097021e+4932L
+#define __LDBL_MIN__ 3.36210314311209350626267781732175260e-4932L
+#define __LDBL_DENORM_MIN__ 3.64519953188247460252840593361941982e-4951L
+#define __LDBL_EPSILON__ 1.08420217248550443400745280086994171e-19L
+#define __LDBL_MANT_DIG__ 64
+#define __LDBL_MAX_EXP__ 16384
+#define __LDBL_MIN_EXP__ (-16381)
+#define __LDBL_MAX_10_EXP__ 4932
+#define __LDBL_MIN_10_EXP__ (-4931)
+#define __LDBL_DIG__ 18
+#define __LDBL_DECIMAL_DIG__ 21
+#define __LDBL_HAS_DENORM__ 1
+#define __LDBL_HAS_INFINITY__ 1
+#define __LDBL_HAS_QUIET_NAN__ 1
+#define __LDBL_IS_IEC_60559__ 1
+#define __DECIMAL_DIG__ 21
+";
+
+// gcc's GNU-mode-only spellings without leading underscores (plus the C23
+// `__CHAR8_TYPE__`): appended to the built-in source in GNU (or C23) modes.
+const TARGET_MACROS_GNU: &str = "#define linux 1\n#define unix 1\n";
 
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -540,7 +754,39 @@ impl<'a> Preprocessor<'a> {
         Ok(Printer::new(markers).print(&out, events))
     }
 
+    /// `-dM`: preprocess `path`, then print every macro definition in
+    /// gcc's `#define` spelling, sorted by name (`__LINE__` and friends,
+    /// whose expansions are not fixed text, are omitted as in gcc).
+    pub fn dump_macros(mut self, path: impl AsRef<Path>) -> Result<String> {
+        let src = self.load_root(path)?;
+        self.run_file(src, 0, &mut Vec::new())?;
+        let mut names: Vec<&String> = self.macros.keys().collect();
+        names.sort();
+        let mut out = String::new();
+        for name in names {
+            // gcc does not dump `__DATE__`/`__TIME__` either
+            if matches!(name.as_str(), "__DATE__" | "__TIME__") {
+                continue;
+            }
+            if let Some(line) = self.macros[name].dump_definition(name) {
+                out.push_str(&line);
+            }
+        }
+        Ok(out)
+    }
+
     fn load_root(&mut self, path: impl AsRef<Path>) -> Result<SourceId> {
+        // gcc's predefined target macros, as ordinary macro definitions
+        // from a built-in source (so `-U` and `#undef` apply to them)
+        let mut builtin = String::from(TARGET_MACROS);
+        if self.mode.gnu {
+            builtin.push_str(TARGET_MACROS_GNU);
+        }
+        if self.mode.std >= Std::C23 {
+            builtin.push_str("#define __CHAR8_TYPE__ unsigned char\n");
+        }
+        let builtin_src = self.sm.add_source(&builtin, PathBuf::from("<built-in>"));
+        self.run_file(builtin_src, 0, &mut Vec::new())?;
         // gcc's ISO (`c*`) modes define `__STRICT_ANSI__` as an ordinary
         // macro, one a program may `#undef` or redefine
         if !self.mode.gnu {

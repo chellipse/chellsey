@@ -83,6 +83,11 @@ impl<'a> Lexer<'a> {
     pub fn preprocess(self, path: impl AsRef<Path>, line_markers: bool) -> Result<String> {
         self.preprocessor().print(path, line_markers)
     }
+
+    /// `-dM`: phases 1–4, then every macro definition in gcc's spelling.
+    pub fn dump_macros(self, path: impl AsRef<Path>) -> Result<String> {
+        self.preprocessor().dump_macros(path)
+    }
 }
 
 /// Phases 5–7: promote each preprocessing token into a real token, and

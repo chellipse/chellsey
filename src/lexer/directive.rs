@@ -214,6 +214,129 @@ fn strip_ws(tok: &PPToken) -> PPToken {
     t
 }
 
+fn dump_base<P>(atom: &BaseAtom<P>, render: &dyn Fn(&P) -> String) -> String {
+    match atom {
+        BaseAtom::Literal(tok) => tok.text.clone(),
+        BaseAtom::Param(p) => render(p),
+        BaseAtom::Stringize { param, .. } => format!("#{}", render(param)),
+    }
+}
+
+fn dump_items(items: &[Item<PPToken>], _params: &[String]) -> String {
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        if item.ws && i > 0 {
+            out.push(' ');
+        }
+        match &item.kind {
+            ItemKind::Single(tok) => out.push_str(&tok.text),
+            ItemKind::Paste(chain) => {
+                out.push_str(&chain.first.text);
+                out.push_str(" ## ");
+                out.push_str(&chain.second.1.text);
+                for (_, atom) in &chain.rest {
+                    out.push_str(" ## ");
+                    out.push_str(&atom.text);
+                }
+            }
+        }
+    }
+    if items.is_empty() {
+        String::new()
+    } else {
+        format!(" {out}")
+    }
+}
+
+fn dump_fixed_items(items: &[Item<BaseAtom<ParamIdx>>], params: &[String]) -> String {
+    let render = |p: &ParamIdx| params.get(p.0).cloned().unwrap_or_default();
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        if item.ws && i > 0 {
+            out.push(' ');
+        }
+        match &item.kind {
+            ItemKind::Single(atom) => out.push_str(&dump_base(atom, &render)),
+            ItemKind::Paste(chain) => {
+                out.push_str(&dump_base(&chain.first, &render));
+                out.push_str(" ## ");
+                out.push_str(&dump_base(&chain.second.1, &render));
+                for (_, atom) in &chain.rest {
+                    out.push_str(" ## ");
+                    out.push_str(&dump_base(atom, &render));
+                }
+            }
+        }
+    }
+    if items.is_empty() {
+        String::new()
+    } else {
+        format!(" {out}")
+    }
+}
+
+fn dump_var_items(items: &[Item<VarAtom>], params: &[String]) -> String {
+    let render = |p: &VaParam| match p {
+        VaParam::Fixed(i) => params.get(i.0).cloned().unwrap_or_default(),
+        VaParam::VaArgs => "__VA_ARGS__".to_owned(),
+    };
+    let base = |items: &[Item<BaseAtom<VaParam>>]| {
+        let mut out = String::new();
+        for (i, item) in items.iter().enumerate() {
+            if item.ws && i > 0 {
+                out.push(' ');
+            }
+            match &item.kind {
+                ItemKind::Single(atom) => out.push_str(&dump_base(atom, &render)),
+                ItemKind::Paste(chain) => {
+                    out.push_str(&dump_base(&chain.first, &render));
+                    out.push_str(" ## ");
+                    out.push_str(&dump_base(&chain.second.1, &render));
+                    for (_, atom) in &chain.rest {
+                        out.push_str(" ## ");
+                        out.push_str(&dump_base(atom, &render));
+                    }
+                }
+            }
+        }
+        out
+    };
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        if item.ws && i > 0 {
+            out.push(' ');
+        }
+        match &item.kind {
+            ItemKind::Single(VarAtom::Base(atom)) => out.push_str(&dump_base(atom, &render)),
+            ItemKind::Single(VarAtom::VaOpt(inner)) => {
+                out.push_str(&format!("__VA_OPT__({})", base(inner)))
+            }
+            ItemKind::Single(VarAtom::StringizeVaOpt { body, .. }) => {
+                out.push_str(&format!("#__VA_OPT__({})", base(body)))
+            }
+            ItemKind::Paste(chain) => {
+                let render_atom = |a: &VarAtom| match a {
+                    VarAtom::Base(b) => dump_base(b, &render),
+                    VarAtom::VaOpt(inner) => format!("__VA_OPT__({})", base(inner)),
+                    VarAtom::StringizeVaOpt { body, .. } => format!("#__VA_OPT__({})", base(body)),
+                };
+                out.push_str(&render_atom(&chain.first));
+                out.push_str(" ## ");
+                out.push_str(&render_atom(&chain.second.1));
+                for (_, atom) in &chain.rest {
+                    out.push_str(" ## ");
+                    out.push_str(&render_atom(atom));
+                }
+            }
+        }
+    }
+    if items.is_empty() {
+        String::new()
+    } else {
+        format!(" {out}")
+    }
+}
+
 /// Parse and validate the macro identifier for `#define` or `#undef`.
 fn parse_macro_name<'a>(cur: &mut Cursor<'a>, dir_tok: &PPToken) -> Result<&'a PPToken> {
     let Some(name_tok) = cur.next() else {
@@ -309,6 +432,42 @@ impl MacroDef {
 
     pub fn is_predefined(&self) -> bool {
         matches!(self.0, MacroBody::Predefined(_))
+    }
+
+    /// The definition in gcc `-dM` spelling (`#define NAME body`), or
+    /// `None` for the dynamic predefined macros (`__LINE__`, `__FILE__`)
+    /// that gcc does not dump.
+    pub fn dump_definition(&self, name: &str) -> Option<String> {
+        match &self.0 {
+            MacroBody::Predefined(Predefined::Fixed { text, .. }) => Some(if text.is_empty() {
+                format!("#define {name}\n")
+            } else {
+                format!("#define {name} {text}\n")
+            }),
+            MacroBody::Predefined(Predefined::Line | Predefined::File) => None,
+            MacroBody::User { kind: UserKind::Object(items), .. } => {
+                Some(format!("#define {name}{}\n", dump_items(items, &[])))
+            }
+            MacroBody::User {
+                kind: UserKind::Function(FuncKind::Fixed { params, body }), ..
+            } => Some(format!(
+                "#define {name}({}){}\n",
+                params.join(","),
+                dump_fixed_items(body, params)
+            )),
+            MacroBody::User {
+                kind: UserKind::Function(FuncKind::Variadic { fixed_params, body }),
+                ..
+            } => {
+                let mut params = fixed_params.clone();
+                params.push("...".to_owned());
+                Some(format!(
+                    "#define {name}({}){}\n",
+                    params.join(","),
+                    dump_var_items(body, fixed_params)
+                ))
+            }
+        }
     }
 
     /// Parse and validate everything after the macro name on a `#define` line.
