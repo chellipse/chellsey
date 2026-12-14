@@ -11,7 +11,7 @@ use std::num::NonZeroI32;
 
 pub use super::abi::{Extend, FloatWidth, NarrowWidth, ScalarWidth};
 use crate::ir::BlockId;
-use crate::types::Type;
+use crate::types::{Linkage, Type};
 
 /// Allocatable general-purpose registers (scratch and SysV argument registers).
 /// Frame registers (`rsp`/`rbp`) are excluded so `Mem::Indirect` never collides
@@ -399,10 +399,13 @@ pub enum MInst {
     Load { dst: Reg, addr: Mem, mode: LoadMode },
     Store { addr: Mem, src: Reg, width: ScalarWidth },
     LeaFrame { dst: Reg, offset: FrameOffset },
-    // `mov dst, [rip + sym@GOTPCREL]`: a function's address through the GOT,
+    // `mov dst, [rip + sym@GOTPCREL]`: a symbol's address through the GOT,
     // valid for defined and undefined symbols alike (the linker relaxes it
-    // to a `lea` when the definition is local)
-    LoadFuncAddr { dst: Reg, sym: String },
+    // to a `lea` when the definition is local) — a function's, or a data
+    // object's not defined in this translation unit
+    LoadGot { dst: Reg, sym: String },
+    // `lea dst, [rip + sym]`: the address of a data object defined here
+    LeaSymbol { dst: Reg, sym: String },
     Alu { op: AluOp, dst: Reg, src: Reg },
     IMul { dst: Reg, src: Reg },
     Cqo,
@@ -444,7 +447,7 @@ pub enum MInst {
 #[derive(Debug, Clone)]
 pub struct MFunc {
     pub name: String,
-    pub local_binding: bool,
+    pub linkage: Linkage,
     pub insts: Vec<MInst>,
 }
 
@@ -467,10 +470,36 @@ impl MFunc {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataRelocRecord {
+    pub offset: usize,
+    pub symbol: String,
+    pub addend: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataSection {
+    Data,
+    Rodata,
+    Bss,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodedData {
+    pub name: String,
+    pub linkage: Linkage,
+    pub section: DataSection,
+    pub align: usize,
+    pub size: usize,
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<DataRelocRecord>,
+}
+
 /// Selected machine code for a whole translation unit.
 #[derive(Debug, Clone)]
 pub struct MProgram {
     pub funcs: Vec<MFunc>,
+    pub data: Vec<EncodedData>,
 }
 
 /// Single consumer interface over a function's selected instruction stream.
@@ -489,6 +518,7 @@ pub trait InstSink {
 pub enum RelocKind {
     PltRel32,
     GotPcRelX,
+    PcRel32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -502,7 +532,7 @@ pub struct Reloc {
 #[derive(Debug, Clone)]
 pub struct EncodedFunc {
     pub name: String,
-    pub local_binding: bool,
+    pub linkage: Linkage,
     pub bytes: Vec<u8>,
     pub relocs: Vec<Reloc>,
 }
@@ -510,13 +540,14 @@ pub struct EncodedFunc {
 #[derive(Debug, Clone)]
 pub struct EncodedProgram {
     pub funcs: Vec<EncodedFunc>,
+    pub data: Vec<EncodedData>,
 }
 
 // ----- byte encoder --------------------------------------------------------
 
 struct Encoder {
     name: String,
-    local_binding: bool,
+    linkage: Linkage,
     out: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, LabelId)>,
@@ -524,10 +555,10 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn new(name: &str, local_binding: bool) -> Self {
+    fn new(name: &str, linkage: Linkage) -> Self {
         Self {
             name: name.to_string(),
-            local_binding,
+            linkage,
             out: Vec::new(),
             labels: Vec::new(),
             fixups: Vec::new(),
@@ -688,7 +719,7 @@ impl InstSink for Encoder {
                 self.b(0x8D);
                 self.mem(dst.code(), addr);
             }
-            MInst::LoadFuncAddr { dst, ref sym } => {
+            MInst::LoadGot { dst, ref sym } => {
                 // ModRM mod=00 rm=101 is `[rip + disp32]`
                 self.rex_w(dst.code(), 0);
                 self.b(0x8B);
@@ -697,6 +728,18 @@ impl InstSink for Encoder {
                     offset: self.out.len(),
                     symbol: sym.clone(),
                     kind: RelocKind::GotPcRelX,
+                    addend: -4,
+                });
+                self.le32(0);
+            }
+            MInst::LeaSymbol { dst, ref sym } => {
+                self.rex_w(dst.code(), 0);
+                self.b(0x8D);
+                self.modrm(0b00, dst.code(), RBP_CODE);
+                self.relocs.push(Reloc {
+                    offset: self.out.len(),
+                    symbol: sym.clone(),
+                    kind: RelocKind::PcRel32,
                     addend: -4,
                 });
                 self.le32(0);
@@ -875,7 +918,7 @@ impl InstSink for Encoder {
         }
         EncodedFunc {
             name: self.name,
-            local_binding: self.local_binding,
+            linkage: self.linkage,
             bytes: self.out,
             relocs: self.relocs,
         }
@@ -886,9 +929,9 @@ pub fn encode_program(program: &MProgram) -> EncodedProgram {
     let funcs = program
         .funcs
         .iter()
-        .map(|f| f.consume(Encoder::new(&f.name, f.local_binding)))
+        .map(|f| f.consume(Encoder::new(&f.name, f.linkage)))
         .collect();
-    EncodedProgram { funcs }
+    EncodedProgram { funcs, data: program.data.clone() }
 }
 
 // ----- textual assembly renderer -------------------------------------------
@@ -964,12 +1007,15 @@ impl InstSink for AsmRenderer {
             MInst::Lea { dst, addr } => {
                 let _ = write!(self.out, "lea {}, {addr}", dst.name64());
             }
-            MInst::LoadFuncAddr { dst, sym } => {
+            MInst::LoadGot { dst, sym } => {
                 let _ = write!(
                     self.out,
                     "mov {}, qword ptr [rip + {sym}@GOTPCREL]",
                     dst.name64()
                 );
+            }
+            MInst::LeaSymbol { dst, sym } => {
+                let _ = write!(self.out, "lea {}, [rip + {sym}]", dst.name64());
             }
             MInst::Alu { op, dst, src } => {
                 let _ = write!(
@@ -1134,6 +1180,8 @@ mod tests {
                 width: ScalarWidth::B2,
             },
             MInst::LeaFrame { dst: Reg::Rdx, offset: off },
+            MInst::LeaSymbol { dst: Reg::Rax, sym: "glob".into() },
+            MInst::LoadGot { dst: Reg::R8, sym: "ext_glob".into() },
             MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx },
             MInst::IMul { dst: Reg::Rax, src: Reg::Rcx },
             MInst::Cqo,
@@ -1159,19 +1207,22 @@ mod tests {
             MInst::Jmp(LabelId(1)),
             MInst::Label(LabelId(1)),
             MInst::Call { callee: "helper".into() },
-            MInst::LoadFuncAddr { dst: Reg::Rdx, sym: "helper".into() },
+            MInst::LoadGot { dst: Reg::Rdx, sym: "helper".into() },
             MInst::CallIndirect { target: Reg::R9 },
             MInst::Leave,
             MInst::Ret,
         ];
         let prog = MProgram {
-            funcs: vec![MFunc { name: "all_ops".into(), local_binding: false, insts }],
+            funcs: vec![MFunc { name: "all_ops".into(), linkage: Linkage::External, insts }],
+            data: vec![],
         };
 
         let asm = render_asm(&prog);
         assert!(asm.starts_with("all_ops:\n"));
         assert!(asm.contains("mov rax, qword ptr [rbp+16]\n"));
         assert!(asm.contains("mov qword ptr [rsp+8], rax\n"));
+        assert!(asm.contains("lea rax, [rip + glob]\n"));
+        assert!(asm.contains("mov r8, qword ptr [rip + ext_glob@GOTPCREL]\n"));
         assert!(asm.contains("call helper\n"));
         assert!(asm.contains("mov rdx, qword ptr [rip + helper@GOTPCREL]\n"));
         assert!(asm.contains("call r9\n"));
@@ -1181,12 +1232,16 @@ mod tests {
         assert_eq!(encoded.funcs.len(), 1);
         assert!(!encoded.funcs[0].bytes.is_empty());
         let relocs = &encoded.funcs[0].relocs;
-        assert_eq!(relocs.len(), 2);
-        assert_eq!(relocs[0].symbol, "helper");
-        assert_eq!(relocs[0].kind, RelocKind::PltRel32);
-        assert_eq!(relocs[0].addend, -4);
+        assert_eq!(relocs.len(), 4);
+        assert_eq!(relocs[0].symbol, "glob");
+        assert_eq!(relocs[0].kind, RelocKind::PcRel32);
+        assert_eq!(relocs[1].symbol, "ext_glob");
         assert_eq!(relocs[1].kind, RelocKind::GotPcRelX);
-        assert_eq!(relocs[1].addend, -4);
+        assert_eq!(relocs[2].symbol, "helper");
+        assert_eq!(relocs[2].kind, RelocKind::PltRel32);
+        assert_eq!(relocs[2].addend, -4);
+        assert_eq!(relocs[3].kind, RelocKind::GotPcRelX);
+        assert_eq!(relocs[3].addend, -4);
 
         let elf = emit_object(&encoded).unwrap();
         assert_eq!(&elf[..4], b"\x7fELF");
@@ -1212,7 +1267,8 @@ mod tests {
             },
         ];
         let prog = MProgram {
-            funcs: vec![MFunc { name: "stack_ops".into(), local_binding: false, insts }],
+            funcs: vec![MFunc { name: "stack_ops".into(), linkage: Linkage::External, insts }],
+            data: vec![],
         };
         let bytes = encode_program(&prog).funcs.pop().unwrap().bytes;
         assert_eq!(
@@ -1312,6 +1368,7 @@ mod tests {
             for &disp in &[-1, -8, -128, -129, -4096, -1_000_000] {
                 insts.push(MInst::LeaFrame { dst: r, offset: FrameOffset::new(disp) });
             }
+            insts.push(MInst::LeaSymbol { dst: r, sym: "local_sym".into() });
             insts.push(MInst::Idiv { src: r });
             insts.push(MInst::Div { src: r });
             for &op in &all_shifts {
@@ -1397,14 +1454,15 @@ mod tests {
         insts.push(MInst::Lea { dst: Reg::Rsi, addr: Mem::Incoming(IncomingOffset::new(24)) });
         insts.push(MInst::Lea { dst: Reg::Rdi, addr: Mem::Outgoing(OutgoingOffset::new(8)) });
         for &dst in &all_regs {
-            insts.push(MInst::LoadFuncAddr { dst, sym: "ext_fn".into() });
+            insts.push(MInst::LoadGot { dst, sym: "ext_fn".into() });
             insts.push(MInst::CallIndirect { target: dst });
         }
         insts.push(MInst::Leave);
         insts.push(MInst::Ret);
 
         let prog = MProgram {
-            funcs: vec![MFunc { name: "exhaust".into(), local_binding: false, insts }],
+            funcs: vec![MFunc { name: "exhaust".into(), linkage: Linkage::External, insts }],
+            data: vec![],
         };
         let encoded = encode_program(&prog);
         let elf = emit_object(&encoded).unwrap();

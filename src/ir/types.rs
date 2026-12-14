@@ -5,8 +5,9 @@ use crate::diagnostic::Span;
 // cross-stage (`src/types.rs`); re-exported so this module stays the one-stop
 // import for IR consumers.
 pub use crate::types::{
-    AbiParam, CastKind, FBinOp, FPred, FpMode, FuncDecl, FuncId, IBinOp, IPred, IdMap, IdTable,
-    NarrowInt, Signature, Signedness, Type, UbFlags,
+    AbiParam, CastKind, DataReloc, FBinOp, FPred, FpMode, FuncDecl, FuncId, GlobalDecl, GlobalId,
+    GlobalInit, IBinOp, IPred, IdMap, IdTable, Linkage, NarrowInt, Signature, Signedness, Type,
+    UbFlags,
 };
 
 /// An SSA register identity (`%{n}`) within one function.
@@ -51,6 +52,7 @@ impl Inst {
             | InstKind::Load { dst, .. }
             | InstKind::SlotAddr { dst, .. }
             | InstKind::FuncAddr { dst, .. }
+            | InstKind::GlobalAddr { dst, .. }
             | InstKind::LoadPtr { dst, .. } => Some(*dst),
             InstKind::Call { dst, .. } => *dst,
             InstKind::Store { .. } | InstKind::StorePtr { .. } | InstKind::Copy { .. } => None,
@@ -136,6 +138,12 @@ pub enum InstKind {
         dst: RegId,
         func: FuncId,
     },
+    // `%dst = addr @global` — the address of a static-storage object or string
+    // literal in `Program.globals`.
+    GlobalAddr {
+        dst: RegId,
+        global: GlobalId,
+    },
     // `%dst = load [sext|zext] <ty> [addr]` — a pointer read, with the same
     // access-width and canonical-extension semantics as `Load`.
     LoadPtr {
@@ -214,22 +222,11 @@ pub struct Function {
     pub span: Span,
 }
 
-/// A file-scope datum (global / string literal). Populated by ME-11; defined
-/// here so `Program`'s shape is final.
-#[derive(Debug)]
-#[allow(dead_code)]
-pub struct DataItem {
-    pub name: String,
-    pub bytes: Vec<u8>,
-    pub align: usize,
-    pub readonly: bool,
-}
-
 #[derive(Debug)]
 pub struct Program {
     pub decls: IdTable<FuncId, FuncDecl>,
+    pub globals: IdTable<GlobalId, GlobalDecl>,
     pub funcs: Vec<Function>,
-    pub data: Vec<DataItem>,
 }
 
 // ----- textual form (--dump-ir) --------------------------------------------
@@ -247,11 +244,15 @@ impl fmt::Display for Program {
                 printed_decl = true;
             }
         }
+        for (_, global) in self.globals.iter() {
+            writeln!(f, "{global}")?;
+            printed_decl = true;
+        }
         if printed_decl && !self.funcs.is_empty() {
             writeln!(f)?;
         }
         for func in &self.funcs {
-            fmt_func(f, &self.decls, func)?;
+            fmt_func(f, &self.decls, &self.globals, func)?;
             writeln!(f)?;
         }
         Ok(())
@@ -261,17 +262,23 @@ impl fmt::Display for Program {
 fn fmt_func(
     f: &mut fmt::Formatter<'_>,
     decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
     func: &Function,
 ) -> fmt::Result {
     match decls.get(func.id) {
-        Some(decl) => writeln!(f, "fn @{}{} {{", decl.name, decl.sig)?,
+        Some(decl) => {
+            if decl.linkage == Linkage::Internal {
+                write!(f, "static ")?;
+            }
+            writeln!(f, "fn @{}{} {{", decl.name, decl.sig)?
+        }
         None => writeln!(f, "fn {} {{", func.id)?,
     }
     for (i, ty) in func.slots.iter().enumerate() {
         writeln!(f, "    ${i}: {ty}")?;
     }
     for block in &func.blocks {
-        fmt_block(f, decls, block)?;
+        fmt_block(f, decls, globals, block)?;
         writeln!(f)?;
     }
     write!(f, "}}")
@@ -280,12 +287,13 @@ fn fmt_func(
 fn fmt_block(
     f: &mut fmt::Formatter<'_>,
     decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
     block: &Block,
 ) -> fmt::Result {
     writeln!(f, "{}:", block.id)?;
     for inst in &block.insts {
         write!(f, "    ")?;
-        fmt_inst(f, decls, &inst.kind)?;
+        fmt_inst(f, decls, globals, &inst.kind)?;
         writeln!(f)?;
     }
     write!(f, "    {}", block.term)
@@ -322,6 +330,7 @@ impl fmt::Display for Value {
 fn fmt_inst(
     f: &mut fmt::Formatter<'_>,
     decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
     kind: &InstKind,
 ) -> fmt::Result {
     match kind {
@@ -354,6 +363,10 @@ fn fmt_inst(
         InstKind::FuncAddr { dst, func } => match decls.get(*func) {
             Some(decl) => write!(f, "{dst} = addr @{}", decl.name),
             None => write!(f, "{dst} = addr {func}"),
+        },
+        InstKind::GlobalAddr { dst, global } => match globals.get(*global) {
+            Some(g) => write!(f, "{dst} = addr @{}", g.name),
+            None => write!(f, "{dst} = addr {global}"),
         },
         InstKind::LoadPtr { dst, addr, ty, signed } => {
             let ext = if ty.size() == 8 || ty.is_float() {

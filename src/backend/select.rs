@@ -16,14 +16,14 @@ use super::abi::{
     ArgLoc, CallConv, Eightbyte, RetLoc, ScalarPass, StackSlot, SysV64, TransportPlan,
 };
 use super::machine::{
-    AluOp, Cc, Extend, FAluOp, FloatWidth, FrameOffset, FrameSize, IncomingOffset, LabelId,
-    LoadMode, MFunc, MInst, MProgram, Mem, NarrowWidth, OutgoingOffset, Reg, ScalarWidth, ShiftOp,
-    Xmm,
+    AluOp, Cc, DataRelocRecord, DataSection, EncodedData, Extend, FAluOp, FloatWidth, FrameOffset,
+    FrameSize, IncomingOffset, LabelId, LoadMode, MFunc, MInst, MProgram, Mem, NarrowWidth,
+    OutgoingOffset, Reg, ScalarWidth, ShiftOp, Xmm,
 };
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
-    self, Callee, CastKind, FBinOp, FPred, FuncDecl, FuncId, IBinOp, IPred, IdMap, IdTable,
-    InstKind, RegId, Signature, SlotId, Terminator, Type, Value,
+    self, Callee, CastKind, FBinOp, FPred, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit,
+    IBinOp, IPred, IdMap, IdTable, InstKind, RegId, Signature, SlotId, Terminator, Type, Value,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -212,28 +212,59 @@ pub fn select_program_with<C: CallConv<Reg = Reg>>(
     program: &ir::Program,
     abi: &C,
 ) -> Result<MProgram> {
-    if !program.data.is_empty() {
-        let span = program
-            .funcs
-            .first()
-            .map(|f| f.span.clone())
-            .unwrap_or(Span { start: 0, end: 0, src: 0 });
-        return Err(diag(
-            &span,
-            "static/global data items are not yet supported in codegen (TBD)",
-        ));
-    }
+    let data = select_data(&program.globals);
     let funcs = program
         .funcs
         .iter()
-        .map(|f| select_function(f, &program.decls, abi))
+        .map(|f| select_function(f, &program.decls, &program.globals, abi))
         .collect::<Result<Vec<_>>>()?;
-    Ok(MProgram { funcs })
+    Ok(MProgram { funcs, data })
+}
+
+fn select_data(globals: &IdTable<GlobalId, GlobalDecl>) -> Vec<EncodedData> {
+    let mut out = Vec::new();
+    for (_, g) in globals.iter() {
+        let Some(init) = &g.init else {
+            continue;
+        };
+        let (section, bytes, relocs) = match init {
+            GlobalInit::Zero if g.readonly => (DataSection::Rodata, vec![0u8; g.size], Vec::new()),
+            GlobalInit::Zero => (DataSection::Bss, Vec::new(), Vec::new()),
+            GlobalInit::Bytes { bytes, relocs } => {
+                let relocs: Vec<DataRelocRecord> = relocs
+                    .iter()
+                    .map(|r| DataRelocRecord {
+                        offset: r.offset,
+                        symbol: globals[r.target].name.clone(),
+                        addend: r.addend,
+                    })
+                    .collect();
+                // PIE links reject dynamic relocations in non-writable `.rodata`.
+                let section = if g.readonly && relocs.is_empty() {
+                    DataSection::Rodata
+                } else {
+                    DataSection::Data
+                };
+                (section, bytes.clone(), relocs)
+            }
+        };
+        out.push(EncodedData {
+            name: g.name.clone(),
+            linkage: g.linkage,
+            section,
+            align: g.align,
+            size: g.size,
+            bytes,
+            relocs,
+        });
+    }
+    out
 }
 
 fn select_function<C: CallConv<Reg = Reg>>(
     func: &ir::Function,
     decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
     abi: &C,
 ) -> Result<MFunc> {
     let decl = decls.get(func.id).ok_or_else(|| {
@@ -300,6 +331,7 @@ fn select_function<C: CallConv<Reg = Reg>>(
     let sel = FuncSel {
         func,
         decls,
+        globals,
         frame,
         plan,
         call_plans,
@@ -307,16 +339,13 @@ fn select_function<C: CallConv<Reg = Reg>>(
         next_label,
     };
     let insts = sel.select()?;
-    Ok(MFunc {
-        name: decl.name.clone(),
-        local_binding: decl.local_binding,
-        insts,
-    })
+    Ok(MFunc { name: decl.name.clone(), linkage: decl.linkage, insts })
 }
 
 struct FuncSel<'a> {
     func: &'a ir::Function,
     decls: &'a IdTable<FuncId, FuncDecl>,
+    globals: &'a IdTable<GlobalId, GlobalDecl>,
     frame: FrameLayout,
     plan: TransportPlan<Reg>,
     call_plans: IdMap<FuncId, TransportPlan<Reg>>,
@@ -748,7 +777,21 @@ impl<'a> FuncSel<'a> {
             }
             InstKind::FuncAddr { dst, func } => {
                 let sym = self.decls[*func].name.clone();
-                code.push(MInst::LoadFuncAddr { dst: Reg::Rax, sym });
+                code.push(MInst::LoadGot { dst: Reg::Rax, sym });
+                self.store_spill(*dst, Reg::Rax, code);
+                Ok(())
+            }
+            InstKind::GlobalAddr { dst, global } => {
+                let g = self
+                    .globals
+                    .get(*global)
+                    .ok_or_else(|| diag(&inst.span, "internal: reference to nonexistent global"))?;
+                let sym = g.name.clone();
+                if g.init.is_some() {
+                    code.push(MInst::LeaSymbol { dst: Reg::Rax, sym });
+                } else {
+                    code.push(MInst::LoadGot { dst: Reg::Rax, sym });
+                }
                 self.store_spill(*dst, Reg::Rax, code);
                 Ok(())
             }
@@ -1031,7 +1074,7 @@ fn diag(span: &Span, msg: &str) -> Error {
 mod tests {
     use super::*;
     use crate::ir::{
-        AbiParam, Block, BlockId, DataItem, Function, Inst, NarrowInt, Program, Signature, Type,
+        AbiParam, Block, BlockId, Function, Inst, Linkage, NarrowInt, Program, Signature, Type,
         UbFlags,
     };
 
@@ -1048,22 +1091,22 @@ mod tests {
                 params: vec![AbiParam::signed(NarrowInt::I32); 7],
                 ret: Some(AbiParam::signed(NarrowInt::I32)),
             },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let ext7_id = decls.push(FuncDecl {
             name: "ext7".into(),
             sig: Signature { params: vec![AbiParam::signed(NarrowInt::I32); 7], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let ext9_id = decls.push(FuncDecl {
             name: "ext9".into(),
             sig: Signature { params: vec![AbiParam::signed(NarrowInt::I32); 9], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let callee = Function {
             id: seven_id,
@@ -1099,8 +1142,12 @@ mod tests {
             blocks: vec![Block { id: BlockId(0), insts: calls, term: Terminator::Ret(None) }],
             span: span(),
         };
-        let prog =
-            select_program(&Program { decls, funcs: vec![callee, caller], data: vec![] }).unwrap();
+        let prog = select_program(&Program {
+            decls,
+            globals: IdTable::new(),
+            funcs: vec![callee, caller],
+        })
+        .unwrap();
         assert!(prog.funcs[0].insts.iter().any(|i| matches!(
             i,
             MInst::Load { dst: Reg::Rax, addr: Mem::Incoming(off), mode: LoadMode::Qword }
@@ -1127,12 +1174,12 @@ mod tests {
         let ext7_id = decls.push(FuncDecl {
             name: "ext7".into(),
             sig: Signature { params: vec![AbiParam::signed(NarrowInt::I32); 7], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let call = Inst {
             kind: InstKind::Call {
@@ -1148,7 +1195,8 @@ mod tests {
             blocks: vec![Block { id: BlockId(0), insts: vec![call], term: Terminator::Ret(None) }],
             span: span(),
         };
-        let prog = select_program(&Program { decls, funcs: vec![func], data: vec![] }).unwrap();
+        let prog =
+            select_program(&Program { decls, globals: IdTable::new(), funcs: vec![func] }).unwrap();
         assert_eq!(prog.funcs[0].frame_size().map(FrameSize::bytes), Some(16));
     }
 
@@ -1160,12 +1208,12 @@ mod tests {
         let narrow_id = decls.push(FuncDecl {
             name: "narrow_stack".into(),
             sig: Signature { params, ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let mut slots = vec![Type::I64; 6];
         slots.push(Type::I8);
@@ -1192,8 +1240,12 @@ mod tests {
             }],
             span: span(),
         };
-        let prog =
-            select_program(&Program { decls, funcs: vec![callee, caller], data: vec![] }).unwrap();
+        let prog = select_program(&Program {
+            decls,
+            globals: IdTable::new(),
+            funcs: vec![callee, caller],
+        })
+        .unwrap();
         let count_sext8 = |insts: &[MInst]| {
             insts
                 .iter()
@@ -1222,12 +1274,12 @@ mod tests {
         let narrow_id = decls.push(FuncDecl {
             name: "narrow".into(),
             sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I8)) },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I8)) },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let call = Inst {
             kind: InstKind::Call {
@@ -1247,7 +1299,8 @@ mod tests {
             }],
             span: span(),
         };
-        let prog = select_program(&Program { decls, funcs: vec![func], data: vec![] }).unwrap();
+        let prog =
+            select_program(&Program { decls, globals: IdTable::new(), funcs: vec![func] }).unwrap();
         let ext_count = prog.funcs[0]
             .insts
             .iter()
@@ -1272,7 +1325,7 @@ mod tests {
         let _unused_fp = decls.push(FuncDecl {
             name: "unused_fp".into(),
             sig: Signature { params: vec![AbiParam::wide(Type::F64).unwrap()], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let ext_a = decls.push(FuncDecl {
             name: "ext_a".into(),
@@ -1280,7 +1333,7 @@ mod tests {
                 params: vec![AbiParam::signed(NarrowInt::I8)],
                 ret: Some(AbiParam::unsigned(NarrowInt::I16)),
             },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let ext_b = decls.push(FuncDecl {
             name: "ext_b".into(),
@@ -1296,12 +1349,12 @@ mod tests {
                 ],
                 ret: None,
             },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let caller = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let func = Function {
             id: caller,
@@ -1338,7 +1391,8 @@ mod tests {
             }],
             span: span(),
         };
-        let prog = select_program(&Program { decls, funcs: vec![func], data: vec![] }).unwrap();
+        let prog =
+            select_program(&Program { decls, globals: IdTable::new(), funcs: vec![func] }).unwrap();
         let insts = &prog.funcs[0].insts;
         let sext_rdi = insts
             .iter()
@@ -1393,7 +1447,7 @@ mod tests {
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
 
         // Spill register u32::MAX must diagnose frame overflow, never panic on `d + 1`.
@@ -1418,8 +1472,12 @@ mod tests {
             span: span(),
         };
         assert!(
-            select_program(&Program { decls: decls.clone(), funcs: vec![huge_reg], data: vec![] })
-                .is_err()
+            select_program(&Program {
+                decls: decls.clone(),
+                globals: IdTable::new(),
+                funcs: vec![huge_reg],
+            })
+            .is_err()
         );
 
         // Aggregate size overflowing usize must diagnose, never panic in `used + size`.
@@ -1430,8 +1488,12 @@ mod tests {
             span: span(),
         };
         assert!(
-            select_program(&Program { decls: decls.clone(), funcs: vec![huge_agg], data: vec![] })
-                .is_err()
+            select_program(&Program {
+                decls: decls.clone(),
+                globals: IdTable::new(),
+                funcs: vec![huge_agg],
+            })
+            .is_err()
         );
 
         // Float types on IBin/ICmp, and integer constants stored as floats,
@@ -1465,32 +1527,89 @@ mod tests {
                 span: span(),
             };
             assert!(
-                select_program(&Program { decls: decls.clone(), funcs: vec![f], data: vec![] })
-                    .is_err()
+                select_program(&Program {
+                    decls: decls.clone(),
+                    globals: IdTable::new(),
+                    funcs: vec![f],
+                })
+                .is_err()
             );
         }
 
-        // Non-empty `Program.data` must be diagnosed rather than silently dropped.
+        // Defined globals select into `.data`/`.rodata`/`.bss` and emit valid ELF.
+        let mut globals = IdTable::new();
+        let g_data = globals.push(GlobalDecl {
+            name: "g".into(),
+            linkage: Linkage::External,
+            size: 4,
+            align: 4,
+            readonly: false,
+            init: Some(GlobalInit::Bytes { bytes: vec![1, 2, 3, 4], relocs: vec![] }),
+        });
+        let g_bss = globals.push(GlobalDecl {
+            name: "z".into(),
+            linkage: Linkage::Internal,
+            size: 8,
+            align: 8,
+            readonly: false,
+            init: Some(GlobalInit::Zero),
+        });
+        let g_ext = globals.push(GlobalDecl {
+            name: "ext_g".into(),
+            linkage: Linkage::External,
+            size: 4,
+            align: 4,
+            readonly: false,
+            init: None,
+        });
         let with_data = Program {
             decls: decls.clone(),
+            globals,
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
-                blocks: vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }],
+                blocks: vec![Block {
+                    id: BlockId(0),
+                    insts: vec![
+                        Inst {
+                            kind: InstKind::GlobalAddr { dst: RegId(0), global: g_data },
+                            span: span(),
+                        },
+                        Inst {
+                            kind: InstKind::GlobalAddr { dst: RegId(1), global: g_bss },
+                            span: span(),
+                        },
+                        Inst {
+                            kind: InstKind::GlobalAddr { dst: RegId(2), global: g_ext },
+                            span: span(),
+                        },
+                    ],
+                    term: Terminator::Ret(None),
+                }],
                 span: span(),
             }],
-            data: vec![DataItem {
-                name: "g".into(),
-                bytes: vec![1, 2, 3, 4],
-                align: 4,
-                readonly: false,
-            }],
         };
-        assert!(select_program(&with_data).is_err());
+        let mprog = select_program(&with_data).unwrap();
+        assert_eq!(mprog.data.len(), 2);
+        assert_eq!(mprog.data[0].section, DataSection::Data);
+        assert_eq!(mprog.data[1].section, DataSection::Bss);
+        assert!(
+            mprog.funcs[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, MInst::LeaSymbol { sym, .. } if sym == "g"))
+        );
+        assert!(
+            mprog.funcs[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, MInst::LoadGot { sym, .. } if sym == "ext_g"))
+        );
 
         // Out-of-bounds slot and mismatched call arity diagnose cleanly instead of panicking.
         let bad_slot = Program {
             decls: decls.clone(),
+            globals: IdTable::new(),
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -1504,12 +1623,12 @@ mod tests {
                 }],
                 span: span(),
             }],
-            data: vec![],
         };
         assert!(select_program(&bad_slot).is_err());
 
         let bad_arity = Program {
             decls,
+            globals: IdTable::new(),
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -1527,7 +1646,6 @@ mod tests {
                 }],
                 span: span(),
             }],
-            data: vec![],
         };
         assert!(select_program(&bad_arity).is_err());
     }

@@ -25,6 +25,7 @@ pub fn verify(program: &Program) -> Result<(), String> {
             ));
         }
     }
+    crate::types::verify_globals(&program.decls, &program.globals)?;
     let mut defined: IdMap<FuncId, ()> = IdMap::new();
     for func in &program.funcs {
         let Some(decl) = program.decls.get(func.id) else {
@@ -36,7 +37,8 @@ pub fn verify(program: &Program) -> Result<(), String> {
         if defined.insert(func.id, ()).is_some() {
             return Err(format!("function @{} defined more than once", decl.name));
         }
-        verify_fn(&program.decls, decl, func).map_err(|e| format!("in @{}: {e}", decl.name))?;
+        verify_fn(&program.decls, &program.globals, decl, func)
+            .map_err(|e| format!("in @{}: {e}", decl.name))?;
     }
     Ok(())
 }
@@ -124,6 +126,7 @@ impl BitSet {
 
 fn verify_fn(
     decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
     decl: &FuncDecl,
     func: &Function,
 ) -> Result<(), String> {
@@ -168,7 +171,7 @@ fn verify_fn(
             {
                 return Err(format!("register {dst} defined more than once"));
             }
-            if let Some((dst, shape)) = verify_inst_contract(decls, func, &inst.kind)? {
+            if let Some((dst, shape)) = verify_inst_contract(decls, globals, func, &inst.kind)? {
                 def_shape.insert(dst, shape);
             }
         }
@@ -225,6 +228,7 @@ fn verify_fn(
 
 fn verify_inst_contract(
     decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
     func: &Function,
     kind: &InstKind,
 ) -> Result<Option<(RegId, ValShape)>, String> {
@@ -305,6 +309,12 @@ fn verify_inst_contract(
             }
             Ok(Some((*dst, ValShape::IntPtr(Type::Ptr.size()))))
         }
+        InstKind::GlobalAddr { dst, global } => {
+            if globals.get(*global).is_none() {
+                return Err(format!("address of nonexistent global {global}"));
+            }
+            Ok(Some((*dst, ValShape::IntPtr(Type::Ptr.size()))))
+        }
         InstKind::LoadPtr { dst, ty, .. } => {
             if matches!(ty, Type::Void | Type::Agg { .. }) {
                 return Err(format!("invalid scalar memory access type {ty}"));
@@ -371,7 +381,10 @@ fn verify_inst_operands(
             Some(t) => check_float_value(val, t, def_shape, "float conversion operand"),
             None => check_int_ptr_value(val, def_shape, "integer conversion operand"),
         },
-        InstKind::Load { .. } | InstKind::SlotAddr { .. } | InstKind::FuncAddr { .. } => Ok(()),
+        InstKind::Load { .. }
+        | InstKind::SlotAddr { .. }
+        | InstKind::FuncAddr { .. }
+        | InstKind::GlobalAddr { .. } => Ok(()),
         InstKind::Store { val, ty, .. } => check_store_value(val, *ty, def_shape, "store value"),
         InstKind::LoadPtr { addr, .. } => {
             check_int_ptr_value(addr, def_shape, "pointer load address")
@@ -700,7 +713,10 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::LoadPtr { addr: val, .. } => vec![val],
         InstKind::StorePtr { addr, val, .. } => vec![addr, val],
         InstKind::Copy { dst, src, .. } => vec![dst, src],
-        InstKind::Load { .. } | InstKind::SlotAddr { .. } | InstKind::FuncAddr { .. } => vec![],
+        InstKind::Load { .. }
+        | InstKind::SlotAddr { .. }
+        | InstKind::FuncAddr { .. }
+        | InstKind::GlobalAddr { .. } => vec![],
         InstKind::Call { callee, args, .. } => match callee {
             Callee::Direct(_) => args.iter().collect(),
             Callee::Indirect { ptr, .. } => std::iter::once(ptr).chain(args).collect(),
@@ -721,6 +737,7 @@ fn inst_slot(kind: &InstKind) -> Option<SlotId> {
         | InstKind::FNeg { .. }
         | InstKind::Convert { .. }
         | InstKind::FuncAddr { .. }
+        | InstKind::GlobalAddr { .. }
         | InstKind::LoadPtr { .. }
         | InstKind::StorePtr { .. }
         | InstKind::Copy { .. }
@@ -775,10 +792,10 @@ mod tests {
         let id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let f = Function { id, slots, blocks, span: span() };
-        Program { decls, funcs: vec![f], data: vec![] }
+        Program { decls, globals: IdTable::new(), funcs: vec![f] }
     }
 
     #[test]
@@ -1114,7 +1131,7 @@ mod tests {
         let id = decls.push(FuncDecl {
             name: "bad_param".into(),
             sig: Signature { params: vec![AbiParam::signed(NarrowInt::I32)], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let f = Function {
             id,
@@ -1122,7 +1139,7 @@ mod tests {
             blocks: vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }],
             span: span(),
         };
-        assert!(verify(&Program { decls, funcs: vec![f], data: vec![] }).is_err());
+        assert!(verify(&Program { decls, globals: IdTable::new(), funcs: vec![f] }).is_err());
 
         let bad_load = Inst {
             kind: InstKind::LoadPtr {
@@ -1153,23 +1170,24 @@ mod tests {
                 ],
                 ret: Some(AbiParam::signed(NarrowInt::I32)),
             },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let void_ext = decls.push(FuncDecl {
             name: "vext".into(),
             sig: Signature { params: vec![], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
-            local_binding: false,
+            linkage: Linkage::External,
         });
 
         // Nonexistent callee declaration.
         let missing = FuncId::from_index(42);
         let bad_callee = Program {
             decls: decls.clone(),
+            globals: IdTable::new(),
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -1187,13 +1205,13 @@ mod tests {
                 }],
                 span: span(),
             }],
-            data: vec![],
         };
         assert!(verify(&bad_callee).is_err());
 
         // Wrong argument count.
         let wrong_arity = Program {
             decls: decls.clone(),
+            globals: IdTable::new(),
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -1211,13 +1229,13 @@ mod tests {
                 }],
                 span: span(),
             }],
-            data: vec![],
         };
         assert!(verify(&wrong_arity).is_err());
 
         // Void call defining a destination register.
         let void_with_dst = Program {
             decls: decls.clone(),
+            globals: IdTable::new(),
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -1235,13 +1253,13 @@ mod tests {
                 }],
                 span: span(),
             }],
-            data: vec![],
         };
         assert!(verify(&void_with_dst).is_err());
 
         // Passing an un-narrowed i64 register to an i8 parameter.
         let wide_to_narrow = Program {
             decls: decls.clone(),
+            globals: IdTable::new(),
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![Type::I64],
@@ -1270,13 +1288,13 @@ mod tests {
                 }],
                 span: span(),
             }],
-            data: vec![],
         };
         assert!(verify(&wide_to_narrow).is_err());
 
         // Passing a float constant to an integer parameter.
         let float_to_int = Program {
             decls: decls.clone(),
+            globals: IdTable::new(),
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -1294,13 +1312,13 @@ mod tests {
                 }],
                 span: span(),
             }],
-            data: vec![],
         };
         assert!(verify(&float_to_int).is_err());
 
         // Duplicate function definition for the same FuncId.
         let dup_def = Program {
             decls,
+            globals: IdTable::new(),
             funcs: vec![
                 Function {
                     id: f_id,
@@ -1323,7 +1341,6 @@ mod tests {
                     span: span(),
                 },
             ],
-            data: vec![],
         };
         assert!(verify(&dup_def).is_err());
     }
@@ -1363,12 +1380,12 @@ mod tests {
         let id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params, ret },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         Program {
             decls,
+            globals: IdTable::new(),
             funcs: vec![Function { id, slots, blocks, span: span() }],
-            data: vec![],
         }
     }
 
@@ -1383,18 +1400,18 @@ mod tests {
         let ext = decls.push(FuncDecl {
             name: "ext".into(),
             sig: Signature { params: ext_params, ret: ext_ret },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: f_ret },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let blocks = make_blocks(ext);
         Program {
             decls,
+            globals: IdTable::new(),
             funcs: vec![Function { id: f_id, slots: f_slots, blocks, span: span() }],
-            data: vec![],
         }
     }
 
@@ -2149,13 +2166,13 @@ mod tests {
         let eid = empty_name_decls.push(FuncDecl {
             name: String::new(),
             sig: Signature { params: vec![], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         assert!(
             verify(&Program {
                 decls: empty_name_decls,
+                globals: IdTable::new(),
                 funcs: vec![Function { id: eid, slots: vec![], blocks: empty_ret, span: span() }],
-                data: vec![],
             })
             .is_err()
         );
@@ -2164,13 +2181,16 @@ mod tests {
         dup_name_decls.push(FuncDecl {
             name: "same".into(),
             sig: Signature { params: vec![], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         dup_name_decls.push(FuncDecl {
             name: "same".into(),
             sig: Signature { params: vec![], ret: None },
-            local_binding: false,
+            linkage: Linkage::External,
         });
-        assert!(verify(&Program { decls: dup_name_decls, funcs: vec![], data: vec![] }).is_err());
+        assert!(
+            verify(&Program { decls: dup_name_decls, globals: IdTable::new(), funcs: vec![] })
+                .is_err()
+        );
     }
 }

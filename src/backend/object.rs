@@ -3,13 +3,25 @@
 
 use std::collections::HashMap;
 
-use object::write::{Object, Relocation, StandardSection, Symbol, SymbolId, SymbolSection};
+use object::write::{
+    Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection,
+};
 use object::{
     Architecture, BinaryFormat, Endianness, RelocationEncoding, RelocationFlags, RelocationKind,
     SectionKind, SymbolFlags, SymbolKind, SymbolScope,
 };
 
-use super::machine::{EncodedProgram, RelocKind};
+use super::machine::{DataSection, EncodedProgram, RelocKind};
+use crate::types::Linkage;
+
+fn symbol_scope(linkage: Linkage) -> SymbolScope {
+    match linkage {
+        // External-linkage symbols must be GLOBAL DEFAULT (`Dynamic`), not
+        // `Linkage` which `object` writes as STV_HIDDEN.
+        Linkage::External => SymbolScope::Dynamic,
+        Linkage::Internal => SymbolScope::Compilation,
+    }
+}
 
 pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
     let mut obj = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
@@ -22,10 +34,10 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
         SectionKind::Metadata,
     );
 
-    // Place every function in `.text` first so intra-TU call relocations find
-    // their target symbol in the second pass.
+    // Pass 1: place every function and defined data object so intra-TU
+    // relocations find their target symbol in pass 2.
     let mut sym_of: HashMap<&str, SymbolId> = HashMap::new();
-    let mut bases: Vec<u64> = Vec::with_capacity(encoded.funcs.len());
+    let mut func_bases: Vec<u64> = Vec::with_capacity(encoded.funcs.len());
     for func in &encoded.funcs {
         if sym_of.contains_key(func.name.as_str()) {
             anyhow::bail!("duplicate defined symbol `{}`", func.name);
@@ -36,43 +48,84 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
             value: base,
             size: func.bytes.len() as u64,
             kind: SymbolKind::Text,
-            // External-linkage C functions must be GLOBAL DEFAULT (`Dynamic`),
-            // not `Linkage` which `object` writes as STV_HIDDEN. An inline
-            // definition with no external declaration (6.7.4p7) is `Compilation`
-            // (STB_LOCAL) instead, so TU-local calls still resolve.
-            scope: if func.local_binding {
-                SymbolScope::Compilation
-            } else {
-                SymbolScope::Dynamic
-            },
+            scope: symbol_scope(func.linkage),
             weak: false,
             section: SymbolSection::Section(text),
             flags: SymbolFlags::None,
         });
         sym_of.insert(&func.name, sym);
-        bases.push(base);
+        func_bases.push(base);
     }
 
-    for (func, base) in encoded.funcs.iter().zip(bases) {
+    let mut data_sec: Option<SectionId> = None;
+    let mut rodata_sec: Option<SectionId> = None;
+    let mut bss_sec: Option<SectionId> = None;
+    let mut data_places: Vec<(SectionId, u64)> = Vec::with_capacity(encoded.data.len());
+    for item in &encoded.data {
+        if sym_of.contains_key(item.name.as_str()) {
+            anyhow::bail!("duplicate defined symbol `{}`", item.name);
+        }
+        let align = item.align as u64;
+        let (sec, base) = match item.section {
+            DataSection::Data => {
+                let sec = *data_sec.get_or_insert_with(|| obj.section_id(StandardSection::Data));
+                (sec, obj.append_section_data(sec, &item.bytes, align))
+            }
+            DataSection::Rodata => {
+                let sec = *rodata_sec
+                    .get_or_insert_with(|| obj.section_id(StandardSection::ReadOnlyData));
+                (sec, obj.append_section_data(sec, &item.bytes, align))
+            }
+            DataSection::Bss => {
+                let sec = *bss_sec
+                    .get_or_insert_with(|| obj.section_id(StandardSection::UninitializedData));
+                (sec, obj.append_section_bss(sec, item.size as u64, align))
+            }
+        };
+        let sym = obj.add_symbol(Symbol {
+            name: item.name.as_bytes().to_vec(),
+            value: base,
+            size: item.size as u64,
+            kind: SymbolKind::Data,
+            scope: symbol_scope(item.linkage),
+            weak: false,
+            section: SymbolSection::Section(sec),
+            flags: SymbolFlags::None,
+        });
+        sym_of.insert(&item.name, sym);
+        data_places.push((sec, base));
+    }
+
+    // Pass 2: emit relocations for functions and initialized data.
+    for (func, base) in encoded.funcs.iter().zip(func_bases) {
         for reloc in &func.relocs {
-            let target = *sym_of.entry(&reloc.symbol).or_insert_with(|| {
+            // a GOT load names a function or a data object alike, so its
+            // undefined symbol is untyped (STT_NOTYPE), as gcc emits them
+            let undef_kind = match reloc.kind {
+                RelocKind::PltRel32 => SymbolKind::Text,
+                RelocKind::PcRel32 => SymbolKind::Data,
+                RelocKind::GotPcRelX => SymbolKind::Unknown,
+            };
+            let target = *sym_of.entry(reloc.symbol.as_str()).or_insert_with(|| {
                 obj.add_symbol(Symbol {
                     name: reloc.symbol.as_bytes().to_vec(),
                     value: 0,
                     size: 0,
-                    kind: SymbolKind::Text,
+                    kind: undef_kind,
                     scope: SymbolScope::Dynamic,
                     weak: false,
                     section: SymbolSection::Undefined,
                     flags: SymbolFlags::None,
                 })
             });
+            let generic = |kind| RelocationFlags::Generic {
+                kind,
+                encoding: RelocationEncoding::Generic,
+                size: 32,
+            };
             let flags = match reloc.kind {
-                RelocKind::PltRel32 => RelocationFlags::Generic {
-                    kind: RelocationKind::PltRelative,
-                    encoding: RelocationEncoding::Generic,
-                    size: 32,
-                },
+                RelocKind::PltRel32 => generic(RelocationKind::PltRelative),
+                RelocKind::PcRel32 => generic(RelocationKind::Relative),
                 RelocKind::GotPcRelX => {
                     RelocationFlags::Elf { r_type: object::elf::R_X86_64_REX_GOTPCRELX }
                 }
@@ -84,6 +137,36 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
                     symbol: target,
                     addend: reloc.addend,
                     flags,
+                },
+            )?;
+        }
+    }
+
+    for (item, (sec, base)) in encoded.data.iter().zip(data_places) {
+        for reloc in &item.relocs {
+            let target = *sym_of.entry(reloc.symbol.as_str()).or_insert_with(|| {
+                obj.add_symbol(Symbol {
+                    name: reloc.symbol.as_bytes().to_vec(),
+                    value: 0,
+                    size: 0,
+                    kind: SymbolKind::Data,
+                    scope: SymbolScope::Dynamic,
+                    weak: false,
+                    section: SymbolSection::Undefined,
+                    flags: SymbolFlags::None,
+                })
+            });
+            obj.add_relocation(
+                sec,
+                Relocation {
+                    offset: base + reloc.offset as u64,
+                    symbol: target,
+                    addend: reloc.addend,
+                    flags: RelocationFlags::Generic {
+                        kind: RelocationKind::Absolute,
+                        encoding: RelocationEncoding::Generic,
+                        size: 64,
+                    },
                 },
             )?;
         }

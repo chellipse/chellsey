@@ -14,7 +14,11 @@ use crate::hir;
 
 pub fn lower(prog: &hir::Program) -> Program {
     let funcs = prog.funcs.iter().map(function).collect();
-    Program { decls: prog.decls.clone(), funcs, data: Vec::new() }
+    Program {
+        decls: prog.decls.clone(),
+        globals: prog.globals.clone(),
+        funcs,
+    }
 }
 
 fn function(func: &hir::Function) -> Function {
@@ -361,6 +365,9 @@ impl Elab {
             }
             hir::InstKind::FuncAddr { dst, func } => {
                 InstKind::FuncAddr { dst: RegId(dst.0), func: *func }
+            }
+            hir::InstKind::AddrGlobal { dst, global } => {
+                InstKind::GlobalAddr { dst: RegId(dst.0), global: *global }
             }
             hir::InstKind::LoadPtr { dst, addr, ty, signed, .. } => {
                 InstKind::LoadPtr { dst: RegId(dst.0), addr: value(addr), ty: *ty, signed: *signed }

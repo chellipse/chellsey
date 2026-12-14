@@ -33,6 +33,11 @@ pub struct ObjId(u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FuncId(u32);
 
+/// A static-storage object or string-literal identity across a translation
+/// unit (globals, static locals, extern objects, string literals).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GlobalId(u32);
+
 /// A `goto` label, `L{n}` — the label name space (N3220 6.2.3, 6.2.1p3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LabelId(pub u32);
@@ -70,6 +75,16 @@ impl Id for ObjId {
 impl Id for FuncId {
     fn from_index(index: usize) -> Self {
         Self(u32::try_from(index).expect("function table exceeded u32::MAX"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Id for GlobalId {
+    fn from_index(index: usize) -> Self {
+        Self(u32::try_from(index).expect("global table exceeded u32::MAX"))
     }
 
     fn index(self) -> usize {
@@ -531,15 +546,115 @@ pub struct Signature {
     pub ret: Option<AbiParam>,
 }
 
+/// Symbol linkage across a translation unit (N3220 6.2.2): external linkage
+/// emits an ELF GLOBAL symbol, internal linkage (`static`) emits LOCAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Linkage {
+    External,
+    Internal,
+}
+
 /// One declared or defined file-scope function in a translation unit,
 /// indexed by `FuncId` (N3220 6.2.7p4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuncDecl {
     pub name: String,
     pub sig: Signature,
-    // emit a defined function with local (STB_LOCAL) instead of global
-    // binding: an inline definition with no external declaration (6.7.4p7)
-    pub local_binding: bool,
+    // ELF binding of the symbol: `Internal` (STB_LOCAL) for internal
+    // linkage and for an inline definition with no external declaration
+    // (6.7.4p7), which provides no external definition
+    pub linkage: Linkage,
+}
+
+/// One 64-bit pointer relocation inside a static initializer's byte image
+/// (emits `R_X86_64_64` at `offset` referencing `target + addend`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataReloc {
+    pub offset: usize,
+    pub target: GlobalId,
+    pub addend: i64,
+}
+
+/// Static-storage initializer payload: zero-filled (`.bss`, or zeroed `.rodata`
+/// when read-only) or explicit bytes with optional 8-byte address relocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobalInit {
+    Zero,
+    Bytes { bytes: Vec<u8>, relocs: Vec<DataReloc> },
+}
+
+/// One static-storage entity (file-scope object, static local, extern object,
+/// or string literal), indexed by `GlobalId`. `init: None` denotes an external
+/// declaration not defined in this translation unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalDecl {
+    pub name: String,
+    pub linkage: Linkage,
+    pub size: usize,
+    pub align: usize,
+    pub readonly: bool,
+    pub init: Option<GlobalInit>,
+}
+
+/// Module-level checks on static data, shared by the HIR and IR verifiers:
+/// one symbol name space across functions and objects, power-of-two
+/// alignment, and each defined object's image and relocations within its size.
+pub fn verify_globals(
+    decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
+) -> Result<(), String> {
+    let mut names: std::collections::HashSet<&str> =
+        decls.values().map(|d| d.name.as_str()).collect();
+    for (id, global) in globals.iter() {
+        if global.name.is_empty() {
+            return Err(format!("global {id} has an empty symbol name"));
+        }
+        if !names.insert(global.name.as_str()) {
+            return Err(format!("duplicate symbol name @{}", global.name));
+        }
+        if !global.align.is_power_of_two() {
+            return Err(format!(
+                "global @{} has invalid non-power-of-two alignment {}",
+                global.name, global.align
+            ));
+        }
+        let Some(init) = &global.init else {
+            continue;
+        };
+        if global.size == 0 {
+            return Err(format!("defined global @{} has zero size", global.name));
+        }
+        let GlobalInit::Bytes { bytes, relocs } = init else {
+            continue;
+        };
+        if bytes.len() != global.size {
+            return Err(format!(
+                "global @{} byte length {} does not match size {}",
+                global.name,
+                bytes.len(),
+                global.size
+            ));
+        }
+        for reloc in relocs {
+            if reloc
+                .offset
+                .checked_add(8)
+                .is_none_or(|end| end > global.size)
+            {
+                return Err(format!(
+                    "relocation at offset {} exceeds size {} of global @{}",
+                    reloc.offset, global.size, global.name
+                ));
+            }
+            if globals.get(reloc.target).is_none() {
+                return Err(format!(
+                    "relocation in global @{} references nonexistent global {}",
+                    global.name, reloc.target
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl fmt::Display for DeclId {
@@ -557,6 +672,12 @@ impl fmt::Display for ObjId {
 impl fmt::Display for FuncId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "f{}", self.0)
+    }
+}
+
+impl fmt::Display for GlobalId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "g{}", self.0)
     }
 }
 
@@ -686,7 +807,39 @@ impl fmt::Display for Signature {
 
 impl fmt::Display for FuncDecl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "decl @{}{}", self.name, self.sig)
+        let kw = if self.linkage == Linkage::Internal {
+            "static "
+        } else {
+            ""
+        };
+        write!(f, "{kw}decl @{}{}", self.name, self.sig)
+    }
+}
+
+impl fmt::Display for GlobalDecl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kw = match (&self.init, self.linkage) {
+            (None, _) => "extern ",
+            (Some(_), Linkage::Internal) => "static ",
+            (Some(_), Linkage::External) => "",
+        };
+        let ro = if self.readonly { "const " } else { "" };
+        write!(
+            f,
+            "{kw}{ro}global @{} (size {}, align {})",
+            self.name, self.size, self.align
+        )?;
+        match &self.init {
+            None => Ok(()),
+            Some(GlobalInit::Zero) => f.write_str(" = zero"),
+            Some(GlobalInit::Bytes { bytes, relocs }) => {
+                write!(f, " = bytes[{}]", bytes.len())?;
+                if !relocs.is_empty() {
+                    write!(f, " (+{} relocs)", relocs.len())?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -880,7 +1033,7 @@ mod tests {
                 ],
                 ret: Some(AbiParam::unsigned(NarrowInt::I32)),
             },
-            local_binding: false,
+            linkage: Linkage::External,
         };
         assert_eq!(
             decl.to_string(),

@@ -36,7 +36,11 @@ pub fn build(program: &checked::Program) -> Program {
         let pushed = decls.push(FuncDecl {
             name: sig.name().to_owned(),
             sig: lower_sig(sig.ty()),
-            local_binding: sig.local_binding(),
+            linkage: if sig.local_binding() {
+                Linkage::Internal
+            } else {
+                Linkage::External
+            },
         });
         debug_assert_eq!(pushed, id);
     }
@@ -45,7 +49,7 @@ pub fn build(program: &checked::Program) -> Program {
         .iter()
         .map(|f| function(&decls[f.id()], f))
         .collect();
-    Program { decls, funcs }
+    Program { decls, globals: IdTable::new(), funcs }
 }
 
 fn abi_param(ty: ScalarTy) -> AbiParam {

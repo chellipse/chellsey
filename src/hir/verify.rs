@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use super::types::*;
 
 pub fn verify(program: &Program) -> Result<(), String> {
+    crate::types::verify_globals(&program.decls, &program.globals)?;
     let mut defined: IdMap<FuncId, ()> = IdMap::new();
     for func in &program.funcs {
         let Some(decl) = program.decls.get(func.id) else {
@@ -31,7 +32,8 @@ pub fn verify(program: &Program) -> Result<(), String> {
         if defined.insert(func.id, ()).is_some() {
             return Err(format!("function @{} defined more than once", decl.name));
         }
-        verify_fn(&program.decls, decl, func).map_err(|e| format!("in @{}: {e}", decl.name))?;
+        verify_fn(&program.decls, &program.globals, decl, func)
+            .map_err(|e| format!("in @{}: {e}", decl.name))?;
     }
     Ok(())
 }
@@ -74,6 +76,7 @@ impl ValShape {
 
 struct Checker<'a> {
     decls: &'a IdTable<FuncId, FuncDecl>,
+    globals: &'a IdTable<GlobalId, GlobalDecl>,
     decl: &'a FuncDecl,
     func: &'a Function,
     // whole-function single-assignment set and defining value shapes
@@ -89,6 +92,7 @@ struct Checker<'a> {
 
 fn verify_fn(
     decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
     decl: &FuncDecl,
     func: &Function,
 ) -> Result<(), String> {
@@ -113,6 +117,7 @@ fn verify_fn(
     collect_labels(&func.body, &mut labels)?;
     let mut checker = Checker {
         decls,
+        globals,
         decl,
         func,
         defined: HashMap::new(),
@@ -314,6 +319,12 @@ impl Checker<'_> {
                 }
                 self.define(*dst, ValShape::IntPtr(Type::Ptr.size()))
             }
+            InstKind::AddrGlobal { dst, global } => {
+                if self.globals.get(*global).is_none() {
+                    return Err(format!("address of nonexistent global {global}"));
+                }
+                self.define(*dst, ValShape::IntPtr(Type::Ptr.size()))
+            }
             // a call defines a result exactly when its declaration returns one
             InstKind::Call { dst, callee, args } => {
                 let (name, sig) = match callee {
@@ -471,9 +482,10 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::LoadPtr { addr: val, .. } => vec![val],
         InstKind::StorePtr { addr, val, .. } => vec![addr, val],
         InstKind::Copy { dst, src, .. } => vec![dst, src],
-        InstKind::LoadLocal { .. } | InstKind::AddrLocal { .. } | InstKind::FuncAddr { .. } => {
-            vec![]
-        }
+        InstKind::LoadLocal { .. }
+        | InstKind::AddrLocal { .. }
+        | InstKind::FuncAddr { .. }
+        | InstKind::AddrGlobal { .. } => vec![],
         InstKind::Call { callee, args, .. } => match callee {
             Callee::Direct(_) => args.iter().collect(),
             Callee::Indirect { ptr, .. } => std::iter::once(ptr).chain(args).collect(),
@@ -495,6 +507,7 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::FNeg { .. }
         | InstKind::Convert { .. }
         | InstKind::FuncAddr { .. }
+        | InstKind::AddrGlobal { .. }
         | InstKind::LoadPtr { .. }
         | InstKind::StorePtr { .. }
         | InstKind::Copy { .. }
@@ -537,13 +550,13 @@ mod tests {
         let id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let locals = (0..locals)
             .map(|_| LocalDecl { ty: Type::I32, addr_taken: false, volatile: false })
             .collect();
         let f = Function { id, locals, temps: 8, body };
-        Program { decls, funcs: vec![f] }
+        Program { decls, globals: IdTable::new(), funcs: vec![f] }
     }
 
     #[test]
@@ -703,7 +716,7 @@ mod tests {
                 params: vec![AbiParam::unsigned(NarrowInt::I8), AbiParam::i64()],
                 ret: Some(AbiParam::signed(NarrowInt::I16)),
             },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -711,7 +724,7 @@ mod tests {
                 params: vec![AbiParam::signed(NarrowInt::I8)],
                 ret: Some(AbiParam::signed(NarrowInt::I32)),
             },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let load = InstKind::LoadLocal {
             dst: TempId(0),
@@ -743,6 +756,7 @@ mod tests {
         );
         let prog = Program {
             decls,
+            globals: IdTable::new(),
             funcs: vec![Function {
                 id: f_id,
                 locals: vec![LocalDecl { ty: Type::I8, addr_taken: false, volatile: false }],
@@ -778,15 +792,16 @@ mod tests {
                 ],
                 ret: Some(AbiParam::signed(NarrowInt::I32)),
             },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: Some(AbiParam::signed(NarrowInt::I32)) },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let wrong_arity = Program {
             decls: decls.clone(),
+            globals: IdTable::new(),
             funcs: vec![Function {
                 id: f_id,
                 locals: vec![],
@@ -809,6 +824,7 @@ mod tests {
         // Non-void call missing dst.
         let missing_dst = Program {
             decls: decls.clone(),
+            globals: IdTable::new(),
             funcs: vec![Function {
                 id: f_id,
                 locals: vec![],
@@ -831,6 +847,7 @@ mod tests {
         // Passing an un-narrowed i64 temp to an i8 parameter.
         let wide_to_narrow = Program {
             decls: decls.clone(),
+            globals: IdTable::new(),
             funcs: vec![Function {
                 id: f_id,
                 locals: vec![LocalDecl { ty: Type::I64, addr_taken: false, volatile: false }],
@@ -865,6 +882,7 @@ mod tests {
         // Passing a float constant to an integer parameter.
         let float_to_int = Program {
             decls: decls.clone(),
+            globals: IdTable::new(),
             funcs: vec![Function {
                 id: f_id,
                 locals: vec![],
@@ -887,6 +905,7 @@ mod tests {
         // Parameter local type disagrees with declaration signature.
         let bad_param_local = Program {
             decls: decls.clone(),
+            globals: IdTable::new(),
             funcs: vec![Function {
                 id: ext,
                 locals: vec![
@@ -902,6 +921,7 @@ mod tests {
         // Duplicate function definition for the same FuncId.
         let dup_def = Program {
             decls,
+            globals: IdTable::new(),
             funcs: vec![
                 Function { id: f_id, locals: vec![], temps: 1, body: block(0, vec![]) },
                 Function { id: f_id, locals: vec![], temps: 1, body: block(0, vec![]) },
@@ -944,13 +964,17 @@ mod tests {
         let id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params, ret },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let locals = local_tys
             .into_iter()
             .map(|ty| LocalDecl { ty, addr_taken: false, volatile: false })
             .collect();
-        Program { decls, funcs: vec![Function { id, locals, temps, body }] }
+        Program {
+            decls,
+            globals: IdTable::new(),
+            funcs: vec![Function { id, locals, temps, body }],
+        }
     }
 
     fn i32_ret() -> Option<AbiParam> {
@@ -969,19 +993,23 @@ mod tests {
         let ext = decls.push(FuncDecl {
             name: "ext".into(),
             sig: Signature { params: ext_params, ret: ext_ret },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: f_ret },
-            local_binding: false,
+            linkage: Linkage::External,
         });
         let body = make_body(ext);
         let locals = f_local_tys
             .into_iter()
             .map(|ty| LocalDecl { ty, addr_taken: false, volatile: false })
             .collect();
-        Program { decls, funcs: vec![Function { id: f_id, locals, temps, body }] }
+        Program {
+            decls,
+            globals: IdTable::new(),
+            funcs: vec![Function { id: f_id, locals, temps, body }],
+        }
     }
 
     fn switch_region(scrut: Value, body: Vec<Item>) -> Region {

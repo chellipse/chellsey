@@ -19,8 +19,9 @@ use crate::diagnostic::Span;
 // cross-stage (`src/types.rs`); re-exported so this module stays the one-stop
 // import for HIR consumers.
 pub use crate::types::{
-    AbiParam, CastKind, FBinOp, FPred, FpMode, FuncDecl, FuncId, IBinOp, IPred, IdMap, IdTable,
-    LabelId, NarrowInt, Signature, Signedness, Type, UbFlags,
+    AbiParam, CastKind, DataReloc, FBinOp, FPred, FpMode, FuncDecl, FuncId, GlobalDecl, GlobalId,
+    GlobalInit, IBinOp, IPred, IdMap, IdTable, LabelId, Linkage, NarrowInt, Signature, Signedness,
+    Type, UbFlags,
 };
 
 /// A single-assignment temporary, `%n`.
@@ -79,6 +80,7 @@ impl Inst {
             | InstKind::LoadLocal { dst, .. }
             | InstKind::AddrLocal { dst, .. }
             | InstKind::FuncAddr { dst, .. }
+            | InstKind::AddrGlobal { dst, .. }
             | InstKind::LoadPtr { dst, .. } => Some(*dst),
             InstKind::Call { dst, .. } => *dst,
             InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } | InstKind::Copy { .. } => None,
@@ -97,7 +99,8 @@ impl InstKind {
             | InstKind::FNeg { .. }
             | InstKind::Convert { .. }
             | InstKind::AddrLocal { .. }
-            | InstKind::FuncAddr { .. } => Effect::Pure,
+            | InstKind::FuncAddr { .. }
+            | InstKind::AddrGlobal { .. } => Effect::Pure,
             InstKind::LoadLocal { .. } | InstKind::LoadPtr { .. } => Effect::Read,
             InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } => Effect::Write,
             // reads `src` as well, but the write is what orders it
@@ -189,6 +192,12 @@ pub enum InstKind {
     FuncAddr {
         dst: TempId,
         func: FuncId,
+    },
+    // `%dst = addr @global` — the address of a static-storage object or string
+    // literal in `Program.globals`.
+    AddrGlobal {
+        dst: TempId,
+        global: GlobalId,
     },
     // `%dst = load [sext|zext] <ty> [addr]` — a pointer read, with the same
     // access-width and canonical-extension semantics as `LoadLocal`.
@@ -311,6 +320,7 @@ pub struct Function {
 #[derive(Debug)]
 pub struct Program {
     pub decls: IdTable<FuncId, FuncDecl>,
+    pub globals: IdTable<GlobalId, GlobalDecl>,
     pub funcs: Vec<Function>,
 }
 
@@ -337,11 +347,15 @@ impl fmt::Display for Program {
                 printed_decl = true;
             }
         }
+        for (_, global) in self.globals.iter() {
+            writeln!(f, "{global}")?;
+            printed_decl = true;
+        }
         if printed_decl && !self.funcs.is_empty() {
             writeln!(f)?;
         }
         for func in &self.funcs {
-            fmt_func(f, &self.decls, func)?;
+            fmt_func(f, &self.decls, &self.globals, func)?;
             writeln!(f)?;
         }
         Ok(())
@@ -351,10 +365,14 @@ impl fmt::Display for Program {
 fn fmt_func(
     f: &mut fmt::Formatter<'_>,
     decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
     func: &Function,
 ) -> fmt::Result {
     let params_len = match decls.get(func.id) {
         Some(decl) => {
+            if decl.linkage == Linkage::Internal {
+                write!(f, "static ")?;
+            }
             write!(f, "fn @{}(", decl.name)?;
             for (i, param) in decl.sig.params.iter().enumerate() {
                 if i > 0 {
@@ -377,7 +395,7 @@ fn fmt_func(
     for (i, local) in func.locals.iter().enumerate().skip(params_len) {
         writeln!(f, "{:INDENT$}${i}: {}", "", local.ty)?;
     }
-    fmt_region(f, decls, &func.body, 1)?;
+    fmt_region(f, decls, globals, &func.body, 1)?;
     write!(f, "\n}}")
 }
 
@@ -385,6 +403,7 @@ fn fmt_func(
 fn fmt_region(
     f: &mut fmt::Formatter<'_>,
     decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
     region: &Region,
     depth: usize,
 ) -> fmt::Result {
@@ -393,23 +412,23 @@ fn fmt_region(
     match &region.kind {
         RegionKind::Block { body } => {
             writeln!(f, "block {{")?;
-            fmt_items(f, decls, body, depth + 1)?;
+            fmt_items(f, decls, globals, body, depth + 1)?;
         }
         RegionKind::Loop { body } => {
             writeln!(f, "loop {{")?;
-            fmt_items(f, decls, body, depth + 1)?;
+            fmt_items(f, decls, globals, body, depth + 1)?;
         }
         RegionKind::If { cond, then, els } => {
             writeln!(f, "if {cond} {{")?;
-            fmt_items(f, decls, then, depth + 1)?;
+            fmt_items(f, decls, globals, then, depth + 1)?;
             if !els.is_empty() {
                 writeln!(f, "{:pad$}}} else {{", "")?;
-                fmt_items(f, decls, els, depth + 1)?;
+                fmt_items(f, decls, globals, els, depth + 1)?;
             }
         }
         RegionKind::Switch { ty, scrut, body } => {
             writeln!(f, "switch {ty} {scrut} {{")?;
-            fmt_items(f, decls, body, depth + 1)?;
+            fmt_items(f, decls, globals, body, depth + 1)?;
         }
     }
     write!(f, "{:pad$}}}", "")
@@ -418,6 +437,7 @@ fn fmt_region(
 fn fmt_items(
     f: &mut fmt::Formatter<'_>,
     decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
     items: &[Item],
     depth: usize,
 ) -> fmt::Result {
@@ -426,11 +446,11 @@ fn fmt_items(
         match item {
             Item::Inst(inst) => {
                 write!(f, "{:pad$}", "")?;
-                fmt_inst(f, decls, &inst.kind)?;
+                fmt_inst(f, decls, globals, &inst.kind)?;
                 writeln!(f)?;
             }
             Item::Region(region) => {
-                fmt_region(f, decls, region, depth)?;
+                fmt_region(f, decls, globals, region, depth)?;
                 writeln!(f)?;
             }
             Item::Break(r) => writeln!(f, "{:pad$}break {r}", "")?,
@@ -480,6 +500,7 @@ impl fmt::Display for Value {
 fn fmt_inst(
     f: &mut fmt::Formatter<'_>,
     decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
     kind: &InstKind,
 ) -> fmt::Result {
     match kind {
@@ -516,6 +537,10 @@ fn fmt_inst(
         InstKind::FuncAddr { dst, func } => match decls.get(*func) {
             Some(decl) => write!(f, "{dst} = addr @{}", decl.name),
             None => write!(f, "{dst} = addr {func}"),
+        },
+        InstKind::AddrGlobal { dst, global } => match globals.get(*global) {
+            Some(g) => write!(f, "{dst} = addr @{}", g.name),
+            None => write!(f, "{dst} = addr {global}"),
         },
         InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
             let v = if *volatile { "volatile " } else { "" };
