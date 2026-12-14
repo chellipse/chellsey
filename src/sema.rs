@@ -18,7 +18,7 @@ use crate::checked::{
 use crate::diagnostic::{Error, Span};
 use crate::types::{
     DataReloc, DeclId, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred, Id, LabelId,
-    LangMode, Linkage, LoopId, ObjId, Std, SwitchId,
+    LangMode, Linkage, LoopId, ObjId, RelocTarget, Std, SwitchId,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -5301,12 +5301,13 @@ fn is_readonly(ty: &CType) -> bool {
 /// The value of a static initializer (N3220 6.6p7–p9): an arithmetic
 /// constant — an integer in canonical form, or a floating value held as an
 /// `f64` exactly representable in its C type, as `FloatLit` is — or an
-/// address constant: a static object's address plus a byte offset.
+/// address constant: a static object's or a function's address plus a byte
+/// offset.
 #[derive(Clone, Copy)]
 enum StaticConst {
     Int(i64),
     Float(f64),
-    Addr(GlobalId, i64),
+    Addr(RelocTarget, i64),
 }
 
 /// Fold a static initializer to an arithmetic or address constant, or
@@ -5341,6 +5342,8 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
     };
     match e.kind() {
         ValExprKind::IntLit(v) => Some(StaticConst::Int(*v)),
+        // a function designator's address (6.3.2.1p4)
+        ValExprKind::FuncAddr(id) => Some(StaticConst::Addr(RelocTarget::Func(*id), 0)),
         ValExprKind::FloatLit(x) => Some(StaticConst::Float(*x)),
         ValExprKind::FloatNeg(expr) => Some(StaticConst::Float(-float(expr)?)),
         // `f32` operands are exact in `f64`, whose 53 bits make one more
@@ -5454,7 +5457,7 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
 /// at its byte offset (`&s.m`, 6.6p9).
 fn static_place(place: &Place) -> Option<StaticConst> {
     match place.kind() {
-        PlaceKind::Static(id) => Some(StaticConst::Addr(*id, 0)),
+        PlaceKind::Static(id) => Some(StaticConst::Addr(RelocTarget::Global(*id), 0)),
         PlaceKind::Deref(ptr) => static_const(ptr),
         PlaceKind::Member { base, offset } => match static_place(base)? {
             StaticConst::Addr(id, off) => Some(StaticConst::Addr(
@@ -6414,7 +6417,8 @@ mod tests {
         let Some(GlobalInit::Bytes { relocs, .. }) = p.init() else {
             panic!("expected an address image");
         };
-        assert_eq!(relocs, &[DataReloc { offset: 0, target: s_id, addend: 4 }]);
+        let target = RelocTarget::Global(s_id);
+        assert_eq!(relocs, &[DataReloc { offset: 0, target, addend: 4 }]);
         // a static local gets a private symbol; the literal a read-only array
         assert!(statics.iter().any(|(_, o)| o.symbol().starts_with("n.")));
         let (_, lit) = statics

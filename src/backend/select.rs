@@ -212,7 +212,7 @@ pub fn select_program_with<C: CallConv<Reg = Reg>>(
     program: &ir::Program,
     abi: &C,
 ) -> Result<MProgram> {
-    let data = select_data(&program.globals);
+    let data = select_data(&program.decls, &program.globals);
     let funcs = program
         .funcs
         .iter()
@@ -221,7 +221,10 @@ pub fn select_program_with<C: CallConv<Reg = Reg>>(
     Ok(MProgram { funcs, data })
 }
 
-fn select_data(globals: &IdTable<GlobalId, GlobalDecl>) -> Vec<EncodedData> {
+fn select_data(
+    decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
+) -> Vec<EncodedData> {
     let mut out = Vec::new();
     for (_, g) in globals.iter() {
         let Some(init) = &g.init else {
@@ -235,7 +238,11 @@ fn select_data(globals: &IdTable<GlobalId, GlobalDecl>) -> Vec<EncodedData> {
                     .iter()
                     .map(|r| DataRelocRecord {
                         offset: r.offset,
-                        symbol: globals[r.target].name.clone(),
+                        symbol: r
+                            .target
+                            .symbol(decls, globals)
+                            .expect("verified relocation target")
+                            .to_owned(),
                         addend: r.addend,
                     })
                     .collect();

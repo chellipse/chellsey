@@ -571,8 +571,39 @@ pub struct FuncDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataReloc {
     pub offset: usize,
-    pub target: GlobalId,
+    pub target: RelocTarget,
     pub addend: i64,
+}
+
+/// The symbol a data relocation addresses: a static-storage object, or a
+/// function (an address constant may designate either, N3220 6.6p9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelocTarget {
+    Global(GlobalId),
+    Func(FuncId),
+}
+
+impl RelocTarget {
+    /// The target's symbol name, if it exists in these tables.
+    pub fn symbol<'a>(
+        self,
+        decls: &'a IdTable<FuncId, FuncDecl>,
+        globals: &'a IdTable<GlobalId, GlobalDecl>,
+    ) -> Option<&'a str> {
+        match self {
+            RelocTarget::Global(id) => globals.get(id).map(|g| g.name.as_str()),
+            RelocTarget::Func(id) => decls.get(id).map(|d| d.name.as_str()),
+        }
+    }
+}
+
+impl fmt::Display for RelocTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RelocTarget::Global(id) => write!(f, "{id}"),
+            RelocTarget::Func(id) => write!(f, "{id}"),
+        }
+    }
 }
 
 /// Static-storage initializer payload: zero-filled (`.bss`, or zeroed `.rodata`
@@ -646,9 +677,9 @@ pub fn verify_globals(
                     reloc.offset, global.size, global.name
                 ));
             }
-            if globals.get(reloc.target).is_none() {
+            if reloc.target.symbol(decls, globals).is_none() {
                 return Err(format!(
-                    "relocation in global @{} references nonexistent global {}",
+                    "relocation in global @{} references nonexistent symbol {}",
                     global.name, reloc.target
                 ));
             }

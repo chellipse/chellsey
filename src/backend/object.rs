@@ -144,12 +144,13 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
 
     for (item, (sec, base)) in encoded.data.iter().zip(data_places) {
         for reloc in &item.relocs {
+            // an undefined object or function alike: untyped, as gcc emits it
             let target = *sym_of.entry(reloc.symbol.as_str()).or_insert_with(|| {
                 obj.add_symbol(Symbol {
                     name: reloc.symbol.as_bytes().to_vec(),
                     value: 0,
                     size: 0,
-                    kind: SymbolKind::Data,
+                    kind: SymbolKind::Unknown,
                     scope: SymbolScope::Dynamic,
                     weak: false,
                     section: SymbolSection::Undefined,
