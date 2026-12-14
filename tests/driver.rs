@@ -225,3 +225,63 @@ fn duplicate_asm_label_is_a_clean_error() {
         assert!(!stderr.contains("internal"), "case {name}: {stderr}");
     }
 }
+
+#[test]
+fn multi_tu_extern_thread_local_works_across_threads() {
+    let s = Scratch::new("tls-multi-tu");
+    s.write(
+        "defs.c",
+        r#"
+_Thread_local int ext_init = 42;
+_Thread_local long ext_zero;
+
+int *addr_from_defs(void) {
+    return &ext_init;
+}
+"#,
+    )
+    .write(
+        "main.c",
+        r#"
+#include <threads.h>
+
+extern _Thread_local int ext_init;
+extern _Thread_local long ext_zero;
+int *addr_from_defs(void);
+
+struct Res {
+    int ok;
+    void *addr;
+};
+
+static int worker(void *arg) {
+    struct Res *r = (struct Res *)arg;
+    int ok = (ext_init == 42 && ext_zero == 0 && &ext_init == addr_from_defs());
+    ext_init += 7;
+    ext_zero = 123;
+    r->ok = ok && ext_init == 49 && ext_zero == 123;
+    r->addr = (void *)&ext_init;
+    return 0;
+}
+
+int main(void) {
+    ext_init = 99;
+    ext_zero = 88;
+    thrd_t t1, t2;
+    struct Res r1 = {0, 0}, r2 = {0, 0};
+    if (thrd_create(&t1, worker, &r1) != thrd_success) return 1;
+    if (thrd_create(&t2, worker, &r2) != thrd_success) return 2;
+    if (thrd_join(t1, 0) != thrd_success) return 3;
+    if (thrd_join(t2, 0) != thrd_success) return 4;
+    if (!r1.ok || !r2.ok) return 5;
+    if (r1.addr == r2.addr || r1.addr == (void *)&ext_init || r2.addr == (void *)&ext_init)
+        return 6;
+    if (ext_init != 99 || ext_zero != 88 || &ext_init != addr_from_defs()) return 7;
+    return 0;
+}
+"#,
+    );
+
+    chellsey(&s.0, &["--std", "c17", "defs.c", "main.c", "-o", "tls_mt"]);
+    assert_eq!(exit_code(&s.0.join("tls_mt")), 0);
+}
