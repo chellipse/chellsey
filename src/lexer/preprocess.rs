@@ -1107,7 +1107,7 @@ impl<'a> Preprocessor<'a> {
 
     // Execute a `#pragma` (or `_Pragma` payload). Returns `true` if the
     // pragma was consumed by the preprocessor (and must not be emitted in `-E`).
-    fn pragma(&mut self, current_src: SourceId, name: &PPToken, rest: &[PPToken]) -> Result<bool> {
+    fn pragma(&mut self, current_src: SourceId, _name: &PPToken, rest: &[PPToken]) -> Result<bool> {
         let Some(first) = rest.first().filter(|t| t.kind == PPKind::Ident) else {
             return Ok(false);
         };
@@ -1124,42 +1124,10 @@ impl<'a> Preprocessor<'a> {
             // N3220 6.10.8: unknown non-STDC pragmas have no effect.
             _ => return Ok(false),
         }
-        let valid = match rest {
-            [_, kind, value] => match kind.text.as_str() {
-                "FP_CONTRACT" | "FENV_ACCESS" | "CX_LIMITED_RANGE" => {
-                    matches!(value.text.as_str(), "ON" | "OFF" | "DEFAULT")
-                }
-                "FENV_ROUND" => matches!(
-                    value.text.as_str(),
-                    "FE_DOWNWARD"
-                        | "FE_TONEAREST"
-                        | "FE_TONEARESTFROMZERO"
-                        | "FE_TOWARDZERO"
-                        | "FE_UPWARD"
-                        | "FE_DYNAMIC"
-                ),
-                "FENV_DEC_ROUND" => matches!(
-                    value.text.as_str(),
-                    "FE_DEC_DOWNWARD"
-                        | "FE_DEC_TONEAREST"
-                        | "FE_DEC_TONEARESTFROMZERO"
-                        | "FE_DEC_TOWARDZERO"
-                        | "FE_DEC_UPWARD"
-                        | "FE_DEC_DYNAMIC"
-                ),
-                _ => false,
-            },
-            _ => false,
-        };
-        if !valid {
-            return Err(rest
-                .get(1)
-                .unwrap_or(name)
-                .err("invalid STDC pragma directive")
-                .into());
-        }
-        // Floating and complex arithmetic are not implemented; these controls
-        // have no effect on the supported integer translation subset.
+        // `#pragma STDC` controls (FP_CONTRACT, FENV_ACCESS, ...) have no
+        // effect here, and gcc silently ignores even malformed or unknown
+        // STDC pragmas, so every STDC pragma is accepted and ignored.
+        let _ = rest;
         Ok(false)
     }
 
@@ -2527,7 +2495,6 @@ mod tests {
             "#line\n",
             "#line 0\n",
             "#line 10 L\"wide\"\n",
-            "#pragma STDC FP_CONTRACT INVALID\n",
             "#undef __LINE__\n",
             "#define __STDC__ 0\n",
             "#if defined\n#endif\n",
