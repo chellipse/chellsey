@@ -1475,13 +1475,10 @@ impl Sema {
         while let Some(item) = rest.next() {
             let mut designators = item.designators.into_iter();
             if let Some(d) = designators.next() {
-                let span = match d {
-                    Designator::Index(expr) => expr.span,
-                    Designator::Member { span, .. } => span,
-                };
-                return Err(span.into_error(anyhow!(
-                    "designated array initializers are not yet supported (TBD)"
-                )));
+                let index = self.designator_index(d, elem_size, *len)?;
+                let sub = offset + index * elem_size;
+                self.designate(elem, sub, designators, item.init, &mut rest, out)?;
+                next = index + 1;
             } else {
                 let in_bounds = match len {
                     Some(len) => next < *len,
@@ -1551,6 +1548,62 @@ impl Sema {
             self.init_sub(elem, offset + index * elem_size, item.init, rest, out)?;
         }
         Ok(())
+    }
+
+    /// Initialize the subobject a designation's remaining `designators` pick
+    /// out of the `ty` at `offset`, then continue brace-elided after each
+    /// designated element (6.7.10p18), as gcc and clang do for `[0][1] = a, b`.
+    fn designate(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        mut designators: std::vec::IntoIter<Designator>,
+        init: Initializer,
+        rest: &mut InitItems,
+        out: &mut Vec<(u64, ValExpr)>,
+    ) -> Result<()> {
+        let Some(d) = designators.next() else {
+            return self.init_sub(ty, offset, init, rest, out);
+        };
+        let CType::Array(elem, Some(len)) = ty.unqual_top() else {
+            return Err(designator_mismatch(d));
+        };
+        let elem_size = layout_of(elem).size;
+        let index = self.designator_index(d, elem_size, Some(*len))?;
+        let sub = offset + index * elem_size;
+        self.designate(elem, sub, designators, init, rest, out)?;
+        self.fill_elided(elem, *len, offset, index + 1, rest, out)
+    }
+
+    /// Fold an array designator `[index]` (6.7.10p6): an integer constant
+    /// expression within the bound, or — for an unknown bound — within the
+    /// largest object size.
+    fn designator_index(&mut self, d: Designator, elem_size: u64, len: Option<u64>) -> Result<u64> {
+        let Designator::Index(expr) = d else {
+            return Err(designator_mismatch(d));
+        };
+        let checked = self.check_unevaluated_val(expr)?;
+        let span = checked.span().clone();
+        let err = |msg: &str| span.clone().into_error(anyhow!("{msg}"));
+        let Some(ity) = checked.scalar_ty().int() else {
+            return Err(err("array index in initializer not of integer type"));
+        };
+        let Some(index) = checked.const_val.into_ice()? else {
+            return Err(err("nonconstant array index in initializer"));
+        };
+        if ity.is_signed() && index < 0 {
+            return Err(err("array index in initializer exceeds array bounds"));
+        }
+        // canonical, so an unsigned index reads back as `u64`
+        let index = index as u64;
+        let in_bounds = match len {
+            Some(len) => index < len,
+            None => fits_unknown_bound(index, elem_size),
+        };
+        if !in_bounds {
+            return Err(err("array index in initializer exceeds array bounds"));
+        }
+        Ok(index)
     }
 
     /// A scalar initializer expression, converted as by assignment (6.7.10p12).
