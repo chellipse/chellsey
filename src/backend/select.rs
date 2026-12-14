@@ -22,9 +22,9 @@ use super::machine::{
 use super::regalloc::{live_intervals, pack_slots};
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
-    self, AbiParam, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId, GlobalDecl, GlobalId,
-    GlobalInit, IBinOp, IPred, IdTable, InstKind, RegId, Signature, Signedness, SlotId, Terminator,
-    Type, Value,
+    self, AbiParam, BlockCall, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId, GlobalDecl,
+    GlobalId, GlobalInit, IBinOp, IPred, IdTable, InstKind, RegId, Signature, Signedness, SlotId,
+    Terminator, Type, Value,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -1693,32 +1693,137 @@ impl<'a> FuncSel<'a> {
                 code.push(MInst::JmpCc { cc: Cc::Ne, target: LabelId::from(then_bb.block) });
                 code.push(MInst::Jmp(LabelId::from(else_bb.block)));
             }
-            // S1: the old IR-level linear chain, emitted here instead. The
-            // discriminant and every case constant are canonical 64-bit
-            // values in the promoted type, so full-width compares are exact
-            // for narrow signed/unsigned and 64-bit discriminants alike; a
-            // range is `(scrut - lo) mod 2^64 <= hi - lo`, which is sound in
-            // wrapping arithmetic for any interval that fits the type.
-            Terminator::Switch { scrut, cases, default, .. } => {
-                for (lo, hi, edge) in cases {
-                    self.load_val(scrut, Reg::Rax, code)?;
-                    if lo == hi {
-                        self.load_val(&Value::Const(*lo), Reg::Rcx, code)?;
-                        code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-                        code.push(MInst::JmpCc { cc: Cc::E, target: LabelId::from(edge.block) });
-                    } else {
-                        self.load_val(&Value::Const(*lo), Reg::Rcx, code)?;
-                        code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
-                        let span = (*hi as u64).wrapping_sub(*lo as u64) as i64;
-                        self.load_val(&Value::Const(span), Reg::Rcx, code)?;
-                        code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-                        code.push(MInst::JmpCc { cc: Cc::Be, target: LabelId::from(edge.block) });
-                    }
+            Terminator::Switch { scrut, signed, cases, default, .. } => {
+                if cases.len() <= 3 {
+                    self.switch_linear(scrut, cases, LabelId::from(default.block), code)?;
+                } else {
+                    // Balanced binary search over the cases sorted under
+                    // the discriminant's order; ranges are interval nodes.
+                    // Every path out of the search jumps (it never falls
+                    // through), leaving the miss label to the default edge.
+                    let mut sorted: Vec<&(i64, i64, BlockCall)> = cases.iter().collect();
+                    sorted.sort_by_key(|(lo, _, _)| switch_key(*lo, *signed));
+                    let miss = self.new_label();
+                    self.switch_search(scrut, *signed, &sorted, miss, code)?;
+                    code.push(MInst::Label(miss));
+                    code.push(MInst::Jmp(LabelId::from(default.block)));
                 }
-                code.push(MInst::Jmp(LabelId::from(default.block)));
             }
         }
         Ok(())
+    }
+
+    // The linear compare chain (small switches): each case in order, then
+    // the default. The discriminant and every case constant are canonical
+    // 64-bit values in the promoted type, so full-width compares are exact
+    // for narrow signed/unsigned and 64-bit discriminants alike (wide
+    // bit-field discriminants arrive already truncated and extended by
+    // sema); a range is `(scrut - lo) mod 2^64 <= hi - lo`, sound in
+    // wrapping arithmetic for any interval that fits the type.
+    fn switch_linear(
+        &self,
+        scrut: &Value,
+        cases: &[(i64, i64, BlockCall)],
+        default: LabelId,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        for (lo, hi, edge) in cases {
+            self.load_val(scrut, Reg::Rax, code)?;
+            self.load_val(&Value::Const(*lo), Reg::Rcx, code)?;
+            if lo == hi {
+                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+                code.push(MInst::JmpCc { cc: Cc::E, target: LabelId::from(edge.block) });
+            } else {
+                code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
+                let span = (*hi as u64).wrapping_sub(*lo as u64) as i64;
+                self.load_val(&Value::Const(span), Reg::Rcx, code)?;
+                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+                code.push(MInst::JmpCc { cc: Cc::Be, target: LabelId::from(edge.block) });
+            }
+        }
+        code.push(MInst::Jmp(default));
+        Ok(())
+    }
+
+    // One case test against a fresh load of the discriminant: jump to the
+    // case edge on a hit, to `miss` otherwise. Never falls through.
+    fn switch_test(
+        &self,
+        scrut: &Value,
+        case: &(i64, i64, BlockCall),
+        miss: LabelId,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        let (lo, hi, edge) = case;
+        self.load_val(scrut, Reg::Rax, code)?;
+        self.load_val(&Value::Const(*lo), Reg::Rcx, code)?;
+        if lo == hi {
+            code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+            code.push(MInst::JmpCc { cc: Cc::E, target: LabelId::from(edge.block) });
+        } else {
+            code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
+            let span = (*hi as u64).wrapping_sub(*lo as u64) as i64;
+            self.load_val(&Value::Const(span), Reg::Rcx, code)?;
+            code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+            code.push(MInst::JmpCc { cc: Cc::Be, target: LabelId::from(edge.block) });
+        }
+        code.push(MInst::Jmp(miss));
+        Ok(())
+    }
+
+    // Balanced binary search over `entries` (sorted, non-overlapping).
+    // The median entry splits the range: below its `lo` goes left (emitted
+    // after the right subtree, which never falls through) and at/above
+    // goes right, with the median's own hit tested on the way. Depth is
+    // logarithmic, so recursion is bounded by the tree height.
+    fn switch_search(
+        &self,
+        scrut: &Value,
+        signed: bool,
+        entries: &[&(i64, i64, BlockCall)],
+        miss: LabelId,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        match entries {
+            [] => {
+                code.push(MInst::Jmp(miss));
+                Ok(())
+            }
+            [only] => self.switch_test(scrut, only, miss, code),
+            _ => {
+                let mid = entries.len() / 2;
+                let &(lo, hi, ref edge) = entries[mid];
+                let left = self.new_label();
+                self.load_val(scrut, Reg::Rax, code)?;
+                self.load_val(&Value::Const(lo), Reg::Rcx, code)?;
+                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+                code.push(MInst::JmpCc { cc: if signed { Cc::L } else { Cc::B }, target: left });
+                if lo == hi {
+                    // flags still hold scrut vs lo: equal hits, above goes right
+                    code.push(MInst::JmpCc { cc: Cc::E, target: LabelId::from(edge.block) });
+                } else {
+                    // scrut >= lo, rax still holds it and rcx still holds lo:
+                    // in range hits, above the range falls through right
+                    code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
+                    let span = (hi as u64).wrapping_sub(lo as u64) as i64;
+                    self.load_val(&Value::Const(span), Reg::Rcx, code)?;
+                    code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+                    code.push(MInst::JmpCc { cc: Cc::Be, target: LabelId::from(edge.block) });
+                }
+                self.switch_search(scrut, signed, &entries[mid + 1..], miss, code)?;
+                code.push(MInst::Label(left));
+                self.switch_search(scrut, signed, &entries[..mid], miss, code)
+            }
+        }
+    }
+}
+
+// The order `signed` selects over case values, as a wide sort key.
+fn switch_key(value: i64, signed: bool) -> i128 {
+    if signed {
+        value as i128
+    } else {
+        (value as u64) as i128
     }
 }
 
