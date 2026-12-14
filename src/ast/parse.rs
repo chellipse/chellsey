@@ -155,6 +155,21 @@ impl Parser {
             )
     }
 
+    /// Whether the cursor (past any GNU `__extension__` prefixes, which
+    /// `parse_decl_head` itself consumes) opens a declaration.
+    fn at_decl_start(&self) -> bool {
+        let mut i = self.cursor;
+        while matches!(
+            self.tokens.get(i).map(|t| &t.kind),
+            Some(TokenKind::Kw(Kw::extension))
+        ) {
+            i += 1;
+        }
+        self.tokens
+            .get(i)
+            .is_some_and(|t| self.is_type_start(&t.kind))
+    }
+
     /// Whether a token can begin a type specifier run: a type keyword, or an
     /// identifier the lexer hack currently reads as a typedef name.
     fn is_type_start(&self, kind: &TokenKind) -> bool {
@@ -1760,7 +1775,7 @@ impl Parser {
             }
             // a typedef-named label (`[[maybe_unused]] T:`) is a label, not
             // a declaration — labels are their own namespace
-            let is_decl = !self.at_named_label() && self.is_type_start(&self.peek()?.kind);
+            let is_decl = !self.at_named_label() && self.at_decl_start();
             self.cursor = save;
             if is_decl {
                 return self.parse_decl();
@@ -1768,7 +1783,7 @@ impl Parser {
         }
         // a label may share a typedef name's spelling — labels live in
         // their own namespace, so `T:` is a label even while `T` names a type
-        if !self.at_named_label() && self.is_type_start(&self.peek()?.kind) {
+        if !self.at_named_label() && self.at_decl_start() {
             return self.parse_decl();
         }
         self.nested("statement", |p| p.parse_stmt_context(true))
@@ -1994,7 +2009,7 @@ impl Parser {
                     attrs,
                     span: self.spanned(save),
                 }))
-            } else if self.is_type_start(&self.peek()?.kind) {
+            } else if self.at_decl_start() {
                 self.cursor = save;
                 Some(Box::new(self.parse_decl()?))
             } else {
@@ -2003,7 +2018,7 @@ impl Parser {
                 let span = expr.span.clone();
                 Some(Box::new(Stmt { kind: StmtKind::Expr(expr), attrs, span }))
             }
-        } else if self.is_type_start(&self.peek()?.kind) {
+        } else if self.at_decl_start() {
             // a declaration consumes its own `;`
             Some(Box::new(self.parse_decl()?))
         } else {
