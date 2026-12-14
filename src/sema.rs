@@ -4,8 +4,8 @@ use anyhow::anyhow;
 
 use crate::ast::{
     self, ArrayDim, BinOp, CType, Derived, Designator, Expr, ExprKind, ExtDeclKind, FuncHeader,
-    FuncSpecs, FuncTy, InitDeclarator, Initializer, IntTy, Layout, MAX_OBJECT_SIZE, ParsedBase,
-    ParsedType, Quals, SIZE_T, Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
+    FuncSpecs, FuncTy, InitDeclarator, InitItem, Initializer, IntTy, Layout, MAX_OBJECT_SIZE,
+    ParsedBase, ParsedType, Quals, SIZE_T, Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
 };
 use crate::checked::{
     self, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy,
@@ -1326,13 +1326,41 @@ impl Sema {
         let register = item.storage == Some(StorageClass::Register);
         let name = item.name;
         let ty = self.resolve_type(item.ty, &item.span)?;
-        let init = item.init;
+        check_function_pointer(&ty, &item.span)?;
+        let mut init = item.init;
+        // An unknown bound is completed by the initializer's element count
+        // (6.7.10p25), which must be known before the object exists; the
+        // initializer is checked first, so it must not name the object.
+        let mut early_stores = None;
+        let ty = match (ty.unqual_top(), init.take()) {
+            (CType::Array(elem, None), Some(Initializer::List { items, span })) => {
+                if !supported_object(elem) {
+                    return Err(item
+                        .span
+                        .into_error(anyhow!("`{ty}` locals are not yet supported (TBD)")));
+                }
+                if items.iter().any(|item| init_item_mentions(item, &name)) {
+                    return Err(span.into_error(anyhow!(
+                        "using unknown-size array `{name}` in its own initializer is \
+                         not yet supported (TBD)"
+                    )));
+                }
+                let mut stores = Vec::new();
+                let len = self.init_braced(&ty, 0, items, &span, &mut stores)?;
+                if len == 0 {
+                    return Err(item
+                        .span
+                        .into_error(anyhow!("zero or negative size array `{name}`")));
+                }
+                early_stores = Some(stores);
+                CType::qualified(ty.quals(), CType::Array(elem.clone(), Some(len)))
+            }
+            (_, taken) => {
+                init = taken;
+                ty
+            }
+        };
         let (qual_ty, obj_ty) = self.resolve_complete_object(ty, &name, &item.span)?;
-        if matches!(obj_ty, ObjectTy::Array { .. }) && init.is_some() {
-            return Err(item
-                .span
-                .into_error(anyhow!("array initializers are not yet supported (TBD)")));
-        }
         if self.scopes.lookup_current(&name).is_some() {
             return Err(item.span.into_error(anyhow!("redeclaration of `{name}`")));
         }
@@ -1348,10 +1376,32 @@ impl Sema {
         self.scopes.bind(name, ScopeEntry::Obj(obj));
 
         match obj_ty {
-            ObjectTy::Array { layout, .. } => Ok(LocalDecl::array(obj, layout, item.span)),
+            ObjectTy::Array { layout, .. } => {
+                let stores = match (early_stores, init) {
+                    (Some(stores), _) => Some(stores),
+                    (None, Some(Initializer::List { items, span })) => {
+                        let mut stores = Vec::new();
+                        self.init_braced(&qual_ty, 0, items, &span, &mut stores)?;
+                        Some(stores)
+                    }
+                    (None, Some(Initializer::Expr(e))) => {
+                        return Err(e.span.into_error(anyhow!(
+                            "invalid initializer: an array needs a braced list"
+                        )));
+                    }
+                    (None, None) => None,
+                };
+                Ok(LocalDecl::array(obj, layout, stores, item.span))
+            }
             ObjectTy::Scalar(scalar) => {
                 let init = match init {
-                    Some(init) => Some(self.init_scalar(&qual_ty, init)?),
+                    Some(init) => {
+                        let mut stores = Vec::new();
+                        let mut rest = Vec::new().into_iter().peekable();
+                        self.init_sub(&qual_ty, 0, init, &mut rest, &mut stores)?;
+                        let (_, value) = stores.pop().expect("a scalar takes one store");
+                        Some(value)
+                    }
                     None => None,
                 };
                 Ok(LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span))
@@ -1371,38 +1421,142 @@ impl Sema {
     }
 
     // ----- brace initializers (N3220 6.7.10) --------------------------------
+    //
+    // An initializer is flattened to `(byte offset, value)` scalar stores in
+    // list order. Items are drawn from the innermost braced list's iterator:
+    // brace elision (6.7.10p21) lets an expression start a sub-aggregate that
+    // pulls further items from the same list, and a designation always
+    // returns to the list's own level (6.7.10p18).
 
-    /// A scalar's initializer: one expression, optionally braced (6.7.10p11)
-    /// — like gcc and clang, redundant inner braces are accepted — or C23's
-    /// empty `{}` for zero; converted as by assignment (6.7.10p12).
-    fn init_scalar(&mut self, ty: &CType, init: Initializer) -> Result<ValExpr> {
-        let (items, span) = match init {
-            Initializer::Expr(e) => {
-                let v = self.check_val(e)?;
-                return Ok(convert_assign(ty, v)?.val);
-            }
-            Initializer::List { items, span } => (items, span),
-        };
+    /// Initialize the object of type `ty` at `offset` from a braced list.
+    /// Returns the element count it initializes (one past the highest index),
+    /// which completes an unknown array bound (6.7.10p25); 1 for a scalar.
+    fn init_braced(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        items: Vec<InitItem>,
+        span: &Span,
+        out: &mut Vec<(u64, ValExpr)>,
+    ) -> Result<u64> {
         if items.is_empty() && self.mode.std < Std::C23 {
-            return Err(span.into_error(anyhow!("empty initializer braces are a C23 feature")));
-        }
-        let mut items = items.into_iter();
-        let Some(item) = items.next() else {
-            let zero = Expr { kind: ExprKind::IntLit { value: 0, ty: IntTy::Int }, span };
-            return self.init_scalar(ty, Initializer::Expr(zero));
-        };
-        if let Some(d) = item.designators.into_iter().next() {
-            return Err(designator_mismatch(d));
-        }
-        let value = self.init_scalar(ty, item.init)?;
-        if let Some(extra) = items.next() {
-            return Err(extra
-                .init
-                .span()
+            return Err(span
                 .clone()
-                .into_error(anyhow!("excess elements in scalar initializer")));
+                .into_error(anyhow!("empty initializer braces are a C23 feature")));
         }
-        Ok(value)
+        let mut rest = items.into_iter().peekable();
+        let CType::Array(elem, len) = ty.unqual_top() else {
+            // A scalar takes one, optionally braced, expression (6.7.10p11);
+            // like gcc and clang, redundant inner braces are accepted.
+            let Some(item) = rest.next() else {
+                let zero = Expr {
+                    kind: ExprKind::IntLit { value: 0, ty: IntTy::Int },
+                    span: span.clone(),
+                };
+                out.push((offset, self.init_scalar(ty, zero)?));
+                return Ok(1);
+            };
+            if let Some(d) = item.designators.into_iter().next() {
+                return Err(designator_mismatch(d));
+            }
+            self.init_sub(ty, offset, item.init, &mut rest, out)?;
+            if let Some(extra) = rest.next() {
+                return Err(extra
+                    .init
+                    .span()
+                    .clone()
+                    .into_error(anyhow!("excess elements in scalar initializer")));
+            }
+            return Ok(1);
+        };
+        let elem_size = layout_of(elem).size;
+        let mut next = 0u64;
+        let mut count = 0u64;
+        while let Some(item) = rest.next() {
+            let mut designators = item.designators.into_iter();
+            if let Some(d) = designators.next() {
+                let span = match d {
+                    Designator::Index(expr) => expr.span,
+                    Designator::Member { span, .. } => span,
+                };
+                return Err(span.into_error(anyhow!(
+                    "designated array initializers are not yet supported (TBD)"
+                )));
+            } else {
+                let in_bounds = match len {
+                    Some(len) => next < *len,
+                    None => fits_unknown_bound(next, elem_size),
+                };
+                if !in_bounds {
+                    return Err(item
+                        .init
+                        .span()
+                        .clone()
+                        .into_error(anyhow!("excess elements in array initializer")));
+                }
+                let sub = offset + next * elem_size;
+                self.init_sub(elem, sub, item.init, &mut rest, out)?;
+                next += 1;
+            }
+            count = count.max(next);
+        }
+        Ok(count)
+    }
+
+    /// Initialize the object of type `ty` at `offset` from one initializer of
+    /// an enclosing list whose remaining items are `rest`. An expression for
+    /// an array begins a brace-elided initialization of it (6.7.10p21).
+    fn init_sub(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        init: Initializer,
+        rest: &mut InitItems,
+        out: &mut Vec<(u64, ValExpr)>,
+    ) -> Result<()> {
+        match (ty.unqual_top(), init) {
+            (_, Initializer::List { items, span }) => {
+                self.init_braced(ty, offset, items, &span, out)?;
+            }
+            (CType::Array(elem, Some(len)), init @ Initializer::Expr(_)) => {
+                self.init_sub(elem, offset, init, rest, out)?;
+                self.fill_elided(elem, *len, offset, 1, rest, out)?;
+            }
+            (_, Initializer::Expr(e)) => {
+                let value = self.init_scalar(ty, e)?;
+                out.push((offset, value));
+            }
+        }
+        Ok(())
+    }
+
+    /// Continue a brace-elided array of `len` `elem`s at `offset` from element
+    /// `start`, taking undesignated items from `rest` until the array is full
+    /// or a designation hands control back to the braced list (6.7.10p18).
+    #[allow(clippy::too_many_arguments)]
+    fn fill_elided(
+        &mut self,
+        elem: &CType,
+        len: u64,
+        offset: u64,
+        start: u64,
+        rest: &mut InitItems,
+        out: &mut Vec<(u64, ValExpr)>,
+    ) -> Result<()> {
+        let elem_size = layout_of(elem).size;
+        for index in start..len {
+            let Some(item) = rest.next_if(|item| item.designators.is_empty()) else {
+                break;
+            };
+            self.init_sub(elem, offset + index * elem_size, item.init, rest, out)?;
+        }
+        Ok(())
+    }
+
+    /// A scalar initializer expression, converted as by assignment (6.7.10p12).
+    fn init_scalar(&mut self, ty: &CType, expr: Expr) -> Result<ValExpr> {
+        let v = self.check_val(expr)?;
+        Ok(convert_assign(ty, v)?.val)
     }
 
     fn current_switch_mut(&mut self) -> Option<&mut SwitchAcc> {
@@ -2661,6 +2815,23 @@ fn check_no_fallthrough(attrs: &[ast::Attr]) -> Result<()> {
     Ok(())
 }
 
+// The not-yet-consumed items of the braced list being initialized.
+type InitItems = std::iter::Peekable<std::vec::IntoIter<InitItem>>;
+
+fn layout_of(elem: &CType) -> Layout {
+    elem.layout()
+        .expect("array_of validates complete element layout")
+}
+
+/// Can element `index` exist in an array whose bound the initializer is
+/// still completing (6.7.10p25)? The array must stay within the object limit.
+fn fits_unknown_bound(index: u64, elem_size: u64) -> bool {
+    index
+        .checked_add(1)
+        .and_then(|len| len.checked_mul(elem_size))
+        .is_some_and(|size| size <= MAX_OBJECT_SIZE)
+}
+
 /// A designator that does not fit the current object (6.7.10p6–p7): an index
 /// into a non-array, or a member of a non-structure (no structures yet).
 fn designator_mismatch(d: Designator) -> Error {
@@ -2672,6 +2843,51 @@ fn designator_mismatch(d: Designator) -> Error {
             span.into_error(anyhow!("field name not in record or union initializer"))
         }
     }
+}
+
+/// Does an initializer item refer to the ordinary identifier `name`
+/// (including through a type in a cast or `sizeof`)? Used to keep an
+/// unknown-size array out of its own initializer.
+fn init_item_mentions(item: &InitItem, name: &str) -> bool {
+    item.designators.iter().any(|d| match d {
+        Designator::Index(e) => expr_mentions(e, name),
+        Designator::Member { .. } => false,
+    }) || match &item.init {
+        Initializer::Expr(e) => expr_mentions(e, name),
+        Initializer::List { items, .. } => items.iter().any(|i| init_item_mentions(i, name)),
+    }
+}
+
+fn expr_mentions(expr: &Expr, name: &str) -> bool {
+    match &expr.kind {
+        ExprKind::Nullptr | ExprKind::IntLit { .. } | ExprKind::FloatLit { .. } => false,
+        ExprKind::Ident { name: n } => n == name,
+        ExprKind::Unary { expr, .. }
+        | ExprKind::IncDec { expr, .. }
+        | ExprKind::AddrOf { expr }
+        | ExprKind::Deref { expr }
+        | ExprKind::SizeofExpr { expr } => expr_mentions(expr, name),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Assign { lhs, rhs }
+        | ExprKind::CompoundAssign { lhs, rhs, .. }
+        | ExprKind::Comma { lhs, rhs } => expr_mentions(lhs, name) || expr_mentions(rhs, name),
+        ExprKind::Cond { cond, then, els } => {
+            expr_mentions(cond, name) || expr_mentions(then, name) || expr_mentions(els, name)
+        }
+        ExprKind::Call { callee, args } => {
+            callee == name || args.iter().any(|a| expr_mentions(a, name))
+        }
+        ExprKind::Cast { ty, expr } => type_mentions(ty, name) || expr_mentions(expr, name),
+        ExprKind::SizeofType { ty } | ExprKind::Alignof { ty } => type_mentions(ty, name),
+    }
+}
+
+fn type_mentions(ty: &ParsedType, name: &str) -> bool {
+    ty.derived.iter().any(|d| match d {
+        Derived::Ptr(..) => false,
+        Derived::Array(dim) => dim.size.as_ref().is_some_and(|e| expr_mentions(e, name)),
+        Derived::Func { params, .. } => params.iter().any(|p| type_mentions(&p.ty, name)),
+    })
 }
 
 /// Extract a function header from a declarator whose outermost derivation is a

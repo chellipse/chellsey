@@ -13,9 +13,9 @@
 use super::types::*;
 use crate::ast::{Conv, IntTy, Layout};
 use crate::checked::{
-    self, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl as CheckedLocalDecl,
-    LocalKind, LogicOp, Place, PlaceKind, PtrStepDir, ScalarTy, Stmt, StmtKind, UpdateOp,
-    UpdateYield, ValExpr, ValExprKind, VoidExpr, VoidExprKind,
+    self, ArrayInit, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind,
+    LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, Place, PlaceKind, PtrStepDir, ScalarTy,
+    Stmt, StmtKind, UpdateOp, UpdateYield, ValExpr, ValExprKind, VoidExpr, VoidExprKind,
 };
 use crate::diagnostic::Span;
 use crate::types::{LoopId, ObjId, SwitchId};
@@ -514,16 +514,135 @@ impl FnGen {
         for decl in decls {
             let ty = match decl.kind() {
                 LocalKind::Scalar { ty, .. } => ty.machine_ty(),
-                LocalKind::Array(layout) => array_storage_ty(*layout),
+                LocalKind::Array { layout, .. } => array_storage_ty(*layout),
             };
             let local = self.new_local(ty);
             // Binding precedes initializer (N3220 6.2.1p7), matching sema.
             self.bind_local(decl.obj(), local);
-            if let LocalKind::Scalar { init: Some(init), .. } = decl.kind() {
-                let val = self.val(items, init);
-                self.store(items, local, val, ty, &decl.span);
+            match decl.kind() {
+                LocalKind::Scalar { init: Some(init), .. } => {
+                    let val = self.val(items, init);
+                    self.store(items, local, val, ty, &decl.span);
+                }
+                LocalKind::Array { layout, init: Some(init) } => {
+                    self.init_array(items, local, layout.size, init, &decl.span);
+                }
+                _ => {}
             }
         }
+    }
+
+    /// A brace-initialized array: zero the elements no store covers (here
+    /// the whole object, N3220 6.7.10p22), then each element store in list
+    /// order, evaluating every initializer exactly once.
+    fn init_array(
+        &mut self,
+        items: &mut Vec<Item>,
+        local: LocalId,
+        size: u64,
+        init: &ArrayInit,
+        span: &Span,
+    ) {
+        if init.zero_fill() {
+            self.zero_fill(items, local, size, span);
+        }
+        for (offset, value) in init.stores() {
+            let val = self.val(items, value);
+            let addr = self.local_offset_addr(items, local, Value::Const(*offset as i64), span);
+            let ty = value.ty().machine_ty();
+            self.emit(
+                items,
+                InstKind::StorePtr { addr, val, ty, volatile: false },
+                span,
+            );
+        }
+    }
+
+    /// Store zeros over a local's first `size` bytes: widest stores first, and
+    /// for a large object a loop of 8-byte stores rather than straight-line code.
+    fn zero_fill(&mut self, items: &mut Vec<Item>, local: LocalId, size: u64, span: &Span) {
+        const UNROLL_LIMIT: u64 = 64;
+        let mut done = 0;
+        if size > UNROLL_LIMIT {
+            // `$i = 0; loop { if !(i < words) break; [&local + i] = 0; $i = i + 8 }`
+            done = size / 8 * 8;
+            let counter = self.new_local(Type::I64);
+            self.store(items, counter, Value::Const(0), Type::I64, span);
+            let loop_id = self.new_region_id();
+            let mut body = Vec::new();
+            let i = Value::Temp(self.load(&mut body, counter, ScalarTy::Int(IntTy::Long), span));
+            let more = self.new_temp();
+            let (lhs, rhs) = (i, Value::Const(done as i64));
+            let cmp = InstKind::ICmp { dst: more, pred: IPred::ULt, lhs, rhs, ty: Type::I64 };
+            self.emit(&mut body, cmp, span);
+            self.break_unless(&mut body, Value::Temp(more), loop_id, span);
+            let addr = self.local_offset_addr(&mut body, local, i, span);
+            let store =
+                InstKind::StorePtr { addr, val: Value::Const(0), ty: Type::I64, volatile: false };
+            self.emit(&mut body, store, span);
+            let next = self.new_temp();
+            let step = InstKind::IBin {
+                dst: next,
+                op: IBinOp::Add,
+                lhs: i,
+                rhs: Value::Const(8),
+                ty: Type::I64,
+                flags: UbFlags::default(),
+            };
+            self.emit(&mut body, step, span);
+            self.store(&mut body, counter, Value::Temp(next), Type::I64, span);
+            items.push(Item::Region(Region {
+                id: loop_id,
+                kind: RegionKind::Loop { body },
+                span: span.clone(),
+            }));
+        }
+        while done < size {
+            let (width, ty) = [
+                (8, Type::I64),
+                (4, Type::I32),
+                (2, Type::I16),
+                (1, Type::I8),
+            ]
+            .into_iter()
+            .find(|(width, _)| done + width <= size)
+            .expect("a 1-byte store always fits");
+            let addr = self.local_offset_addr(items, local, Value::Const(done as i64), span);
+            self.emit(
+                items,
+                InstKind::StorePtr { addr, val: Value::Const(0), ty, volatile: false },
+                span,
+            );
+            done += width;
+        }
+    }
+
+    /// The address `offset` bytes into a local's storage.
+    fn local_offset_addr(
+        &mut self,
+        items: &mut Vec<Item>,
+        local: LocalId,
+        offset: Value,
+        span: &Span,
+    ) -> Value {
+        let base = self.place_addr(items, &HirPlace::Slot(local), span);
+        if offset == Value::Const(0) {
+            return base;
+        }
+        let dst = self.new_temp();
+        self.emit(
+            items,
+            InstKind::IBin {
+                dst,
+                op: IBinOp::Add,
+                lhs: base,
+                rhs: offset,
+                ty: Type::Ptr,
+                flags: UbFlags::default(),
+            },
+            span,
+        );
+        Value::Temp(dst)
     }
 
     fn stmt(&mut self, items: &mut Vec<Item>, stmt: &Stmt) {

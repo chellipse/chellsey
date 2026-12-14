@@ -30,6 +30,8 @@
 //!   require pointer/integer operands and positive element stride.
 //! - `ValExpr::cond` requires both arms to share one `ScalarTy`.
 //! - `LocalDecl::scalar` requires any initializer to match the local's type.
+//! - `LocalDecl::array` requires initializer stores to be in-bounds,
+//!   element-aligned, and of one scalar element type.
 //! - `Stmt::switch` requires an integer controlling expression.
 //!
 //! Enforced by sema construction discipline:
@@ -551,11 +553,33 @@ impl Param {
 }
 
 /// Storage shape of a checked local declaration (N3220 6.2.5): scalar with
-/// optional converted initializer, or complete array with resolved layout.
+/// optional converted initializer, or complete array with resolved layout and
+/// optional flattened initializer.
 #[derive(Debug)]
 pub enum LocalKind {
     Scalar { ty: ScalarTy, init: Option<ValExpr> },
-    Array(Layout),
+    Array { layout: Layout, init: Option<ArrayInit> },
+}
+
+/// A brace initializer flattened to scalar element stores (N3220 6.7.10):
+/// `(byte offset, converted value)` in initializer-list order, each value
+/// evaluated exactly once; a later store to an offset overrides an earlier
+/// one (6.7.10p20). `zero_fill` is set when some element has no store, all of
+/// which are then implicitly zero (6.7.10p22).
+#[derive(Debug)]
+pub struct ArrayInit {
+    stores: Vec<(u64, ValExpr)>,
+    zero_fill: bool,
+}
+
+impl ArrayInit {
+    pub fn stores(&self) -> &[(u64, ValExpr)] {
+        &self.stores
+    }
+
+    pub fn zero_fill(&self) -> bool {
+        self.zero_fill
+    }
 }
 
 #[derive(Debug)]
@@ -573,8 +597,32 @@ impl LocalDecl {
         Self { obj, kind: LocalKind::Scalar { ty, init }, span }
     }
 
-    pub(crate) fn array(obj: ObjId, layout: Layout, span: Span) -> Self {
-        Self { obj, kind: LocalKind::Array(layout), span }
+    /// An array local; `init` holds element stores whose values all have the
+    /// array's scalar element type, at in-bounds element-aligned offsets.
+    pub(crate) fn array(
+        obj: ObjId,
+        layout: Layout,
+        init: Option<Vec<(u64, ValExpr)>>,
+        span: Span,
+    ) -> Self {
+        let init = init.map(|stores| {
+            let elem_size = stores
+                .first()
+                .map_or(1, |(_, value)| value.ty().machine_ty().size() as u64);
+            let mut covered = std::collections::HashSet::new();
+            for (offset, value) in &stores {
+                assert!(
+                    value.ty().machine_ty().size() as u64 == elem_size
+                        && offset % elem_size == 0
+                        && offset + elem_size <= layout.size,
+                    "array initializer stores must be in-bounds elements of one type"
+                );
+                covered.insert(*offset);
+            }
+            let zero_fill = (covered.len() as u64) * elem_size < layout.size;
+            ArrayInit { stores, zero_fill }
+        });
+        Self { obj, kind: LocalKind::Array { layout, init }, span }
     }
 
     pub fn obj(&self) -> ObjId {

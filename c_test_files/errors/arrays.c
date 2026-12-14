@@ -7,7 +7,7 @@ int main(void) { int a[3]; a++; return 0; }
 // error: array type `int[3]` is not assignable
 int main(void) { int a[3]; a += 1; return 0; }
 // ---
-// error: array initializers are not yet supported
+// error: invalid initializer
 int main(void) { int a[3] = 0; return 0; }
 // ---
 // tbd: variable-length arrays are TBD
