@@ -1177,7 +1177,10 @@ impl<'a> FnGen<'a> {
             .expect("callee is declared")
             .params
             .len();
-        let varargs = args[fixed..]
+        // a call made without a prototype may disagree with the entity's
+        // final signature in count (undefined behaviour, but no panic here:
+        // the verifier diagnoses the mismatch)
+        let varargs = args[fixed.min(args.len())..]
             .iter()
             .map(|a| match a {
                 CallArg::Val(v) => abi_param(v.ty()),

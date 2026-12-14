@@ -53,9 +53,26 @@ struct QFuncTy {
     ret: Option<CType>,
     params: Vec<CType>,
     varargs: bool,
-    // false for `()` before C23 (no parameters, no `varargs`): calls may not
-    // pass arguments until default argument promotions exist (TBD)
+    // false for `()` before C23 and for old-style definitions: calls through
+    // such a type pass default-promoted arguments unchecked (6.5.2.2p6)
     prototyped: bool,
+    // an old-style (K&R) definition is in this entity's history: `params`
+    // are its declared types (or a prototype composited with them), and the
+    // entity signature carries their promoted forms (see `erase_func_ty`)
+    kr: bool,
+}
+
+// The type a value of `ty` has after the default argument promotions
+// (6.3.1.1p2, 6.5.2.2p7): integer promotions, `float` to `double`;
+// enumerations, `long double`, pointers and aggregates pass unchanged
+// (an enumeration's value travels as its underlying type, which arrival
+// erasure already gives it).
+fn promoted_param_ty(ty: &CType) -> CType {
+    match ty.unqual_top() {
+        CType::Int(i) => CType::Int(i.promote()),
+        CType::Float => CType::Double,
+        _ => ty.clone(),
+    }
 }
 
 impl QFuncTy {
@@ -69,47 +86,94 @@ impl QFuncTy {
         }
     }
 
-    // Pairings of `()` with a non-empty parameter list are diagnosed before
-    // this is reached (`unprototyped_tbd`); what remains composes as `(void)`
-    // and keeps the prototype, if either side has one (C17 6.2.7p3).
-    fn composite(&self, other: &Self) -> Option<Self> {
-        if self.varargs != other.varargs || self.params.len() != other.params.len() {
-            return None;
-        }
+    // The composite type of two declarations of one function (6.2.7p3).
+    // `self_defined`/`other_defined` matter only against a `()` definition:
+    // it fixes the parameter count at zero, so it composes only with `(void)`
+    // (and another `()`), never with a parameter list. A `()` that is not a
+    // definition composes with a prototype whose parameter types the default
+    // promotions leave unchanged (6.7.6.3p15); a K&R definition composes with
+    // a prototype by the order-dependent rule at the mixed branch below. The
+    // prototype, where one side has it,
+    // is the composite (but an old-style definition in the history stays
+    // marked, so the entity keeps receiving promoted arrivals).
+    fn composite(&self, self_defined: bool, other: &Self, other_defined: bool) -> Option<Self> {
         let ret = match (&self.ret, &other.ret) {
             (None, None) => None,
             (Some(a), Some(b)) => Some(a.composite(b)?),
             _ => return None,
         };
-        let params = self
-            .params
-            .iter()
-            .zip(&other.params)
-            .map(|(a, b)| a.composite(b))
-            .collect::<Option<Vec<_>>>()?;
-        Some(Self {
-            ret,
+        let make = |params: Vec<CType>, varargs: bool, prototyped: bool, kr: bool| Self {
+            ret: ret.clone(),
             params,
-            varargs: self.varargs,
-            prototyped: self.prototyped || other.prototyped,
-        })
-    }
-
-    // C17 6.7.6.3p15: a `()` that is not a definition is compatible with a
-    // non-variadic parameter list whose types the default argument promotions
-    // leave unchanged; composing the two is TBD. A `()` definition must agree
-    // in parameter count, so it falls through to `composite`'s mismatch.
-    fn unprototyped_tbd(&self, self_defined: bool, other: &Self) -> bool {
-        !self.prototyped
-            && !self_defined
-            && other.prototyped
-            && !other.varargs
-            && !other.params.is_empty()
-            && other.params.iter().all(|p| match p {
-                CType::Int(i) => i.promote() == *i,
-                CType::Float => false,
-                _ => true,
-            })
+            varargs,
+            prototyped,
+            kr,
+        };
+        if self.varargs != other.varargs && self.prototyped && other.prototyped {
+            return None;
+        }
+        match (self.prototyped, other.prototyped) {
+            (true, true) => {
+                if self.params.len() != other.params.len() {
+                    return None;
+                }
+                let params = self
+                    .params
+                    .iter()
+                    .zip(&other.params)
+                    .map(|(a, b)| a.composite(b))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(make(params, self.varargs, true, self.kr || other.kr))
+            }
+            (false, false) => match (self.kr, other.kr) {
+                (false, false) => Some(make(Vec::new(), false, false, false)),
+                (true, false) => Some(make(self.params.clone(), false, false, true)),
+                (false, true) => Some(make(other.params.clone(), false, false, true)),
+                (true, true) => {
+                    if self.params.len() != other.params.len() {
+                        return None;
+                    }
+                    let params = self
+                        .params
+                        .iter()
+                        .zip(&other.params)
+                        .map(|(a, b)| a.composite(b))
+                        .collect::<Option<Vec<_>>>()?;
+                    Some(make(params, false, false, true))
+                }
+            },
+            _ => {
+                // `kr_is_new`: the prototype is the older declaration and the
+                // K&R definition the newer one. The two orders differ in gcc
+                // and clang: a definition declared against an existing
+                // prototype may match it by the declared type or its promoted
+                // form, but a prototype declared after the definition must
+                // match the promoted form exactly.
+                let (proto, unproto, unproto_defined, kr_is_new) = if self.prototyped {
+                    (self, other, other_defined, true)
+                } else {
+                    (other, self, self_defined, false)
+                };
+                if unproto.kr && !proto.kr {
+                    if proto.varargs || proto.params.len() != unproto.params.len() {
+                        return None;
+                    }
+                    let ok = proto.params.iter().zip(&unproto.params).all(|(p, d)| {
+                        promoted_param_ty(d).composite(p).is_some()
+                            || (kr_is_new && d.composite(p).is_some())
+                    });
+                    ok.then(|| make(proto.params.clone(), proto.varargs, true, true))
+                } else if proto.params.is_empty() && !proto.varargs {
+                    Some(make(Vec::new(), false, true, proto.kr))
+                } else if unproto_defined || proto.varargs {
+                    None
+                } else if proto.params.iter().all(|p| promoted_param_ty(p) == *p) {
+                    Some(make(proto.params.clone(), proto.varargs, true, proto.kr))
+                } else {
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -785,7 +849,21 @@ struct ProtoEnums {
 
 struct ProtoParam {
     decl: DeclId,
+    // the type the parameter arrives as: the declared type normally, its
+    // default-promoted form for an old-style definition
     ty: ParamTy,
+    // old-style definitions only: the declared parameter the promoted
+    // arrival converts into on entry (its object is a body local; a record
+    // arrival is the parameter object itself, records not promoting)
+    kr: Option<KrParam>,
+}
+
+struct KrParam {
+    name: String,
+    span: Span,
+    declared: CType,
+    register: bool,
+    record: bool,
 }
 
 #[derive(Default)]
@@ -1048,7 +1126,7 @@ impl Sema {
         // Parameters share the body's outermost scope (6.2.1p4), so its items
         // are checked in this scope rather than entering another.
         self.in_scope(|this| {
-            let params = this.promote_def_params(func, proto_params);
+            let (params, kr_entry) = this.promote_def_params(func, proto_params);
             for (name, entry) in &proto_enums.enumerators {
                 this.scopes.bind(name.clone(), entry.clone());
             }
@@ -1082,7 +1160,10 @@ impl Sema {
             };
             this.current_func = Some((func, ret.cloned()));
             let res = (|| {
-                let mut checked = Vec::with_capacity(stmts.len());
+                let mut checked = Vec::with_capacity(stmts.len() + 1);
+                if !kr_entry.is_empty() {
+                    checked.push(checked::Stmt::decls(kr_entry, body_span.clone()));
+                }
                 for stmt in stmts {
                     checked.push(this.check_stmt(stmt, func, ret)?);
                 }
@@ -1127,7 +1208,7 @@ impl Sema {
 
     fn declare_func(
         &mut self,
-        header: FuncHeader,
+        mut header: FuncHeader,
         defined: bool,
         file_scope: bool,
         span: &Span,
@@ -1157,14 +1238,38 @@ impl Sema {
                 header.name
             )));
         }
-        let (param_tys, proto_params, proto_enums) = self.resolve_func_params(header.params)?;
+        // An identifier list is only ever an old-style definition head
+        // (6.9.1p2): in a declaration it is an error in every mode, and
+        // C23 removed the definition form altogether.
+        let kr = !header.kr_names.is_empty();
+        if kr && !defined {
+            return Err(span.clone().into_error(anyhow!(
+                "parameter names without types in a function declaration"
+            )));
+        }
+        if kr && self.mode.std >= Std::C23 {
+            return Err(span.clone().into_error(anyhow!(
+                "old-style (K&R) function definitions are not supported in C23"
+            )));
+        }
+        let header_params = if kr {
+            merge_kr_params(
+                std::mem::take(&mut header.kr_names),
+                std::mem::take(&mut header.kr_decls),
+            )?
+        } else {
+            header.params
+        };
+        let (param_tys, proto_params, proto_enums) = self.resolve_func_params(header_params, kr)?;
         let ret_scalar = resolve_return_type(ret, span)?;
         let ty = QFuncTy {
             ret: ret_scalar,
             params: param_tys,
             varargs: header.varargs,
-            // C23 reads `()` as `(void)` (N3220 6.7.7.4p13)
-            prototyped: !header.empty_parens || self.mode.std >= Std::C23,
+            // C23 reads `()` as `(void)` (N3220 6.7.7.4p13); a K&R
+            // definition's identifier list is no prototype either
+            prototyped: !kr && (!header.empty_parens || self.mode.std >= Std::C23),
+            kr,
         };
 
         let name = header.name;
@@ -1235,14 +1340,8 @@ impl Sema {
                     )));
                 }
                 let prev = self.qual_funcs[&func_id].clone();
-                // an unprototyped entity that is defined was defined with `()`
                 let prev_defined = self.info.funcs()[func_id].defined();
-                if prev.unprototyped_tbd(prev_defined, &ty) || ty.unprototyped_tbd(defined, &prev) {
-                    return Err(span.clone().into_error(anyhow!(
-                        "redeclaring `{name}` between `()` and a parameter list is not yet supported (TBD)"
-                    )));
-                }
-                let Some(entity_comp) = prev.composite(&ty) else {
+                let Some(entity_comp) = prev.composite(prev_defined, &ty, defined) else {
                     return Err(span
                         .clone()
                         .into_error(anyhow!("conflicting declaration of `{name}`")));
@@ -1266,7 +1365,7 @@ impl Sema {
                 // the same function (6.2.7p4).
                 let visible_ty = match self.scopes.lookup(&name) {
                     Some(ScopeEntry::Func { id, ty: prev_vis }) if *id == func_id => prev_vis
-                        .composite(&ty)
+                        .composite(prev_defined, &ty, defined)
                         .expect("visible declaration is compatible with entity composite"),
                     _ => ty,
                 };
@@ -1279,24 +1378,69 @@ impl Sema {
 
     // Promote the definition's prototype parameters into storage-bearing
     // parameters and bind named ones in the outermost scope (6.2.1p4, 6.9.2p6).
+    // An old-style parameter's promoted arrival stays hidden and unnamed;
+    // its declared type is a body local initialized from the arrival (the
+    // entry conversion of 6.9.1p2), returned as entry declarations for
+    // `check_func_body` to run before the body's own statements. A record
+    // arrival needs no conversion and is the named parameter itself.
     fn promote_def_params(
         &mut self,
         func: FuncId,
         proto_params: &[ProtoParam],
-    ) -> Vec<checked::Param> {
+    ) -> (Vec<checked::Param>, Vec<LocalDecl>) {
         let mut params = Vec::with_capacity(proto_params.len());
+        let mut kr_entry = Vec::new();
         for (index, p) in proto_params.iter().enumerate() {
             let obj = self.info.promote_param(p.decl, func, index);
-            if self.register_decls.contains(&p.decl) {
-                self.register_objs.insert(obj);
-            }
             self.qual_objs.insert(obj, self.qual_decls[&p.decl].clone());
-            if let Some(name) = self.info.objs()[obj].name() {
-                self.scopes.bind(name.to_owned(), ScopeEntry::Obj(obj));
+            if let Some(kr) = &p.kr {
+                if kr.record {
+                    self.qual_objs.insert(obj, kr.declared.clone());
+                    if kr.register {
+                        self.register_objs.insert(obj);
+                    }
+                    self.scopes.bind(kr.name.clone(), ScopeEntry::Obj(obj));
+                } else {
+                    let ParamTy::Scalar(arrival_ty) = p.ty else {
+                        unreachable!("a scalar K&R arrival");
+                    };
+                    let declared_ty = scalar_ty_of(&kr.declared);
+                    let declared_obj = self.info.insert_local(
+                        func,
+                        kr.name.clone(),
+                        ObjectTy::Scalar(erase_scalar(&kr.declared)),
+                        kr.span.clone(),
+                    );
+                    self.qual_objs.insert(declared_obj, kr.declared.clone());
+                    if kr.register {
+                        self.register_objs.insert(declared_obj);
+                    }
+                    self.scopes
+                        .bind(kr.name.clone(), ScopeEntry::Obj(declared_obj));
+                    let arrival = ValExpr::load(Place::local(obj), arrival_ty, kr.span.clone());
+                    let init = if arrival_ty == declared_ty {
+                        arrival
+                    } else {
+                        ValExpr::convert(arrival, declared_ty, kr.span.clone())
+                    };
+                    kr_entry.push(LocalDecl::scalar(
+                        declared_obj,
+                        declared_ty,
+                        Some(init),
+                        kr.span.clone(),
+                    ));
+                }
+            } else {
+                if self.register_decls.contains(&p.decl) {
+                    self.register_objs.insert(obj);
+                }
+                if let Some(name) = self.info.objs()[obj].name() {
+                    self.scopes.bind(name.to_owned(), ScopeEntry::Obj(obj));
+                }
             }
             params.push(checked::Param::new(obj, p.ty));
         }
-        params
+        (params, kr_entry)
     }
 
     // N3220 6.7.6: construct a `CType` from parsed specifiers and derivations.
@@ -1314,8 +1458,13 @@ impl Sema {
                 Derived::Array(dim) => self.array_of(ty, dim)?,
                 // `FuncTy` carries no prototype flag, so a nested `()` is
                 // representable only where it means `(void)` (C23 6.7.7.4p13).
-                Derived::Func { params, varargs, empty_parens, span, attrs: fattrs } => {
+                Derived::Func { params, varargs, empty_parens, kr_names, span, attrs: fattrs } => {
                     self.check_attrs(&fattrs)?;
+                    if !kr_names.is_empty() {
+                        return Err(span.into_error(anyhow!(
+                            "parameter names without types in a function declaration"
+                        )));
+                    }
                     if matches!(ty.unqual_top(), CType::Array(..) | CType::Func(_)) {
                         return Err(
                             span.into_error(anyhow!("function returning an array or function"))
@@ -1326,7 +1475,7 @@ impl Sema {
                             "function types without a prototype are not yet supported (TBD)"
                         )));
                     }
-                    let (param_tys, ..) = self.resolve_func_params(params)?;
+                    let (param_tys, ..) = self.resolve_func_params(params, false)?;
                     // a qualified return type does not change the function
                     // type, as `resolve_return_type` has it for declarations
                     let ret = ty.without_top_quals();
@@ -1902,6 +2051,7 @@ impl Sema {
     fn resolve_func_params(
         &mut self,
         params: Vec<ast::Param>,
+        kr: bool,
     ) -> Result<(Vec<CType>, Vec<ProtoParam>, ProtoEnums)> {
         self.in_scope(|this| {
             let mut param_tys = Vec::with_capacity(params.len());
@@ -1957,16 +2107,54 @@ impl Sema {
                         .span
                         .into_error(anyhow!("redeclaration of parameter `{name}`")));
                 }
-                let decl = this.info.insert_proto_param(p.name.clone(), obj_ty, p.span);
-                if register {
-                    this.register_decls.insert(decl);
-                }
-                this.qual_decls.insert(decl, scalar_cty);
-                if let Some(name) = p.name {
-                    this.scopes.bind(name, ScopeEntry::ProtoParam(decl));
+                if kr {
+                    // An old-style parameter arrives in its promoted type
+                    // (6.9.1p2: as if by the default promotions); the hidden
+                    // arrival object is unnamed — entry conversion creates
+                    // the declared, named parameter in `promote_def_params`
+                    // (a record arrival is itself that parameter).
+                    let record = matches!(scalar, ParamTy::Record(_));
+                    let promoted_quals =
+                        CType::qualified(scalar_cty.quals(), promoted_param_ty(&compat_ty));
+                    let arrival_ty = if record {
+                        obj_ty
+                    } else {
+                        ObjectTy::Scalar(erase_scalar(&promoted_quals))
+                    };
+                    let decl = this
+                        .info
+                        .insert_proto_param(None, arrival_ty, p.span.clone());
+                    this.qual_decls.insert(decl, promoted_quals.clone());
+                    let arrival = if record {
+                        scalar
+                    } else {
+                        ParamTy::Scalar(scalar_ty_of(&promoted_quals))
+                    };
+                    proto_params.push(ProtoParam {
+                        decl,
+                        ty: arrival,
+                        kr: Some(KrParam {
+                            name: p.name.clone().expect("K&R parameters are named"),
+                            span: p.span.clone(),
+                            declared: scalar_cty,
+                            register,
+                            record,
+                        }),
+                    });
+                } else {
+                    let decl = this
+                        .info
+                        .insert_proto_param(p.name.clone(), obj_ty, p.span.clone());
+                    if register {
+                        this.register_decls.insert(decl);
+                    }
+                    this.qual_decls.insert(decl, scalar_cty);
+                    if let Some(name) = p.name.clone() {
+                        this.scopes.bind(name, ScopeEntry::ProtoParam(decl));
+                    }
+                    proto_params.push(ProtoParam { decl, ty: scalar, kr: None });
                 }
                 param_tys.push(compat_ty);
-                proto_params.push(ProtoParam { decl, ty: scalar });
             }
             let enumerators = this
                 .scopes
@@ -2296,6 +2484,8 @@ impl Sema {
             params: sig.params.iter().map(param).collect(),
             varargs: sig.varargs,
             empty_parens: false,
+            kr_names: Vec::new(),
+            kr_decls: Vec::new(),
             storage: item.storage,
             // the specifier run's attributes ride the header, the trailing
             // declarator's ride as func attrs — as in `split_func_declarator`
@@ -4710,13 +4900,18 @@ impl Sema {
         }
         if let Some(name) = &name {
             match self.scopes.lookup(name) {
-                Some(ScopeEntry::Func { ty, .. }) if !ty.prototyped && !args.is_empty() => {
-                    return Err(span.into_error(anyhow!(
-                        "passing arguments to `{name}`, declared without a prototype, is not yet supported (TBD)"
-                    )));
-                }
                 Some(ScopeEntry::Func { id, ty }) => {
-                    let (id, sig) = (*id, ty.func_ty());
+                    let (id, mut sig) = (*id, ty.func_ty());
+                    // Without a prototype there is no count or type check
+                    // (6.5.2.2p6): the call takes the variadic path with zero
+                    // fixed parameters, so every argument is default-promoted
+                    sig.varargs = sig.varargs || !ty.prototyped;
+                    // Through a prototype composited with an old-style
+                    // definition the callee still receives the promoted
+                    // arrivals, so arguments convert to those types
+                    if ty.kr && ty.prototyped {
+                        sig.params = sig.params.iter().map(promoted_param_ty).collect();
+                    }
                     let what = format!("`{name}`");
                     return self.finish_call(Callee::Direct(id), &sig, &what, args, span);
                 }
@@ -5638,7 +5833,7 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
             item.name
         )));
     }
-    let Derived::Func { params, varargs, empty_parens, attrs: func_attrs, .. } =
+    let Derived::Func { params, varargs, empty_parens, kr_names, attrs: func_attrs, .. } =
         item.ty.derived.remove(0)
     else {
         unreachable!("just matched");
@@ -5653,6 +5848,8 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
             params,
             varargs,
             empty_parens,
+            kr_names,
+            kr_decls: Vec::new(),
             storage: item.storage,
             attrs: spec_attrs,
             func_attrs,
@@ -5660,6 +5857,43 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
         },
         item.span,
     ))
+}
+
+// Pair an old-style definition's identifier list with its declaration list
+// (6.9.1p2), in identifier-list order: every listed name needs exactly one
+// declaration, and every declaration needs a listed name. An undeclared
+// name would default to `int`, which every mode here rejects (implicit int
+// died with C99; gcc and clang both error).
+fn merge_kr_params(
+    names: Vec<(String, Span)>,
+    mut decls: Vec<ast::Param>,
+) -> Result<Vec<ast::Param>> {
+    let mut merged = Vec::with_capacity(names.len());
+    for (index, (name, name_span)) in names.iter().enumerate() {
+        if names[..index].iter().any(|(seen, _)| seen == name) {
+            return Err(name_span
+                .clone()
+                .into_error(anyhow!("redeclaration of parameter `{name}`")));
+        }
+        match decls
+            .iter()
+            .position(|p| p.name.as_deref() == Some(name.as_str()))
+        {
+            Some(pos) => merged.push(decls.remove(pos)),
+            None => {
+                return Err(name_span
+                    .clone()
+                    .into_error(anyhow!("type of `{name}` defaults to `int`")));
+            }
+        }
+    }
+    if let Some(extra) = decls.first() {
+        let extra_name = extra.name.as_deref().unwrap_or("");
+        return Err(extra.span.clone().into_error(anyhow!(
+            "declaration for parameter `{extra_name}` but no such parameter"
+        )));
+    }
+    Ok(merged)
 }
 
 // The hosted startup function (N3220 5.1.2.3.2): `int` return, and no
@@ -6167,7 +6401,17 @@ fn erase_sig(sig: &FuncTy) -> CheckedFuncTy {
 }
 
 fn erase_func_ty(ty: &QFuncTy) -> CheckedFuncTy {
-    erase_sig(&ty.func_ty())
+    // A prototype-less entity (a bare `()` or an old-style definition in its
+    // history) is variadic as far as calls through it are concerned: every
+    // argument travels as a promoted variadic argument, and an old-style
+    // definition receives its parameters in their promoted types (the
+    // prototype composited with it has the same promoted forms).
+    let mut sig = ty.func_ty();
+    if ty.kr {
+        sig.params = sig.params.iter().map(promoted_param_ty).collect();
+    }
+    sig.varargs = ty.varargs || ty.kr || !ty.prototyped;
+    erase_sig(&sig)
 }
 
 // The layout of a structure or union passed or returned by value. One

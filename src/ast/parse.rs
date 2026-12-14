@@ -448,8 +448,17 @@ impl Parser {
         };
 
         // `{` opens a function definition when the sole declarator derives a
-        // function first (6.9.2).
-        if self.at(TokenKind::Punct(Punct::LBrace)) {
+        // function first (6.9.2). An old-style definition instead runs a
+        // parameter declaration list between `)` and `{` (6.9.1p2); a type
+        // specifier there can only begin that list, so it decides the form
+        // (a following `;` falls through to a declaration, which sema
+        // rejects for carrying an identifier list).
+        let kr_head =
+            matches!(derived.first(), Some(Derived::Func { kr_names, .. }) if !kr_names.is_empty());
+        let kr_definition = kr_head
+            && (self.at(TokenKind::Punct(Punct::LBrace))
+                || self.peek().is_ok_and(|t| self.is_type_start(&t.kind)));
+        if self.at(TokenKind::Punct(Punct::LBrace)) || kr_definition {
             if !matches!(derived.first(), Some(Derived::Func { .. })) {
                 return Err(self.error("expected ';'"));
             }
@@ -462,8 +471,14 @@ impl Parser {
                     .clone()
                     .into_error(anyhow!("alignment specifier is not allowed on a function")));
             }
-            let Derived::Func { params, varargs, empty_parens, attrs: func_derived_attrs, .. } =
-                derived.remove(0)
+            let Derived::Func {
+                params,
+                varargs,
+                empty_parens,
+                kr_names,
+                attrs: func_derived_attrs,
+                ..
+            } = derived.remove(0)
             else {
                 unreachable!("just matched");
             };
@@ -480,29 +495,87 @@ impl Parser {
             }
             let mut func_attrs = func_derived_attrs;
             func_attrs.extend(trailing_attrs);
+            // The function's own name is an ordinary identifier from here on
+            // (shadowing any outer typedef of the same name), and its
+            // parameters are ordinary identifiers in a scope enclosing the
+            // body's outermost block (6.2.1p4: they share that scope, which
+            // the compound statement then nests inside for parsing). An
+            // old-style definition's declaration list sits in that scope too.
+            self.bind_name(&name, storage == Some(StorageClass::Typedef));
+            self.push_scope();
+            let mut kr_decls = Vec::new();
+            if kr_names.is_empty() {
+                for param in &params {
+                    if let Some(param_name) = &param.name {
+                        self.bind_name(param_name, false);
+                    }
+                }
+            } else {
+                for (kr_name, _) in &kr_names {
+                    self.bind_name(kr_name, false);
+                }
+                while !self.at(TokenKind::Punct(Punct::LBrace)) {
+                    let (
+                        pstorage,
+                        pfunc_specs,
+                        pbase,
+                        pspec_attrs,
+                        paligns,
+                        pitem_lo,
+                        pname,
+                        pderived,
+                        pattrs,
+                    ) = match self.parse_decl_head()? {
+                        DeclHead::Item(item) => item,
+                        DeclHead::Tag(..) | DeclHead::EnumTag(..) => {
+                            return Err(self.error("expected '{'"));
+                        }
+                    };
+                    if let Some(first) = paligns.first() {
+                        return Err(first.span.clone().into_error(anyhow!(
+                            "alignment specifier is not allowed on a parameter"
+                        )));
+                    }
+                    let items = self.parse_init_declarator_list(
+                        pstorage,
+                        pfunc_specs,
+                        pbase,
+                        pspec_attrs,
+                        pitem_lo,
+                        pname,
+                        pderived,
+                        pattrs,
+                    )?;
+                    for item in items {
+                        if item.init.is_some() {
+                            return Err(self.error(
+                                "an old-style parameter declaration cannot have an initializer",
+                            ));
+                        }
+                        kr_decls.push(Param {
+                            ty: item.ty,
+                            name: Some(item.name),
+                            storage: item.storage,
+                            attrs: item.attrs,
+                            func_specs: item.func_specs,
+                            span: item.span,
+                        });
+                    }
+                }
+            }
             let header = FuncHeader {
                 ret: ParsedType { base, derived, attrs: Vec::new() },
                 name,
                 params,
                 varargs,
                 empty_parens,
+                kr_names,
+                kr_decls,
                 storage,
                 attrs: spec_attrs,
                 func_attrs,
                 func_specs,
             };
-            // The function's own name is an ordinary identifier from here on
-            // (shadowing any outer typedef of the same name), and its
-            // parameters are ordinary identifiers in a scope enclosing the
-            // body's outermost block (6.2.1p4: they share that scope, which
-            // the compound statement then nests inside for parsing).
-            self.bind_name(&header.name, storage == Some(StorageClass::Typedef));
-            self.push_scope();
-            for param in &header.params {
-                if let Some(param_name) = &param.name {
-                    self.bind_name(param_name, false);
-                }
-            }
             let body = self.parse_comp_stmt()?;
             self.pop_scope();
             return Ok(ExtDecl {
@@ -1234,7 +1307,7 @@ impl Parser {
                 }));
             } else if self.at(TokenKind::Punct(Punct::LParen)) {
                 self.deepen("declarator", 1)?;
-                let (params, varargs) = self.parse_params()?;
+                let (params, varargs, kr_names) = self.parse_params()?;
                 // `( )`: nothing between the parentheses
                 let empty_parens = self.cursor - lo == 2;
                 let func_attrs = self.parse_attrs()?;
@@ -1242,6 +1315,7 @@ impl Parser {
                     params,
                     varargs,
                     empty_parens,
+                    kr_names,
                     attrs: func_attrs,
                     span: self.spanned(lo),
                 });
@@ -1334,10 +1408,11 @@ impl Parser {
         Ok(value)
     }
 
-    /// A parameter list: `()`, `(void)`, or comma-separated parameter
-    /// declarations (names are optional, including in definitions), optionally
-    /// ending in `...`. Returns `(params, varargs)`.
-    fn parse_params(&mut self) -> Result<(Vec<Param>, bool)> {
+    /// A parameter list: `()`, `(void)`, comma-separated parameter
+    /// declarations (names are optional, including in definitions), an
+    /// old-style identifier list, optionally ending in `...`. Returns
+    /// `(params, varargs, kr_names)`; `params` is empty for a K&R list.
+    fn parse_params(&mut self) -> Result<(Vec<Param>, bool, Vec<(String, Span)>)> {
         // A prototype scope (6.2.1p4): parameter names are ordinary
         // identifiers visible to later parameters (shadowing any outer
         // typedef of the same name), and the scope ends with this parameter
@@ -1348,33 +1423,38 @@ impl Parser {
         // `()` — no parameters; whether it is a prototype is sema's call.
         if self.eat(TokenKind::Punct(Punct::RParen)) {
             self.pop_scope();
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), false, Vec::new()));
         }
         // An identifier list (C17 6.7.6.3p3): bare identifiers that name no
         // type — a typedef name instead starts an abstract parameter
-        // declaration of that type. An old-style definition's head (gcc
-        // accepts it in every mode), never valid in a declaration.
+        // declaration of that type. Only an old-style definition head may
+        // carry one; sema rejects it everywhere else (and in C23).
         if matches!(&self.peek()?.kind, TokenKind::Ident { value } if !self.is_typedef_name(value))
             && matches!(
                 self.peek2().map(|t| &t.kind),
                 Some(TokenKind::Punct(Punct::Comma | Punct::RParen))
             )
         {
-            let lo = self.cursor;
-            while !self.eat(TokenKind::Punct(Punct::RParen)) {
+            let mut names = Vec::new();
+            loop {
+                let tok = self.peek()?.clone();
+                let TokenKind::Ident { value } = &tok.kind else {
+                    return Err(self.error("expected an identifier"));
+                };
+                let value = value.clone();
+                self.bind_name(&value, false);
+                names.push((value, tok.span.clone()));
                 self.consume(1);
-                self.peek()?;
-            }
-            let definition = self.at(TokenKind::Punct(Punct::LBrace))
-                || self.peek().is_ok_and(|t| self.is_type_start(&t.kind));
-            return Err(self.spanned(lo).into_error(anyhow!(
-                "{}",
-                if definition {
-                    "old-style (K&R) function definitions are not yet supported (TBD)"
-                } else {
-                    "parameter names without types in a function declaration"
+                if !self.eat(TokenKind::Punct(Punct::Comma)) {
+                    break;
                 }
-            )));
+                if !matches!(&self.peek()?.kind, TokenKind::Ident { .. }) {
+                    return Err(self.error("expected an identifier"));
+                }
+            }
+            self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+            self.pop_scope();
+            return Ok((Vec::new(), false, names));
         }
         // `(void)` — an explicit empty parameter list.
         if self.at(TokenKind::Kw(Kw::void))
@@ -1385,7 +1465,7 @@ impl Parser {
         {
             self.consume(2); // `void` `)`
             self.pop_scope();
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), false, Vec::new()));
         }
 
         let mut params = Vec::new();
@@ -1430,7 +1510,7 @@ impl Parser {
         }
         self.consume_expect(TokenKind::Punct(Punct::RParen))?;
         self.pop_scope();
-        Ok((params, varargs))
+        Ok((params, varargs, Vec::new()))
     }
 
     // ----- statements (FE-16 / FE-17) --------------------------------------

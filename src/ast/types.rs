@@ -1010,11 +1010,14 @@ pub enum Derived {
     Ptr(Quals, Vec<Attr>),
     Array(ArrayDim),
     // a function declarator's parameter list `(params)`; `empty_parens` marks
-    // `()`, which sema reads per language mode (no prototype before C23)
+    // `()`, which sema reads per language mode (no prototype before C23).
+    // `kr_names` is nonempty for an old-style identifier list `(a, b)`:
+    // names with spans, types arriving in a definition's declaration list
     Func {
         params: Vec<Param>,
         varargs: bool,
         empty_parens: bool,
+        kr_names: Vec<(String, Span)>,
         attrs: Vec<Attr>,
         span: Span,
     },
@@ -1038,6 +1041,11 @@ pub struct FuncHeader {
     pub params: Vec<Param>,
     pub varargs: bool,
     pub empty_parens: bool,
+    // Old-style (K&R) definitions only: the identifier list's names and the
+    // parameter declarations that followed it, in declaration order; sema
+    // merges the two (and rejects the form outside definitions / in C23)
+    pub kr_names: Vec<(String, Span)>,
+    pub kr_decls: Vec<Param>,
     pub storage: Option<StorageClass>,
     pub attrs: Vec<Attr>,
     pub func_attrs: Vec<Attr>,
