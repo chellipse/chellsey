@@ -1,14 +1,28 @@
 //! CFG and SSA analysis over the BB-form IR, shared by the verifier, the
 //! optimization passes and the register allocator: one implementation of
 //! each fact, so a consumer never re-derives dominance or control flow.
+//!
+//! Blocks are named by index (`BlockId.0`, which the verifier keeps equal
+//! to the position in `Function::blocks`). Every walk is iterative: a
+//! 100k-block chain must not overflow the stack. Results iterate in block
+//! or instruction order, never hash order (XC-3).
+//!
+//! The services past the dominator tree have no non-test consumer until
+//! mem2reg (B3) and the register allocator (F1a/R*) land; each carries a
+//! narrow `allow(dead_code)` until then.
+
+use super::types::*;
 
 // An immediate-dominator tree, flattened to Euler-tour intervals so
 // `a dominates b` (a is an ancestor of b, itself included) is one range
 // check. Dominator *sets* would cost O(blocks^2) bits and words of work;
-// a switch with 100k cases has ~200k blocks.
+// a switch with 100k cases has ~200k blocks. `children` and `preorder`
+// give the tree itself, for walks such as SSA renaming.
 pub(crate) struct DomTree {
     tin: Vec<u32>,
     tout: Vec<u32>,
+    children: Vec<Vec<usize>>,
+    preorder: Vec<usize>,
 }
 
 impl DomTree {
@@ -30,6 +44,7 @@ pub(crate) fn dom_tree(idom: &[Option<usize>], root: usize, include: &[bool]) ->
     let mut tin = vec![0u32; idom.len()];
     let mut tout = vec![0u32; idom.len()];
     let mut counter = 0u32;
+    let mut preorder = Vec::new();
     let mut stack: Vec<(usize, bool)> = vec![(root, false)];
     while let Some((node, expanded)) = stack.pop() {
         if expanded {
@@ -38,12 +53,13 @@ pub(crate) fn dom_tree(idom: &[Option<usize>], root: usize, include: &[bool]) ->
         }
         tin[node] = counter;
         counter += 1;
+        preorder.push(node);
         stack.push((node, true));
         for &child in children[node].iter().rev() {
             stack.push((child, false));
         }
     }
-    DomTree { tin, tout }
+    DomTree { tin, tout, children, preorder }
 }
 
 // Immediate dominators by the Lengauer-Tarjan semidominator algorithm:
@@ -150,4 +166,648 @@ pub(crate) fn immediate_dominators(
         idom[vertex[num]] = Some(vertex[idom_num[num]]);
     }
     idom
+}
+
+// ----- control flow -------------------------------------------------------
+
+/// A function's control-flow graph, read off `Terminator::edges`. `succs`
+/// has one entry per edge in edge order (a `condbr` whose arms meet lists
+/// its target twice) and `preds` the matching entry per edge, sources
+/// unreachable from `bb0` included. `rpo` is the reverse postorder of the
+/// blocks reachable from `bb0`, which it starts with.
+#[allow(dead_code)] // consumers: mem2reg (B3), the allocator (F1a)
+pub(crate) struct Cfg {
+    pub succs: Vec<Vec<usize>>,
+    pub preds: Vec<Vec<usize>>,
+    pub rpo: Vec<usize>,
+    // each block's position in `rpo`; `u32::MAX` when unreachable
+    rpo_num: Vec<u32>,
+}
+
+#[allow(dead_code)] // consumers: mem2reg (B3), the allocator (F1a)
+impl Cfg {
+    pub(crate) fn new(func: &Function) -> Self {
+        let n = func.blocks.len();
+        let succs: Vec<Vec<usize>> = func
+            .blocks
+            .iter()
+            .map(|b| b.term.edges().map(|e| e.block.0 as usize).collect())
+            .collect();
+        let mut preds = vec![Vec::new(); n];
+        for (b, targets) in succs.iter().enumerate() {
+            for &t in targets {
+                preds[t].push(b);
+            }
+        }
+        // depth-first postorder from the entry, on an explicit stack
+        let mut post = Vec::with_capacity(n);
+        let mut seen = vec![false; n];
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        if n > 0 {
+            seen[0] = true;
+            stack.push((0, 0));
+        }
+        while let Some(top) = stack.last_mut() {
+            let (b, next) = *top;
+            if let Some(&s) = succs[b].get(next) {
+                top.1 += 1;
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                post.push(b);
+                stack.pop();
+            }
+        }
+        post.reverse();
+        let mut rpo_num = vec![u32::MAX; n];
+        for (i, &b) in post.iter().enumerate() {
+            rpo_num[b] = i as u32;
+        }
+        Cfg { succs, preds, rpo: post, rpo_num }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.succs.len()
+    }
+
+    pub(crate) fn reachable(&self, b: usize) -> bool {
+        self.rpo_num[b] != u32::MAX
+    }
+
+    /// `b`'s position in `rpo`, if it is reachable.
+    pub(crate) fn rpo_num(&self, b: usize) -> Option<usize> {
+        self.reachable(b).then_some(self.rpo_num[b] as usize)
+    }
+}
+
+/// The dominator tree of a `Cfg`'s reachable blocks (Lengauer-Tarjan).
+/// Unreachable blocks have no immediate dominator, dominate nothing and are
+/// dominated by nothing.
+#[allow(dead_code)] // consumers: mem2reg (B3), the allocator (F1a)
+pub(crate) struct Dominators {
+    idom: Vec<Option<usize>>,
+    tree: DomTree,
+    reachable: Vec<bool>,
+}
+
+#[allow(dead_code)] // consumers: mem2reg (B3), the allocator (F1a)
+impl Dominators {
+    pub(crate) fn new(cfg: &Cfg) -> Self {
+        let n = cfg.len();
+        let reachable: Vec<bool> = (0..n).map(|b| cfg.reachable(b)).collect();
+        if n == 0 {
+            let tree = DomTree { tin: vec![], tout: vec![], children: vec![], preorder: vec![] };
+            return Dominators { idom: vec![], tree, reachable };
+        }
+        let mut idom = immediate_dominators(0, &cfg.succs, &cfg.preds, &reachable);
+        let tree = dom_tree(&idom, 0, &reachable);
+        idom[0] = None;
+        Dominators { idom, tree, reachable }
+    }
+
+    /// `b`'s immediate dominator; `None` for the entry and unreachable blocks.
+    pub(crate) fn idom(&self, b: usize) -> Option<usize> {
+        self.idom[b]
+    }
+
+    /// Whether `a` dominates `b` (reflexively).
+    pub(crate) fn dominates(&self, a: usize, b: usize) -> bool {
+        self.reachable[a] && self.reachable[b] && self.tree.dominates(a, b)
+    }
+
+    /// The blocks `b` immediately dominates, in block order.
+    pub(crate) fn children(&self, b: usize) -> &[usize] {
+        &self.tree.children[b]
+    }
+
+    /// The reachable blocks in a preorder of the dominator tree: every block
+    /// after its dominators.
+    pub(crate) fn preorder(&self) -> &[usize] {
+        &self.tree.preorder
+    }
+
+    /// Each block's dominance frontier, sorted: the blocks `y` where `x`
+    /// dominates a predecessor of `y` but does not strictly dominate `y`
+    /// (Cooper, Harvey and Kennedy's walk up from each join's predecessors).
+    /// The total size can be quadratic in the block count on ladder-shaped
+    /// CFGs, though it stays linear on structured code.
+    pub(crate) fn frontiers(&self, cfg: &Cfg) -> Vec<Vec<usize>> {
+        let mut df: Vec<Vec<usize>> = vec![Vec::new(); cfg.len()];
+        for b in 0..cfg.len() {
+            let preds = cfg.preds[b].iter().filter(|&&p| self.reachable[p]);
+            // the entry is also entered from outside the function, so one
+            // incoming edge already makes it a join
+            let outside = usize::from(b == 0);
+            if !self.reachable[b] || preds.clone().count() + outside < 2 {
+                continue;
+            }
+            for &p in preds {
+                let mut runner = Some(p);
+                while runner.is_some() && runner != self.idom[b] {
+                    let r = runner.expect("checked above");
+                    if df[r].last() != Some(&b) {
+                        df[r].push(b);
+                    }
+                    runner = self.idom[r];
+                }
+            }
+        }
+        df
+    }
+}
+
+/// The iterated dominance frontier of `blocks` under `df` (from
+/// `Dominators::frontiers`), sorted: where SSA construction places a join
+/// for a value defined in those blocks.
+#[allow(dead_code)] // consumer: mem2reg (B3)
+pub(crate) fn iterated_frontier(
+    df: &[Vec<usize>],
+    blocks: impl IntoIterator<Item = usize>,
+) -> Vec<usize> {
+    let mut queued = vec![false; df.len()];
+    let mut in_idf = vec![false; df.len()];
+    let mut work: Vec<usize> = Vec::new();
+    for b in blocks {
+        if !queued[b] {
+            queued[b] = true;
+            work.push(b);
+        }
+    }
+    let mut idf = Vec::new();
+    while let Some(b) = work.pop() {
+        for &y in &df[b] {
+            if !in_idf[y] {
+                in_idf[y] = true;
+                idf.push(y);
+                if !queued[y] {
+                    queued[y] = true;
+                    work.push(y);
+                }
+            }
+        }
+    }
+    idf.sort_unstable();
+    idf
+}
+
+/// Each block's loop nesting depth: how many natural loops contain it.
+/// A natural loop is a header `h` with the back edges `p -> h` where `h`
+/// dominates `p`, and holds every block that reaches such a `p` without
+/// passing `h`. An irreducible cycle has no dominating header, so it has no
+/// back edge and adds no depth: its blocks count only the natural loops
+/// around them (0 for a lone irreducible cycle). Unreachable blocks are 0.
+#[allow(dead_code)] // consumer: the allocator's spill weights (F1a/R*)
+pub(crate) fn loop_depth(cfg: &Cfg, doms: &Dominators) -> Vec<u32> {
+    let n = cfg.len();
+    let mut depth = vec![0u32; n];
+    // the last header whose loop already counted each block
+    let mut seen_by = vec![usize::MAX; n];
+    for h in 0..n {
+        let mut stack: Vec<usize> = cfg.preds[h]
+            .iter()
+            .copied()
+            .filter(|&p| doms.dominates(h, p))
+            .collect();
+        if stack.is_empty() {
+            continue;
+        }
+        seen_by[h] = h;
+        depth[h] += 1;
+        while let Some(b) = stack.pop() {
+            if seen_by[b] == h {
+                continue;
+            }
+            seen_by[b] = h;
+            depth[b] += 1;
+            stack.extend(
+                cfg.preds[b]
+                    .iter()
+                    .copied()
+                    .filter(|&p| cfg.reachable(p) && seen_by[p] != h),
+            );
+        }
+    }
+    depth
+}
+
+/// A builder for hand-written test functions, for this module's tests and
+/// later pass tests: `Builder::new` starts `@f` with its parameter slots and
+/// an empty `bb0`; `block` appends a block, `at` selects the block that
+/// instructions and terminators go to, and `finish` wraps the function in a
+/// one-function `Program` whose `Display` is the `--dump=ir` text.
+#[cfg(test)]
+pub(crate) mod build {
+    use crate::diagnostic::Span;
+    use crate::ir::*;
+    use crate::types::Id;
+
+    pub(crate) fn r(n: u32) -> Value {
+        Value::Reg(RegId(n))
+    }
+
+    pub(crate) struct Builder {
+        sig: Signature,
+        func: Function,
+        cur: usize,
+    }
+
+    // helpers for later pass tests too, so not every one is used here
+    #[allow(dead_code)]
+    impl Builder {
+        pub(crate) fn new(params: &[AbiParam], ret: Option<AbiParam>) -> Self {
+            let sig = Signature { params: params.to_vec(), ret, variadic: false };
+            let slots = params.iter().map(|p| Slot::from(p.ty())).collect();
+            let func = Function {
+                id: FuncId::from_index(0),
+                slots,
+                blocks: Vec::new(),
+                span: Span { start: 0, end: 0, src: 0 },
+            };
+            let mut b = Builder { sig, func, cur: 0 };
+            b.block();
+            b
+        }
+
+        pub(crate) fn slot(&mut self, ty: Type) -> SlotId {
+            self.func.slots.push(Slot::from(ty));
+            SlotId(self.func.slots.len() as u32 - 1)
+        }
+
+        // a new block, `ret void` until given a terminator
+        pub(crate) fn block(&mut self) -> BlockId {
+            let id = BlockId(self.func.blocks.len() as u32);
+            self.func
+                .blocks
+                .push(Block { id, insts: Vec::new(), term: Terminator::Ret(None) });
+            id
+        }
+
+        pub(crate) fn at(&mut self, b: BlockId) -> &mut Self {
+            self.cur = b.0 as usize;
+            self
+        }
+
+        pub(crate) fn inst(&mut self, kind: InstKind) -> &mut Self {
+            let span = self.func.span.clone();
+            self.func.blocks[self.cur].insts.push(Inst { kind, span });
+            self
+        }
+
+        pub(crate) fn add(&mut self, dst: u32, lhs: Value, rhs: Value) -> &mut Self {
+            let (op, ty, flags) = (IBinOp::Add, Type::I64, UbFlags::default());
+            self.inst(InstKind::IBin { dst: RegId(dst), op, lhs, rhs, ty, flags })
+        }
+
+        pub(crate) fn load(&mut self, dst: u32, slot: SlotId) -> &mut Self {
+            let ty = self.func.slots[slot.0 as usize].ty;
+            self.inst(InstKind::Load { dst: RegId(dst), slot, ty, signed: true })
+        }
+
+        pub(crate) fn store(&mut self, slot: SlotId, val: Value) -> &mut Self {
+            let ty = self.func.slots[slot.0 as usize].ty;
+            self.inst(InstKind::Store { slot, val, ty })
+        }
+
+        pub(crate) fn term(&mut self, term: Terminator) -> &mut Self {
+            self.func.blocks[self.cur].term = term;
+            self
+        }
+
+        pub(crate) fn br(&mut self, to: BlockId) -> &mut Self {
+            self.term(Terminator::br(to))
+        }
+
+        pub(crate) fn cond_br(
+            &mut self,
+            cond: Value,
+            then_bb: BlockId,
+            else_bb: BlockId,
+        ) -> &mut Self {
+            self.term(Terminator::cond_br(cond, then_bb, else_bb))
+        }
+
+        pub(crate) fn ret(&mut self, v: Option<Value>) -> &mut Self {
+            self.term(Terminator::Ret(v))
+        }
+
+        pub(crate) fn finish(self) -> Program {
+            let mut decls = IdTable::new();
+            decls.push(FuncDecl {
+                name: "f".into(),
+                sig: self.sig,
+                linkage: Linkage::External,
+                weak: false,
+                returns_twice: false,
+            });
+            Program { decls, globals: IdTable::new(), funcs: vec![self.func] }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build::{Builder, r};
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn b(n: u32) -> BlockId {
+        BlockId(n)
+    }
+
+    // header bb1, latches bb2 (condbr back) and bb3, exit bb4, dead bb5
+    fn loop_program() -> Program {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let blocks: Vec<BlockId> = (1..=5).map(|_| f.block()).collect();
+        let [h, l1, l2, exit, dead] = blocks[..] else {
+            unreachable!()
+        };
+        f.load(0, SlotId(0)).br(h);
+        f.at(h).cond_br(r(0), l1, exit);
+        f.at(l1).cond_br(r(0), l2, h);
+        f.at(l2).br(h);
+        f.at(exit).ret(Some(r(0)));
+        f.at(dead).br(h);
+        f.finish()
+    }
+
+    #[test]
+    fn cfg_dominators_frontiers_and_loop_depth() {
+        let prog = loop_program();
+        let cfg = Cfg::new(&prog.funcs[0]);
+        assert_eq!(
+            cfg.succs,
+            vec![vec![1], vec![2, 4], vec![3, 1], vec![1], vec![], vec![1]]
+        );
+        assert_eq!(cfg.preds[1], vec![0, 2, 3, 5]);
+        assert_eq!(cfg.rpo, vec![0, 1, 4, 2, 3]);
+        assert!(!cfg.reachable(5));
+        assert_eq!(cfg.rpo_num(4), Some(2));
+        let doms = Dominators::new(&cfg);
+        let idoms: Vec<_> = (0..6).map(|x| doms.idom(x)).collect();
+        assert_eq!(idoms, vec![None, Some(0), Some(1), Some(2), Some(1), None]);
+        assert!(doms.dominates(1, 3) && !doms.dominates(2, 4) && !doms.dominates(5, 5));
+        assert_eq!(doms.children(1), &[2, 4]);
+        assert_eq!(doms.preorder(), &[0, 1, 2, 3, 4]);
+        let df = doms.frontiers(&cfg);
+        assert_eq!(df, vec![vec![], vec![1], vec![1], vec![1], vec![], vec![]]);
+        assert_eq!(iterated_frontier(&df, [3]), vec![1]);
+        assert_eq!(loop_depth(&cfg, &doms), vec![0, 1, 1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn irreducible_cycle_has_no_loop_depth() {
+        // bb1 and bb2 form a cycle entered at both: neither dominates the other
+        let mut f = Builder::new(&[], None);
+        let (one, two, three) = (f.block(), f.block(), f.block());
+        f.cond_br(Value::Const(1), one, two);
+        f.at(one).br(two);
+        f.at(two).cond_br(Value::Const(1), one, three);
+        let prog = f.finish();
+        let cfg = Cfg::new(&prog.funcs[0]);
+        let doms = Dominators::new(&cfg);
+        assert_eq!(doms.idom(1), Some(0));
+        assert_eq!(doms.idom(2), Some(0));
+        assert_eq!(loop_depth(&cfg, &doms), vec![0, 0, 0, 0]);
+    }
+
+    fn chain(n: usize) -> Function {
+        let blocks = (0..n)
+            .map(|i| {
+                let term = if i + 1 < n {
+                    Terminator::br(b(i as u32 + 1))
+                } else {
+                    Terminator::Ret(None)
+                };
+                Block { id: b(i as u32), insts: Vec::new(), term }
+            })
+            .collect();
+        let span = crate::diagnostic::Span { start: 0, end: 0, src: 0 };
+        Function {
+            id: crate::types::Id::from_index(0),
+            slots: vec![],
+            blocks,
+            span,
+        }
+    }
+
+    #[test]
+    fn deep_chain_needs_no_recursion() {
+        let func = chain(200_000);
+        let cfg = Cfg::new(&func);
+        assert_eq!(cfg.rpo.len(), 200_000);
+        assert!(cfg.rpo.iter().enumerate().all(|(i, &x)| i == x));
+        let doms = Dominators::new(&cfg);
+        assert_eq!(doms.idom(199_999), Some(199_998));
+        assert!(doms.dominates(0, 199_999));
+        assert!(doms.frontiers(&cfg).iter().all(Vec::is_empty));
+        assert!(loop_depth(&cfg, &doms).iter().all(|&d| d == 0));
+    }
+
+    // The ladder a_0..a_n / b_0..b_n (a_i -> a_{i+1}, a_i -> b_i, b_i -> b_{i+1})
+    // is the classic quadratic case for dominance frontiers: every b_k has
+    // idom a_0, so DF(a_i) = {b_i..b_n}. It bounds the cost of materializing
+    // frontiers, now that a big switch is one block rather than a chain.
+    #[test]
+    fn dominance_frontiers_on_a_ladder_stay_fast() {
+        let n = 2000usize;
+        let (a, bb) = (|i: usize| b(i as u32), |i: usize| b((n + 1 + i) as u32));
+        let mut blocks = Vec::new();
+        for i in 0..=n {
+            let term = if i < n {
+                Terminator::cond_br(Value::Const(1), a(i + 1), bb(i))
+            } else {
+                Terminator::br(bb(n))
+            };
+            blocks.push(Block { id: a(i), insts: Vec::new(), term });
+        }
+        for i in 0..=n {
+            let term = if i < n {
+                Terminator::br(bb(i + 1))
+            } else {
+                Terminator::Ret(None)
+            };
+            blocks.push(Block { id: bb(i), insts: Vec::new(), term });
+        }
+        let mut func = chain(0);
+        func.blocks = blocks;
+        let start = Instant::now();
+        let cfg = Cfg::new(&func);
+        let doms = Dominators::new(&cfg);
+        let df = doms.frontiers(&cfg);
+        let idf = iterated_frontier(&df, [a(1).0 as usize]);
+        let elapsed = start.elapsed();
+        eprintln!("ladder of {n} rungs: frontiers in {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(30), "took {elapsed:?}");
+        assert_eq!(df[a(1).0 as usize].len(), n);
+        assert_eq!(df.iter().map(Vec::len).sum::<usize>(), n * (n + 1) / 2 + n);
+        assert_eq!(idf, (1..=n).map(|i| bb(i).0 as usize).collect::<Vec<_>>());
+    }
+
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    fn random_function(rng: &mut XorShift, n: usize) -> Function {
+        let mut func = chain(0);
+        for i in 0..n {
+            let term = match rng.below(5) {
+                0 => Terminator::Ret(None),
+                1 | 2 => Terminator::br(b(rng.below(n) as u32)),
+                _ => Terminator::cond_br(
+                    Value::Const(1),
+                    b(rng.below(n) as u32),
+                    b(rng.below(n) as u32),
+                ),
+            };
+            func.blocks
+                .push(Block { id: b(i as u32), insts: Vec::new(), term });
+        }
+        func
+    }
+
+    // Dominator sets by the textbook iterative dataflow, as bitmasks.
+    fn naive_dominators(cfg: &Cfg) -> Vec<u64> {
+        let n = cfg.len();
+        let mut dom: Vec<u64> = (0..n).map(|x| if x == 0 { 1 } else { u64::MAX }).collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for x in (1..n).filter(|&x| cfg.reachable(x)) {
+                let meet = cfg.preds[x]
+                    .iter()
+                    .filter(|&&p| cfg.reachable(p))
+                    .fold(u64::MAX, |m, &p| m & dom[p]);
+                let new = meet | 1 << x;
+                if new != dom[x] {
+                    dom[x] = new;
+                    changed = true;
+                }
+            }
+        }
+        dom
+    }
+
+    // Lengauer-Tarjan and everything built on it against brute force, on
+    // random CFGs: irreducible cycles, self-loops, duplicate edges, edges
+    // back into the entry and unreachable components all occur.
+    #[test]
+    fn analyses_match_brute_force_on_random_cfgs() {
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let (mut irreducible, mut with_dead) = (0, 0);
+        for _ in 0..10_000 {
+            let n = 1 + rng.below(30);
+            let func = random_function(&mut rng, n);
+            let cfg = Cfg::new(&func);
+            let doms = Dominators::new(&cfg);
+            let dom = naive_dominators(&cfg);
+            let reach: Vec<usize> = (0..n).filter(|&x| cfg.reachable(x)).collect();
+            with_dead += usize::from(reach.len() < n);
+            // a retreating edge (against reverse postorder) into a block that
+            // does not dominate its source closes an irreducible cycle
+            irreducible += usize::from(reach.iter().any(|&u| {
+                cfg.succs[u]
+                    .iter()
+                    .any(|&v| cfg.rpo_num(v) <= cfg.rpo_num(u) && !doms.dominates(v, u))
+            }));
+            let mut sorted_rpo = cfg.rpo.clone();
+            sorted_rpo.sort_unstable();
+            assert_eq!(sorted_rpo, reach);
+            assert_eq!(cfg.rpo[0], 0);
+            assert_eq!(doms.preorder().len(), reach.len());
+            for &y in &reach {
+                for &x in &reach {
+                    let naive = dom[y] >> x & 1 == 1;
+                    assert_eq!(doms.dominates(x, y), naive, "{x} dom {y}");
+                    if naive {
+                        assert!(cfg.rpo_num(x) <= cfg.rpo_num(y));
+                    }
+                }
+                // the immediate dominator is the strict dominator with the most dominators
+                let idom = reach
+                    .iter()
+                    .copied()
+                    .filter(|&x| x != y && dom[y] >> x & 1 == 1)
+                    .max_by_key(|&x| dom[x].count_ones());
+                assert_eq!(doms.idom(y), idom, "idom of {y}");
+            }
+            let df = doms.frontiers(&cfg);
+            for &x in &reach {
+                let strict = |y: usize| x != y && doms.dominates(x, y);
+                let want: Vec<usize> = reach
+                    .iter()
+                    .copied()
+                    .filter(|&y| cfg.preds[y].iter().any(|&p| doms.dominates(x, p)) && !strict(y))
+                    .collect();
+                assert_eq!(df[x], want, "DF({x})");
+            }
+            // the iterated frontier is the closure of DF over the set
+            let defs: Vec<usize> = reach
+                .iter()
+                .copied()
+                .filter(|_| rng.below(3) == 0)
+                .collect();
+            let mut closure: Vec<usize> = Vec::new();
+            loop {
+                let mut next: Vec<usize> = defs
+                    .iter()
+                    .chain(&closure)
+                    .flat_map(|&d| df[d].clone())
+                    .collect();
+                next.sort_unstable();
+                next.dedup();
+                if next == closure {
+                    break;
+                }
+                closure = next;
+            }
+            assert_eq!(iterated_frontier(&df, defs.iter().copied()), closure);
+            // loop depth: count the headers h whose natural loop holds x,
+            // found by forward search from x to a latch avoiding h
+            let depth = loop_depth(&cfg, &doms);
+            for &x in &reach {
+                let count = reach
+                    .iter()
+                    .filter(|&&h| {
+                        let latches: Vec<usize> = cfg.preds[h]
+                            .iter()
+                            .copied()
+                            .filter(|&p| doms.dominates(h, p))
+                            .collect();
+                        if latches.is_empty() {
+                            return false;
+                        }
+                        if x == h {
+                            return true;
+                        }
+                        let mut seen = vec![false; n];
+                        let mut stack = vec![x];
+                        while let Some(v) = stack.pop() {
+                            if v == h || std::mem::replace(&mut seen[v], true) {
+                                continue;
+                            }
+                            if latches.contains(&v) {
+                                return true;
+                            }
+                            stack.extend(&cfg.succs[v]);
+                        }
+                        false
+                    })
+                    .count();
+                assert_eq!(depth[x], count as u32, "depth of {x}");
+            }
+        }
+        assert!(
+            irreducible > 500 && with_dead > 500,
+            "{irreducible} {with_dead}"
+        );
+    }
 }
