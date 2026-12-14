@@ -1644,10 +1644,45 @@ impl<'t, 'p> Eval<'t, 'p> {
                 .err("expected attribute token in `__has_c_attribute`")
                 .into());
         }
-        // N3220 6.10.2p10: return 0 unless the implementation supports the
-        // attribute. `ast` does not parse `[[...]]` attributes yet, so
-        // claiming support (202311L) would break `#if __has_c_attribute(...)`.
-        Ok(PPInt::Signed(0))
+        // N3220 6.10.2p10: the C23 standard attributes this compiler
+        // accepts report 202311L (gcc's value, in every mode); a known
+        // `gnu::` attribute reports 1; anything else reports 0.
+        let texts: Vec<&str> = inner.iter().map(|t| t.text.as_str()).collect();
+        fn normalize<'a>(name: &'a str) -> &'a str {
+            match name.strip_prefix("__").and_then(|n| n.strip_suffix("__")) {
+                Some(inner) if !inner.is_empty() => inner,
+                _ => name,
+            }
+        }
+        let known_gnu = |name: &str| {
+            matches!(
+                name,
+                "always_inline"
+                    | "artificial"
+                    | "cold"
+                    | "const"
+                    | "deprecated"
+                    | "fallthrough"
+                    | "flatten"
+                    | "format"
+                    | "hot"
+                    | "malloc"
+                    | "noinline"
+                    | "nonnull"
+                    | "noreturn"
+                    | "pure"
+                    | "unused"
+                    | "used"
+                    | "visibility"
+                    | "warn_unused_result"
+            )
+        };
+        let value = match texts.as_slice() {
+            [name] if crate::ast::is_standard_attr(normalize(name)) => 202311,
+            ["gnu", _, name] if known_gnu(normalize(name)) => 1,
+            _ => 0,
+        };
+        Ok(PPInt::Signed(value))
     }
 
     /// Fold an expression whose operators all bind at least as tightly as
@@ -2445,16 +2480,18 @@ emb2
 emb0
 #endif
 #define ATTR nodiscard
-#if __has_c_attribute(nodiscard) == 0 \
-    && __has_c_attribute(__nodiscard__) == 0 \
-    && __has_c_attribute(ATTR) == 0 \
-    && __has_c_attribute(deprecated) == 0 \
-    && __has_c_attribute(fallthrough) == 0 \
-    && __has_c_attribute(maybe_unused) == 0 \
-    && __has_c_attribute(noreturn) == 0 \
-    && __has_c_attribute(unsequenced) == 0 \
-    && __has_c_attribute(reproducible) == 0 \
-    && __has_c_attribute(gnu::unused) == 0
+#if __has_c_attribute(nodiscard) == 202311L \
+    && __has_c_attribute(__nodiscard__) == 202311L \
+    && __has_c_attribute(ATTR) == 202311L \
+    && __has_c_attribute(deprecated) == 202311L \
+    && __has_c_attribute(fallthrough) == 202311L \
+    && __has_c_attribute(maybe_unused) == 202311L \
+    && __has_c_attribute(noreturn) == 202311L \
+    && __has_c_attribute(unsequenced) == 202311L \
+    && __has_c_attribute(reproducible) == 202311L \
+    && __has_c_attribute(gnu::unused) == 1 \
+    && __has_c_attribute(gnu::frobnicate) == 0 \
+    && __has_c_attribute(frobnicate) == 0
 attr0
 #endif
 "
