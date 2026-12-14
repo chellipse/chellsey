@@ -38,6 +38,100 @@ impl Scratch {
     }
 }
 
+#[test]
+fn dumps_volatile_automatic_objects() {
+    let scratch = Scratch::new("volatile-slots");
+    scratch.write(
+        "slots.c",
+        r#"
+typedef volatile int V;
+typedef int Grid[2][2];
+struct S { int x; };
+
+int f(volatile int p, volatile int *q, int *volatile r, int a[volatile 1]) {
+    volatile int b = 1;
+    int volatile c = 2;
+    V d = 3;
+    volatile Grid grid = {{4}};
+    volatile struct S record = {5};
+    static volatile int global = 6;
+    return p + *q + *r + a[0] + b + c + d + grid[0][0] + record.x + global;
+}
+"#,
+    );
+    let out = chellsey(
+        &scratch.0,
+        &["-std=gnu23", "--dump=hir,ir", "-c", "slots.c"],
+    );
+    let dump = String::from_utf8(out.stdout).unwrap();
+    let (hir, ir) = dump.split_once("\nIR:\n").unwrap();
+
+    assert!(
+        hir.contains("fn @f($0: volatile signed i32, $1: ptr, $2: volatile ptr, $3: volatile ptr)")
+    );
+    for stage in [hir, ir] {
+        for slot in 4..=6 {
+            assert!(stage.contains(&format!("${slot}: volatile i32")), "{stage}");
+        }
+        for slot in 7..=8 {
+            assert!(stage.contains(&format!("${slot}: volatile agg")), "{stage}");
+        }
+        assert!(!stage.contains("$9:"), "{stage}");
+    }
+    for expected in [
+        "$0: volatile i32",
+        "$1: ptr",
+        "$2: volatile ptr",
+        "$3: volatile ptr",
+    ] {
+        assert!(ir.contains(expected), "{ir}");
+    }
+}
+
+#[test]
+fn dumps_returns_twice_for_attributes_and_resolved_symbols() {
+    let scratch = Scratch::new("returns-twice");
+    scratch.write(
+        "effects.c",
+        r#"
+int explicit(void);
+int explicit(void) __attribute__((__returns_twice__));
+int alias(void) __asm__("___qsetjmp");
+int setjmp(void) __asm__("ordinary");
+int __sigsetjmp(void);
+int savectx(void);
+int vfork(void);
+int getcontext(void);
+static int __attribute__((returns_twice)) definition(void) { return 1; }
+int f(void) { return explicit() + alias() + setjmp() + definition(); }
+"#,
+    );
+    let out = chellsey(
+        &scratch.0,
+        &["-std=gnu23", "--dump=hir,ir", "-c", "effects.c"],
+    );
+    let dump = String::from_utf8(out.stdout).unwrap();
+    let (hir, ir) = dump.split_once("\nIR:\n").unwrap();
+    for stage in [hir, ir] {
+        for name in [
+            "explicit",
+            "___qsetjmp",
+            "__sigsetjmp",
+            "savectx",
+            "vfork",
+            "getcontext",
+        ] {
+            assert!(
+                stage.contains(&format!("returns_twice decl @{name}(")),
+                "{stage}"
+            );
+        }
+        assert!(stage.contains("returns_twice fn @definition("), "{stage}");
+        assert!(stage.contains("decl @ordinary("), "{stage}");
+        assert!(!stage.contains("returns_twice decl @ordinary("), "{stage}");
+    }
+}
+
 // Run the compiler in `dir`, asserting success.
 fn chellsey(dir: &Path, args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_chellsey"))

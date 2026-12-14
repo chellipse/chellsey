@@ -1283,10 +1283,9 @@ impl Sema {
     // everything else (standard attributes in a merely warned-about
     // position, unknown attributes, `gnu::`/`clang::` scoped ones) is
     // accepted and ignored — no attribute here has a codegen effect.
-    // Whether any attribute is GNU `weak` (STB_WEAK binding).
-    fn has_weak(&self, attrs: &[ast::Attr]) -> bool {
+    fn has_gnu_attr(attrs: &[ast::Attr], name: &str) -> bool {
         attrs.iter().any(|attr| {
-            attr.name == "weak"
+            attr.name == name
                 && (attr.style == ast::AttrStyle::Gnu
                     || matches!(attr.prefix.as_deref(), Some("gnu" | "__gnu__")))
         })
@@ -1458,7 +1457,8 @@ impl Sema {
         let is_static = header.storage.class == Some(StorageClass::Static);
         // GNU `weak` sticks to the entity from any declaration (gcc marks
         // even a later plain definition weak); it needs external linkage.
-        let weak = self.has_weak(&header.attrs) || self.has_weak(&header.func_attrs);
+        let weak = Self::has_gnu_attr(&header.attrs, "weak")
+            || Self::has_gnu_attr(&header.func_attrs, "weak");
         if weak && is_static {
             return Err(span
                 .clone()
@@ -1535,6 +1535,9 @@ impl Sema {
                 (func_id, visible_ty)
             }
         };
+        self.info.func_mut(func_id).returns_twice |= is_returns_twice_symbol(&entity_key)
+            || Self::has_gnu_attr(&header.attrs, "returns_twice")
+            || Self::has_gnu_attr(&header.func_attrs, "returns_twice");
         self.scopes.bind_func(name, func_id, visible_ty.clone());
         Ok((func_id, visible_ty, proto_params, proto_enums))
     }
@@ -1586,12 +1589,10 @@ impl Sema {
                     } else {
                         ValExpr::convert(arrival, declared_ty, kr.span.clone())
                     };
-                    kr_entry.push(LocalDecl::scalar(
-                        declared_obj,
-                        declared_ty,
-                        Some(init),
-                        kr.span.clone(),
-                    ));
+                    kr_entry.push(
+                        LocalDecl::scalar(declared_obj, declared_ty, Some(init), kr.span.clone())
+                            .with_volatile(is_volatile_object(&kr.declared)),
+                    );
                 }
             } else {
                 if self.register_decls.contains(&p.decl) {
@@ -1601,7 +1602,10 @@ impl Sema {
                     self.scopes.bind(name.to_owned(), ScopeEntry::Obj(obj));
                 }
             }
-            params.push(checked::Param::new(obj, p.ty));
+            // A scalar K&R ABI arrival is unnamed. Its named object is the entry local.
+            let volatile = p.kr.as_ref().is_none_or(|kr| kr.record)
+                && is_volatile_object(&self.qual_objs[&obj]);
+            params.push(checked::Param::new(obj, p.ty, volatile));
         }
         (params, kr_entry)
     }
@@ -3069,6 +3073,7 @@ impl Sema {
         self.qual_objs.insert(obj, qual_ty.clone());
         self.scopes.bind(name, ScopeEntry::Obj(obj));
 
+        let volatile = is_volatile_object(&qual_ty);
         match obj_ty {
             ObjectTy::Array { layout, .. } => {
                 let stores = match (early_stores, init) {
@@ -3097,7 +3102,9 @@ impl Sema {
                     }
                     (None, None) => None,
                 };
-                Ok(LocalDecl::array(obj, layout, stores, item.span).with_align(align))
+                Ok(LocalDecl::array(obj, layout, stores, item.span)
+                    .with_align(align)
+                    .with_volatile(volatile))
             }
             ObjectTy::Record { layout, .. } => {
                 let stores = match init {
@@ -3112,7 +3119,9 @@ impl Sema {
                     }
                     None => None,
                 };
-                Ok(LocalDecl::record(obj, layout, stores, item.span).with_align(align))
+                Ok(LocalDecl::record(obj, layout, stores, item.span)
+                    .with_align(align)
+                    .with_volatile(volatile))
             }
             ObjectTy::Scalar(scalar) => {
                 let init = match init {
@@ -3127,7 +3136,9 @@ impl Sema {
                     }
                     None => None,
                 };
-                Ok(LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span).with_align(align))
+                Ok(LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span)
+                    .with_align(align)
+                    .with_volatile(volatile))
             }
         }
     }
@@ -3206,6 +3217,7 @@ impl Sema {
                 if register {
                     self.register_objs.insert(obj);
                 }
+                let volatile = is_volatile_object(&qual_ty);
                 self.qual_objs.insert(obj, qual_ty);
                 self.scopes.replace(name, ScopeEntry::Obj(obj));
                 return Ok(LocalDecl::record(
@@ -3214,7 +3226,8 @@ impl Sema {
                     Some(vec![(0, InitValue::Agg(a.expr))]),
                     item.span,
                 )
-                .with_align(align));
+                .with_align(align)
+                .with_volatile(volatile));
             }
         };
         let qual_ty = CType::qualified(quals, v.to_ctype());
@@ -3256,9 +3269,12 @@ impl Sema {
         if register {
             self.register_objs.insert(obj);
         }
+        let volatile = is_volatile_object(&qual_ty);
         self.qual_objs.insert(obj, qual_ty);
         self.scopes.replace(name, ScopeEntry::Obj(obj));
-        Ok(LocalDecl::scalar(obj, scalar_ty, Some(v.val), item.span).with_align(align))
+        Ok(LocalDecl::scalar(obj, scalar_ty, Some(v.val), item.span)
+            .with_align(align)
+            .with_volatile(volatile))
     }
 
     fn in_switch(&self) -> bool {
@@ -3813,7 +3829,7 @@ impl Sema {
         self.check_attrs(&attrs)?;
         check_func_specs(func_specs, "variable", Some(&name), &span)?;
         // `weak` may ride the specifier run or trail the declarator.
-        let spec_weak = self.has_weak(&parsed.attrs);
+        let spec_weak = Self::has_gnu_attr(&parsed.attrs, "weak");
         let ty = self.resolve_type(parsed, &span)?;
         let ty = self.apply_mode_attrs(ty, &attrs)?;
         // GNU C lets `extern void v;` name an object only to take its address
@@ -3823,7 +3839,7 @@ impl Sema {
             ));
         }
         check_static_type(&ty, &name, &span)?;
-        let weak = spec_weak || self.has_weak(&attrs);
+        let weak = spec_weak || Self::has_gnu_attr(&attrs, "weak");
 
         // A block-scope `static` object has no linkage: always a new
         // entity (6.2.2p6). An asm label is its symbol; without one the
@@ -5244,7 +5260,8 @@ impl Sema {
             ObjectTy::Record { layout, .. } => {
                 LocalDecl::record(obj, layout, Some(stores), span.clone())
             }
-        };
+        }
+        .with_volatile(is_volatile_object(&qual_ty));
         Ok(CheckedPlace {
             place: Place::local(obj),
             ty: PlaceTy::from_object(&qual_ty),
@@ -7506,7 +7523,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "packed"
             | "regparm"
             | "retain"
-            | "returns_twice"
             | "section"
             | "stdcall"
             | "sysv_abi"
@@ -7516,6 +7532,13 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "vector_size"
             | "warning"
             | "weakref"
+    )
+}
+
+fn is_returns_twice_symbol(name: &str) -> bool {
+    matches!(
+        name.trim_start_matches('_'),
+        "setjmp" | "sigsetjmp" | "savectx" | "vfork" | "getcontext" | "qsetjmp"
     )
 }
 
@@ -8242,6 +8265,13 @@ fn resolve_ptr_step(pointee: &CType, span: &Span) -> Result<i64> {
             .into_error(anyhow!("arithmetic on pointer to incomplete type")));
     };
     Ok(layout.size as i64)
+}
+
+// Arrays inherit qualification from their elements. A pointer object's
+// qualifiers are independent of its pointee's.
+fn is_volatile_object(ty: &CType) -> bool {
+    ty.quals().contains(Quals::VOLATILE)
+        || matches!(ty.unqual_top(), CType::Array(elem, _) if is_volatile_object(elem))
 }
 
 // Apply a specifier run's qualifiers to the type a typedef name denotes

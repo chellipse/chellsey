@@ -40,6 +40,7 @@ pub fn build(program: &checked::Program) -> Program {
             sig: lower_sig(sig.ty()),
             linkage: sig.binding(),
             weak: sig.weak(),
+            returns_twice: sig.returns_twice,
         });
         debug_assert_eq!(pushed, id);
     }
@@ -167,10 +168,13 @@ fn function(decls: &IdTable<FuncId, FuncDecl>, func: &checked::Function) -> Func
 
     // Parameters occupy the leading locals in declaration order, including unnamed ones.
     for p in func.params() {
-        let local = g.new_local(match p.ty {
-            ParamTy::Scalar(s) => s.machine_ty(),
-            ParamTy::Record(layout) => agg_storage_ty(layout),
-        });
+        let local = g.new_local(
+            match p.ty {
+                ParamTy::Scalar(s) => s.machine_ty(),
+                ParamTy::Record(layout) => agg_storage_ty(layout),
+            },
+            p.volatile,
+        );
         g.bind_local(p.obj(), local);
     }
 
@@ -185,7 +189,7 @@ fn function(decls: &IdTable<FuncId, FuncDecl>, func: &checked::Function) -> Func
     match decl.sig.ret {
         _ if matches!(items.last(), Some(Item::Ret(_))) => {}
         Some(ret) if ret.ty().is_agg() => {
-            let local = g.new_local(ret.ty());
+            let local = g.new_local(ret.ty(), false);
             let addr = g.place_addr(&mut items, &HirPlace::Slot(local), &func.body_span);
             items.push(Item::Ret(Some(addr)));
         }
@@ -242,10 +246,10 @@ impl<'a> FnGen<'a> {
         r
     }
 
-    fn new_local(&mut self, ty: Type) -> LocalId {
+    fn new_local(&mut self, ty: Type, volatile: bool) -> LocalId {
         let id = LocalId(self.locals.len() as u32);
         self.locals
-            .push(LocalDecl { ty, addr_taken: false, volatile: false });
+            .push(LocalDecl { ty, addr_taken: false, volatile });
         id
     }
 
@@ -374,7 +378,7 @@ impl<'a> FnGen<'a> {
             }
             // the arms' addresses join like scalar `?:` arms do
             AggExprKind::Cond { cond, then, els } => {
-                let join = self.new_local(Type::Ptr);
+                let join = self.new_local(Type::Ptr, false);
                 let c = self.val(items, cond);
                 let mut then_items = Vec::new();
                 let t = self.agg(&mut then_items, then);
@@ -394,10 +398,10 @@ impl<'a> FnGen<'a> {
                 let layout = e.layout();
                 let mut body = self.block_items(stmts);
                 let src = self.agg(&mut body, tail);
-                let slot = self.new_local(Type::Agg {
-                    size: layout.size as usize,
-                    align: layout.align as usize,
-                });
+                let slot = self.new_local(
+                    Type::Agg { size: layout.size as usize, align: layout.align as usize },
+                    false,
+                );
                 let dst = self.place_addr(&mut body, &HirPlace::Slot(slot), span);
                 self.copy(&mut body, dst, src, layout, span);
                 let id = self.new_region_id();
@@ -933,7 +937,7 @@ impl<'a> FnGen<'a> {
                     Type::Agg { size: layout.size as usize, align: layout.align as usize }
                 }
             };
-            let local = self.new_local(slot_ty);
+            let local = self.new_local(slot_ty, decl.volatile);
             // Binding precedes initializer (N3220 6.2.1p7), matching sema.
             self.bind_local(decl.obj(), local);
             match decl.kind() {
@@ -1003,7 +1007,7 @@ impl<'a> FnGen<'a> {
         if size > UNROLL_LIMIT {
             // `$i = 0; loop { if !(i < words) break; [&local + i] = 0; $i = i + 8 }`
             done = size / 8 * 8;
-            let counter = self.new_local(Type::I64);
+            let counter = self.new_local(Type::I64, false);
             self.store(items, counter, Value::Const(0), Type::I64, span);
             let loop_id = self.new_region_id();
             let mut body = Vec::new();
@@ -1567,7 +1571,7 @@ impl<'a> FnGen<'a> {
                 let mty = ty.machine_ty();
                 let mut body = self.block_items(stmts);
                 let res = self.val(&mut body, tail);
-                let slot = self.new_local(mty);
+                let slot = self.new_local(mty, false);
                 self.store(&mut body, slot, res, mty, span);
                 let id = self.new_region_id();
                 items.push(Item::Region(Region {
@@ -1597,7 +1601,7 @@ impl<'a> FnGen<'a> {
         span: &Span,
     ) -> Value {
         let mty = ty.machine_ty();
-        let join = self.new_local(mty);
+        let join = self.new_local(mty, false);
         let l = self.cond_val(items, lhs);
 
         let mut rhs_items = Vec::new();
@@ -1679,7 +1683,7 @@ impl<'a> FnGen<'a> {
         span: &Span,
     ) -> Value {
         let mty = ty.machine_ty();
-        let join = self.new_local(mty);
+        let join = self.new_local(mty, false);
         let c = self.cond_val(items, cond);
 
         let mut then_items = Vec::new();

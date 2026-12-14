@@ -32,6 +32,19 @@ pub struct BlockId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotId(pub u32);
 
+#[derive(Debug, Clone, Copy)]
+pub struct Slot {
+    pub ty: Type,
+    pub volatile: bool,
+}
+
+#[cfg(test)]
+impl From<Type> for Slot {
+    fn from(ty: Type) -> Self {
+        Self { ty, volatile: false }
+    }
+}
+
 /// One instruction, carrying a source location (ME-1 design update, MIR-MD-1)
 /// so the diagnostic path and the codegen path share one data structure.
 #[derive(Debug)]
@@ -240,10 +253,23 @@ pub struct Function {
     // One object per local (a scalar, or an `Agg` blob reached only by
     // address): its type supplies size and alignment. The first
     // `decls[id].sig.params.len()` slots are the parameters, in order.
-    pub slots: Vec<Type>,
+    pub slots: Vec<Slot>,
     pub blocks: Vec<Block>,
     // the definition's body, for function-level diagnostics (e.g. frame size)
     pub span: Span,
+}
+
+impl Function {
+    /// Whether this function directly calls a declaration marked returns_twice.
+    pub fn calls_returns_twice(&self, decls: &IdTable<FuncId, FuncDecl>) -> bool {
+        self.blocks
+            .iter()
+            .flat_map(|block| &block.insts)
+            .any(|inst| {
+                matches!(&inst.kind, InstKind::Call { callee: Callee::Direct(id, _), .. }
+                if decls.get(*id).is_some_and(|decl| decl.returns_twice))
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -294,12 +320,16 @@ fn fmt_func(
             if decl.linkage == Linkage::Internal {
                 write!(f, "static ")?;
             }
+            if decl.returns_twice {
+                write!(f, "returns_twice ")?;
+            }
             writeln!(f, "fn @{}{} {{", decl.name, decl.sig)?
         }
         None => writeln!(f, "fn {} {{", func.id)?,
     }
-    for (i, ty) in func.slots.iter().enumerate() {
-        writeln!(f, "    ${i}: {ty}")?;
+    for (i, slot) in func.slots.iter().enumerate() {
+        let qualifier = if slot.volatile { "volatile " } else { "" };
+        writeln!(f, "    ${i}: {qualifier}{}", slot.ty)?;
     }
     for block in &func.blocks {
         fmt_block(f, decls, globals, block)?;

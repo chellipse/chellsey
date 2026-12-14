@@ -291,6 +291,7 @@ pub struct FuncSig {
     external_decl: bool,
     // any declaration carried GNU `weak`: the entity's symbol is STB_WEAK
     weak: bool,
+    pub(crate) returns_twice: bool,
     span: Span,
 }
 
@@ -561,6 +562,7 @@ impl ProgramInfo {
             inline_definition,
             external_decl,
             weak,
+            returns_twice: false,
             span,
         });
         debug_assert_eq!(pushed, func_id);
@@ -748,6 +750,7 @@ impl Function {
 pub struct Param {
     obj: ObjId,
     pub(crate) ty: ParamTy,
+    pub(crate) volatile: bool,
 }
 
 /// A defined parameter's storage: a scalar, or a structure or union.
@@ -758,8 +761,8 @@ pub enum ParamTy {
 }
 
 impl Param {
-    pub(crate) fn new(obj: ObjId, ty: ParamTy) -> Self {
-        Self { obj, ty }
+    pub(crate) fn new(obj: ObjId, ty: ParamTy, volatile: bool) -> Self {
+        Self { obj, ty, volatile }
     }
 
     pub fn obj(&self) -> ObjId {
@@ -846,6 +849,7 @@ pub struct LocalDecl {
     obj: ObjId,
     kind: LocalKind,
     align: Option<u64>,
+    pub(crate) volatile: bool,
     pub(crate) span: Span,
 }
 
@@ -854,7 +858,13 @@ impl LocalDecl {
         if let Some(ref expr) = init {
             assert_eq!(expr.ty(), ty, "local initializer must match scalar type");
         }
-        Self { obj, kind: LocalKind::Scalar { ty, init }, align: None, span }
+        Self {
+            obj,
+            kind: LocalKind::Scalar { ty, init },
+            align: None,
+            volatile: false,
+            span,
+        }
     }
 
     /// An array local; `init` holds element stores whose values all have the
@@ -870,6 +880,7 @@ impl LocalDecl {
             obj,
             kind: LocalKind::Array { layout, init },
             align: None,
+            volatile: false,
             span,
         }
     }
@@ -887,12 +898,18 @@ impl LocalDecl {
             obj,
             kind: LocalKind::Record { layout, init },
             align: None,
+            volatile: false,
             span,
         }
     }
 
     pub(crate) fn with_align(mut self, align: Option<u64>) -> Self {
         self.align = align;
+        self
+    }
+
+    pub(crate) fn with_volatile(mut self, volatile: bool) -> Self {
+        self.volatile = volatile;
         self
     }
 

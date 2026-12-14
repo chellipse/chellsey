@@ -168,7 +168,8 @@ impl FrameLayout {
             let neg = -i32::try_from(used).map_err(|_| too_large())?;
             Ok(FrameOffset::new(neg))
         };
-        for &ty in &func.slots {
+        for slot in &func.slots {
+            let ty = slot.ty;
             // aggregates are padded to whole eightbytes so a register
             // parameter can be stored into one eightbyte at a time
             let size = if ty.is_agg() {
@@ -1790,6 +1791,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let ext7_id = decls.push(FuncDecl {
             name: "ext7".into(),
@@ -1800,6 +1802,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let ext9_id = decls.push(FuncDecl {
             name: "ext9".into(),
@@ -1810,16 +1813,18 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let callee = Function {
             id: seven_id,
-            slots: vec![Type::I32; 7],
+            slots: vec![Type::I32.into(); 7],
             blocks: vec![Block {
                 id: BlockId(0),
                 insts: vec![],
@@ -1891,12 +1896,14 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let call = Inst {
             kind: InstKind::Call {
@@ -1928,15 +1935,17 @@ mod tests {
             sig: Signature { params, ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
-        let mut slots = vec![Type::I64; 6];
-        slots.push(Type::I8);
+        let mut slots = vec![Type::I64.into(); 6];
+        slots.push(Type::I8.into());
         let callee = Function {
             id: narrow_id,
             slots,
@@ -2001,6 +2010,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -2011,6 +2021,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let call = Inst {
             kind: InstKind::Call {
@@ -2063,6 +2074,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let ext_a = decls.push(FuncDecl {
             name: "ext_a".into(),
@@ -2073,6 +2085,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let ext_b = decls.push(FuncDecl {
             name: "ext_b".into(),
@@ -2091,12 +2104,14 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let caller = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let func = Function {
             id: caller,
@@ -2194,6 +2209,7 @@ mod tests {
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
 
         // Spill register u32::MAX must diagnose frame overflow, never panic on `d + 1`.
@@ -2229,7 +2245,10 @@ mod tests {
         // Aggregate size overflowing usize must diagnose, never panic in `used + size`.
         let huge_agg = Function {
             id: f_id,
-            slots: vec![Type::I64, Type::Agg { size: usize::MAX, align: 16 }],
+            slots: vec![
+                Type::I64.into(),
+                Type::Agg { size: usize::MAX, align: 16 }.into(),
+            ],
             blocks: vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }],
             span: span(),
         };
@@ -2264,7 +2283,7 @@ mod tests {
         ] {
             let f = Function {
                 id: f_id,
-                slots: vec![Type::F64],
+                slots: vec![Type::F64.into()],
                 blocks: vec![Block {
                     id: BlockId(0),
                     insts: vec![Inst { kind: bad_inst, span: span() }],
@@ -2414,6 +2433,7 @@ mod tests {
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let mut globals = IdTable::new();
         let t_init = globals.push(GlobalDecl {

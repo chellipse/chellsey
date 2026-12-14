@@ -329,14 +329,12 @@ pub enum RegionKind {
     Switch { ty: Type, scrut: Value, body: Vec<Item> },
 }
 
-/// One storage slot. The flags are per-declaration facts the middle-end needs
-/// to *block promotion* (MIR-STR-4): both always false in the current subset.
+/// One storage slot with the per-object facts needed to block promotion.
 #[derive(Debug)]
 pub struct LocalDecl {
     pub ty: Type,
     #[allow(dead_code)]
     pub addr_taken: bool,
-    #[allow(dead_code)]
     pub volatile: bool,
 }
 
@@ -407,12 +405,20 @@ fn fmt_func(
             if decl.linkage == Linkage::Internal {
                 write!(f, "static ")?;
             }
+            if decl.returns_twice {
+                write!(f, "returns_twice ")?;
+            }
             write!(f, "fn @{}(", decl.name)?;
             for (i, param) in decl.sig.params.iter().enumerate() {
                 if i > 0 {
                     write!(f, ", ")?;
                 }
-                write!(f, "${i}: {param}")?;
+                let qualifier = if func.locals.get(i).is_some_and(|local| local.volatile) {
+                    "volatile "
+                } else {
+                    ""
+                };
+                write!(f, "${i}: {qualifier}{param}")?;
             }
             write!(f, ") -> ")?;
             match decl.sig.ret {
@@ -427,7 +433,8 @@ fn fmt_func(
         }
     };
     for (i, local) in func.locals.iter().enumerate().skip(params_len) {
-        writeln!(f, "{:INDENT$}${i}: {}", "", local.ty)?;
+        let qualifier = if local.volatile { "volatile " } else { "" };
+        writeln!(f, "{:INDENT$}${i}: {qualifier}{}", "", local.ty)?;
     }
     fmt_region(f, decls, globals, &func.body, 1)?;
     write!(f, "\n}}")

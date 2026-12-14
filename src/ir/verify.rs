@@ -266,15 +266,15 @@ fn verify_fn(
             func.slots.len()
         ));
     }
-    for (i, &slot_ty) in func.slots.iter().enumerate() {
-        verify_slot_type(i, slot_ty)?;
+    for (i, slot) in func.slots.iter().enumerate() {
+        verify_slot_type(i, slot.ty)?;
     }
     for (i, param) in params.iter().enumerate() {
         let param_ty = param.ty();
-        if func.slots[i] != param_ty {
+        if func.slots[i].ty != param_ty {
             return Err(format!(
                 "parameter {i} has type {param_ty} but stack slot ${i} has type {}",
-                func.slots[i]
+                func.slots[i].ty
             ));
         }
     }
@@ -398,7 +398,7 @@ fn verify_inst_contract(
             Ok(Some((*dst, shape)))
         }
         InstKind::Load { dst, slot, ty, .. } => {
-            let slot_ty = func.slots[slot.0 as usize];
+            let slot_ty = func.slots[slot.0 as usize].ty;
             if slot_ty.is_agg() {
                 return Err(format!("scalar access to aggregate slot {slot}"));
             }
@@ -413,7 +413,7 @@ fn verify_inst_contract(
             Ok(Some((*dst, ValShape::of_type(*ty)?)))
         }
         InstKind::Store { slot, ty, .. } => {
-            let slot_ty = func.slots[slot.0 as usize];
+            let slot_ty = func.slots[slot.0 as usize].ty;
             if slot_ty.is_agg() {
                 return Err(format!("scalar access to aggregate slot {slot}"));
             }
@@ -939,9 +939,37 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
-        let f = Function { id, slots, blocks, span: span() };
+        let f = Function {
+            id,
+            slots: slots.into_iter().map(Into::into).collect(),
+            blocks,
+            span: span(),
+        };
         Program { decls, globals: IdTable::new(), funcs: vec![f] }
+    }
+
+    #[test]
+    fn calls_returns_twice_checks_direct_callee_declarations() {
+        let mut program = ext_prog(vec![], None, None, vec![], |id, sig| {
+            vec![blk(
+                0,
+                vec![call_inst(None, id, sig, vec![])],
+                Terminator::Ret(None),
+            )]
+        });
+        let (id, _) = program.decls.iter().next().unwrap();
+        assert!(!program.funcs[0].calls_returns_twice(&program.decls));
+        program.decls[id].returns_twice = true;
+        assert!(program.funcs[0].calls_returns_twice(&program.decls));
+
+        let func = &mut program.funcs[0];
+        let InstKind::Call { callee, .. } = &mut func.blocks[0].insts[0].kind else {
+            unreachable!()
+        };
+        *callee = Callee::Indirect { ptr: Value::Const(0), sig: program.decls[id].sig.clone() };
+        assert!(!func.calls_returns_twice(&program.decls));
     }
 
     #[test]
@@ -1283,10 +1311,11 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let f = Function {
             id,
-            slots: vec![Type::I64],
+            slots: vec![Type::I64.into()],
             blocks: vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }],
             span: span(),
         };
@@ -1324,12 +1353,14 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let void_ext = decls.push(FuncDecl {
             name: "vext".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -1340,6 +1371,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
 
         // Nonexistent callee declaration.
@@ -1427,7 +1459,7 @@ mod tests {
             globals: IdTable::new(),
             funcs: vec![Function {
                 id: f_id,
-                slots: vec![Type::I64],
+                slots: vec![Type::I64.into()],
                 blocks: vec![Block {
                     id: BlockId(0),
                     insts: vec![
@@ -1550,11 +1582,17 @@ mod tests {
             sig: Signature { params, ret, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         Program {
             decls,
             globals: IdTable::new(),
-            funcs: vec![Function { id, slots, blocks, span: span() }],
+            funcs: vec![Function {
+                id,
+                slots: slots.into_iter().map(Into::into).collect(),
+                blocks,
+                span: span(),
+            }],
         }
     }
 
@@ -1572,18 +1610,25 @@ mod tests {
             sig: ext_sig.clone(),
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: f_ret, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         let blocks = make_blocks(ext, ext_sig);
         Program {
             decls,
             globals: IdTable::new(),
-            funcs: vec![Function { id: f_id, slots: f_slots, blocks, span: span() }],
+            funcs: vec![Function {
+                id: f_id,
+                slots: f_slots.into_iter().map(Into::into).collect(),
+                blocks,
+                span: span(),
+            }],
         }
     }
 
@@ -2451,6 +2496,7 @@ mod tests {
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         assert!(
             verify(&Program {
@@ -2467,12 +2513,14 @@ mod tests {
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         dup_name_decls.push(FuncDecl {
             name: "same".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         });
         assert!(
             verify(&Program { decls: dup_name_decls, globals: IdTable::new(), funcs: vec![] })

@@ -42,7 +42,11 @@ fn function(func: &hir::Function) -> Function {
 
     Function {
         id: func.id,
-        slots: func.locals.iter().map(|l| l.ty).collect(),
+        slots: func
+            .locals
+            .iter()
+            .map(|l| Slot { ty: l.ty, volatile: l.volatile })
+            .collect(),
         blocks: e.blocks,
         span: func.body.span.clone(),
     }
@@ -354,8 +358,8 @@ impl Elab {
     }
 
     // One HIR instruction is one IR instruction: temps are registers, locals
-    // are stack slots. (The volatile flags have no BB-form home yet; they are
-    // always false in the current subset.)
+    // are stack slots. BB IR tracks volatility on slots. Per-access flags
+    // are still confined to HIR.
     fn inst(&mut self, kind: &hir::InstKind, span: &Span) {
         let kind = match kind {
             hir::InstKind::IBin { dst, op, lhs, rhs, ty, flags } => InstKind::IBin {

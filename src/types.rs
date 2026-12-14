@@ -960,6 +960,7 @@ pub struct FuncDecl {
     // STB_WEAK: a strong definition elsewhere overrides this one, and an
     // undefined weak reference resolves to zero (GNU `weak` attribute)
     pub weak: bool,
+    pub returns_twice: bool,
 }
 
 /// One 64-bit pointer relocation inside a static initializer's byte image
@@ -1257,7 +1258,12 @@ impl fmt::Display for FuncDecl {
         } else {
             ""
         };
-        write!(f, "{kw}decl @{}{}", self.name, self.sig)
+        let effect = if self.returns_twice {
+            "returns_twice "
+        } else {
+            ""
+        };
+        write!(f, "{kw}{effect}decl @{}{}", self.name, self.sig)
     }
 }
 
@@ -1564,6 +1570,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            returns_twice: false,
         };
         assert_eq!(
             decl.to_string(),
