@@ -7510,7 +7510,7 @@ fn static_image(size: u64, stores: Vec<(u64, InitValue)>, span: &Span) -> Result
     // only nonzero bytes are kept. The object's own size is never
     // allocated until a nonzero byte or relocation proves it needed.
     let mut sparse: BTreeMap<u64, u8> = BTreeMap::new();
-    let mut relocs: Vec<DataReloc> = Vec::new();
+    let mut relocs: BTreeMap<u64, DataReloc> = BTreeMap::new();
     for (offset, value) in stores {
         // a structure value is never constant (6.6p7)
         let InitValue::Scalar(v) = value else {
@@ -7522,21 +7522,32 @@ fn static_image(size: u64, stores: Vec<(u64, InitValue)>, span: &Span) -> Result
         let mut buf = vec![0; width as usize];
         let mut own_relocs = Vec::new();
         write_scalar(&mut buf, &mut own_relocs, 0, v.ty(), value);
-        sparse.retain(|at, _| *at < offset || *at >= end);
-        relocs.retain(|r| r.offset as u64 + 8 <= offset || r.offset as u64 >= end);
+        // Drop only the bytes this store replaces, by range: a whole-map
+        // `retain` per store is quadratic in the number of stores (a
+        // 900k-character string literal has one store per character).
+        while let Some(at) = sparse.range(offset..end).next().map(|(&at, _)| at) {
+            sparse.remove(&at);
+        }
+        // A relocation spans 8 bytes, so one starting up to 7 bytes before
+        // this store also overlaps it.
+        let reloc_from = offset.saturating_sub(7);
+        while let Some(at) = relocs.range(reloc_from..end).next().map(|(&at, _)| at) {
+            relocs.remove(&at);
+        }
         for (i, b) in buf.iter().enumerate() {
             if *b != 0 {
                 sparse.insert(offset + i as u64, *b);
             }
         }
-        relocs.extend(own_relocs.into_iter().map(|mut r| {
+        for mut r in own_relocs {
             r.offset = offset as usize + r.offset;
-            r
-        }));
+            relocs.insert(r.offset as u64, r);
+        }
     }
     if sparse.is_empty() && relocs.is_empty() {
         return Ok(GlobalInit::Zero);
     }
+    let relocs: Vec<DataReloc> = relocs.into_values().collect();
     if size > MAX_INITIALIZED_SIZE {
         return Err(span
             .clone()

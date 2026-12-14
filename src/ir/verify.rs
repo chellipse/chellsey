@@ -99,29 +99,154 @@ fn verify_slot_type(slot: usize, ty: Type) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct BitSet {
-    words: Vec<u64>,
+// An immediate-dominator tree, flattened to Euler-tour intervals so
+// `a dominates b` (a is an ancestor of b, itself included) is one range
+// check. Dominator *sets* would cost O(blocks^2) bits and words of work;
+// a switch with 100k cases has ~200k blocks.
+struct DomTree {
+    tin: Vec<u32>,
+    tout: Vec<u32>,
 }
 
-impl BitSet {
-    fn empty(len: usize) -> Self {
-        Self { words: vec![0; len.div_ceil(64)] }
+impl DomTree {
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        self.tin[a] <= self.tin[b] && self.tin[b] <= self.tout[a]
     }
+}
 
-    fn insert(&mut self, idx: usize) {
-        self.words[idx / 64] |= 1u64 << (idx % 64);
-    }
-
-    fn contains(&self, idx: usize) -> bool {
-        (self.words[idx / 64] & (1u64 << (idx % 64))) != 0
-    }
-
-    fn intersect_with(&mut self, other: &Self) {
-        for (a, b) in self.words.iter_mut().zip(&other.words) {
-            *a &= *b;
+fn dom_tree(idom: &[Option<usize>], root: usize, include: &[bool]) -> DomTree {
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); idom.len()];
+    for (b, parent) in idom.iter().enumerate() {
+        if let Some(p) = parent
+            && b != root
+            && include[b]
+        {
+            children[*p].push(b);
         }
     }
+    let mut tin = vec![0u32; idom.len()];
+    let mut tout = vec![0u32; idom.len()];
+    let mut counter = 0u32;
+    let mut stack: Vec<(usize, bool)> = vec![(root, false)];
+    while let Some((node, expanded)) = stack.pop() {
+        if expanded {
+            tout[node] = counter - 1;
+            continue;
+        }
+        tin[node] = counter;
+        counter += 1;
+        stack.push((node, true));
+        for &child in children[node].iter().rev() {
+            stack.push((child, false));
+        }
+    }
+    DomTree { tin, tout }
+}
+
+// Immediate dominators by the Lengauer-Tarjan semidominator algorithm:
+// near-linear on arbitrary CFGs including irreducible loops (MIR-STR-3),
+// and — unlike a finger walk up immediate-dominator chains — unfazed by a
+// 100k-deep dispatch chain. Nodes are numbered 1..=N in DFS order from
+// `entry` (0 = the null vertex); `semi`/`label`/`anc`/`bucket` are indexed
+// by that numbering.
+fn immediate_dominators(
+    entry: usize,
+    succs: &[Vec<usize>],
+    preds: &[Vec<usize>],
+    include: &[bool],
+) -> Vec<Option<usize>> {
+    // Iterative DFS numbering.
+    let mut number = vec![0usize; succs.len()];
+    let mut vertex: Vec<usize> = vec![usize::MAX];
+    let mut parent: Vec<usize> = vec![0];
+    number[entry] = 1;
+    vertex.push(entry);
+    parent.push(0);
+    let mut stack: Vec<(usize, usize)> = vec![(entry, 0)];
+    while let Some(&(node, idx)) = stack.last() {
+        if idx < succs[node].len() {
+            stack.last_mut().expect("stack top").1 += 1;
+            let succ = succs[node][idx];
+            if include[succ] && number[succ] == 0 {
+                number[succ] = vertex.len();
+                vertex.push(succ);
+                parent.push(number[node]);
+                stack.push((succ, 0));
+            }
+        } else {
+            stack.pop();
+        }
+    }
+    let n = vertex.len() - 1;
+    let mut semi: Vec<usize> = (0..=n).collect();
+    let mut label: Vec<usize> = (0..=n).collect();
+    let mut anc = vec![0usize; n + 1];
+    let mut idom_num = vec![0usize; n + 1];
+    let mut bucket: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    let mut path: Vec<usize> = Vec::new();
+
+    // The label of `v`: the vertex on the path from `v` to its DFS-tree
+    // root (through `anc` links) with the smallest semidominator number,
+    // path-compressing as it goes.
+    fn eval(
+        v: usize,
+        anc: &mut [usize],
+        label: &mut [usize],
+        semi: &[usize],
+        path: &mut Vec<usize>,
+    ) -> usize {
+        path.clear();
+        let mut cur = v;
+        loop {
+            path.push(cur);
+            if anc[cur] == 0 {
+                break;
+            }
+            cur = anc[cur];
+        }
+        let root = *path.last().expect("path nonempty");
+        for i in (0..path.len() - 1).rev() {
+            let (node, par) = (path[i], path[i + 1]);
+            if semi[label[par]] < semi[label[node]] {
+                label[node] = label[par];
+            }
+            anc[node] = root;
+        }
+        label[v]
+    }
+
+    for w in (2..=n).rev() {
+        // semidominator of w: the smallest semidominator among its
+        // predecessors' eval labels
+        for &p in &preds[vertex[w]] {
+            if number[p] == 0 {
+                continue;
+            }
+            let u = eval(number[p], &mut anc, &mut label, &semi, &mut path);
+            if semi[u] < semi[w] {
+                semi[w] = semi[u];
+            }
+        }
+        bucket[semi[w]].push(w);
+        anc[w] = parent[w];
+        // settle the bucket of w's DFS parent
+        let p = parent[w];
+        while let Some(v) = bucket[p].pop() {
+            let u = eval(v, &mut anc, &mut label, &semi, &mut path);
+            idom_num[v] = if semi[u] < semi[v] { u } else { p };
+        }
+    }
+    idom_num[1] = 1;
+    for i in 2..=n {
+        if idom_num[i] != semi[i] {
+            idom_num[i] = idom_num[idom_num[i]];
+        }
+    }
+    let mut idom = vec![None; succs.len()];
+    for num in 1..=n {
+        idom[vertex[num]] = Some(vertex[idom_num[num]]);
+    }
+    idom
 }
 
 fn verify_fn(
@@ -547,12 +672,12 @@ fn check_value_param(
     }
 }
 
-/// Reachability from entry (`bb0`), iterative dominator bitsets over reachable
-/// blocks, and iterative dominator bitsets over unreachable components
-/// (rooted at entry-less unreachable blocks/cycles so disjoint unreachable
-/// blocks cannot share defs). Works on arbitrary CFGs including irreducible
-/// loops (MIR-STR-3).
-fn compute_dominators(blocks: &[Block]) -> (Vec<bool>, Vec<BitSet>, Vec<BitSet>) {
+/// Reachability from entry (`bb0`), the immediate-dominator tree over
+/// reachable blocks, and one over unreachable components rooted at a
+/// virtual block (entry-less unreachable blocks/cycles, so disjoint
+/// unreachable blocks cannot share defs). Works on arbitrary CFGs
+/// including irreducible loops (MIR-STR-3).
+fn compute_dominators(blocks: &[Block]) -> (Vec<bool>, DomTree, DomTree) {
     let n = blocks.len();
     let mut reachable = vec![false; n];
     let mut worklist = VecDeque::new();
@@ -582,39 +707,17 @@ fn compute_dominators(blocks: &[Block]) -> (Vec<bool>, Vec<BitSet>, Vec<BitSet>)
         }
     }
 
-    let mut all_reachable = BitSet::empty(n);
-    for (b, &is_reach) in reachable.iter().enumerate() {
-        if is_reach {
-            all_reachable.insert(b);
-        }
-    }
-
-    let mut dom = vec![BitSet::empty(n); n];
-    dom[0].insert(0);
-    for b in 1..n {
-        if reachable[b] {
-            dom[b] = all_reachable.clone();
-        }
-    }
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in 1..n {
-            if !reachable[b] {
-                continue;
-            }
-            let mut next = dom[preds[b][0]].clone();
-            for &p in &preds[b][1..] {
-                next.intersect_with(&dom[p]);
-            }
-            next.insert(b);
-            if next != dom[b] {
-                dom[b] = next;
-                changed = true;
-            }
-        }
-    }
+    let reach_succs: Vec<Vec<usize>> = (0..n)
+        .map(|b| {
+            term_targets(&blocks[b].term)
+                .into_iter()
+                .map(|t| t.0 as usize)
+                .filter(|&t| reachable[t])
+                .collect()
+        })
+        .collect();
+    let reach_idom = immediate_dominators(0, &reach_succs, &preds, &reachable);
+    let reach_tree = dom_tree(&reach_idom, 0, &reachable);
 
     // Compute dominators inside the unreachable subgraph using a virtual root
     // for blocks with no unreachable predecessors (and any isolated unreachable
@@ -650,43 +753,40 @@ fn compute_dominators(blocks: &[Block]) -> (Vec<bool>, Vec<BitSet>, Vec<BitSet>)
         }
     }
 
-    let mut all_unreachable = BitSet::empty(n);
-    for (b, &is_reach) in reachable.iter().enumerate() {
-        if !is_reach {
-            all_unreachable.insert(b);
-        }
-    }
-    let mut unreach_dom = vec![BitSet::empty(n); n];
+    // The unreachable subgraph plus a virtual root (index n) entered from
+    // every root: dominators there, minus the virtual block itself, are
+    // the per-component dominators the bitsets used to compute.
+    let virtual_root = n;
+    let mut unreach_succs: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    let mut unreach_include = vec![false; n + 1];
+    unreach_include[virtual_root] = true;
     for b in 0..n {
-        if reachable[b] {
-            continue;
+        if !reachable[b] {
+            unreach_include[b] = true;
+            unreach_succs[b] = term_targets(&blocks[b].term)
+                .into_iter()
+                .map(|t| t.0 as usize)
+                .filter(|&t| !reachable[t])
+                .collect();
         }
+    }
+    let mut unreach_preds_v: Vec<Vec<usize>> = unreach_preds.clone();
+    unreach_preds_v.push(Vec::new());
+    for b in 0..n {
         if unreach_roots[b] {
-            unreach_dom[b].insert(b);
-        } else {
-            unreach_dom[b] = all_unreachable.clone();
+            unreach_succs[virtual_root].push(b);
+            unreach_preds_v[b].push(virtual_root);
         }
     }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in 0..n {
-            if reachable[b] || unreach_roots[b] {
-                continue;
-            }
-            let mut next = unreach_dom[unreach_preds[b][0]].clone();
-            for &p in &unreach_preds[b][1..] {
-                next.intersect_with(&unreach_dom[p]);
-            }
-            next.insert(b);
-            if next != unreach_dom[b] {
-                unreach_dom[b] = next;
-                changed = true;
-            }
-        }
-    }
+    let unreach_idom = immediate_dominators(
+        virtual_root,
+        &unreach_succs,
+        &unreach_preds_v,
+        &unreach_include,
+    );
+    let unreach_tree = dom_tree(&unreach_idom, virtual_root, &unreach_include);
 
-    (reachable, dom, unreach_dom)
+    (reachable, reach_tree, unreach_tree)
 }
 
 fn check_availability(
@@ -695,8 +795,8 @@ fn check_availability(
     use_inst: Option<usize>,
     def_site: &HashMap<RegId, DefSite>,
     reachable: &[bool],
-    dom: &[BitSet],
-    unreachable_dom: &[BitSet],
+    dom: &DomTree,
+    unreachable_dom: &DomTree,
 ) -> Result<(), String> {
     let Value::Reg(n) = *v else {
         return Ok(());
@@ -720,13 +820,13 @@ fn check_availability(
         return Ok(());
     }
     if reachable[use_block] {
-        if !dom[use_block].contains(def.block) {
+        if !reachable[def.block] || !dom.dominates(def.block, use_block) {
             return Err(format!(
                 "register {n} used in bb{use_block} is not available on all paths from entry (defined in bb{})",
                 def.block
             ));
         }
-    } else if !reachable[def.block] && !unreachable_dom[use_block].contains(def.block) {
+    } else if !reachable[def.block] && !unreachable_dom.dominates(def.block, use_block) {
         return Err(format!(
             "register {n} used in unreachable bb{use_block} is defined in disjoint unreachable bb{}",
             def.block
@@ -2026,6 +2126,92 @@ mod tests {
             &prog,
             "branch condition: float register %0 used where integer/pointer expected",
         );
+    }
+
+    // The Lengauer-Tarjan immediate dominators agree with the naive
+    // bitset fixed point on generated graphs (deterministic LCG):
+    // idom[b] is the strict dominator of b with the largest dominator set.
+    #[test]
+    fn immediate_dominators_match_bitset_fixed_point_on_generated_graphs() {
+        let mut state = 0x853c_49e6_748f_ea9bu64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for _case in 0..60 {
+            let n = 1 + next() % 24;
+            let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+            let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for a in 0..n {
+                for _ in 0..next() % 4 {
+                    let b = next() % n;
+                    if !succs[a].contains(&b) {
+                        succs[a].push(b);
+                        preds[b].push(a);
+                    }
+                }
+            }
+            // nodes reachable from entry 0
+            let mut reach = vec![false; n];
+            reach[0] = true;
+            let mut stack = vec![0usize];
+            while let Some(b) = stack.pop() {
+                for &s in &succs[b] {
+                    if !reach[s] {
+                        reach[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            // naive dom sets over the reachable subgraph
+            let mut dom: Vec<Vec<bool>> = (0..n)
+                .map(|b| (0..n).map(|x| reach[b] && reach[x]).collect())
+                .collect();
+            for x in 0..n {
+                dom[0][x] = x == 0;
+            }
+            loop {
+                let mut changed = false;
+                for b in 1..n {
+                    if !reach[b] {
+                        continue;
+                    }
+                    let mut preds_b = preds[b].iter().filter(|&&p| reach[p]);
+                    let first = *preds_b
+                        .next()
+                        .expect("a reachable non-entry block has a reachable pred");
+                    let mut next_dom: Vec<bool> = dom[first].clone();
+                    for &p in preds_b {
+                        for x in 0..n {
+                            next_dom[x] &= dom[p][x];
+                        }
+                    }
+                    next_dom[b] = true;
+                    if next_dom != dom[b] {
+                        dom[b] = next_dom;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let include = reach.clone();
+            let idom = immediate_dominators(0, &succs, &preds, &include);
+            for b in 0..n {
+                if !reach[b] {
+                    assert_eq!(idom[b], None, "unreachable node {b} got an idom");
+                    continue;
+                }
+                let expected = (0..n)
+                    .filter(|&x| x != b && dom[b][x])
+                    .max_by_key(|&x| dom[x].iter().filter(|&&d| d).count())
+                    .unwrap_or(0);
+                assert_eq!(idom[b], Some(expected), "node {b} in {succs:?}");
+            }
+        }
     }
 
     #[test]

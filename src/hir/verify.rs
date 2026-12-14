@@ -15,7 +15,7 @@
 //! one); integer instruction operands fit their `ty`; a local load/store's
 //! `ty` is its local's type and a stored value fits it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::types::*;
 
@@ -39,17 +39,37 @@ pub fn verify(program: &Program) -> Result<(), String> {
 }
 
 // Per-switch bookkeeping while its body is on the walk stack, innermost last.
+// Case arcs are kept keyed by their low endpoint (as unsigned bits) so the
+// overlap check is a predecessor/successor lookup instead of a scan of
+// every earlier case — a switch may carry 100k labels.
 struct SwitchFrame {
     default_seen: bool,
-    ranges: Vec<(i64, i64)>,
+    ranges: BTreeMap<u64, u64>,
 }
 
-fn arc_contains(lo: i64, hi: i64, x: i64) -> bool {
-    (x as u64).wrapping_sub(lo as u64) <= (hi as u64).wrapping_sub(lo as u64)
+fn arc_contains(lo: u64, hi: u64, x: u64) -> bool {
+    x.wrapping_sub(lo) <= hi.wrapping_sub(lo)
 }
 
-fn arcs_overlap(a: (i64, i64), b: (i64, i64)) -> bool {
-    arc_contains(a.0, a.1, b.0) || arc_contains(b.0, b.1, a.0)
+// Whether `arc` overlaps a stored arc, inserting it if not. Stored arcs are
+// pairwise disjoint, so an overlap must show at a neighbor: the stored arc
+// containing `arc.lo` starts at `arc.lo`'s predecessor (circularly), and an
+// arc containing a stored arc's low endpoint shows at the successor.
+fn insert_arc(ranges: &mut BTreeMap<u64, u64>, arc: (u64, u64)) -> bool {
+    let (lo, hi) = arc;
+    let pred = ranges
+        .range(..=lo)
+        .next_back()
+        .or_else(|| ranges.iter().next_back());
+    if pred.is_some_and(|(&alo, &ahi)| arc_contains(alo, ahi, lo)) {
+        return true;
+    }
+    let succ = ranges.range(lo..).next().or_else(|| ranges.iter().next());
+    if succ.is_some_and(|(&alo, _)| arc_contains(lo, hi, alo)) {
+        return true;
+    }
+    ranges.insert(lo, hi);
+    false
 }
 
 // Coarse value shape tracked per defined temp so call arguments and returns
@@ -178,7 +198,7 @@ impl Checker<'_> {
             RegionKind::Switch { scrut, body, .. } => {
                 self.uses(&[scrut])?;
                 self.switches
-                    .push(SwitchFrame { default_seen: false, ranges: Vec::new() });
+                    .push(SwitchFrame { default_seen: false, ranges: BTreeMap::new() });
                 self.scoped(body)?;
                 self.switches.pop();
             }
@@ -219,11 +239,10 @@ impl Checker<'_> {
                     .switches
                     .last_mut()
                     .ok_or_else(|| format!("case {value}: outside a switch"))?;
-                let arc = (*value, *value);
-                if frame.ranges.iter().any(|&prev| arcs_overlap(prev, arc)) {
+                let arc = (*value as u64, *value as u64);
+                if insert_arc(&mut frame.ranges, arc) {
                     return Err(format!("duplicate case {value}: in one switch"));
                 }
-                frame.ranges.push(arc);
                 Ok(())
             }
             Item::CaseRange { lo, hi } => {
@@ -231,11 +250,10 @@ impl Checker<'_> {
                     .switches
                     .last_mut()
                     .ok_or_else(|| format!("case {lo} ... {hi}: outside a switch"))?;
-                let arc = (*lo, *hi);
-                if frame.ranges.iter().any(|&prev| arcs_overlap(prev, arc)) {
+                let arc = (*lo as u64, *hi as u64);
+                if insert_arc(&mut frame.ranges, arc) {
                     return Err(format!("overlapping case {lo} ... {hi}: in one switch"));
                 }
-                frame.ranges.push(arc);
                 Ok(())
             }
             Item::Default => {
