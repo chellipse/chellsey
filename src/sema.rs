@@ -6875,21 +6875,57 @@ fn scalar_image(ty: ScalarTy, value: StaticConst) -> GlobalInit {
 /// address constant; a later store replaces what an earlier one wrote over
 /// the same bytes (p20), and bytes no store covers are zero (p22).
 fn static_image(size: u64, stores: Vec<(u64, InitValue)>, span: &Span) -> Result<GlobalInit> {
+    // Initialized data is materialized as a full byte image below, so an
+    // object past this size with any nonzero byte or relocation is
+    // rejected rather than allocating its image; an all-zero one never
+    // materializes at all and lands in `.bss` as `Zero`.
+    const MAX_INITIALIZED_SIZE: u64 = 2 * 1024 * 1024 * 1024;
     let not_constant = |span: &Span| {
         span.clone()
             .into_error(anyhow!("initializer element is not constant"))
     };
-    let mut bytes = vec![0; size as usize];
-    let mut relocs = Vec::new();
+    // Fold the stores sparsely, one scalar at a time: each replaces what
+    // an earlier store wrote over its bytes, relocations included, and
+    // only nonzero bytes are kept. The object's own size is never
+    // allocated until a nonzero byte or relocation proves it needed.
+    let mut sparse: BTreeMap<u64, u8> = BTreeMap::new();
+    let mut relocs: Vec<DataReloc> = Vec::new();
     for (offset, value) in stores {
         // a structure value is never constant (6.6p7)
         let InitValue::Scalar(v) = value else {
             return Err(not_constant(span));
         };
         let value = static_const(&v).ok_or_else(|| not_constant(v.span()))?;
-        write_scalar(&mut bytes, &mut relocs, offset as usize, v.ty(), value);
+        let width = v.ty().machine_ty().size() as u64;
+        let end = offset + width;
+        let mut buf = vec![0; width as usize];
+        let mut own_relocs = Vec::new();
+        write_scalar(&mut buf, &mut own_relocs, 0, v.ty(), value);
+        sparse.retain(|at, _| *at < offset || *at >= end);
+        relocs.retain(|r| r.offset as u64 + 8 <= offset || r.offset as u64 >= end);
+        for (i, b) in buf.iter().enumerate() {
+            if *b != 0 {
+                sparse.insert(offset + i as u64, *b);
+            }
+        }
+        relocs.extend(own_relocs.into_iter().map(|mut r| {
+            r.offset = offset as usize + r.offset;
+            r
+        }));
     }
-    Ok(finish_image(bytes, relocs))
+    if sparse.is_empty() && relocs.is_empty() {
+        return Ok(GlobalInit::Zero);
+    }
+    if size > MAX_INITIALIZED_SIZE {
+        return Err(span
+            .clone()
+            .into_error(anyhow!("object too large to initialize")));
+    }
+    let mut bytes = vec![0; size as usize];
+    for (at, b) in sparse {
+        bytes[at as usize] = b;
+    }
+    Ok(GlobalInit::Bytes { bytes, relocs })
 }
 
 /// Write one scalar constant into an image at `offset`, replacing whatever
