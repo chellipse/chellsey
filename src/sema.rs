@@ -7953,7 +7953,7 @@ fn static_image(
         // a bit-field's value replaces only its own bits of the bytes it
         // shares with neighbouring bit-fields
         if let InitValue::Bits(v, bits) = &value {
-            let Some(StaticConst::Int(raw)) = static_const(v) else {
+            let Some(StaticConst::Int(raw)) = static_const(v, statics) else {
                 return Err(not_constant(v.span()));
             };
             let field = bits.mask() << bits.shift;
