@@ -852,10 +852,7 @@ impl Parser {
             Some(Kw::double) if short || signed.is_some() || longs > 1 => {
                 return Err(self.error("invalid type specifier combination"));
             }
-            // `long double` is the x87 80-bit type, a later item.
-            Some(Kw::double) if longs == 1 => {
-                return Err(self.error("`long double` is not yet supported (TBD)"));
-            }
+            Some(Kw::double) if longs == 1 => CType::LongDouble,
             Some(Kw::double) => CType::Double,
             Some(Kw::char) if short || longs > 0 => {
                 return Err(self.error("invalid type specifier combination"));
@@ -2004,14 +2001,17 @@ impl Parser {
                 let ty = match suf {
                     FloatSuf::Double => CType::Double,
                     FloatSuf::Float => CType::Float,
-                    FloatSuf::LongDouble => {
-                        return Err(
-                            self.error("`long double` constants are not yet supported (TBD)")
-                        );
-                    }
                 };
                 self.consume(1);
                 Ok(Expr { kind: ExprKind::FloatLit { value, ty }, span: self.spanned(lo) })
+            }
+            // `long double` with `l`/`L`, rounded by the lexer to `f80`
+            TokenKind::LongDoubleConst { value } => {
+                self.consume(1);
+                Ok(Expr {
+                    kind: ExprKind::LongDoubleLit { value },
+                    span: self.spanned(lo),
+                })
             }
             // A character constant is an `int` (6.4.4.4p10); the lexer already
             // computed its value. (Binding `Plain` keeps a future encoding

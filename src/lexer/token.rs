@@ -3,7 +3,7 @@ use std::{borrow::Cow, fmt, rc::Rc, str::FromStr as _};
 use strum_macros::{AsRefStr, EnumString};
 
 use crate::diagnostic::{Error, Span};
-use crate::types::{LangMode, Std};
+use crate::types::{F80, LangMode, Std};
 
 #[derive(Debug, Clone, PartialEq, EnumString, AsRefStr)]
 #[allow(non_camel_case_types)]
@@ -135,7 +135,6 @@ pub enum IntLen {
 pub enum FloatSuf {
     Double,
     Float,
-    LongDouble,
 }
 
 /// `L`/`u`/`u8`-prefixed literals are TBD; the enum exists so adding them is
@@ -269,6 +268,10 @@ pub enum TokenKind {
         value: f64,
         suf: FloatSuf,
     },
+    // an `l`/`L`-suffixed floating constant: no `f64` holds its value
+    LongDoubleConst {
+        value: F80,
+    },
     CharConst {
         // the constant's `int` value (6.4.4.4p13): a numeric escape is taken
         // through `char` (signed here), so `'\xff'` is -1; multiple characters
@@ -292,7 +295,9 @@ impl fmt::Display for TokenKind {
             Self::Punct(punct) => write!(f, "'{}'", punct.as_ref()),
             Self::Ident { .. } => f.write_str("an identifier"),
             Self::IntConst { .. } => f.write_str("an integer constant"),
-            Self::FloatConst { .. } => f.write_str("a floating constant"),
+            Self::FloatConst { .. } | Self::LongDoubleConst { .. } => {
+                f.write_str("a floating constant")
+            }
             Self::CharConst { .. } => f.write_str("a character constant"),
             Self::StrLit { .. } => f.write_str("a string literal"),
         }
@@ -511,6 +516,7 @@ impl PPToken {
                 Err(self.err("`wb` (`_BitInt`) integer constants are TBD"))
             }
             ParsedPPNumber::Float { value, suf } => Ok(TokenKind::FloatConst { value, suf }),
+            ParsedPPNumber::LongDouble(value) => Ok(TokenKind::LongDoubleConst { value }),
         }
     }
 
@@ -520,7 +526,9 @@ impl PPToken {
     pub(crate) fn convert_pp_int(&self) -> Result<(u64, bool), Error> {
         match self.parse_pp_number()? {
             ParsedPPNumber::Int { value, unsigned, .. } => Ok((value, unsigned)),
-            ParsedPPNumber::Float { .. } => Err(self.err("floating constant in `#if` expression")),
+            ParsedPPNumber::Float { .. } | ParsedPPNumber::LongDouble(_) => {
+                Err(self.err("floating constant in `#if` expression"))
+            }
         }
     }
 
@@ -621,7 +629,16 @@ impl PPToken {
         let suf = match suffix {
             "" => FloatSuf::Double,
             "f" | "F" => FloatSuf::Float,
-            "l" | "L" => FloatSuf::LongDouble,
+            // rounded straight from the digits to the 64-bit significand
+            "l" | "L" if hex => {
+                let (m, e2, sticky) = self.hex_float_parts(body)?;
+                return Ok(ParsedPPNumber::LongDouble(F80::round(false, m, e2, sticky)));
+            }
+            "l" | "L" => {
+                let value =
+                    decimal_to_f80(body).ok_or_else(|| self.err("invalid floating constant"))?;
+                return Ok(ParsedPPNumber::LongDouble(value));
+            }
             _ => return Err(self.float_suffix_err(suffix)),
         };
         // `f32` is correctly rounded from the digits directly: going through
@@ -670,6 +687,51 @@ impl PPToken {
     /// significand accumulates exactly in a u128; digits past its ~120 bits
     /// survive as a sticky bit, all rounding needs of them.
     fn parse_hex_float(&self, s: &str, single: bool) -> Result<f64, Error> {
+        let (m, e2, sticky) = self.hex_float_parts(s)?;
+        if m == 0 {
+            return Ok(0.0);
+        }
+
+        // Round to `p` significant bits, or to the subnormal quantum
+        // 2^(emin-p+1) below the normal range.
+        let (p, emin, emax) = if single {
+            (24, -126, 127)
+        } else {
+            (53, -1022, 1023)
+        };
+        let top = e2 + i64::from(128 - m.leading_zeros()) - 1; // leading bit's exponent
+        let q = (top - p + 1).max(emin - p + 1); // the result's quantum exponent
+        let shift = q - e2;
+        let r = if shift <= 0 {
+            m << -shift // exact: at most `p` bits
+        } else if shift > 128 {
+            0 // below half the quantum
+        } else {
+            let kept = m.checked_shr(shift as u32).unwrap_or(0);
+            let rem = m & (u128::MAX >> (128 - shift));
+            let half = 1u128 << (shift - 1);
+            let up = rem > half || (rem == half && (sticky || kept & 1 == 1));
+            kept + u128::from(up)
+        };
+        if r == 0 {
+            return Ok(0.0);
+        }
+        if q + i64::from(128 - r.leading_zeros()) - 1 > emax {
+            return Ok(f64::INFINITY);
+        }
+        // r <= 2^p and q >= -1074, so both factors and the product are exact
+        let pow2 = if q >= -1022 {
+            f64::from_bits(((q + 1023) as u64) << 52)
+        } else {
+            f64::from_bits(1u64 << (q + 1074))
+        };
+        Ok(r as f64 * pow2)
+    }
+
+    /// The exact value of `0x h.h p±d` as `(m + sticky) · 2^e2`: the
+    /// significand accumulates in a u128, digits past its ~120 bits survive as
+    /// the sticky bit (all rounding needs of them); `m` is 0 for a zero.
+    fn hex_float_parts(&self, s: &str) -> Result<(u128, i64, bool), Error> {
         let s = &s[2..]; // the 0x prefix
         let (mant, exp) = s
             .split_once(['p', 'P'])
@@ -718,45 +780,7 @@ impl PPToken {
         let e = digits
             .bytes()
             .fold(0i64, |e, b| (e * 10 + i64::from(b - b'0')).min(1 << 20));
-        if m == 0 {
-            return Ok(0.0);
-        }
-        let e2 = sign * e + scale;
-
-        // Round to `p` significant bits, or to the subnormal quantum
-        // 2^(emin-p+1) below the normal range.
-        let (p, emin, emax) = if single {
-            (24, -126, 127)
-        } else {
-            (53, -1022, 1023)
-        };
-        let top = e2 + i64::from(128 - m.leading_zeros()) - 1; // leading bit's exponent
-        let q = (top - p + 1).max(emin - p + 1); // the result's quantum exponent
-        let shift = q - e2;
-        let r = if shift <= 0 {
-            m << -shift // exact: at most `p` bits
-        } else if shift > 128 {
-            0 // below half the quantum
-        } else {
-            let kept = m.checked_shr(shift as u32).unwrap_or(0);
-            let rem = m & (u128::MAX >> (128 - shift));
-            let half = 1u128 << (shift - 1);
-            let up = rem > half || (rem == half && (sticky || kept & 1 == 1));
-            kept + u128::from(up)
-        };
-        if r == 0 {
-            return Ok(0.0);
-        }
-        if q + i64::from(128 - r.leading_zeros()) - 1 > emax {
-            return Ok(f64::INFINITY);
-        }
-        // r <= 2^p and q >= -1074, so both factors and the product are exact
-        let pow2 = if q >= -1022 {
-            f64::from_bits(((q + 1023) as u64) << 52)
-        } else {
-            f64::from_bits(1u64 << (q + 1074))
-        };
-        Ok(r as f64 * pow2)
+        Ok((m, sign * e + scale, sticky))
     }
 
     /// The contents between the quotes. Errors on encoding prefixes (TBD).
@@ -920,6 +944,166 @@ impl PPToken {
     }
 }
 
+/// A decimal floating constant's digits (`d.d e±d`, already split from its
+/// suffix) correctly rounded to `f80`: the value `D · 10^E` becomes an exact
+/// ratio of big integers, scaled by a power of two so the integer quotient
+/// carries a few bits past the 64-bit significand, with the remainder as the
+/// sticky bit; `F80::round` rounds that once. `None` if malformed.
+fn decimal_to_f80(s: &str) -> Option<F80> {
+    let (mant, exp) = match s.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (s, None),
+    };
+    let (int_part, frac_part) = mant.split_once('.').unwrap_or((mant, ""));
+    let all_digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !all_digits(int_part)
+        || !all_digits(frac_part)
+    {
+        return None;
+    }
+    let mut e10: i64 = match exp {
+        None => 0,
+        Some(e) => {
+            let (neg, digits) = match e.as_bytes().first() {
+                Some(b'+') => (false, &e[1..]),
+                Some(b'-') => (true, &e[1..]),
+                _ => (false, e),
+            };
+            if digits.is_empty() || !all_digits(digits) {
+                return None;
+            }
+            // past ±2^20 (beyond any digit count) the result is 0 or infinity
+            let e = digits
+                .bytes()
+                .fold(0i64, |e, b| (e * 10 + i64::from(b - b'0')).min(1 << 20));
+            if neg { -e } else { e }
+        }
+    };
+    e10 -= frac_part.len() as i64;
+    let digits = int_part.bytes().chain(frac_part.bytes());
+    let digits: Vec<u8> = digits
+        .skip_while(|&b| b == b'0')
+        .map(|b| b - b'0')
+        .collect();
+    if digits.is_empty() {
+        return Some(F80::round(false, 0, 0, false));
+    }
+    // |value| lies in [10^(n+E-1), 10^(n+E)); f80 spans about 10^±4951
+    let magnitude = digits.len() as i64 + e10;
+    if magnitude > 5000 {
+        return Some(F80::round(false, 1, 1 << 20, false)); // infinity
+    }
+    if magnitude < -5000 {
+        return Some(F80::round(false, 0, 0, false));
+    }
+    let mut num = Big::from_u32(0);
+    for &d in &digits {
+        num.mul_add(10, u32::from(d));
+    }
+    let mut den = Big::from_u32(1);
+    let scale = if e10 >= 0 { &mut num } else { &mut den };
+    for _ in 0..e10.unsigned_abs() {
+        scale.mul_add(10, 0);
+    }
+    // aim the quotient at 67..68 bits: 64 to keep and guard bits, with the
+    // remainder below them sticky
+    let shift = 67 - (num.bits() as i64 - den.bits() as i64);
+    if shift > 0 {
+        num.shl(shift as usize);
+    } else {
+        den.shl(shift.unsigned_abs() as usize);
+    }
+    let (q, rem_zero) = num.div_small_quotient(&den);
+    Some(F80::round(false, q, -shift, !rem_zero))
+}
+
+// A little-endian base-2^32 natural number: just what `decimal_to_f80` needs.
+struct Big(Vec<u32>);
+
+impl Big {
+    fn from_u32(v: u32) -> Self {
+        Self(vec![v])
+    }
+
+    // self = self * m + a
+    fn mul_add(&mut self, m: u32, a: u32) {
+        let mut carry = u64::from(a);
+        for limb in &mut self.0 {
+            let t = u64::from(*limb) * u64::from(m) + carry;
+            *limb = t as u32;
+            carry = t >> 32;
+        }
+        if carry != 0 {
+            self.0.push(carry as u32);
+        }
+    }
+
+    fn trim(&mut self) {
+        while self.0.len() > 1 && self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+    }
+
+    fn bits(&self) -> usize {
+        let top = self.0.iter().rposition(|&l| l != 0);
+        top.map_or(0, |i| i * 32 + 32 - self.0[i].leading_zeros() as usize)
+    }
+
+    fn shl(&mut self, n: usize) {
+        let (limbs, bits) = (n / 32, n % 32);
+        let mut out = vec![0u32; limbs];
+        let mut carry = 0u32;
+        for &l in &self.0 {
+            out.push(if bits == 0 { l } else { (l << bits) | carry });
+            carry = if bits == 0 { 0 } else { l >> (32 - bits) };
+        }
+        out.push(carry);
+        self.0 = out;
+        self.trim();
+    }
+
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let (a, b) = (self.bits(), other.bits());
+        if a != b {
+            return a.cmp(&b);
+        }
+        for i in (0..self.0.len().max(other.0.len())).rev() {
+            let (x, y) = (self.0.get(i).unwrap_or(&0), other.0.get(i).unwrap_or(&0));
+            if x != y {
+                return x.cmp(y);
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    // self -= other, given self >= other
+    fn sub(&mut self, other: &Self) {
+        let mut borrow = 0i64;
+        for i in 0..self.0.len() {
+            let t = i64::from(self.0[i]) - i64::from(*other.0.get(i).unwrap_or(&0)) - borrow;
+            self.0[i] = t as u32;
+            borrow = i64::from(t < 0);
+        }
+        self.trim();
+    }
+
+    // The quotient `self / den` — under 2^72 by the caller's scaling — by
+    // restoring binary long division, and whether it was exact.
+    fn div_small_quotient(mut self, den: &Self) -> (u128, bool) {
+        let mut q = 0u128;
+        for i in (0..72).rev() {
+            let mut d = Self(den.0.clone());
+            d.shl(i);
+            if self.cmp(&d) != std::cmp::Ordering::Less {
+                self.sub(&d);
+                q |= 1 << i;
+            }
+        }
+        (q, self.bits() == 0)
+    }
+}
+
 enum ParsedIntLen {
     Std(IntLen),
     BitInt,
@@ -928,6 +1112,7 @@ enum ParsedIntLen {
 enum ParsedPPNumber {
     Int { value: u64, unsigned: bool, len: ParsedIntLen, decimal: bool },
     Float { value: f64, suf: FloatSuf },
+    LongDouble(F80),
 }
 
 /// One decoded element of a char constant or string literal.

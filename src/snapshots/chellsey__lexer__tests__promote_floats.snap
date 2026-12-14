@@ -27,9 +27,11 @@ expression: kinds(&toks)
         value: 1e-10,
         suf: Double,
     },
-    FloatConst {
-        value: 15000000000.0,
-        suf: LongDouble,
+    LongDoubleConst {
+        value: F80 {
+            sign_exp: 16416,
+            mant: 16106127360000000000,
+        },
     },
     FloatConst {
         value: 1000.5,
@@ -63,8 +65,10 @@ expression: kinds(&toks)
         value: 8.0,
         suf: Float,
     },
-    FloatConst {
-        value: 0.1875,
-        suf: LongDouble,
+    LongDoubleConst {
+        value: F80 {
+            sign_exp: 16380,
+            mant: 13835058055282163712,
+        },
     },
 ]

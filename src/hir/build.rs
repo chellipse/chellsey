@@ -68,6 +68,7 @@ fn abi_param(ty: ScalarTy) -> AbiParam {
         ScalarTy::Ptr => AbiParam::ptr(),
         ScalarTy::Float => AbiParam::wide(Type::F32).expect("f32 is a wide ABI slot"),
         ScalarTy::Double => AbiParam::wide(Type::F64).expect("f64 is a wide ABI slot"),
+        ScalarTy::LongDouble => AbiParam::wide(Type::F80).expect("f80 is a wide ABI slot"),
         ScalarTy::Int(i) => {
             let sign = if i.is_signed() {
                 Signedness::Signed
@@ -121,7 +122,10 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
             let size = scalar.layout().expect("members are complete").size;
             let float = matches!(scalar, CType::Float | CType::Double);
             for b in offset..(offset + size).min(16) {
-                if float {
+                // a `long double` claims its padding too (X87, X87UP)
+                if *scalar == CType::LongDouble {
+                    bytes.x87 |= 1 << b;
+                } else if float {
                     bytes.float |= 1 << b;
                 } else {
                     bytes.int |= 1 << b;
@@ -1100,6 +1104,7 @@ impl FnGen {
         match e.kind() {
             ValExprKind::IntLit(v) => Value::Const(*v),
             ValExprKind::FloatLit(v) => Value::FConst(*v),
+            ValExprKind::LongDoubleLit(v) => Value::F80Const(*v),
             ValExprKind::FloatNeg(expr) => {
                 let v = self.val(items, expr);
                 let dst = self.new_temp();

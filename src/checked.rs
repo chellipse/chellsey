@@ -53,8 +53,8 @@
 use crate::ast::{CType, Conv, IntTy, Layout, PTRDIFF};
 use crate::diagnostic::Span;
 use crate::types::{
-    DeclId, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred, IdTable, LabelId, Linkage,
-    LoopId, ObjId, SwitchId, Type,
+    DeclId, F80, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred, IdTable, LabelId,
+    Linkage, LoopId, ObjId, SwitchId, Type,
 };
 
 /// A scalar value type that can flow through a checked expression
@@ -65,18 +65,19 @@ pub enum ScalarTy {
     Ptr,
     Float,
     Double,
+    LongDouble,
 }
 
 impl ScalarTy {
     pub fn int(self) -> Option<IntTy> {
         match self {
             Self::Int(i) => Some(i),
-            Self::Ptr | Self::Float | Self::Double => None,
+            Self::Ptr | Self::Float | Self::Double | Self::LongDouble => None,
         }
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, Self::Float | Self::Double)
+        matches!(self, Self::Float | Self::Double | Self::LongDouble)
     }
 
     pub fn is_signed(self) -> bool {
@@ -95,6 +96,7 @@ impl ScalarTy {
             Self::Ptr => Type::Ptr,
             Self::Float => Type::F32,
             Self::Double => Type::F64,
+            Self::LongDouble => Type::F80,
         }
     }
 
@@ -102,7 +104,7 @@ impl ScalarTy {
     pub fn wrap(self) -> Conv {
         match self {
             Self::Int(i) => i.wrap(),
-            Self::Ptr | Self::Float | Self::Double => Conv::Keep,
+            Self::Ptr | Self::Float | Self::Double | Self::LongDouble => Conv::Keep,
         }
     }
 
@@ -113,14 +115,18 @@ impl ScalarTy {
         let from = match self {
             Self::Int(i) => i,
             Self::Ptr => IntTy::ULong,
-            Self::Float | Self::Double => unreachable!("float conversions have no `Conv`"),
+            Self::Float | Self::Double | Self::LongDouble => {
+                unreachable!("float conversions have no `Conv`")
+            }
         };
         match to {
             Self::Ptr => Conv::Keep,
             Self::Int(to) if to.holds(from) => Conv::Keep,
             Self::Int(IntTy::Bool) => Conv::Test,
             Self::Int(to) => to.wrap(),
-            Self::Float | Self::Double => unreachable!("float conversions have no `Conv`"),
+            Self::Float | Self::Double | Self::LongDouble => {
+                unreachable!("float conversions have no `Conv`")
+            }
         }
     }
 }
@@ -133,6 +139,7 @@ pub enum ScalarCType {
     Ptr(Box<CType>),
     Float,
     Double,
+    LongDouble,
 }
 
 impl ScalarCType {
@@ -142,6 +149,7 @@ impl ScalarCType {
             Self::Ptr(_) => ScalarTy::Ptr,
             Self::Float => ScalarTy::Float,
             Self::Double => ScalarTy::Double,
+            Self::LongDouble => ScalarTy::LongDouble,
         }
     }
 
@@ -155,6 +163,7 @@ impl ScalarCType {
             Self::Ptr(inner) => CType::Ptr(inner.clone()),
             Self::Float => CType::Float,
             Self::Double => CType::Double,
+            Self::LongDouble => CType::LongDouble,
         }
     }
 
@@ -164,6 +173,7 @@ impl ScalarCType {
             Self::Ptr(inner) => CType::Ptr(inner),
             Self::Float => CType::Float,
             Self::Double => CType::Double,
+            Self::LongDouble => CType::LongDouble,
         }
     }
 
@@ -173,6 +183,7 @@ impl ScalarCType {
             (Self::Ptr(a), Self::Ptr(b)) => Some(Self::Ptr(Box::new(a.composite(b)?))),
             (Self::Float, Self::Float) => Some(Self::Float),
             (Self::Double, Self::Double) => Some(Self::Double),
+            (Self::LongDouble, Self::LongDouble) => Some(Self::LongDouble),
             _ => None,
         }
     }
@@ -1123,6 +1134,14 @@ impl ValExpr {
         Self { kind: ValExprKind::FloatLit(value), ty, span }
     }
 
+    pub(crate) fn long_double_lit(value: F80, span: Span) -> Self {
+        Self {
+            kind: ValExprKind::LongDoubleLit(value),
+            ty: ScalarTy::LongDouble,
+            span,
+        }
+    }
+
     pub(crate) fn float_neg(expr: ValExpr, span: Span) -> Self {
         let ty = expr.ty();
         assert!(ty.is_float(), "FloatNeg requires a floating operand");
@@ -1424,6 +1443,7 @@ impl ValExpr {
 pub enum ValExprKind {
     IntLit(i64),
     FloatLit(f64),
+    LongDoubleLit(F80),
     FloatNeg(Box<ValExpr>),
     FloatBin {
         op: FBinOp,

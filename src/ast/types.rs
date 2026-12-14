@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::diagnostic::Span;
 use crate::lexer::{IntLen, IntSuf};
-use crate::types::CastKind;
+use crate::types::{CastKind, F80};
 
 /// Type qualifiers (N3220 6.7.4) as a bitset: a type carries one `Quals` at
 /// each derivation level instead of a bool per qualifier, so adding
@@ -65,6 +65,7 @@ pub enum CType {
     Int(IntTy),
     Float,
     Double,
+    LongDouble,
     Ptr(Box<CType>),
     Array(Box<CType>, Option<u64>),
     Func(Box<FuncTy>),
@@ -500,6 +501,8 @@ impl CType {
             CType::Int(i) => scalar(u64::from(i.bits() / 8)),
             CType::Float => scalar(4),
             CType::Double | CType::Ptr(_) => scalar(8),
+            // x87 extended: 10 value bytes padded to 16 (psABI §3.1.2)
+            CType::LongDouble => scalar(16),
             CType::Array(elem, Some(n)) => {
                 let elem = elem.layout()?;
                 Some(Layout { size: elem.size * n, align: elem.align })
@@ -555,6 +558,7 @@ impl CType {
             CType::Int(_)
                 | CType::Float
                 | CType::Double
+                | CType::LongDouble
                 | CType::Ptr(_)
                 | CType::Array(..)
                 | CType::Record(_)
@@ -773,6 +777,7 @@ impl fmt::Display for CType {
             CType::Int(i) => write!(f, "{i}")?,
             CType::Float => f.write_str("float")?,
             CType::Double => f.write_str("double")?,
+            CType::LongDouble => f.write_str("long double")?,
             CType::Record(r) => write!(f, "{r}")?,
             CType::Enum(e) => write!(f, "{e}")?,
             CType::Ptr(_) | CType::Array(..) | CType::Func(_) | CType::Qual(..) => {
@@ -1182,6 +1187,8 @@ pub enum ExprKind {
     // a plain string literal's decoded bytes, adjacent literals already
     // concatenated (6.4.5p5) and without the terminating null character
     StrLit { value: Vec<u8> },
+    // an `L`-suffixed floating constant, of type `long double`
+    LongDoubleLit { value: F80 },
     Ident { name: String },
     Unary { op: UnOp, expr: Box<Expr> },
     Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },

@@ -734,6 +734,56 @@ mod tests {
         }
     }
 
+    // reference bits (sign/exponent, significand) from gcc on x86-64
+    #[test]
+    fn long_double_constants_round_once_to_f80() {
+        for (s, sign_exp, mant) in [
+            ("0.1L", 0x3FFB, 0xCCCCCCCCCCCCCCCD),
+            ("2.5L", 0x4000, 0xA000000000000000),
+            ("1e4932L", 0x7FFE, 0xD72CB2A95C7EF6CD),
+            ("1.18973149535723176502e+4932L", 0x7FFE, 0xFFFFFFFFFFFFFFFF),
+            ("1.18973149535723176509e+4932L", 0x7FFF, 0x8000000000000000),
+            ("3.64519953188247460253e-4951L", 0x0000, 0x0000000000000001),
+            ("1.8225997659412373012e-4951L", 0x0000, 0x0000000000000000),
+            ("1.8225997659412373013e-4951L", 0x0000, 0x0000000000000001),
+            ("3.3621031431120935063e-4932L", 0x0001, 0x8000000000000000),
+            ("0.3333333333333333333333333L", 0x3FFD, 0xAAAAAAAAAAAAAAAB),
+            ("1e-4960L", 0x0000, 0x0000000000000000),
+            ("0e5L", 0x0000, 0x0000000000000000),
+            ("6.02214076e23L", 0x404D, 0xFF0C2E52BE28B98C),
+            (
+                "1.0000000000000000000542101086242752217L",
+                0x3FFF,
+                0x8000000000000000,
+            ),
+            ("4.9406564584124654e-324L", 0x3BCC, 0xFFFFFFFFFFFFFF64),
+            (
+                "123456789012345678901234567890.0L",
+                0x405F,
+                0xC77487FB61B9F077,
+            ),
+            ("18446744073709551617.0L", 0x403F, 0x8000000000000000),
+            ("18446744073709551618.0L", 0x403F, 0x8000000000000001),
+            ("18446744073709551619.0L", 0x403F, 0x8000000000000002),
+            ("55340232221128654849.0L", 0x4040, 0xC000000000000000),
+            ("0x1p-16445L", 0x0000, 0x0000000000000001),
+            ("0x1.fffffffffffffffep16383L", 0x7FFE, 0xFFFFFFFFFFFFFFFF),
+            ("0x1.ffffffffffffffffp16383L", 0x7FFF, 0x8000000000000000),
+            ("0x1.00000000000000018p0L", 0x3FFF, 0x8000000000000001),
+        ] {
+            match lex_str(s)[0].kind {
+                TokenKind::LongDoubleConst { value } => {
+                    assert_eq!((value.sign_exp, value.mant), (sign_exp, mant), "{s}");
+                }
+                ref other => panic!("{s}: {other:?}"),
+            }
+        }
+        let err = promote_all(tokenize("1e+L"), LangMode::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid floating constant"), "{err}");
+    }
+
     #[test]
     fn promote_chars() {
         let toks = lex_str(r#"'a' '\n' '\0' '\x41' '\'' '\102'"#);

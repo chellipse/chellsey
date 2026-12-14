@@ -17,8 +17,8 @@ use crate::checked::{
 };
 use crate::diagnostic::{Error, Span};
 use crate::types::{
-    DataReloc, DeclId, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred, Id, LabelId,
-    LangMode, Linkage, LoopId, ObjId, RelocTarget, Std, SwitchId,
+    DataReloc, DeclId, F80, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred, Id,
+    LabelId, LangMode, Linkage, LoopId, ObjId, RelocTarget, Std, SwitchId,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -427,6 +427,21 @@ fn fold_float_cast(value: f64, to: IntTy, span: &Span) -> ConstVal {
     )))
 }
 
+// `fold_float_cast` for a `long double` constant, read exactly as `f80`.
+fn fold_long_double_cast(value: F80, to: IntTy, span: &Span) -> ConstVal {
+    if to == IntTy::Bool {
+        return ConstVal::Known(!value.is_zero() as i64);
+    }
+    let (lo, hi) = to.range();
+    match value.trunc_i128() {
+        Some(t) if (lo..=hi).contains(&t) => ConstVal::Known(t as i64),
+        _ => ConstVal::Ub(
+            span.clone()
+                .into_error(anyhow!("`long double` constant is out of range of `{to}`")),
+        ),
+    }
+}
+
 fn exact_int(r: i128, ty: IntTy, span: &Span) -> ConstVal {
     if ty.wrap().apply(r as i64) as i128 == r {
         ConstVal::Known(r as i64)
@@ -500,7 +515,7 @@ struct PtrMeta {
 enum ValTy<'a> {
     Int(IntTy),
     Ptr(&'a CType),
-    // `ScalarTy::Float` or `ScalarTy::Double`
+    // `ScalarTy::Float`, `ScalarTy::Double`, or `ScalarTy::LongDouble`
     Float(ScalarTy),
 }
 
@@ -548,7 +563,7 @@ impl CheckedVal {
     fn from_scalar(val: ValExpr, ty: CType, const_val: ConstVal) -> Self {
         let quals = ty.quals();
         match ty.without_top_quals() {
-            CType::Int(_) | CType::Enum(_) | CType::Float | CType::Double => {
+            CType::Int(_) | CType::Enum(_) | CType::Float | CType::Double | CType::LongDouble => {
                 Self { val, ptr: None, quals, const_val }
             }
             CType::Ptr(pointee) => Self {
@@ -580,7 +595,9 @@ impl CheckedVal {
         match (self.scalar_ty(), &self.ptr) {
             (ScalarTy::Int(i), None) => ValTy::Int(i),
             (ScalarTy::Ptr, Some(p)) => ValTy::Ptr(&p.pointee),
-            (f @ (ScalarTy::Float | ScalarTy::Double), None) => ValTy::Float(f),
+            (f @ (ScalarTy::Float | ScalarTy::Double | ScalarTy::LongDouble), None) => {
+                ValTy::Float(f)
+            }
             _ => unreachable!("CheckedVal pointer metadata matches ScalarTy"),
         }
     }
@@ -648,9 +665,12 @@ impl PlaceTy {
             CType::Void => Self::Void,
             CType::Array(elem, len) => Self::Array { elem: elem.clone(), len: *len },
             CType::Record(_) => Self::Record(ty),
-            CType::Int(_) | CType::Enum(_) | CType::Ptr(_) | CType::Float | CType::Double => {
-                Self::Scalar(ty)
-            }
+            CType::Int(_)
+            | CType::Enum(_)
+            | CType::Ptr(_)
+            | CType::Float
+            | CType::Double
+            | CType::LongDouble => Self::Scalar(ty),
             CType::Func(sig) => Self::Func((**sig).clone()),
             CType::Nullptr => {
                 unreachable!(
@@ -2924,6 +2944,11 @@ impl Sema {
                 None => static_const(&v.val),
             },
             ScalarTy::Ptr | ScalarTy::Float | ScalarTy::Double => static_const(&v.val),
+            ScalarTy::LongDouble => {
+                return Err(span.into_error(anyhow!(
+                    "`long double` objects with static storage duration are not yet supported (TBD)"
+                )));
+            }
         };
         let Some(value) = value else {
             return Err(span.into_error(anyhow!("initializer element is not constant")));
@@ -3606,6 +3631,14 @@ impl Sema {
                 _ => Ok(rvalue_conversion(self.check_ident(&name, span)?)?),
             },
             ExprKind::StrLit { value } => Ok(rvalue_conversion(self.string_literal(value, span))?),
+            ExprKind::LongDoubleLit { value } => {
+                let val = ValExpr::long_double_lit(value, span);
+                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                    val,
+                    CType::LongDouble,
+                    ConstVal::NotIce,
+                )))
+            }
             ExprKind::Deref { expr: inner } => {
                 Ok(rvalue_conversion(self.check_deref(*inner, span)?)?)
             }
@@ -4110,9 +4143,11 @@ impl Sema {
                 )))
             }
             // a floating side computes in the floating common type (6.5.16.2p3)
-            (CType::Int(_) | CType::Float | CType::Double, ValTy::Int(_) | ValTy::Float(_))
-                if (rhs.scalar_ty().is_float() || !place_ty.is_integer())
-                    && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) =>
+            (
+                CType::Int(_) | CType::Float | CType::Double | CType::LongDouble,
+                ValTy::Int(_) | ValTy::Float(_),
+            ) if (rhs.scalar_ty().is_float() || !place_ty.is_integer())
+                && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) =>
             {
                 let place_sty = scalar_ty_of(&place_ty);
                 let comp_ty = float_common(place_sty, rhs.scalar_ty());
@@ -4233,9 +4268,10 @@ impl Sema {
             }));
         }
         // a floating constant as the immediate operand of a cast (6.6p6)
-        let float_lit = match inner.kind {
-            ExprKind::FloatLit { value, .. } => Some(value),
-            _ => None,
+        let (float_lit, long_double_lit) = match inner.kind {
+            ExprKind::FloatLit { value, .. } => (Some(value), None),
+            ExprKind::LongDoubleLit { value } => (None, Some(value)),
+            _ => (None, None),
         };
         let operand = self.check_val(inner)?;
         // `nullptr` casts to a pointer type or `bool`, never to another integer (6.3.1.2)
@@ -4269,8 +4305,9 @@ impl Sema {
         let is_void_ptr_npc = matches!(target.unqual_top(), CType::Ptr(inner) if *inner.unqual_top() == CType::Void)
             && from_ty.int().is_some()
             && operand.const_val.is_zero();
-        let const_val = match (float_lit, target_sty.int()) {
-            (Some(value), Some(to)) => fold_float_cast(value, to, &span),
+        let const_val = match (float_lit, long_double_lit, target_sty.int()) {
+            (Some(value), _, Some(to)) => fold_float_cast(value, to, &span),
+            (_, Some(value), Some(to)) => fold_long_double_cast(value, to, &span),
             _ => operand.const_val.convert(from_ty, target_sty),
         };
         let val = ValExpr::convert(operand.val, target_sty, span);
@@ -4613,7 +4650,8 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
         ExprKind::Nullptr
         | ExprKind::IntLit { .. }
         | ExprKind::FloatLit { .. }
-        | ExprKind::StrLit { .. } => false,
+        | ExprKind::StrLit { .. }
+        | ExprKind::LongDoubleLit { .. } => false,
         ExprKind::Ident { name: n } => n == name,
         ExprKind::Unary { expr, .. }
         | ExprKind::IncDec { expr, .. }
@@ -4861,7 +4899,9 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool) -> bool {
         }
         (CType::Int(a), CType::Int(b)) => a == b,
         (CType::Enum(a), CType::Enum(b)) => a == b,
-        (CType::Float, CType::Float) | (CType::Double, CType::Double) => true,
+        (CType::Float, CType::Float)
+        | (CType::Double, CType::Double)
+        | (CType::LongDouble, CType::LongDouble) => true,
         (a @ CType::Record(_), b @ CType::Record(_)) => a.compatible(b),
         // function types carry no qualifiers of their own; their returns and
         // (adjusted) parameters must be compatible (6.7.7.4p14)
@@ -4886,8 +4926,8 @@ fn convert_assign(dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
         (CType::Enum(_), ValTy::Int(_)) => true,
         (CType::Enum(_), ValTy::Float(_)) => true,
         // arithmetic types convert to one another (6.5.16.1p1)
-        (CType::Int(_) | CType::Float | CType::Double, ValTy::Float(_))
-        | (CType::Float | CType::Double, ValTy::Int(_)) => true,
+        (CType::Int(_) | CType::Float | CType::Double | CType::LongDouble, ValTy::Float(_))
+        | (CType::Float | CType::Double | CType::LongDouble, ValTy::Int(_)) => true,
         _ => false,
     };
     if !ok {
@@ -5012,7 +5052,9 @@ fn check_float_binary(
 /// (6.3.1.8p1), at least one of `a`/`b` being floating: the wider floating
 /// type wins, and an integer operand converts to the other's type.
 fn float_common(a: ScalarTy, b: ScalarTy) -> ScalarTy {
-    if a == ScalarTy::Double || b == ScalarTy::Double {
+    if a == ScalarTy::LongDouble || b == ScalarTy::LongDouble {
+        ScalarTy::LongDouble
+    } else if a == ScalarTy::Double || b == ScalarTy::Double {
         ScalarTy::Double
     } else {
         ScalarTy::Float
@@ -5023,6 +5065,7 @@ fn float_ctype(ty: ScalarTy) -> CType {
     match ty {
         ScalarTy::Float => CType::Float,
         ScalarTy::Double => CType::Double,
+        ScalarTy::LongDouble => CType::LongDouble,
         other => unreachable!("float_ctype takes a floating type, not `{other:?}`"),
     }
 }
@@ -5136,6 +5179,7 @@ fn scalar_ty_of(ty: &CType) -> ScalarTy {
         CType::Ptr(_) => ScalarTy::Ptr,
         CType::Float => ScalarTy::Float,
         CType::Double => ScalarTy::Double,
+        CType::LongDouble => ScalarTy::LongDouble,
         other => unreachable!("scalar_ty_of takes a scalar type, not `{other}`"),
     }
 }
@@ -5151,6 +5195,7 @@ fn erase_scalar(ty: &CType) -> ScalarCType {
         CType::Ptr(inner) => ScalarCType::Ptr(inner),
         CType::Float => ScalarCType::Float,
         CType::Double => ScalarCType::Double,
+        CType::LongDouble => ScalarCType::LongDouble,
         other => unreachable!("erase_scalar takes a scalar type, not `{other}`"),
     }
 }
@@ -5183,11 +5228,11 @@ fn record_value_layout(ty: &CType) -> Option<Layout> {
 }
 
 /// Validate a `CType` as a scalar in the currently supported subset: integer
-/// types (`bool`..`long long`, both signednesses), `float`, `double`, and
-/// pointers to `void`, any supported object, or a supported function.
+/// types (`bool`..`long long`, both signednesses), the real floating types,
+/// and pointers to `void`, any supported object, or a supported function.
 fn into_supported_scalar(ty: CType) -> std::result::Result<CType, CType> {
     match ty.unqual_top() {
-        CType::Int(_) | CType::Float | CType::Double => Ok(ty),
+        CType::Int(_) | CType::Float | CType::Double | CType::LongDouble => Ok(ty),
         CType::Enum(e) if e.0.underlying().is_some() => Ok(ty),
         CType::Ptr(inner) if supported_pointee(inner) => Ok(ty),
         _ => Err(ty),
@@ -5200,7 +5245,12 @@ fn supported_object(ty: &CType) -> bool {
     match ty.unqual_top() {
         CType::Array(elem, _) => supported_object(elem),
         CType::Ptr(inner) => supported_pointee(inner),
-        CType::Int(_) | CType::Enum(_) | CType::Float | CType::Double | CType::Record(_) => true,
+        CType::Int(_)
+        | CType::Enum(_)
+        | CType::Float
+        | CType::Double
+        | CType::LongDouble
+        | CType::Record(_) => true,
         _ => false,
     }
 }
@@ -5338,7 +5388,7 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
     let in_type = |x: f64| match e.ty() {
         ScalarTy::Float => Some(StaticConst::Float(f64::from(x as f32))),
         ScalarTy::Double => Some(StaticConst::Float(x)),
-        ScalarTy::Int(_) | ScalarTy::Ptr => None,
+        ScalarTy::Int(_) | ScalarTy::Ptr | ScalarTy::LongDouble => None,
     };
     match e.kind() {
         ValExprKind::IntLit(v) => Some(StaticConst::Int(*v)),
@@ -5389,7 +5439,7 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
                 ScalarTy::Float | ScalarTy::Double => in_type(x),
                 ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int((x != 0.0) as i64)),
                 ScalarTy::Int(i) => float_to_int(x, i).map(StaticConst::Int),
-                ScalarTy::Ptr => None,
+                ScalarTy::Ptr | ScalarTy::LongDouble => None,
             },
             // an address survives a cast to a pointer, or (GNU C) to an
             // integer type wide enough to hold it; a narrowing cast truncates
