@@ -844,6 +844,9 @@ pub enum AttrArgs {
     None,
     Empty,
     StringLit(String),
+    // One identifier argument (`mode(QI)`), kept for the attributes that
+    // take a name (today only `mode`).
+    Ident(String),
     Other,
 }
 

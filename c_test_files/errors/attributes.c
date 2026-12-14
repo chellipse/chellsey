@@ -57,3 +57,35 @@ int main(void) { return f(); }
 // tbd: `constructor` attribute is not yet supported (TBD)
 __attribute__((constructor)) int f(void) { return 0; }
 int main(void) { return f(); }
+// ---
+// error: unknown machine mode `BOGUS`
+typedef int A __attribute__((mode(BOGUS)));
+int main(void) { A x = 1; return (int)sizeof(x); }
+// ---
+// tbd: `mode(TI)` attribute is not yet supported (TBD)
+typedef int A __attribute__((mode(TI)));
+int main(void) { A x = 1; return (int)sizeof(x); }
+// ---
+// error: wrong number of arguments specified for `mode` attribute
+typedef int A __attribute__((mode()));
+int main(void) { A x = 1; return (int)sizeof(x); }
+// ---
+// error: mode `SI` applied to inappropriate type
+typedef float F __attribute__((mode(SI)));
+int main(void) { F x = 1; return (int)sizeof(x); }
+// ---
+// error: mode `QI` applied to inappropriate type
+typedef _Bool B __attribute__((mode(QI)));
+int main(void) { B x = 1; return (int)sizeof(x); }
+// ---
+// error: mode `QI` applied to inappropriate type
+__attribute__((mode(QI))) int f(void) { return 1; }
+int main(void) { return f(); }
+// ---
+// error: invalid pointer mode `QI`
+int *p __attribute__((mode(QI)));
+int main(void) { return p != 0; }
+// ---
+// error: mode `QI` applied to inappropriate type
+__attribute__((mode(QI))) int arr[3];
+int main(void) { return (int)sizeof(arr); }

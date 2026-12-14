@@ -337,6 +337,13 @@ impl Parser {
             kinds.push(tok.kind);
             self.consume(1);
         }
+        if kinds.len() == 1 {
+            match &kinds[0] {
+                TokenKind::Ident { value } => return Ok(AttrArgs::Ident(value.clone())),
+                TokenKind::Kw(kw) => return Ok(AttrArgs::Ident(kw.as_ref().to_owned())),
+                _ => {}
+            }
+        }
         let mut string: Option<String> = Some(String::new());
         for kind in &kinds {
             match kind {

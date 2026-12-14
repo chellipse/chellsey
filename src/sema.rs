@@ -978,11 +978,13 @@ impl Sema {
                 }
                 ExtDeclKind::TagDecl(spec, attrs) => {
                     self.check_attrs(&attrs)?;
+                    self.reject_mode_attrs(&attrs)?;
                     self.resolve_record(&spec, true)?;
                 }
                 ExtDeclKind::EnumDecl(spec, attrs) => {
                     self.check_attrs(&attrs)?;
-                    self.resolve_enum(&spec, true)?;
+                    let enumeration = self.resolve_enum(&spec, true)?;
+                    self.apply_mode_attrs(CType::Enum(enumeration), &attrs)?;
                 }
                 ExtDeclKind::Decl(items, aligns) => {
                     if items
@@ -1270,6 +1272,44 @@ impl Sema {
     // everything else (standard attributes in a merely warned-about
     // position, unknown attributes, `gnu::`/`clang::` scoped ones) is
     // accepted and ignored — no attribute here has a codegen effect.
+    // Is this a GNU `mode` attribute (`__attribute__((mode(...)))`,
+    // `__attribute__((__mode__(...)))`, or `[[gnu::mode(...))]]`)?
+    fn is_mode_attr(attr: &ast::Attr) -> bool {
+        attr.name == "mode"
+            && (attr.style == ast::AttrStyle::Gnu
+                || matches!(attr.prefix.as_deref(), Some("gnu" | "__gnu__")))
+    }
+
+    // A `mode` attribute on something that is not a type (a function, say)
+    // is an error in gcc, not a silent ignore.
+    fn reject_mode_attrs(&self, attrs: &[ast::Attr]) -> Result<()> {
+        for attr in attrs {
+            if Self::is_mode_attr(attr) {
+                let name = mode_attr_name(attr)?;
+                return Err(attr
+                    .span
+                    .clone()
+                    .into_error(anyhow!("mode `{name}` applied to inappropriate type")));
+            }
+        }
+        Ok(())
+    }
+
+    // Apply any `mode` attributes to `ty`, as gcc does for the integer
+    // (and matching floating) modes x86-64 defines. Signedness comes from
+    // the base type; the mode supplies the width.
+    fn apply_mode_attrs(&self, ty: CType, attrs: &[ast::Attr]) -> Result<CType> {
+        let mut ty = ty;
+        for attr in attrs {
+            if !Self::is_mode_attr(attr) {
+                continue;
+            }
+            let name = mode_attr_name(attr)?;
+            ty = apply_one_mode(ty, &name, attr)?;
+        }
+        Ok(ty)
+    }
+
     fn check_attrs(&mut self, attrs: &[ast::Attr]) -> Result<()> {
         for attr in attrs {
             // `[[gnu::packed]]` is the GNU attribute too
@@ -1294,6 +1334,8 @@ impl Sema {
     ) -> Result<(FuncId, QFuncTy, Vec<ProtoParam>, ProtoEnums)> {
         self.check_attrs(&header.attrs)?;
         self.check_attrs(&header.func_attrs)?;
+        self.reject_mode_attrs(&header.attrs)?;
+        self.reject_mode_attrs(&header.func_attrs)?;
         check_storage_class(
             header.storage,
             if file_scope {
@@ -1537,13 +1579,24 @@ impl Sema {
             ty = match d {
                 Derived::Ptr(quals, pattrs) => {
                     self.check_attrs(&pattrs)?;
-                    CType::qualified(quals, CType::Ptr(Box::new(ty)))
+                    // A `mode` after the `*` names the pointer type itself:
+                    // only the 64-bit modes are valid there.
+                    self.apply_mode_attrs(
+                        CType::qualified(quals, CType::Ptr(Box::new(ty))),
+                        &pattrs,
+                    )?
                 }
-                Derived::Array(dim) => self.array_of(ty, dim)?,
+                Derived::Array(dim) => {
+                    // A `mode` after the `[...]` would name the array type,
+                    // which no mode fits.
+                    self.reject_mode_attrs(&dim.attrs)?;
+                    self.array_of(ty, dim)?
+                }
                 // `FuncTy` carries no prototype flag, so a nested `()` is
                 // representable only where it means `(void)` (C23 6.7.7.4p13).
                 Derived::Func { params, varargs, empty_parens, kr_names, span, attrs: fattrs } => {
                     self.check_attrs(&fattrs)?;
+                    self.reject_mode_attrs(&fattrs)?;
                     if !kr_names.is_empty() {
                         return Err(span.into_error(anyhow!(
                             "parameter names without types in a function declaration"
@@ -1567,6 +1620,9 @@ impl Sema {
                 }
             };
         }
+        // A `mode` in the specifier run names the whole type the declarator
+        // derives, as gcc has it: on `int arr[3]` it meets the array.
+        ty = self.apply_mode_attrs(ty, &parsed.attrs)?;
         check_restrict(&ty, span)?;
         Ok(ty)
     }
@@ -2045,14 +2101,14 @@ impl Sema {
         // shared by one declaration's declarators resolves only once
         let mut align_cache: HashMap<u32, Option<(u64, Span)>> = HashMap::new();
         for decl in decls {
-            let (ty, name, bits, aligns, align_group, span) = match decl {
+            let (ty, name, bits, attrs, aligns, align_group, span) = match decl {
                 MemberDecl::StaticAssert { expr, message, span } => {
                     self.check_static_assert(expr, message, &span)?;
                     continue;
                 }
                 MemberDecl::Field { ty, name, bits, attrs, aligns, align_group, span } => {
                     self.check_attrs(&attrs)?;
-                    (ty, name, bits, aligns, align_group, span)
+                    (ty, name, bits, attrs, aligns, align_group, span)
                 }
             };
             let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
@@ -2063,6 +2119,7 @@ impl Sema {
                 && matches!(&ty.base, ParsedBase::Record { spec, .. }
                     if spec.tag.is_none() && spec.members.is_some());
             let ty = self.resolve_type(ty, &span)?;
+            let ty = self.apply_mode_attrs(ty, &attrs)?;
             // `alignas` on a member raises its alignment (and so the
             // record's); it never lowers it below the natural alignment.
             let member_align = match align_group {
@@ -2275,6 +2332,7 @@ impl Sema {
                 check_func_specs(p.func_specs, "parameter", p.name.as_deref(), &p.span)?;
                 let register = p.storage.class == Some(StorageClass::Register);
                 let raw_ty = this.resolve_type(p.ty, &p.span)?;
+                let raw_ty = this.apply_mode_attrs(raw_ty, &p.attrs)?;
                 // Parameter adjustment (N3220 6.7.6.3p7–p8).
                 let ty = match raw_ty.unqual_top().clone() {
                     CType::Array(elem, _) => CType::Ptr(elem),
@@ -2629,6 +2687,7 @@ impl Sema {
                 .into_error(anyhow!("typedef `{name}` cannot have an initializer")));
         }
         let ty = self.resolve_type(item.ty, &item.span)?;
+        let ty = self.apply_mode_attrs(ty, &item.attrs)?;
         enum Prev {
             SameTypedef,
             OtherTypedef,
@@ -2870,6 +2929,7 @@ impl Sema {
         }
         let name = item.name;
         let ty = self.resolve_type(item.ty, &item.span)?;
+        let ty = self.apply_mode_attrs(ty, &item.attrs)?;
         let mut init = item.init;
         // a string literal completes a compatible character array's unknown
         // bound with its own length, terminator included (6.7.10p14–p15, p25)
@@ -3060,8 +3120,9 @@ impl Sema {
             }
             CheckedOptVal::Agg(a) => {
                 let qual_ty = CType::qualified(quals, a.ty.clone());
+                let qual_ty = self.apply_mode_attrs(qual_ty, &item.attrs)?;
                 check_restrict(&qual_ty, &item.span)?;
-                let layout = a.ty.layout().expect("aggregate initializer is complete");
+                let layout = qual_ty.layout().expect("aggregate initializer is complete");
                 let align = if let Some(&(req_align, ref align_span)) = explicit_align {
                     if req_align < layout.align {
                         return Err(align_span.clone().into_error(anyhow!(
@@ -3076,7 +3137,7 @@ impl Sema {
                 let obj = self.info.insert_local(
                     func,
                     name.clone(),
-                    ObjectTy::Record { ty: a.ty.without_top_quals(), layout },
+                    ObjectTy::Record { ty: qual_ty.without_top_quals(), layout },
                     item.span.clone(),
                 );
                 if register {
@@ -3094,7 +3155,15 @@ impl Sema {
             }
         };
         let qual_ty = CType::qualified(quals, v.to_ctype());
+        let qual_ty = self.apply_mode_attrs(qual_ty, &item.attrs)?;
         check_restrict(&qual_ty, &item.span)?;
+        // A `mode` may narrow the inferred type; the initializer value
+        // converts to it as by assignment.
+        let v = if item.attrs.iter().any(Self::is_mode_attr) {
+            convert_assign(&qual_ty, v)?
+        } else {
+            v
+        };
         let scalar = match into_supported_scalar(qual_ty.clone()) {
             Ok(s) => erase_scalar(&s),
             Err(ty) => {
@@ -3648,6 +3717,7 @@ impl Sema {
         self.check_attrs(&attrs)?;
         check_func_specs(func_specs, "variable", Some(&name), &span)?;
         let ty = self.resolve_type(parsed, &span)?;
+        let ty = self.apply_mode_attrs(ty, &attrs)?;
         // GNU C lets `extern void v;` name an object only to take its address
         if *ty.unqual_top() == CType::Void && storage == Some(StorageClass::Extern) {
             return Err(err(
@@ -6899,6 +6969,99 @@ fn check_storage_class(
     }
 }
 
+// The mode name a `mode` attribute carries (`QI`, `__word__`, ...),
+// normalised past the `__...__` spelling. Anything but one identifier
+// argument is the wrong number of arguments, as gcc reports it.
+fn mode_attr_name(attr: &ast::Attr) -> Result<String> {
+    match &attr.args {
+        ast::AttrArgs::Ident(name) => Ok(
+            match name.strip_prefix("__").and_then(|n| n.strip_suffix("__")) {
+                Some(inner) if !inner.is_empty() => inner.to_owned(),
+                _ => name.clone(),
+            },
+        ),
+        _ => Err(attr.span.clone().into_error(anyhow!(
+            "wrong number of arguments specified for `mode` attribute"
+        ))),
+    }
+}
+
+// One `mode` applied to one type. Modes are grouped by the kind of the
+// base type: integer modes re-width an integer type (preserving
+// signedness), `SF`/`DF`/`XF` re-kind a floating type, 64-bit modes
+// (including `pointer`) may name a pointer type, and everything else is
+// gcc's "applied to inappropriate type" error.
+fn apply_one_mode(ty: CType, name: &str, attr: &ast::Attr) -> Result<CType> {
+    let inappropriate = |attr: &ast::Attr, name: &str| {
+        attr.span
+            .clone()
+            .into_error(anyhow!("mode `{name}` applied to inappropriate type"))
+    };
+    let tbd = |attr: &ast::Attr, name: &str| {
+        attr.span.clone().into_error(anyhow!(
+            "`mode({name})` attribute is not yet supported (TBD)"
+        ))
+    };
+    let bits: u32 = match name {
+        "QI" | "byte" => 8,
+        "HI" => 16,
+        "SI" => 32,
+        "DI" | "word" | "pointer" | "unwind_word" => 64,
+        "SF" | "DF" | "XF" => {
+            let quals = ty.quals();
+            let target = match (name, ty.without_top_quals()) {
+                ("SF", CType::Float | CType::Double | CType::LongDouble) => CType::Float,
+                ("DF", CType::Float | CType::Double | CType::LongDouble) => CType::Double,
+                (_, CType::Float | CType::Double | CType::LongDouble) => CType::LongDouble,
+                _ => return Err(inappropriate(attr, name)),
+            };
+            return Ok(CType::qualified(quals, target));
+        }
+        "TI" | "TF" | "HC" | "XC" | "TC" => return Err(tbd(attr, name)),
+        _ => {
+            return Err(attr
+                .span
+                .clone()
+                .into_error(anyhow!("unknown machine mode `{name}`")));
+        }
+    };
+    let quals = ty.quals();
+    let rebuild = |t: CType| CType::qualified(quals, t);
+    match ty.without_top_quals() {
+        CType::Int(it) if it != IntTy::Bool => {
+            let signed = it.is_signed();
+            let int_ty = match (signed, bits) {
+                (true, 8) => IntTy::SChar,
+                (true, 16) => IntTy::Short,
+                (true, 32) => IntTy::Int,
+                (true, _) => IntTy::Long,
+                (false, 8) => IntTy::UChar,
+                (false, 16) => IntTy::UShort,
+                (false, 32) => IntTy::UInt,
+                (false, _) => IntTy::ULong,
+            };
+            Ok(rebuild(CType::Int(int_ty)))
+        }
+        CType::Enum(e) => match e.0.underlying() {
+            None => Err(tbd(attr, name)),
+            Some(u) if bits < u.bits() => Err(attr
+                .span
+                .clone()
+                .into_error(anyhow!("specified mode too small for enumerated values"))),
+            Some(u) if bits == u.bits() => Ok(ty),
+            Some(_) => Err(attr.span.clone().into_error(anyhow!(
+                "`mode({name})` on enumeration is not yet supported (TBD)"
+            ))),
+        },
+        CType::Ptr(_) if bits == 64 => Ok(ty),
+        CType::Ptr(_) => Err(attr
+            .span
+            .clone()
+            .into_error(anyhow!("invalid pointer mode `{name}`"))),
+        _ => Err(inappropriate(attr, name)),
+    }
+}
+
 // The GNU attributes whose meaning would change layout, ABI, or codegen if
 // honored — silently ignoring them would miscompile, so they are TBD.
 // Hint-only and warning-only GNU attributes (`unused`, `noinline`, `cold`,
@@ -6923,7 +7086,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "ifunc"
             | "interrupt"
             | "may_alias"
-            | "mode"
             | "model"
             | "ms_abi"
             | "naked"
