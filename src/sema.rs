@@ -148,14 +148,15 @@ impl QFuncTy {
                 // and clang: a definition declared against an existing
                 // prototype may match it by the declared type or its promoted
                 // form, but a prototype declared after the definition must
-                // match the promoted form exactly.
+                // match the promoted form exactly. A variadic prototype
+                // likewise composes only when it came first.
                 let (proto, unproto, unproto_defined, kr_is_new) = if self.prototyped {
                     (self, other, other_defined, true)
                 } else {
                     (other, self, self_defined, false)
                 };
                 if unproto.kr && !proto.kr {
-                    if proto.varargs || proto.params.len() != unproto.params.len() {
+                    if (!kr_is_new && proto.varargs) || proto.params.len() != unproto.params.len() {
                         return None;
                     }
                     let ok = proto.params.iter().zip(&unproto.params).all(|(p, d)| {
@@ -1247,17 +1248,15 @@ impl Sema {
             )));
         }
         // An identifier list is only ever an old-style definition head
-        // (6.9.1p2): in a declaration it is an error in every mode, and
-        // C23 removed the definition form altogether.
+        // (6.9.1p2): in a declaration it is an error in every mode.
+        // C23 removed the definition form, but its grammar removal carries
+        // no constraint forbidding it and gcc accepts the form in C23 modes
+        // with a warning, so accept it silently here too: C23 requires a
+        // diagnostic (a warning) once chellsey has a warning mechanism.
         let kr = !header.kr_names.is_empty();
         if kr && !defined {
             return Err(span.clone().into_error(anyhow!(
                 "parameter names without types in a function declaration"
-            )));
-        }
-        if kr && self.mode.std >= Std::C23 {
-            return Err(span.clone().into_error(anyhow!(
-                "old-style (K&R) function definitions are not supported in C23"
             )));
         }
         let header_params = if kr {
@@ -5473,13 +5472,20 @@ impl Sema {
                     let (id, mut sig) = (*id, ty.func_ty());
                     // Without a prototype there is no count or type check
                     // (6.5.2.2p6): the call takes the variadic path with zero
-                    // fixed parameters, so every argument is default-promoted
-                    sig.varargs = sig.varargs || !ty.prototyped;
-                    // Through a prototype composited with an old-style
-                    // definition the callee still receives the promoted
-                    // arrivals, so arguments convert to those types
-                    if ty.kr && ty.prototyped {
-                        sig.params = sig.params.iter().map(promoted_param_ty).collect();
+                    // fixed parameters, so every argument is default-promoted.
+                    // An old-style definition's declared parameters are not
+                    // fixed parameters either: gcc checks neither count nor
+                    // type on calls through it, in C23 as before.
+                    if ty.prototyped {
+                        // Through a prototype composited with an old-style
+                        // definition the callee still receives the promoted
+                        // arrivals, so arguments convert to those types
+                        if ty.kr {
+                            sig.params = sig.params.iter().map(promoted_param_ty).collect();
+                        }
+                    } else {
+                        sig.varargs = true;
+                        sig.params.clear();
                     }
                     let what = format!("`{name}`");
                     // The call carries the signature visible here, not
@@ -5488,7 +5494,16 @@ impl Sema {
                     // govern arguments already checked through `()`
                     // (promoted, unchecked) or through an old-style
                     // definition (promoted arrivals).
-                    let call_ty = erase_func_ty(ty);
+                    // With no prototype (a bare `()` or an old-style
+                    // definition standing alone) the call-site signature
+                    // likewise has no fixed parameters: every argument
+                    // travels as a promoted variadic argument, exactly as
+                    // through `()`
+                    let call_ty = if ty.prototyped {
+                        erase_func_ty(ty)
+                    } else {
+                        erase_sig(&sig)
+                    };
                     return self.finish_call(Callee::Direct(id, call_ty), &sig, &what, args, span);
                 }
                 None => {

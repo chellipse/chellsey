@@ -1570,7 +1570,7 @@ impl Parser {
         // An identifier list (C17 6.7.6.3p3): bare identifiers that name no
         // type — a typedef name instead starts an abstract parameter
         // declaration of that type. Only an old-style definition head may
-        // carry one; sema rejects it everywhere else (and in C23).
+        // carry one; sema rejects it everywhere else.
         if matches!(&self.peek()?.kind, TokenKind::Ident { value } if !self.is_typedef_name(value))
             && matches!(
                 self.peek2().map(|t| &t.kind),
