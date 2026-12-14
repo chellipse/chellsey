@@ -1179,6 +1179,9 @@ pub enum ExprKind {
     IntLit { value: u64, ty: IntTy },
     // a floating constant: `ty` is `Float` or `Double`, `value` exact in it
     FloatLit { value: f64, ty: CType },
+    // a plain string literal's decoded bytes, adjacent literals already
+    // concatenated (6.4.5p5) and without the terminating null character
+    StrLit { value: Vec<u8> },
     Ident { name: String },
     Unary { op: UnOp, expr: Box<Expr> },
     Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },

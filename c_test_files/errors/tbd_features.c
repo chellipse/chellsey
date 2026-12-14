@@ -10,12 +10,6 @@ int main(void) { return _Generic(1, int: 0, default: 1); }
 // tbd: compound literals are not yet supported (TBD)
 int main(void) { return (int){0}; }
 // ---
-// tbd: string literals are not yet supported (TBD)
-int main(void) { char s[3] = "ab"; return s[0] - 'a'; }
-// ---
-// tbd: string literals are not yet supported (TBD)
-int main(void) { char s[] = {"ab"}; return s[0] - 'a'; }
-// ---
 // tbd: statement expressions are not yet supported (TBD)
 int main(void) { return ({ int y = 0; y; }); }
 // ---

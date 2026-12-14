@@ -6,7 +6,7 @@ use anyhow::anyhow;
 
 use super::types::*;
 use crate::diagnostic::{Error, Span};
-use crate::lexer::{CharEnc, FloatSuf, Kw, Punct, Token, TokenKind, TokenStream};
+use crate::lexer::{CharEnc, FloatSuf, Kw, Punct, StrEnc, Token, TokenKind, TokenStream};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -2023,8 +2023,10 @@ impl Parser {
                     span: self.spanned(lo),
                 })
             }
-            TokenKind::StrLit { .. } => {
-                Err(self.error("string literals are not yet supported (TBD)"))
+            // phase 6 already joined adjacent literals into this one token
+            TokenKind::StrLit { value, enc: StrEnc::Plain } => {
+                self.consume(1);
+                Ok(Expr { kind: ExprKind::StrLit { value }, span: self.spanned(lo) })
             }
             // `true`/`false` are constants of type `bool`, values 1/0 (6.4.4.6).
             TokenKind::Kw(kw @ (Kw::_true | Kw::_false)) => {
