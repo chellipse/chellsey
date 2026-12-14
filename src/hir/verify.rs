@@ -268,13 +268,32 @@ impl Checker<'_> {
                 self.check_int_operands(&[lhs, rhs], *ty, "icmp operand")?;
                 self.define(*dst, ValShape::IntPtr(1))
             }
-            InstKind::Convert { dst, kind, .. } => {
-                let bytes = match kind {
-                    CastKind::Sext8 | CastKind::Zext8 => 1,
-                    CastKind::Sext16 | CastKind::Zext16 => 2,
-                    CastKind::Sext32 | CastKind::Zext32 => 4,
+            InstKind::FBin { dst, ty, lhs, rhs, .. } => {
+                self.check_float_operands(&[lhs, rhs], *ty, "fbin operand")?;
+                self.define(*dst, ValShape::Float(*ty))
+            }
+            InstKind::FCmp { dst, ty, lhs, rhs, .. } => {
+                self.check_float_operands(&[lhs, rhs], *ty, "fcmp operand")?;
+                self.define(*dst, ValShape::IntPtr(1))
+            }
+            InstKind::FNeg { dst, ty, val, .. } => {
+                self.check_float_operands(&[val], *ty, "fneg operand")?;
+                self.define(*dst, ValShape::Float(*ty))
+            }
+            InstKind::Convert { dst, kind, val } => {
+                let (from, to) = kind.float_sides();
+                match from {
+                    Some(t) => self.check_float_operands(&[val], t, "convert operand")?,
+                    None => self.check_value_shape(val, Type::I64, "convert operand")?,
+                }
+                let shape = match (kind, to) {
+                    (_, Some(t)) => ValShape::Float(t),
+                    (CastKind::Sext8 | CastKind::Zext8, _) => ValShape::IntPtr(1),
+                    (CastKind::Sext16 | CastKind::Zext16, _) => ValShape::IntPtr(2),
+                    (CastKind::Sext32 | CastKind::Zext32, _) => ValShape::IntPtr(4),
+                    _ => ValShape::IntPtr(8),
                 };
-                self.define(*dst, ValShape::IntPtr(bytes))
+                self.define(*dst, shape)
             }
             InstKind::LoadLocal { dst, local, ty, .. } => {
                 let local_ty = self.func.locals[local.0 as usize].ty;
@@ -369,6 +388,17 @@ impl Checker<'_> {
         Ok(())
     }
 
+    // A float instruction's `ty` must be `f32`/`f64`, and each operand that type.
+    fn check_float_operands(&self, operands: &[&Value], ty: Type, ctx: &str) -> Result<(), String> {
+        if !ty.is_float() {
+            return Err(format!("invalid float operand type {ty}"));
+        }
+        for operand in operands {
+            self.check_value_shape(operand, ty, ctx)?;
+        }
+        Ok(())
+    }
+
     fn define(&mut self, dst: TempId, shape: ValShape) -> Result<(), String> {
         if dst.0 >= self.func.temps {
             return Err(format!("temp {dst} outside the function's temp count"));
@@ -400,8 +430,12 @@ impl Checker<'_> {
 // `InstKind` must teach the verifier where its uses are.
 fn inst_uses(kind: &InstKind) -> Vec<&Value> {
     match kind {
-        InstKind::IBin { lhs, rhs, .. } | InstKind::ICmp { lhs, rhs, .. } => vec![lhs, rhs],
+        InstKind::IBin { lhs, rhs, .. }
+        | InstKind::ICmp { lhs, rhs, .. }
+        | InstKind::FBin { lhs, rhs, .. }
+        | InstKind::FCmp { lhs, rhs, .. } => vec![lhs, rhs],
         InstKind::Convert { val, .. }
+        | InstKind::FNeg { val, .. }
         | InstKind::StoreLocal { val, .. }
         | InstKind::LoadPtr { addr: val, .. } => vec![val],
         InstKind::StorePtr { addr, val, .. } => vec![addr, val],
@@ -419,6 +453,9 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::AddrLocal { local, .. } => Some(*local),
         InstKind::IBin { .. }
         | InstKind::ICmp { .. }
+        | InstKind::FBin { .. }
+        | InstKind::FCmp { .. }
+        | InstKind::FNeg { .. }
         | InstKind::Convert { .. }
         | InstKind::LoadPtr { .. }
         | InstKind::StorePtr { .. }

@@ -8,15 +8,18 @@ use std::num::NonZeroI32;
 
 use anyhow::anyhow;
 
+use std::cell::Cell;
+
 use super::abi::{CallConv, RetLoc, ScalarPass, StackSlot, SysV64, TransportPlan};
 use super::machine::{
-    AluOp, Cc, Extend, FrameOffset, FrameSize, IncomingOffset, LabelId, LoadMode, MFunc, MInst,
-    MProgram, Mem, NarrowWidth, OutgoingOffset, Reg, ScalarWidth, ShiftOp,
+    AluOp, Cc, Extend, FAluOp, FloatWidth, FrameOffset, FrameSize, IncomingOffset, LabelId,
+    LoadMode, MFunc, MInst, MProgram, Mem, NarrowWidth, OutgoingOffset, Reg, ScalarWidth, ShiftOp,
+    Xmm,
 };
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
-    self, CastKind, FuncDecl, FuncId, IBinOp, IPred, IdMap, IdTable, InstKind, RegId, SlotId,
-    Terminator, Value,
+    self, CastKind, FBinOp, FPred, FuncDecl, FuncId, IBinOp, IPred, IdMap, IdTable, InstKind,
+    RegId, SlotId, Terminator, Type, Value,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -210,7 +213,8 @@ fn select_function<C: CallConv<Reg = Reg>>(
         }
     }
     let frame = FrameLayout::compute(func, abi, &plan, call_plans.values())?;
-    let sel = FuncSel { func, decls, frame, plan, call_plans };
+    let next_label = Cell::new(func.blocks.len() as u32);
+    let sel = FuncSel { func, decls, frame, plan, call_plans, next_label };
     let insts = sel.select()?;
     Ok(MFunc { name: decl.name.clone(), insts })
 }
@@ -221,6 +225,9 @@ struct FuncSel<'a> {
     frame: FrameLayout,
     plan: TransportPlan<Reg>,
     call_plans: IdMap<FuncId, TransportPlan<Reg>>,
+    // labels for branches inside one instruction's expansion, numbered past
+    // the block labels
+    next_label: Cell<u32>,
 }
 
 impl<'a> FuncSel<'a> {
@@ -237,6 +244,10 @@ impl<'a> FuncSel<'a> {
         for (i, reg, pass) in self.plan.reg_args() {
             let offset = self.local_offset(SlotId(i as u32), &self.func.span)?;
             code.push(MInst::Store { addr: Mem::Frame(offset), src: reg, width: pass.width() });
+        }
+        for (i, reg, width) in self.plan.xmm_args() {
+            let offset = self.local_offset(SlotId(i as u32), &self.func.span)?;
+            code.push(MInst::FStore { addr: Mem::Frame(offset), src: reg, width });
         }
         for (i, slot, pass) in self.plan.stack_args() {
             let offset = self.local_offset(SlotId(i as u32), &self.func.span)?;
@@ -291,6 +302,174 @@ impl<'a> FuncSel<'a> {
             src,
             width: SPILL_WIDTH,
         });
+    }
+
+    fn new_label(&self) -> LabelId {
+        let n = self.next_label.get();
+        self.next_label.set(n + 1);
+        LabelId(n)
+    }
+
+    /// Load a value's raw bits into a GPR — a float constant as its bit
+    /// pattern at `ty` — for moves that never interpret them (memory, stack).
+    fn load_bits(&self, v: &Value, ty: Type, reg: Reg, code: &mut Vec<MInst>) -> Result<()> {
+        match (*v, FloatWidth::from_type(ty)) {
+            (Value::FConst(x), Some(width)) => {
+                code.push(MInst::MovImm { dst: reg, imm: width.bits(x) });
+                Ok(())
+            }
+            (Value::Const(_), Some(_)) => Err(diag(
+                &self.func.span,
+                &format!("internal: integer constant used as `{ty}`"),
+            )),
+            _ => self.load_val(v, reg, code),
+        }
+    }
+
+    /// Load a float value into `dst` (a constant travels through `rax`).
+    fn load_fval(
+        &self,
+        v: &Value,
+        width: FloatWidth,
+        dst: Xmm,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        match *v {
+            Value::FConst(x) => {
+                code.push(MInst::MovImm { dst: Reg::Rax, imm: width.bits(x) });
+                code.push(MInst::MovqToXmm { dst, src: Reg::Rax });
+            }
+            Value::Reg(n) => {
+                code.push(MInst::FLoad { dst, addr: Mem::Frame(self.frame.spill(n)), width });
+            }
+            Value::Const(_) => {
+                return Err(diag(
+                    &self.func.span,
+                    "internal: integer constant used as a float operand",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn store_fspill(&self, dst: RegId, src: Xmm, width: FloatWidth, code: &mut Vec<MInst>) {
+        code.push(MInst::FStore { addr: Mem::Frame(self.frame.spill(dst)), src, width });
+    }
+
+    // `ucomis*` + `setcc`: `>`/`>=` test CF/ZF directly (CF is set when
+    // unordered, so NaN reads false); `<`/`<=` swap the operands into that
+    // form; `==`/`!=` also consult PF, which only NaN sets.
+    fn fcmp(&self, pred: FPred, width: FloatWidth, code: &mut Vec<MInst>) {
+        let (a, b, cc) = match pred {
+            FPred::OGt => (Xmm::X0, Xmm::X1, Cc::A),
+            FPred::OGe => (Xmm::X0, Xmm::X1, Cc::Ae),
+            FPred::OLt => (Xmm::X1, Xmm::X0, Cc::A),
+            FPred::OLe => (Xmm::X1, Xmm::X0, Cc::Ae),
+            FPred::OEq => (Xmm::X0, Xmm::X1, Cc::E),
+            FPred::UNe => (Xmm::X0, Xmm::X1, Cc::Ne),
+        };
+        code.push(MInst::Ucomi { width, a, b });
+        code.push(MInst::SetCc { cc, dst: Reg::Rax });
+        match pred {
+            FPred::OEq => {
+                code.push(MInst::SetCc { cc: Cc::Np, dst: Reg::Rcx });
+                code.push(MInst::Alu { op: AluOp::And, dst: Reg::Rax, src: Reg::Rcx });
+            }
+            FPred::UNe => {
+                code.push(MInst::SetCc { cc: Cc::P, dst: Reg::Rcx });
+                code.push(MInst::Alu { op: AluOp::Or, dst: Reg::Rax, src: Reg::Rcx });
+            }
+            _ => {}
+        }
+        code.push(MInst::Extend {
+            dst: Reg::Rax,
+            src: Reg::Rax,
+            width: NarrowWidth::B1,
+            ext: Extend::Zero,
+        });
+    }
+
+    // `rax` (a canonical `u64`) to a float in `xmm0`. Below 2^63 it is a
+    // non-negative `i64`; above, halve it keeping the lost bit sticky
+    // (`v >> 1 | v & 1`, so the one rounding stays correct), convert, double.
+    fn u64_to_float(&self, width: FloatWidth, code: &mut Vec<MInst>) {
+        let (big, done) = (self.new_label(), self.new_label());
+        code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
+        code.push(MInst::JmpCc { cc: Cc::L, target: big });
+        code.push(MInst::CvtIntToF { width, dst: Xmm::X0, src: Reg::Rax });
+        code.push(MInst::Jmp(done));
+        code.push(MInst::Label(big));
+        code.push(MInst::MovImm { dst: Reg::Rdx, imm: 1 });
+        code.push(MInst::Alu { op: AluOp::And, dst: Reg::Rdx, src: Reg::Rax });
+        code.push(MInst::MovImm { dst: Reg::Rcx, imm: 1 });
+        code.push(MInst::Shift { op: ShiftOp::Shr, dst: Reg::Rax });
+        code.push(MInst::Alu { op: AluOp::Or, dst: Reg::Rax, src: Reg::Rdx });
+        code.push(MInst::CvtIntToF { width, dst: Xmm::X0, src: Reg::Rax });
+        code.push(MInst::FAlu { op: FAluOp::Add, width, dst: Xmm::X0, src: Xmm::X0 });
+        code.push(MInst::Label(done));
+    }
+
+    // `xmm0` to a `u64` in `rax`: below 2^63 a plain truncating convert;
+    // at or above, convert `x - 2^63` and set the top bit back.
+    fn float_to_u64(&self, width: FloatWidth, code: &mut Vec<MInst>) {
+        let (big, done) = (self.new_label(), self.new_label());
+        code.push(MInst::MovImm { dst: Reg::Rax, imm: width.bits(9223372036854775808.0) });
+        code.push(MInst::MovqToXmm { dst: Xmm::X1, src: Reg::Rax });
+        code.push(MInst::Ucomi { width, a: Xmm::X0, b: Xmm::X1 });
+        code.push(MInst::JmpCc { cc: Cc::Ae, target: big });
+        code.push(MInst::CvtFToInt { width, dst: Reg::Rax, src: Xmm::X0 });
+        code.push(MInst::Jmp(done));
+        code.push(MInst::Label(big));
+        code.push(MInst::FAlu { op: FAluOp::Sub, width, dst: Xmm::X0, src: Xmm::X1 });
+        code.push(MInst::CvtFToInt { width, dst: Reg::Rax, src: Xmm::X0 });
+        code.push(MInst::MovImm { dst: Reg::Rcx, imm: i64::MIN });
+        code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rax, src: Reg::Rcx });
+        code.push(MInst::Label(done));
+    }
+
+    fn convert(&self, inst: &ir::Inst, code: &mut Vec<MInst>) -> Result<()> {
+        let InstKind::Convert { dst, kind, val } = &inst.kind else {
+            unreachable!("convert() takes a Convert instruction");
+        };
+        let span = &inst.span;
+        match *kind {
+            CastKind::SIToF(t) | CastKind::UIToF(t) => {
+                let width = fwidth(t, span)?;
+                self.load_val(val, Reg::Rax, code)?;
+                if matches!(kind, CastKind::UIToF(_)) {
+                    self.u64_to_float(width, code);
+                } else {
+                    code.push(MInst::CvtIntToF { width, dst: Xmm::X0, src: Reg::Rax });
+                }
+                self.store_fspill(*dst, Xmm::X0, width, code);
+            }
+            CastKind::FToSI(t) | CastKind::FToUI(t) => {
+                let width = fwidth(t, span)?;
+                self.load_fval(val, width, Xmm::X0, code)?;
+                if matches!(kind, CastKind::FToUI(_)) {
+                    self.float_to_u64(width, code);
+                } else {
+                    code.push(MInst::CvtFToInt { width, dst: Reg::Rax, src: Xmm::X0 });
+                }
+                self.store_spill(*dst, Reg::Rax, code);
+            }
+            CastKind::FExt | CastKind::FTrunc => {
+                let (from, to) = match kind {
+                    CastKind::FExt => (FloatWidth::F32, FloatWidth::F64),
+                    _ => (FloatWidth::F64, FloatWidth::F32),
+                };
+                self.load_fval(val, from, Xmm::X0, code)?;
+                code.push(MInst::CvtFToF { to, dst: Xmm::X0, src: Xmm::X0 });
+                self.store_fspill(*dst, Xmm::X0, to, code);
+            }
+            int_kind => {
+                self.load_val(val, Reg::Rax, code)?;
+                let (width, ext) = extend_of(int_kind);
+                code.push(MInst::Extend { dst: Reg::Rax, src: Reg::Rax, width, ext });
+                self.store_spill(*dst, Reg::Rax, code);
+            }
+        }
+        Ok(())
     }
 
     fn inst(&self, inst: &ir::Inst, code: &mut Vec<MInst>) -> Result<()> {
@@ -385,15 +564,43 @@ impl<'a> FuncSel<'a> {
                 self.store_spill(*dst, Reg::Rax, code);
                 Ok(())
             }
-            InstKind::Convert { dst, kind, val } => {
-                self.load_val(val, Reg::Rax, code)?;
-                let (width, ext) = extend_of(*kind);
-                code.push(MInst::Extend { dst: Reg::Rax, src: Reg::Rax, width, ext });
+            InstKind::FBin { dst, op, lhs, rhs, ty, .. } => {
+                let width = fwidth(*ty, &inst.span)?;
+                self.load_fval(lhs, width, Xmm::X0, code)?;
+                self.load_fval(rhs, width, Xmm::X1, code)?;
+                let op = match op {
+                    FBinOp::Add => FAluOp::Add,
+                    FBinOp::Sub => FAluOp::Sub,
+                    FBinOp::Mul => FAluOp::Mul,
+                    FBinOp::Div => FAluOp::Div,
+                };
+                code.push(MInst::FAlu { op, width, dst: Xmm::X0, src: Xmm::X1 });
+                self.store_fspill(*dst, Xmm::X0, width, code);
+                Ok(())
+            }
+            InstKind::FCmp { dst, pred, lhs, rhs, ty, .. } => {
+                let width = fwidth(*ty, &inst.span)?;
+                self.load_fval(lhs, width, Xmm::X0, code)?;
+                self.load_fval(rhs, width, Xmm::X1, code)?;
+                self.fcmp(*pred, width, code);
                 self.store_spill(*dst, Reg::Rax, code);
                 Ok(())
             }
+            // flip the sign bit in a GPR: `x ^ -0.0`
+            InstKind::FNeg { dst, val, ty, .. } => {
+                let mask = match fwidth(*ty, &inst.span)? {
+                    FloatWidth::F32 => 0x8000_0000,
+                    FloatWidth::F64 => i64::MIN,
+                };
+                self.load_bits(val, *ty, Reg::Rax, code)?;
+                code.push(MInst::MovImm { dst: Reg::Rcx, imm: mask });
+                code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rax, src: Reg::Rcx });
+                self.store_spill(*dst, Reg::Rax, code);
+                Ok(())
+            }
+            InstKind::Convert { .. } => self.convert(inst, code),
             InstKind::Load { dst, slot, ty, signed } => {
-                let mode = LoadMode::from_int_ptr_type(*ty, *signed)
+                let mode = mem_load_mode(*ty, *signed)
                     .ok_or_else(|| diag(&inst.span, "unsupported scalar load type (TBD)"))?;
                 let offset = self.local_offset(*slot, &inst.span)?;
                 code.push(MInst::Load { dst: Reg::Rax, addr: Mem::Frame(offset), mode });
@@ -401,10 +608,10 @@ impl<'a> FuncSel<'a> {
                 Ok(())
             }
             InstKind::Store { slot, val, ty } => {
-                let width = ScalarWidth::from_int_ptr_type(*ty)
+                let width = mem_width(*ty)
                     .ok_or_else(|| diag(&inst.span, "unsupported scalar store type (TBD)"))?;
                 let offset = self.local_offset(*slot, &inst.span)?;
-                self.load_val(val, Reg::Rax, code)?;
+                self.load_bits(val, *ty, Reg::Rax, code)?;
                 code.push(MInst::Store { addr: Mem::Frame(offset), src: Reg::Rax, width });
                 Ok(())
             }
@@ -415,7 +622,7 @@ impl<'a> FuncSel<'a> {
                 Ok(())
             }
             InstKind::LoadPtr { dst, addr, ty, signed } => {
-                let mode = LoadMode::from_int_ptr_type(*ty, *signed)
+                let mode = mem_load_mode(*ty, *signed)
                     .ok_or_else(|| diag(&inst.span, "unsupported scalar load type (TBD)"))?;
                 self.load_val(addr, Reg::Rcx, code)?;
                 code.push(MInst::Load { dst: Reg::Rax, addr: Mem::Indirect(Reg::Rcx), mode });
@@ -423,9 +630,9 @@ impl<'a> FuncSel<'a> {
                 Ok(())
             }
             InstKind::StorePtr { addr, val, ty } => {
-                let width = ScalarWidth::from_int_ptr_type(*ty)
+                let width = mem_width(*ty)
                     .ok_or_else(|| diag(&inst.span, "unsupported scalar store type (TBD)"))?;
-                self.load_val(val, Reg::Rax, code)?;
+                self.load_bits(val, *ty, Reg::Rax, code)?;
                 self.load_val(addr, Reg::Rcx, code)?;
                 code.push(MInst::Store { addr: Mem::Indirect(Reg::Rcx), src: Reg::Rax, width });
                 Ok(())
@@ -443,14 +650,19 @@ impl<'a> FuncSel<'a> {
                 // registers so scratch use cannot clobber any register argument.
                 // `TransportPlan` guarantees all stack slots are disjoint and
                 // all argument registers are distinct.
+                let params = &self.decls[*callee].sig.params;
                 for (i, slot, pass) in call_plan.stack_args() {
-                    self.load_val(&args[i], Reg::Rax, code)?;
+                    self.load_bits(&args[i], params[i].ty(), Reg::Rax, code)?;
                     emit_pass_norm(Reg::Rax, pass, code);
                     code.push(MInst::Store {
                         addr: Mem::Outgoing(self.frame.outgoing(slot)),
                         src: Reg::Rax,
                         width: slot.slot_width(),
                     });
+                }
+                // float constants go through `rax`, which passes nothing
+                for (i, reg, width) in call_plan.xmm_args() {
+                    self.load_fval(&args[i], width, reg, code)?;
                 }
                 for (i, reg, pass) in call_plan.reg_args() {
                     self.load_val(&args[i], reg, code)?;
@@ -461,6 +673,9 @@ impl<'a> FuncSel<'a> {
                     (Some(dst), RetLoc::Reg { reg, pass }) => {
                         emit_pass_norm(reg, pass, code);
                         self.store_spill(dst, reg, code);
+                    }
+                    (Some(dst), RetLoc::Xmm { reg, width }) => {
+                        self.store_fspill(dst, reg, width, code);
                     }
                     (None, RetLoc::Void) => {}
                     _ => {
@@ -482,7 +697,10 @@ impl<'a> FuncSel<'a> {
                     (Some(v), RetLoc::Reg { reg, .. }) => {
                         self.load_val(v, reg, code)?;
                     }
-                    (None, RetLoc::Void) | (None, RetLoc::Reg { .. }) => {}
+                    (Some(v), RetLoc::Xmm { reg, width }) => {
+                        self.load_fval(v, width, reg, code)?;
+                    }
+                    (None, RetLoc::Void | RetLoc::Reg { .. } | RetLoc::Xmm { .. }) => {}
                     (Some(_), RetLoc::Void) => {
                         return Err(diag(
                             &self.func.span,
@@ -534,6 +752,27 @@ fn extend_of(kind: CastKind) -> (NarrowWidth, Extend) {
         CastKind::Zext16 => (NarrowWidth::B2, Extend::Zero),
         CastKind::Sext32 => (NarrowWidth::B4, Extend::Sign),
         CastKind::Zext32 => (NarrowWidth::B4, Extend::Zero),
+        _ => unreachable!("float casts are selected in `convert`"),
+    }
+}
+
+fn fwidth(ty: Type, span: &Span) -> Result<FloatWidth> {
+    FloatWidth::from_type(ty)
+        .ok_or_else(|| diag(span, &format!("internal: `{ty}` float operation")))
+}
+
+// Memory accesses move a float's raw bits through a GPR, unextended.
+fn mem_load_mode(ty: Type, signed: bool) -> Option<LoadMode> {
+    match FloatWidth::from_type(ty) {
+        Some(w) => Some(LoadMode::from_width(w.scalar_width(), Extend::Zero)),
+        None => LoadMode::from_int_ptr_type(ty, signed),
+    }
+}
+
+fn mem_width(ty: Type) -> Option<ScalarWidth> {
+    match FloatWidth::from_type(ty) {
+        Some(w) => Some(w.scalar_width()),
+        None => ScalarWidth::from_int_ptr_type(ty),
     }
 }
 
@@ -915,9 +1154,9 @@ mod tests {
                 .is_err()
         );
 
-        // Float types on Load/Store/IBin/ICmp must be diagnosed rather than treated as int widths.
+        // Float types on IBin/ICmp, and integer constants stored as floats,
+        // must be diagnosed rather than treated as int widths.
         for bad_inst in [
-            InstKind::Load { dst: RegId(0), slot: SlotId(0), ty: Type::F64, signed: false },
             InstKind::Store { slot: SlotId(0), val: Value::Const(0), ty: Type::F32 },
             InstKind::IBin {
                 dst: RegId(0),

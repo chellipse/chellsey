@@ -334,6 +334,38 @@ pub enum IPred {
     UGe,
 }
 
+/// Floating binary operators (ME-6), at `f32` or `f64`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// Floating comparison predicates (ME-6), NaN behaviour explicit in the name:
+/// the ordered `O*` predicates are false when either operand is NaN, `UNe`
+/// (C's `!=`) is true. Result of an `fcmp` is a 0/1 `int`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FPred {
+    OEq,
+    UNe,
+    OLt,
+    OLe,
+    OGt,
+    OGe,
+}
+
+/// Strictness of a floating-point instruction (MIR-TY-6): every FP op carries
+/// one from day one so Annex F (`FENV_ACCESS`, `FP_CONTRACT`) and
+/// `-ffast-math`-style relaxations arrive as new variants, not new fields.
+/// v1 has only `Strict`: IEEE 754 semantics in the default environment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FpMode {
+    #[default]
+    Strict,
+}
+
 /// Undefined-behaviour assumptions carried by an integer op (ME-5 design
 /// update, HIR-UB-1). Reserved from day one so `-fwrapv` etc. can suppress a
 /// flag *at generation time*; unused (all `false`) in v1.
@@ -351,7 +383,9 @@ pub struct UbFlags {
 /// (widening — the canonical form already *is* the converted value) or a
 /// re-extension of the low `N` bits per the *target*'s signedness — these.
 /// Signedness lives here, in the operation; the machine types stay signless.
-/// The float kinds (`IToF`/`FToI`/`RoundF32`) arrive with ME-6.
+/// The float kinds (ME-6) carry the machine type of their float side; their
+/// integer side is always the canonical 64-bit form, read as signed (`SIToF`)
+/// or unsigned (`UIToF`), or produced truncated toward zero (`FToSI`/`FToUI`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CastKind {
     Sext8,
@@ -360,6 +394,13 @@ pub enum CastKind {
     Zext8,
     Zext16,
     Zext32,
+    SIToF(Type),
+    UIToF(Type),
+    FToSI(Type),
+    FToUI(Type),
+    // f32 -> f64 (exact) and f64 -> f32 (rounded)
+    FExt,
+    FTrunc,
 }
 
 impl CastKind {
@@ -374,6 +415,19 @@ impl CastKind {
             CastKind::Zext8 => v as u8 as i64,
             CastKind::Zext16 => v as u16 as i64,
             CastKind::Zext32 => v as u32 as i64,
+            _ => unreachable!("float cast `{self}` has no integer constant form"),
+        }
+    }
+
+    /// The float machine types on each side, `(operand, result)`; `None` is
+    /// the integer side. Verifiers and the backend dispatch on this.
+    pub fn float_sides(self) -> (Option<Type>, Option<Type>) {
+        match self {
+            CastKind::SIToF(t) | CastKind::UIToF(t) => (None, Some(t)),
+            CastKind::FToSI(t) | CastKind::FToUI(t) => (Some(t), None),
+            CastKind::FExt => (Some(Type::F32), Some(Type::F64)),
+            CastKind::FTrunc => (Some(Type::F64), Some(Type::F32)),
+            _ => (None, None),
         }
     }
 }
@@ -525,6 +579,36 @@ impl fmt::Display for CastKind {
             CastKind::Zext8 => "zext8",
             CastKind::Zext16 => "zext16",
             CastKind::Zext32 => "zext32",
+            CastKind::SIToF(t) => return write!(f, "sitofp {t}"),
+            CastKind::UIToF(t) => return write!(f, "uitofp {t}"),
+            CastKind::FToSI(t) => return write!(f, "fptosi {t}"),
+            CastKind::FToUI(t) => return write!(f, "fptoui {t}"),
+            CastKind::FExt => "fpext",
+            CastKind::FTrunc => "fptrunc",
+        })
+    }
+}
+
+impl fmt::Display for FBinOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            FBinOp::Add => "fadd",
+            FBinOp::Sub => "fsub",
+            FBinOp::Mul => "fmul",
+            FBinOp::Div => "fdiv",
+        })
+    }
+}
+
+impl fmt::Display for FPred {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            FPred::OEq => "oeq",
+            FPred::UNe => "une",
+            FPred::OLt => "olt",
+            FPred::OLe => "ole",
+            FPred::OGt => "ogt",
+            FPred::OGe => "oge",
         })
     }
 }

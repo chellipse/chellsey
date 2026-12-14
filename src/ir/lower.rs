@@ -325,6 +325,25 @@ impl Elab {
                 rhs: value(rhs),
                 ty: *ty,
             },
+            hir::InstKind::FBin { dst, op, lhs, rhs, ty, mode } => InstKind::FBin {
+                dst: RegId(dst.0),
+                op: *op,
+                lhs: value(lhs),
+                rhs: value(rhs),
+                ty: *ty,
+                mode: *mode,
+            },
+            hir::InstKind::FCmp { dst, pred, lhs, rhs, ty, mode } => InstKind::FCmp {
+                dst: RegId(dst.0),
+                pred: *pred,
+                lhs: value(lhs),
+                rhs: value(rhs),
+                ty: *ty,
+                mode: *mode,
+            },
+            hir::InstKind::FNeg { dst, val, ty, mode } => {
+                InstKind::FNeg { dst: RegId(dst.0), val: value(val), ty: *ty, mode: *mode }
+            }
             hir::InstKind::Convert { dst, kind, val } => {
                 InstKind::Convert { dst: RegId(dst.0), kind: *kind, val: value(val) }
             }

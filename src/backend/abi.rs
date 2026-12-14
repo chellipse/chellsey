@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use super::machine::Reg;
+use super::machine::{Reg, Xmm};
 use crate::types::Type;
 pub use crate::types::{AbiParam, NarrowInt, Signature, Signedness};
 
@@ -51,6 +51,40 @@ impl From<NarrowWidth> for ScalarWidth {
             NarrowWidth::B1 => Self::B1,
             NarrowWidth::B2 => Self::B2,
             NarrowWidth::B4 => Self::B4,
+        }
+    }
+}
+
+/// IEEE binary32/binary64 — the scalar float precisions SSE operates on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatWidth {
+    F32,
+    F64,
+}
+
+impl FloatWidth {
+    pub fn from_type(ty: Type) -> Option<Self> {
+        match ty {
+            Type::F32 => Some(Self::F32),
+            Type::F64 => Some(Self::F64),
+            _ => None,
+        }
+    }
+
+    // The same bits viewed as an integer scalar (a stack slot or spill moves
+    // a float through a GPR untouched).
+    pub fn scalar_width(self) -> ScalarWidth {
+        match self {
+            Self::F32 => ScalarWidth::B4,
+            Self::F64 => ScalarWidth::B8,
+        }
+    }
+
+    /// The bit pattern of `x` at this precision (`x` is exact at `F32`).
+    pub fn bits(self, x: f64) -> i64 {
+        match self {
+            Self::F32 => i64::from((x as f32).to_bits()),
+            Self::F64 => x.to_bits() as i64,
         }
     }
 }
@@ -106,6 +140,14 @@ impl ScalarPass {
         }
     }
 
+    // A stack-passed float: its raw bits at their own width, never extended.
+    pub const fn float_bits(width: FloatWidth) -> Self {
+        match width {
+            FloatWidth::F32 => Self::Narrow { width: NarrowWidth::B4, caller_ext: None },
+            FloatWidth::F64 => Self::Wide,
+        }
+    }
+
     pub const fn caller_extend(self) -> Option<(NarrowWidth, Extend)> {
         match self {
             Self::Narrow { width, caller_ext: Some(ext) } => Some((width, ext)),
@@ -145,9 +187,12 @@ impl StackSlot {
 /// Where one argument travels across a call boundary. `pass` describes the
 /// scalar width stored by the callee and any caller-side extension emitted
 /// before passing.
+/// A float travels in an SSE register (`Xmm`) or, past the last one, in a
+/// stack slot as raw bits (`pass` is then its unextended 4- or 8-byte width).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgLoc<R> {
     Reg { reg: R, pass: ScalarPass },
+    Xmm { reg: Xmm, width: FloatWidth },
     Stack { slot: StackSlot, pass: ScalarPass },
 }
 
@@ -158,6 +203,7 @@ pub enum ArgLoc<R> {
 pub enum RetLoc<R> {
     Void,
     Reg { reg: R, pass: ScalarPass },
+    Xmm { reg: Xmm, width: FloatWidth },
 }
 
 /// Structural violation rejected when constructing a `TransportPlan`.
@@ -192,6 +238,7 @@ impl<R: Copy + Eq> TransportPlan<R> {
             return Err(PlanError::StackAreaTooLarge);
         }
         let mut used_regs: Vec<R> = Vec::new();
+        let mut used_xmms: Vec<Xmm> = Vec::new();
         let mut used_slots: Vec<(u32, u32)> = Vec::new();
         for &loc in &args {
             match loc {
@@ -200,6 +247,12 @@ impl<R: Copy + Eq> TransportPlan<R> {
                         return Err(PlanError::DuplicateArgReg);
                     }
                     used_regs.push(reg);
+                }
+                ArgLoc::Xmm { reg, .. } => {
+                    if used_xmms.contains(&reg) {
+                        return Err(PlanError::DuplicateArgReg);
+                    }
+                    used_xmms.push(reg);
                 }
                 ArgLoc::Stack { slot, pass } => {
                     if pass.width().bytes() > slot.slot_width().bytes() {
@@ -239,7 +292,18 @@ impl<R: Copy + Eq> TransportPlan<R> {
             .enumerate()
             .filter_map(|(i, loc)| match *loc {
                 ArgLoc::Reg { reg, pass } => Some((i, reg, pass)),
-                ArgLoc::Stack { .. } => None,
+                ArgLoc::Xmm { .. } | ArgLoc::Stack { .. } => None,
+            })
+    }
+
+    /// SSE-register-passed arguments paired with their parameter index.
+    pub fn xmm_args(&self) -> impl Iterator<Item = (usize, Xmm, FloatWidth)> + '_ {
+        self.args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, loc)| match *loc {
+                ArgLoc::Xmm { reg, width } => Some((i, reg, width)),
+                ArgLoc::Reg { .. } | ArgLoc::Stack { .. } => None,
             })
     }
 
@@ -250,7 +314,7 @@ impl<R: Copy + Eq> TransportPlan<R> {
             .enumerate()
             .filter_map(|(i, loc)| match *loc {
                 ArgLoc::Stack { slot, pass } => Some((i, slot, pass)),
-                ArgLoc::Reg { .. } => None,
+                ArgLoc::Reg { .. } | ArgLoc::Xmm { .. } => None,
             })
     }
 }
@@ -339,11 +403,28 @@ impl CallConv for SysV64 {
     fn classify(&self, sig: &Signature) -> Result<TransportPlan<Reg>, AbiError> {
         let mut args = Vec::with_capacity(sig.params.len());
         let mut next_int = 0usize;
+        let mut next_sse = 0usize;
         let mut stack_bytes = 0u32;
         for &param in &sig.params {
-            let pass =
-                Self::classify_arg_pass(param).ok_or(AbiError::UnsupportedParamType(param.ty()))?;
-            if let Some(&reg) = Self::INT_ARG_REGS.get(next_int) {
+            // psABI §3.2.3: a `float`/`double` is class SSE — the next of
+            // `xmm0`–`xmm7`, else an eightbyte stack slot (`float` in its
+            // low four bytes); the two register sequences advance independently.
+            let float = FloatWidth::from_type(param.ty());
+            if let Some(width) = float
+                && let Some(&reg) = Xmm::ALL.get(next_sse)
+            {
+                next_sse += 1;
+                args.push(ArgLoc::Xmm { reg, width });
+                continue;
+            }
+            let pass = match float {
+                Some(width) => ScalarPass::float_bits(width),
+                None => Self::classify_arg_pass(param)
+                    .ok_or(AbiError::UnsupportedParamType(param.ty()))?,
+            };
+            if float.is_none()
+                && let Some(&reg) = Self::INT_ARG_REGS.get(next_int)
+            {
                 next_int += 1;
                 args.push(ArgLoc::Reg { reg, pass });
             } else {
@@ -355,11 +436,15 @@ impl CallConv for SysV64 {
         }
         let ret = match sig.ret {
             None => RetLoc::Void,
-            Some(ret) => {
-                let pass = Self::classify_ret_pass(ret)
-                    .ok_or(AbiError::UnsupportedReturnType(ret.ty()))?;
-                RetLoc::Reg { reg: Self::INT_RET_REG, pass }
-            }
+            Some(ret) => match FloatWidth::from_type(ret.ty()) {
+                // a float returns in `xmm0` (psABI §3.2.3)
+                Some(width) => RetLoc::Xmm { reg: Xmm::X0, width },
+                None => {
+                    let pass = Self::classify_ret_pass(ret)
+                        .ok_or(AbiError::UnsupportedReturnType(ret.ty()))?;
+                    RetLoc::Reg { reg: Self::INT_RET_REG, pass }
+                }
+            },
         };
         let plan = TransportPlan::try_new(args, ret, stack_bytes)
             .expect("SysV64 classifier produces non-aliasing transport plans");
@@ -531,21 +616,42 @@ mod tests {
     }
 
     #[test]
+    fn classifies_floats_into_sse_registers_independently_of_integers() {
+        let f64p = AbiParam::wide(Type::F64).unwrap();
+        let f32p = AbiParam::wide(Type::F32).unwrap();
+        // 7 ints interleaved with 10 floats: ints take rdi..r9 then the
+        // stack, floats take xmm0..xmm7 then the stack, slots in source order
+        let mut params = vec![f64p, AbiParam::i64(), f32p];
+        params.extend([AbiParam::i64(); 6]);
+        params.extend([f64p; 6]);
+        params.extend([f32p, f64p]);
+        let sig = Signature { params, ret: Some(f32p) };
+        let plan = SysV64.classify(&sig).unwrap();
+        let xmms: Vec<_> = plan.xmm_args().collect();
+        assert_eq!(xmms.len(), 8);
+        assert_eq!(xmms[0], (0, Xmm::X0, FloatWidth::F64));
+        assert_eq!(xmms[1], (2, Xmm::X1, FloatWidth::F32));
+        assert_eq!(xmms[7], (14, Xmm::X7, FloatWidth::F64));
+        assert_eq!(plan.reg_args().count(), 6);
+        let stack: Vec<_> = plan.stack_args().collect();
+        let slot = |off| StackSlot::try_new(off, ScalarWidth::B8).unwrap();
+        assert_eq!(
+            stack,
+            vec![
+                (8, slot(0), ScalarPass::Wide),
+                (15, slot(8), ScalarPass::float_bits(FloatWidth::F32)),
+                (16, slot(16), ScalarPass::Wide),
+            ]
+        );
+        assert_eq!(plan.stack_arg_bytes(), 24);
+        assert_eq!(
+            plan.ret(),
+            RetLoc::Xmm { reg: Xmm::X0, width: FloatWidth::F32 }
+        );
+    }
+
+    #[test]
     fn rejects_unsupported_abi_types() {
-        let fp_param = Signature { params: vec![AbiParam::wide(Type::F64).unwrap()], ret: None };
-        assert_eq!(
-            SysV64.classify(&fp_param),
-            Err(AbiError::UnsupportedParamType(Type::F64))
-        );
-
-        let mut fp_stack_params = vec![AbiParam::i64(); 6];
-        fp_stack_params.push(AbiParam::wide(Type::F32).unwrap());
-        let fp_stack = Signature { params: fp_stack_params, ret: None };
-        assert_eq!(
-            SysV64.classify(&fp_stack),
-            Err(AbiError::UnsupportedParamType(Type::F32))
-        );
-
         let agg_ret = Signature {
             params: vec![],
             ret: Some(AbiParam::wide(Type::Agg { size: 16, align: 8 }).unwrap()),

@@ -9,7 +9,7 @@
 use std::fmt;
 use std::num::NonZeroI32;
 
-pub use super::abi::{Extend, NarrowWidth, ScalarWidth};
+pub use super::abi::{Extend, FloatWidth, NarrowWidth, ScalarWidth};
 use crate::ir::BlockId;
 use crate::types::Type;
 
@@ -97,6 +97,71 @@ impl Reg {
             Reg::R8 => "r8b",
             Reg::R9 => "r9b",
         }
+    }
+}
+
+/// SSE registers `xmm0`–`xmm7`: the SysV float argument/return registers,
+/// also used as float scratch. (No REX bits needed: codes stay below 8.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Xmm {
+    X0,
+    X1,
+    X2,
+    X3,
+    X4,
+    X5,
+    X6,
+    X7,
+}
+
+impl Xmm {
+    pub const ALL: [Xmm; 8] = [
+        Xmm::X0,
+        Xmm::X1,
+        Xmm::X2,
+        Xmm::X3,
+        Xmm::X4,
+        Xmm::X5,
+        Xmm::X6,
+        Xmm::X7,
+    ];
+
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+}
+
+impl fmt::Display for Xmm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "xmm{}", self.code())
+    }
+}
+
+/// Scalar SSE arithmetic (`F3`/`F2 0F op /r`: `addss`/`addsd`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FAluOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl FAluOp {
+    fn encoding(self) -> (u8, &'static str) {
+        match self {
+            FAluOp::Add => (0x58, "add"),
+            FAluOp::Mul => (0x59, "mul"),
+            FAluOp::Sub => (0x5C, "sub"),
+            FAluOp::Div => (0x5E, "div"),
+        }
+    }
+}
+
+// The scalar-single / scalar-double mandatory prefix and mnemonic suffix.
+fn sse_prefix(width: FloatWidth) -> (u8, &'static str) {
+    match width {
+        FloatWidth::F32 => (0xF3, "ss"),
+        FloatWidth::F64 => (0xF2, "sd"),
     }
 }
 
@@ -298,6 +363,9 @@ pub enum Cc {
     Ae,
     Be,
     A,
+    // parity: `ucomis*` sets PF exactly when the comparison is unordered (NaN)
+    P,
+    Np,
 }
 
 impl Cc {
@@ -305,6 +373,8 @@ impl Cc {
         match self {
             Cc::E => (0x4, "e"),
             Cc::Ne => (0x5, "ne"),
+            Cc::P => (0xA, "p"),
+            Cc::Np => (0xB, "np"),
             Cc::B => (0x2, "b"),
             Cc::Ae => (0x3, "ae"),
             Cc::Be => (0x6, "be"),
@@ -342,6 +412,21 @@ pub enum MInst {
     JmpCc { cc: Cc, target: LabelId },
     Test { a: Reg, b: Reg },
     Call { callee: String },
+    // `movss`/`movsd` between an xmm register and memory
+    FLoad { dst: Xmm, addr: Mem, width: FloatWidth },
+    FStore { addr: Mem, src: Xmm, width: FloatWidth },
+    // `movq xmm, r64` / `movq r64, xmm`: raw bits across register files
+    MovqToXmm { dst: Xmm, src: Reg },
+    MovqFromXmm { dst: Reg, src: Xmm },
+    FAlu { op: FAluOp, width: FloatWidth, dst: Xmm, src: Xmm },
+    // `ucomiss`/`ucomisd a, b`: ZF/PF/CF from an unordered-aware compare
+    Ucomi { width: FloatWidth, a: Xmm, b: Xmm },
+    // `cvtsi2ss`/`cvtsi2sd xmm, r64` (signed 64-bit source)
+    CvtIntToF { width: FloatWidth, dst: Xmm, src: Reg },
+    // `cvttss2si`/`cvttsd2si r64, xmm` (truncating, 64-bit result)
+    CvtFToInt { width: FloatWidth, dst: Reg, src: Xmm },
+    // `cvtss2sd` (`to: F64`) / `cvtsd2ss` (`to: F32`)
+    CvtFToF { to: FloatWidth, dst: Xmm, src: Xmm },
 }
 
 /// Selected machine code for one function — the artifact shared by assembly
@@ -667,6 +752,68 @@ impl InstSink for Encoder {
                 });
                 self.le32(0);
             }
+            // SSE forms: the mandatory prefix precedes REX, then `0F op`.
+            MInst::FLoad { dst, addr, width } => {
+                self.b(sse_prefix(width).0);
+                self.rex(false, dst.code(), addr.base_code(), false);
+                self.out.extend_from_slice(&[0x0F, 0x10]);
+                self.mem(dst.code(), addr);
+            }
+            MInst::FStore { addr, src, width } => {
+                self.b(sse_prefix(width).0);
+                self.rex(false, src.code(), addr.base_code(), false);
+                self.out.extend_from_slice(&[0x0F, 0x11]);
+                self.mem(src.code(), addr);
+            }
+            MInst::MovqToXmm { dst, src } => {
+                self.b(0x66);
+                self.rex_w(dst.code(), src.code());
+                self.out.extend_from_slice(&[0x0F, 0x6E]);
+                self.modrm(0b11, dst.code(), src.code());
+            }
+            MInst::MovqFromXmm { dst, src } => {
+                self.b(0x66);
+                self.rex_w(src.code(), dst.code());
+                self.out.extend_from_slice(&[0x0F, 0x7E]);
+                self.modrm(0b11, src.code(), dst.code());
+            }
+            MInst::FAlu { op, width, dst, src } => {
+                self.b(sse_prefix(width).0);
+                self.rex(false, dst.code(), src.code(), false);
+                self.out.extend_from_slice(&[0x0F, op.encoding().0]);
+                self.modrm(0b11, dst.code(), src.code());
+            }
+            MInst::Ucomi { width, a, b } => {
+                if width == FloatWidth::F64 {
+                    self.b(0x66);
+                }
+                self.rex(false, a.code(), b.code(), false);
+                self.out.extend_from_slice(&[0x0F, 0x2E]);
+                self.modrm(0b11, a.code(), b.code());
+            }
+            MInst::CvtIntToF { width, dst, src } => {
+                self.b(sse_prefix(width).0);
+                self.rex_w(dst.code(), src.code());
+                self.out.extend_from_slice(&[0x0F, 0x2A]);
+                self.modrm(0b11, dst.code(), src.code());
+            }
+            MInst::CvtFToInt { width, dst, src } => {
+                self.b(sse_prefix(width).0);
+                self.rex_w(dst.code(), src.code());
+                self.out.extend_from_slice(&[0x0F, 0x2C]);
+                self.modrm(0b11, dst.code(), src.code());
+            }
+            MInst::CvtFToF { to, dst, src } => {
+                // the prefix names the *source* precision
+                let from = match to {
+                    FloatWidth::F32 => FloatWidth::F64,
+                    FloatWidth::F64 => FloatWidth::F32,
+                };
+                self.b(sse_prefix(from).0);
+                self.rex(false, dst.code(), src.code(), false);
+                self.out.extend_from_slice(&[0x0F, 0x5A]);
+                self.modrm(0b11, dst.code(), src.code());
+            }
         }
     }
 
@@ -823,12 +970,56 @@ impl InstSink for AsmRenderer {
             MInst::Call { callee } => {
                 let _ = write!(self.out, "call {callee}");
             }
+            MInst::FLoad { dst, addr, width } => {
+                let (sfx, size) = float_operand(*width);
+                let _ = write!(self.out, "mov{sfx} {dst}, {size} ptr {addr}");
+            }
+            MInst::FStore { addr, src, width } => {
+                let (sfx, size) = float_operand(*width);
+                let _ = write!(self.out, "mov{sfx} {size} ptr {addr}, {src}");
+            }
+            MInst::MovqToXmm { dst, src } => {
+                let _ = write!(self.out, "movq {dst}, {}", src.name64());
+            }
+            MInst::MovqFromXmm { dst, src } => {
+                let _ = write!(self.out, "movq {}, {src}", dst.name64());
+            }
+            MInst::FAlu { op, width, dst, src } => {
+                let (op, sfx) = (op.encoding().1, sse_prefix(*width).1);
+                let _ = write!(self.out, "{op}{sfx} {dst}, {src}");
+            }
+            MInst::Ucomi { width, a, b } => {
+                let _ = write!(self.out, "ucomi{} {a}, {b}", sse_prefix(*width).1);
+            }
+            MInst::CvtIntToF { width, dst, src } => {
+                let sfx = sse_prefix(*width).1;
+                let _ = write!(self.out, "cvtsi2{sfx} {dst}, {}", src.name64());
+            }
+            MInst::CvtFToInt { width, dst, src } => {
+                let sfx = sse_prefix(*width).1;
+                let _ = write!(self.out, "cvtt{sfx}2si {}, {src}", dst.name64());
+            }
+            MInst::CvtFToF { to, dst, src } => {
+                let op = match to {
+                    FloatWidth::F64 => "cvtss2sd",
+                    FloatWidth::F32 => "cvtsd2ss",
+                };
+                let _ = write!(self.out, "{op} {dst}, {src}");
+            }
         }
         self.out.push('\n');
     }
 
     fn finish(self) -> String {
         self.out
+    }
+}
+
+// `movss`/`movsd` suffix and memory operand size.
+fn float_operand(width: FloatWidth) -> (&'static str, &'static str) {
+    match width {
+        FloatWidth::F32 => ("ss", "dword"),
+        FloatWidth::F64 => ("sd", "qword"),
     }
 }
 
@@ -1012,6 +1203,8 @@ mod tests {
             Cc::Ae,
             Cc::Be,
             Cc::A,
+            Cc::P,
+            Cc::Np,
         ];
         let edge_imms = [
             0i64,
@@ -1097,6 +1290,29 @@ mod tests {
             }
         }
         insts.push(MInst::Cqo);
+        for &width in &[FloatWidth::F32, FloatWidth::F64] {
+            for &x in &Xmm::ALL {
+                for &addr in &sample_mems {
+                    insts.push(MInst::FLoad { dst: x, addr, width });
+                    insts.push(MInst::FStore { addr, src: x, width });
+                }
+                for &r in &all_regs {
+                    insts.push(MInst::CvtIntToF { width, dst: x, src: r });
+                    insts.push(MInst::CvtFToInt { width, dst: r, src: x });
+                    if width == FloatWidth::F64 {
+                        insts.push(MInst::MovqToXmm { dst: x, src: r });
+                        insts.push(MInst::MovqFromXmm { dst: r, src: x });
+                    }
+                }
+                for &y in &[Xmm::X0, Xmm::X1, Xmm::X7] {
+                    for op in [FAluOp::Add, FAluOp::Sub, FAluOp::Mul, FAluOp::Div] {
+                        insts.push(MInst::FAlu { op, width, dst: x, src: y });
+                    }
+                    insts.push(MInst::Ucomi { width, a: x, b: y });
+                    insts.push(MInst::CvtFToF { to: width, dst: x, src: y });
+                }
+            }
+        }
         for &cc in &all_ccs {
             insts.push(MInst::JmpCc { cc, target: LabelId(1) });
         }

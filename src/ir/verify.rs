@@ -246,13 +246,27 @@ fn verify_inst_contract(
             }
             Ok(Some((*dst, ValShape::IntPtr(1))))
         }
+        InstKind::FBin { dst, ty, .. } | InstKind::FNeg { dst, ty, .. } => {
+            if !ty.is_float() {
+                return Err(format!("invalid float operand type {ty}"));
+            }
+            Ok(Some((*dst, ValShape::Float(*ty))))
+        }
+        InstKind::FCmp { dst, ty, .. } => {
+            if !ty.is_float() {
+                return Err(format!("invalid float operand type {ty}"));
+            }
+            Ok(Some((*dst, ValShape::IntPtr(1))))
+        }
         InstKind::Convert { dst, kind, .. } => {
-            let bytes = match kind {
-                CastKind::Sext8 | CastKind::Zext8 => 1,
-                CastKind::Sext16 | CastKind::Zext16 => 2,
-                CastKind::Sext32 | CastKind::Zext32 => 4,
+            let shape = match (kind, kind.float_sides().1) {
+                (_, Some(t)) => ValShape::Float(t),
+                (CastKind::Sext8 | CastKind::Zext8, _) => ValShape::IntPtr(1),
+                (CastKind::Sext16 | CastKind::Zext16, _) => ValShape::IntPtr(2),
+                (CastKind::Sext32 | CastKind::Zext32, _) => ValShape::IntPtr(4),
+                _ => ValShape::IntPtr(8),
             };
-            Ok(Some((*dst, ValShape::IntPtr(bytes))))
+            Ok(Some((*dst, shape)))
         }
         InstKind::Load { dst, slot, ty, .. } => {
             let slot_ty = func.slots[slot.0 as usize];
@@ -328,9 +342,17 @@ fn verify_inst_operands(
             check_int_ptr_value(lhs, def_shape, "integer operation operand")?;
             check_int_ptr_value(rhs, def_shape, "integer operation operand")
         }
-        InstKind::Convert { val, .. } => {
-            check_int_ptr_value(val, def_shape, "integer conversion operand")
+        InstKind::FBin { lhs, rhs, ty, .. } | InstKind::FCmp { lhs, rhs, ty, .. } => {
+            check_float_value(lhs, *ty, def_shape, "float operation operand")?;
+            check_float_value(rhs, *ty, def_shape, "float operation operand")
         }
+        InstKind::FNeg { val, ty, .. } => {
+            check_float_value(val, *ty, def_shape, "float operation operand")
+        }
+        InstKind::Convert { val, kind, .. } => match kind.float_sides().0 {
+            Some(t) => check_float_value(val, t, def_shape, "float conversion operand"),
+            None => check_int_ptr_value(val, def_shape, "integer conversion operand"),
+        },
         InstKind::Load { .. } | InstKind::SlotAddr { .. } => Ok(()),
         InstKind::Store { val, ty, .. } => check_store_value(val, *ty, def_shape, "store value"),
         InstKind::LoadPtr { addr, .. } => {
@@ -373,6 +395,20 @@ fn check_int_ptr_value(
             }
             Ok(())
         }
+    }
+}
+
+fn check_float_value(
+    v: &Value,
+    ty: Type,
+    def_shape: &HashMap<RegId, ValShape>,
+    ctx: &str,
+) -> Result<(), String> {
+    match *v {
+        Value::Const(_) => Err(format!("{ctx}: integer constant used where {ty} expected")),
+        Value::FConst(_) => Ok(()),
+        Value::Reg(r) if def_shape[&r].fits(ty) => Ok(()),
+        Value::Reg(r) => Err(format!("{ctx}: register {r} does not match {ty}")),
     }
 }
 
@@ -619,8 +655,12 @@ fn check_availability(
 // Exhaustive over `InstKind` so any new instruction teaches the verifier its uses.
 fn inst_uses(kind: &InstKind) -> Vec<&Value> {
     match kind {
-        InstKind::IBin { lhs, rhs, .. } | InstKind::ICmp { lhs, rhs, .. } => vec![lhs, rhs],
+        InstKind::IBin { lhs, rhs, .. }
+        | InstKind::ICmp { lhs, rhs, .. }
+        | InstKind::FBin { lhs, rhs, .. }
+        | InstKind::FCmp { lhs, rhs, .. } => vec![lhs, rhs],
         InstKind::Convert { val, .. }
+        | InstKind::FNeg { val, .. }
         | InstKind::Store { val, .. }
         | InstKind::LoadPtr { addr: val, .. } => vec![val],
         InstKind::StorePtr { addr, val, .. } => vec![addr, val],
@@ -637,6 +677,9 @@ fn inst_slot(kind: &InstKind) -> Option<SlotId> {
         | InstKind::SlotAddr { slot, .. } => Some(*slot),
         InstKind::IBin { .. }
         | InstKind::ICmp { .. }
+        | InstKind::FBin { .. }
+        | InstKind::FCmp { .. }
+        | InstKind::FNeg { .. }
         | InstKind::Convert { .. }
         | InstKind::LoadPtr { .. }
         | InstKind::StorePtr { .. }
@@ -1713,6 +1756,67 @@ mod tests {
             )],
         );
         expect_err(&prog, "invalid integer operand type f64");
+    }
+
+    #[test]
+    fn float_ops_type_their_operands_and_results() {
+        let fbin = |lhs, rhs, ty| {
+            inst(InstKind::FBin {
+                dst: RegId(1),
+                op: FBinOp::Add,
+                lhs,
+                rhs,
+                ty,
+                mode: FpMode::Strict,
+            })
+        };
+        let conv = |dst, kind, val| inst(InstKind::Convert { dst: RegId(dst), kind, val });
+        let ok = |insts: Vec<Inst>| {
+            func(
+                vec![Type::F32],
+                vec![blk(0, insts, Terminator::Ret(Some(reg(3))))],
+            )
+        };
+        // f32 load -> fadd -> fpext -> fptosi -> sext32 for the i32 return
+        let good = ok(vec![
+            load(0, 0, Type::F32),
+            fbin(reg(0), Value::FConst(1.5), Type::F32),
+            conv(2, CastKind::FExt, reg(1)),
+            conv(4, CastKind::FToSI(Type::F64), reg(2)),
+            conv(3, CastKind::Sext32, reg(4)),
+        ]);
+        assert_eq!(verify(&good), Ok(()));
+        expect_err(
+            &ok(vec![
+                load(0, 0, Type::F32),
+                fbin(reg(0), Value::Const(1), Type::F32),
+            ]),
+            "integer constant used where f32 expected",
+        );
+        expect_err(
+            &ok(vec![load(0, 0, Type::F32), fbin(reg(0), reg(0), Type::F64)]),
+            "register %0 does not match f64",
+        );
+        expect_err(
+            &ok(vec![fbin(
+                Value::FConst(1.0),
+                Value::FConst(2.0),
+                Type::I32,
+            )]),
+            "invalid float operand type i32",
+        );
+        // a float register is not an integer conversion operand, and vice versa
+        expect_err(
+            &ok(vec![
+                load(0, 0, Type::F32),
+                conv(1, CastKind::Sext8, reg(0)),
+            ]),
+            "float register %0 used where integer/pointer expected",
+        );
+        expect_err(
+            &ok(vec![conv(1, CastKind::FTrunc, Value::Const(3))]),
+            "integer constant used where f64 expected",
+        );
     }
 
     #[test]

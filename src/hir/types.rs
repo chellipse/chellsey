@@ -19,8 +19,8 @@ use crate::diagnostic::Span;
 // cross-stage (`src/types.rs`); re-exported so this module stays the one-stop
 // import for HIR consumers.
 pub use crate::types::{
-    AbiParam, CastKind, FuncDecl, FuncId, IBinOp, IPred, IdMap, IdTable, LabelId, NarrowInt,
-    Signature, Signedness, Type, UbFlags,
+    AbiParam, CastKind, FBinOp, FPred, FpMode, FuncDecl, FuncId, IBinOp, IPred, IdMap, IdTable,
+    LabelId, NarrowInt, Signature, Signedness, Type, UbFlags,
 };
 
 /// A single-assignment temporary, `%n`.
@@ -40,8 +40,7 @@ pub struct RegionId(pub u32);
 pub enum Value {
     Const(i64),
     Temp(TempId),
-    /// A floating immediate (unused until FP lands — ME-6).
-    #[allow(dead_code)]
+    // a floating immediate; at `f32` it holds an exactly representable value
     FConst(f64),
 }
 
@@ -73,6 +72,9 @@ impl Inst {
         match &self.kind {
             InstKind::IBin { dst, .. }
             | InstKind::ICmp { dst, .. }
+            | InstKind::FBin { dst, .. }
+            | InstKind::FCmp { dst, .. }
+            | InstKind::FNeg { dst, .. }
             | InstKind::Convert { dst, .. }
             | InstKind::LoadLocal { dst, .. }
             | InstKind::AddrLocal { dst, .. }
@@ -89,6 +91,9 @@ impl InstKind {
         match self {
             InstKind::IBin { .. }
             | InstKind::ICmp { .. }
+            | InstKind::FBin { .. }
+            | InstKind::FCmp { .. }
+            | InstKind::FNeg { .. }
             | InstKind::Convert { .. }
             | InstKind::AddrLocal { .. } => Effect::Pure,
             InstKind::LoadLocal { .. } | InstKind::LoadPtr { .. } => Effect::Read,
@@ -117,6 +122,32 @@ pub enum InstKind {
         lhs: Value,
         rhs: Value,
         ty: Type,
+    },
+    // `%dst = <op> <ty> lhs, rhs` — floating arithmetic at `f32`/`f64` (ME-6)
+    FBin {
+        dst: TempId,
+        op: FBinOp,
+        lhs: Value,
+        rhs: Value,
+        ty: Type,
+        mode: FpMode,
+    },
+    // `%dst = fcmp <pred> <ty> lhs, rhs` — the result is a 0/1 `int`
+    FCmp {
+        dst: TempId,
+        pred: FPred,
+        lhs: Value,
+        rhs: Value,
+        ty: Type,
+        mode: FpMode,
+    },
+    // `%dst = fneg <ty> val` — flips the sign bit; `0 - x` would turn `-0.0`
+    // into `+0.0`
+    FNeg {
+        dst: TempId,
+        val: Value,
+        ty: Type,
+        mode: FpMode,
     },
     // `%dst = <kind> val` — the explicit value conversion (HIR-EXP-1); the
     // one instruction that changes a value's type/width (ME-4).
@@ -402,7 +433,8 @@ impl fmt::Display for Value {
         match self {
             Value::Const(c) => write!(f, "{c}"),
             Value::Temp(t) => write!(f, "{t}"),
-            Value::FConst(x) => write!(f, "{x}"),
+            // `{:?}` keeps the `.0` that tells `1.0` from the integer `1`
+            Value::FConst(x) => write!(f, "{x:?}"),
         }
     }
 }
@@ -419,10 +451,17 @@ fn fmt_inst(
         InstKind::ICmp { dst, pred, lhs, rhs, ty } => {
             write!(f, "{dst} = icmp {pred} {ty} {lhs}, {rhs}")
         }
+        InstKind::FBin { dst, op, lhs, rhs, ty, .. } => {
+            write!(f, "{dst} = {op} {ty} {lhs}, {rhs}")
+        }
+        InstKind::FCmp { dst, pred, lhs, rhs, ty, .. } => {
+            write!(f, "{dst} = fcmp {pred} {ty} {lhs}, {rhs}")
+        }
+        InstKind::FNeg { dst, val, ty, .. } => write!(f, "{dst} = fneg {ty} {val}"),
         InstKind::Convert { dst, kind, val } => write!(f, "{dst} = {kind} {val}"),
         InstKind::LoadLocal { dst, local, ty, signed, volatile } => {
             let v = if *volatile { "volatile " } else { "" };
-            let ext = if ty.size() == 8 {
+            let ext = if ty.size() == 8 || ty.is_float() {
                 ""
             } else if *signed {
                 "sext "
@@ -438,7 +477,7 @@ fn fmt_inst(
         InstKind::AddrLocal { dst, local } => write!(f, "{dst} = addr {local}"),
         InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
             let v = if *volatile { "volatile " } else { "" };
-            let ext = if ty.size() == 8 {
+            let ext = if ty.size() == 8 || ty.is_float() {
                 ""
             } else if *signed {
                 "sext "
