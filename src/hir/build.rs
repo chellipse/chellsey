@@ -45,11 +45,19 @@ pub fn build(program: &checked::Program) -> Program {
     let mut globals = IdTable::new();
     for (id, obj) in program.info().statics().iter() {
         let layout = obj.layout().unwrap_or(Layout { size: 0, align: 1 });
+        // psABI §3.1.2: an array variable of 16+ bytes (static or
+        // global) is 16-byte aligned, whatever its element alignment;
+        // the type's own alignment (`_Alignof`) is unchanged.
+        let align = if obj.is_array() && layout.size >= 16 {
+            layout.align.max(16)
+        } else {
+            layout.align
+        };
         let pushed = globals.push(GlobalDecl {
             name: obj.symbol().to_owned(),
             linkage: obj.linkage(),
             size: layout.size as usize,
-            align: layout.align as usize,
+            align: align as usize,
             readonly: obj.readonly(),
             init: obj.init().cloned(),
         });

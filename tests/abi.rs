@@ -1704,3 +1704,83 @@ void ME_calls(void) {
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
 }
+
+#[test]
+fn array_variables_are_sixteen_byte_aligned_across_the_gcc_boundary() {
+    let scratch = Scratch::new();
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    fs::write(
+        &chellsey_src,
+        r#"
+char shared_buf[32] = "shared-buffer!";
+char tentative_buf[24];
+static char hidden_buf[100];
+
+int chellsey_array_alignment_ok(void) {
+    char local16[16];
+    char local24[24];
+    char local100[100];
+    static char local_static[32];
+    if ((unsigned long)shared_buf % 16) return 1;
+    if ((unsigned long)tentative_buf % 16) return 2;
+    if ((unsigned long)hidden_buf % 16) return 3;
+    if ((unsigned long)local16 % 16) return 4;
+    if ((unsigned long)local24 % 16) return 5;
+    if ((unsigned long)local100 % 16) return 6;
+    if ((unsigned long)local_static % 16) return 7;
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        &driver_src,
+        r#"
+#include <emmintrin.h>
+#include <stdint.h>
+#include <stdio.h>
+
+extern char shared_buf[32];
+int chellsey_array_alignment_ok(void);
+
+int main(void) {
+    if (chellsey_array_alignment_ok()) return 1;
+    if ((uintptr_t)shared_buf % 16) return 2;
+    // gcc-compiled code may use aligned SSE moves on our global array
+    __m128i v = _mm_load_si128((const __m128i *)shared_buf);
+    _mm_store_si128((__m128i *)(shared_buf + 16), v);
+    if (shared_buf[16] != shared_buf[0]) return 3;
+    if (shared_buf[16] != 's') return 4;
+    puts("array alignment OK");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=c23", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(input)
+            .arg("-o")
+            .arg(output));
+    }
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}

@@ -441,6 +441,9 @@ pub struct StaticObj {
     symbol: String,
     linkage: Linkage,
     layout: Option<Layout>,
+    // the object's top-level type is an array (its storage, unlike its
+    // type layout, then gets the psABI 16-byte variable alignment)
+    array: bool,
     readonly: bool,
     init: Option<GlobalInit>,
     span: Span,
@@ -461,6 +464,10 @@ impl StaticObj {
 
     pub fn layout(&self) -> Option<Layout> {
         self.layout
+    }
+
+    pub fn is_array(&self) -> bool {
+        self.array
     }
 
     pub fn readonly(&self) -> bool {
@@ -559,6 +566,7 @@ impl ProgramInfo {
             symbol,
             linkage,
             layout: None,
+            array: false,
             readonly,
             init: None,
             span,
@@ -567,9 +575,11 @@ impl ProgramInfo {
         id
     }
 
-    /// Record the entity's (composite) layout as far as it is known.
-    pub(crate) fn set_static_layout(&mut self, id: GlobalId, layout: Option<Layout>) {
+    /// Record the entity's (composite) layout as far as it is known, and
+    /// whether its top-level type is an array.
+    pub(crate) fn set_static_layout(&mut self, id: GlobalId, layout: Option<Layout>, array: bool) {
         self.statics[id].layout = layout;
+        self.statics[id].array = array;
     }
 
     /// Define the entity with its initializer image (N3220 6.9.2).

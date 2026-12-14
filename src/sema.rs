@@ -1088,7 +1088,8 @@ impl Sema {
                     obj.name().unwrap_or_default()
                 )));
             };
-            self.info.set_static_layout(id, Some(layout));
+            let array = matches!(ty.unqual_top(), CType::Array(..));
+            self.info.set_static_layout(id, Some(layout), array);
             self.info.define_static(id, GlobalInit::Zero);
         }
         Ok(())
@@ -3363,8 +3364,9 @@ impl Sema {
             }
             None => {
                 if !defined {
-                    self.info
-                        .set_static_layout(id, self.qual_statics[&id].layout());
+                    let array = matches!(self.qual_statics[&id].unqual_top(), CType::Array(..));
+                    let layout = self.qual_statics[&id].layout();
+                    self.info.set_static_layout(id, layout, array);
                 }
                 // a file-scope declaration without `extern` or an
                 // initializer is a tentative definition (6.9.2p2); with
@@ -3530,7 +3532,8 @@ impl Sema {
                 .clone()
                 .into_error(anyhow!("array size missing in `{name}`")));
         };
-        self.info.set_static_layout(id, Some(layout));
+        let array = matches!(ty.unqual_top(), CType::Array(..));
+        self.info.set_static_layout(id, Some(layout), array);
         self.info.define_static(id, image);
         Ok(ty)
     }
@@ -4254,7 +4257,7 @@ impl Sema {
         let id = self
             .info
             .insert_static(None, symbol, Linkage::Internal, true, span.clone());
-        self.info.set_static_layout(id, ty.layout());
+        self.info.set_static_layout(id, ty.layout(), true);
         self.info
             .define_static(id, GlobalInit::Bytes { bytes: value, relocs: Vec::new() });
         CheckedPlace {
