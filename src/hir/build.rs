@@ -1175,7 +1175,7 @@ impl<'a> FnGen<'a> {
         span: &Span,
     ) {
         let callee = match callee {
-            checked::Callee::Direct(id) => Callee::Direct(*id),
+            checked::Callee::Direct(id, ty) => Callee::Direct(*id, lower_sig(ty)),
             checked::Callee::Indirect { ptr, ty } => {
                 Callee::Indirect { ptr: self.val(items, ptr), sig: lower_sig(ty) }
             }
@@ -1185,9 +1185,10 @@ impl<'a> FnGen<'a> {
             .expect("callee is declared")
             .params
             .len();
-        // a call made without a prototype may disagree with the entity's
-        // final signature in count (undefined behaviour, but no panic here:
-        // the verifier diagnoses the mismatch)
+        // Arguments past the call site's fixed parameters (none, for a
+        // call made without a prototype) are its variadic arguments,
+        // whatever the entity's final signature says: a mismatched count
+        // or type is undefined behaviour at run time, not an error here.
         let varargs = args[fixed.min(args.len())..]
             .iter()
             .map(|a| match a {

@@ -1576,10 +1576,15 @@ pub enum ValExprKind {
 
 /// What a call invokes (N3220 6.5.2.2): a function entity by name, or a
 /// pointer value whose pointed-to function type, erased like a function
-/// entity's, governs the arguments and result.
+/// entity's, governs the arguments and result. A direct call carries the
+/// signature visible at its call site, which governs its arguments: a
+/// call through an unprototyped (`()`) declaration passes promoted
+/// arguments unchecked even if a later prototyped declaration or
+/// definition gives the entity a different signature, so the entity's
+/// composite type alone cannot describe the call.
 #[derive(Debug)]
 pub enum Callee {
-    Direct(FuncId),
+    Direct(FuncId, CheckedFuncTy),
     Indirect { ptr: Box<ValExpr>, ty: CheckedFuncTy },
 }
 

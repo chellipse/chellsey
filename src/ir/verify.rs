@@ -351,7 +351,7 @@ fn verify_inst_contract(
         }
         InstKind::Call { dst, callee, args, varargs } => {
             let Some(sig) = callee.sig(decls) else {
-                let Callee::Direct(id) = callee else {
+                let Callee::Direct(id, _) = callee else {
                     unreachable!("an indirect callee carries its signature")
                 };
                 return Err(format!("call to nonexistent declaration {id}"));
@@ -444,7 +444,7 @@ fn verify_inst_operands(
 
 fn callee_name(decls: &IdTable<FuncId, FuncDecl>, callee: &Callee) -> String {
     match callee {
-        Callee::Direct(id) => format!("@{}", decls[*id].name),
+        Callee::Direct(id, _) => format!("@{}", decls[*id].name),
         Callee::Indirect { ptr, .. } => format!("[{ptr}]"),
     }
 }
@@ -753,7 +753,7 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::FuncAddr { .. }
         | InstKind::GlobalAddr { .. } => vec![],
         InstKind::Call { callee, args, .. } => match callee {
-            Callee::Direct(_) => args.iter().collect(),
+            Callee::Direct(..) => args.iter().collect(),
             Callee::Indirect { ptr, .. } => std::iter::once(ptr).chain(args).collect(),
         },
     }
@@ -1246,7 +1246,10 @@ mod tests {
                     insts: vec![Inst {
                         kind: InstKind::Call {
                             dst: None,
-                            callee: Callee::Direct(missing),
+                            callee: Callee::Direct(
+                                missing,
+                                Signature { params: vec![], ret: None, variadic: false },
+                            ),
                             args: vec![],
                             varargs: vec![],
                         },
@@ -1271,7 +1274,7 @@ mod tests {
                     insts: vec![Inst {
                         kind: InstKind::Call {
                             dst: Some(RegId(0)),
-                            callee: Callee::Direct(ext),
+                            callee: Callee::Direct(ext, decls[ext].sig.clone()),
                             args: vec![Value::Const(1)],
                             varargs: vec![],
                         },
@@ -1296,7 +1299,7 @@ mod tests {
                     insts: vec![Inst {
                         kind: InstKind::Call {
                             dst: Some(RegId(0)),
-                            callee: Callee::Direct(void_ext),
+                            callee: Callee::Direct(void_ext, decls[void_ext].sig.clone()),
                             args: vec![],
                             varargs: vec![],
                         },
@@ -1331,7 +1334,7 @@ mod tests {
                         Inst {
                             kind: InstKind::Call {
                                 dst: Some(RegId(1)),
-                                callee: Callee::Direct(ext),
+                                callee: Callee::Direct(ext, decls[ext].sig.clone()),
                                 args: vec![reg(0), Value::Const(2)],
                                 varargs: vec![],
                             },
@@ -1357,7 +1360,7 @@ mod tests {
                     insts: vec![Inst {
                         kind: InstKind::Call {
                             dst: Some(RegId(0)),
-                            callee: Callee::Direct(ext),
+                            callee: Callee::Direct(ext, decls[ext].sig.clone()),
                             args: vec![Value::FConst(2.0), Value::Const(2)],
                             varargs: vec![],
                         },
@@ -1413,8 +1416,8 @@ mod tests {
         inst(InstKind::Load { dst: RegId(dst), slot: SlotId(slot), ty, signed: true })
     }
 
-    fn call_inst(dst: Option<u32>, callee: FuncId, args: Vec<Value>) -> Inst {
-        let callee = Callee::Direct(callee);
+    fn call_inst(dst: Option<u32>, callee: FuncId, sig: Signature, args: Vec<Value>) -> Inst {
+        let callee = Callee::Direct(callee, sig);
         inst(InstKind::Call { dst: dst.map(RegId), callee, args, varargs: vec![] })
     }
 
@@ -1450,12 +1453,13 @@ mod tests {
         ext_ret: Option<AbiParam>,
         f_ret: Option<AbiParam>,
         f_slots: Vec<Type>,
-        make_blocks: impl FnOnce(FuncId) -> Vec<Block>,
+        make_blocks: impl FnOnce(FuncId, Signature) -> Vec<Block>,
     ) -> Program {
         let mut decls = IdTable::new();
+        let ext_sig = Signature { params: ext_params, ret: ext_ret, variadic: false };
         let ext = decls.push(FuncDecl {
             name: "ext".into(),
-            sig: Signature { params: ext_params, ret: ext_ret, variadic: false },
+            sig: ext_sig.clone(),
             linkage: Linkage::External,
         });
         let f_id = decls.push(FuncDecl {
@@ -1463,7 +1467,7 @@ mod tests {
             sig: Signature { params: vec![], ret: f_ret, variadic: false },
             linkage: Linkage::External,
         });
-        let blocks = make_blocks(ext);
+        let blocks = make_blocks(ext, ext_sig);
         Program {
             decls,
             globals: IdTable::new(),
@@ -1478,11 +1482,14 @@ mod tests {
             i32_ret(),
             i32_ret(),
             vec![Type::I32],
-            |ext| {
+            |ext, sig| {
                 vec![
                     blk(
                         0,
-                        vec![load(0, 0, Type::I32), call_inst(Some(1), ext, vec![reg(0)])],
+                        vec![
+                            load(0, 0, Type::I32),
+                            call_inst(Some(1), ext, sig, vec![reg(0)]),
+                        ],
                         Terminator::Br(BlockId(1)),
                     ),
                     blk(
@@ -1688,10 +1695,10 @@ mod tests {
 
     #[test]
     fn rejects_nonvoid_call_missing_dst() {
-        let prog = ext_prog(vec![], i32_ret(), i32_ret(), vec![], |ext| {
+        let prog = ext_prog(vec![], i32_ret(), i32_ret(), vec![], |ext, sig| {
             vec![blk(
                 0,
-                vec![call_inst(None, ext, vec![])],
+                vec![call_inst(None, ext, sig, vec![])],
                 Terminator::Ret(Some(Value::Const(0))),
             )]
         });
@@ -1705,10 +1712,10 @@ mod tests {
             None,
             i32_ret(),
             vec![],
-            |ext| {
+            |ext, sig| {
                 vec![blk(
                     0,
-                    vec![call_inst(None, ext, vec![Value::Const(1)])],
+                    vec![call_inst(None, ext, sig, vec![Value::Const(1)])],
                     Terminator::Ret(Some(Value::Const(0))),
                 )]
             },
@@ -1727,10 +1734,10 @@ mod tests {
             None,
             i32_ret(),
             vec![],
-            |ext| {
+            |ext, sig| {
                 vec![blk(
                     0,
-                    vec![call_inst(None, ext, vec![Value::FConst(1.0)])],
+                    vec![call_inst(None, ext, sig, vec![Value::FConst(1.0)])],
                     Terminator::Ret(Some(Value::Const(0))),
                 )]
             },
@@ -1748,10 +1755,13 @@ mod tests {
             None,
             i32_ret(),
             vec![Type::F64],
-            |ext| {
+            |ext, sig| {
                 vec![blk(
                     0,
-                    vec![load(0, 0, Type::F64), call_inst(None, ext, vec![reg(0)])],
+                    vec![
+                        load(0, 0, Type::F64),
+                        call_inst(None, ext, sig, vec![reg(0)]),
+                    ],
                     Terminator::Ret(Some(Value::Const(0))),
                 )]
             },
@@ -1769,10 +1779,10 @@ mod tests {
             i32_ret(),
             i32_ret(),
             vec![],
-            |ext| {
+            |ext, sig| {
                 vec![blk(
                     0,
-                    vec![call_inst(Some(0), ext, vec![reg(9)])],
+                    vec![call_inst(Some(0), ext, sig, vec![reg(9)])],
                     Terminator::Ret(Some(reg(0))),
                 )]
             },

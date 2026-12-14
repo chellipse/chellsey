@@ -234,8 +234,10 @@ pub enum InstKind {
         volatile: bool,
     },
     // `%dst = call <ret> @callee(<param> arg, ...)` — language-level
-    // (hir_design.org §9): a direct callee's signature lives in
-    // `Program.decls[callee]`, an indirect one's in the call itself.
+    // (hir_design.org §9): a call's signature lives in the call itself,
+    // for a direct callee as for an indirect one, because the type
+    // visible at the call site can differ from the entity's final
+    // composite (a call through `()` before a later prototype).
     // A `void` call defines no temp: `dst` is present iff `sig.ret` is `Some`.
     // `varargs` types the arguments past a variadic callee's fixed parameters.
     Call {
@@ -261,18 +263,21 @@ pub enum InstKind {
 }
 
 /// What a `Call` invokes: a declared function, or the function a pointer
-/// value addresses, called with the signature of the pointer's type.
+/// value addresses, called with the signature of the pointer's type. A
+/// direct callee's signature is the one its arguments were checked
+/// against at the call site.
 #[derive(Debug)]
 pub enum Callee {
-    Direct(FuncId),
+    Direct(FuncId, Signature),
     Indirect { ptr: Value, sig: Signature },
 }
 
 impl Callee {
-    /// The signature this call passes arguments by, if its declaration exists.
+    /// The signature this call passes arguments by. A direct callee's
+    /// exists only if its declaration does.
     pub fn sig<'a>(&'a self, decls: &'a IdTable<FuncId, FuncDecl>) -> Option<&'a Signature> {
         match self {
-            Callee::Direct(id) => decls.get(*id).map(|d| &d.sig),
+            Callee::Direct(id, sig) => decls.get(*id).map(|_| sig),
             Callee::Indirect { sig, .. } => Some(sig),
         }
     }
@@ -605,7 +610,7 @@ fn fmt_inst(
                         None => f.write_str("void")?,
                     }
                     match callee {
-                        Callee::Direct(id) => write!(f, " @{}(", decls[*id].name)?,
+                        Callee::Direct(id, _) => write!(f, " @{}(", decls[*id].name)?,
                         Callee::Indirect { ptr, .. } => write!(f, " [{ptr}](")?,
                     }
                     let fixed = sig.params.len();
@@ -623,7 +628,7 @@ fn fmt_inst(
                     write!(f, ")")
                 }
                 None => {
-                    let Callee::Direct(callee) = callee else {
+                    let Callee::Direct(callee, _) = callee else {
                         unreachable!("an indirect callee carries its signature")
                     };
                     write!(f, "call {callee}(")?;

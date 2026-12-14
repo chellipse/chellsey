@@ -367,11 +367,11 @@ impl Checker<'_> {
             // a call defines a result exactly when its declaration returns one
             InstKind::Call { dst, callee, args, varargs } => {
                 let (name, sig) = match callee {
-                    Callee::Direct(id) => {
+                    Callee::Direct(id, sig) => {
                         let Some(decl) = self.decls.get(*id) else {
                             return Err(format!("call to nonexistent declaration {id}"));
                         };
-                        (format!("@{}", decl.name), &decl.sig)
+                        (format!("@{}", decl.name), sig)
                     }
                     Callee::Indirect { ptr, sig } => {
                         self.check_value_shape(ptr, Type::Ptr, "indirect callee")?;
@@ -530,7 +530,7 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::FuncAddr { .. }
         | InstKind::AddrGlobal { .. } => vec![],
         InstKind::Call { callee, args, .. } => match callee {
-            Callee::Direct(_) => args.iter().collect(),
+            Callee::Direct(..) => args.iter().collect(),
             Callee::Indirect { ptr, .. } => std::iter::once(ptr).chain(args).collect(),
         },
     }
@@ -793,7 +793,7 @@ mod tests {
         };
         let call = InstKind::Call {
             dst: Some(TempId(2)),
-            callee: Callee::Direct(ext),
+            callee: Callee::Direct(ext, decls[ext].sig.clone()),
             args: vec![Value::Temp(TempId(1)), Value::Temp(TempId(0))],
             varargs: vec![],
         };
@@ -829,7 +829,10 @@ mod tests {
             vec![Item::Inst(Inst {
                 kind: InstKind::Call {
                     dst: None,
-                    callee: Callee::Direct(missing),
+                    callee: Callee::Direct(
+                        missing,
+                        Signature { params: vec![], ret: None, variadic: false },
+                    ),
                     args: vec![],
                     varargs: vec![],
                 },
@@ -873,7 +876,7 @@ mod tests {
                     vec![Item::Inst(Inst {
                         kind: InstKind::Call {
                             dst: Some(TempId(0)),
-                            callee: Callee::Direct(ext),
+                            callee: Callee::Direct(ext, decls[ext].sig.clone()),
                             args: vec![Value::Const(1)],
                             varargs: vec![],
                         },
@@ -897,7 +900,7 @@ mod tests {
                     vec![Item::Inst(Inst {
                         kind: InstKind::Call {
                             dst: None,
-                            callee: Callee::Direct(ext),
+                            callee: Callee::Direct(ext, decls[ext].sig.clone()),
                             args: vec![Value::Const(1), Value::Const(2)],
                             varargs: vec![],
                         },
@@ -932,7 +935,7 @@ mod tests {
                         Item::Inst(Inst {
                             kind: InstKind::Call {
                                 dst: Some(TempId(1)),
-                                callee: Callee::Direct(ext),
+                                callee: Callee::Direct(ext, decls[ext].sig.clone()),
                                 args: vec![Value::Temp(TempId(0)), Value::Const(2)],
                                 varargs: vec![],
                             },
@@ -957,7 +960,7 @@ mod tests {
                     vec![Item::Inst(Inst {
                         kind: InstKind::Call {
                             dst: Some(TempId(0)),
-                            callee: Callee::Direct(ext),
+                            callee: Callee::Direct(ext, decls[ext].sig.clone()),
                             args: vec![Value::FConst(1.5), Value::Const(2)],
                             varargs: vec![],
                         },
@@ -1015,8 +1018,8 @@ mod tests {
         })
     }
 
-    fn call_item(dst: Option<u32>, callee: FuncId, args: Vec<Value>) -> Item {
-        let callee = Callee::Direct(callee);
+    fn call_item(dst: Option<u32>, callee: FuncId, sig: Signature, args: Vec<Value>) -> Item {
+        let callee = Callee::Direct(callee, sig);
         inst(InstKind::Call { dst: dst.map(TempId), callee, args, varargs: vec![] })
     }
 
@@ -1054,12 +1057,13 @@ mod tests {
         f_ret: Option<AbiParam>,
         f_local_tys: Vec<Type>,
         temps: u32,
-        make_body: impl FnOnce(FuncId) -> Region,
+        make_body: impl FnOnce(FuncId, Signature) -> Region,
     ) -> Program {
         let mut decls = IdTable::new();
+        let ext_sig = Signature { params: ext_params, ret: ext_ret, variadic: false };
         let ext = decls.push(FuncDecl {
             name: "ext".into(),
-            sig: Signature { params: ext_params, ret: ext_ret, variadic: false },
+            sig: ext_sig.clone(),
             linkage: Linkage::External,
         });
         let f_id = decls.push(FuncDecl {
@@ -1067,7 +1071,7 @@ mod tests {
             sig: Signature { params: vec![], ret: f_ret, variadic: false },
             linkage: Linkage::External,
         });
-        let body = make_body(ext);
+        let body = make_body(ext, ext_sig);
         let locals = f_local_tys
             .into_iter()
             .map(|ty| LocalDecl { ty, addr_taken: false, volatile: false })
@@ -1095,13 +1099,13 @@ mod tests {
             i32_ret(),
             vec![],
             8,
-            |ext| {
+            |ext, sig| {
                 let if_region = Region {
                     id: RegionId(2),
                     kind: RegionKind::If {
                         cond: Value::Const(1),
                         then: vec![
-                            call_item(Some(0), ext, vec![Value::Const(3)]),
+                            call_item(Some(0), ext, sig, vec![Value::Const(3)]),
                             Item::Break(RegionId(1)),
                         ],
                         els: vec![ibin(1, Value::Const(0), Value::Const(1))],
@@ -1277,8 +1281,8 @@ mod tests {
 
     #[test]
     fn rejects_void_call_with_dst() {
-        let prog = ext_prog(vec![], None, i32_ret(), vec![], 8, |ext| {
-            block(0, vec![call_item(Some(0), ext, vec![])])
+        let prog = ext_prog(vec![], None, i32_ret(), vec![], 8, |ext, sig| {
+            block(0, vec![call_item(Some(0), ext, sig, vec![])])
         });
         expect_err(&prog, "call result does not match its return type");
     }
@@ -1291,7 +1295,7 @@ mod tests {
             i32_ret(),
             vec![],
             8,
-            |ext| block(0, vec![call_item(None, ext, vec![Value::Const(1)])]),
+            |ext, sig| block(0, vec![call_item(None, ext, sig, vec![Value::Const(1)])]),
         );
         expect_err(
             &prog,
@@ -1308,7 +1312,7 @@ mod tests {
             i32_ret(),
             vec![],
             8,
-            |ext| block(0, vec![call_item(None, ext, vec![Value::FConst(1.0)])]),
+            |ext, sig| block(0, vec![call_item(None, ext, sig, vec![Value::FConst(1.0)])]),
         );
         expect_err(
             &prog,
@@ -1324,12 +1328,12 @@ mod tests {
             i32_ret(),
             vec![Type::F64],
             8,
-            |ext| {
+            |ext, sig| {
                 block(
                     0,
                     vec![
                         load_local(0, 0, Type::F64),
-                        call_item(None, ext, vec![Value::Temp(TempId(0))]),
+                        call_item(None, ext, sig, vec![Value::Temp(TempId(0))]),
                     ],
                 )
             },

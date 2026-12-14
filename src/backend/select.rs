@@ -1481,7 +1481,7 @@ impl<'a> FuncSel<'a> {
                     code.push(MInst::MovImm { dst: Reg::Rax, imm: used });
                 }
                 match callee {
-                    Callee::Direct(id) => {
+                    Callee::Direct(id, _) => {
                         code.push(MInst::Call { callee: self.decls[*id].name.clone() });
                     }
                     Callee::Indirect { ptr, .. } => {
@@ -1783,7 +1783,7 @@ mod tests {
             Inst {
                 kind: InstKind::Call {
                     dst: None,
-                    callee: Callee::Direct(ext7_id),
+                    callee: Callee::Direct(ext7_id, decls[ext7_id].sig.clone()),
                     args: vec![Value::Const(1); 7],
                     varargs: vec![],
                 },
@@ -1792,7 +1792,7 @@ mod tests {
             Inst {
                 kind: InstKind::Call {
                     dst: None,
-                    callee: Callee::Direct(ext9_id),
+                    callee: Callee::Direct(ext9_id, decls[ext9_id].sig.clone()),
                     args: vec![Value::Const(2); 9],
                     varargs: vec![],
                 },
@@ -1851,7 +1851,7 @@ mod tests {
         let call = Inst {
             kind: InstKind::Call {
                 dst: None,
-                callee: Callee::Direct(ext7_id),
+                callee: Callee::Direct(ext7_id, decls[ext7_id].sig.clone()),
                 args: vec![Value::Const(7); 7],
                 varargs: vec![],
             },
@@ -1899,7 +1899,7 @@ mod tests {
                 insts: vec![Inst {
                     kind: InstKind::Call {
                         dst: None,
-                        callee: Callee::Direct(narrow_id),
+                        callee: Callee::Direct(narrow_id, decls[narrow_id].sig.clone()),
                         args: vec![Value::Const(-5); 7],
                         varargs: vec![],
                     },
@@ -1961,7 +1961,7 @@ mod tests {
         let call = Inst {
             kind: InstKind::Call {
                 dst: Some(RegId(0)),
-                callee: Callee::Direct(narrow_id),
+                callee: Callee::Direct(narrow_id, decls[narrow_id].sig.clone()),
                 args: vec![],
                 varargs: vec![],
             },
@@ -2049,7 +2049,7 @@ mod tests {
                     Inst {
                         kind: InstKind::Call {
                             dst: Some(RegId(0)),
-                            callee: Callee::Direct(ext_a),
+                            callee: Callee::Direct(ext_a, decls[ext_a].sig.clone()),
                             args: vec![Value::Const(-1)],
                             varargs: vec![],
                         },
@@ -2058,7 +2058,7 @@ mod tests {
                     Inst {
                         kind: InstKind::Call {
                             dst: None,
-                            callee: Callee::Direct(ext_b),
+                            callee: Callee::Direct(ext_b, decls[ext_b].sig.clone()),
                             args: vec![Value::Const(1); 7],
                             varargs: vec![],
                         },
@@ -2067,7 +2067,7 @@ mod tests {
                     Inst {
                         kind: InstKind::Call {
                             dst: Some(RegId(1)),
-                            callee: Callee::Direct(ext_a),
+                            callee: Callee::Direct(ext_a, decls[ext_a].sig.clone()),
                             args: vec![Value::Const(-2)],
                             varargs: vec![],
                         },
@@ -2324,7 +2324,10 @@ mod tests {
                     insts: vec![Inst {
                         kind: InstKind::Call {
                             dst: None,
-                            callee: Callee::Direct(f_id),
+                            callee: Callee::Direct(
+                                f_id,
+                                Signature { params: vec![], ret: None, variadic: false },
+                            ),
                             args: vec![Value::Const(1)],
                             varargs: vec![],
                         },

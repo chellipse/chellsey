@@ -195,18 +195,21 @@ pub enum InstKind {
 }
 
 /// What a `Call` invokes: a declared function, or the function a pointer
-/// value addresses, called with the signature it carries.
+/// value addresses, called with the signature it carries. A direct
+/// callee's signature is the one its arguments were checked against at
+/// the call site.
 #[derive(Debug)]
 pub enum Callee {
-    Direct(FuncId),
+    Direct(FuncId, Signature),
     Indirect { ptr: Value, sig: Signature },
 }
 
 impl Callee {
-    /// The signature this call passes arguments by, if its declaration exists.
+    /// The signature this call passes arguments by. A direct callee's
+    /// exists only if its declaration does.
     pub fn sig<'a>(&'a self, decls: &'a IdTable<FuncId, FuncDecl>) -> Option<&'a Signature> {
         match self {
-            Callee::Direct(id) => decls.get(*id).map(|d| &d.sig),
+            Callee::Direct(id, sig) => decls.get(*id).map(|_| sig),
             Callee::Indirect { sig, .. } => Some(sig),
         }
     }
@@ -413,7 +416,7 @@ fn fmt_inst(
                         None => f.write_str("void")?,
                     }
                     match callee {
-                        Callee::Direct(id) => write!(f, " @{}(", decls[*id].name)?,
+                        Callee::Direct(id, _) => write!(f, " @{}(", decls[*id].name)?,
                         Callee::Indirect { ptr, .. } => write!(f, " [{ptr}](")?,
                     }
                     let fixed = sig.params.len();
@@ -431,7 +434,7 @@ fn fmt_inst(
                     write!(f, ")")
                 }
                 None => {
-                    let Callee::Direct(callee) = callee else {
+                    let Callee::Direct(callee, _) = callee else {
                         unreachable!("an indirect callee carries its signature")
                     };
                     write!(f, "call {callee}(")?;

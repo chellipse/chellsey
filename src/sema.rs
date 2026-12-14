@@ -4979,7 +4979,14 @@ impl Sema {
                         sig.params = sig.params.iter().map(promoted_param_ty).collect();
                     }
                     let what = format!("`{name}`");
-                    return self.finish_call(Callee::Direct(id), &sig, &what, args, span);
+                    // The call carries the signature visible here, not
+                    // the entity's eventual composite: a later prototyped
+                    // declaration or definition must not retroactively
+                    // govern arguments already checked through `()`
+                    // (promoted, unchecked) or through an old-style
+                    // definition (promoted arrivals).
+                    let call_ty = erase_func_ty(ty);
+                    return self.finish_call(Callee::Direct(id, call_ty), &sig, &what, args, span);
                 }
                 None => {
                     return Err(span.into_error(anyhow!("call to undeclared function `{name}`")));
@@ -5015,7 +5022,7 @@ impl Sema {
             )));
         };
         let target = match ptr.val.kind() {
-            ValExprKind::FuncAddr(id) => Callee::Direct(*id),
+            ValExprKind::FuncAddr(id) => Callee::Direct(*id, erase_sig(&sig)),
             _ => Callee::indirect(ptr.val, erase_sig(&sig)),
         };
         let what = name.map_or("the called function".into(), |n| format!("`{n}`"));
@@ -7085,7 +7092,7 @@ mod tests {
         let ValExprKind::Call { callee, .. } = call.kind() else {
             panic!("expected call");
         };
-        assert!(matches!(callee, Callee::Direct(id) if *id == f_id));
+        assert!(matches!(callee, Callee::Direct(id, _) if *id == f_id));
     }
 
     #[test]
@@ -7633,7 +7640,7 @@ mod tests {
             panic!("expected p init");
         };
         assert!(
-            matches!(p_init.kind(), ValExprKind::Call { callee: Callee::Direct(id), .. } if *id == g_id)
+            matches!(p_init.kind(), ValExprKind::Call { callee: Callee::Direct(id, _), .. } if *id == g_id)
         );
 
         let main_body = program.funcs()[1].body();
@@ -7644,7 +7651,7 @@ mod tests {
             panic!("expected q init");
         };
         assert!(
-            matches!(q_init.kind(), ValExprKind::Call { callee: Callee::Direct(id), .. } if *id == g_id)
+            matches!(q_init.kind(), ValExprKind::Call { callee: Callee::Direct(id, _), .. } if *id == g_id)
         );
 
         // Out-of-scope block declaration is not visible after its block closes.

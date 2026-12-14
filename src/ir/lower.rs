@@ -429,7 +429,7 @@ impl Elab {
             hir::InstKind::Call { dst, callee, args, varargs } => InstKind::Call {
                 dst: dst.map(|d| RegId(d.0)),
                 callee: match callee {
-                    hir::Callee::Direct(id) => Callee::Direct(*id),
+                    hir::Callee::Direct(id, sig) => Callee::Direct(*id, sig.clone()),
                     hir::Callee::Indirect { ptr, sig } => {
                         Callee::Indirect { ptr: value(ptr), sig: sig.clone() }
                     }
