@@ -961,6 +961,10 @@ pub struct Sema {
     block_asm_symbols: HashMap<String, String>,
     // the body being checked belongs to a variadic function (`va_start`)
     variadic_body: bool,
+    // checking a static-storage initializer's stores: a compound literal
+    // there flattens into the object's image even at block scope, where
+    // its own storage would otherwise be automatic (6.7.10p13)
+    in_static_init: bool,
 }
 
 impl Sema {
@@ -3391,11 +3395,14 @@ impl Sema {
         let static_storage = match storage.class {
             Some(StorageClass::Static) => true,
             Some(_) => false,
-            None => self.current_func.is_none(),
+            None => self.current_func.is_none() || self.in_static_init,
         };
         if static_storage {
             let flatten = match (ty.unqual_top(), cty.unqual_top()) {
                 (CType::Record(_), CType::Record(_)) => {
+                    ty.without_top_quals().compatible(&cty.without_top_quals())
+                }
+                (CType::Array(..), CType::Array(..)) => {
                     ty.without_top_quals().compatible(&cty.without_top_quals())
                 }
                 _ => {
@@ -4175,6 +4182,7 @@ impl Sema {
             Initializer::Expr(e) if !string && !matches!(e.kind, ExprKind::CompoundLit(..)) => e,
             init => {
                 let mut stores = Vec::new();
+                let previous = std::mem::replace(&mut self.in_static_init, true);
                 let ty = match (ty.unqual_top(), init) {
                     (CType::Array(elem, None), init)
                         if matches!(
@@ -4207,6 +4215,7 @@ impl Sema {
                         ty
                     }
                 };
+                self.in_static_init = previous;
                 let size = layout_of(&ty).size;
                 return Ok((ty, static_image(size, stores, self.info.statics(), &span)?));
             }
