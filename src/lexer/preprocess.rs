@@ -128,12 +128,13 @@ const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
 // the oldest dialect glibc's headers fully support, rather than diverting
 // them down newest-compiler extension paths. `linux`/`unix` (no leading
 // underscores) are GNU-mode only, and `__CHAR8_TYPE__` exists only from
-// C23; both are added in `load_root`.
+// C23; both are added in `load_root`. The IEC 559 complex macros are
+// deliberately absent: `_Complex` is unsupported (`__STDC_NO_COMPLEX__`
+// is predefined instead), so claiming Annex F complex conformance
+// would be false.
 const TARGET_MACROS: &str = "\
 #define __STDC_IEC_559__ 1
-#define __STDC_IEC_559_COMPLEX__ 1
 #define __STDC_IEC_60559_BFP__ 201404L
-#define __STDC_IEC_60559_COMPLEX__ 201404L
 #define __STDC_ISO_10646__ 201706L
 #define __GNUC__ 4
 #define __GNUC_MINOR__ 2
@@ -2555,6 +2556,19 @@ yes\n#endif\n",
             }
             assert!(!pp.macros.contains_key("__STDC_NO_THREADS__"), "{spelling}");
         }
+        // the -dM dump (which runs the built-in target macros) must not
+        // claim Annex F complex conformance either
+        let path =
+            std::env::temp_dir().join(format!("chellsey-pp-feature-{}.c", std::process::id()));
+        std::fs::write(&path, "int x;\n").unwrap();
+        let sm = SourceManager::new();
+        let dump = super::super::Lexer::new(&sm, "c17".parse().unwrap())
+            .dump_macros(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(dump.contains("#define __STDC_NO_COMPLEX__ 1"), "{dump}");
+        assert!(!dump.contains("__STDC_IEC_559_COMPLEX__"), "{dump}");
+        assert!(!dump.contains("__STDC_IEC_60559_COMPLEX__"), "{dump}");
     }
 
     #[test]
