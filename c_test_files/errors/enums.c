@@ -1,0 +1,144 @@
+// error: incompatible types assigning `enum E1 *` to `enum E2 *`
+enum E1 { A };
+enum E2 { B };
+int main(void) { enum E1 x = A; enum E2 *p = &x; return 0; }
+// ---
+// error: incompatible types assigning `enum E *` to `int *`
+enum E { A };
+int main(void) { enum E x = A; int *p = &x; return 0; }
+// ---
+// error: incompatible types assigning `int *` to `enum E *`
+enum E { A };
+int main(void) { int x = 0; enum E *p = &x; return 0; }
+// ---
+// error: declared with incomplete type `enum E`
+enum E;
+int main(void) { enum E x; return 0; }
+// ---
+// error: invalid application of `sizeof` to incomplete type `enum E`
+int main(void) { enum E *p; return sizeof(enum E) + (p != 0); }
+// ---
+// error: redeclaration of enumerator `A`
+enum E { A, A };
+int main(void) { return A; }
+// ---
+// error: redeclaration of enumerator `A`
+enum E { A };
+enum F { A };
+int main(void) { return A; }
+// ---
+// error: redeclaration of `A`
+int main(void) { enum E { A = 5 }; int A = 7; return A; }
+// ---
+// error: redeclaration of enumerator `A`
+int main(void) { int A = 7; enum E { A = 5 }; return A; }
+// ---
+// error: enumerator value for `A` is not an integer constant expression
+int main(void) { int x = 1; enum E { A = x }; return A; }
+// ---
+// error: use of undeclared identifier `A`
+enum E { A = A };
+int main(void) { return A; }
+// ---
+// error: use of undeclared identifier `B`
+enum E { A = B, B = 5 };
+int main(void) { return A; }
+// ---
+// error: empty `enum` is invalid
+enum E { };
+int main(void) { return 0; }
+// ---
+// error: not representable in the underlying type `unsigned char`
+enum E : unsigned char { A = 256 };
+int main(void) { return 0; }
+// ---
+// error: not representable in the underlying type `unsigned char`
+enum E : unsigned char { A = 255, B };
+int main(void) { return 0; }
+// ---
+// error: not representable in the underlying type `unsigned int`
+enum E : unsigned int { A = -1 };
+int main(void) { return 0; }
+// ---
+// error: invalid `enum` underlying type
+enum E : float { A };
+int main(void) { return 0; }
+// ---
+// error: redefinition of `enum E`
+// std: c17
+enum E { A };
+enum E { A };
+int main(void) { return A; }
+// ---
+// error: conflicting redefinition of `enum E`
+// std: c23
+enum E { A = 1 };
+enum E { A = 2 };
+int main(void) { return A; }
+// ---
+// error: declared both with and without a fixed underlying type
+// std: c23
+enum E : int { A = 1 };
+enum E { A = 1 };
+int main(void) { return A; }
+// ---
+// error: declared both with and without a fixed underlying type
+// std: c23
+enum E : int;
+enum E { A = 1 };
+int main(void) { return A; }
+// ---
+// error: conflicting declaration of `f`
+enum E { A };
+int f(enum E e);
+int f(int e);
+int main(void) { return 0; }
+// ---
+// error: left operand of `=` is not assignable
+enum E { A };
+int main(void) { A = 3; return A; }
+// ---
+// error: lvalue required as unary `&` operand
+enum E { A };
+int main(void) { enum E *p = &A; return 0; }
+// ---
+// error: use of undeclared identifier `A`
+int main(void) { { enum E { A = 5 }; } return A; }
+// ---
+// error: called object `A` is not a function
+enum E { A };
+int main(void) { return A(); }
+// ---
+// error: unnamed enumeration must be a definition
+int main(void) { enum : int x; return 0; }
+// ---
+// error: use of undeclared identifier `A`
+int f(enum E { A = 3 } e);
+int main(void) { return f(3) + A; }
+// ---
+// error: `E` defined as wrong kind of tag
+struct E { int a; };
+enum E { A };
+int main(void) { return A; }
+// ---
+// error: `E` defined as wrong kind of tag
+enum E { A };
+struct E { int a; };
+int main(void) { return 0; }
+// ---
+// error: `E` defined as wrong kind of tag
+struct E;
+enum E { A };
+int main(void) { return A; }
+// ---
+// error: `E` defined as wrong kind of tag
+struct E { int a; };
+int main(void) { enum E *p; return 0; }
+// ---
+// error: `E` defined as wrong kind of tag
+enum E { A };
+int main(void) { struct E *p; return 0; }
+// ---
+// error: member `e` has incomplete type `enum E`
+struct S { enum E e; };
+int main(void) { return 0; }
