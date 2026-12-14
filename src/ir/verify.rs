@@ -340,14 +340,14 @@ fn verify_inst_contract(
             Ok(None)
         }
         // the default argument promotions leave nothing narrower than `int`
-        InstKind::VaArg { dst, ty, .. } => {
-            if matches!(
-                ty,
-                Type::Void | Type::Agg { .. } | Type::I8 | Type::I16 | Type::F32
-            ) {
-                return Err(format!("va_arg of unsupported type {ty}"));
+        InstKind::VaArg { dst, param, .. } => {
+            let ty = param.ty();
+            if matches!(ty, Type::I8 | Type::I16 | Type::F32) {
+                return Err(format!("va_arg of unpromoted type {ty}"));
             }
-            Ok(Some((*dst, ValShape::of_type(*ty)?)))
+            // an aggregate's value is the address of its storage
+            let ty = if ty.is_agg() { Type::Ptr } else { ty };
+            Ok(Some((*dst, ValShape::of_type(ty)?)))
         }
         InstKind::Call { dst, callee, args, varargs } => {
             let Some(sig) = callee.sig(decls) else {

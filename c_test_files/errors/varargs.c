@@ -94,3 +94,14 @@ int f(int n, ...) {
     return p != 0 && n;
 }
 int main(void) { return f(0); }
+// ---
+// error: `va_arg` of incomplete type `struct s`
+struct s;
+int f(int n, ...) {
+    __builtin_va_list ap;
+    __builtin_va_start(ap, n);
+    __builtin_va_arg(ap, struct s);
+    __builtin_va_end(ap);
+    return n;
+}
+int main(void) { return f(0); }

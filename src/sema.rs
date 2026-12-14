@@ -4326,17 +4326,25 @@ impl Sema {
 
     fn check_va_arg(&mut self, ap: Expr, parsed: ParsedType, span: Span) -> Result<CheckedOptVal> {
         let ap = self.check_va_list(ap, "__builtin_va_arg")?;
-        let ty = self.resolve_type(parsed, &span)?;
-        let ty = into_supported_scalar(ty.unqual_top().clone()).map_err(|ty| {
+        let ty = self.resolve_type(parsed, &span)?.without_top_quals();
+        // a structure or union arrives as itself (by value, 6.5.2.2p7)
+        if ty.record().is_some() {
+            let Some(layout) = record_value_layout(&ty) else {
+                return Err(span.into_error(anyhow!("`va_arg` of incomplete type `{ty}`")));
+            };
+            let expr = AggExpr::va_arg(ap, ty.clone(), layout, span);
+            return Ok(CheckedOptVal::Agg(CheckedAgg { expr, ty }));
+        }
+        let ty = into_supported_scalar(ty).map_err(|ty| {
             span.clone().into_error(anyhow!(
                 "`va_arg` of type `{ty}` is not yet supported (TBD)"
             ))
         })?;
         // A type the default argument promotions change never arrives through
         // `...`: gcc compiles such a `va_arg` to a trap (7.16.2.2p2 UB).
-        let promoted = match &ty {
-            CType::Int(i) => i.promote() != *i,
-            CType::Float => true,
+        let promoted = match scalar_ty_of(&ty) {
+            ScalarTy::Int(i) => i.promote() != i,
+            ScalarTy::Float => true,
             _ => false,
         };
         if promoted {
@@ -4779,7 +4787,8 @@ impl Sema {
             };
             // each argument converts to its parameter's type as if by assignment (6.5.2.2p4)
             if pty.record().is_some() {
-                checked_args.push(CallArg::Agg(self.check_agg(arg, pty)?));
+                let expr = self.check_agg(arg, pty)?;
+                checked_args.push(CallArg::Agg(expr, pty.without_top_quals()));
                 continue;
             }
             let v = self.check_val(arg)?;
@@ -4816,9 +4825,8 @@ impl Sema {
         let span = arg.span.clone();
         match self.check_maybe_void(arg)? {
             CheckedOptVal::Val(v) => Ok(CallArg::Val(default_promote(v).val)),
-            CheckedOptVal::Agg(_) => Err(span.into_error(anyhow!(
-                "passing a structure or union through `...` is not yet supported (TBD)"
-            ))),
+            // a structure or union passes as itself, unpromoted
+            CheckedOptVal::Agg(a) => Ok(CallArg::Agg(a.expr, a.ty)),
             CheckedOptVal::Void(_) => {
                 Err(span.into_error(anyhow!("void value not ignored as it ought to be")))
             }

@@ -339,12 +339,15 @@ impl Checker<'_> {
                 self.check_value_shape(ap, Type::Ptr, "va_start operand")
             }
             // the default argument promotions leave nothing narrower than `int`
-            InstKind::VaArg { dst, ap, ty, .. } => {
+            InstKind::VaArg { dst, ap, param } => {
                 self.check_value_shape(ap, Type::Ptr, "va_arg operand")?;
-                if matches!(ty, Type::I8 | Type::I16 | Type::F32 | Type::Void) || ty.is_agg() {
-                    return Err(format!("va_arg of unsupported type {ty}"));
+                let ty = param.ty();
+                if matches!(ty, Type::I8 | Type::I16 | Type::F32) {
+                    return Err(format!("va_arg of unpromoted type {ty}"));
                 }
-                self.define(*dst, ValShape::of_type(*ty)?)
+                // an aggregate's value is the address of its storage
+                let ty = if ty.is_agg() { Type::Ptr } else { ty };
+                self.define(*dst, ValShape::of_type(ty)?)
             }
             InstKind::AddrLocal { dst, .. } => {
                 self.define(*dst, ValShape::IntPtr(Type::Ptr.size()))

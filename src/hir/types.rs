@@ -249,14 +249,14 @@ pub enum InstKind {
     VaStart {
         ap: Value,
     },
-    // `%dst = va_arg <ty> [ap]` — fetch the next variadic argument through
-    // the tag at `ap` and advance it; `ty` is never narrower than `int`,
-    // and `signed` extends an `i32` to canonical form as `LoadPtr` does
+    // `%dst = va_arg <param> [ap]` — fetch the next variadic argument, of
+    // the ABI type `param` (never narrower than `int`), through the tag at
+    // `ap` and advance it. A scalar's value is canonical as after `LoadPtr`;
+    // an aggregate's is the address of storage holding it, as for a call.
     VaArg {
         dst: TempId,
         ap: Value,
-        ty: Type,
-        signed: bool,
+        param: AbiParam,
     },
 }
 
@@ -573,14 +573,7 @@ fn fmt_inst(
             None => write!(f, "{dst} = addr {global}"),
         },
         InstKind::VaStart { ap } => write!(f, "va_start [{ap}]"),
-        InstKind::VaArg { dst, ap, ty, signed } => {
-            let ext = if ty.size() < 8 && *signed {
-                "sext "
-            } else {
-                ""
-            };
-            write!(f, "{dst} = va_arg {ext}{ty} [{ap}]")
-        }
+        InstKind::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
         InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
             let v = if *volatile { "volatile " } else { "" };
             let ext = if ty.size() == 8 || ty.is_float() {

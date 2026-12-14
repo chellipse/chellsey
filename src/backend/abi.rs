@@ -344,6 +344,25 @@ impl<R: Copy + Eq> TransportPlan<R> {
         self.stack_arg_bytes
     }
 
+    /// How many general and vector argument registers the plan occupies —
+    /// the hidden return-storage pointer and aggregate eightbytes included
+    /// (where a variadic callee's `va_start` begins, psABI §3.5.7).
+    pub fn regs_used(&self) -> (usize, usize) {
+        let hidden = usize::from(matches!(self.ret, RetLoc::AggMemory { .. }));
+        let parts = self.args.iter().flat_map(|loc| match *loc {
+            ArgLoc::Reg { .. } => [Some(true), None],
+            ArgLoc::Xmm { .. } => [Some(false), None],
+            ArgLoc::AggReg { lo, hi, .. } => {
+                let int = |e: Eightbyte<R>| matches!(e, Eightbyte::Int(_));
+                [Some(int(lo)), hi.map(int)]
+            }
+            ArgLoc::Stack { .. } | ArgLoc::X87 { .. } | ArgLoc::AggStack { .. } => [None, None],
+        });
+        let ints = parts.clone().flatten().filter(|&int| int).count();
+        let sses = parts.flatten().filter(|&int| !int).count();
+        (ints + hidden, sses)
+    }
+
     /// Register-passed arguments paired with their parameter index.
     pub fn reg_args(&self) -> impl Iterator<Item = (usize, R, ScalarPass)> + '_ {
         self.args

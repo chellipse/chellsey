@@ -1603,3 +1603,104 @@ int main(void) {
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
 }
+
+// Structures, unions and long double through `...` across the boundary:
+// each side's variadic reader fetches what the other side's call passed,
+// from registers (INTEGER, SSE, mixed) or memory (MEMORY, x87, or when the
+// remaining registers cannot hold every eightbyte).
+#[test]
+fn sysv_variadic_records_match_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    // the types, the reader (named per side), and calls into the other side
+    let unit = |me: &str, other: &str| {
+        r#"
+#include <stdarg.h>
+int printf(const char *fmt, ...);
+struct ii { int a, b; };
+struct ll { long a, b; };
+struct dd { double x, y; };
+struct di { double d; int i; };
+struct big { long a, b, c; };
+union u { long l; double d; };
+struct ldm { long double x; int tag; };
+
+double OTHER_take(const char *kinds, ...);
+
+double ME_take(const char *kinds, ...) {
+    va_list ap;
+    va_start(ap, kinds);
+    double s = 0;
+    for (int k = 0; kinds[k]; k++) {
+        s *= 3;
+        switch (kinds[k]) {
+        case 'i': { struct ii v = va_arg(ap, struct ii); s += v.a - v.b; break; }
+        case 'l': { struct ll v = va_arg(ap, struct ll); s += v.a - v.b; break; }
+        case 'd': { struct dd v = va_arg(ap, struct dd); s += v.x - v.y; break; }
+        case 'm': { struct di v = va_arg(ap, struct di); s += v.d - v.i; break; }
+        case 'b': { struct big v = va_arg(ap, struct big); s += v.a - v.b + v.c; break; }
+        case 'u': { union u v = va_arg(ap, union u); s += v.l; break; }
+        case 'x': s += (double)va_arg(ap, long double); break;
+        case 'X': { struct ldm v = va_arg(ap, struct ldm); s += (double)v.x + v.tag; break; }
+        case 'n': s += va_arg(ap, int); break;
+        default: s += va_arg(ap, double); break;
+        }
+    }
+    va_end(ap);
+    return s;
+}
+
+void ME_calls(void) {
+    struct ii i1 = { 7, 2 };
+    struct ll l1 = { 100, 1 };
+    struct dd d1 = { 2.5, 0.25 };
+    struct di m1 = { 4.5, 3 };
+    struct big b1 = { 10, 20, 40 };
+    union u u1 = { .l = 77 };
+    struct ldm x1 = { 2.75L, 5 };
+    printf("%.4f\n", OTHER_take("ildmbu", i1, l1, d1, m1, b1, u1));
+    printf("%.4f\n", OTHER_take("xXnxg", 1.25L, x1, 3, -0.5L, 0.125));
+    printf("%.4f\n", OTHER_take("nnnnlinl", 1, 2, 3, 4, l1, i1, 5, l1));
+    printf("%.4f\n", OTHER_take("ggggggdgmd", 0.5, 1.5, 2.5, 3.5, 4.5, 5.5, d1, 6.5, m1, d1));
+}
+"#
+        .replace("ME_", me)
+        .replace("OTHER_", other)
+    };
+    fs::write(&chellsey_src, unit("ch_", "gcc_")).unwrap();
+    let main = "void ch_calls(void);\nint main(void) {\n    gcc_calls();\n    ch_calls();\n}\n";
+    let driver = unit("gcc_", "ch_") + main;
+    fs::write(&driver_src, driver).unwrap();
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    let include = run(Command::new(&cc).arg("-print-file-name=include")).stdout;
+    let include = String::from_utf8(include).unwrap();
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg("-isystem")
+        .arg(include.trim())
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=c23", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(input)
+            .arg("-o")
+            .arg(output));
+    }
+
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}

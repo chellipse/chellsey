@@ -21,8 +21,9 @@ use super::machine::{
 };
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
-    self, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit,
-    IBinOp, IPred, IdTable, InstKind, RegId, Signature, SlotId, Terminator, Type, Value,
+    self, AbiParam, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId, GlobalDecl, GlobalId,
+    GlobalInit, IBinOp, IPred, IdTable, InstKind, RegId, Signature, Signedness, SlotId, Terminator,
+    Type, Value,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -440,6 +441,12 @@ fn select_function<C: CallConv<Reg = Reg>>(
         {
             agg_calls.push((*dst, ret.ty().size()));
         }
+        // a register-passed aggregate `va_arg` gathers into such a buffer
+        if let InstKind::VaArg { dst, param, .. } = &inst.kind
+            && param.ty().is_agg()
+        {
+            agg_calls.push((*dst, param.ty().size()));
+        }
     }
     let frame = FrameLayout::compute(func, decls, abi, &plan, call_plans.values(), &agg_calls)?;
     let next_label = Cell::new(func.blocks.len() as u32);
@@ -581,9 +588,9 @@ impl<'a> FuncSel<'a> {
             .frame
             .reg_save(0)
             .ok_or_else(|| diag(span, "internal: va_start without a register save area"))?;
-        let gp = self.plan.reg_args().count() as i64 * 8;
-        let fp = SysV64::REG_SAVE_GP_END as i64
-            + self.plan.xmm_args().count() as i64 * SysV64::REG_SAVE_FP_SLOT as i64;
+        let (ints, sses) = self.plan.regs_used();
+        let gp = ints as i64 * 8;
+        let fp = SysV64::REG_SAVE_GP_END as i64 + sses as i64 * SysV64::REG_SAVE_FP_SLOT as i64;
         self.load_val(ap, Reg::Rcx, code)?;
         for (field, value) in [(SysV64::VA_GP_OFFSET, gp), (SysV64::VA_FP_OFFSET, fp)] {
             self.tag_field(field, code);
@@ -618,58 +625,114 @@ impl<'a> FuncSel<'a> {
         Ok(())
     }
 
-    // psABI §3.5.7 `va_arg` for one eightbyte of class INTEGER or SSE: take
-    // it from the register save area while the class's offset has room,
-    // else from the overflow area; either way advance the tag. The address
-    // ends up in `rdx`, then the value loads from it.
+    // psABI §3.5.7 `va_arg`. An argument a caller passes in registers is
+    // read from the register save area while its classes' offsets leave room
+    // for all of its eightbytes; otherwise, and always for a MEMORY or x87
+    // argument, from the overflow area (aligned to 16 when its type needs
+    // it). Either way the tag advances. The argument's address ends up in
+    // `rdx`: a scalar loads from there; an aggregate's value is the address,
+    // a register-passed one first gathered eightbyte by eightbyte into its
+    // result buffer.
     fn va_arg(
         &self,
         dst: RegId,
         ap: &Value,
-        ty: Type,
-        signed: bool,
+        param: AbiParam,
+        span: &Span,
         code: &mut Vec<MInst>,
     ) -> Result<()> {
-        let float = FloatWidth::from_type(ty);
-        let (field, end, step) = match float {
-            Some(_) => (
-                SysV64::VA_FP_OFFSET,
-                SysV64::REG_SAVE_AREA_SIZE,
-                SysV64::REG_SAVE_FP_SLOT,
-            ),
-            None => (SysV64::VA_GP_OFFSET, SysV64::REG_SAVE_GP_END, 8),
+        let probe = Signature { params: vec![param], ret: None, variadic: false };
+        let plan = SysV64
+            .classify(&probe)
+            .map_err(|e| diag(span, &e.to_string()))?;
+        // the eightbytes' classes (`true` for INTEGER); none in memory
+        let classes: Vec<bool> = match plan.args()[0] {
+            ArgLoc::Reg { .. } => vec![true],
+            ArgLoc::Xmm { .. } => vec![false],
+            ArgLoc::AggReg { lo, hi, .. } => [Some(lo), hi]
+                .into_iter()
+                .flatten()
+                .map(|e| matches!(e, Eightbyte::Int(_)))
+                .collect(),
+            ArgLoc::Stack { .. } | ArgLoc::X87 { .. } | ArgLoc::AggStack { .. } => Vec::new(),
         };
+        let ty = param.ty();
+        let buf = match (ty.is_agg(), classes.is_empty()) {
+            (true, false) => Some(self.frame.ret_bufs.get(&dst).copied().ok_or_else(|| {
+                diag(span, "internal: register aggregate va_arg without a buffer")
+            })?),
+            _ => None,
+        };
+        let gp = (SysV64::VA_GP_OFFSET, SysV64::REG_SAVE_GP_END, 8);
+        let fp = (
+            SysV64::VA_FP_OFFSET,
+            SysV64::REG_SAVE_AREA_SIZE,
+            SysV64::REG_SAVE_FP_SLOT,
+        );
         let (overflow, done) = (self.new_label(), self.new_label());
         self.load_val(ap, Reg::Rcx, code)?;
-        // rsi = &offset field, rax = its value
-        self.tag_field(field, code);
-        code.push(MInst::MovImm { dst: Reg::Rsi, imm: 0 });
-        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rsi, src: Reg::Rdx });
-        code.push(MInst::Load {
-            dst: Reg::Rax,
-            addr: Mem::Indirect(Reg::Rsi),
-            mode: LoadMode::from_width(ScalarWidth::B4, Extend::Zero),
-        });
-        code.push(MInst::MovImm { dst: Reg::Rdi, imm: i64::from(end) });
-        code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rdi });
-        code.push(MInst::JmpCc { cc: Cc::Ae, target: overflow });
-        // register save area: rdx = reg_save_area + offset; offset += step
-        self.tag_field(SysV64::VA_REG_SAVE_AREA, code);
-        code.push(MInst::Load {
-            dst: Reg::Rdx,
-            addr: Mem::Indirect(Reg::Rdx),
-            mode: LoadMode::Qword,
-        });
-        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rdx, src: Reg::Rax });
-        code.push(MInst::MovImm { dst: Reg::Rdi, imm: i64::from(step) });
-        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rdi });
-        code.push(MInst::Store {
-            addr: Mem::Indirect(Reg::Rsi),
-            src: Reg::Rax,
-            width: ScalarWidth::B4,
-        });
-        code.push(MInst::Jmp(done));
-        // overflow area: rdx = overflow_arg_area; overflow_arg_area += 8
+        if !classes.is_empty() {
+            // room for `n` more eightbytes of a class: offset <= end - step*n
+            let ints = classes.iter().filter(|&&int| int).count() as u32;
+            let sses = classes.len() as u32 - ints;
+            for ((field, end, step), n) in [(gp, ints), (fp, sses)] {
+                if n == 0 {
+                    continue;
+                }
+                self.tag_field(field, code);
+                code.push(MInst::Load {
+                    dst: Reg::Rax,
+                    addr: Mem::Indirect(Reg::Rdx),
+                    mode: LoadMode::from_width(ScalarWidth::B4, Extend::Zero),
+                });
+                let limit = end - step * (n - 1);
+                code.push(MInst::MovImm { dst: Reg::Rdi, imm: i64::from(limit) });
+                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rdi });
+                code.push(MInst::JmpCc { cc: Cc::Ae, target: overflow });
+            }
+            for (j, &int) in classes.iter().enumerate() {
+                let (field, _, step) = if int { gp } else { fp };
+                // rsi = &offset; rdx = reg_save_area + offset; offset += step
+                self.tag_field(field, code);
+                code.push(MInst::MovImm { dst: Reg::Rsi, imm: 0 });
+                code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rsi, src: Reg::Rdx });
+                code.push(MInst::Load {
+                    dst: Reg::Rax,
+                    addr: Mem::Indirect(Reg::Rsi),
+                    mode: LoadMode::from_width(ScalarWidth::B4, Extend::Zero),
+                });
+                self.tag_field(SysV64::VA_REG_SAVE_AREA, code);
+                code.push(MInst::Load {
+                    dst: Reg::Rdx,
+                    addr: Mem::Indirect(Reg::Rdx),
+                    mode: LoadMode::Qword,
+                });
+                code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rdx, src: Reg::Rax });
+                code.push(MInst::MovImm { dst: Reg::Rdi, imm: i64::from(step) });
+                code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rdi });
+                code.push(MInst::Store {
+                    addr: Mem::Indirect(Reg::Rsi),
+                    src: Reg::Rax,
+                    width: ScalarWidth::B4,
+                });
+                if let Some(buf) = buf {
+                    let part = Mem::Frame(FrameOffset::new(buf.disp() + 8 * j as i32));
+                    let qword = LoadMode::Qword;
+                    code.push(MInst::Load {
+                        dst: Reg::R8,
+                        addr: Mem::Indirect(Reg::Rdx),
+                        mode: qword,
+                    });
+                    code.push(MInst::Store { addr: part, src: Reg::R8, width: ScalarWidth::B8 });
+                }
+            }
+            if let Some(buf) = buf {
+                code.push(MInst::LeaFrame { dst: Reg::Rdx, offset: buf });
+            }
+            code.push(MInst::Jmp(done));
+        }
+        // overflow area: rdx = overflow_arg_area (aligned), which then
+        // advances past the argument's eightbytes
         code.push(MInst::Label(overflow));
         self.tag_field(SysV64::VA_OVERFLOW_ARG_AREA, code);
         code.push(MInst::MovImm { dst: Reg::Rsi, imm: 0 });
@@ -679,7 +742,14 @@ impl<'a> FuncSel<'a> {
             addr: Mem::Indirect(Reg::Rsi),
             mode: LoadMode::Qword,
         });
-        code.push(MInst::MovImm { dst: Reg::Rax, imm: 8 });
+        if ty.align() > 8 {
+            code.push(MInst::MovImm { dst: Reg::Rdi, imm: 15 });
+            code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rdx, src: Reg::Rdi });
+            code.push(MInst::MovImm { dst: Reg::Rdi, imm: -16 });
+            code.push(MInst::Alu { op: AluOp::And, dst: Reg::Rdx, src: Reg::Rdi });
+        }
+        let advance = ty.size().next_multiple_of(8) as i64;
+        code.push(MInst::MovImm { dst: Reg::Rax, imm: advance });
         code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rdx });
         code.push(MInst::Store {
             addr: Mem::Indirect(Reg::Rsi),
@@ -687,15 +757,22 @@ impl<'a> FuncSel<'a> {
             width: ScalarWidth::B8,
         });
         code.push(MInst::Label(done));
-        match float {
-            Some(width) => {
-                code.push(MInst::FLoad { dst: Xmm::X0, addr: Mem::Indirect(Reg::Rdx), width });
+        let at = Mem::Indirect(Reg::Rdx);
+        match (ty, FloatWidth::from_type(ty)) {
+            (Type::Agg { .. }, _) => self.store_spill(dst, Reg::Rdx, code),
+            (Type::F80, _) => {
+                code.push(MInst::Fld { addr: at, fmt: X87Mem::F80 });
+                self.fstp_spill(dst, code);
+            }
+            (_, Some(width)) => {
+                code.push(MInst::FLoad { dst: Xmm::X0, addr: at, width });
                 self.store_fspill(dst, Xmm::X0, width, code);
             }
-            None => {
+            (_, None) => {
+                let signed = param.sign() == Some(Signedness::Signed);
                 let mode = mem_load_mode(ty, signed)
-                    .ok_or_else(|| diag(&self.func.span, &format!("internal: va_arg of `{ty}`")))?;
-                code.push(MInst::Load { dst: Reg::Rax, addr: Mem::Indirect(Reg::Rdx), mode });
+                    .ok_or_else(|| diag(span, &format!("internal: va_arg of `{ty}`")))?;
+                code.push(MInst::Load { dst: Reg::Rax, addr: at, mode });
                 self.store_spill(dst, Reg::Rax, code);
             }
         }
@@ -1317,7 +1394,7 @@ impl<'a> FuncSel<'a> {
                 Ok(())
             }
             InstKind::VaStart { ap } => self.va_start(ap, &inst.span, code),
-            InstKind::VaArg { dst, ap, ty, signed } => self.va_arg(*dst, ap, *ty, *signed, code),
+            InstKind::VaArg { dst, ap, param } => self.va_arg(*dst, ap, *param, &inst.span, code),
             InstKind::Call { dst, callee, args, varargs } => {
                 let sig = callee
                     .sig(self.decls)
@@ -1400,7 +1477,7 @@ impl<'a> FuncSel<'a> {
                 // them, so the target loads last without clobbering one —
                 // into `r11` when `%al` claims `rax`.
                 if sig.variadic {
-                    let used = call_plan.xmm_args().count() as i64;
+                    let used = call_plan.regs_used().1 as i64;
                     code.push(MInst::MovImm { dst: Reg::Rax, imm: used });
                 }
                 match callee {
@@ -1587,6 +1664,7 @@ fn dst_type(kind: &InstKind, decls: &IdTable<FuncId, FuncDecl>) -> Option<Type> 
         | InstKind::LoadPtr { ty, .. } => Some(*ty),
         InstKind::Convert { kind, .. } => kind.float_sides().1,
         InstKind::Call { callee, .. } => callee.sig(decls)?.ret.map(|r| r.ty()),
+        InstKind::VaArg { param, .. } => Some(param.ty()),
         _ => None,
     }
 }

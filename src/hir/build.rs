@@ -88,15 +88,18 @@ fn abi_param(ty: ScalarTy) -> AbiParam {
 fn lower_sig(fty: &CheckedFuncTy) -> Signature {
     let lower = |ty: &ValueTy| match ty {
         ValueTy::Scalar(s) => abi_param(s.scalar_ty()),
-        ValueTy::Record { ty, layout } => {
-            let mut bytes = AggBytes::default();
-            agg_bytes(ty, 0, &mut bytes);
-            AbiParam::agg(layout.size as usize, layout.align as usize, bytes)
-        }
+        ValueTy::Record { ty, layout } => record_param(ty, *layout),
     };
     let params = fty.params().iter().map(lower).collect();
     let ret = fty.ret().map(lower);
     Signature { params, ret, variadic: fty.varargs() }
+}
+
+/// The ABI slot of a structure or union of type `ty` passed by value.
+fn record_param(ty: &CType, layout: Layout) -> AbiParam {
+    let mut bytes = AggBytes::default();
+    agg_bytes(ty, 0, &mut bytes);
+    AbiParam::agg(layout.size as usize, layout.align as usize, bytes)
 }
 
 /// Mark which of the first 16 bytes of an object of type `ty` at byte
@@ -324,6 +327,15 @@ impl<'a> FnGen<'a> {
             AggExprKind::Comma { lhs, rhs } => {
                 self.void_expr(items, lhs);
                 self.agg(items, rhs)
+            }
+            // like a call's result, the ABI decides where a variadic
+            // aggregate is found; `dst` is that storage's address
+            AggExprKind::VaArg { ap, ty } => {
+                let ap = self.val(items, ap);
+                let dst = self.new_temp();
+                let param = record_param(ty, e.layout());
+                self.emit(items, InstKind::VaArg { dst, ap, param }, span);
+                Value::Temp(dst)
             }
             // an aggregate result's storage belongs to the call (the ABI
             // decides where it lives); its `dst` is that storage's address
@@ -1169,7 +1181,7 @@ impl<'a> FnGen<'a> {
             .iter()
             .map(|a| match a {
                 CallArg::Val(v) => abi_param(v.ty()),
-                CallArg::Agg(_) => unreachable!("sema rejects aggregates through `...`"),
+                CallArg::Agg(e, ty) => record_param(ty, e.layout()),
             })
             .collect();
         let args = self.eval_args(items, args);
@@ -1182,7 +1194,7 @@ impl<'a> FnGen<'a> {
         args.iter()
             .map(|a| match a {
                 CallArg::Val(v) => self.val(items, v),
-                CallArg::Agg(e) => self.agg(items, e),
+                CallArg::Agg(e, _) => self.agg(items, e),
             })
             .collect()
     }
@@ -1387,8 +1399,8 @@ impl<'a> FnGen<'a> {
             ValExprKind::VaArg(ap) => {
                 let ap = self.val(items, ap);
                 let dst = self.new_temp();
-                let (ty, signed) = (ty.machine_ty(), ty.is_signed());
-                self.emit(items, InstKind::VaArg { dst, ap, ty, signed }, span);
+                let param = abi_param(ty);
+                self.emit(items, InstKind::VaArg { dst, ap, param }, span);
                 Value::Temp(dst)
             }
         }

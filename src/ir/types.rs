@@ -190,8 +190,7 @@ pub enum InstKind {
     VaArg {
         dst: RegId,
         ap: Value,
-        ty: Type,
-        signed: bool,
+        param: AbiParam,
     },
 }
 
@@ -401,14 +400,7 @@ fn fmt_inst(
         InstKind::StorePtr { addr, val, ty } => write!(f, "store {ty} {val}, [{addr}]"),
         InstKind::Copy { dst, src, size } => write!(f, "copy {size}, [{dst}], [{src}]"),
         InstKind::VaStart { ap } => write!(f, "va_start [{ap}]"),
-        InstKind::VaArg { dst, ap, ty, signed } => {
-            let ext = if ty.size() < 8 && *signed {
-                "sext "
-            } else {
-                ""
-            };
-            write!(f, "{dst} = va_arg {ext}{ty} [{ap}]")
-        }
+        InstKind::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
         InstKind::Call { dst, callee, args, varargs } => {
             if let Some(dst) = dst {
                 write!(f, "{dst} = ")?;

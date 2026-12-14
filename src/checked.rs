@@ -1585,11 +1585,11 @@ impl Callee {
 }
 
 /// One converted call argument: a scalar value, or a structure or union
-/// passed by value.
+/// passed by value (with its type, which the ABI classifies by).
 #[derive(Debug)]
 pub enum CallArg {
     Val(ValExpr),
-    Agg(AggExpr),
+    Agg(AggExpr, CType),
 }
 
 /// A checked expression of structure or union type (N3220 6.2.5p25). An
@@ -1653,6 +1653,17 @@ impl AggExpr {
         Self { kind: AggExprKind::StmtExpr { stmts, tail }, layout, span }
     }
 
+    // `__builtin_va_arg` of structure or union type `ty`; `ap` points to the
+    // `va_list`'s tag
+    pub(crate) fn va_arg(ap: ValExpr, ty: CType, layout: Layout, span: Span) -> Self {
+        assert_eq!(ap.ty(), ScalarTy::Ptr, "VaArg requires a pointer operand");
+        Self {
+            kind: AggExprKind::VaArg { ap: Box::new(ap), ty },
+            layout,
+            span,
+        }
+    }
+
     pub fn kind(&self) -> &AggExprKind {
         &self.kind
     }
@@ -1670,6 +1681,7 @@ pub enum AggExprKind {
     Cond { cond: Box<ValExpr>, then: Box<AggExpr>, els: Box<AggExpr> },
     Call { callee: Callee, args: Vec<CallArg> },
     StmtExpr { stmts: Vec<Stmt>, tail: Box<AggExpr> },
+    VaArg { ap: Box<ValExpr>, ty: CType },
 }
 
 /// A checked expression evaluated strictly for side effects, yielding no value
