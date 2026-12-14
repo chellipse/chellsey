@@ -1,13 +1,3 @@
-// error: old-style (K&R) function definitions are not supported in C23
-// std: c23
-int f(a) int a; { return a; }
-int main(void) { return f(1); }
-// ---
-// error: old-style (K&R) function definitions are not supported in C23
-// std: gnu23
-int f(a) int a; { return a; }
-int main(void) { return f(1); }
-// ---
 // error: type of `b` defaults to `int`
 // std: c17
 int f(a, b) int a; { return a + b; }
@@ -84,3 +74,51 @@ int main(void) { return f(1); }
 // std: c17
 int f(a) int a = 1; { return a; }
 int main(void) { return f(1); }
+// ---
+// error: conflicting declaration of `f`
+// std: c23
+int f();
+int f(a) int a; { return a; }
+int main(void) { return f(1); }
+// ---
+// error: conflicting declaration of `f`
+// std: gnu23
+int f();
+int f(a) int a; { return a; }
+int main(void) { return f(1); }
+// ---
+// error: conflicting declaration of `f`
+// std: c23
+int f(a) int a; { return a; }
+int f();
+int main(void) { return f(1); }
+// ---
+// error: conflicting declaration of `f`
+// std: gnu23
+int f(a) int a; { return a; }
+int f();
+int main(void) { return f(1); }
+// ---
+// error: `f` takes 0 argument(s), but 1 given
+// std: c23
+int f();
+int main(void) { return f(1); }
+int f(a) int a; { return a; }
+// ---
+// error: conflicting declaration of `f`
+// std: c23
+int f(long);
+int f(a) int a; { return a; }
+int main(void) { return f(1); }
+// ---
+// error: conflicting declaration of `f`
+// std: c23
+int f(a) char a; { return a; }
+int f(char);
+int main(void) { return f(1); }
+// ---
+// error: conflicting declaration of `f`
+// std: gnu23
+int f(a) int a; { return a; }
+int f(int, ...);
+int main(void) { return f(1, 2); }
