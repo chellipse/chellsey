@@ -60,3 +60,19 @@ int main(void) { _Alignas(int(void)) int x = 0; return x; }
 // ---
 // tbd: over-aligned local objects (> 4096 bytes) are not yet supported (TBD)
 int main(void) { _Alignas(8192) int x = 0; return x; }
+// ---
+// error: requested alignment 2 is less than natural alignment 8 of the object
+_Alignas(2) long x = 1;
+int main(void) { return (int)x; }
+// ---
+// error: requested alignment 2 is less than natural alignment 8 of the object
+int main(void) { static _Alignas(2) long x = 1; return (int)x; }
+// ---
+// error: requested alignment 2 is less than natural alignment 8 of the object
+_Alignas(2) _Thread_local long x = 1;
+int main(void) { return (int)x; }
+// ---
+// error: requested alignment 2 is less than natural alignment 8 of the object
+long x;
+_Alignas(2) long x;
+int main(void) { return (int)x; }
