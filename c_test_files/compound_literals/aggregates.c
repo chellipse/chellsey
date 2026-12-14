@@ -54,6 +54,8 @@ int main(void) {
         .c = {[1] = 5},
     };
     if (nested.c[0] != 0 || nested.c[1] != 5) fails += 1024;
+    if (sizeof (struct s){1, 2}.b != sizeof(long)) fails += 2048;
+    if (sizeof (struct s){1, 2}.c != 2 * sizeof(int)) fails += 4096;
 
     return fails == 0 ? 0 : 1;
 }

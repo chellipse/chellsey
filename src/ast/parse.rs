@@ -2214,13 +2214,14 @@ impl Parser {
             self.consume(1);
             return self.parse_unary();
         }
-        // prefix `++`/`--`: the operand is a unary-expression (6.5.4), and the
-        // node yields the *new* value; distinct from the `+ - ! ~` folds below.
+        // prefix `++`/`--`: the operand is a cast-expression (6.5.4), so a
+        // compound literal may carry it; the node yields the *new* value,
+        // distinct from the `+ - ! ~` folds below.
         if let Some(TokenKind::Punct(p @ (Punct::PlusPlus | Punct::MinusMinus))) =
             self.peek().ok().map(|t| t.kind.clone())
         {
             self.consume(1);
-            let operand = self.nested("expression", Self::parse_unary)?;
+            let operand = self.nested("expression", Self::parse_cast_expr)?;
             let (inc, expr) = (p == Punct::PlusPlus, Box::new(operand));
             let kind = ExprKind::IncDec { pre: true, inc, expr };
             return Ok(Expr { kind, span: self.spanned(lo) });

@@ -41,6 +41,13 @@ int main(void) {
     if (sizeof (int[]){bump(), bump()} != 2 * sizeof(int)) fails += 512;
     if (n != 3) fails += 1024;
 
+    /* prefix and postfix updates on a scalar literal */
+    if (++(int){5} != 6) fails += 4096;
+    if ((int){5}++ != 5) fails += 8192;
+    if ((int){5}-- != 5) fails += 16384;
+    (int[]){1, 2}[0]++;
+    if ((int[]){1, 2}[0]++ != 1) fails += 32768;
+
     /* mutation within one iteration does not leak into the next */
     for (int i = 0; i < 2; i++) {
         int *a = (int[]){3};
