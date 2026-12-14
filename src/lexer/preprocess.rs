@@ -981,7 +981,8 @@ impl<'a> Preprocessor<'a> {
     /// `out`.
     fn run_file(&mut self, src: SourceId, depth: usize, out: &mut Vec<PPToken>) -> Result<()> {
         let tokenized =
-            LogicalSource::from_physical(src, self.sm.chars(src)).tokenize(self.mode)?;
+            LogicalSource::from_physical(src, self.sm.chars(src), self.mode.trigraphs())
+                .tokenize(self.mode)?;
         let mut presumed = PresumedLocation::for_source(self.sm, src, self.mode);
         let mut conds = CondStack::new();
         let mut lines = LineCursor::new(&tokenized);
@@ -1214,7 +1215,8 @@ impl<'a> Preprocessor<'a> {
             .sm
             .add_source(&destringize(&op.string.text), PathBuf::from("<_Pragma>"));
         // A string literal holds no new-line, so this is one logical line.
-        let tokenized = LogicalSource::from_physical(id, self.sm.chars(id)).tokenize(self.mode)?;
+        let tokenized = LogicalSource::from_physical(id, self.sm.chars(id), self.mode.trigraphs())
+            .tokenize(self.mode)?;
         let mut rest = tokenized
             .line(0)
             .map(|l| l.tokens.to_vec())

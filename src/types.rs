@@ -1366,6 +1366,12 @@ pub enum Std {
 }
 
 impl LangMode {
+    // Trigraphs (5.2.1.1) survive in C11/C17 but were removed in C23;
+    // gcc replaces them only in the strict (non-GNU) C11/C17 modes.
+    pub fn trigraphs(self) -> bool {
+        !self.gnu && self.std < Std::C23
+    }
+
     // N3220 6.10.10.2p1 and its C11/C17 counterparts
     pub fn stdc_version(self) -> &'static str {
         match self.std {

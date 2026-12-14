@@ -294,9 +294,29 @@ fn is_header_name_context(line_tokens: &[PPToken]) -> bool {
     }
 }
 
+/// The replacement character of a trigraph `??third` (5.2.1.1p1).
+fn trigraph_replacement(third: char) -> Option<char> {
+    Some(match third {
+        '=' => '#',
+        '(' => '[',
+        '/' => '\\',
+        ')' => ']',
+        '\'' => '^',
+        '<' => '{',
+        '!' => '|',
+        '>' => '}',
+        '-' => '~',
+        _ => return None,
+    })
+}
+
 impl LogicalSource {
-    /// Apply translation phases 1 and 2 to a physical character buffer.
-    pub(crate) fn from_physical(src: SourceId, physical: &[char]) -> Self {
+    /// Apply translation phases 1 and 2 to a physical character buffer:
+    /// trigraph replacement (5.2.1.1, when `trigraphs`) and line
+    /// splicing, in that phase order, scanned strictly left to right so
+    /// neither `??/` formed only after a splice nor a plain splice
+    /// spanning a trigraph is mistaken for the other phase.
+    pub(crate) fn from_physical(src: SourceId, physical: &[char], trigraphs: bool) -> Self {
         let mut out = Self {
             src,
             physical_len: physical.len(),
@@ -305,6 +325,33 @@ impl LogicalSource {
         };
         let mut i = 0;
         while i < physical.len() {
+            if trigraphs
+                && let ['?', '?', third, ..] = &physical[i..]
+                && let Some(repl) = trigraph_replacement(*third)
+            {
+                // `??/` becomes a backslash, which then splices per
+                // phase 2 when a newline (any spelling) follows it
+                if repl == '\\' {
+                    match &physical[i + 3..] {
+                        ['\n', ..] => {
+                            i += 4;
+                            continue;
+                        }
+                        ['\r', '\n', ..] => {
+                            i += 5;
+                            continue;
+                        }
+                        ['\r', ..] => {
+                            i += 4;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(repl, i);
+                i += 3;
+                continue;
+            }
             match &physical[i..] {
                 ['\\', '\n', ..] => i += 2,
                 ['\\', '\r', '\n', ..] => i += 3,
@@ -521,7 +568,7 @@ mod tests {
     pub fn tokenize(s: &str) -> Vec<PPToken> {
         let sm = SourceManager::new();
         let src = sm.add_source(s, PathBuf::from("<test>"));
-        LogicalSource::from_physical(src, sm.chars(src))
+        LogicalSource::from_physical(src, sm.chars(src), LangMode::default().trigraphs())
             .tokenize(LangMode::default())
             .unwrap()
             .into_tokens()
@@ -626,10 +673,11 @@ mod tests {
     fn pre_c23_lexing() {
         let c11 = LangMode { std: Std::C11, gnu: false };
         let gnu11 = LangMode { std: Std::C11, gnu: true };
-        let lex = |s: &str, mode| {
+        let lex = |s: &str, mode: LangMode| {
             let sm = SourceManager::new();
             let src = sm.add_source(s, PathBuf::from("<test>"));
-            let toks = LogicalSource::from_physical(src, sm.chars(src)).tokenize(mode)?;
+            let toks = LogicalSource::from_physical(src, sm.chars(src), mode.trigraphs())
+                .tokenize(mode)?;
             promote_all(toks.into_tokens(), mode)
         };
         // no digit separators or `u8` character constants: `1'0'` is `1` and
@@ -930,7 +978,7 @@ mod tests {
         let sm = SourceManager::new();
         let id = sm.add_source(src_text, PathBuf::from("splice.c"));
         let phys = sm.chars(id);
-        let toks = LogicalSource::from_physical(id, phys)
+        let toks = LogicalSource::from_physical(id, phys, LangMode::default().trigraphs())
             .tokenize(LangMode::default())
             .unwrap()
             .into_tokens();
@@ -960,7 +1008,7 @@ mod tests {
         let src_text = "// comment \\\ncontinued\nint x;\\\n";
         let sm = SourceManager::new();
         let id = sm.add_source(src_text, PathBuf::from("comment.c"));
-        let toks = LogicalSource::from_physical(id, sm.chars(id))
+        let toks = LogicalSource::from_physical(id, sm.chars(id), LangMode::default().trigraphs())
             .tokenize(LangMode::default())
             .unwrap()
             .into_tokens();
@@ -993,11 +1041,58 @@ mod tests {
     }
 
     #[test]
+    fn trigraphs_replace_in_strict_c11_c17_only() {
+        let texts = |s: &str, mode: LangMode| -> Vec<String> {
+            let sm = SourceManager::new();
+            let id = sm.add_source(s, PathBuf::from("<test>"));
+            LogicalSource::from_physical(id, sm.chars(id), mode.trigraphs())
+                .tokenize(mode)
+                .unwrap()
+                .into_tokens()
+                .iter()
+                .map(|t| t.text.clone())
+                .collect()
+        };
+        let c17 = LangMode { std: Std::C17, gnu: false };
+        let gnu17 = LangMode { std: Std::C17, gnu: true };
+        let c23 = LangMode { std: Std::C23, gnu: false };
+        // all nine replacements, also inside a string literal
+        assert_eq!(
+            texts("??( ??) ??' ??< ??! ??> ??- \"??=\"", c17),
+            vec!["[", "]", "^", "{", "|", "}", "~", "\"#\""]
+        );
+        // `??/` is a backslash: at end of line it splices (phase 2),
+        // even joining a line comment to the next line
+        assert_eq!(texts("a??/\nbc;", c17), vec!["abc", ";"]);
+        assert_eq!(
+            texts("// c ??/\nint x;\nint y;", c17),
+            vec!["int", "y", ";"]
+        );
+        assert_eq!(texts("a??/n;", c17), vec!["a", "\\", "n", ";"]);
+        // non-overlapping left-to-right: `????=` keeps two `?`
+        assert_eq!(texts("????=", c17), vec!["?", "?", "#"]);
+        // a `??/` formed only by an earlier splice was not a trigraph
+        // in phase 1, so it neither converts nor splices
+        assert_eq!(texts("a??\\\n/b;", c17), vec!["a", "?", "?", "/", "b", ";"]);
+        // gnu modes and C23 leave trigraphs untouched
+        for mode in [gnu17, c23] {
+            assert_eq!(
+                texts("??<x??>", mode),
+                vec!["?", "?", "<", "x", "?", "?", ">"]
+            );
+            assert_eq!(
+                texts("a??/\nbc;", mode),
+                vec!["a", "?", "?", "/", "bc", ";"]
+            );
+        }
+    }
+
+    #[test]
     fn crlf_spans_and_unterminated_spliced_comment() {
         let src_text = "int a;\r\nint b;\r\n";
         let sm = SourceManager::new();
         let id = sm.add_source(src_text, PathBuf::from("crlf.c"));
-        let toks = LogicalSource::from_physical(id, sm.chars(id))
+        let toks = LogicalSource::from_physical(id, sm.chars(id), LangMode::default().trigraphs())
             .tokenize(LangMode::default())
             .unwrap()
             .into_tokens();
@@ -1007,7 +1102,7 @@ mod tests {
 
         let bad = "a /\\\n* unclosed";
         let id2 = sm.add_source(bad, PathBuf::from("unclosed.c"));
-        let err = LogicalSource::from_physical(id2, sm.chars(id2))
+        let err = LogicalSource::from_physical(id2, sm.chars(id2), LangMode::default().trigraphs())
             .tokenize(LangMode::default())
             .err()
             .expect("unterminated spliced comment must error");
@@ -1048,7 +1143,8 @@ mod tests {
         let try_tokenize = |s: &str| {
             let sm = SourceManager::new();
             let id = sm.add_source(s, PathBuf::from("<test>"));
-            LogicalSource::from_physical(id, sm.chars(id)).tokenize(LangMode::default())
+            LogicalSource::from_physical(id, sm.chars(id), LangMode::default().trigraphs())
+                .tokenize(LangMode::default())
         };
         let many_str = format!("int {}", "\\\"".repeat(10_000));
         assert!(try_tokenize(&many_str).is_err());
