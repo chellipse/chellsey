@@ -1442,6 +1442,15 @@ impl ValExpr {
         Self { kind: ValExprKind::Call { callee, args }, ty: ret, span }
     }
 
+    pub(crate) fn stmt_expr(stmts: Vec<Stmt>, tail: ValExpr, span: Span) -> Self {
+        let ty = tail.ty();
+        Self {
+            kind: ValExprKind::StmtExpr { stmts, tail: Box::new(tail) },
+            ty,
+            span,
+        }
+    }
+
     pub(crate) fn with_span(mut self, span: Span) -> Self {
         self.span = span;
         self
@@ -1536,6 +1545,10 @@ pub enum ValExprKind {
         callee: Callee,
         args: Vec<CallArg>,
     },
+    StmtExpr {
+        stmts: Vec<Stmt>,
+        tail: Box<ValExpr>,
+    },
 }
 
 /// What a call invokes (N3220 6.5.2.2): a function entity by name, or a
@@ -1622,6 +1635,11 @@ impl AggExpr {
         Self { kind: AggExprKind::Call { callee, args }, layout, span }
     }
 
+    pub(crate) fn stmt_expr(stmts: Vec<Stmt>, tail: Box<AggExpr>, span: Span) -> Self {
+        let layout = tail.layout;
+        Self { kind: AggExprKind::StmtExpr { stmts, tail }, layout, span }
+    }
+
     pub fn kind(&self) -> &AggExprKind {
         &self.kind
     }
@@ -1638,6 +1656,7 @@ pub enum AggExprKind {
     Comma { lhs: Box<VoidExpr>, rhs: Box<AggExpr> },
     Cond { cond: Box<ValExpr>, then: Box<AggExpr>, els: Box<AggExpr> },
     Call { callee: Callee, args: Vec<CallArg> },
+    StmtExpr { stmts: Vec<Stmt>, tail: Box<AggExpr> },
 }
 
 /// A checked expression evaluated strictly for side effects, yielding no value
@@ -1679,6 +1698,10 @@ impl VoidExpr {
         }
     }
 
+    pub(crate) fn stmt_expr(stmts: Vec<Stmt>, span: Span) -> Self {
+        Self { kind: VoidExprKind::StmtExpr(stmts), span }
+    }
+
     pub fn kind(&self) -> &VoidExprKind {
         &self.kind
     }
@@ -1692,6 +1715,7 @@ pub enum VoidExprKind {
     Call { callee: Callee, args: Vec<CallArg> },
     Comma { lhs: Box<VoidExpr>, rhs: Box<VoidExpr> },
     Cond { cond: ValExpr, then: Box<VoidExpr>, els: Box<VoidExpr> },
+    StmtExpr(Vec<Stmt>),
 }
 
 #[cfg(test)]

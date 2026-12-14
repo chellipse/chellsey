@@ -2023,7 +2023,13 @@ impl Parser {
                     self.peek2().map(|t| &t.kind),
                     Some(TokenKind::Punct(Punct::LBrace))
                 ) {
-                    return Err(self.error("statement expressions are not yet supported (TBD)"));
+                    self.consume(1);
+                    let body = self.parse_comp_stmt()?;
+                    self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                    let StmtKind::Compound(stmts) = body.kind else {
+                        unreachable!("parse_comp_stmt returns Compound");
+                    };
+                    return Ok(Expr { kind: ExprKind::StmtExpr { stmts }, span: self.spanned(lo) });
                 }
                 self.consume(1);
                 let inner = self.parse_expr()?;

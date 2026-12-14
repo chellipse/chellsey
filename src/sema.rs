@@ -221,6 +221,7 @@ impl TagScopes {
 enum CfEntry {
     Loop(LoopId),
     Switch(SwitchAcc),
+    StmtExpr,
 }
 
 // Per-switch accumulator: its id, promoted controlling type, converted case
@@ -800,6 +801,13 @@ pub struct Sema {
     // Label name space for the current function (6.2.1p3, 6.2.3), gathered
     // before the body walk so forward `goto`s resolve.
     labels: HashMap<String, LabelId>,
+    // Statement-expression nesting paths for labels and gotos in the current
+    // function, used to reject jumping INTO a GNU statement expression.
+    label_se_paths: HashMap<String, Vec<u32>>,
+    pending_gotos: Vec<(String, Vec<u32>, Span)>,
+    se_stack: Vec<u32>,
+    next_se: u32,
+    current_func: Option<(FuncId, Option<CType>)>,
     // Qualified object and prototype-parameter types (6.7.4), kept beside
     // the erased types in `info` so the checked program never carries them.
     qual_objs: HashMap<ObjId, CType>,
@@ -1020,16 +1028,32 @@ impl Sema {
             this.next_loop = 0;
             this.next_switch = 0;
             this.labels.clear();
+            this.label_se_paths.clear();
+            this.pending_gotos.clear();
+            this.se_stack.clear();
+            this.next_se = 0;
             this.collect_labels(&body, func)?;
+            for (name, goto_path, goto_span) in std::mem::take(&mut this.pending_gotos) {
+                if let Some(target_path) = this.label_se_paths.get(&name)
+                    && !goto_path.starts_with(target_path)
+                {
+                    return Err(goto_span.into_error(anyhow!("jump into statement expression")));
+                }
+            }
             let body_span = body.span;
             let StmtKind::Compound(stmts) = body.kind else {
                 unreachable!("a function body is a compound statement");
             };
-            let mut checked = Vec::with_capacity(stmts.len());
-            for stmt in stmts {
-                checked.push(this.check_stmt(stmt, func, ret)?);
-            }
-            Ok((params, checked, body_span))
+            this.current_func = Some((func, ret.cloned()));
+            let res = (|| {
+                let mut checked = Vec::with_capacity(stmts.len());
+                for stmt in stmts {
+                    checked.push(this.check_stmt(stmt, func, ret)?);
+                }
+                Ok(checked)
+            })();
+            this.current_func = None;
+            Ok((params, res?, body_span))
         })
     }
 
@@ -2001,10 +2025,17 @@ impl Sema {
                         .info
                         .insert_label(name.clone(), func, stmt.span.clone());
                     self.labels.insert(name.clone(), id);
+                    self.label_se_paths
+                        .insert(name.clone(), self.se_stack.clone());
                 }
                 if let Some(body) = body {
                     self.collect_labels(body, func)?;
                 }
+                Ok(())
+            }
+            StmtKind::Goto { label } => {
+                self.pending_gotos
+                    .push((label.clone(), self.se_stack.clone(), stmt.span.clone()));
                 Ok(())
             }
             StmtKind::Compound(stmts) => {
@@ -2013,23 +2044,129 @@ impl Sema {
                 }
                 Ok(())
             }
-            StmtKind::If { then, els, .. } => {
+            StmtKind::If { cond, then, els } => {
+                self.collect_labels_expr(cond, func)?;
                 self.collect_labels(then, func)?;
                 if let Some(els) = els {
                     self.collect_labels(els, func)?;
                 }
                 Ok(())
             }
-            StmtKind::While { body, .. }
-            | StmtKind::DoWhile { body, .. }
-            | StmtKind::Switch { body, .. } => self.collect_labels(body, func),
-            StmtKind::For { init, body, .. } => {
+            StmtKind::While { cond, body } | StmtKind::DoWhile { body, cond } => {
+                self.collect_labels_expr(cond, func)?;
+                self.collect_labels(body, func)
+            }
+            StmtKind::Switch { disc, body } => {
+                self.collect_labels_expr(disc, func)?;
+                self.collect_labels(body, func)
+            }
+            StmtKind::For { init, cond, step, body } => {
                 if let Some(init) = init {
                     self.collect_labels(init, func)?;
                 }
+                if let Some(cond) = cond {
+                    self.collect_labels_expr(cond, func)?;
+                }
+                if let Some(step) = step {
+                    self.collect_labels_expr(step, func)?;
+                }
                 self.collect_labels(body, func)
             }
+            StmtKind::Decl(decls, _) => {
+                for d in decls {
+                    if let Some(init) = &d.init {
+                        self.collect_labels_init(init, func)?;
+                    }
+                }
+                Ok(())
+            }
+            StmtKind::Expr(e) | StmtKind::Return(Some(e)) => self.collect_labels_expr(e, func),
             _ => Ok(()),
+        }
+    }
+
+    fn collect_labels_init(&mut self, init: &Initializer, func: FuncId) -> Result<()> {
+        match init {
+            Initializer::Expr(e) => self.collect_labels_expr(e, func),
+            Initializer::List { items, .. } => {
+                for item in items {
+                    for d in &item.designators {
+                        if let Designator::Index(e) = d {
+                            self.collect_labels_expr(e, func)?;
+                        }
+                    }
+                    self.collect_labels_init(&item.init, func)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn collect_labels_expr(&mut self, expr: &Expr, func: FuncId) -> Result<()> {
+        match &expr.kind {
+            ExprKind::StmtExpr { stmts } => {
+                let id = self.next_se;
+                self.next_se += 1;
+                self.se_stack.push(id);
+                let res = (|| {
+                    for s in stmts {
+                        self.collect_labels(s, func)?;
+                    }
+                    Ok(())
+                })();
+                self.se_stack.pop();
+                res
+            }
+            ExprKind::Unary { expr, .. }
+            | ExprKind::IncDec { expr, .. }
+            | ExprKind::Cast { expr, .. }
+            | ExprKind::AddrOf { expr }
+            | ExprKind::Deref { expr }
+            | ExprKind::SizeofExpr { expr }
+            | ExprKind::Member { expr, .. } => self.collect_labels_expr(expr, func),
+            ExprKind::Offsetof { path, .. } => {
+                for step in path {
+                    if let OffsetofStep::Index(e) = step {
+                        self.collect_labels_expr(e, func)?;
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Assign { lhs, rhs }
+            | ExprKind::CompoundAssign { lhs, rhs, .. }
+            | ExprKind::Comma { lhs, rhs } => {
+                self.collect_labels_expr(lhs, func)?;
+                self.collect_labels_expr(rhs, func)
+            }
+            ExprKind::Cond { cond, then, els } => {
+                self.collect_labels_expr(cond, func)?;
+                self.collect_labels_expr(then, func)?;
+                self.collect_labels_expr(els, func)
+            }
+            ExprKind::Call { args, .. } => {
+                for a in args {
+                    self.collect_labels_expr(a, func)?;
+                }
+                Ok(())
+            }
+            ExprKind::Generic { ctrl, assocs, .. } => {
+                if let GenericCtrl::Expr(e) = ctrl {
+                    self.collect_labels_expr(e, func)?;
+                }
+                for a in assocs {
+                    self.collect_labels_expr(&a.expr, func)?;
+                }
+                Ok(())
+            }
+            ExprKind::Nullptr
+            | ExprKind::IntLit { .. }
+            | ExprKind::FloatLit { .. }
+            | ExprKind::LongDoubleLit { .. }
+            | ExprKind::StrLit { .. }
+            | ExprKind::Ident { .. }
+            | ExprKind::SizeofType { .. }
+            | ExprKind::Alignof { .. } => Ok(()),
         }
     }
 
@@ -2400,14 +2537,14 @@ impl Sema {
     }
 
     fn in_switch(&self) -> bool {
-        self.cf
-            .iter()
-            .rev()
-            .find_map(|entry| match entry {
-                CfEntry::Switch(_) => Some(true),
-                CfEntry::Loop(_) => None,
-            })
-            .unwrap_or(false)
+        for entry in self.cf.iter().rev() {
+            match entry {
+                CfEntry::Switch(_) => return true,
+                CfEntry::Loop(_) => {}
+                CfEntry::StmtExpr => return false,
+            }
+        }
+        false
     }
 
     // ----- brace initializers (N3220 6.7.10) --------------------------------
@@ -3111,10 +3248,14 @@ impl Sema {
     }
 
     fn current_switch_mut(&mut self) -> Option<&mut SwitchAcc> {
-        self.cf.iter_mut().rev().find_map(|entry| match entry {
-            CfEntry::Switch(acc) => Some(acc),
-            CfEntry::Loop(_) => None,
-        })
+        for entry in self.cf.iter_mut().rev() {
+            match entry {
+                CfEntry::Switch(acc) => return Some(acc),
+                CfEntry::Loop(_) => {}
+                CfEntry::StmtExpr => return None,
+            }
+        }
+        None
     }
 
     fn eval_case_const(&mut self, value: Expr, switch_ty: IntTy) -> Result<(i64, Span)> {
@@ -3290,21 +3431,19 @@ impl Sema {
             }
             StmtKind::Switch { disc, body } => self.check_switch(disc, *body, func, ret, span),
             StmtKind::Break => {
-                let target = match self.cf.last() {
-                    Some(CfEntry::Loop(id)) => BreakTarget::Loop(*id),
-                    Some(CfEntry::Switch(sw)) => BreakTarget::Switch(sw.id),
-                    None => {
-                        return Err(
-                            span.into_error(anyhow!("`break` is not inside a loop or switch"))
-                        );
-                    }
+                let Some(target) = self.cf.iter().rev().find_map(|e| match e {
+                    CfEntry::Loop(id) => Some(BreakTarget::Loop(*id)),
+                    CfEntry::Switch(sw) => Some(BreakTarget::Switch(sw.id)),
+                    CfEntry::StmtExpr => None,
+                }) else {
+                    return Err(span.into_error(anyhow!("`break` is not inside a loop or switch")));
                 };
                 Ok(checked::Stmt::break_(target, span))
             }
             StmtKind::Continue => {
                 let Some(target) = self.cf.iter().rev().find_map(|e| match e {
                     CfEntry::Loop(id) => Some(*id),
-                    CfEntry::Switch(_) => None,
+                    CfEntry::Switch(_) | CfEntry::StmtExpr => None,
                 }) else {
                     return Err(span.into_error(anyhow!("`continue` is not inside a loop")));
                 };
@@ -3930,7 +4069,59 @@ impl Sema {
                 let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
                 self.check_maybe_void(selected)
             }
+            ExprKind::StmtExpr { stmts } => self.check_stmt_expr(stmts, span),
         }
+    }
+
+    fn check_stmt_expr(&mut self, mut stmts: Vec<Stmt>, span: Span) -> Result<CheckedOptVal> {
+        let Some((func, ret)) = self.current_func.clone() else {
+            return Err(span.into_error(anyhow!(
+                "statement expression is not allowed outside a function"
+            )));
+        };
+        let tail = match stmts.last() {
+            Some(s) if matches!(s.kind, StmtKind::Expr(_)) => stmts.pop(),
+            _ => None,
+        };
+        self.cf.push(CfEntry::StmtExpr);
+        let res = self.in_scope(|this| {
+            let mut checked = Vec::with_capacity(stmts.len());
+            for stmt in stmts {
+                checked.push(this.check_stmt(stmt, func, ret.as_ref())?);
+            }
+            if let Some(tail_stmt) = tail {
+                this.check_attrs(&tail_stmt.attrs)?;
+                let StmtKind::Expr(tail_expr) = tail_stmt.kind else {
+                    unreachable!("tail checked as StmtKind::Expr");
+                };
+                match this.check_maybe_void(tail_expr)? {
+                    CheckedOptVal::Val(v) => Ok(CheckedOptVal::Val(CheckedVal {
+                        val: ValExpr::stmt_expr(checked, v.val, span),
+                        ptr: v.ptr,
+                        quals: v.quals,
+                        const_val: ConstVal::NotIce,
+                    })),
+                    CheckedOptVal::Void(v) => {
+                        checked.push(checked::Stmt::expr(v.expr, tail_stmt.span));
+                        Ok(CheckedOptVal::Void(CheckedVoid {
+                            expr: VoidExpr::stmt_expr(checked, span),
+                            const_void: ConstVoid::NotIce,
+                        }))
+                    }
+                    CheckedOptVal::Agg(a) => Ok(CheckedOptVal::Agg(CheckedAgg {
+                        expr: AggExpr::stmt_expr(checked, Box::new(a.expr), span),
+                        ty: a.ty,
+                    })),
+                }
+            } else {
+                Ok(CheckedOptVal::Void(CheckedVoid {
+                    expr: VoidExpr::stmt_expr(checked, span),
+                    const_void: ConstVoid::NotIce,
+                }))
+            }
+        });
+        self.cf.pop();
+        res
     }
 
     // Type an unevaluated `sizeof` operand without retaining checked IR or
@@ -4985,6 +5176,62 @@ fn init_item_mentions(item: &InitItem, name: &str) -> bool {
     }
 }
 
+fn initializer_mentions(init: &Initializer, name: &str) -> bool {
+    match init {
+        Initializer::Expr(e) => expr_mentions(e, name),
+        Initializer::List { items, .. } => items.iter().any(|i| init_item_mentions(i, name)),
+    }
+}
+
+fn stmt_mentions(stmt: &Stmt, name: &str) -> bool {
+    match &stmt.kind {
+        StmtKind::Compound(stmts) => stmts.iter().any(|s| stmt_mentions(s, name)),
+        StmtKind::Return(Some(e)) | StmtKind::Expr(e) => expr_mentions(e, name),
+        StmtKind::If { cond, then, els } => {
+            expr_mentions(cond, name)
+                || stmt_mentions(then, name)
+                || els.as_ref().is_some_and(|s| stmt_mentions(s, name))
+        }
+        StmtKind::While { cond, body } => expr_mentions(cond, name) || stmt_mentions(body, name),
+        StmtKind::DoWhile { body, cond } => stmt_mentions(body, name) || expr_mentions(cond, name),
+        StmtKind::For { init, cond, step, body } => {
+            init.as_ref().is_some_and(|s| stmt_mentions(s, name))
+                || cond.as_ref().is_some_and(|e| expr_mentions(e, name))
+                || step.as_ref().is_some_and(|e| expr_mentions(e, name))
+                || stmt_mentions(body, name)
+        }
+        StmtKind::Switch { disc, body } => expr_mentions(disc, name) || stmt_mentions(body, name),
+        StmtKind::Label { kind, body } => {
+            let hit = match kind {
+                crate::ast::LabelKind::Case(e) => expr_mentions(e, name),
+                crate::ast::LabelKind::CaseRange(a, b) => {
+                    expr_mentions(a, name) || expr_mentions(b, name)
+                }
+                crate::ast::LabelKind::Named(_) | crate::ast::LabelKind::Default => false,
+            };
+            hit || body.as_ref().is_some_and(|s| stmt_mentions(s, name))
+        }
+        StmtKind::Decl(decls, _) => decls.iter().any(|d| {
+            d.init
+                .as_ref()
+                .is_some_and(|i| initializer_mentions(i, name))
+        }),
+        StmtKind::StaticAssert { expr, .. } => expr_mentions(expr, name),
+        StmtKind::EnumDecl(spec) => spec.enumerators.as_ref().is_some_and(|cell| {
+            cell.borrow()
+                .iter()
+                .any(|e| e.value.as_ref().is_some_and(|v| expr_mentions(v, name)))
+        }),
+        StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Goto { .. }
+        | StmtKind::TagDecl(_)
+        | StmtKind::AttrDecl
+        | StmtKind::Return(None)
+        | StmtKind::Empty => false,
+    }
+}
+
 fn expr_mentions(expr: &Expr, name: &str) -> bool {
     match &expr.kind {
         ExprKind::Nullptr
@@ -5018,6 +5265,7 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
         }
         ExprKind::Cast { ty, expr } => type_mentions(ty, name) || expr_mentions(expr, name),
         ExprKind::SizeofType { ty } | ExprKind::Alignof { ty } => type_mentions(ty, name),
+        ExprKind::StmtExpr { stmts } => stmts.iter().any(|s| stmt_mentions(s, name)),
         ExprKind::Generic { ctrl, assocs, .. } => {
             let ctrl_hit = match ctrl {
                 GenericCtrl::Expr(e) => expr_mentions(e, name),

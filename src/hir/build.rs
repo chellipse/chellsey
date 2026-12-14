@@ -353,6 +353,24 @@ impl FnGen {
                 }));
                 Value::Temp(self.load(items, join, ScalarTy::Ptr, span))
             }
+            AggExprKind::StmtExpr { stmts, tail } => {
+                let layout = e.layout();
+                let mut body = self.block_items(stmts);
+                let src = self.agg(&mut body, tail);
+                let slot = self.new_local(Type::Agg {
+                    size: layout.size as usize,
+                    align: layout.align as usize,
+                });
+                let dst = self.place_addr(&mut body, &HirPlace::Slot(slot), span);
+                self.copy(&mut body, dst, src, layout, span);
+                let id = self.new_region_id();
+                items.push(Item::Region(Region {
+                    id,
+                    kind: RegionKind::Block { body },
+                    span: span.clone(),
+                }));
+                self.place_addr(items, &HirPlace::Slot(slot), span)
+            }
         }
     }
 
@@ -1108,6 +1126,15 @@ impl FnGen {
                     span: span.clone(),
                 }));
             }
+            VoidExprKind::StmtExpr(stmts) => {
+                let body = self.block_items(stmts);
+                let id = self.new_region_id();
+                items.push(Item::Region(Region {
+                    id,
+                    kind: RegionKind::Block { body },
+                    span: span.clone(),
+                }));
+            }
         }
     }
 
@@ -1321,6 +1348,20 @@ impl FnGen {
                     span,
                 );
                 Value::Temp(dst)
+            }
+            ValExprKind::StmtExpr { stmts, tail } => {
+                let mty = ty.machine_ty();
+                let mut body = self.block_items(stmts);
+                let res = self.val(&mut body, tail);
+                let slot = self.new_local(mty);
+                self.store(&mut body, slot, res, mty, span);
+                let id = self.new_region_id();
+                items.push(Item::Region(Region {
+                    id,
+                    kind: RegionKind::Block { body },
+                    span: span.clone(),
+                }));
+                Value::Temp(self.load(items, slot, ty, span))
             }
         }
     }

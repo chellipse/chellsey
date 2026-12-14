@@ -1234,6 +1234,8 @@ pub enum ExprKind {
     Offsetof { ty: ParsedType, path: Vec<OffsetofStep> },
     // `_Generic ( controlling-operand , generic-assoc-list )` (6.5.1.1)
     Generic { ctrl: GenericCtrl, ctrl_span: Span, assocs: Vec<GenericAssoc> },
+    // GNU statement expression `({ stmts... })`
+    StmtExpr { stmts: Vec<Stmt> },
 }
 
 #[derive(Debug)]

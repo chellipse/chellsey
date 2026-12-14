@@ -1,9 +1,6 @@
 // tbd: compound literals are not yet supported (TBD)
 int main(void) { return (int){0}; }
 // ---
-// tbd: statement expressions are not yet supported (TBD)
-int main(void) { return ({ int y = 0; y; }); }
-// ---
 // tbd: labels as values are not yet supported (TBD)
 int main(void) { void *p = &&out; goto *p; out: return 0; }
 // ---
@@ -36,6 +33,3 @@ int main(void) { __typeof__(1) x = 0; return x; }
 // ---
 // tbd: this type specifier is not yet supported (TBD)
 int main(void) { _Atomic int x = 0; return x; }
-// ---
-// tbd: `auto` type inference is not yet supported (TBD)
-int main(void) { auto x = 0; return x; }
