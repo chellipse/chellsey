@@ -4,9 +4,6 @@ int main(void) { alignas(8) int x = 0; return x; }
 // tbd: `alignas` is not yet supported (TBD)
 int main(void) { _Alignas(long) int x = 0; return x; }
 // ---
-// tbd: `_Generic` selections are not yet supported (TBD)
-int main(void) { return _Generic(1, int: 0, default: 1); }
-// ---
 // tbd: compound literals are not yet supported (TBD)
 int main(void) { return (int){0}; }
 // ---

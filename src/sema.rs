@@ -6,10 +6,10 @@ use anyhow::anyhow;
 
 use crate::ast::{
     self, ArrayDim, BinOp, CType, Derived, Designator, Enum, EnumDef, EnumRef, EnumSpec,
-    Enumerator, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncSpecs, FuncTy, InitDeclarator,
-    InitItem, Initializer, IntTy, Layout, MAX_OBJECT_SIZE, Member, MemberDecl, OffsetofStep,
-    ParsedBase, ParsedType, Quals, Record, RecordDef, RecordKind, RecordRef, RecordSpec, SIZE_T,
-    Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
+    Enumerator, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncSpecs, FuncTy, GenericAssoc,
+    GenericCtrl, InitDeclarator, InitItem, Initializer, IntTy, Layout, MAX_OBJECT_SIZE, Member,
+    MemberDecl, OffsetofStep, ParsedBase, ParsedType, Quals, Record, RecordDef, RecordKind,
+    RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
 };
 use crate::checked::{
     self, AggExpr, BreakTarget, CallArg, Callee, CheckedFuncTy, ForInit, InitValue, IntUnOp,
@@ -3384,6 +3384,10 @@ impl Sema {
                 place
             }
             ExprKind::StrLit { value } => self.string_literal(value, span),
+            ExprKind::Generic { ctrl, ctrl_span, assocs } => {
+                let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
+                return self.check_place(selected, non_lvalue_msg, outer_span, allow_func);
+            }
             _ => return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}"))),
         };
         if !allow_func && matches!(target.ty, PlaceTy::Func(_)) {
@@ -3443,6 +3447,10 @@ impl Sema {
                 )?,
                 ExprKind::Member { expr, name, arrow } => {
                     self.check_member(*expr, &name, arrow, base_span)?
+                }
+                ExprKind::Generic { ctrl, ctrl_span, assocs } => {
+                    let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &base_span)?;
+                    return self.check_member(selected, name, false, span);
                 }
                 kind => match self.check_maybe_void(Expr { kind, span: base_span.clone() })? {
                     CheckedOptVal::Agg(a) => CheckedPlace {
@@ -3730,6 +3738,10 @@ impl Sema {
             ExprKind::SizeofExpr { expr: inner } => self.check_sizeof_expr(*inner, span),
             ExprKind::SizeofType { ty } => self.check_sizeof_or_alignof_type(ty, false, span),
             ExprKind::Alignof { ty } => self.check_sizeof_or_alignof_type(ty, true, span),
+            ExprKind::Generic { ctrl, ctrl_span, assocs } => {
+                let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
+                self.check_maybe_void(selected)
+            }
         }
     }
 
@@ -3738,6 +3750,10 @@ impl Sema {
     fn type_uneval_operand(&mut self, expr: Expr) -> Result<CType> {
         let span = expr.span;
         match expr.kind {
+            ExprKind::Generic { ctrl, ctrl_span, assocs } => {
+                let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
+                self.type_uneval_operand(selected)
+            }
             ExprKind::Ident { name } => match self.scopes.lookup(&name) {
                 None => Err(span.into_error(anyhow!("use of undeclared identifier `{name}`"))),
                 Some(ScopeEntry::Func { ty, .. }) => Ok(CType::Func(Box::new(ty.func_ty()))),
@@ -3854,6 +3870,144 @@ impl Sema {
             ValExpr::int_lit(value, SIZE_T, span),
             ConstVal::Known(value),
         )))
+    }
+
+    // The type of a `_Generic` controlling expression: after lvalue
+    // conversion and array/function decay, with top-level qualifiers
+    // dropped (6.5.1.1p2). Place expressions keep their place type here so
+    // an enum object still selects its enum type rather than the integer
+    // type its value evaluates to; anything else rides the checked value.
+    fn generic_ctrl_ty(&mut self, expr: Expr) -> Result<CType> {
+        fn place_ty(place: PlaceTy) -> CType {
+            match place {
+                PlaceTy::Scalar(ty) | PlaceTy::Record(ty) => ty.without_top_quals(),
+                PlaceTy::Array { elem, .. } => CType::Ptr(elem),
+                PlaceTy::Func(sig) => CType::Ptr(Box::new(CType::Func(Box::new(sig)))),
+                PlaceTy::Void => CType::Void,
+            }
+        }
+        // Decay of a `register` array is forbidden even unevaluated
+        // (6.3.2.1p3); the checked-value path diagnoses it, so the place
+        // paths must too.
+        fn check_decay(register: bool, place: &PlaceTy, span: &Span) -> Result<()> {
+            if register && matches!(place, PlaceTy::Array { .. }) {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("cannot decay a `register` array to a pointer")));
+            }
+            Ok(())
+        }
+        let expr_span = expr.span.clone();
+        match expr.kind {
+            ExprKind::Ident { name } => match self.scopes.lookup(&name) {
+                Some(ScopeEntry::Obj(obj_id)) => {
+                    let place = PlaceTy::from_object(&self.qual_objs[obj_id]);
+                    check_decay(self.register_objs.contains(&obj_id), &place, &expr_span)?;
+                    Ok(place_ty(place))
+                }
+                Some(ScopeEntry::ProtoParam(decl_id)) => {
+                    Ok(place_ty(PlaceTy::from_object(&self.qual_decls[decl_id])))
+                }
+                Some(ScopeEntry::Static { ty, .. }) => Ok(place_ty(PlaceTy::from_object(&ty))),
+                Some(ScopeEntry::Func { ty, .. }) => Ok(place_ty(PlaceTy::Func(ty.func_ty()))),
+                Some(ScopeEntry::Enum { ty, .. }) => Ok(CType::Int(*ty)),
+                _ => {
+                    let rebuilt = Expr { kind: ExprKind::Ident { name }, span: expr_span };
+                    Ok(opt_ctype(&self.check_maybe_void(rebuilt)?))
+                }
+            },
+            ExprKind::Deref { expr: inner } => {
+                let place = self.check_deref(*inner, expr_span.clone())?;
+                check_decay(place.register, &place.ty, &expr_span)?;
+                Ok(place_ty(place.ty))
+            }
+            ExprKind::Member { expr: inner, name, arrow } => {
+                let place = self.check_member(*inner, &name, arrow, expr_span.clone())?;
+                check_decay(place.register, &place.ty, &expr_span)?;
+                Ok(place_ty(place.ty))
+            }
+            kind => Ok(opt_ctype(
+                &self.check_maybe_void(Expr { kind, span: expr_span })?,
+            )),
+        }
+    }
+
+    fn resolve_generic(
+        &mut self,
+        ctrl: GenericCtrl,
+        ctrl_span: Span,
+        assocs: Vec<GenericAssoc>,
+        span: &Span,
+    ) -> Result<Expr> {
+        let ctrl_ty = match ctrl {
+            GenericCtrl::Type(parsed) => self.resolve_type(parsed, &ctrl_span)?,
+            GenericCtrl::Expr(expr) => {
+                let previous = std::mem::replace(&mut self.unevaluated, true);
+                let res = self.generic_ctrl_ty(*expr);
+                self.unevaluated = previous;
+                res?
+            }
+        };
+
+        let mut seen_types: Vec<CType> = Vec::new();
+        let mut default_idx: Option<usize> = None;
+        let mut matched_idx: Option<usize> = None;
+        let mut exprs: Vec<Expr> = Vec::with_capacity(assocs.len());
+
+        for (idx, assoc) in assocs.into_iter().enumerate() {
+            match assoc.ty {
+                None => {
+                    if default_idx.is_some() {
+                        return Err(assoc
+                            .span
+                            .into_error(anyhow!("duplicate `default` generic association")));
+                    }
+                    default_idx = Some(idx);
+                }
+                Some(parsed) => {
+                    let ty = self.resolve_type(parsed, &assoc.span)?;
+                    if seen_types.iter().any(|prev| prev.compatible(&ty)) {
+                        return Err(assoc.span.into_error(anyhow!(
+                            "duplicate compatible type `{ty}` in `_Generic` association"
+                        )));
+                    }
+                    if ctrl_ty.compatible(&ty) {
+                        if matched_idx.is_some() {
+                            return Err(assoc.span.into_error(anyhow!(
+                                "controlling type `{ctrl_ty}` is compatible with more than one `_Generic` association"
+                            )));
+                        }
+                        matched_idx = Some(idx);
+                    }
+                    seen_types.push(ty);
+                }
+            }
+            exprs.push(assoc.expr);
+        }
+
+        let Some(selected_idx) = matched_idx.or(default_idx) else {
+            return Err(span.clone().into_error(anyhow!(
+                "controlling type `{ctrl_ty}` is not compatible with any `_Generic` association"
+            )));
+        };
+
+        let mut selected = None;
+        let previous = std::mem::replace(&mut self.unevaluated, true);
+        let mut check_err = None;
+        for (idx, expr) in exprs.into_iter().enumerate() {
+            if idx == selected_idx {
+                selected = Some(expr);
+            } else if check_err.is_none()
+                && let Err(e) = self.check_maybe_void(expr)
+            {
+                check_err = Some(e);
+            }
+        }
+        self.unevaluated = previous;
+        if let Some(e) = check_err {
+            return Err(e);
+        }
+        Ok(selected.expect("selected_idx in bounds"))
     }
 
     // A call names its function directly when the callee is a function's
@@ -4676,6 +4830,17 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
         }
         ExprKind::Cast { ty, expr } => type_mentions(ty, name) || expr_mentions(expr, name),
         ExprKind::SizeofType { ty } | ExprKind::Alignof { ty } => type_mentions(ty, name),
+        ExprKind::Generic { ctrl, assocs, .. } => {
+            let ctrl_hit = match ctrl {
+                GenericCtrl::Expr(e) => expr_mentions(e, name),
+                GenericCtrl::Type(ty) => type_mentions(ty, name),
+            };
+            ctrl_hit
+                || assocs.iter().any(|a| {
+                    a.ty.as_ref().is_some_and(|t| type_mentions(t, name))
+                        || expr_mentions(&a.expr, name)
+                })
+        }
     }
 }
 

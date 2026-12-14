@@ -1220,6 +1220,20 @@ pub enum ExprKind {
     Member { expr: Box<Expr>, name: String, arrow: bool },
     // `__builtin_offsetof ( type-name , member-designator )` (GCC)
     Offsetof { ty: ParsedType, path: Vec<OffsetofStep> },
+    // `_Generic ( controlling-operand , generic-assoc-list )` (6.5.1.1)
+    Generic { ctrl: GenericCtrl, ctrl_span: Span, assocs: Vec<GenericAssoc> },
+}
+
+#[derive(Debug)]
+pub enum GenericCtrl {
+    Expr(Box<Expr>),
+    Type(ParsedType),
+}
+
+pub struct GenericAssoc {
+    pub ty: Option<ParsedType>,
+    pub expr: Expr,
+    pub span: Span,
 }
 
 /// Binary operators (FE-19). The full set is defined; only `+ - * / %` are
@@ -1350,6 +1364,15 @@ impl fmt::Debug for Stmt {
 impl fmt::Debug for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Expr").field("kind", &self.kind).finish()
+    }
+}
+
+impl fmt::Debug for GenericAssoc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenericAssoc")
+            .field("ty", &self.ty)
+            .field("expr", &self.expr)
+            .finish()
     }
 }
 

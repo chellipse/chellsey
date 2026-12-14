@@ -936,7 +936,14 @@ impl Parser {
             TokenKind::Ident { .. } => Some(self.parse_ident()?),
             _ => None,
         };
-        let fixed = if self.eat(TokenKind::Punct(Punct::Colon)) {
+        // A `:` only introduces a fixed underlying type when a type follows
+        // it; otherwise it belongs to the enclosing context (the separator
+        // of a `_Generic` association, `enum E: expr`).
+        let fixed_colon = self.at(TokenKind::Punct(Punct::Colon))
+            && self.peek2().is_some_and(|tok| {
+                matches!(tok.kind, TokenKind::Kw(Kw::attribute)) || self.is_type_start(&tok.kind)
+            });
+        let fixed = if fixed_colon && self.eat(TokenKind::Punct(Punct::Colon)) {
             let (_, _, fixed_base, _, _) = self.parse_type_specifiers(false)?;
             match fixed_base {
                 ParsedBase::Type(CType::Int(i)) => Some(i),
@@ -2041,9 +2048,7 @@ impl Parser {
                 self.consume(1);
                 Ok(Expr { kind: ExprKind::Nullptr, span: self.spanned(lo) })
             }
-            TokenKind::Kw(Kw::_Generic) => {
-                Err(self.error("`_Generic` selections are not yet supported (TBD)"))
-            }
+            TokenKind::Kw(Kw::_Generic) => self.parse_generic(lo),
             // GNU's unary `&&` takes a label's address
             TokenKind::Punct(Punct::AmpAmp)
                 if matches!(self.peek2().map(|t| &t.kind), Some(TokenKind::Ident { .. })) =>
@@ -2055,6 +2060,44 @@ impl Parser {
                 Err(self.error("expected an expression"))
             }
         }
+    }
+    /// `parse_generic` — `_Generic ( controlling-operand , generic-assoc-list )`
+    /// (6.5.1.1; C23/GCC extension also allows a type-name controlling operand).
+    fn parse_generic(&mut self, lo: usize) -> Result<Expr> {
+        self.consume(1); // `_Generic`
+        self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+        let ctrl_lo = self.cursor;
+        let is_type = match self.peek().map(|t| &t.kind) {
+            Ok(TokenKind::Kw(Kw::attribute)) => true,
+            Ok(kind) => self.is_type_start(kind),
+            Err(_) => false,
+        };
+        let ctrl = if is_type {
+            GenericCtrl::Type(self.parse_type_name()?)
+        } else {
+            GenericCtrl::Expr(Box::new(self.nested("expression", Self::parse_assign)?))
+        };
+        let ctrl_span = self.spanned(ctrl_lo);
+        self.consume_expect(TokenKind::Punct(Punct::Comma))?;
+
+        let mut assocs = Vec::new();
+        loop {
+            let assoc_lo = self.cursor;
+            let ty = if self.eat(TokenKind::Kw(Kw::default)) {
+                None
+            } else {
+                Some(self.parse_type_name()?)
+            };
+            self.consume_expect(TokenKind::Punct(Punct::Colon))?;
+            let expr = self.nested("expression", Self::parse_assign)?;
+            assocs.push(GenericAssoc { ty, expr, span: self.spanned(assoc_lo) });
+            if !self.eat(TokenKind::Punct(Punct::Comma)) {
+                break;
+            }
+        }
+        self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+        let kind = ExprKind::Generic { ctrl, ctrl_span, assocs };
+        Ok(Expr { kind, span: self.spanned(lo) })
     }
 }
 
