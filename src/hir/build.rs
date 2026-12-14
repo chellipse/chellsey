@@ -324,10 +324,10 @@ impl<'a> FnGen<'a> {
                 let p = self.place(items, place, span);
                 self.place_addr(items, &p, span)
             }
-            // `rhs` first, as for scalar assignment
+            // the lhs address first, as for scalar assignment
             AggExprKind::Assign { lhs, rhs } => {
-                let src = self.agg(items, rhs);
                 let p = self.place(items, lhs, span);
+                let src = self.agg(items, rhs);
                 let dst = self.place_addr(items, &p, span);
                 self.copy(items, dst, src, e.layout(), span);
                 dst
@@ -1373,10 +1373,10 @@ impl<'a> FnGen<'a> {
                 Value::Temp(dst)
             }
             // C leaves assignment operand order unsequenced (N3220 6.5.16p3);
-            // evaluating `rhs` before resolving `lhs` keeps generated code stable.
+            // gcc resolves the lhs address before evaluating `rhs`.
             ValExprKind::Assign { lhs, rhs } => {
-                let v = self.val(items, rhs);
                 let place = self.place(items, lhs, span);
+                let v = self.val(items, rhs);
                 self.write_place(items, &place, v, ty.machine_ty(), span);
                 v
             }
@@ -1457,8 +1457,12 @@ impl<'a> FnGen<'a> {
         Value::Temp(self.load(items, join, ty, span))
     }
 
-    // Resolve the place once (N3220 6.5.16.2p3), load once, compute, convert
-    // back to the place's type, store once, and yield the old or new value.
+    // Evaluate the rhs first, then resolve the place once (N3220
+    // 6.5.16.2p3) and load its value, compute, convert back to the place's
+    // type, store once, and yield the old or new value. The rhs-first order
+    // is gcc's: `a[i++] += f()` runs `f` before the subscript, and a rhs
+    // that writes the lhs object is observed by the load (`x[0] |= f()`).
+    // For `++`/`--` the rhs is a literal, so nothing observable moves.
     fn lower_update(
         &mut self,
         items: &mut Vec<Item>,
@@ -1468,12 +1472,15 @@ impl<'a> FnGen<'a> {
         ty: ScalarTy,
         span: &Span,
     ) -> Value {
+        let operand = match op {
+            UpdateOp::Int { rhs, .. } | UpdateOp::Float { rhs, .. } => self.val(items, rhs),
+            UpdateOp::PtrStep { index, .. } => self.val(items, index),
+        };
         let place = self.place(items, lhs, span);
         let cur = self.read_place(items, &place, ty, span);
         let next = match op {
-            UpdateOp::Int { op, comp_ty, rhs } => {
+            UpdateOp::Int { op, comp_ty, .. } => {
                 let comp_scalar = ScalarTy::Int(*comp_ty);
-                let r = self.val(items, rhs);
                 let cur_c = self.apply_conv(
                     items,
                     Value::Temp(cur),
@@ -1481,17 +1488,15 @@ impl<'a> FnGen<'a> {
                     ty.conversion(comp_scalar),
                     span,
                 );
-                let res = self.emit_int_bin(items, *op, cur_c, r, comp_scalar, span);
+                let res = self.emit_int_bin(items, *op, cur_c, operand, comp_scalar, span);
                 self.apply_conv(items, res, comp_scalar, comp_scalar.conversion(ty), span)
             }
-            UpdateOp::PtrStep { dir, elem_size, index } => {
-                let idx = self.val(items, index);
-                self.emit_ptr_step(items, Value::Temp(cur), idx, *dir, *elem_size, span)
+            UpdateOp::PtrStep { dir, elem_size, .. } => {
+                self.emit_ptr_step(items, Value::Temp(cur), operand, *dir, *elem_size, span)
             }
-            UpdateOp::Float { op, comp_ty, rhs } => {
-                let r = self.val(items, rhs);
+            UpdateOp::Float { op, comp_ty, .. } => {
                 let cur_c = self.convert(items, Value::Temp(cur), ty, *comp_ty, span);
-                let res = self.emit_float_bin(items, *op, cur_c, r, *comp_ty, span);
+                let res = self.emit_float_bin(items, *op, cur_c, operand, *comp_ty, span);
                 self.convert(items, res, *comp_ty, ty, span)
             }
         };
