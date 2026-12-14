@@ -13,47 +13,48 @@ pub use super::abi::{Extend, FloatWidth, NarrowWidth, ScalarWidth};
 use crate::ir::BlockId;
 use crate::types::{Linkage, Type};
 
-/// Allocatable general-purpose registers (scratch and SysV argument registers,
-/// plus `r11`, a call-clobbered scratch that carries no argument). Frame
-/// registers (`rsp`/`rbp`) are excluded, and so are `r12`/`r13`, so
-/// `Mem::Indirect` never collides with the ModRM `rm=4` (SIB) or `rm=5`
-/// (RIP-relative) escapes.
+/// General-purpose value registers. Frame registers rsp and rbp have their
+/// own instruction and address forms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Reg {
-    Rax,
-    Rcx,
-    Rdx,
-    Rsi,
-    Rdi,
-    R8,
-    R9,
-    R11,
+    Rax = 0,
+    Rcx = 1,
+    Rdx = 2,
+    Rbx = 3,
+    Rsi = 6,
+    Rdi = 7,
+    R8 = 8,
+    R9 = 9,
+    R10 = 10,
+    R11 = 11,
+    R12 = 12,
+    R13 = 13,
+    R14 = 14,
+    R15 = 15,
 }
 
 impl Reg {
-    pub const ALL: [Reg; 8] = [
+    pub const ALL: [Reg; 14] = [
         Reg::Rax,
         Reg::Rcx,
         Reg::Rdx,
+        Reg::Rbx,
         Reg::Rsi,
         Reg::Rdi,
         Reg::R8,
         Reg::R9,
+        Reg::R10,
         Reg::R11,
+        Reg::R12,
+        Reg::R13,
+        Reg::R14,
+        Reg::R15,
     ];
 
     /// Hardware register number; values >= 8 set REX.R or REX.B.
-    pub fn code(self) -> u8 {
-        match self {
-            Reg::Rax => 0,
-            Reg::Rcx => 1,
-            Reg::Rdx => 2,
-            Reg::Rsi => 6,
-            Reg::Rdi => 7,
-            Reg::R8 => 8,
-            Reg::R9 => 9,
-            Reg::R11 => 11,
-        }
+    pub const fn code(self) -> u8 {
+        self as u8
     }
 
     pub fn name64(self) -> &'static str {
@@ -66,6 +67,12 @@ impl Reg {
             Reg::R8 => "r8",
             Reg::R9 => "r9",
             Reg::R11 => "r11",
+            Reg::Rbx => "rbx",
+            Reg::R10 => "r10",
+            Reg::R12 => "r12",
+            Reg::R13 => "r13",
+            Reg::R14 => "r14",
+            Reg::R15 => "r15",
         }
     }
 
@@ -79,6 +86,12 @@ impl Reg {
             Reg::R8 => "r8d",
             Reg::R9 => "r9d",
             Reg::R11 => "r11d",
+            Reg::Rbx => "ebx",
+            Reg::R10 => "r10d",
+            Reg::R12 => "r12d",
+            Reg::R13 => "r13d",
+            Reg::R14 => "r14d",
+            Reg::R15 => "r15d",
         }
     }
 
@@ -92,6 +105,12 @@ impl Reg {
             Reg::R8 => "r8w",
             Reg::R9 => "r9w",
             Reg::R11 => "r11w",
+            Reg::Rbx => "bx",
+            Reg::R10 => "r10w",
+            Reg::R12 => "r12w",
+            Reg::R13 => "r13w",
+            Reg::R14 => "r14w",
+            Reg::R15 => "r15w",
         }
     }
 
@@ -105,7 +124,39 @@ impl Reg {
             Reg::R8 => "r8b",
             Reg::R9 => "r9b",
             Reg::R11 => "r11b",
+            Reg::Rbx => "bl",
+            Reg::R10 => "r10b",
+            Reg::R12 => "r12b",
+            Reg::R13 => "r13b",
+            Reg::R14 => "r14b",
+            Reg::R15 => "r15b",
         }
+    }
+}
+
+/// A set of value GPRs keyed by their hardware register numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegSet(u16);
+
+impl RegSet {
+    pub const EMPTY: Self = Self(0);
+
+    pub const fn from_regs(regs: &[Reg]) -> Self {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < regs.len() {
+            bits |= 1 << regs[i].code();
+            i += 1;
+        }
+        Self(bits)
+    }
+
+    pub const fn contains(self, reg: Reg) -> bool {
+        self.0 & (1 << reg.code()) != 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = Reg> {
+        Reg::ALL.into_iter().filter(move |&reg| self.contains(reg))
     }
 }
 
@@ -459,6 +510,8 @@ pub enum MInst {
     Leave,
     Ret,
     MovImm { dst: Reg, imm: i64 },
+    MovRR { dst: Reg, src: Reg },
+    FMov { dst: Xmm, src: Xmm, width: FloatWidth },
     Load { dst: Reg, addr: Mem, mode: LoadMode },
     Store { addr: Mem, src: Reg, width: ScalarWidth },
     LeaFrame { dst: Reg, offset: FrameOffset },
@@ -701,8 +754,7 @@ impl Encoder {
     }
 
     fn mem_indirect(&mut self, reg: u8, base: u8) {
-        // Guard ModRM rm=4 (SIB, rsp/r12) and rm=5 (RIP-rel, rbp/r13) escapes
-        // even if extended registers are later added to `Reg`.
+        // r12 needs a SIB and r13 needs an explicit zero displacement.
         match base & 7 {
             4 => {
                 self.modrm(0b00, reg, 4);
@@ -791,6 +843,17 @@ impl InstSink for Encoder {
                     self.b(0xB8 + (dst.code() & 7));
                     self.out.extend_from_slice(&imm.to_le_bytes());
                 }
+            }
+            MInst::MovRR { dst, src } => {
+                self.rex_w(src.code(), dst.code());
+                self.b(0x89);
+                self.modrm(0b11, src.code(), dst.code());
+            }
+            MInst::FMov { dst, src, width } => {
+                self.b(sse_prefix(width).0);
+                self.rex(false, dst.code(), src.code(), false);
+                self.out.extend_from_slice(&[0x0F, 0x10]);
+                self.modrm(0b11, dst.code(), src.code());
             }
             MInst::Load { dst, addr, mode } => {
                 // Unsigned 32-bit loads target a 32-bit register so the CPU
@@ -1147,6 +1210,12 @@ impl InstSink for AsmRenderer {
             MInst::MovImm { dst, imm } => {
                 let _ = write!(self.out, "mov {}, {imm}", dst.name64());
             }
+            MInst::MovRR { dst, src } => {
+                let _ = write!(self.out, "mov {}, {}", dst.name64(), src.name64());
+            }
+            MInst::FMov { dst, src, width } => {
+                let _ = write!(self.out, "mov{} {dst}, {src}", sse_prefix(*width).1);
+            }
             MInst::Load { dst, addr, mode } => {
                 let (op, width, reg) = match mode {
                     LoadMode::Narrow { width: NarrowWidth::B1, ext: Extend::Zero } => {
@@ -1358,6 +1427,116 @@ pub fn render_asm(program: &MProgram) -> String {
 mod tests {
     use super::*;
     use crate::backend::object::emit_object;
+
+    fn check_encoding(inst: MInst, bytes: &[u8], asm: &str) {
+        let mut encoder = Encoder::new("golden", Linkage::External, false);
+        encoder.emit(&inst);
+        assert_eq!(encoder.finish().bytes, bytes, "{asm}");
+        let mut renderer = AsmRenderer::new("golden");
+        renderer.emit(&inst);
+        assert_eq!(renderer.finish().lines().last().unwrap().trim(), asm);
+    }
+
+    #[test]
+    fn physical_moves_match_assembler_bytes() {
+        use Reg::*;
+
+        // Captured with GNU as --64, .intel_syntax noprefix.
+        for (dst, src, bytes, asm) in [
+            (Rbx, Rax, [0x48, 0x89, 0xc3], "mov rbx, rax"),
+            (Rax, Rbx, [0x48, 0x89, 0xd8], "mov rax, rbx"),
+            (R10, Rax, [0x49, 0x89, 0xc2], "mov r10, rax"),
+            (Rax, R10, [0x4c, 0x89, 0xd0], "mov rax, r10"),
+            (R12, Rax, [0x49, 0x89, 0xc4], "mov r12, rax"),
+            (Rax, R12, [0x4c, 0x89, 0xe0], "mov rax, r12"),
+            (R13, Rax, [0x49, 0x89, 0xc5], "mov r13, rax"),
+            (Rax, R13, [0x4c, 0x89, 0xe8], "mov rax, r13"),
+            (R14, Rax, [0x49, 0x89, 0xc6], "mov r14, rax"),
+            (Rax, R14, [0x4c, 0x89, 0xf0], "mov rax, r14"),
+            (R15, Rax, [0x49, 0x89, 0xc7], "mov r15, rax"),
+            (Rax, R15, [0x4c, 0x89, 0xf8], "mov rax, r15"),
+            (R13, R12, [0x4d, 0x89, 0xe5], "mov r13, r12"),
+        ] {
+            check_encoding(MInst::MovRR { dst, src }, &bytes, asm);
+        }
+        check_encoding(
+            MInst::FMov { dst: Xmm::X7, src: Xmm::X1, width: FloatWidth::F32 },
+            &[0xf3, 0x0f, 0x10, 0xf9],
+            "movss xmm7, xmm1",
+        );
+        check_encoding(
+            MInst::FMov { dst: Xmm::X1, src: Xmm::X7, width: FloatWidth::F64 },
+            &[0xf2, 0x0f, 0x10, 0xcf],
+            "movsd xmm1, xmm7",
+        );
+    }
+
+    #[test]
+    fn widened_registers_match_assembler_bytes_in_memory_and_byte_forms() {
+        use Reg::*;
+        let sib = Mem::Indirect(R12);
+        let disp0 = Mem::Indirect(R13);
+
+        for (reg, bytes, asm) in [
+            (Rbx, &[0x0f, 0x95, 0xc3][..], "setne bl"),
+            (R10, &[0x41, 0x0f, 0x95, 0xc2][..], "setne r10b"),
+            (R12, &[0x41, 0x0f, 0x95, 0xc4][..], "setne r12b"),
+            (R13, &[0x41, 0x0f, 0x95, 0xc5][..], "setne r13b"),
+            (R14, &[0x41, 0x0f, 0x95, 0xc6][..], "setne r14b"),
+            (R15, &[0x41, 0x0f, 0x95, 0xc7][..], "setne r15b"),
+        ] {
+            check_encoding(MInst::SetCc { dst: reg, cc: Cc::Ne }, bytes, asm);
+        }
+        check_encoding(
+            MInst::Load { dst: R15, addr: sib, mode: LoadMode::Qword },
+            &[0x4d, 0x8b, 0x3c, 0x24],
+            "mov r15, qword ptr [r12]",
+        );
+        check_encoding(
+            MInst::Store { addr: disp0, src: R14, width: ScalarWidth::B8 },
+            &[0x4d, 0x89, 0x75, 0],
+            "mov qword ptr [r13], r14",
+        );
+        check_encoding(
+            MInst::Store { addr: sib, src: R13, width: ScalarWidth::B1 },
+            &[0x45, 0x88, 0x2c, 0x24],
+            "mov byte ptr [r12], r13b",
+        );
+        check_encoding(
+            MInst::Store { addr: disp0, src: R10, width: ScalarWidth::B2 },
+            &[0x66, 0x45, 0x89, 0x55, 0],
+            "mov word ptr [r13], r10w",
+        );
+        check_encoding(
+            MInst::Load {
+                dst: Rbx,
+                addr: disp0,
+                mode: LoadMode::from_width(ScalarWidth::B4, Extend::Zero),
+            },
+            &[0x41, 0x8b, 0x5d, 0],
+            "mov ebx, dword ptr [r13]",
+        );
+        check_encoding(
+            MInst::FLoad { dst: Xmm::X7, addr: sib, width: FloatWidth::F64 },
+            &[0xf2, 0x41, 0x0f, 0x10, 0x3c, 0x24],
+            "movsd xmm7, qword ptr [r12]",
+        );
+        check_encoding(
+            MInst::FStore { addr: disp0, src: Xmm::X1, width: FloatWidth::F32 },
+            &[0xf3, 0x41, 0x0f, 0x11, 0x4d, 0],
+            "movss dword ptr [r13], xmm1",
+        );
+        check_encoding(
+            MInst::Fld { addr: sib, fmt: X87Mem::F80 },
+            &[0x41, 0xdb, 0x2c, 0x24],
+            "fld tbyte ptr [r12]",
+        );
+        check_encoding(
+            MInst::Fstp { addr: disp0, fmt: X87Mem::F80 },
+            &[0x41, 0xdb, 0x7d, 0],
+            "fstp tbyte ptr [r13]",
+        );
+    }
 
     #[test]
     fn both_consumers_handle_every_instruction_form() {

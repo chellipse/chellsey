@@ -646,7 +646,7 @@ impl<'a> FuncSel<'a> {
         });
         code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
         code.push(MInst::JmpCc { cc: Cc::E, target: skip });
-        for (k, &reg) in Xmm::ALL.iter().enumerate() {
+        for (k, &reg) in SysV64::SSE_ARG_REGS.iter().enumerate() {
             let disp = SysV64::REG_SAVE_GP_END + SysV64::REG_SAVE_FP_SLOT * k as u32;
             code.push(MInst::FStore { addr: at(disp), src: reg, width: FloatWidth::F64 });
         }

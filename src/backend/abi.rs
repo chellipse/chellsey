@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use super::machine::{Reg, Xmm};
+use super::machine::{Reg, RegSet, Xmm};
 use crate::types::Type;
 pub use crate::types::{AbiParam, NarrowInt, Signature, Signedness};
 
@@ -442,13 +442,42 @@ pub trait CallConv {
     fn classify(&self, sig: &Signature) -> Result<TransportPlan<Self::Reg>, AbiError>;
 }
 
-/// System V AMD64 ABI (psABI §3.2.2–§3.2.3), integer/pointer subset.
+/// System V AMD64 ABI (psABI §3.2.2–§3.2.3).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SysV64;
 
 impl SysV64 {
     // System V AMD64 psABI §3.2.3 Figure 3.4: integer argument registers.
     pub const INT_ARG_REGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
+    pub const SSE_ARG_REGS: [Xmm; 8] = [
+        Xmm::X0,
+        Xmm::X1,
+        Xmm::X2,
+        Xmm::X3,
+        Xmm::X4,
+        Xmm::X5,
+        Xmm::X6,
+        Xmm::X7,
+    ];
+
+    // Save policy for value registers. The fixed prologue preserves rbp.
+    pub const CALLER_SAVED_GPRS: RegSet = RegSet::from_regs(&[
+        Reg::Rax,
+        Reg::Rcx,
+        Reg::Rdx,
+        Reg::Rsi,
+        Reg::Rdi,
+        Reg::R8,
+        Reg::R9,
+        Reg::R10,
+        Reg::R11,
+    ]);
+    pub const CALLEE_SAVED_GPRS: RegSet =
+        RegSet::from_regs(&[Reg::Rbx, Reg::R12, Reg::R13, Reg::R14, Reg::R15]);
+    // One bit per architectural SSE register, including xmm8–15 even though
+    // the machine layer currently only exposes xmm0–7.
+    pub const CALLER_SAVED_XMM_MASK: u16 = 0xffff;
+    pub const CALLEE_SAVED_XMM_MASK: u16 = 0;
     // psABI §3.5.7: a variadic callee's register save area holds the six
     // integer argument registers, then `xmm0`–`xmm7` in 16-byte slots; the
     // `va_list` tag is `{ u32 gp_offset, fp_offset; void *overflow_arg_area,
@@ -630,7 +659,7 @@ impl CallConv for SysV64 {
                         lo,
                         hi,
                         &Self::INT_ARG_REGS[next_int..],
-                        &Xmm::ALL[next_sse..],
+                        &Self::SSE_ARG_REGS[next_sse..],
                     )
                 {
                     next_int += ni;
@@ -653,7 +682,7 @@ impl CallConv for SysV64 {
             // low four bytes); the two register sequences advance independently.
             let float = FloatWidth::from_type(param.ty());
             if let Some(width) = float
-                && let Some(&reg) = Xmm::ALL.get(next_sse)
+                && let Some(&reg) = Self::SSE_ARG_REGS.get(next_sse)
             {
                 next_sse += 1;
                 args.push(ArgLoc::Xmm { reg, width });
