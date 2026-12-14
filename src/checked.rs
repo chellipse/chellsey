@@ -575,6 +575,10 @@ impl ProgramInfo {
         id
     }
 
+    pub(crate) fn rename_static(&mut self, id: GlobalId, symbol: String) {
+        self.statics[id].symbol = symbol;
+    }
+
     /// Record the entity's (composite) layout as far as it is known, and
     /// whether its top-level type is an array.
     pub(crate) fn set_static_layout(&mut self, id: GlobalId, layout: Option<Layout>, array: bool) {

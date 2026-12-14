@@ -932,6 +932,16 @@ pub struct Sema {
     // object (6.4.5p7 leaves sharing unspecified; gcc merges them, and
     // the static-initializer folder's pointer differences rely on it).
     string_literals: HashMap<Vec<u8>, GlobalId>,
+    // Statics whose symbol chellsey invents (block-scope statics without an
+    // asm label, and string literals): (entity, name stem). Their final
+    // symbols are chosen at the end of the translation unit, skipping
+    // every user symbol, so an invented `x.0` can never collide with an
+    // asm label the user wrote.
+    deferred_symbols: Vec<(GlobalId, String)>,
+    // Symbols claimed by block-scope statics through an asm label, mapped
+    // to the declared name. Those entities are in neither `linked_objs`
+    // nor `extern_funcs`, so later declarations check here for a conflict.
+    block_asm_symbols: HashMap<String, String>,
     // the body being checked belongs to a variadic function (`va_start`)
     variadic_body: bool,
 }
@@ -1073,6 +1083,7 @@ impl Sema {
             }
         }
         self.finish_tentative()?;
+        self.assign_deferred_symbols()?;
         Ok(Program::new(self.info, funcs))
     }
 
@@ -1099,6 +1110,54 @@ impl Sema {
             let array = matches!(ty.unqual_top(), CType::Array(..));
             self.info.set_static_layout(id, Some(layout), array);
             self.info.define_static(id, GlobalInit::Zero);
+        }
+        Ok(())
+    }
+
+    // Give every invented symbol the first free `stem.N` name now that all
+    // user symbols in the translation unit are known (gcc mangles a static
+    // local `x` as `x.0`, `x.1`, ... in just this way). Any duplicate that
+    // survives — a user asm label naming another entity's symbol, which
+    // the interleaved declaration checks could not all see in time — is a
+    // clean error here rather than an invalid-HIR internal error later.
+    fn assign_deferred_symbols(&mut self) -> Result<()> {
+        let deferred: HashSet<GlobalId> = self.deferred_symbols.iter().map(|(id, _)| *id).collect();
+        let mut taken: HashSet<String> = HashSet::new();
+        for func in self.info.funcs().values() {
+            taken.insert(func.name().to_owned());
+        }
+        for (id, obj) in self.info.statics().iter() {
+            if !deferred.contains(&id) {
+                taken.insert(obj.symbol().to_owned());
+            }
+        }
+        for (id, stem) in std::mem::take(&mut self.deferred_symbols) {
+            let mut n = 0u64;
+            loop {
+                let candidate = format!("{stem}.{n}");
+                if taken.insert(candidate.clone()) {
+                    self.info.rename_static(id, candidate);
+                    break;
+                }
+                n += 1;
+            }
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        for func in self.info.funcs().values() {
+            if !seen.insert(func.name()) {
+                return Err(func.span().clone().into_error(anyhow!(
+                    "symbol `{}` conflicts with an earlier declaration",
+                    func.name()
+                )));
+            }
+        }
+        for (_, obj) in self.info.statics().iter() {
+            if !seen.insert(obj.symbol()) {
+                return Err(obj.span().clone().into_error(anyhow!(
+                    "symbol `{}` conflicts with an earlier declaration",
+                    obj.symbol()
+                )));
+            }
         }
         Ok(())
     }
@@ -1315,6 +1374,7 @@ impl Sema {
                     | ScopeEntry::Static { .. }
             )
         ) || self.linked_objs.contains_key(&entity_key)
+            || self.block_asm_symbols.contains_key(&entity_key)
         {
             return Err(span
                 .clone()
@@ -3313,13 +3373,28 @@ impl Sema {
         }
         check_static_type(&ty, &name, &span)?;
 
-        // a block-scope `static` object has no linkage: always a new entity,
-        // under a symbol no C identifier can spell (6.2.2p6)
+        // A block-scope `static` object has no linkage: always a new
+        // entity (6.2.2p6). An asm label is its symbol; without one the
+        // symbol is invented (`x.0`, ...) and deferred until every user
+        // symbol is known, so it cannot collide with an asm label.
         if !file_scope && storage == Some(StorageClass::Static) {
             if self.scopes.lookup_current(&name).is_some() {
                 return Err(err(format!("redeclaration of `{name}`")));
             }
-            let symbol = format!("{name}.{}", self.info.statics().next_id().index());
+            let invented = asm_label.is_none();
+            let symbol = match &asm_label {
+                Some(label)
+                    if self.block_asm_symbols.contains_key(label)
+                        || self.extern_funcs.contains_key(label)
+                        || self.linked_objs.contains_key(label) =>
+                {
+                    return Err(err(format!(
+                        "symbol `{label}` conflicts with an earlier declaration"
+                    )));
+                }
+                Some(label) => label.clone(),
+                None => format!("{name}.{}", self.info.statics().next_id().index()),
+            };
             let readonly = is_readonly(&ty);
             let id = self.info.insert_static(
                 Some(name.clone()),
@@ -3328,6 +3403,11 @@ impl Sema {
                 readonly,
                 span.clone(),
             );
+            if invented {
+                self.deferred_symbols.push((id, name.clone()));
+            } else if let Some(label) = &asm_label {
+                self.block_asm_symbols.insert(label.clone(), name.clone());
+            }
             // in scope from its declarator on, initializer included (6.2.1p7)
             self.scopes.bind_static(name.clone(), id, ty.clone());
             let ty = self.define_static_obj(id, ty, init, &name, &span)?;
@@ -3345,6 +3425,12 @@ impl Sema {
             return Err(err(format!("conflicting declaration of `{name}`")));
         }
         let entity = self.linked_objs.get(&entity_key).copied();
+        // a block-scope static's asm label already claimed this symbol
+        if entity.is_none() && self.block_asm_symbols.contains_key(&entity_key) {
+            return Err(err(format!(
+                "symbol `{entity_key}` conflicts with an earlier declaration"
+            )));
+        }
         // a visible declaration of the entity gives an `extern` its linkage
         // (6.2.2p4); one hidden by a no-linkage declaration does not
         let visible = match self.scopes.lookup(&name) {
@@ -4336,6 +4422,7 @@ impl Sema {
                 let id =
                     self.info
                         .insert_static(None, symbol, Linkage::Internal, true, span.clone());
+                self.deferred_symbols.push((id, ".Lstr".to_owned()));
                 self.info.set_static_layout(id, ty.layout(), true);
                 self.info.define_static(
                     id,

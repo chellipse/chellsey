@@ -163,3 +163,65 @@ fn include_search_order_matches_gcc() {
         "int q = 4; int b = 2; int n = 10 + 20;"
     );
 }
+
+// An invented static-local symbol (`counter.0`, ...) must skip names a
+// user asm label already claimed, in either declaration order; gcc's
+// assembler rejects this program, so it cannot live among the
+// differential C tests.
+#[test]
+fn invented_static_symbols_skip_asm_labels() {
+    for (name, text) in [
+        (
+            "before",
+            "int claimed __asm__(\"counter.0\") = 4;\n\
+             int f(void) { static int counter = 10; return counter++; }\n\
+             int main(void) { return claimed == 4 && f() == 10 && f() == 11 ? 0 : 1; }\n",
+        ),
+        (
+            "after",
+            "int f(void) { static int counter = 10; return counter++; }\n\
+             int claimed __asm__(\"counter.0\") = 4;\n\
+             int main(void) { return claimed == 4 && f() == 10 && f() == 11 ? 0 : 1; }\n",
+        ),
+    ] {
+        let s = Scratch::new(name);
+        s.write("m.c", text);
+        chellsey(&s.0, &["m.c", "-o", "prog"]);
+        assert_eq!(exit_code(&s.0.join("prog")), 0, "case {name}");
+    }
+}
+
+// The same asm label on two different entities is a clean diagnostic,
+// never an internal compiler error.
+#[test]
+fn duplicate_asm_label_is_a_clean_error() {
+    for (name, text) in [
+        (
+            "local_after_global",
+            "int plain __asm__(\"shared\") = 1;\n\
+             int f(void) { static int local __asm__(\"shared\") = 2; return local; }\n\
+             int main(void) { return f() + plain; }\n",
+        ),
+        (
+            "global_after_local",
+            "int f(void) { static int local __asm__(\"shared\") = 2; return local; }\n\
+             int plain __asm__(\"shared\") = 1;\n\
+             int main(void) { return f() + plain; }\n",
+        ),
+    ] {
+        let s = Scratch::new(name);
+        s.write("m.c", text);
+        let output = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(["m.c", "-o", "case.o"])
+            .output()
+            .expect("execute compiler");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "case {name} was accepted");
+        assert!(
+            stderr.contains("conflicts with an earlier declaration"),
+            "case {name}: {stderr}"
+        );
+        assert!(!stderr.contains("internal"), "case {name}: {stderr}");
+    }
+}
