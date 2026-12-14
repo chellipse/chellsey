@@ -429,7 +429,18 @@ pub struct SysV64;
 
 impl SysV64 {
     // System V AMD64 psABI §3.2.3 Figure 3.4: integer argument registers.
-    const INT_ARG_REGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
+    pub const INT_ARG_REGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
+    // psABI §3.5.7: a variadic callee's register save area holds the six
+    // integer argument registers, then `xmm0`–`xmm7` in 16-byte slots; the
+    // `va_list` tag is `{ u32 gp_offset, fp_offset; void *overflow_arg_area,
+    // *reg_save_area; }`, its offsets counting into that area.
+    pub const REG_SAVE_AREA_SIZE: u32 = 176;
+    pub const REG_SAVE_GP_END: u32 = 48;
+    pub const REG_SAVE_FP_SLOT: u32 = 16;
+    pub const VA_GP_OFFSET: i64 = 0;
+    pub const VA_FP_OFFSET: i64 = 4;
+    pub const VA_OVERFLOW_ARG_AREA: i64 = 8;
+    pub const VA_REG_SAVE_AREA: i64 = 16;
     const INT_RET_REG: Reg = Reg::Rax;
     const INT_RET_REG2: Reg = Reg::Rdx;
     const SSE_RET_REGS: [Xmm; 2] = [Xmm::X0, Xmm::X1];

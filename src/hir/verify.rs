@@ -332,6 +332,20 @@ impl Checker<'_> {
                 self.define(*dst, ValShape::of_type(*ty)?)
             }
             InstKind::LoadPtr { dst, ty, .. } => self.define(*dst, ValShape::of_type(*ty)?),
+            InstKind::VaStart { ap } => {
+                if !self.decl.sig.variadic {
+                    return Err(format!("va_start in non-variadic @{}", self.decl.name));
+                }
+                self.check_value_shape(ap, Type::Ptr, "va_start operand")
+            }
+            // the default argument promotions leave nothing narrower than `int`
+            InstKind::VaArg { dst, ap, ty, .. } => {
+                self.check_value_shape(ap, Type::Ptr, "va_arg operand")?;
+                if matches!(ty, Type::I8 | Type::I16 | Type::F32 | Type::Void) || ty.is_agg() {
+                    return Err(format!("va_arg of unsupported type {ty}"));
+                }
+                self.define(*dst, ValShape::of_type(*ty)?)
+            }
             InstKind::AddrLocal { dst, .. } => {
                 self.define(*dst, ValShape::IntPtr(Type::Ptr.size()))
             }
@@ -503,7 +517,9 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         InstKind::Convert { val, .. }
         | InstKind::FNeg { val, .. }
         | InstKind::StoreLocal { val, .. }
-        | InstKind::LoadPtr { addr: val, .. } => vec![val],
+        | InstKind::LoadPtr { addr: val, .. }
+        | InstKind::VaStart { ap: val }
+        | InstKind::VaArg { ap: val, .. } => vec![val],
         InstKind::StorePtr { addr, val, .. } => vec![addr, val],
         InstKind::Copy { dst, src, .. } => vec![dst, src],
         InstKind::LoadLocal { .. }
@@ -535,6 +551,8 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::LoadPtr { .. }
         | InstKind::StorePtr { .. }
         | InstKind::Copy { .. }
+        | InstKind::VaStart { .. }
+        | InstKind::VaArg { .. }
         | InstKind::Call { .. } => None,
     }
 }

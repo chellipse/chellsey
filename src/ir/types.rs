@@ -55,9 +55,13 @@ impl Inst {
             | InstKind::SlotAddr { dst, .. }
             | InstKind::FuncAddr { dst, .. }
             | InstKind::GlobalAddr { dst, .. }
-            | InstKind::LoadPtr { dst, .. } => Some(*dst),
+            | InstKind::LoadPtr { dst, .. }
+            | InstKind::VaArg { dst, .. } => Some(*dst),
             InstKind::Call { dst, .. } => *dst,
-            InstKind::Store { .. } | InstKind::StorePtr { .. } | InstKind::Copy { .. } => None,
+            InstKind::Store { .. }
+            | InstKind::StorePtr { .. }
+            | InstKind::Copy { .. }
+            | InstKind::VaStart { .. } => None,
         }
     }
 }
@@ -177,6 +181,17 @@ pub enum InstKind {
         callee: Callee,
         args: Vec<Value>,
         varargs: Vec<AbiParam>,
+    },
+    // `va_start [ap]` / `%dst = va_arg <ty> [ap]` — the backend owns the
+    // `va_list` tag's layout and the register save area it points into
+    VaStart {
+        ap: Value,
+    },
+    VaArg {
+        dst: RegId,
+        ap: Value,
+        ty: Type,
+        signed: bool,
     },
 }
 
@@ -385,6 +400,15 @@ fn fmt_inst(
         }
         InstKind::StorePtr { addr, val, ty } => write!(f, "store {ty} {val}, [{addr}]"),
         InstKind::Copy { dst, src, size } => write!(f, "copy {size}, [{dst}], [{src}]"),
+        InstKind::VaStart { ap } => write!(f, "va_start [{ap}]"),
+        InstKind::VaArg { dst, ap, ty, signed } => {
+            let ext = if ty.size() < 8 && *signed {
+                "sext "
+            } else {
+                ""
+            };
+            write!(f, "{dst} = va_arg {ext}{ty} [{ap}]")
+        }
         InstKind::Call { dst, callee, args, varargs } => {
             if let Some(dst) = dst {
                 write!(f, "{dst} = ")?;

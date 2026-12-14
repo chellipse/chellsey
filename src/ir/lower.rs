@@ -422,6 +422,10 @@ impl Elab {
             hir::InstKind::Copy { dst, src, size, .. } => {
                 InstKind::Copy { dst: value(dst), src: value(src), size: *size }
             }
+            hir::InstKind::VaStart { ap } => InstKind::VaStart { ap: value(ap) },
+            hir::InstKind::VaArg { dst, ap, ty, signed } => {
+                InstKind::VaArg { dst: RegId(dst.0), ap: value(ap), ty: *ty, signed: *signed }
+            }
             hir::InstKind::Call { dst, callee, args, varargs } => InstKind::Call {
                 dst: dst.map(|d| RegId(d.0)),
                 callee: match callee {

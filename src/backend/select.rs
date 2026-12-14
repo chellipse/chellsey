@@ -75,6 +75,8 @@ pub struct FrameLayout {
     // the result storage of each call returning an aggregate, by its `dst`
     ret_bufs: HashMap<RegId, FrameOffset>,
     realign: Option<i32>,
+    // base of a variadic function's register save area, if it uses `va_start`
+    reg_save: Option<FrameOffset>,
 }
 
 // Bytes of `FrameLayout::stage`: one eightbyte per integer and SSE
@@ -203,6 +205,22 @@ impl FrameLayout {
         for &(dst, size) in agg_calls {
             ret_bufs.insert(dst, reserve(size.next_multiple_of(8), 8)?);
         }
+        let uses_va_start = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .any(|i| matches!(i.kind, InstKind::VaStart { .. }));
+        let reg_save = if uses_va_start {
+            used = used
+                .checked_add(SysV64::REG_SAVE_AREA_SIZE as usize)
+                .and_then(|n| n.checked_next_multiple_of(frame_align))
+                .ok_or_else(too_large)?;
+            Some(FrameOffset::new(
+                -i32::try_from(used).map_err(|_| too_large())?,
+            ))
+        } else {
+            None
+        };
 
         let total = used.checked_add(rsp_used).ok_or_else(too_large)?;
         let aligned = total
@@ -224,6 +242,7 @@ impl FrameLayout {
             sret_save,
             ret_bufs,
             realign,
+            reg_save,
         })
     }
 
@@ -233,6 +252,13 @@ impl FrameLayout {
             .stage
             .expect("a frame passing aggregates in registers has a stage");
         FrameOffset::new(base.disp() + 8 * k as i32)
+    }
+
+    /// `[rbp + disp]` inside the register save area, `disp` bytes past its base.
+    pub fn reg_save(&self, disp: i32) -> Option<FrameOffset> {
+        let base = self.reg_save?.disp();
+        debug_assert!((0..SysV64::REG_SAVE_AREA_SIZE as i32).contains(&disp));
+        Some(FrameOffset::new(base + disp))
     }
 
     pub fn spill(&self, reg: RegId) -> FrameOffset {
@@ -456,6 +482,8 @@ impl<'a> FuncSel<'a> {
             let addr = self.local_mem(SlotId(i as u32), &self.func.span)?;
             code.push(MInst::FStore { addr, src: reg, width });
         }
+        // Before stack parameters load through `rax`, which holds `%al`.
+        self.save_arg_regs(&mut code);
         for (i, offset) in self.plan.x87_args() {
             let addr = self.local_mem(SlotId(i as u32), &self.func.span)?;
             let src = Mem::Incoming(self.frame.incoming_x87(offset));
@@ -510,6 +538,168 @@ impl<'a> FuncSel<'a> {
             self.term(&block.term, &mut code)?;
         }
         Ok(code)
+    }
+
+    // A `va_start`ing function's prologue spills every argument register to
+    // the register save area (psABI §3.5.7): all six GPRs, and the vector
+    // registers only when the caller's `%al` says any were used.
+    fn save_arg_regs(&self, code: &mut Vec<MInst>) {
+        let Some(_) = self.frame.reg_save(0) else {
+            return;
+        };
+        let at = |disp: u32| Mem::Frame(self.frame.reg_save(disp as i32).expect("checked above"));
+        for (k, &reg) in SysV64::INT_ARG_REGS.iter().enumerate() {
+            code.push(MInst::Store { addr: at(8 * k as u32), src: reg, width: ScalarWidth::B8 });
+        }
+        let skip = self.new_label();
+        code.push(MInst::Extend {
+            dst: Reg::Rax,
+            src: Reg::Rax,
+            width: NarrowWidth::B1,
+            ext: Extend::Zero,
+        });
+        code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
+        code.push(MInst::JmpCc { cc: Cc::E, target: skip });
+        for (k, &reg) in Xmm::ALL.iter().enumerate() {
+            let disp = SysV64::REG_SAVE_GP_END + SysV64::REG_SAVE_FP_SLOT * k as u32;
+            code.push(MInst::FStore { addr: at(disp), src: reg, width: FloatWidth::F64 });
+        }
+        code.push(MInst::Label(skip));
+    }
+
+    // `rdx = rcx + disp`: the address of a `va_list` tag field (`rcx` = tag)
+    fn tag_field(&self, disp: i64, code: &mut Vec<MInst>) {
+        code.push(MInst::MovImm { dst: Reg::Rdx, imm: disp });
+        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rdx, src: Reg::Rcx });
+    }
+
+    // psABI §3.5.7 `va_start`: offsets past the named register arguments,
+    // the overflow area right after the named stack arguments, and the
+    // register save area.
+    fn va_start(&self, ap: &Value, span: &Span, code: &mut Vec<MInst>) -> Result<()> {
+        let save = self
+            .frame
+            .reg_save(0)
+            .ok_or_else(|| diag(span, "internal: va_start without a register save area"))?;
+        let gp = self.plan.reg_args().count() as i64 * 8;
+        let fp = SysV64::REG_SAVE_GP_END as i64
+            + self.plan.xmm_args().count() as i64 * SysV64::REG_SAVE_FP_SLOT as i64;
+        self.load_val(ap, Reg::Rcx, code)?;
+        for (field, value) in [(SysV64::VA_GP_OFFSET, gp), (SysV64::VA_FP_OFFSET, fp)] {
+            self.tag_field(field, code);
+            code.push(MInst::MovImm { dst: Reg::Rax, imm: value });
+            code.push(MInst::Store {
+                addr: Mem::Indirect(Reg::Rdx),
+                src: Reg::Rax,
+                width: ScalarWidth::B4,
+            });
+        }
+        // `rbp + 16 + named stack bytes`, reached from the save area's
+        // `rbp`-relative base (no `lea` above `rbp` exists)
+        let overflow = i64::from(SysV64::INCOMING_ARG_BASE)
+            + i64::from(self.plan.stack_arg_bytes())
+            - i64::from(save.disp());
+        code.push(MInst::LeaFrame { dst: Reg::Rax, offset: save });
+        code.push(MInst::MovImm { dst: Reg::Rdx, imm: overflow });
+        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rdx });
+        self.tag_field(SysV64::VA_OVERFLOW_ARG_AREA, code);
+        code.push(MInst::Store {
+            addr: Mem::Indirect(Reg::Rdx),
+            src: Reg::Rax,
+            width: ScalarWidth::B8,
+        });
+        code.push(MInst::LeaFrame { dst: Reg::Rax, offset: save });
+        self.tag_field(SysV64::VA_REG_SAVE_AREA, code);
+        code.push(MInst::Store {
+            addr: Mem::Indirect(Reg::Rdx),
+            src: Reg::Rax,
+            width: ScalarWidth::B8,
+        });
+        Ok(())
+    }
+
+    // psABI §3.5.7 `va_arg` for one eightbyte of class INTEGER or SSE: take
+    // it from the register save area while the class's offset has room,
+    // else from the overflow area; either way advance the tag. The address
+    // ends up in `rdx`, then the value loads from it.
+    fn va_arg(
+        &self,
+        dst: RegId,
+        ap: &Value,
+        ty: Type,
+        signed: bool,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        let float = FloatWidth::from_type(ty);
+        let (field, end, step) = match float {
+            Some(_) => (
+                SysV64::VA_FP_OFFSET,
+                SysV64::REG_SAVE_AREA_SIZE,
+                SysV64::REG_SAVE_FP_SLOT,
+            ),
+            None => (SysV64::VA_GP_OFFSET, SysV64::REG_SAVE_GP_END, 8),
+        };
+        let (overflow, done) = (self.new_label(), self.new_label());
+        self.load_val(ap, Reg::Rcx, code)?;
+        // rsi = &offset field, rax = its value
+        self.tag_field(field, code);
+        code.push(MInst::MovImm { dst: Reg::Rsi, imm: 0 });
+        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rsi, src: Reg::Rdx });
+        code.push(MInst::Load {
+            dst: Reg::Rax,
+            addr: Mem::Indirect(Reg::Rsi),
+            mode: LoadMode::from_width(ScalarWidth::B4, Extend::Zero),
+        });
+        code.push(MInst::MovImm { dst: Reg::Rdi, imm: i64::from(end) });
+        code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rdi });
+        code.push(MInst::JmpCc { cc: Cc::Ae, target: overflow });
+        // register save area: rdx = reg_save_area + offset; offset += step
+        self.tag_field(SysV64::VA_REG_SAVE_AREA, code);
+        code.push(MInst::Load {
+            dst: Reg::Rdx,
+            addr: Mem::Indirect(Reg::Rdx),
+            mode: LoadMode::Qword,
+        });
+        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rdx, src: Reg::Rax });
+        code.push(MInst::MovImm { dst: Reg::Rdi, imm: i64::from(step) });
+        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rdi });
+        code.push(MInst::Store {
+            addr: Mem::Indirect(Reg::Rsi),
+            src: Reg::Rax,
+            width: ScalarWidth::B4,
+        });
+        code.push(MInst::Jmp(done));
+        // overflow area: rdx = overflow_arg_area; overflow_arg_area += 8
+        code.push(MInst::Label(overflow));
+        self.tag_field(SysV64::VA_OVERFLOW_ARG_AREA, code);
+        code.push(MInst::MovImm { dst: Reg::Rsi, imm: 0 });
+        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rsi, src: Reg::Rdx });
+        code.push(MInst::Load {
+            dst: Reg::Rdx,
+            addr: Mem::Indirect(Reg::Rsi),
+            mode: LoadMode::Qword,
+        });
+        code.push(MInst::MovImm { dst: Reg::Rax, imm: 8 });
+        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rdx });
+        code.push(MInst::Store {
+            addr: Mem::Indirect(Reg::Rsi),
+            src: Reg::Rax,
+            width: ScalarWidth::B8,
+        });
+        code.push(MInst::Label(done));
+        match float {
+            Some(width) => {
+                code.push(MInst::FLoad { dst: Xmm::X0, addr: Mem::Indirect(Reg::Rdx), width });
+                self.store_fspill(dst, Xmm::X0, width, code);
+            }
+            None => {
+                let mode = mem_load_mode(ty, signed)
+                    .ok_or_else(|| diag(&self.func.span, &format!("internal: va_arg of `{ty}`")))?;
+                code.push(MInst::Load { dst: Reg::Rax, addr: Mem::Indirect(Reg::Rdx), mode });
+                self.store_spill(dst, Reg::Rax, code);
+            }
+        }
+        Ok(())
     }
 
     fn local_loc(&self, slot: SlotId, span: &Span) -> Result<LocalLoc> {
@@ -1126,6 +1316,8 @@ impl<'a> FuncSel<'a> {
                 code.push(MInst::RepMovsb);
                 Ok(())
             }
+            InstKind::VaStart { ap } => self.va_start(ap, &inst.span, code),
+            InstKind::VaArg { dst, ap, ty, signed } => self.va_arg(*dst, ap, *ty, *signed, code),
             InstKind::Call { dst, callee, args, varargs } => {
                 let sig = callee
                     .sig(self.decls)

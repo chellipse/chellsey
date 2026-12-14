@@ -42,7 +42,8 @@ impl Parser {
             eof: stream.eof,
             cursor: 0,
             depth: 0,
-            scopes: vec![HashMap::new()],
+            // the predeclared `__builtin_va_list` typedef (see sema)
+            scopes: vec![HashMap::from([(VA_LIST.to_owned(), true)])],
             next_record: 0,
             next_enum: 0,
         }
@@ -2097,6 +2098,18 @@ impl Parser {
                 }
                 self.consume_expect(TokenKind::Punct(Punct::RParen))?;
                 Ok(Expr { kind: ExprKind::Offsetof { ty, path }, span: self.spanned(lo) })
+            }
+            // gcc's `__builtin_va_arg` takes a type name, so it is syntax
+            // rather than a call (7.16.2.2)
+            TokenKind::Ident { value } if value == "__builtin_va_arg" => {
+                self.consume(1);
+                self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+                let ap = self.parse_assign()?;
+                self.consume_expect(TokenKind::Punct(Punct::Comma))?;
+                let ty = self.parse_type_name()?;
+                self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                let kind = ExprKind::VaArg { ap: Box::new(ap), ty };
+                Ok(Expr { kind, span: self.spanned(lo) })
             }
             TokenKind::Ident { value } => {
                 self.consume(1);

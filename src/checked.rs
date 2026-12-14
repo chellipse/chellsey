@@ -1455,6 +1455,12 @@ impl ValExpr {
         }
     }
 
+    // `ap` points to the `va_list`'s tag; `ty` is the fetched argument's type
+    pub(crate) fn va_arg(ap: ValExpr, ty: ScalarTy, span: Span) -> Self {
+        assert_eq!(ap.ty(), ScalarTy::Ptr, "VaArg requires a pointer operand");
+        Self { kind: ValExprKind::VaArg(Box::new(ap)), ty, span }
+    }
+
     pub(crate) fn with_span(mut self, span: Span) -> Self {
         self.span = span;
         self
@@ -1553,6 +1559,9 @@ pub enum ValExprKind {
         stmts: Vec<Stmt>,
         tail: Box<ValExpr>,
     },
+    // `__builtin_va_arg`: the next variadic argument through a `va_list`
+    // (pointer to its tag), read as the node's type (7.16.2.2)
+    VaArg(Box<ValExpr>),
 }
 
 /// What a call invokes (N3220 6.5.2.2): a function entity by name, or a
@@ -1688,6 +1697,19 @@ impl VoidExpr {
         Self { kind: VoidExprKind::Call { callee, args }, span }
     }
 
+    pub(crate) fn va_start(ap: ValExpr, span: Span) -> Self {
+        assert_eq!(ap.ty(), ScalarTy::Ptr, "VaStart requires a pointer operand");
+        Self { kind: VoidExprKind::VaStart(ap), span }
+    }
+
+    pub(crate) fn va_copy(dst: ValExpr, src: ValExpr, span: Span) -> Self {
+        assert!(
+            dst.ty() == ScalarTy::Ptr && src.ty() == ScalarTy::Ptr,
+            "VaCopy requires pointer operands"
+        );
+        Self { kind: VoidExprKind::VaCopy { dst, src }, span }
+    }
+
     pub(crate) fn comma(lhs: VoidExpr, rhs: VoidExpr, span: Span) -> Self {
         Self {
             kind: VoidExprKind::Comma { lhs: Box::new(lhs), rhs: Box::new(rhs) },
@@ -1717,6 +1739,10 @@ pub enum VoidExprKind {
     DiscardAgg(AggExpr),
     Cast(Box<VoidExpr>),
     Call { callee: Callee, args: Vec<CallArg> },
+    // `__builtin_va_start` / `__builtin_va_copy` on `va_list` tag pointers
+    // (7.16.1.4, 7.16.1.2); `va_end` is a `Discard` of its operand
+    VaStart(ValExpr),
+    VaCopy { dst: ValExpr, src: ValExpr },
     Comma { lhs: Box<VoidExpr>, rhs: Box<VoidExpr> },
     Cond { cond: ValExpr, then: Box<VoidExpr>, els: Box<VoidExpr> },
     StmtExpr(Vec<Stmt>),

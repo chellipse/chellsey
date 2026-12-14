@@ -84,9 +84,13 @@ impl Inst {
             | InstKind::AddrLocal { dst, .. }
             | InstKind::FuncAddr { dst, .. }
             | InstKind::AddrGlobal { dst, .. }
-            | InstKind::LoadPtr { dst, .. } => Some(*dst),
+            | InstKind::LoadPtr { dst, .. }
+            | InstKind::VaArg { dst, .. } => Some(*dst),
             InstKind::Call { dst, .. } => *dst,
-            InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } | InstKind::Copy { .. } => None,
+            InstKind::StoreLocal { .. }
+            | InstKind::StorePtr { .. }
+            | InstKind::Copy { .. }
+            | InstKind::VaStart { .. } => None,
         }
     }
 }
@@ -105,10 +109,12 @@ impl InstKind {
             | InstKind::FuncAddr { .. }
             | InstKind::AddrGlobal { .. } => Effect::Pure,
             InstKind::LoadLocal { .. } | InstKind::LoadPtr { .. } => Effect::Read,
-            InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } => Effect::Write,
+            InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } | InstKind::VaStart { .. } => {
+                Effect::Write
+            }
             // reads `src` as well, but the write is what orders it
             InstKind::Copy { .. } => Effect::Write,
-            InstKind::Call { .. } => Effect::Opaque,
+            InstKind::Call { .. } | InstKind::VaArg { .. } => Effect::Opaque,
         }
     }
 }
@@ -237,6 +243,20 @@ pub enum InstKind {
         callee: Callee,
         args: Vec<Value>,
         varargs: Vec<AbiParam>,
+    },
+    // `va_start [ap]` — initialize the `va_list` tag at `ap` for the
+    // enclosing variadic function; its layout is the backend ABI's
+    VaStart {
+        ap: Value,
+    },
+    // `%dst = va_arg <ty> [ap]` — fetch the next variadic argument through
+    // the tag at `ap` and advance it; `ty` is never narrower than `int`,
+    // and `signed` extends an `i32` to canonical form as `LoadPtr` does
+    VaArg {
+        dst: TempId,
+        ap: Value,
+        ty: Type,
+        signed: bool,
     },
 }
 
@@ -552,6 +572,15 @@ fn fmt_inst(
             Some(g) => write!(f, "{dst} = addr @{}", g.name),
             None => write!(f, "{dst} = addr {global}"),
         },
+        InstKind::VaStart { ap } => write!(f, "va_start [{ap}]"),
+        InstKind::VaArg { dst, ap, ty, signed } => {
+            let ext = if ty.size() < 8 && *signed {
+                "sext "
+            } else {
+                ""
+            };
+            write!(f, "{dst} = va_arg {ext}{ty} [{ap}]")
+        }
         InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
             let v = if *volatile { "volatile " } else { "" };
             let ext = if ty.size() == 8 || ty.is_float() {

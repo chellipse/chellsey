@@ -333,6 +333,22 @@ fn verify_inst_contract(
             }
             Ok(None)
         }
+        InstKind::VaStart { .. } => {
+            if !decls[func.id].sig.variadic {
+                return Err(format!("va_start in non-variadic @{}", decls[func.id].name));
+            }
+            Ok(None)
+        }
+        // the default argument promotions leave nothing narrower than `int`
+        InstKind::VaArg { dst, ty, .. } => {
+            if matches!(
+                ty,
+                Type::Void | Type::Agg { .. } | Type::I8 | Type::I16 | Type::F32
+            ) {
+                return Err(format!("va_arg of unsupported type {ty}"));
+            }
+            Ok(Some((*dst, ValShape::of_type(*ty)?)))
+        }
         InstKind::Call { dst, callee, args, varargs } => {
             let Some(sig) = callee.sig(decls) else {
                 let Callee::Direct(id) = callee else {
@@ -402,6 +418,9 @@ fn verify_inst_operands(
         InstKind::Copy { dst, src, .. } => {
             check_int_ptr_value(dst, def_shape, "copy destination")?;
             check_int_ptr_value(src, def_shape, "copy source")
+        }
+        InstKind::VaStart { ap } | InstKind::VaArg { ap, .. } => {
+            check_int_ptr_value(ap, def_shape, "va_list operand")
         }
         InstKind::Call { callee, args, varargs, .. } => {
             if let Callee::Indirect { ptr, .. } = callee {
@@ -724,7 +743,9 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         InstKind::Convert { val, .. }
         | InstKind::FNeg { val, .. }
         | InstKind::Store { val, .. }
-        | InstKind::LoadPtr { addr: val, .. } => vec![val],
+        | InstKind::LoadPtr { addr: val, .. }
+        | InstKind::VaStart { ap: val }
+        | InstKind::VaArg { ap: val, .. } => vec![val],
         InstKind::StorePtr { addr, val, .. } => vec![addr, val],
         InstKind::Copy { dst, src, .. } => vec![dst, src],
         InstKind::Load { .. }
@@ -755,6 +776,8 @@ fn inst_slot(kind: &InstKind) -> Option<SlotId> {
         | InstKind::LoadPtr { .. }
         | InstKind::StorePtr { .. }
         | InstKind::Copy { .. }
+        | InstKind::VaStart { .. }
+        | InstKind::VaArg { .. }
         | InstKind::Call { .. } => None,
     }
 }

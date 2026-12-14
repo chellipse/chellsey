@@ -10,7 +10,7 @@ use crate::ast::{
     GenericAssoc, GenericCtrl, InitDeclarator, InitItem, Initializer, IntTy, Layout,
     MAX_OBJECT_SIZE, Member, MemberDecl, OffsetofStep, ParsedBase, ParsedType, Quals, Record,
     RecordDef, RecordKind, RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass,
-    TranslationUnit, UnOp,
+    TranslationUnit, UnOp, VA_LIST,
 };
 use crate::checked::{
     self, AggExpr, BreakTarget, CallArg, Callee, CheckedFuncTy, ForInit, InitValue, IntUnOp,
@@ -122,7 +122,10 @@ struct OrdinaryScopes {
 
 impl Default for OrdinaryScopes {
     fn default() -> Self {
-        Self { scopes: vec![HashMap::new()] }
+        // gcc's predeclared `__builtin_va_list`: SysV's `__va_list_tag[1]`
+        let va_list = CType::Array(Box::new(CType::VaListTag), Some(1));
+        let builtins = HashMap::from([(VA_LIST.to_owned(), ScopeEntry::Typedef(va_list))]);
+        Self { scopes: vec![builtins] }
     }
 }
 
@@ -716,6 +719,7 @@ impl PlaceTy {
                     "validated pointers only point to void, arrays, functions, or supported scalars"
                 )
             }
+            CType::VaListTag => unreachable!("`check_deref` rejects `__va_list_tag` designators"),
             CType::Qual(..) => unreachable!("unqual_top peels the wrapper"),
         }
     }
@@ -842,6 +846,8 @@ pub struct Sema {
     // definition: each becomes a zero-initialized definition at the end of
     // the translation unit.
     tentative: Vec<GlobalId>,
+    // the body being checked belongs to a variadic function (`va_start`)
+    variadic_body: bool,
 }
 
 impl Sema {
@@ -1061,6 +1067,7 @@ impl Sema {
             this.pending_gotos.clear();
             this.se_stack.clear();
             this.next_se = 0;
+            this.variadic_body = this.qual_funcs[&func].varargs;
             this.collect_labels(&body, func)?;
             for (name, goto_path, goto_span) in std::mem::take(&mut this.pending_gotos) {
                 if let Some(target_path) = this.label_se_paths.get(&name)
@@ -2155,6 +2162,7 @@ impl Sema {
             | ExprKind::AddrOf { expr }
             | ExprKind::Deref { expr }
             | ExprKind::SizeofExpr { expr }
+            | ExprKind::VaArg { ap: expr, .. }
             | ExprKind::Member { expr, .. } => self.collect_labels_expr(expr, func),
             ExprKind::Offsetof { path, .. } => {
                 for step in path {
@@ -4079,6 +4087,9 @@ impl Sema {
             )));
         }
         match ptr.into_ptr() {
+            Ok((_, pointee)) if *pointee.unqual_top() == CType::VaListTag => Err(span.into_error(
+                anyhow!("designating a `__va_list_tag` object is not yet supported (TBD)"),
+            )),
             // `*v` of a `void *` is a `void` designator (6.5.3.2p4),
             // good only to be discarded or have its address taken
             Ok((ptr_val, pointee)) => Ok(CheckedPlace {
@@ -4245,6 +4256,7 @@ impl Sema {
                 self.check_maybe_void(selected)
             }
             ExprKind::StmtExpr { stmts } => self.check_stmt_expr(stmts, span),
+            ExprKind::VaArg { ap, ty } => self.check_va_arg(*ap, ty, span),
         }
     }
 
@@ -4297,6 +4309,107 @@ impl Sema {
         });
         self.cf.pop();
         res
+    }
+
+    // A `va_list` operand of a `__builtin_va_*`: the array decays (or the
+    // adjusted parameter already is) to a pointer to its `__va_list_tag`.
+    fn check_va_list(&mut self, ap: Expr, builtin: &str) -> Result<ValExpr> {
+        let span = ap.span.clone();
+        let ap = self.check_val(ap)?;
+        match ap.to_ctype().unqual_top() {
+            CType::Ptr(tag) if *tag.unqual_top() == CType::VaListTag => Ok(ap.val),
+            other => Err(span.into_error(anyhow!(
+                "argument to `{builtin}` has type `{other}`, not `va_list`"
+            ))),
+        }
+    }
+
+    fn check_va_arg(&mut self, ap: Expr, parsed: ParsedType, span: Span) -> Result<CheckedOptVal> {
+        let ap = self.check_va_list(ap, "__builtin_va_arg")?;
+        let ty = self.resolve_type(parsed, &span)?;
+        let ty = into_supported_scalar(ty.unqual_top().clone()).map_err(|ty| {
+            span.clone().into_error(anyhow!(
+                "`va_arg` of type `{ty}` is not yet supported (TBD)"
+            ))
+        })?;
+        // A type the default argument promotions change never arrives through
+        // `...`: gcc compiles such a `va_arg` to a trap (7.16.2.2p2 UB).
+        let promoted = match &ty {
+            CType::Int(i) => i.promote() != *i,
+            CType::Float => true,
+            _ => false,
+        };
+        if promoted {
+            return Err(span.into_error(anyhow!(
+                "`va_arg` of `{ty}`, which is promoted when passed through `...`, is not yet supported (TBD)"
+            )));
+        }
+        let val = ValExpr::va_arg(ap, scalar_ty_of(&ty), span);
+        Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+            val,
+            ty,
+            ConstVal::NotIce,
+        )))
+    }
+
+    // `__builtin_va_start`/`__builtin_c23_va_start`/`__builtin_va_end`/
+    // `__builtin_va_copy` (7.16.1), or `None` for any other callee name.
+    fn check_va_builtin(
+        &mut self,
+        name: &str,
+        args: Vec<Expr>,
+        span: &Span,
+    ) -> Option<Result<CheckedOptVal>> {
+        let arity = match name {
+            "__builtin_va_start" => 2..=2,
+            // C23 `va_start(ap, ...)`: anything after `ap` is ignored
+            "__builtin_c23_va_start" => 1..=2,
+            "__builtin_va_end" => 1..=1,
+            "__builtin_va_copy" => 2..=2,
+            _ => return None,
+        };
+        Some(self.check_va_builtin_call(name, arity, args, span.clone()))
+    }
+
+    fn check_va_builtin_call(
+        &mut self,
+        name: &str,
+        arity: std::ops::RangeInclusive<usize>,
+        args: Vec<Expr>,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        if !arity.contains(&args.len()) {
+            return Err(span.into_error(anyhow!(
+                "`{name}` takes {} argument(s), but {} given",
+                arity.end(),
+                args.len()
+            )));
+        }
+        let mut args = args.into_iter();
+        let ap = self.check_va_list(args.next().unwrap(), name)?;
+        let expr = match name {
+            "__builtin_va_end" => VoidExpr::discard(ap, span),
+            "__builtin_va_copy" => {
+                let src = self.check_va_list(args.next().unwrap(), name)?;
+                VoidExpr::va_copy(ap, src, span)
+            }
+            _ => {
+                if !self.variadic_body {
+                    return Err(span.into_error(anyhow!(
+                        "`va_start` used in a function with fixed parameters"
+                    )));
+                }
+                // the last named parameter is only a marker, never evaluated
+                if let Some(last) = args.next() {
+                    self.check_unevaluated_val(last)?;
+                }
+                VoidExpr::va_start(ap, span)
+            }
+        };
+        Ok(CheckedOptVal::Void(CheckedVoid {
+            expr,
+            const_void: ConstVoid::NotIce,
+        }))
     }
 
     // Type an unevaluated `sizeof` operand without retaining checked IR or
@@ -4576,6 +4689,15 @@ impl Sema {
             ExprKind::Ident { name } => Some(name.clone()),
             _ => None,
         };
+        // gcc's builtins are not ordinary identifiers: they cannot be
+        // declared away, so they resolve before any scope lookup
+        if let Some(name) = &name
+            && (name.starts_with("__builtin_va_") || name == "__builtin_c23_va_start")
+        {
+            return self
+                .check_va_builtin(name, args, &span)
+                .unwrap_or_else(|| Err(span.into_error(anyhow!("unknown builtin `{name}`"))));
+        }
         if let Some(name) = &name {
             match self.scopes.lookup(name) {
                 Some(ScopeEntry::Func { ty, .. }) if !ty.prototyped && !args.is_empty() => {
@@ -5467,7 +5589,9 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
         ExprKind::Call { callee, args } => {
             expr_mentions(callee, name) || args.iter().any(|a| expr_mentions(a, name))
         }
-        ExprKind::Cast { ty, expr } => type_mentions(ty, name) || expr_mentions(expr, name),
+        ExprKind::Cast { ty, expr } | ExprKind::VaArg { ap: expr, ty } => {
+            type_mentions(ty, name) || expr_mentions(expr, name)
+        }
         ExprKind::SizeofType { ty } | ExprKind::Alignof { ty } => type_mentions(ty, name),
         ExprKind::StmtExpr { stmts } => stmts.iter().any(|s| stmt_mentions(s, name)),
         ExprKind::Generic { ctrl, assocs, .. } => {
@@ -5714,7 +5838,8 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool) -> bool {
         (CType::Enum(a), CType::Enum(b)) => a == b,
         (CType::Float, CType::Float)
         | (CType::Double, CType::Double)
-        | (CType::LongDouble, CType::LongDouble) => true,
+        | (CType::LongDouble, CType::LongDouble)
+        | (CType::VaListTag, CType::VaListTag) => true,
         (a @ CType::Record(_), b @ CType::Record(_)) => a.compatible(b),
         // function types carry no qualifiers of their own; their returns and
         // (adjusted) parameters must be compatible (6.7.7.4p14)
@@ -6066,7 +6191,8 @@ fn supported_object(ty: &CType) -> bool {
         | CType::Float
         | CType::Double
         | CType::LongDouble
-        | CType::Record(_) => true,
+        | CType::Record(_)
+        | CType::VaListTag => true,
         _ => false,
     }
 }
@@ -6798,6 +6924,27 @@ mod tests {
 
         let err = analyze("int main(void) { L: L: return 0; }").unwrap_err();
         assert_eq!(err.to_string(), "redefinition of label `L`");
+    }
+
+    // gcc rejects these only past `-fsyntax-only`, so the differential
+    // diagnostic files cannot cross-check them.
+    #[test]
+    fn va_start_needs_a_variadic_function_and_two_arguments() {
+        let err = analyze("void f(int n) { __builtin_va_list ap; __builtin_va_start(ap, n); }")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "`va_start` used in a function with fixed parameters"
+        );
+
+        let err = analyze("void f(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap); }")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "`__builtin_va_start` takes 2 argument(s), but 1 given"
+        );
+
+        analyze("void f(...) { __builtin_va_list ap; __builtin_c23_va_start(ap); }").unwrap();
     }
 
     #[test]

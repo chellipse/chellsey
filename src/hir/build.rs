@@ -1098,6 +1098,22 @@ impl<'a> FnGen<'a> {
             }
             VoidExprKind::Cast(inner) => self.void_expr(items, inner),
             VoidExprKind::Call { callee, args } => self.call(items, None, callee, args, span),
+            VoidExprKind::VaStart(ap) => {
+                let ap = self.val(items, ap);
+                self.emit(items, InstKind::VaStart { ap }, span);
+            }
+            // `va_copy` duplicates the whole tag (7.16.1.2), whatever its
+            // fields mean to the ABI
+            VoidExprKind::VaCopy { dst, src } => {
+                let dst = self.val(items, dst);
+                let src = self.val(items, src);
+                let size = CType::VaListTag.layout().expect("tag is complete").size as usize;
+                self.emit(
+                    items,
+                    InstKind::Copy { dst, src, size, volatile: false },
+                    span,
+                );
+            }
             VoidExprKind::Comma { lhs, rhs } => {
                 self.void_expr(items, lhs);
                 self.void_expr(items, rhs);
@@ -1367,6 +1383,13 @@ impl<'a> FnGen<'a> {
                     span: span.clone(),
                 }));
                 Value::Temp(self.load(items, slot, ty, span))
+            }
+            ValExprKind::VaArg(ap) => {
+                let ap = self.val(items, ap);
+                let dst = self.new_temp();
+                let (ty, signed) = (ty.machine_ty(), ty.is_signed());
+                self.emit(items, InstKind::VaArg { dst, ap, ty, signed }, span);
+                Value::Temp(dst)
             }
         }
     }

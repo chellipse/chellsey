@@ -76,6 +76,9 @@ pub enum CType {
     // for layout and conversions. Like records, identity is the shared
     // `Enum` itself, so completing the type completes every mention.
     Enum(EnumRef),
+    // the SysV `__va_list_tag` record behind `__builtin_va_list` (its
+    // one-element array): an opaque 24-byte object reached only by address
+    VaListTag,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,6 +344,9 @@ const PLAIN_CHAR_SIGNED: bool = true;
 pub const PTRDIFF: IntTy = IntTy::Long;
 /// `size_t`, the result type of `sizeof` and `alignof` (7.21, 6.5.4.5p6).
 pub const SIZE_T: IntTy = IntTy::ULong;
+/// gcc's predeclared typedef name for `va_list` (7.16), an array of one
+/// `CType::VaListTag`; `<stdarg.h>` builds on it and the `__builtin_va_*`s.
+pub const VA_LIST: &str = "__builtin_va_list";
 /// The largest object size: `ptrdiff_t` must span any object (6.5.7p10).
 pub const MAX_OBJECT_SIZE: u64 = i64::MAX as u64;
 
@@ -503,6 +509,9 @@ impl CType {
             CType::Double | CType::Ptr(_) => scalar(8),
             // x87 extended: 10 value bytes padded to 16 (psABI §3.1.2)
             CType::LongDouble => scalar(16),
+            // psABI §3.5.7: `{ unsigned gp_offset, fp_offset; void
+            // *overflow_arg_area, *reg_save_area; }`
+            CType::VaListTag => Some(Layout { size: 24, align: 8 }),
             CType::Array(elem, Some(n)) => {
                 let elem = elem.layout()?;
                 Some(Layout { size: elem.size * n, align: elem.align })
@@ -780,6 +789,7 @@ impl fmt::Display for CType {
             CType::LongDouble => f.write_str("long double")?,
             CType::Record(r) => write!(f, "{r}")?,
             CType::Enum(e) => write!(f, "{e}")?,
+            CType::VaListTag => f.write_str("__va_list_tag")?,
             CType::Ptr(_) | CType::Array(..) | CType::Func(_) | CType::Qual(..) => {
                 unreachable!("peeled above")
             }
@@ -1237,6 +1247,8 @@ pub enum ExprKind {
     Generic { ctrl: GenericCtrl, ctrl_span: Span, assocs: Vec<GenericAssoc> },
     // GNU statement expression `({ stmts... })`
     StmtExpr { stmts: Vec<Stmt> },
+    // `__builtin_va_arg ( ap , type-name )`, behind `va_arg` (7.16.2.2)
+    VaArg { ap: Box<Expr>, ty: ParsedType },
 }
 
 #[derive(Debug)]
