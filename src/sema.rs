@@ -2395,6 +2395,7 @@ impl Sema {
                 }
                 Ok(())
             }
+            ExprKind::TypesCompatible { .. } => Ok(()),
             ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::Assign { lhs, rhs }
             | ExprKind::CompoundAssign { lhs, rhs, .. }
@@ -4392,19 +4393,36 @@ impl Sema {
                     ConstVal::NotIce,
                 )))
             }
-            ExprKind::Ident { name } => match self.scopes.lookup(&name) {
-                // An enumerator designates a constant, never storage: its
-                // value is a literal of its (settled) integer type.
-                Some(ScopeEntry::Enum { value, ty }) => {
-                    let (value, ty) = (*value, *ty);
-                    let v = ty.wrap().apply(value as i64);
-                    Ok(CheckedOptVal::Val(CheckedVal::int(
-                        ValExpr::int_lit(v, ty, span),
-                        ConstVal::Known(v),
-                    )))
+            ExprKind::Ident { name } => {
+                // A library builtin used as a value designates the plain
+                // function it lowers to (unless the name is declared)
+                if self.scopes.lookup(&name).is_none()
+                    && let Some((plain, qsig)) = Self::library_builtin(&name)
+                {
+                    let (id, visible) = self.builtin_func_id(plain, &qsig, &span);
+                    let place = CheckedPlace {
+                        place: Place::deref(ValExpr::func_addr(id, span.clone())),
+                        ty: PlaceTy::Func(visible.func_ty()),
+                        span: span.clone(),
+                        register: false,
+                        lvalue: false,
+                    };
+                    return rvalue_conversion(place);
                 }
-                _ => Ok(rvalue_conversion(self.check_ident(&name, span)?)?),
-            },
+                match self.scopes.lookup(&name) {
+                    // An enumerator designates a constant, never storage: its
+                    // value is a literal of its (settled) integer type.
+                    Some(ScopeEntry::Enum { value, ty }) => {
+                        let (value, ty) = (*value, *ty);
+                        let v = ty.wrap().apply(value as i64);
+                        Ok(CheckedOptVal::Val(CheckedVal::int(
+                            ValExpr::int_lit(v, ty, span),
+                            ConstVal::Known(v),
+                        )))
+                    }
+                    _ => Ok(rvalue_conversion(self.check_ident(&name, span)?)?),
+                }
+            }
             ExprKind::StrLit { value } => Ok(rvalue_conversion(self.string_literal(value, span))?),
             ExprKind::LongDoubleLit { value } => {
                 let val = ValExpr::long_double_lit(value, span);
@@ -4473,6 +4491,18 @@ impl Sema {
                 self.check_member(*inner, &name, arrow, span)?,
             )?),
             ExprKind::Offsetof { ty, path } => self.check_offsetof(ty, path, span),
+            ExprKind::TypesCompatible { lhs, rhs } => {
+                // gcc: 1 iff the types are compatible, ignoring top-level
+                // qualifiers on each
+                let lhs = self.resolve_type(lhs, &span)?;
+                let rhs = self.resolve_type(rhs, &span)?;
+                let compatible = lhs.without_top_quals().compatible(&rhs.without_top_quals());
+                let v = compatible as i64;
+                Ok(CheckedOptVal::Val(CheckedVal::int(
+                    ValExpr::int_lit(v, IntTy::Int, span),
+                    ConstVal::Known(v),
+                )))
+            }
             ExprKind::Assign { lhs, rhs } => {
                 let target =
                     self.check_place(*lhs, "left operand of `=` is not assignable", &span, false)?;
@@ -4674,6 +4704,449 @@ impl Sema {
             expr,
             const_void: ConstVoid::NotIce,
         }))
+    }
+
+    // A gcc library builtin that simply calls the plain library function
+    // (e.g. `__builtin_memcpy` -> `memcpy`), with the plain function's
+    // prototype: `None` for any other name.
+    fn library_builtin(name: &str) -> Option<(&'static str, QFuncTy)> {
+        use IntTy::*;
+        let q = |ret: Option<CType>, params: Vec<CType>, varargs: bool| QFuncTy {
+            ret,
+            params,
+            varargs,
+            prototyped: true,
+            kr: false,
+        };
+        let int = |t: IntTy| CType::Int(t);
+        let ptr = |t: CType| CType::Ptr(Box::new(t));
+        let cptr = |t: CType| ptr(CType::qualified(Quals::CONST, t));
+        let void = CType::Void;
+        let size = int(ULong);
+        let (plain, ty) = match name {
+            "__builtin_abort" => ("abort", q(None, vec![], false)),
+            "__builtin_exit" => ("exit", q(None, vec![int(Int)], false)),
+            "__builtin_memcpy" => (
+                "memcpy",
+                q(
+                    Some(ptr(void.clone())),
+                    vec![ptr(void.clone()), cptr(void.clone()), size.clone()],
+                    false,
+                ),
+            ),
+            "__builtin_memmove" => (
+                "memmove",
+                q(
+                    Some(ptr(void.clone())),
+                    vec![ptr(void.clone()), cptr(void.clone()), size.clone()],
+                    false,
+                ),
+            ),
+            "__builtin_memset" => (
+                "memset",
+                q(
+                    Some(ptr(void.clone())),
+                    vec![ptr(void.clone()), int(Int), size.clone()],
+                    false,
+                ),
+            ),
+            "__builtin_memcmp" => (
+                "memcmp",
+                q(
+                    Some(int(Int)),
+                    vec![cptr(void.clone()), cptr(void.clone()), size.clone()],
+                    false,
+                ),
+            ),
+            "__builtin_strlen" => (
+                "strlen",
+                q(Some(size.clone()), vec![cptr(int(Char))], false),
+            ),
+            "__builtin_strcmp" => (
+                "strcmp",
+                q(
+                    Some(int(Int)),
+                    vec![cptr(int(Char)), cptr(int(Char))],
+                    false,
+                ),
+            ),
+            "__builtin_strcpy" => (
+                "strcpy",
+                q(
+                    Some(ptr(int(Char))),
+                    vec![ptr(int(Char)), cptr(int(Char))],
+                    false,
+                ),
+            ),
+            "__builtin_strncpy" => (
+                "strncpy",
+                q(
+                    Some(ptr(int(Char))),
+                    vec![ptr(int(Char)), cptr(int(Char)), size.clone()],
+                    false,
+                ),
+            ),
+            "__builtin_strcat" => (
+                "strcat",
+                q(
+                    Some(ptr(int(Char))),
+                    vec![ptr(int(Char)), cptr(int(Char))],
+                    false,
+                ),
+            ),
+            "__builtin_strchr" => (
+                "strchr",
+                q(Some(ptr(int(Char))), vec![cptr(int(Char)), int(Int)], false),
+            ),
+            "__builtin_printf" => ("printf", q(Some(int(Int)), vec![cptr(int(Char))], true)),
+            "__builtin_puts" => ("puts", q(Some(int(Int)), vec![cptr(int(Char))], false)),
+            "__builtin_putchar" => ("putchar", q(Some(int(Int)), vec![int(Int)], false)),
+            "__builtin_sprintf" => (
+                "sprintf",
+                q(Some(int(Int)), vec![ptr(int(Char)), cptr(int(Char))], true),
+            ),
+            "__builtin_snprintf" => (
+                "snprintf",
+                q(
+                    Some(int(Int)),
+                    vec![ptr(int(Char)), size.clone(), cptr(int(Char))],
+                    true,
+                ),
+            ),
+            "__builtin_malloc" => (
+                "malloc",
+                q(Some(ptr(void.clone())), vec![size.clone()], false),
+            ),
+            "__builtin_calloc" => (
+                "calloc",
+                q(
+                    Some(ptr(void.clone())),
+                    vec![size.clone(), size.clone()],
+                    false,
+                ),
+            ),
+            "__builtin_free" => ("free", q(None, vec![ptr(void.clone())], false)),
+            "__builtin_abs" => ("abs", q(Some(int(Int)), vec![int(Int)], false)),
+            "__builtin_labs" => ("labs", q(Some(int(Long)), vec![int(Long)], false)),
+            "__builtin_llabs" => ("llabs", q(Some(int(LongLong)), vec![int(LongLong)], false)),
+            "__builtin_fabs" => ("fabs", q(Some(CType::Double), vec![CType::Double], false)),
+            "__builtin_fabsf" => ("fabsf", q(Some(CType::Float), vec![CType::Float], false)),
+            "__builtin_fabsl" => (
+                "fabsl",
+                q(Some(CType::LongDouble), vec![CType::LongDouble], false),
+            ),
+            "__builtin_sqrt" => ("sqrt", q(Some(CType::Double), vec![CType::Double], false)),
+            _ => return None,
+        };
+        Some((plain, ty))
+    }
+
+    fn is_builtin_name(name: &str) -> bool {
+        Self::library_builtin(name).is_some()
+            || Self::int_builtin_spec(name).is_some()
+            || matches!(
+                name,
+                "__builtin_expect"
+                    | "__builtin_expect_with_probability"
+                    | "__builtin_unreachable"
+                    | "__builtin_trap"
+                    | "__builtin_constant_p"
+                    | "__builtin_alloca"
+                    | "__builtin_inf"
+                    | "__builtin_inff"
+                    | "__builtin_infl"
+                    | "__builtin_huge_val"
+                    | "__builtin_huge_valf"
+                    | "__builtin_huge_vall"
+                    | "__builtin_nan"
+                    | "__builtin_nanf"
+                    | "__builtin_nanl"
+            )
+    }
+
+    // The entity a `__builtin_` call lowers to: the plain function (or the
+    // libgcc helper behind a bit builtin), created on first use with the
+    // builtin's prototype so a later user declaration composites with it.
+    fn builtin_func_id(&mut self, plain: &str, sig: &QFuncTy, span: &Span) -> (FuncId, QFuncTy) {
+        if let Some(&id) = self.extern_funcs.get(plain) {
+            let ty = self
+                .qual_funcs
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| sig.clone());
+            return (id, ty);
+        }
+        let (_, id) = self.info.insert_func(
+            plain.to_owned(),
+            erase_func_ty(sig),
+            Linkage::External,
+            false,
+            false,
+            true,
+            span.clone(),
+        );
+        self.extern_funcs.insert(plain.to_owned(), id);
+        self.qual_funcs.insert(id, sig.clone());
+        (id, sig.clone())
+    }
+
+    // `__builtin_bswap16/32/64` and `__builtin_clz/ctz/popcount/parity`
+    // (+ `l`/`ll`): (parameter type, libgcc helper, helper parameter type,
+    // helper return type, constant-fold kind). `None` for any other name.
+    fn int_builtin_spec(name: &str) -> Option<(IntTy, &'static str, IntTy, IntTy, &'static str)> {
+        use IntTy::*;
+        Some(match name {
+            "__builtin_bswap16" => (UShort, "__bswapsi2", UInt, UInt, "bswap16"),
+            "__builtin_bswap32" => (UInt, "__bswapsi2", UInt, UInt, "bswap32"),
+            "__builtin_bswap64" => (ULongLong, "__bswapdi2", ULongLong, ULongLong, "bswap64"),
+            "__builtin_clz" => (UInt, "__clzdi2", ULongLong, Int, "clz32"),
+            "__builtin_clzl" => (ULong, "__clzdi2", ULongLong, Int, "clz64"),
+            "__builtin_clzll" => (ULongLong, "__clzdi2", ULongLong, Int, "clz64"),
+            "__builtin_ctz" => (UInt, "__ctzdi2", ULongLong, Int, "ctz32"),
+            "__builtin_ctzl" => (ULong, "__ctzdi2", ULongLong, Int, "ctz64"),
+            "__builtin_ctzll" => (ULongLong, "__ctzdi2", ULongLong, Int, "ctz64"),
+            "__builtin_popcount" => (UInt, "__popcountdi2", ULongLong, Int, "popcount32"),
+            "__builtin_popcountl" => (ULong, "__popcountdi2", ULongLong, Int, "popcount64"),
+            "__builtin_popcountll" => (ULongLong, "__popcountdi2", ULongLong, Int, "popcount64"),
+            "__builtin_parity" => (UInt, "__paritydi2", ULongLong, Int, "parity32"),
+            "__builtin_parityl" => (ULong, "__paritydi2", ULongLong, Int, "parity64"),
+            "__builtin_parityll" => (ULongLong, "__paritydi2", ULongLong, Int, "parity64"),
+            _ => return None,
+        })
+    }
+
+    fn check_int_builtin(
+        &mut self,
+        name: &str,
+        args: Vec<Expr>,
+        span: &Span,
+    ) -> Result<CheckedOptVal> {
+        let (param_ty, lib, lib_param, lib_ret, kind) =
+            Self::int_builtin_spec(name).expect("is_builtin_name gates dispatch");
+        if args.len() != 1 {
+            return Err(span.clone().into_error(anyhow!(
+                "`{name}` takes 1 argument(s), but {} given",
+                args.len()
+            )));
+        }
+        let raw = self.check_val(args.into_iter().next().unwrap())?;
+        let const_v = match &raw.const_val {
+            ConstVal::Known(v) => Some(*v),
+            _ => None,
+        };
+        let folded = const_v.and_then(|v| {
+            let width = param_ty.bits();
+            let mask = if width >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            let x = (v as u64) & mask;
+            Some(match kind {
+                "bswap16" => (((x & 0xff) << 8) | ((x >> 8) & 0xff)) as i64,
+                "bswap32" => (x as u32).swap_bytes() as i64,
+                "bswap64" => x.swap_bytes() as i64,
+                "clz32" | "clz64" => {
+                    if x == 0 {
+                        return None;
+                    }
+                    (width as i64) - (64 - x.leading_zeros() as i64)
+                }
+                "ctz32" | "ctz64" => {
+                    if x == 0 {
+                        return None;
+                    }
+                    x.trailing_zeros() as i64
+                }
+                "popcount32" | "popcount64" => x.count_ones() as i64,
+                "parity32" | "parity64" => (x.count_ones() % 2) as i64,
+                _ => return None,
+            })
+        });
+        let ret_ty = match kind {
+            "bswap16" => IntTy::UShort,
+            "bswap32" => IntTy::UInt,
+            "bswap64" => IntTy::ULongLong,
+            _ => IntTy::Int,
+        };
+        if let Some(v) = folded {
+            return Ok(CheckedOptVal::Val(CheckedVal::int(
+                ValExpr::int_lit(v, ret_ty, span.clone()),
+                ConstVal::Known(v),
+            )));
+        }
+        let converted = convert_assign(&CType::Int(lib_param), raw)?;
+        let qsig = QFuncTy {
+            ret: Some(CType::Int(lib_ret)),
+            params: vec![CType::Int(lib_param)],
+            varargs: false,
+            prototyped: true,
+            kr: false,
+        };
+        let (id, _) = self.builtin_func_id(lib, &qsig, span);
+        let call = ValExpr::call(
+            Callee::Direct(id, erase_func_ty(&qsig)),
+            vec![CallArg::Val(converted.val)],
+            ScalarTy::Int(lib_ret),
+            span.clone(),
+        );
+        // the 32-bit helpers run at 64 bits: only `clz` needs the width back
+        let adjusted = if kind == "clz32" {
+            ValExpr::int_bin(
+                IBinOp::Sub,
+                call,
+                ValExpr::int_lit(32, IntTy::Int, span.clone()),
+                span.clone(),
+            )
+        } else {
+            call
+        };
+        let result = if ret_ty == lib_ret {
+            adjusted
+        } else {
+            ValExpr::convert(adjusted, ScalarTy::Int(ret_ty), span.clone())
+        };
+        Ok(CheckedOptVal::Val(CheckedVal::int(
+            result,
+            ConstVal::NotIce,
+        )))
+    }
+
+    // gcc's pure and constant builtins, and the library builtins of
+    // `library_builtin` (dispatched by `check_call`); `is_builtin_name`
+    // gates entry so unknown `__builtin_` names stay undeclared calls.
+    fn check_builtin_call(
+        &mut self,
+        name: &str,
+        args: Vec<Expr>,
+        span: &Span,
+    ) -> Result<CheckedOptVal> {
+        let arity = |want: usize, args: &[Expr]| -> Result<()> {
+            if args.len() != want {
+                return Err(span.clone().into_error(anyhow!(
+                    "`{name}` takes {want} argument(s), but {} given",
+                    args.len()
+                )));
+            }
+            Ok(())
+        };
+        match name {
+            "__builtin_expect" => {
+                arity(2, &args)?;
+                let mut args = args.into_iter();
+                let value = self.check_val(args.next().unwrap())?;
+                let _ = self.check_val(args.next().unwrap())?;
+                Ok(CheckedOptVal::Val(value))
+            }
+            "__builtin_expect_with_probability" => {
+                arity(3, &args)?;
+                let mut args = args.into_iter();
+                let value = self.check_val(args.next().unwrap())?;
+                let _ = self.check_val(args.next().unwrap())?;
+                let _ = self.check_val(args.next().unwrap())?;
+                Ok(CheckedOptVal::Val(value))
+            }
+            "__builtin_unreachable" | "__builtin_trap" => {
+                arity(0, &args)?;
+                Ok(CheckedOptVal::Void(CheckedVoid {
+                    expr: VoidExpr::trap(span.clone()),
+                    const_void: ConstVoid::NotIce,
+                }))
+            }
+            "__builtin_constant_p" => {
+                arity(1, &args)?;
+                let arg = args.into_iter().next().unwrap();
+                // the operand is unevaluated: checking it must not emit it
+                let float_const = matches!(
+                    arg.kind,
+                    ExprKind::FloatLit { .. } | ExprKind::LongDoubleLit { .. }
+                );
+                let previous = std::mem::replace(&mut self.unevaluated, true);
+                let checked = self.check_val(arg);
+                self.unevaluated = previous;
+                let checked = checked?;
+                let v = (float_const || !matches!(checked.const_val, ConstVal::NotIce)) as i64;
+                Ok(CheckedOptVal::Val(CheckedVal::int(
+                    ValExpr::int_lit(v, IntTy::Int, span.clone()),
+                    ConstVal::Known(v),
+                )))
+            }
+            "__builtin_alloca" => Err(span
+                .clone()
+                .into_error(anyhow!("`__builtin_alloca` is not yet supported (TBD)"))),
+            "__builtin_inf" | "__builtin_huge_val" | "__builtin_nan" => {
+                if name == "__builtin_nan" {
+                    arity(1, &args)?;
+                    let arg = args.into_iter().next().unwrap();
+                    self.check_unevaluated_val(arg)?;
+                } else {
+                    arity(0, &args)?;
+                }
+                let value = if name == "__builtin_nan" {
+                    f64::NAN
+                } else {
+                    f64::INFINITY
+                };
+                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                    ValExpr::float_lit(value, ScalarTy::Double, span.clone()),
+                    CType::Double,
+                    ConstVal::NotIce,
+                )))
+            }
+            "__builtin_inff" | "__builtin_huge_valf" | "__builtin_nanf" => {
+                if name == "__builtin_nanf" {
+                    arity(1, &args)?;
+                    let arg = args.into_iter().next().unwrap();
+                    self.check_unevaluated_val(arg)?;
+                } else {
+                    arity(0, &args)?;
+                }
+                let value = if name == "__builtin_nanf" {
+                    f64::NAN
+                } else {
+                    f64::INFINITY
+                };
+                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                    ValExpr::float_lit(value, ScalarTy::Float, span.clone()),
+                    CType::Float,
+                    ConstVal::NotIce,
+                )))
+            }
+            "__builtin_infl" | "__builtin_huge_vall" | "__builtin_nanl" => {
+                if name == "__builtin_nanl" {
+                    arity(1, &args)?;
+                    let arg = args.into_iter().next().unwrap();
+                    self.check_unevaluated_val(arg)?;
+                } else {
+                    arity(0, &args)?;
+                }
+                let value = if name == "__builtin_nanl" {
+                    f64::NAN
+                } else {
+                    f64::INFINITY
+                };
+                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                    ValExpr::long_double_lit(F80::from_f64(value), span.clone()),
+                    CType::LongDouble,
+                    ConstVal::NotIce,
+                )))
+            }
+            _ if Self::int_builtin_spec(name).is_some() => self.check_int_builtin(name, args, span),
+            _ => {
+                let (plain, qsig) =
+                    Self::library_builtin(name).expect("is_builtin_name gates dispatch");
+                let (id, visible) = self.builtin_func_id(plain, &qsig, span);
+                let mut sig = visible.func_ty();
+                // as in `check_call` for a declared function
+                sig.varargs = sig.varargs || !visible.prototyped;
+                if visible.kr && visible.prototyped {
+                    sig.params = sig.params.iter().map(promoted_param_ty).collect();
+                }
+                let what = format!("`{name}`");
+                let call_ty = erase_func_ty(&visible);
+                self.finish_call(Callee::Direct(id, call_ty), &sig, &what, args, span.clone())
+            }
+        }
     }
 
     // Type an unevaluated `sizeof` operand without retaining checked IR or
@@ -4963,6 +5436,14 @@ impl Sema {
             return self
                 .check_va_builtin(name, args, &span)
                 .unwrap_or_else(|| Err(span.into_error(anyhow!("unknown builtin `{name}`"))));
+        }
+        // gcc's other builtins likewise resolve before any scope lookup:
+        // the library ones call the plain function of the same name
+        if let Some(name) = &name
+            && name.starts_with("__builtin_")
+            && Self::is_builtin_name(name)
+        {
+            return self.check_builtin_call(name, args, &span);
         }
         if let Some(name) = &name {
             match self.scopes.lookup(name) {
@@ -5869,6 +6350,9 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
         }
         ExprKind::Cast { ty, expr } | ExprKind::VaArg { ap: expr, ty } => {
             type_mentions(ty, name) || expr_mentions(expr, name)
+        }
+        ExprKind::TypesCompatible { lhs, rhs } => {
+            type_mentions(lhs, name) || type_mentions(rhs, name)
         }
         ExprKind::SizeofType { ty } | ExprKind::Alignof { ty } => type_mentions(ty, name),
         ExprKind::StmtExpr { stmts } => stmts.iter().any(|s| stmt_mentions(s, name)),
@@ -7308,6 +7792,42 @@ mod tests {
         );
 
         analyze("void f(...) { __builtin_va_list ap; __builtin_c23_va_start(ap); }").unwrap();
+    }
+
+    #[test]
+    fn library_builtins_lower_to_the_plain_function() {
+        // `fabs`/`sqrt` check here (they call libm at link time, as the
+        // plain functions do), `alloca` is a clean TBD, and unknown
+        // `__builtin_` names stay undeclared calls.
+        let program = analyze(
+            "double f(double x) { return __builtin_fabs(x) + __builtin_sqrt(x); }\n\
+             void g(void) { __builtin_abort(); }",
+        )
+        .unwrap();
+        let names: Vec<&str> = program
+            .info()
+            .funcs()
+            .iter()
+            .map(|(id, f)| {
+                let _ = id;
+                f.name()
+            })
+            .collect();
+        assert!(names.contains(&"fabs"), "{names:?}");
+        assert!(names.contains(&"sqrt"), "{names:?}");
+        assert!(names.contains(&"abort"), "{names:?}");
+
+        let err = analyze("void *f(void) { return __builtin_alloca(8); }").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "`__builtin_alloca` is not yet supported (TBD)"
+        );
+
+        let err = analyze("int f(void) { return __builtin_wibble(1); }").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "call to undeclared function `__builtin_wibble`"
+        );
     }
 
     #[test]

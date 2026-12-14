@@ -1729,6 +1729,11 @@ impl VoidExpr {
         Self { kind: VoidExprKind::VaStart(ap), span }
     }
 
+    // `__builtin_unreachable` / `__builtin_trap`: never returns (ud2)
+    pub(crate) fn trap(span: Span) -> Self {
+        Self { kind: VoidExprKind::Trap, span }
+    }
+
     pub(crate) fn va_copy(dst: ValExpr, src: ValExpr, span: Span) -> Self {
         assert!(
             dst.ty() == ScalarTy::Ptr && src.ty() == ScalarTy::Ptr,
@@ -1769,6 +1774,7 @@ pub enum VoidExprKind {
     // `__builtin_va_start` / `__builtin_va_copy` on `va_list` tag pointers
     // (7.16.1.4, 7.16.1.2); `va_end` is a `Discard` of its operand
     VaStart(ValExpr),
+    Trap,
     VaCopy { dst: ValExpr, src: ValExpr },
     Comma { lhs: Box<VoidExpr>, rhs: Box<VoidExpr> },
     Cond { cond: ValExpr, then: Box<VoidExpr>, els: Box<VoidExpr> },

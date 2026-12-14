@@ -1261,6 +1261,8 @@ pub enum ExprKind {
     StmtExpr { stmts: Vec<Stmt> },
     // `__builtin_va_arg ( ap , type-name )`, behind `va_arg` (7.16.2.2)
     VaArg { ap: Box<Expr>, ty: ParsedType },
+    // `__builtin_types_compatible_p ( type-name , type-name )` (GCC)
+    TypesCompatible { lhs: ParsedType, rhs: ParsedType },
 }
 
 #[derive(Debug)]

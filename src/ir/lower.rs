@@ -423,6 +423,7 @@ impl Elab {
                 InstKind::Copy { dst: value(dst), src: value(src), size: *size }
             }
             hir::InstKind::VaStart { ap } => InstKind::VaStart { ap: value(ap) },
+            hir::InstKind::Trap => InstKind::Trap,
             hir::InstKind::VaArg { dst, ap, param } => {
                 InstKind::VaArg { dst: RegId(dst.0), ap: value(ap), param: *param }
             }

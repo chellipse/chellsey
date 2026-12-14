@@ -500,6 +500,8 @@ pub enum MInst {
     CvtFToF { to: FloatWidth, dst: Xmm, src: Xmm },
     // `rep movsb`: copy `rcx` bytes from `[rsi]` to `[rdi]`
     RepMovsb,
+    // `ud2`: the `__builtin_unreachable` trap
+    Ud2,
     // `lea dst, addr` for any memory operand
     Lea { dst: Reg, addr: Mem },
     // `call target`: through a function pointer held in a register
@@ -751,6 +753,10 @@ impl InstSink for Encoder {
             MInst::RepMovsb => {
                 self.b(0xF3);
                 self.b(0xA4);
+            }
+            MInst::Ud2 => {
+                self.b(0x0F);
+                self.b(0x0B);
             }
             MInst::Ret => self.b(0xC3),
             MInst::MovImm { dst, imm } => {
@@ -1076,6 +1082,7 @@ impl InstSink for AsmRenderer {
             }
             MInst::Leave => self.out.push_str("leave"),
             MInst::RepMovsb => self.out.push_str("rep movsb"),
+            MInst::Ud2 => self.out.push_str("ud2"),
             MInst::Ret => self.out.push_str("ret"),
             MInst::MovImm { dst, imm } => {
                 let _ = write!(self.out, "mov {}, {imm}", dst.name64());

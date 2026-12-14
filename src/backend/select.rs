@@ -1394,6 +1394,10 @@ impl<'a> FuncSel<'a> {
                 Ok(())
             }
             InstKind::VaStart { ap } => self.va_start(ap, &inst.span, code),
+            InstKind::Trap => {
+                code.push(MInst::Ud2);
+                Ok(())
+            }
             InstKind::VaArg { dst, ap, param } => self.va_arg(*dst, ap, *param, &inst.span, code),
             InstKind::Call { dst, callee, args, varargs } => {
                 let sig = callee

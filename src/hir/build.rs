@@ -1117,6 +1117,7 @@ impl<'a> FnGen<'a> {
                 self.agg(items, agg);
             }
             VoidExprKind::Cast(inner) => self.void_expr(items, inner),
+            VoidExprKind::Trap => self.emit(items, InstKind::Trap, span),
             VoidExprKind::Call { callee, args } => self.call(items, None, callee, args, span),
             VoidExprKind::VaStart(ap) => {
                 let ap = self.val(items, ap);

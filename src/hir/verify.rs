@@ -332,6 +332,7 @@ impl Checker<'_> {
                 self.define(*dst, ValShape::of_type(*ty)?)
             }
             InstKind::LoadPtr { dst, ty, .. } => self.define(*dst, ValShape::of_type(*ty)?),
+            InstKind::Trap => Ok(()),
             InstKind::VaStart { ap } => {
                 if !self.decl.sig.variadic {
                     return Err(format!("va_start in non-variadic @{}", self.decl.name));
@@ -528,6 +529,7 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         InstKind::LoadLocal { .. }
         | InstKind::AddrLocal { .. }
         | InstKind::FuncAddr { .. }
+        | InstKind::Trap
         | InstKind::AddrGlobal { .. } => vec![],
         InstKind::Call { callee, args, .. } => match callee {
             Callee::Direct(..) => args.iter().collect(),
@@ -556,6 +558,7 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::Copy { .. }
         | InstKind::VaStart { .. }
         | InstKind::VaArg { .. }
+        | InstKind::Trap
         | InstKind::Call { .. } => None,
     }
 }

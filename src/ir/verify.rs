@@ -333,6 +333,7 @@ fn verify_inst_contract(
             }
             Ok(None)
         }
+        InstKind::Trap => Ok(None),
         InstKind::VaStart { .. } => {
             if !decls[func.id].sig.variadic {
                 return Err(format!("va_start in non-variadic @{}", decls[func.id].name));
@@ -419,6 +420,7 @@ fn verify_inst_operands(
             check_int_ptr_value(dst, def_shape, "copy destination")?;
             check_int_ptr_value(src, def_shape, "copy source")
         }
+        InstKind::Trap => Ok(()),
         InstKind::VaStart { ap } | InstKind::VaArg { ap, .. } => {
             check_int_ptr_value(ap, def_shape, "va_list operand")
         }
@@ -751,6 +753,7 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         InstKind::Load { .. }
         | InstKind::SlotAddr { .. }
         | InstKind::FuncAddr { .. }
+        | InstKind::Trap
         | InstKind::GlobalAddr { .. } => vec![],
         InstKind::Call { callee, args, .. } => match callee {
             Callee::Direct(..) => args.iter().collect(),
@@ -778,6 +781,7 @@ fn inst_slot(kind: &InstKind) -> Option<SlotId> {
         | InstKind::Copy { .. }
         | InstKind::VaStart { .. }
         | InstKind::VaArg { .. }
+        | InstKind::Trap
         | InstKind::Call { .. } => None,
     }
 }

@@ -90,6 +90,7 @@ impl Inst {
             InstKind::StoreLocal { .. }
             | InstKind::StorePtr { .. }
             | InstKind::Copy { .. }
+            | InstKind::Trap
             | InstKind::VaStart { .. } => None,
         }
     }
@@ -114,7 +115,7 @@ impl InstKind {
             }
             // reads `src` as well, but the write is what orders it
             InstKind::Copy { .. } => Effect::Write,
-            InstKind::Call { .. } | InstKind::VaArg { .. } => Effect::Opaque,
+            InstKind::Call { .. } | InstKind::VaArg { .. } | InstKind::Trap => Effect::Opaque,
         }
     }
 }
@@ -251,6 +252,8 @@ pub enum InstKind {
     VaStart {
         ap: Value,
     },
+    // `trap` — `__builtin_unreachable`/`__builtin_trap` (ud2)
+    Trap,
     // `%dst = va_arg <param> [ap]` — fetch the next variadic argument, of
     // the ABI type `param` (never narrower than `int`), through the tag at
     // `ap` and advance it. A scalar's value is canonical as after `LoadPtr`;
@@ -578,6 +581,7 @@ fn fmt_inst(
             None => write!(f, "{dst} = addr {global}"),
         },
         InstKind::VaStart { ap } => write!(f, "va_start [{ap}]"),
+        InstKind::Trap => write!(f, "trap"),
         InstKind::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
         InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
             let v = if *volatile { "volatile " } else { "" };

@@ -2299,6 +2299,18 @@ impl Parser {
                 let kind = ExprKind::VaArg { ap: Box::new(ap), ty };
                 Ok(Expr { kind, span: self.spanned(lo) })
             }
+            // gcc's `__builtin_types_compatible_p` takes two type names,
+            // so it is syntax rather than a call
+            TokenKind::Ident { value } if value == "__builtin_types_compatible_p" => {
+                self.consume(1);
+                self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+                let lhs = self.parse_type_name()?;
+                self.consume_expect(TokenKind::Punct(Punct::Comma))?;
+                let rhs = self.parse_type_name()?;
+                self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                let kind = ExprKind::TypesCompatible { lhs, rhs };
+                Ok(Expr { kind, span: self.spanned(lo) })
+            }
             TokenKind::Ident { value } => {
                 self.consume(1);
                 Ok(Expr { kind: ExprKind::Ident { name: value }, span: self.spanned(lo) })

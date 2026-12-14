@@ -61,6 +61,7 @@ impl Inst {
             InstKind::Store { .. }
             | InstKind::StorePtr { .. }
             | InstKind::Copy { .. }
+            | InstKind::Trap
             | InstKind::VaStart { .. } => None,
         }
     }
@@ -187,6 +188,8 @@ pub enum InstKind {
     VaStart {
         ap: Value,
     },
+    // `trap` — `__builtin_unreachable`/`__builtin_trap` (ud2)
+    Trap,
     VaArg {
         dst: RegId,
         ap: Value,
@@ -403,6 +406,7 @@ fn fmt_inst(
         InstKind::StorePtr { addr, val, ty } => write!(f, "store {ty} {val}, [{addr}]"),
         InstKind::Copy { dst, src, size } => write!(f, "copy {size}, [{dst}], [{src}]"),
         InstKind::VaStart { ap } => write!(f, "va_start [{ap}]"),
+        InstKind::Trap => write!(f, "trap"),
         InstKind::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
         InstKind::Call { dst, callee, args, varargs } => {
             if let Some(dst) = dst {
