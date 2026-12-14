@@ -1,0 +1,165 @@
+//! The gcc-style driver: compile-and-link, `-c`, the harnesses' `-o x.o`
+//! object mode, `-D`/`-U` order, and the include search options.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "{}-driver-{name}-{}-{nonce}",
+            env!("CARGO_PKG_NAME"),
+            std::process::id()
+        )));
+        fs::create_dir(&scratch.0).unwrap();
+        scratch
+    }
+
+    fn write(&self, name: &str, text: &str) -> &Self {
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+        self
+    }
+}
+
+// Run the compiler in `dir`, asserting success.
+fn chellsey(dir: &Path, args: &[&str]) -> Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("execute compiler");
+    assert!(
+        output.status.success(),
+        "chellsey {args:?}: {}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn exit_code(program: &Path) -> i32 {
+    let status = Command::new(program)
+        .status()
+        .expect("run the linked program");
+    status.code().expect("exited normally")
+}
+
+fn is_relocatable_object(path: &Path) -> bool {
+    let bytes = fs::read(path).unwrap();
+    // ELF magic, then e_type (offset 16) ET_REL
+    bytes.starts_with(b"\x7fELF") && bytes[16] == 1
+}
+
+#[test]
+fn compiles_and_links_like_gcc() {
+    let s = Scratch::new("link");
+    s.write(
+        "main.c",
+        "int helper(int);\nint main(void) { return helper(MAGIC); }\n",
+    )
+    .write("helper.c", "int helper(int x) { return x + 1; }\n");
+
+    // no `-c`: link every input into `a.out`, or the `-o` path
+    chellsey(&s.0, &["main.c", "helper.c", "-DMAGIC=41"]);
+    assert_eq!(exit_code(&s.0.join("a.out")), 42);
+    chellsey(&s.0, &["-DMAGIC=1", "main.c", "helper.c", "-o", "prog"]);
+    assert_eq!(exit_code(&s.0.join("prog")), 2);
+
+    // `-c` writes `<stem>.o` in the cwd; objects pass on to the linker
+    fs::create_dir(s.0.join("out")).unwrap();
+    chellsey(&s.0.join("out"), &["-c", "../helper.c"]);
+    assert!(is_relocatable_object(&s.0.join("out/helper.o")));
+    chellsey(
+        &s.0,
+        &["main.c", "out/helper.o", "-DMAGIC=5", "-o", "prog2"],
+    );
+    assert_eq!(exit_code(&s.0.join("prog2")), 6);
+
+    // the test harnesses' form: one input and an `-o` object path compile only
+    chellsey(&s.0, &["main.c", "-DMAGIC=0", "-o", "legacy.o"]);
+    assert!(is_relocatable_object(&s.0.join("legacy.o")));
+}
+
+#[test]
+fn define_and_undef_apply_in_order() {
+    let s = Scratch::new("defines");
+    s.write(
+        "m.c",
+        "#ifdef U\n#error U is undefined last\n#endif\nint main(void) { return A + B + F(C); }\n",
+    );
+    chellsey(
+        &s.0,
+        &[
+            "-DA",
+            "-D",
+            "B=2",
+            "-UB",
+            "-DB=30",
+            "-DF(x)=(x*2)",
+            "-DC=5",
+            "-DU",
+            "-U",
+            "U",
+            "m.c",
+        ],
+    );
+    assert_eq!(exit_code(&s.0.join("a.out")), 1 + 30 + 10);
+}
+
+#[test]
+fn include_search_order_matches_gcc() {
+    let s = Scratch::new("search");
+    for (dir, value) in [("q", 1), ("i", 2), ("s", 3), ("a", 4)] {
+        s.write(&format!("{dir}/w.h"), &format!("#define WHO {value}\n"));
+    }
+    s.write("i/n.h", "#include_next <n.h>\n#define N1 10\n")
+        .write("s/n.h", "#define N2 20\n")
+        .write(
+            "m.c",
+            "#include \"w.h\"\nint q = WHO;\n#undef WHO\n#include <w.h>\nint b = WHO;\n\
+             #include <n.h>\nint n = N1 + N2;\n",
+        );
+    let preprocess = |args: &[&str]| {
+        let mut all = vec!["-E", "-P", "m.c"];
+        all.extend_from_slice(args);
+        let out = chellsey(&s.0, &all);
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let all_dirs = ["-iquote", "q", "-Ii", "-isystem", "s", "-idirafter", "a"];
+    assert_eq!(
+        preprocess(&all_dirs),
+        "int q = 1; int b = 2; int n = 10 + 20;"
+    );
+    let joined = ["-isystems", "-idirafter", "a", "-I", "i", "-iquoteq"];
+    assert_eq!(
+        preprocess(&joined),
+        "int q = 1; int b = 2; int n = 10 + 20;"
+    );
+    // `-iquote` directories serve only quoted names
+    let quote_only = ["-iquote", "a", "-I", "i", "-I", "s"];
+    assert_eq!(
+        preprocess(&quote_only),
+        "int q = 4; int b = 2; int n = 10 + 20;"
+    );
+}

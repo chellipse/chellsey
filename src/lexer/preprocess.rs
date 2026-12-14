@@ -227,7 +227,7 @@ impl<'t> Directive<'t> {
             "endif" => Self::Conditional { kind: Conditional::Endif, name, rest },
             "define" => Self::Define { name, rest },
             "undef" => Self::Undef { name, rest },
-            "include" => Self::Include { name, rest, eol_phys },
+            "include" | "include_next" => Self::Include { name, rest, eol_phys },
             "embed" => Self::Embed { name, rest },
             "line" => Self::Line { name, rest, eol_phys },
             "error" => Self::Error { name, rest },
@@ -407,6 +407,52 @@ pub struct Preprocessor<'a> {
     // `-E` only: what the printer needs besides the tokens, keyed by the
     // output index it precedes. `None` on the compile path.
     events: Option<Vec<(usize, PrintEvent<'a>)>>,
+    // gcc's include search chain: the `-iquote` directories, then from
+    // `angle_start` on those `<...>` names search (`-I`, `-isystem`, the
+    // standard directory, `-idirafter`).
+    search: Vec<PathBuf>,
+    angle_start: usize,
+    // The chain index each file was found at, where `#include_next` resumes.
+    found_in: HashMap<SourceId, usize>,
+    command_line: Vec<MacroOption>,
+}
+
+/// Preprocessor settings from the command line, as gcc's: include search
+/// directories by option, and `-D`/`-U` in command-line order.
+#[derive(Debug, Clone, Default)]
+pub struct PPOptions {
+    pub iquote: Vec<PathBuf>,
+    pub include: Vec<PathBuf>,
+    pub isystem: Vec<PathBuf>,
+    pub idirafter: Vec<PathBuf>,
+    pub macros: Vec<MacroOption>,
+}
+
+#[derive(Debug, Clone)]
+pub enum MacroOption {
+    Define(String),
+    Undef(String),
+}
+
+impl MacroOption {
+    // The directive line gcc runs for the option: `-DNAME` defines NAME as
+    // 1, `-DNAME=VALUE` (or `-D'F(x)=x'`) as VALUE, up to any new-line.
+    fn directive(&self) -> String {
+        let first_line = |s: &str| s.lines().next().unwrap_or_default().to_owned();
+        match self {
+            Self::Define(def) => match def.split_once('=') {
+                Some((name, value)) => format!("#define {name} {}\n", first_line(value)),
+                None => format!("#define {} 1\n", first_line(def)),
+            },
+            Self::Undef(name) => format!("#undef {}\n", first_line(name)),
+        }
+    }
+}
+
+// A header name operand, without its delimiters.
+struct HeaderName {
+    name: String,
+    quoted: bool,
 }
 
 impl<'a> Preprocessor<'a> {
@@ -448,7 +494,25 @@ impl<'a> Preprocessor<'a> {
             loaded: HashMap::new(),
             once_files: HashSet::new(),
             events: None,
+            // The standard directory for `<...>` names is the cwd.
+            search: vec![PathBuf::from(".")],
+            angle_start: 0,
+            found_in: HashMap::new(),
+            command_line: Vec::new(),
         }
+    }
+
+    pub fn with_options(mut self, options: &PPOptions) -> Self {
+        let standard = std::mem::take(&mut self.search);
+        self.search = (options.iquote.iter().cloned())
+            .chain(options.include.iter().cloned())
+            .chain(options.isystem.iter().cloned())
+            .chain(standard)
+            .chain(options.idirafter.iter().cloned())
+            .collect();
+        self.angle_start = options.iquote.len();
+        self.command_line = options.macros.clone();
+        self
     }
 
     /// Preprocess `path` and everything it includes into one pp-token stream.
@@ -484,6 +548,16 @@ impl<'a> Preprocessor<'a> {
                 .sm
                 .add_source("#define __STRICT_ANSI__ 1\n", PathBuf::from("<built-in>"));
             self.run_file(builtin, 0, &mut Vec::new())?;
+        }
+        // then `-D`/`-U`, in order, as the lines of one more source
+        if !self.command_line.is_empty() {
+            let text: String = self
+                .command_line
+                .iter()
+                .map(MacroOption::directive)
+                .collect();
+            let options = self.sm.add_source(&text, PathBuf::from("<command-line>"));
+            self.run_file(options, 0, &mut Vec::new())?;
         }
         let path = fs::canonicalize(path)?;
         self.load_file(&path)
@@ -812,16 +886,70 @@ impl<'a> Preprocessor<'a> {
         Ok(())
     }
 
-    // N3220 6.10.3, 6.10.4.1, 6.10.2: parse a leading header name (`"..."`,
-    // `<...>`, or expanded `< ... >`) from an already macro-expanded slice and
-    // resolve its path relative to `current_src`. Shared by `#include`,
-    // `#embed`, `__has_include`, and `__has_embed`.
+    // `#embed` and `__has_embed` resources: N3220 6.10.4.1 quoted names are
+    // first sought in the includer's directory; the implementation's search
+    // directory (for `<...>` too) is the cwd.
     fn resolve_header_operand<'t>(
         &self,
         current_src: SourceId,
         fallback_anchor: &PPToken,
         operand: &'t [PPToken],
     ) -> Result<(PathBuf, &'t [PPToken])> {
+        let (header, rest) = Self::header_operand(fallback_anchor, operand)?;
+        let local = self.local_path(current_src, &header.name);
+        let path = if header.quoted && open_readable_file(&local).is_ok() {
+            local
+        } else {
+            PathBuf::from(header.name)
+        };
+        Ok((path, rest))
+    }
+
+    fn local_path(&self, current_src: SourceId, name: &str) -> PathBuf {
+        let path = self.sm.path(current_src);
+        path.parent().unwrap_or(Path::new(".")).join(name)
+    }
+
+    // N3220 6.10.3 with gcc's search order: a quoted name tries the
+    // includer's directory, then the `-iquote` directories; both forms then
+    // try `-I`, `-isystem`, the standard directory and `-idirafter`.
+    // `#include_next` resumes after the directory the current file was found
+    // in, acting as `#include` in a file no search found. Returns the path
+    // (the bare name if not found) and the chain index it was found at.
+    fn find_include(
+        &self,
+        current_src: SourceId,
+        header: &HeaderName,
+        next: bool,
+    ) -> (PathBuf, Option<usize>) {
+        let resume = next.then(|| self.found_in.get(&current_src)).flatten();
+        let start = match resume {
+            Some(&found) => found + 1,
+            None if header.quoted => {
+                let local = self.local_path(current_src, &header.name);
+                if open_readable_file(&local).is_ok() {
+                    return (local, None);
+                }
+                0
+            }
+            None => self.angle_start,
+        };
+        for (i, dir) in self.search.iter().enumerate().skip(start) {
+            let path = dir.join(&header.name);
+            if open_readable_file(&path).is_ok() {
+                return (path, Some(i));
+            }
+        }
+        (PathBuf::from(&header.name), None)
+    }
+
+    // N3220 6.10.3, 6.10.4.1, 6.10.2: parse a leading header name (`"..."`,
+    // `<...>`, or expanded `< ... >`) from an already macro-expanded slice.
+    // Shared by `#include`, `#embed`, `__has_include`, and `__has_embed`.
+    fn header_operand<'t>(
+        fallback_anchor: &PPToken,
+        operand: &'t [PPToken],
+    ) -> Result<(HeaderName, &'t [PPToken])> {
         let anchor = operand.first().unwrap_or(fallback_anchor);
         let (spelling, used) = match operand.first() {
             Some(t) if matches!(t.kind, PPKind::Header | PPKind::StrLit) => (t.text.clone(), 1),
@@ -852,21 +980,8 @@ impl<'a> Preprocessor<'a> {
                 .err("invalid header name in preprocessing directive")
                 .into());
         }
-        let header = &spelling[1..spelling.len() - 1];
-        // N3220 6.10.3 and 6.10.4: quoted names search the includer's directory
-        // first; the implementation's angle-header search directory is the cwd.
-        let local = self
-            .sm
-            .path(current_src)
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(header);
-        let path = if quoted && open_readable_file(&local).is_ok() {
-            local
-        } else {
-            PathBuf::from(header)
-        };
-        Ok((path, &operand[used..]))
+        let name = spelling[1..spelling.len() - 1].to_owned();
+        Ok((HeaderName { name, quoted }, &operand[used..]))
     }
 
     // N3220 6.10.3, 6.10.4.1: expand the directive line exactly once (a literal
@@ -910,10 +1025,14 @@ impl<'a> Preprocessor<'a> {
         if depth >= MAX_INCLUDE_DEPTH {
             return Err(name.err("include nesting exceeds 200").into());
         }
-        let (path, trailing) = self.resource_operand(current_src, name, rest, presumed)?;
+        let operand = directive::expand(rest, &self.macros, presumed)?;
+        let (header, trailing) = Self::header_operand(name, &operand)?;
         if let Some(extra) = trailing.first() {
-            return Err(extra.err("extra tokens in `#include` directive").into());
+            return Err(extra
+                .err(format!("extra tokens in `#{}` directive", name.text))
+                .into());
         }
+        let (path, found) = self.find_include(current_src, &header, name.text == "include_next");
         let anchor = rest.first().unwrap_or(name);
         let path = fs::canonicalize(&path)
             .map_err(|e| anchor.err(format!("cannot include {}: {e}", path.display())))?;
@@ -924,6 +1043,10 @@ impl<'a> Preprocessor<'a> {
         let src = self
             .load_file(&path)
             .map_err(|e| anchor.err(format!("cannot include {header}: {e}")))?;
+        match found {
+            Some(found) => self.found_in.insert(src, found),
+            None => self.found_in.remove(&src),
+        };
         self.run_file(src, depth + 1, out)?;
         Ok(true)
     }
@@ -1724,12 +1847,11 @@ impl<'t, 'p> Eval<'t, 'p> {
 
     fn eval_has_include(&mut self, op: &PPToken, live: bool) -> Result<PPInt> {
         let inner = self.take_balanced_parens(op)?;
-        let (path, trailing) = self
-            .pp
-            .resolve_header_operand(self.current_src, op, inner)?;
+        let (header, trailing) = Preprocessor::header_operand(op, inner)?;
         if let Some(extra) = trailing.first() {
             return Err(extra.err("extra tokens in `__has_include`").into());
         }
+        let (path, _) = self.pp.find_include(self.current_src, &header, false);
         let found = live && open_readable_file(&path).is_ok();
         Ok(PPInt::Signed(found as i64))
     }

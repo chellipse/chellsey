@@ -9,6 +9,7 @@ mod directive;
 mod preprocess;
 mod token;
 
+pub use preprocess::{MacroOption, PPOptions};
 pub use token::*;
 
 use crate::diagnostic::{SourceId, SourceManager, Span};
@@ -52,16 +53,27 @@ pub struct TokenStream {
 pub struct Lexer<'a> {
     sm: &'a SourceManager,
     mode: LangMode,
+    options: PPOptions,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(sm: &'a SourceManager, mode: LangMode) -> Self {
-        Self { sm, mode }
+        Self { sm, mode, options: PPOptions::default() }
+    }
+
+    /// Include search directories and `-D`/`-U` macros.
+    pub fn with_options(mut self, options: &PPOptions) -> Self {
+        self.options = options.clone();
+        self
+    }
+
+    fn preprocessor(&self) -> preprocess::Preprocessor<'a> {
+        preprocess::Preprocessor::new(self.sm, self.mode).with_options(&self.options)
     }
 
     pub fn lex(self, path: impl AsRef<Path>) -> Result<TokenStream> {
         // translation phases 1–4 live in the `Preprocessor`
-        let (tokens, eof) = preprocess::Preprocessor::new(self.sm, self.mode).process(path)?;
+        let (tokens, eof) = self.preprocessor().process(path)?;
 
         Ok(TokenStream { tokens: promote_all(tokens, self.mode)?, eof })
     }
@@ -69,7 +81,7 @@ impl<'a> Lexer<'a> {
     /// `-E`: phases 1–4 only, printed as C source text; `line_markers` off
     /// is `-P`.
     pub fn preprocess(self, path: impl AsRef<Path>, line_markers: bool) -> Result<String> {
-        preprocess::Preprocessor::new(self.sm, self.mode).print(path, line_markers)
+        self.preprocessor().print(path, line_markers)
     }
 }
 
@@ -233,14 +245,14 @@ fn lex_pp_token_with(
 }
 
 // N3220 6.4.7p1: header-name tokens are recognized only after `#include` or
-// `#embed`, or immediately after `__has_include(` / `__has_embed(` on `#if` /
-// `#elif` lines.
+// `#embed` (or gcc's `#include_next`), or immediately after `__has_include(` /
+// `__has_embed(` on `#if` / `#elif` lines.
 fn is_header_name_context(line_tokens: &[PPToken]) -> bool {
     match line_tokens {
         [hash, dir]
             if hash.is_punct(Punct::Hash)
                 && dir.kind == PPKind::Ident
-                && matches!(dir.text.as_str(), "include" | "embed") =>
+                && matches!(dir.text.as_str(), "include" | "include_next" | "embed") =>
         {
             true
         }
