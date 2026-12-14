@@ -700,6 +700,15 @@ enum CastTarget {
     Scalar(CType),
 }
 
+// Enumerators and tags declared in a parameter list: in a definition they
+// belong to the body's outermost scope (6.2.1p4), so `declare_func` hands
+// them to `check_func_body`; a plain declaration's are discarded with the
+// prototype scope.
+struct ProtoEnums {
+    enumerators: Vec<(String, ScopeEntry)>,
+    tags: Vec<(String, TagEntry)>,
+}
+
 struct ProtoParam {
     decl: DeclId,
     ty: ParamTy,
@@ -828,10 +837,15 @@ impl Sema {
                             span.into_error(anyhow!("a `typedef` cannot define a function"))
                         );
                     }
-                    let (id, visible_ty, proto_params) =
+                    let (id, visible_ty, proto_params, proto_enums) =
                         self.declare_func(header, true, true, &span)?;
-                    let (params, checked_body, body_span) =
-                        self.check_func_body(id, visible_ty.ret.as_ref(), &proto_params, body)?;
+                    let (params, checked_body, body_span) = self.check_func_body(
+                        id,
+                        visible_ty.ret.as_ref(),
+                        &proto_params,
+                        &proto_enums,
+                        body,
+                    )?;
                     funcs.push(checked::Function::new(id, params, checked_body, body_span));
                 }
             }
@@ -865,12 +879,23 @@ impl Sema {
         func: FuncId,
         ret: Option<&CType>,
         proto_params: &[ProtoParam],
+        proto_enums: &ProtoEnums,
         body: Stmt,
     ) -> Result<(Vec<checked::Param>, Vec<checked::Stmt>, Span)> {
         // Parameters share the body's outermost scope (6.2.1p4), so its items
         // are checked in this scope rather than entering another.
         self.in_scope(|this| {
             let params = this.promote_def_params(func, proto_params);
+            for (name, entry) in &proto_enums.enumerators {
+                this.scopes.bind(name.clone(), entry.clone());
+            }
+            for (name, entry) in &proto_enums.tags {
+                this.tags
+                    .scopes
+                    .last_mut()
+                    .unwrap()
+                    .insert(name.clone(), entry.clone());
+            }
             this.cf.clear();
             this.next_loop = 0;
             this.next_switch = 0;
@@ -926,7 +951,7 @@ impl Sema {
         defined: bool,
         file_scope: bool,
         span: &Span,
-    ) -> Result<(FuncId, QFuncTy, Vec<ProtoParam>)> {
+    ) -> Result<(FuncId, QFuncTy, Vec<ProtoParam>, ProtoEnums)> {
         self.check_attrs(&header.attrs)?;
         self.check_attrs(&header.func_attrs)?;
         check_storage_class(
@@ -952,7 +977,7 @@ impl Sema {
                 header.name
             )));
         }
-        let (param_tys, proto_params) = self.resolve_func_params(header.params)?;
+        let (param_tys, proto_params, proto_enums) = self.resolve_func_params(header.params)?;
         let ret_scalar = resolve_return_type(ret, span)?;
         let ty = QFuncTy {
             ret: ret_scalar,
@@ -1051,7 +1076,7 @@ impl Sema {
             }
         };
         self.scopes.bind_func(name, func_id, visible_ty.clone());
-        Ok((func_id, visible_ty, proto_params))
+        Ok((func_id, visible_ty, proto_params, proto_enums))
     }
 
     // Promote the definition's prototype parameters into storage-bearing
@@ -1103,7 +1128,7 @@ impl Sema {
                             "function types without a prototype are not yet supported (TBD)"
                         )));
                     }
-                    let (param_tys, _) = self.resolve_func_params(params)?;
+                    let (param_tys, ..) = self.resolve_func_params(params)?;
                     // a qualified return type does not change the function
                     // type, as `resolve_return_type` has it for declarations
                     let ret = ty.without_top_quals();
@@ -1676,7 +1701,7 @@ impl Sema {
     fn resolve_func_params(
         &mut self,
         params: Vec<ast::Param>,
-    ) -> Result<(Vec<CType>, Vec<ProtoParam>)> {
+    ) -> Result<(Vec<CType>, Vec<ProtoParam>, ProtoEnums)> {
         self.in_scope(|this| {
             let mut param_tys = Vec::with_capacity(params.len());
             let mut proto_params = Vec::with_capacity(params.len());
@@ -1742,7 +1767,26 @@ impl Sema {
                 param_tys.push(compat_ty);
                 proto_params.push(ProtoParam { decl, ty: scalar });
             }
-            Ok((param_tys, proto_params))
+            let enumerators = this
+                .scopes
+                .scopes
+                .last()
+                .unwrap()
+                .iter()
+                .filter_map(|(name, entry)| match entry {
+                    ScopeEntry::Enum { .. } => Some((name.clone(), entry.clone())),
+                    _ => None,
+                })
+                .collect();
+            let tags = this
+                .tags
+                .scopes
+                .last()
+                .unwrap()
+                .iter()
+                .map(|(name, entry)| (name.clone(), entry.clone()))
+                .collect();
+            Ok((param_tys, proto_params, ProtoEnums { enumerators, tags }))
         })
     }
 
