@@ -965,11 +965,110 @@ struct s12 { int a, b, c; };
 struct s16 { long a; short b; };
 struct big { long v[4]; char tail; };
 union u12 { int i; char c[12]; };
+struct dd { double x, y; };
+struct ffi { float a, b; int c; };
+struct ld { long tag; double v; };
+struct dl { double v; int tag; };
+struct fbig { double d[3]; };
 "#;
+    // SSE-class records: all-SSE, SSE+INTEGER and INTEGER+SSE eightbytes,
+    // floats packed two to an eightbyte, and records pushed to the stack
+    // once the SSE registers run out. Each side defines `PFX_*` with the
+    // same bodies and calls the other side's.
+    let sse_fns = r#"
+struct dd PFX_dd(struct dd a, struct dd b) {
+    struct dd r;
+    r.x = a.x + b.y;
+    r.y = a.y * b.x;
+    return r;
+}
+struct ffi PFX_ffi(struct ffi s, float k) {
+    s.a *= k;
+    s.b += k;
+    s.c *= 2;
+    return s;
+}
+struct ld PFX_ld(struct ld r, double k) {
+    r.tag += 1;
+    r.v *= k;
+    return r;
+}
+struct dl PFX_dl(int pad, struct dl r) {
+    r.v = -r.v;
+    r.tag += pad;
+    return r;
+}
+double PFX_mix(double a, double b, double c, double d, double e, double f,
+               struct dd x, struct dd y, struct ffi z, long n) {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + x.x * 7 + x.y * 8 + y.x * 9
+        + y.y * 10 + z.a * 11 + z.b * 12 + z.c * 13 + n * 14;
+}
+struct fbig PFX_fbig(struct fbig b) {
+    for (int i = 0; i < 3; i++)
+        b.d[i] *= 2;
+    return b;
+}
+"#;
+    let sse_protos = r#"
+struct dd PFX_dd(struct dd a, struct dd b);
+struct ffi PFX_ffi(struct ffi s, float k);
+struct ld PFX_ld(struct ld r, double k);
+struct dl PFX_dl(int pad, struct dl r);
+double PFX_mix(double a, double b, double c, double d, double e, double f,
+               struct dd x, struct dd y, struct ffi z, long n);
+struct fbig PFX_fbig(struct fbig b);
+"#;
+    // Exercise the other side's `PFX_*` functions; 0 on success.
+    let sse_calls = r#"
+int PFX_call_sse(void) {
+    struct dd a;
+    a.x = 1.5;
+    a.y = 2.0;
+    struct dd b;
+    b.x = 4.0;
+    b.y = 0.25;
+    struct dd r = OTHER_dd(a, b);
+    if (r.x != 1.75 || r.y != 8.0) return 1;
+    struct ffi s;
+    s.a = 1.5f;
+    s.b = 2.0f;
+    s.c = 21;
+    struct ffi t = OTHER_ffi(s, 2.0f);
+    if (t.a != 3.0f || t.b != 4.0f || t.c != 42) return 2;
+    struct ld l;
+    l.tag = 9;
+    l.v = 0.5;
+    struct ld l2 = OTHER_ld(l, 8.0);
+    if (l2.tag != 10 || l2.v != 4.0) return 3;
+    struct dl d;
+    d.v = 2.5;
+    d.tag = 3;
+    struct dl d2 = OTHER_dl(4, d);
+    if (d2.v != -2.5 || d2.tag != 7) return 4;
+    double m = OTHER_mix(1, 1, 1, 1, 1, 1, a, b, s, 2);
+    if (m != 21 + 10.5 + 16 + 36 + 2.5 + 16.5 + 24 + 273 + 28) return 5;
+    struct fbig g;
+    g.d[0] = 0.5;
+    g.d[1] = 1.0;
+    g.d[2] = 1.5;
+    struct fbig g2 = OTHER_fbig(g);
+    if (g2.d[0] != 1.0 || g2.d[2] != 3.0 || g.d[2] != 1.5) return 6;
+    return 0;
+}
+"#;
+    let side = |me: &str, other: &str| {
+        format!(
+            "{}{}{}",
+            sse_protos.replace("PFX", other),
+            sse_fns.replace("PFX", me),
+            sse_calls.replace("PFX", me).replace("OTHER", other)
+        )
+    };
     fs::write(
         &chellsey_src,
         format!(
-            "{records}{}",
+            "{records}{}{}",
+            side("chellsey", "gcc"),
             r#"
 struct s3 gcc_s3(struct s3 x, int k);
 struct s12 gcc_s12(struct s12 x, struct s12 y);
@@ -1051,7 +1150,8 @@ int call_gcc_structs(void) {
     fs::write(
         &driver_src,
         format!(
-            "{records}{}",
+            "{records}{}{}",
+            side("gcc", "chellsey"),
             r#"
 #include <stdio.h>
 
@@ -1060,6 +1160,7 @@ int call_gcc_structs(void) {
 } } while (0)
 
 int call_gcc_structs(void);
+int chellsey_call_sse(void);
 struct s3 chellsey_s3(struct s3 x, int k);
 struct s12 chellsey_s12(struct s12 x, struct s12 y);
 struct s16 chellsey_s16(long pad1, struct s16 x);
@@ -1118,6 +1219,8 @@ int main(void) {
     CHECK(chellsey_crowded(1, 2, 3, 4, 5, p, a) == 1 + 4 + 9 + 16 + 25 + 12 + 28 + 16);
     union u12 u = { .i = 0x41 };
     CHECK(chellsey_u12(u).c[11] == 0x41);
+    CHECK(chellsey_call_sse() == 0);
+    CHECK(gcc_call_sse() == 0);
     puts("struct abi OK");
     return 0;
 }

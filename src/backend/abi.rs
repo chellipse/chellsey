@@ -426,8 +426,9 @@ impl SysV64 {
 
     // psABI §3.2.3: an aggregate over two eightbytes is MEMORY; otherwise
     // each eightbyte is INTEGER if any integer or pointer scalar overlaps it,
-    // else SSE if a floating one does. SSE eightbytes are TBD (`None`), and
-    // so is an eightbyte holding neither (only explicit alignment pads one).
+    // else SSE if a floating one does (`float`/`double` only: no x87 or
+    // vector members exist). An eightbyte holding neither is TBD (`None`):
+    // only explicit alignment could pad one.
     pub fn classify_agg(param: AbiParam) -> Option<AggClass> {
         let size = param.ty().size();
         if size > 16 {
@@ -436,7 +437,13 @@ impl SysV64 {
         let bytes = param.agg_bytes();
         let class = |i: usize| {
             let mask = 0xffu16 << (8 * i);
-            (bytes.int & mask != 0).then_some(EightbyteClass::Integer)
+            if bytes.int & mask != 0 {
+                Some(EightbyteClass::Integer)
+            } else if bytes.float & mask != 0 {
+                Some(EightbyteClass::Sse)
+            } else {
+                None
+            }
         };
         let lo = class(0)?;
         let hi = if size > 8 { Some(class(1)?) } else { None };
@@ -856,12 +863,50 @@ mod tests {
             }
         );
 
-        // an SSE eightbyte is not supported yet
-        let sse = AbiParam::agg(8, 8, AggBytes { int: 0, float: 0xff });
-        let sig = Signature { params: vec![sse], ret: None };
+        // SSE eightbytes take xmm registers, independently of INTEGER ones:
+        // `{double, double}`, `{float, float, int}` (SSE then INTEGER), and
+        // `{long, double}` returned in rax and xmm0
+        let dd = AbiParam::agg(16, 8, AggBytes { int: 0, float: 0xffff });
+        let ffi = AbiParam::agg(12, 4, AggBytes { int: 0x0f00, float: 0x00ff });
+        let ld = AbiParam::agg(16, 8, AggBytes { int: 0x00ff, float: 0xff00 });
+        let sig = Signature { params: vec![dd, ffi, AbiParam::i64()], ret: Some(ld) };
+        let plan = SysV64.classify(&sig).unwrap();
+        assert_eq!(
+            plan.args(),
+            &[
+                ArgLoc::AggReg {
+                    lo: Eightbyte::Sse(Xmm::X0),
+                    hi: Some(Eightbyte::Sse(Xmm::X1)),
+                    size: 16
+                },
+                ArgLoc::AggReg {
+                    lo: Eightbyte::Sse(Xmm::X2),
+                    hi: Some(Eightbyte::Int(Reg::Rdi)),
+                    size: 12
+                },
+                ArgLoc::Reg { reg: Reg::Rsi, pass: ScalarPass::Wide },
+            ]
+        );
+        assert_eq!(
+            plan.ret(),
+            RetLoc::AggReg {
+                lo: Eightbyte::Int(Reg::Rax),
+                hi: Some(Eightbyte::Sse(Xmm::X0)),
+                size: 16
+            }
+        );
+        // with xmm7 the only SSE register left, `{double, double}` goes
+        // whole on the stack
+        let mut params = vec![AbiParam::wide(Type::F64).unwrap(); 7];
+        params.push(dd);
+        let plan = SysV64.classify(&Signature { params, ret: None }).unwrap();
+        assert_eq!(plan.args()[7], ArgLoc::AggStack { offset: 0, size: 16 });
+        // an eightbyte holding no scalar at all is not supported
+        let pad = AbiParam::agg(8, 8, AggBytes { int: 0, float: 0 });
+        let sig = Signature { params: vec![pad], ret: None };
         assert_eq!(
             SysV64.classify(&sig),
-            Err(AbiError::UnsupportedParamType(sse.ty()))
+            Err(AbiError::UnsupportedParamType(pad.ty()))
         );
     }
 
