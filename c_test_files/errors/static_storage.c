@@ -153,3 +153,12 @@ int main(void) { return 0; }
 // tbd: `thread_local` declarations are not yet supported
 _Thread_local int t;
 int main(void) { return t; }
+// ---
+// tbd: object too large to initialize
+/* A nonzero initializer of an object far past the size this compiler
+   materializes for initialized data is a clean diagnostic, not an
+   allocation attempt; the same declaration with an all-zero
+   initializer is ordinary zero-filled storage (see
+   storage/large_zero_static.c). */
+int a[68414056839] = {1};
+int main(void) { return a[0]; }
