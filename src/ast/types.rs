@@ -1298,6 +1298,9 @@ pub enum ExprKind {
     SizeofType { ty: ParsedType },
     // `alignof ( type-name )` / `_Alignof ( type-name )` (6.5.4.5)
     Alignof { ty: ParsedType },
+    // `__alignof__ ( unary-expression )` and friends (GCC): the
+    // expression form gcc and clang accept for every spelling
+    AlignofExpr { expr: Box<Expr> },
     // `expr.name` / `expr->name` (6.5.3.4)
     Member { expr: Box<Expr>, name: String, arrow: bool },
     // `__builtin_offsetof ( type-name , member-designator )` (GCC)

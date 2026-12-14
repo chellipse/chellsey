@@ -2221,7 +2221,7 @@ impl Parser {
     /// build an `IncDec`; `*`/`&` build `Deref`/`AddrOf` (their operand is a
     /// cast-expression, 6.5.4); `sizeof` accepts a parenthesized type name or
     /// a unary-expression, and `alignof`/`_Alignof` accepts a parenthesized
-    /// type name (6.5.4.5).
+    /// type name or (GNU) a unary-expression (6.5.4.5).
     fn parse_unary(&mut self) -> Result<Expr> {
         let lo = self.cursor;
         // GNU `__extension__` before an expression changes nothing
@@ -2288,10 +2288,15 @@ impl Parser {
             }
             TokenKind::Kw(Kw::alignof) => {
                 self.consume(1);
-                self.consume_expect(TokenKind::Punct(Punct::LParen))?;
-                let ty = self.parse_type_name()?;
-                self.consume_expect(TokenKind::Punct(Punct::RParen))?;
-                let kind = ExprKind::Alignof { ty };
+                if self.at(TokenKind::Punct(Punct::LParen)) && self.type_name_ahead() {
+                    self.consume(1);
+                    let ty = self.parse_type_name()?;
+                    self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                    let kind = ExprKind::Alignof { ty };
+                    return Ok(Expr { kind, span: self.spanned(lo) });
+                }
+                let expr = self.nested("expression", Self::parse_unary)?;
+                let kind = ExprKind::AlignofExpr { expr: Box::new(expr) };
                 return Ok(Expr { kind, span: self.spanned(lo) });
             }
             _ => return self.parse_postfix(),

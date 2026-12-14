@@ -2664,6 +2664,7 @@ impl Sema {
             | ExprKind::AddrOf { expr }
             | ExprKind::Deref { expr }
             | ExprKind::SizeofExpr { expr }
+            | ExprKind::AlignofExpr { expr }
             | ExprKind::VaArg { ap: expr, .. }
             | ExprKind::Member { expr, .. } => self.collect_labels_expr(expr, func),
             ExprKind::Offsetof { path, .. } => {
@@ -5426,7 +5427,8 @@ impl Sema {
                 self.check_compound_place(ty, storage, *init, span)?,
             )?),
             ExprKind::Binary { op, lhs, rhs } => self.check_binary(op, *lhs, *rhs, span),
-            ExprKind::SizeofExpr { expr: inner } => self.check_sizeof_expr(*inner, span),
+            ExprKind::SizeofExpr { expr: inner } => self.check_sizeof_expr(*inner, span, false),
+            ExprKind::AlignofExpr { expr: inner } => self.check_sizeof_expr(*inner, span, true),
             ExprKind::SizeofType { ty } => self.check_sizeof_or_alignof_type(ty, false, span),
             ExprKind::Alignof { ty } => self.check_sizeof_or_alignof_type(ty, true, span),
             ExprKind::Generic { ctrl, ctrl_span, assocs } => {
@@ -6200,13 +6202,13 @@ impl Sema {
         )))
     }
 
-    fn check_sizeof_expr(&mut self, inner: Expr, span: Span) -> Result<CheckedOptVal> {
+    fn check_sizeof_expr(&mut self, inner: Expr, span: Span, align: bool) -> Result<CheckedOptVal> {
         let previous = std::mem::replace(&mut self.unevaluated, true);
         let ty = self.type_uneval_operand(inner);
         self.unevaluated = previous;
         let ty = ty?;
-        let layout = require_layout(&ty, "sizeof", &span)?;
-        let value = layout.size as i64;
+        let layout = require_layout(&ty, if align { "alignof" } else { "sizeof" }, &span)?;
+        let value = if align { layout.align } else { layout.size } as i64;
         Ok(CheckedOptVal::Val(CheckedVal::int(
             ValExpr::int_lit(value, SIZE_T, span),
             ConstVal::Known(value),
@@ -7457,6 +7459,7 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
         | ExprKind::AddrOf { expr }
         | ExprKind::Deref { expr }
         | ExprKind::SizeofExpr { expr }
+        | ExprKind::AlignofExpr { expr }
         | ExprKind::Member { expr, .. } => expr_mentions(expr, name),
         ExprKind::Offsetof { ty, path } => {
             type_mentions(ty, name)
