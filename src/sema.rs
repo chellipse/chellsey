@@ -943,6 +943,9 @@ pub struct Sema {
     // object (6.4.5p7 leaves sharing unspecified; gcc merges them, and
     // the static-initializer folder's pointer differences rely on it).
     string_literals: HashMap<(StrEnc, Vec<u8>), GlobalId>,
+    // `__func__` and friends (6.4.2.2): one read-only object per
+    // (function, spelling), created only on an evaluated use
+    func_name_strs: HashMap<(FuncId, &'static str), GlobalId>,
     // Statics whose symbol chellsey invents (block-scope statics without an
     // asm label, and string literals): (entity, name stem). Their final
     // symbols are chosen at the end of the translation unit, skipping
@@ -4743,7 +4746,96 @@ impl Sema {
         })
     }
 
-    fn check_ident(&self, ident: &str, span: Span) -> Result<CheckedPlace> {
+    // The predefined identifiers of 6.4.2.2p2 (and gcc's `__FUNCTION__` /
+    // `__PRETTY_FUNCTION__`, which name the same string in C): inside a
+    // function body each behaves as a `static const char name[]` holding
+    // the function's name, declared at the body's start. Returns the
+    // owning function, the contents, and that array's type; outside a
+    // function body gcc diagnoses the use, and so does this.
+    fn func_name_ty(&self, ident: &str, span: &Span) -> Result<Option<(FuncId, String, CType)>> {
+        if !matches!(ident, "__func__" | "__FUNCTION__" | "__PRETTY_FUNCTION__") {
+            return Ok(None);
+        }
+        let Some((func, _)) = self.current_func else {
+            return Err(span.clone().into_error(anyhow!(
+                "`{ident}` is not defined outside of function scope"
+            )));
+        };
+        let contents = self.info.funcs()[func].name().to_owned();
+        let ty = CType::Array(
+            Box::new(CType::qualified(Quals::CONST, CType::Int(IntTy::Char))),
+            Some(contents.len() as u64 + 1),
+        );
+        Ok(Some((func, contents, ty)))
+    }
+
+    fn func_name_place(&mut self, ident: &str, span: Span) -> Result<Option<CheckedPlace>> {
+        let spelling: &'static str = match ident {
+            "__func__" => "__func__",
+            "__FUNCTION__" => "__FUNCTION__",
+            "__PRETTY_FUNCTION__" => "__PRETTY_FUNCTION__",
+            _ => return Ok(None),
+        };
+        let Some((func, contents, ty)) = self.func_name_ty(ident, &span)? else {
+            return Ok(None);
+        };
+        // An unevaluated use (`sizeof`, a `_Generic` controlling
+        // expression) needs only the type: the placeholder place is
+        // confined to discarded expressions, exactly like a prototype
+        // parameter's below, so no string is emitted for it.
+        if self.unevaluated {
+            return Ok(Some(CheckedPlace {
+                place: Place::deref(ValExpr::convert(
+                    ValExpr::int_lit(0, IntTy::Int, span.clone()),
+                    ScalarTy::Ptr,
+                    span.clone(),
+                )),
+                ty: PlaceTy::from_object(&ty),
+                span,
+                prelude: Vec::new(),
+                register: false,
+                lvalue: true,
+            }));
+        }
+        // One object per (function, spelling), and never pooled with an
+        // identical string literal: gcc keeps `__func__` distinct from
+        // `"main"` even where their contents agree.
+        let id = match self.func_name_strs.get(&(func, spelling)) {
+            Some(id) => *id,
+            None => {
+                let symbol = format!(".Lstr.{}", self.info.statics().next_id().index());
+                let id = self.info.insert_static(
+                    None,
+                    symbol,
+                    Linkage::Internal,
+                    true,
+                    false,
+                    span.clone(),
+                );
+                self.deferred_symbols.push((id, ".Lfunc".to_owned()));
+                self.info.set_static_layout(id, ty.layout(), true);
+                let mut bytes = contents.into_bytes();
+                bytes.push(0);
+                self.info
+                    .define_static(id, GlobalInit::Bytes { bytes, relocs: Vec::new() });
+                self.func_name_strs.insert((func, spelling), id);
+                id
+            }
+        };
+        Ok(Some(CheckedPlace {
+            place: Place::static_(id),
+            ty: PlaceTy::from_object(&ty),
+            span,
+            prelude: Vec::new(),
+            register: false,
+            lvalue: true,
+        }))
+    }
+
+    fn check_ident(&mut self, ident: &str, span: Span) -> Result<CheckedPlace> {
+        if let Some(place) = self.func_name_place(ident, span.clone())? {
+            return Ok(place);
+        }
         let Some(entry) = self.scopes.lookup(ident) else {
             return Err(span.into_error(anyhow!("use of undeclared identifier `{ident}`")));
         };
@@ -5890,19 +5982,22 @@ impl Sema {
                 let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
                 self.type_uneval_operand(selected)
             }
-            ExprKind::Ident { name } => match self.scopes.lookup(&name) {
-                None => Err(span.into_error(anyhow!("use of undeclared identifier `{name}`"))),
-                Some(ScopeEntry::Func { ty, .. }) => Ok(CType::Func(Box::new(ty.func_ty()))),
-                Some(ScopeEntry::Obj(obj_id)) => Ok(self.qual_objs[obj_id].clone()),
-                Some(ScopeEntry::ProtoParam(decl_id)) => Ok(self.qual_decls[decl_id].clone()),
-                Some(ScopeEntry::Typedef(_)) => {
-                    Err(span.into_error(anyhow!("`{name}` is a typedef name, not an object")))
-                }
-                Some(ScopeEntry::Enum { ty, .. }) => Ok(CType::Int(*ty)),
-                Some(ScopeEntry::Static { ty, .. }) => Ok(ty.clone()),
-                Some(ScopeEntry::AutoSelf) => Err(span.into_error(anyhow!(
-                    "cannot use `auto` object `{name}` in its own initializer"
-                ))),
+            ExprKind::Ident { name } => match self.func_name_ty(&name, &span)? {
+                Some((_, _, ty)) => Ok(ty),
+                None => match self.scopes.lookup(&name) {
+                    None => Err(span.into_error(anyhow!("use of undeclared identifier `{name}`"))),
+                    Some(ScopeEntry::Func { ty, .. }) => Ok(CType::Func(Box::new(ty.func_ty()))),
+                    Some(ScopeEntry::Obj(obj_id)) => Ok(self.qual_objs[obj_id].clone()),
+                    Some(ScopeEntry::ProtoParam(decl_id)) => Ok(self.qual_decls[decl_id].clone()),
+                    Some(ScopeEntry::Typedef(_)) => {
+                        Err(span.into_error(anyhow!("`{name}` is a typedef name, not an object")))
+                    }
+                    Some(ScopeEntry::Enum { ty, .. }) => Ok(CType::Int(*ty)),
+                    Some(ScopeEntry::Static { ty, .. }) => Ok(ty.clone()),
+                    Some(ScopeEntry::AutoSelf) => Err(span.into_error(anyhow!(
+                        "cannot use `auto` object `{name}` in its own initializer"
+                    ))),
+                },
             },
             ExprKind::Deref { expr: inner } => Ok(self.check_deref(*inner, span)?.ty.into_ctype()),
             ExprKind::Member { expr: inner, name, arrow } => {
@@ -6245,7 +6340,15 @@ impl Sema {
                     return self.finish_call(Callee::Direct(id, call_ty), &sig, &what, args, span);
                 }
                 None => {
-                    return Err(span.into_error(anyhow!("call to undeclared function `{name}`")));
+                    // a predefined identifier (`__func__` and friends) is
+                    // an array designator, never a function: fall through
+                    // so the value path diagnoses it (its type check
+                    // faults outside a function body)
+                    if self.func_name_ty(name, &span)?.is_none() {
+                        return Err(
+                            span.into_error(anyhow!("call to undeclared function `{name}`"))
+                        );
+                    }
                 }
                 Some(ScopeEntry::Typedef(_) | ScopeEntry::Enum { .. }) => {
                     return Err(
@@ -9467,6 +9570,40 @@ mod tests {
         };
         assert_eq!(lhs.ty(), ScalarTy::Int(SIZE_T));
         assert_eq!(rhs.ty(), ScalarTy::Int(SIZE_T));
+    }
+
+    #[test]
+    fn func_name_objects_are_lazy_per_function_and_spelling() {
+        // a `sizeof`-only use needs the type but emits no string
+        let program = analyze("int main(void) { return (int)sizeof(__func__); }").unwrap();
+        assert!(
+            program
+                .info()
+                .statics()
+                .iter()
+                .all(|(_, o)| !o.symbol().starts_with(".Lfunc.")),
+            "unevaluated `__func__` must not emit a string"
+        );
+        // evaluated uses: one object per (function, spelling), distinct
+        // from an identical string literal, holding `name\0` read-only
+        let program = analyze(
+            "const char *h(void) { return __func__; }\n\
+             int main(void) { return __func__[0] + __FUNCTION__[0] + \"main\"[0]; }",
+        )
+        .unwrap();
+        let statics = program.info().statics();
+        let func_strs: Vec<_> = statics
+            .iter()
+            .filter(|(_, o)| o.symbol().starts_with(".Lfunc."))
+            .collect();
+        assert_eq!(func_strs.len(), 3);
+        for (_, o) in &func_strs {
+            assert!(o.readonly());
+            let Some(GlobalInit::Bytes { bytes, .. }) = o.init() else {
+                panic!("expected a byte image");
+            };
+            assert!(bytes == b"h\0" || bytes == b"main\0", "{bytes:?}");
+        }
     }
 
     #[test]
