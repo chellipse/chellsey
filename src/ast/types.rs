@@ -877,6 +877,7 @@ pub enum ParsedBase {
     Typedef(String, Quals),
     Record { quals: Quals, spec: Rc<RecordSpec> },
     Enum { quals: Quals, spec: Rc<EnumSpec> },
+    Auto(Quals),
 }
 
 /// A `struct`/`union` specifier (N3220 6.7.3.2): `members` is `None` without

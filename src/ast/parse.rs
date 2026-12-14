@@ -452,6 +452,9 @@ impl Parser {
             if !matches!(derived.first(), Some(Derived::Func { .. })) {
                 return Err(self.error("expected ';'"));
             }
+            if matches!(base, ParsedBase::Auto(_)) {
+                return Err(self.error("`auto` type inference is not allowed on a function"));
+            }
             if let Some(first) = aligns.first() {
                 return Err(first
                     .span
@@ -687,8 +690,10 @@ impl Parser {
         let mut longs = 0u8;
         let mut short = false;
         // the storage-class specifier (6.7.2), at most one per declaration;
-        // type names (casts, `sizeof`) carry none (6.7.7.4)
+        // type names (casts, `sizeof`) carry none (6.7.7.4). C23 `auto` may
+        // pair with another storage class when inferring the type.
         let mut storage: Option<StorageClass> = None;
+        let mut has_auto = false;
         // a typedef name (6.7.2p2), at most one, and never together with any
         // other type specifier — qualifiers, a storage class, and function
         // specifiers may join it
@@ -759,15 +764,22 @@ impl Parser {
                 Kw::_const => quals |= Quals::CONST,
                 Kw::volatile => quals |= Quals::VOLATILE,
                 Kw::restrict => quals |= Quals::RESTRICT,
-                Kw::auto
-                | Kw::register
+                Kw::auto => {
+                    if !allow_storage {
+                        return Err(self.error("storage class specifier in a type name"));
+                    }
+                    if has_auto {
+                        return Err(self.error("multiple storage classes in one declaration"));
+                    }
+                    has_auto = true;
+                }
+                Kw::register
                 | Kw::_static
                 | Kw::_extern
                 | Kw::thread_local
                 | Kw::typedef
                 | Kw::constexpr => {
                     let class = match kw {
-                        Kw::auto => StorageClass::Auto,
                         Kw::register => StorageClass::Register,
                         Kw::_static => StorageClass::Static,
                         Kw::_extern => StorageClass::Extern,
@@ -863,7 +875,7 @@ impl Parser {
             if base.is_some() || signed.is_some() || short || longs > 0 {
                 return Err(self.error("a typedef name cannot combine with other type specifiers"));
             }
-            if storage == Some(StorageClass::Auto) {
+            if has_auto {
                 return Err(self.error("`auto` cannot combine with a typedef name"));
             }
             return Ok((
@@ -882,6 +894,28 @@ impl Parser {
         // `unsigned char` (6.2.5p15).
         let int = |s, u| CType::Int(if signed.unwrap_or(true) { s } else { u });
         let modified = short || longs > 0 || signed.is_some();
+        if base.is_none() && !modified {
+            if has_auto {
+                if storage == Some(StorageClass::Typedef) {
+                    return Err(self.error("multiple storage classes in one declaration"));
+                }
+                return Ok((
+                    storage,
+                    func_specs,
+                    ParsedBase::Auto(quals),
+                    quals,
+                    attrs,
+                    aligns,
+                ));
+            }
+            return Err(self.error("expected a type specifier"));
+        }
+        if has_auto {
+            if storage.is_some() {
+                return Err(self.error("multiple storage classes in one declaration"));
+            }
+            storage = Some(StorageClass::Auto);
+        }
         let ty = match base {
             Some(Kw::void) | Some(Kw::bool) | Some(Kw::float) if modified => {
                 return Err(self.error("invalid type specifier combination"));
@@ -908,11 +942,7 @@ impl Parser {
             Some(Kw::int) => int(IntTy::Int, IntTy::UInt),
             // a bare `signed`/`unsigned` means `int`
             None if signed.is_some() => int(IntTy::Int, IntTy::UInt),
-            // C23 infers the type of an `auto` object from its initializer
-            None if storage == Some(StorageClass::Auto) => {
-                return Err(self.error("`auto` type inference is not yet supported (TBD)"));
-            }
-            None => return Err(self.error("expected a type specifier")),
+            None => unreachable!("base.is_none() && !modified handled above"),
             Some(_) => unreachable!("base is only set to a base-type keyword"),
         };
         Ok((
@@ -1364,6 +1394,9 @@ impl Parser {
             let lo = self.cursor;
             let (storage, func_specs, base_ty, quals, spec_attrs, aligns) =
                 self.parse_type_specifiers(true)?;
+            if matches!(base_ty, ParsedBase::Auto(_)) {
+                return Err(self.error("`auto` type inference is not allowed on a parameter"));
+            }
             if let Some(first) = aligns.first() {
                 return Err(first
                     .span
@@ -2306,6 +2339,7 @@ fn qualified_base(quals: Quals, base: ParsedBase) -> ParsedBase {
         ParsedBase::Type(ty) => ParsedBase::Type(CType::qualified(quals, ty)),
         ParsedBase::Record { spec, .. } => ParsedBase::Record { quals, spec },
         ParsedBase::Enum { spec, .. } => ParsedBase::Enum { quals, spec },
+        ParsedBase::Auto(_) => ParsedBase::Auto(quals),
     }
 }
 

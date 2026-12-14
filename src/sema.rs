@@ -40,6 +40,8 @@ enum ScopeEntry {
     Enum { value: i128, ty: IntTy },
     // an object of static storage duration, with the type visible here
     Static { id: GlobalId, ty: CType },
+    // Underspecified `auto` object while checking its own initializer (6.7.10).
+    AutoSelf,
 }
 
 // A function type with qualifiers intact (N3220 6.7.4), as sema checks it;
@@ -154,7 +156,8 @@ impl OrdinaryScopes {
     // definition first binds its enumerators with their in-braces types,
     // then settles them to their outside types once the enum completes.
     fn replace(&mut self, name: String, entry: ScopeEntry) {
-        self.scopes.last_mut().unwrap().insert(name, entry);
+        let prev = self.scopes.last_mut().unwrap().insert(name, entry);
+        debug_assert!(prev.is_some(), "caller bound placeholder before replacing");
     }
 
     fn bind_func(&mut self, name: String, id: FuncId, ty: QFuncTy) {
@@ -869,6 +872,32 @@ impl Sema {
                     self.resolve_enum(&spec, true)?;
                 }
                 ExtDeclKind::Decl(items, aligns) => {
+                    if items
+                        .first()
+                        .is_some_and(|i| matches!(i.ty.base, ParsedBase::Auto(_)))
+                    {
+                        if self.mode.std < Std::C23 {
+                            return Err(items[0]
+                                .span
+                                .clone()
+                                .into_error(anyhow!("`auto` type inference requires C23")));
+                        }
+                        if items.len() > 1 {
+                            return Err(items[1].span.clone().into_error(anyhow!(
+                                "`auto` declaration must have a single declarator"
+                            )));
+                        }
+                        if !items[0].ty.derived.is_empty() {
+                            return Err(items[0].span.clone().into_error(anyhow!(
+                                "`auto` declarator must be a plain identifier"
+                            )));
+                        }
+                        if items[0].init.is_none() {
+                            return Err(items[0].span.clone().into_error(anyhow!(
+                                "`auto` declaration requires an initializer"
+                            )));
+                        }
+                    }
                     let (has_alignas, _) = self.resolve_align_specs(aligns)?;
                     for item in items {
                         if item.storage == Some(StorageClass::Typedef) {
@@ -1394,6 +1423,9 @@ impl Sema {
                 let enumeration = self.resolve_enum(&spec, false)?;
                 Ok(CType::qualified(quals, CType::Enum(enumeration)))
             }
+            ParsedBase::Auto(_) => Err(span
+                .clone()
+                .into_error(anyhow!("`auto` type inference is not allowed here"))),
         }
     }
 
@@ -2321,6 +2353,23 @@ impl Sema {
         declarators: Vec<InitDeclarator>,
         aligns: Vec<AlignSpec>,
     ) -> Result<Vec<LocalDecl>> {
+        if declarators
+            .first()
+            .is_some_and(|d| matches!(d.ty.base, ParsedBase::Auto(_)))
+        {
+            if self.mode.std < Std::C23 {
+                return Err(declarators[0]
+                    .span
+                    .clone()
+                    .into_error(anyhow!("`auto` type inference requires C23")));
+            }
+            if declarators.len() > 1 {
+                return Err(declarators[1]
+                    .span
+                    .clone()
+                    .into_error(anyhow!("`auto` declaration must have a single declarator")));
+            }
+        }
         let (has_alignas, explicit_align) = self.resolve_align_specs(aligns)?;
         let mut out = Vec::with_capacity(declarators.len());
         for item in declarators {
@@ -2393,6 +2442,9 @@ impl Sema {
         has_alignas: bool,
         explicit_align: Option<&(u64, Span)>,
     ) -> Result<LocalDecl> {
+        if let ParsedBase::Auto(quals) = item.ty.base {
+            return self.declare_auto_local(func, item, quals, has_alignas, explicit_align);
+        }
         self.check_attrs(&item.attrs)?;
         check_storage_class(item.storage, StorageCtx::Block, false, &item.span)?;
         check_func_specs(item.func_specs, "variable", Some(&item.name), &item.span)?;
@@ -2534,6 +2586,126 @@ impl Sema {
                 Ok(LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span).with_align(align))
             }
         }
+    }
+
+    fn declare_auto_local(
+        &mut self,
+        func: FuncId,
+        item: InitDeclarator,
+        quals: Quals,
+        has_alignas: bool,
+        explicit_align: Option<&(u64, Span)>,
+    ) -> Result<LocalDecl> {
+        self.check_attrs(&item.attrs)?;
+        self.check_attrs(&item.ty.attrs)?;
+        check_storage_class(item.storage, StorageCtx::Block, false, &item.span)?;
+        let register = item.storage == Some(StorageClass::Register);
+        if register && has_alignas {
+            return Err(item.span.into_error(anyhow!(
+                "alignment specifier is not allowed on a `register` declaration"
+            )));
+        }
+        if !item.ty.derived.is_empty() {
+            return Err(item
+                .span
+                .into_error(anyhow!("`auto` declarator must be a plain identifier")));
+        }
+        let init_expr = match item.init {
+            Some(Initializer::Expr(e)) => e,
+            Some(Initializer::List { span, .. }) => {
+                return Err(span.into_error(anyhow!(
+                    "invalid initializer for `auto` declaration: a braced list is not allowed"
+                )));
+            }
+            None => {
+                return Err(item
+                    .span
+                    .into_error(anyhow!("`auto` declaration requires an initializer")));
+            }
+        };
+        let name = item.name;
+        if self.scopes.lookup_current(&name).is_some() {
+            return Err(item.span.into_error(anyhow!("redeclaration of `{name}`")));
+        }
+        // Underspecified declaration: `name` is in scope during its initializer
+        // only to forbid self-reference (N3220 6.7.10p2).
+        self.scopes.bind(name.clone(), ScopeEntry::AutoSelf);
+        let v = match self.check_maybe_void(init_expr)? {
+            CheckedOptVal::Val(v) => v,
+            CheckedOptVal::Void(_) => {
+                return Err(item
+                    .span
+                    .into_error(anyhow!("cannot infer `auto` type from `void` expression")));
+            }
+            CheckedOptVal::Agg(a) => {
+                let qual_ty = CType::qualified(quals, a.ty.clone());
+                check_restrict(&qual_ty, &item.span)?;
+                let layout = a.ty.layout().expect("aggregate initializer is complete");
+                let align = if let Some(&(req_align, ref align_span)) = explicit_align {
+                    if req_align < layout.align {
+                        return Err(align_span.clone().into_error(anyhow!(
+                            "requested alignment {req_align} is less than natural alignment {} of `{qual_ty}`",
+                            layout.align
+                        )));
+                    }
+                    Some(req_align)
+                } else {
+                    None
+                };
+                let obj = self.info.insert_local(
+                    func,
+                    name.clone(),
+                    ObjectTy::Record { ty: a.ty.without_top_quals(), layout },
+                    item.span.clone(),
+                );
+                if register {
+                    self.register_objs.insert(obj);
+                }
+                self.qual_objs.insert(obj, qual_ty);
+                self.scopes.replace(name, ScopeEntry::Obj(obj));
+                return Ok(LocalDecl::record(
+                    obj,
+                    layout,
+                    Some(vec![(0, InitValue::Agg(a.expr))]),
+                    item.span,
+                )
+                .with_align(align));
+            }
+        };
+        let qual_ty = CType::qualified(quals, v.to_ctype());
+        check_restrict(&qual_ty, &item.span)?;
+        let scalar = match into_supported_scalar(qual_ty.clone()) {
+            Ok(s) => erase_scalar(&s),
+            Err(ty) => {
+                return Err(item
+                    .span
+                    .into_error(anyhow!("`{ty}` locals are not yet supported (TBD)")));
+            }
+        };
+        let align = if let Some(&(req_align, ref align_span)) = explicit_align {
+            let nat_align = qual_ty.layout().expect("scalar has layout").align;
+            if req_align < nat_align {
+                return Err(align_span.clone().into_error(anyhow!(
+                    "requested alignment {req_align} is less than natural alignment {nat_align} of `{qual_ty}`"
+                )));
+            }
+            Some(req_align)
+        } else {
+            None
+        };
+        let scalar_ty = scalar.scalar_ty();
+        let obj = self.info.insert_local(
+            func,
+            name.clone(),
+            ObjectTy::Scalar(scalar),
+            item.span.clone(),
+        );
+        if register {
+            self.register_objs.insert(obj);
+        }
+        self.qual_objs.insert(obj, qual_ty);
+        self.scopes.replace(name, ScopeEntry::Obj(obj));
+        Ok(LocalDecl::scalar(obj, scalar_ty, Some(v.val), item.span).with_align(align))
     }
 
     fn in_switch(&self) -> bool {
@@ -3822,6 +3994,9 @@ impl Sema {
             ScopeEntry::Enum { .. } => {
                 Err(span.into_error(anyhow!("enumerator `{ident}` is not an lvalue")))
             }
+            ScopeEntry::AutoSelf => Err(span.into_error(anyhow!(
+                "cannot use `auto` object `{ident}` in its own initializer"
+            ))),
             // `FuncTy` cannot say "no prototype", so the decayed pointer of
             // a `()` function (before C23) would mistype as `(void)`
             ScopeEntry::Func { ref ty, .. } if !ty.prototyped => Err(span.into_error(anyhow!(
@@ -4143,6 +4318,9 @@ impl Sema {
                 }
                 Some(ScopeEntry::Enum { ty, .. }) => Ok(CType::Int(*ty)),
                 Some(ScopeEntry::Static { ty, .. }) => Ok(ty.clone()),
+                Some(ScopeEntry::AutoSelf) => Err(span.into_error(anyhow!(
+                    "cannot use `auto` object `{name}` in its own initializer"
+                ))),
             },
             ExprKind::Deref { expr: inner } => Ok(self.check_deref(*inner, span)?.ty.into_ctype()),
             ExprKind::Member { expr: inner, name, arrow } => Ok(self
@@ -4421,6 +4599,11 @@ impl Sema {
                 Some(
                     ScopeEntry::Obj(_) | ScopeEntry::ProtoParam(_) | ScopeEntry::Static { .. },
                 ) => {}
+                Some(ScopeEntry::AutoSelf) => {
+                    return Err(span.into_error(anyhow!(
+                        "cannot use `auto` object `{name}` in its own initializer"
+                    )));
+                }
             }
         }
         let ptr = self.check_val(callee)?;
