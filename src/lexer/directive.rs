@@ -102,8 +102,17 @@ enum UserKind {
 
 #[derive(Debug, Clone)]
 enum FuncKind {
-    Fixed { params: Vec<String>, body: Vec<Item<BaseAtom<ParamIdx>>> },
-    Variadic { fixed_params: Vec<String>, body: Vec<Item<VarAtom>> },
+    Fixed {
+        params: Vec<String>,
+        body: Vec<Item<BaseAtom<ParamIdx>>>,
+    },
+    Variadic {
+        fixed_params: Vec<String>,
+        // The GNU named variadic parameter (`args...`), if spelled; in
+        // that case `__VA_ARGS__` stays a literal identifier in the body.
+        va_name: Option<String>,
+        body: Vec<Item<VarAtom>>,
+    },
 }
 
 /// Validated index into a function-like macro's fixed parameter list.
@@ -115,6 +124,7 @@ struct ParamIdx(usize);
 enum VaParam {
     Fixed(ParamIdx),
     VaArgs,
+    Named,
 }
 
 /// One replacement-list unit, owning the white-space separation before it in
@@ -279,10 +289,11 @@ fn dump_fixed_items(items: &[Item<BaseAtom<ParamIdx>>], params: &[String]) -> St
     }
 }
 
-fn dump_var_items(items: &[Item<VarAtom>], params: &[String]) -> String {
+fn dump_var_items(items: &[Item<VarAtom>], params: &[String], va_name: Option<&str>) -> String {
     let render = |p: &VaParam| match p {
         VaParam::Fixed(i) => params.get(i.0).cloned().unwrap_or_default(),
         VaParam::VaArgs => "__VA_ARGS__".to_owned(),
+        VaParam::Named => va_name.unwrap_or_default().to_owned(),
     };
     let base = |items: &[Item<BaseAtom<VaParam>>]| {
         let mut out = String::new();
@@ -460,15 +471,18 @@ impl MacroDef {
                 dump_fixed_items(body, params)
             )),
             MacroBody::User {
-                kind: UserKind::Function(FuncKind::Variadic { fixed_params, body }),
+                kind: UserKind::Function(FuncKind::Variadic { fixed_params, va_name, body }),
                 ..
             } => {
                 let mut params = fixed_params.clone();
-                params.push("...".to_owned());
+                params.push(match va_name {
+                    Some(name) => format!("{name}..."),
+                    None => "...".to_owned(),
+                });
                 Some(format!(
                     "#define {name}({}){}\n",
                     params.join(","),
-                    dump_var_items(body, fixed_params)
+                    dump_var_items(body, fixed_params, va_name.as_deref())
                 ))
             }
         }
@@ -482,9 +496,9 @@ impl MacroDef {
             let (params, variadic) = parse_param_list(&mut cur, lparen)?;
             let body_tokens = cur.rest();
             let identity = build_identity(body_tokens);
-            let kind = if variadic {
-                let body = parse_var_body(body_tokens, &params)?;
-                UserKind::Function(FuncKind::Variadic { fixed_params: params, body })
+            let kind = if let Some(va_name) = variadic {
+                let body = parse_var_body(body_tokens, &params, va_name.as_deref())?;
+                UserKind::Function(FuncKind::Variadic { fixed_params: params, va_name, body })
             } else {
                 let body = parse_fixed_body(body_tokens, &params)?;
                 UserKind::Function(FuncKind::Fixed { params, body })
@@ -532,9 +546,9 @@ impl MacroDef {
                 UserKind::Function(FuncKind::Fixed { params: b, .. }),
             ) => a == b,
             (
-                UserKind::Function(FuncKind::Variadic { fixed_params: a, .. }),
-                UserKind::Function(FuncKind::Variadic { fixed_params: b, .. }),
-            ) => a == b,
+                UserKind::Function(FuncKind::Variadic { fixed_params: a, va_name: an, .. }),
+                UserKind::Function(FuncKind::Variadic { fixed_params: b, va_name: bn, .. }),
+            ) => a == b && an == bn,
             _ => false,
         }
     }
@@ -556,18 +570,21 @@ fn build_identity(tokens: &[PPToken]) -> Vec<IdentityToken> {
 /// Parse `( params_opt )` or `( params , ... )` after `(` has been consumed.
 /// Enforces 6.10.5p5-p6 (unique identifiers, no `__VA_ARGS__`/`__VA_OPT__`,
 /// `...` only last).
-fn parse_param_list(cur: &mut Cursor<'_>, lparen: &PPToken) -> Result<(Vec<String>, bool)> {
+fn parse_param_list(
+    cur: &mut Cursor<'_>,
+    lparen: &PPToken,
+) -> Result<(Vec<String>, Option<Option<String>>)> {
     let mut params: Vec<String> = Vec::new();
     match cur.peek() {
         None => return Err(lparen.err("unterminated macro parameter list").into()),
         Some(tok) if tok.is_punct(Punct::RParen) => {
             cur.next();
-            return Ok((params, false));
+            return Ok((params, None));
         }
         Some(tok) if tok.is_punct(Punct::Ellipsis) => {
             cur.next();
             expect_param_rparen(cur, tok)?;
-            return Ok((params, true));
+            return Ok((params, Some(None)));
         }
         Some(_) => {}
     }
@@ -598,7 +615,13 @@ fn parse_param_list(cur: &mut Cursor<'_>, lparen: &PPToken) -> Result<(Vec<Strin
             return Err(lparen.err("unterminated macro parameter list").into());
         };
         if sep.is_punct(Punct::RParen) {
-            return Ok((params, false));
+            return Ok((params, None));
+        }
+        // The GNU named variadic parameter: `args...` after a comma or alone.
+        if sep.is_punct(Punct::Ellipsis) {
+            let name = params.pop().expect("a parameter precedes `...`");
+            expect_param_rparen(cur, sep)?;
+            return Ok((params, Some(Some(name))));
         }
         if !sep.is_punct(Punct::Comma) {
             return Err(sep
@@ -608,7 +631,7 @@ fn parse_param_list(cur: &mut Cursor<'_>, lparen: &PPToken) -> Result<(Vec<Strin
         // After `,`, expect either `...` followed by `)` or another parameter.
         if let Some(dots) = cur.next_if(|t| t.is_punct(Punct::Ellipsis)) {
             expect_param_rparen(cur, dots)?;
-            return Ok((params, true));
+            return Ok((params, Some(None)));
         }
     }
 }
@@ -714,7 +737,11 @@ fn parse_fixed_body(
     })
 }
 
-fn parse_var_body(tokens: &[PPToken], fixed_params: &[String]) -> Result<Vec<Item<VarAtom>>> {
+fn parse_var_body(
+    tokens: &[PPToken],
+    fixed_params: &[String],
+    va_name: Option<&str>,
+) -> Result<Vec<Item<VarAtom>>> {
     parse_items(tokens, "a replacement list", |tok, cur| {
         // 6.10.5.2p1: `#` may stringize a parameter, `__VA_ARGS__`, or `__VA_OPT__(...)`.
         if tok.is_punct(Punct::Hash) {
@@ -722,10 +749,10 @@ fn parse_var_body(tokens: &[PPToken], fixed_params: &[String]) -> Result<Vec<Ite
                 return Err(tok.err("`#` must be followed by a macro parameter").into());
             };
             if target.kind == PPKind::Ident && target.text == VA_OPT {
-                let body = parse_va_opt_body(cur, target, fixed_params)?;
+                let body = parse_va_opt_body(cur, target, fixed_params, va_name)?;
                 return Ok(VarAtom::StringizeVaOpt { body, span: tok.span.clone() });
             }
-            let Some(param) = resolve_var_param(fixed_params, target) else {
+            let Some(param) = resolve_var_param(fixed_params, va_name, target) else {
                 return Err(target
                     .err("`#` must be followed by a macro parameter")
                     .into());
@@ -736,10 +763,12 @@ fn parse_var_body(tokens: &[PPToken], fixed_params: &[String]) -> Result<Vec<Ite
             }));
         }
         if tok.kind == PPKind::Ident && tok.text == VA_OPT {
-            let body = parse_va_opt_body(cur, tok, fixed_params)?;
+            let body = parse_va_opt_body(cur, tok, fixed_params, va_name)?;
             return Ok(VarAtom::VaOpt(body));
         }
-        let atom = parse_base_atom(tok, cur, |t| Ok(resolve_var_param(fixed_params, t)))?;
+        let atom = parse_base_atom(tok, cur, |t| {
+            Ok(resolve_var_param(fixed_params, va_name, t))
+        })?;
         Ok(VarAtom::Base(atom))
     })
 }
@@ -748,6 +777,7 @@ fn parse_va_opt_body(
     cur: &mut Cursor<'_>,
     va_opt: &PPToken,
     fixed_params: &[String],
+    va_name: Option<&str>,
 ) -> Result<Vec<Item<BaseAtom<VaParam>>>> {
     let lparen = match cur.next() {
         Some(tok) if tok.is_punct(Punct::LParen) => tok,
@@ -763,7 +793,7 @@ fn parse_va_opt_body(
                     .err("`__VA_OPT__` cannot appear inside `__VA_OPT__`")
                     .into());
             }
-            Ok(resolve_var_param(fixed_params, t))
+            Ok(resolve_var_param(fixed_params, va_name, t))
         })
     })
 }
@@ -798,14 +828,57 @@ fn find_fixed_param(params: &[String], tok: &PPToken) -> Option<ParamIdx> {
     params.iter().position(|p| p == &tok.text).map(ParamIdx)
 }
 
-fn resolve_var_param(fixed_params: &[String], tok: &PPToken) -> Option<VaParam> {
+fn resolve_var_param(
+    fixed_params: &[String],
+    va_name: Option<&str>,
+    tok: &PPToken,
+) -> Option<VaParam> {
     if tok.kind != PPKind::Ident {
         return None;
     }
-    if tok.text == VA_ARGS {
-        return Some(VaParam::VaArgs);
+    // In a GNU named variadic macro the name (`args`) is the parameter and
+    // `__VA_ARGS__` is an ordinary identifier, as gcc and clang expand it.
+    match va_name {
+        Some(name) if tok.text == name => return Some(VaParam::Named),
+        Some(_) => {}
+        None if tok.text == VA_ARGS => return Some(VaParam::VaArgs),
+        None => {}
     }
     find_fixed_param(fixed_params, tok).map(VaParam::Fixed)
+}
+
+// Whether an atom is the variadic parameter (`__VA_ARGS__` or the GNU
+// named one), for the `, ## args` comma-swallowing extension in
+// `eval_items`.
+trait VaPaste {
+    fn is_va_param(&self) -> bool;
+}
+
+impl VaPaste for VarAtom {
+    fn is_va_param(&self) -> bool {
+        matches!(
+            self,
+            VarAtom::Base(BaseAtom::Param(VaParam::VaArgs | VaParam::Named))
+        )
+    }
+}
+
+impl VaPaste for BaseAtom<VaParam> {
+    fn is_va_param(&self) -> bool {
+        matches!(self, BaseAtom::Param(VaParam::VaArgs | VaParam::Named))
+    }
+}
+
+impl VaPaste for BaseAtom<ParamIdx> {
+    fn is_va_param(&self) -> bool {
+        false
+    }
+}
+
+impl VaPaste for PPToken {
+    fn is_va_param(&self) -> bool {
+        false
+    }
 }
 
 /// Output of macro substitution or expansion: tokens together with any
@@ -906,7 +979,7 @@ impl ArgLookup<VaParam> for VarArgs {
                 .fixed
                 .get_mut(idx.0)
                 .expect("ParamIdx validated against fixed param count"),
-            VaParam::VaArgs => &mut self.va,
+            VaParam::VaArgs | VaParam::Named => &mut self.va,
         }
     }
 }
@@ -1035,7 +1108,7 @@ enum EvalMode {
 /// Evaluate a sequence of `Item<A>`, applying `##` left-to-right on every
 /// `PasteChain`, handling placemarkers (empty token lists), and transferring
 /// white space through `TokenSeq::push`.
-fn eval_items<A>(
+fn eval_items<A: VaPaste>(
     items: &[Item<A>],
     call_span: &Span,
     mode: LangMode,
@@ -1043,18 +1116,33 @@ fn eval_items<A>(
 ) -> Result<TokenSeq> {
     let mut out = TokenSeq::default();
     for item in items {
+        let mut swallowed_comma = false;
         let produced = match &item.kind {
             ItemKind::Single(atom) => eval_atom(atom, EvalMode::Normal)?,
             ItemKind::Paste(chain) => {
                 let mut acc = eval_atom(&chain.first, EvalMode::Paste)?;
                 for (op_span, rhs_atom) in std::iter::once(&chain.second).chain(&chain.rest) {
+                    let rhs_is_va = rhs_atom.is_va_param();
                     let rhs = eval_atom(rhs_atom, EvalMode::Paste)?;
+                    // The GNU `, ## __VA_ARGS__` extension: an empty
+                    // variadic argument swallows the comma; a non-empty
+                    // one keeps it and is not pasted onto it.
+                    if rhs_is_va && acc.tokens.len() == 1 && acc.tokens[0].is_punct(Punct::Comma) {
+                        if rhs.tokens.is_empty() {
+                            acc = TokenSeq::default();
+                            swallowed_comma = true;
+                        } else {
+                            acc.tokens.extend(rhs.tokens);
+                            acc.trailing_ws = rhs.trailing_ws;
+                        }
+                        continue;
+                    }
                     acc = paste_sequences(acc, op_span, call_span, mode, rhs)?;
                 }
                 acc
             }
         };
-        out.push(item.ws, produced);
+        out.push(item.ws && !swallowed_comma, produced);
     }
     Ok(out)
 }
@@ -1605,7 +1693,7 @@ impl<'a> Expander<'a> {
                             )
                         })?
                     }
-                    FuncKind::Variadic { fixed_params, body } => {
+                    FuncKind::Variadic { fixed_params, body, .. } => {
                         let mut args =
                             collect_var_args(&call.inner, fixed_params.len(), &name_tok)?;
                         eval_items(body, &call_span, self.loc.mode(), &mut |a, mode| {
