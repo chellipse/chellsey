@@ -405,12 +405,27 @@ impl BlockCall {
 }
 
 /// A basic block's exit. Its successors are reached only through `edges`,
-/// so a new terminator (`Switch`) teaches every CFG walk at once.
+/// so adding a terminator variant teaches every CFG walk at once.
 #[derive(Debug)]
 pub enum Terminator {
     Ret(Option<Value>),
     Br(BlockCall),
-    CondBr { cond: Value, then_bb: BlockCall, else_bb: BlockCall },
+    CondBr {
+        cond: Value,
+        then_bb: BlockCall,
+        else_bb: BlockCall,
+    },
+    // `cases` holds inclusive `(lo, hi, edge)` ranges in the discriminant's
+    // promoted type (`hi == lo` for a plain case); ranges do not overlap
+    // under the signed/unsigned order `signed` selects. Strategy (linear
+    // chain, search tree, jump table) is the backend's choice.
+    Switch {
+        scrut: Value,
+        ty: Type,
+        signed: bool,
+        cases: Vec<(i64, i64, BlockCall)>,
+        default: BlockCall,
+    },
 }
 
 impl Terminator {
@@ -426,29 +441,44 @@ impl Terminator {
         }
     }
 
-    /// The edges leaving the block, in successor order: the one enumeration
-    /// of a block's successors.
+    // The edges leaving the block, in successor order (a switch's cases in
+    // order, then its default): the one enumeration of a block's successors.
     pub fn edges(&self) -> impl Iterator<Item = &BlockCall> {
-        let edges: [Option<&BlockCall>; 2] = match self {
-            Terminator::Ret(_) => [None, None],
-            Terminator::Br(edge) => [Some(edge), None],
-            Terminator::CondBr { then_bb, else_bb, .. } => [Some(then_bb), Some(else_bb)],
+        let edges: Vec<&BlockCall> = match self {
+            Terminator::Ret(_) => Vec::new(),
+            Terminator::Br(edge) => vec![edge],
+            Terminator::CondBr { then_bb, else_bb, .. } => vec![then_bb, else_bb],
+            Terminator::Switch { cases, default, .. } => cases
+                .iter()
+                .map(|(_, _, edge)| edge)
+                .chain([default])
+                .collect(),
         };
-        edges.into_iter().flatten()
+        edges.into_iter()
     }
 
     #[allow(dead_code)]
     pub fn edges_mut(&mut self) -> impl Iterator<Item = &mut BlockCall> {
-        self.parts_mut().1.into_iter().flatten()
+        let edges: Vec<&mut BlockCall> = match self {
+            Terminator::Ret(_) => Vec::new(),
+            Terminator::Br(edge) => vec![edge],
+            Terminator::CondBr { then_bb, else_bb, .. } => vec![then_bb, else_bb],
+            Terminator::Switch { cases, default, .. } => cases
+                .iter_mut()
+                .map(|(_, _, edge)| edge)
+                .chain([default])
+                .collect(),
+        };
+        edges.into_iter()
     }
 
-    /// The values the terminator reads: the returned value or the branch
-    /// condition, then every edge's arguments.
+    // The values the terminator reads: its own operand (returned value,
+    // branch condition or switch discriminant), then every edge's arguments.
     pub fn uses(&self) -> impl Iterator<Item = &Value> {
         let own = match self {
             Terminator::Ret(v) => v.as_ref(),
             Terminator::Br(_) => None,
-            Terminator::CondBr { cond, .. } => Some(cond),
+            Terminator::CondBr { cond, .. } | Terminator::Switch { scrut: cond, .. } => Some(cond),
         };
         own.into_iter()
             .chain(self.edges().flat_map(|edge| &edge.args))
@@ -456,20 +486,27 @@ impl Terminator {
 
     #[allow(dead_code)]
     pub fn uses_mut(&mut self) -> impl Iterator<Item = &mut Value> {
-        let (own, edges) = self.parts_mut();
-        own.into_iter()
-            .chain(edges.into_iter().flatten().flat_map(|edge| &mut edge.args))
-    }
-
-    // the terminator's own operand and its edges, borrowed apart
-    fn parts_mut(&mut self) -> (Option<&mut Value>, [Option<&mut BlockCall>; 2]) {
-        match self {
-            Terminator::Ret(v) => (v.as_mut(), [None, None]),
-            Terminator::Br(edge) => (None, [Some(edge), None]),
+        // Each arm borrows disjoint fields apart and collects them in order:
+        // the terminator's own operand first, then the edges' arguments.
+        let values: Vec<&mut Value> = match self {
+            Terminator::Ret(v) => v.iter_mut().collect(),
+            Terminator::Br(_) => Vec::new(),
             Terminator::CondBr { cond, then_bb, else_bb } => {
-                (Some(cond), [Some(then_bb), Some(else_bb)])
+                let mut values = vec![cond];
+                values.extend(then_bb.args.iter_mut());
+                values.extend(else_bb.args.iter_mut());
+                values
             }
-        }
+            Terminator::Switch { scrut, cases, default, .. } => {
+                let mut values = vec![scrut];
+                for (_, _, edge) in cases.iter_mut() {
+                    values.extend(edge.args.iter_mut());
+                }
+                values.extend(default.args.iter_mut());
+                values
+            }
+        };
+        values.into_iter()
     }
 }
 
@@ -745,6 +782,18 @@ impl fmt::Display for Terminator {
             Terminator::CondBr { cond, then_bb, else_bb } => {
                 write!(f, "condbr {cond}, {then_bb}, {else_bb}")
             }
+            Terminator::Switch { scrut, ty, signed, cases, default } => {
+                let sign = if *signed { "s" } else { "u" };
+                write!(f, "switch {sign}{ty} {scrut}, default {default}")?;
+                for (lo, hi, edge) in cases {
+                    if lo == hi {
+                        write!(f, ", {lo} -> {edge}")?;
+                    } else {
+                        write!(f, ", {lo}..{hi} -> {edge}")?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -777,6 +826,37 @@ mod tests {
         assert_eq!(targets(&cond), vec![BlockId(2), BlockId(5)]);
         assert_eq!(cond.uses().collect::<Vec<_>>(), vec![&reg(1)]);
         assert_eq!(cond.to_string(), "condbr %1, bb2, bb5");
+
+        // a switch enumerates its case edges in order, then the default,
+        // and reads only its discriminant (plus any edge arguments)
+        let mut switch = Terminator::Switch {
+            scrut: reg(2),
+            ty: Type::I32,
+            signed: true,
+            cases: vec![
+                (0, 0, BlockCall::new(BlockId(3))),
+                (1, 3, BlockCall { block: BlockId(4), args: vec![reg(9)] }),
+            ],
+            default: BlockCall::new(BlockId(5)),
+        };
+        assert_eq!(targets(&switch), vec![BlockId(3), BlockId(4), BlockId(5)]);
+        assert_eq!(
+            switch.uses().copied().collect::<Vec<_>>(),
+            vec![reg(2), reg(9)]
+        );
+        assert_eq!(
+            switch.to_string(),
+            "switch si32 %2, default bb5, 0 -> bb3, 1..3 -> bb4(%9)"
+        );
+        for v in switch.uses_mut() {
+            *v = Value::Const(7);
+        }
+        assert_eq!(
+            switch.to_string(),
+            "switch si32 7, default bb5, 0 -> bb3, 1..3 -> bb4(7)"
+        );
+        switch.edges_mut().for_each(|edge| edge.block = BlockId(6));
+        assert_eq!(targets(&switch), vec![BlockId(6), BlockId(6), BlockId(6)]);
 
         // edge arguments are uses too, after the terminator's own operand
         let mut cond = Terminator::CondBr {

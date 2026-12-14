@@ -762,6 +762,7 @@ mod tests {
             id: RegionId(1),
             kind: RegionKind::Switch {
                 ty: Type::I32,
+                signed: true,
                 scrut: Value::Const(3),
                 body: vec![
                     Item::Case { value: 1 },
@@ -1123,7 +1124,7 @@ mod tests {
     fn switch_region(scrut: Value, body: Vec<Item>) -> Region {
         Region {
             id: RegionId(1),
-            kind: RegionKind::Switch { ty: Type::I32, scrut, body },
+            kind: RegionKind::Switch { ty: Type::I32, signed: true, scrut, body },
             span: span(),
         }
     }

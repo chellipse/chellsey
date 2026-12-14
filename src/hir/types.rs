@@ -316,8 +316,9 @@ pub enum RegionKind {
     // `if` has exactly two successors for elaboration and the graph
     If { cond: Value, then: Vec<Item>, els: Vec<Item> },
     // dispatches over the `Case`/`Default` markers in its body (at any
-    // depth); `ty` is the discriminant's operand type; `Break(id)` exits
-    Switch { ty: Type, scrut: Value, body: Vec<Item> },
+    // depth); `ty`/`signed` name the discriminant's promoted operand type
+    // (machine `Type` carries no signedness); `Break(id)` exits
+    Switch { ty: Type, signed: bool, scrut: Value, body: Vec<Item> },
 }
 
 /// One storage slot with the per-object facts needed to block promotion.
@@ -458,8 +459,9 @@ fn fmt_region(
                 fmt_items(f, decls, globals, els, depth + 1)?;
             }
         }
-        RegionKind::Switch { ty, scrut, body } => {
-            writeln!(f, "switch {ty} {scrut} {{")?;
+        RegionKind::Switch { ty, signed, scrut, body } => {
+            let sign = if *signed { "s" } else { "u" };
+            writeln!(f, "switch {sign}{ty} {scrut} {{")?;
             fmt_items(f, decls, globals, body, depth + 1)?;
         }
     }

@@ -1256,7 +1256,12 @@ impl<'a> FnGen<'a> {
         self.stmt(&mut bi, body);
         items.push(Item::Region(Region {
             id: switch_id,
-            kind: RegionKind::Switch { ty: disc.ty().machine_ty(), scrut, body: bi },
+            kind: RegionKind::Switch {
+                ty: disc.ty().machine_ty(),
+                signed: disc.ty().is_signed(),
+                scrut,
+                body: bi,
+            },
             span: span.clone(),
         }));
     }

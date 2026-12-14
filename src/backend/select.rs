@@ -1693,6 +1693,30 @@ impl<'a> FuncSel<'a> {
                 code.push(MInst::JmpCc { cc: Cc::Ne, target: LabelId::from(then_bb.block) });
                 code.push(MInst::Jmp(LabelId::from(else_bb.block)));
             }
+            // S1: the old IR-level linear chain, emitted here instead. The
+            // discriminant and every case constant are canonical 64-bit
+            // values in the promoted type, so full-width compares are exact
+            // for narrow signed/unsigned and 64-bit discriminants alike; a
+            // range is `(scrut - lo) mod 2^64 <= hi - lo`, which is sound in
+            // wrapping arithmetic for any interval that fits the type.
+            Terminator::Switch { scrut, cases, default, .. } => {
+                for (lo, hi, edge) in cases {
+                    self.load_val(scrut, Reg::Rax, code)?;
+                    if lo == hi {
+                        self.load_val(&Value::Const(*lo), Reg::Rcx, code)?;
+                        code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+                        code.push(MInst::JmpCc { cc: Cc::E, target: LabelId::from(edge.block) });
+                    } else {
+                        self.load_val(&Value::Const(*lo), Reg::Rcx, code)?;
+                        code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
+                        let span = (*hi as u64).wrapping_sub(*lo as u64) as i64;
+                        self.load_val(&Value::Const(span), Reg::Rcx, code)?;
+                        code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+                        code.push(MInst::JmpCc { cc: Cc::Be, target: LabelId::from(edge.block) });
+                    }
+                }
+                code.push(MInst::Jmp(LabelId::from(default.block)));
+            }
         }
         Ok(())
     }

@@ -249,6 +249,48 @@ fn immediate_dominators(
     idom
 }
 
+// The order `signed` selects over case values, as a wide key: signed values
+// by their mathematical value, unsigned by their bit pattern reinterpreted
+// (`u64` cases near 2^64 arrive as negative `i64`s).
+fn switch_key(value: i64, signed: bool) -> i128 {
+    if signed {
+        value as i128
+    } else {
+        (value as u64) as i128
+    }
+}
+
+fn verify_switch_cases(
+    block: BlockId,
+    ty: Type,
+    signed: bool,
+    cases: &[(i64, i64, BlockCall)],
+) -> Result<(), String> {
+    if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+        return Err(format!("{block} switches on non-integer type {ty}"));
+    }
+    if cases.is_empty() {
+        return Err(format!("{block} has a switch with no cases"));
+    }
+    let mut ranges: Vec<(i128, i128)> = Vec::with_capacity(cases.len());
+    for &(lo, hi, _) in cases {
+        let (lo, hi) = (switch_key(lo, signed), switch_key(hi, signed));
+        if lo > hi {
+            return Err(format!(
+                "{block} has an inverted switch case range {lo}..{hi}"
+            ));
+        }
+        ranges.push((lo, hi));
+    }
+    ranges.sort_unstable();
+    for adjacent in ranges.windows(2) {
+        if adjacent[0].1 >= adjacent[1].0 {
+            return Err(format!("{block} has overlapping switch case ranges"));
+        }
+    }
+    Ok(())
+}
+
 fn verify_fn(
     decls: &IdTable<FuncId, FuncDecl>,
     globals: &IdTable<GlobalId, GlobalDecl>,
@@ -305,6 +347,9 @@ fn verify_fn(
         {
             return Err(format!("{} returns a value from a void function", block.id));
         }
+        if let Terminator::Switch { ty, signed, cases, .. } = &block.term {
+            verify_switch_cases(block.id, *ty, *signed, cases)?;
+        }
         for edge in block.term.edges() {
             let bb = edge.block;
             if bb.0 as usize >= n {
@@ -351,6 +396,9 @@ fn verify_fn(
             }
             (Terminator::CondBr { cond, .. }, _) => {
                 check_int_ptr_value(cond, &def_shape, "branch condition")?;
+            }
+            (Terminator::Switch { scrut, .. }, _) => {
+                check_int_ptr_value(scrut, &def_shape, "switch discriminant")?;
             }
             _ => {}
         }
@@ -931,6 +979,100 @@ mod tests {
             term: Terminator::br(BlockId(7)),
         };
         assert!(verify(&func(vec![], vec![block])).is_err());
+    }
+
+    fn switch_term(ty: Type, signed: bool, cases: Vec<(i64, i64, BlockId)>) -> Terminator {
+        Terminator::Switch {
+            scrut: Value::Const(0),
+            ty,
+            signed,
+            cases: cases
+                .into_iter()
+                .map(|(lo, hi, b)| (lo, hi, BlockCall::new(b)))
+                .collect(),
+            default: BlockCall::new(BlockId(3)),
+        }
+    }
+
+    fn ret_blocks() -> Vec<Block> {
+        (1..=3)
+            .map(|i| blk(i, vec![], Terminator::Ret(Some(Value::Const(0)))))
+            .collect()
+    }
+
+    #[test]
+    fn accepts_well_formed_switch() {
+        // unsorted source order is fine; ranges just may not overlap
+        let term = switch_term(
+            Type::I32,
+            true,
+            vec![(5, 5, BlockId(1)), (-3, 0, BlockId(2))],
+        );
+        let mut blocks = ret_blocks();
+        blocks.insert(0, blk(0, vec![], term));
+        assert!(verify(&func(vec![], blocks)).is_ok());
+        // unsigned order: -1 as u64 is the top of the range, no overlap with 5..9
+        let term = switch_term(
+            Type::I64,
+            false,
+            vec![(-1, -1, BlockId(1)), (5, 9, BlockId(2))],
+        );
+        let mut blocks = ret_blocks();
+        blocks.insert(0, blk(0, vec![], term));
+        assert!(verify(&func(vec![], blocks)).is_ok());
+    }
+
+    #[test]
+    fn rejects_malformed_switches() {
+        let bad_terms = [
+            // no cases (lowering emits a plain branch instead)
+            switch_term(Type::I32, true, vec![]),
+            // inverted range under the signed order
+            switch_term(Type::I32, true, vec![(3, 1, BlockId(1))]),
+            // overlapping ranges
+            switch_term(
+                Type::I32,
+                true,
+                vec![(0, 5, BlockId(1)), (5, 9, BlockId(2))],
+            ),
+            // duplicate point
+            switch_term(
+                Type::I32,
+                true,
+                vec![(4, 4, BlockId(1)), (4, 4, BlockId(2))],
+            ),
+            // non-integer discriminant type
+            switch_term(Type::Ptr, true, vec![(0, 0, BlockId(1))]),
+            // dangling case target
+            switch_term(Type::I32, true, vec![(0, 0, BlockId(9))]),
+            // overlap at the top of the u64 range (bit patterns -2, -1)
+            switch_term(
+                Type::I64,
+                false,
+                vec![(-2, -1, BlockId(1)), (-1, -1, BlockId(2))],
+            ),
+        ];
+        for term in bad_terms {
+            let mut blocks = ret_blocks();
+            blocks.insert(0, blk(0, vec![], term));
+            assert!(verify(&func(vec![], blocks)).is_err());
+        }
+        // edge arguments are rejected (no block takes parameters yet)
+        let mut term = switch_term(Type::I32, true, vec![(0, 0, BlockId(1))]);
+        if let Terminator::Switch { cases, .. } = &mut term {
+            cases[0].2.args.push(Value::Const(1));
+        }
+        let mut blocks = ret_blocks();
+        blocks.insert(0, blk(0, vec![], term));
+        assert!(verify(&func(vec![], blocks)).is_err());
+        // an undefined discriminant register is a use of nothing
+        let mut term = switch_term(Type::I32, true, vec![(0, 0, BlockId(1))]);
+        if let Terminator::Switch { scrut, .. } = &mut term {
+            *scrut = reg(9);
+        }
+        let mut blocks = ret_blocks();
+        blocks.insert(0, blk(0, vec![], term));
+        assert!(verify(&func(vec![], blocks)).is_err());
     }
 
     #[test]

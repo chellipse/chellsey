@@ -1,7 +1,7 @@
 //! Elaboration: HIR → the BB-form IR. Purely mechanical (hir_design.org §8.5):
 //! regions become blocks, `Break` becomes a branch to the target region's exit
 //! block, the canonical `loop` becomes a header block plus back edge, and a
-//! `switch` region's `Case`/`Default` markers become the dispatch chain. All
+//! `switch` region's `Case`/`Default` markers become a `Switch` terminator. All
 //! desugaring already happened at hir-gen; elaborating verified HIR cannot
 //! fail, so this stage is infallible — malformed input is a compiler bug the
 //! HIR/IR verifiers catch on either side.
@@ -30,8 +30,6 @@ fn function(func: &hir::Function) -> Function {
         blocks: vec![entry],
         current: 0,
         terminated: false,
-        // fresh values (the switch dispatch compares) number after hir's temps
-        next_reg: func.temps,
         exits: HashMap::new(),
         labels: HashMap::new(),
         switches: Vec::new(),
@@ -57,8 +55,8 @@ fn function(func: &hir::Function) -> Function {
 struct SwitchFrame {
     scrut: Value,
     ty: Type,
-    span: Span,
-    cases: Vec<(i64, Option<i64>, BlockId)>,
+    signed: bool,
+    cases: Vec<(i64, i64, BlockId)>,
     default: Option<BlockId>,
 }
 
@@ -70,7 +68,6 @@ struct Elab {
     // items are elaborated into dead blocks rather than dropped (they can
     // still contain jump targets).
     terminated: bool,
-    next_reg: u32,
     // Region id → its exit block, created lazily by the first `Break` to it:
     // a region nothing breaks out of adds no block.
     exits: HashMap<hir::RegionId, BlockId>,
@@ -104,12 +101,6 @@ impl Elab {
         self.blocks[self.current]
             .insts
             .push(Inst { kind, span: span.clone() });
-    }
-
-    fn new_reg(&mut self) -> RegId {
-        let r = RegId(self.next_reg);
-        self.next_reg += 1;
-        r
     }
 
     /// The exit block of a region, created on first demand.
@@ -182,11 +173,12 @@ impl Elab {
 
                 self.switch_to(cont_bb);
             }
-            hir::RegionKind::Switch { ty, scrut, body } => {
+            hir::RegionKind::Switch { ty, signed, scrut, body } => {
                 // The markers in the body register themselves in the frame as
-                // they are reached; the dispatch chain is built afterwards.
-                // Items before the first marker are unreachable but still
-                // elaborated — into `body_entry`, which nothing branches to.
+                // they are reached; the `Switch` terminator is built afterwards
+                // from the frame. Items before the first marker are unreachable
+                // but still elaborated — into `body_entry`, which nothing
+                // branches to.
                 let dispatch_bb = self.new_block();
                 let exit_bb = self.exit_for(region.id); // `Break`'s target
                 let body_entry = self.new_block();
@@ -196,7 +188,7 @@ impl Elab {
                 self.switches.push(SwitchFrame {
                     scrut: value(scrut),
                     ty: *ty,
-                    span: region.span.clone(),
+                    signed: *signed,
                     cases: Vec::new(),
                     default: None,
                 });
@@ -206,55 +198,26 @@ impl Elab {
                 }
                 let frame = self.switches.pop().unwrap();
 
-                // The dispatch: compare the discriminant against each case
-                // value in turn, falling to default (or the exit) if none match.
+                // The dispatch block's terminator: an abstract switch, or a
+                // plain branch to the default (or the exit) when the switch
+                // has no cases at all. The backend chooses the strategy.
                 self.switch_to(dispatch_bb);
-                for &(lo, hi, target) in &frame.cases {
-                    let t = self.new_reg();
-                    match hi {
-                        None => {
-                            self.emit(
-                                InstKind::ICmp {
-                                    dst: t,
-                                    pred: IPred::Eq,
-                                    lhs: frame.scrut,
-                                    rhs: Value::Const(lo),
-                                    ty: frame.ty,
-                                },
-                                &frame.span,
-                            );
-                        }
-                        Some(hi) => {
-                            let diff = self.new_reg();
-                            self.emit(
-                                InstKind::IBin {
-                                    dst: diff,
-                                    op: IBinOp::Sub,
-                                    lhs: frame.scrut,
-                                    rhs: Value::Const(lo),
-                                    ty: frame.ty,
-                                    flags: UbFlags::default(),
-                                },
-                                &frame.span,
-                            );
-                            let span_hi = (hi as u64).wrapping_sub(lo as u64) as i64;
-                            self.emit(
-                                InstKind::ICmp {
-                                    dst: t,
-                                    pred: IPred::ULe,
-                                    lhs: Value::Reg(diff),
-                                    rhs: Value::Const(span_hi),
-                                    ty: frame.ty,
-                                },
-                                &frame.span,
-                            );
-                        }
-                    }
-                    let next = self.new_block();
-                    self.set_term(Terminator::cond_br(Value::Reg(t), target, next));
-                    self.switch_to(next);
+                let default = frame.default.unwrap_or(exit_bb);
+                if frame.cases.is_empty() {
+                    self.set_term(Terminator::br(default));
+                } else {
+                    self.set_term(Terminator::Switch {
+                        scrut: frame.scrut,
+                        ty: frame.ty,
+                        signed: frame.signed,
+                        cases: frame
+                            .cases
+                            .into_iter()
+                            .map(|(lo, hi, target)| (lo, hi, BlockCall::new(target)))
+                            .collect(),
+                        default: BlockCall::new(default),
+                    });
                 }
-                self.set_term(Terminator::br(frame.default.unwrap_or(exit_bb)));
 
                 self.switch_to(exit_bb);
             }
@@ -315,7 +278,7 @@ impl Elab {
                         .switches
                         .last_mut()
                         .expect("the HIR verifier kept `case` inside a switch");
-                    frame.cases.push((*value, None, bb));
+                    frame.cases.push((*value, *value, bb));
                     // fall through from the preceding code into this case
                     if !self.terminated {
                         self.set_term(Terminator::br(bb));
@@ -328,7 +291,7 @@ impl Elab {
                         .switches
                         .last_mut()
                         .expect("the HIR verifier kept `case` inside a switch");
-                    frame.cases.push((*lo, Some(*hi), bb));
+                    frame.cases.push((*lo, *hi, bb));
                     if !self.terminated {
                         self.set_term(Terminator::br(bb));
                     }
