@@ -446,6 +446,7 @@ pub enum MInst {
     PushRbp,
     MovRbpRsp,
     SubRsp(FrameSize),
+    AndRsp(i32),
     Leave,
     Ret,
     MovImm { dst: Reg, imm: i64 },
@@ -459,6 +460,7 @@ pub enum MInst {
     LoadGot { dst: Reg, sym: String },
     // `lea dst, [rip + sym]`: the address of a data object defined here
     LeaSymbol { dst: Reg, sym: String },
+    LeaRsp { dst: Reg, offset: OutgoingOffset },
     Alu { op: AluOp, dst: Reg, src: Reg },
     IMul { dst: Reg, src: Reg },
     Cqo,
@@ -730,6 +732,12 @@ impl InstSink for Encoder {
                 self.modrm(0b11, 5, RSP_CODE);
                 self.le32(size.bytes());
             }
+            MInst::AndRsp(mask) => {
+                self.rex_w(0, RSP_CODE);
+                self.b(0x81);
+                self.modrm(0b11, 4, RSP_CODE);
+                self.le32(mask);
+            }
             MInst::Leave => self.b(0xC9),
             MInst::RepMovsb => {
                 self.b(0xF3);
@@ -816,6 +824,11 @@ impl InstSink for Encoder {
                     addend: -4,
                 });
                 self.le32(0);
+            }
+            MInst::LeaRsp { dst, offset } => {
+                self.rex_w(dst.code(), RSP_CODE);
+                self.b(0x8D);
+                self.mem_rsp(dst.code(), offset.disp());
             }
             MInst::Alu { op, dst, src } => {
                 self.rex_w(src.code(), dst.code());
@@ -1049,6 +1062,9 @@ impl InstSink for AsmRenderer {
             MInst::SubRsp(size) => {
                 let _ = write!(self.out, "sub rsp, {}", size.bytes());
             }
+            MInst::AndRsp(mask) => {
+                let _ = write!(self.out, "and rsp, {mask}");
+            }
             MInst::Leave => self.out.push_str("leave"),
             MInst::RepMovsb => self.out.push_str("rep movsb"),
             MInst::Ret => self.out.push_str("ret"),
@@ -1103,6 +1119,9 @@ impl InstSink for AsmRenderer {
             }
             MInst::LeaSymbol { dst, sym } => {
                 let _ = write!(self.out, "lea {}, [rip + {sym}]", dst.name64());
+            }
+            MInst::LeaRsp { dst, offset } => {
+                let _ = write!(self.out, "lea {}, [rsp+{}]", dst.name64(), offset.disp());
             }
             MInst::Alu { op, dst, src } => {
                 let _ = write!(
@@ -1568,6 +1587,10 @@ mod tests {
         }
         insts.push(MInst::Jmp(LabelId(1)));
         insts.push(MInst::Label(LabelId(1)));
+        insts.push(MInst::AndRsp(-32));
+        insts.push(MInst::AndRsp(-4096));
+        insts.push(MInst::LeaRsp { dst: Reg::Rax, offset: OutgoingOffset::new(32) });
+        insts.push(MInst::LeaRsp { dst: Reg::R9, offset: OutgoingOffset::new(256) });
         insts.push(MInst::Call { callee: "ext_fn".into() });
         insts.push(MInst::RepMovsb);
         insts.push(MInst::Lea { dst: Reg::Rsi, addr: Mem::Incoming(IncomingOffset::new(24)) });

@@ -424,24 +424,39 @@ impl Parser {
             }
             self.cursor = save;
         }
-        let (storage, func_specs, base, spec_attrs, item_lo, name, mut derived, trailing_attrs) =
-            match self.parse_decl_head()? {
-                DeclHead::Tag(spec, attrs) => {
-                    let kind = ExtDeclKind::TagDecl(spec, attrs);
-                    return Ok(ExtDecl { kind, span: self.spanned(lo) });
-                }
-                DeclHead::EnumTag(spec, attrs) => {
-                    let kind = ExtDeclKind::EnumDecl(spec, attrs);
-                    return Ok(ExtDecl { kind, span: self.spanned(lo) });
-                }
-                DeclHead::Item(item) => item,
-            };
+        let (
+            storage,
+            func_specs,
+            base,
+            spec_attrs,
+            aligns,
+            item_lo,
+            name,
+            mut derived,
+            trailing_attrs,
+        ) = match self.parse_decl_head()? {
+            DeclHead::Tag(spec, attrs) => {
+                let kind = ExtDeclKind::TagDecl(spec, attrs);
+                return Ok(ExtDecl { kind, span: self.spanned(lo) });
+            }
+            DeclHead::EnumTag(spec, attrs) => {
+                let kind = ExtDeclKind::EnumDecl(spec, attrs);
+                return Ok(ExtDecl { kind, span: self.spanned(lo) });
+            }
+            DeclHead::Item(item) => item,
+        };
 
         // `{` opens a function definition when the sole declarator derives a
         // function first (6.9.2).
         if self.at(TokenKind::Punct(Punct::LBrace)) {
             if !matches!(derived.first(), Some(Derived::Func { .. })) {
                 return Err(self.error("expected ';'"));
+            }
+            if let Some(first) = aligns.first() {
+                return Err(first
+                    .span
+                    .clone()
+                    .into_error(anyhow!("alignment specifier is not allowed on a function")));
             }
             let Derived::Func { params, varargs, empty_parens, attrs: func_derived_attrs, .. } =
                 derived.remove(0)
@@ -502,13 +517,14 @@ impl Parser {
             derived,
             trailing_attrs,
         )?;
-        Ok(ExtDecl { kind: ExtDeclKind::Decl(decls), span: self.spanned(lo) })
+        Ok(ExtDecl { kind: ExtDeclKind::Decl(decls, aligns), span: self.spanned(lo) })
     }
 
     /// Parse `declaration-specifiers` and the first declarator (6.7.1), shared
     /// by external declarations, function definitions, and block declarations.
     fn parse_decl_head(&mut self) -> Result<DeclHead> {
-        let (storage, func_specs, base_ty, quals, spec_attrs) = self.parse_type_specifiers(true)?;
+        let (storage, func_specs, base_ty, quals, spec_attrs, aligns) =
+            self.parse_type_specifiers(true)?;
         let base = qualified_base(quals, base_ty);
         if self.at(TokenKind::Punct(Punct::SemiColon)) {
             // `struct S;`, `struct S { ... };`: the declaration is the tag's
@@ -532,6 +548,7 @@ impl Parser {
             func_specs,
             base,
             spec_attrs,
+            aligns,
             item_lo,
             name,
             derived,
@@ -642,6 +659,7 @@ impl Parser {
     /// canonical `CType` (FE-13). Order is free (6.7.2p2: `int long unsigned`
     /// is legal), so the run is gathered into counts first and validated as a
     /// combination. `struct`/`union`/`enum`/`_BitInt`/`_Complex` are TBD.
+    #[allow(clippy::type_complexity)]
     fn parse_type_specifiers(
         &mut self,
         allow_storage: bool,
@@ -651,6 +669,7 @@ impl Parser {
         ParsedBase,
         Quals,
         Vec<Attr>,
+        Vec<AlignSpec>,
     )> {
         // the base-type keyword, at most one of: void bool char int float double
         let mut base: Option<Kw> = None;
@@ -660,6 +679,8 @@ impl Parser {
         let mut enumeration: Option<Rc<EnumSpec>> = None;
         // attribute specifiers anywhere in the run (6.7.13)
         let mut attrs: Vec<Attr> = Vec::new();
+        // alignment specifiers (`alignas`/`_Alignas`, 6.7.5)
+        let mut aligns: Vec<AlignSpec> = Vec::new();
         // type qualifiers (6.7.4), in any position and any number of times
         let mut quals = Quals::NONE;
         let mut signed: Option<bool> = None;
@@ -773,7 +794,25 @@ impl Parser {
                     }
                 }
                 Kw::alignas => {
-                    return Err(self.error("`alignas` is not yet supported (TBD)"));
+                    if !allow_storage {
+                        return Err(self.error("alignment specifier is not allowed in a type name"));
+                    }
+                    let align_lo = self.cursor;
+                    self.consume(1);
+                    self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+                    let is_type = match self.peek().map(|t| &t.kind) {
+                        Ok(TokenKind::Kw(Kw::attribute)) => true,
+                        Ok(kind) => self.is_type_start(kind),
+                        Err(_) => false,
+                    };
+                    let kind = if is_type {
+                        AlignSpecKind::Type(self.parse_type_name()?)
+                    } else {
+                        AlignSpecKind::Expr(self.nested("expression", Self::parse_cond)?)
+                    };
+                    self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                    aligns.push(AlignSpec { kind, span: self.spanned(align_lo) });
+                    continue;
                 }
                 Kw::_struct | Kw::union => {
                     if record.is_some() {
@@ -808,14 +847,14 @@ impl Parser {
                 return Err(self.error("two base types in one specifier run"));
             }
             let base = ParsedBase::Enum { quals: Quals::NONE, spec };
-            return Ok((storage, func_specs, base, quals, attrs));
+            return Ok((storage, func_specs, base, quals, attrs, aligns));
         }
         if let Some(spec) = record {
             if typedef_name.is_some() || base.is_some() || signed.is_some() || short || longs > 0 {
                 return Err(self.error("two base types in one specifier run"));
             }
             let base = ParsedBase::Record { quals: Quals::NONE, spec };
-            return Ok((storage, func_specs, base, quals, attrs));
+            return Ok((storage, func_specs, base, quals, attrs, aligns));
         }
 
         // A typedef name *is* the type: a keyword specifier after it
@@ -833,6 +872,7 @@ impl Parser {
                 ParsedBase::Typedef(typedef_name.unwrap(), quals),
                 quals,
                 attrs,
+                aligns,
             ));
         }
 
@@ -875,7 +915,14 @@ impl Parser {
             None => return Err(self.error("expected a type specifier")),
             Some(_) => unreachable!("base is only set to a base-type keyword"),
         };
-        Ok((storage, func_specs, ParsedBase::Type(ty), quals, attrs))
+        Ok((
+            storage,
+            func_specs,
+            ParsedBase::Type(ty),
+            quals,
+            attrs,
+            aligns,
+        ))
     }
 
     /// `struct-or-union identifier? { member-declaration-list }` or
@@ -944,7 +991,7 @@ impl Parser {
                 matches!(tok.kind, TokenKind::Kw(Kw::attribute)) || self.is_type_start(&tok.kind)
             });
         let fixed = if fixed_colon && self.eat(TokenKind::Punct(Punct::Colon)) {
-            let (_, _, fixed_base, _, _) = self.parse_type_specifiers(false)?;
+            let (_, _, fixed_base, _, _, _) = self.parse_type_specifiers(false)?;
             match fixed_base {
                 ParsedBase::Type(CType::Int(i)) => Some(i),
                 _ => return Err(self.error_at(lo, "invalid `enum` underlying type")),
@@ -1015,7 +1062,7 @@ impl Parser {
             // Member names live in the record's own name space (6.2.3), so
             // they are never bound in the lexer-hack scopes: `T T;` declares
             // a member `T` and leaves the typedef `T` visible.
-            let (_, _, base_ty, quals, spec_attrs) = self.parse_type_specifiers(false)?;
+            let (_, _, base_ty, quals, spec_attrs, _) = self.parse_type_specifiers(false)?;
             let base = qualified_base(quals, base_ty);
             // specifiers alone: an anonymous member, or a nested tag declaration
             if self.eat(TokenKind::Punct(Punct::SemiColon)) {
@@ -1238,7 +1285,7 @@ impl Parser {
         if self.at_c23_attr_start() {
             return Err(self.error("expected a type specifier"));
         }
-        let (_, _, base_ty, quals, spec_attrs) = self.parse_type_specifiers(false)?;
+        let (_, _, base_ty, quals, spec_attrs, _) = self.parse_type_specifiers(false)?;
         let base = qualified_base(quals, base_ty);
         let (_, derived, trailing) = self.parse_declarator(Naming::Abstract)?;
         let mut attrs = spec_attrs;
@@ -1315,8 +1362,14 @@ impl Parser {
                 return Err(self.error("variadic functions are not yet supported (TBD)"));
             }
             let lo = self.cursor;
-            let (storage, func_specs, base_ty, quals, spec_attrs) =
+            let (storage, func_specs, base_ty, quals, spec_attrs, aligns) =
                 self.parse_type_specifiers(true)?;
+            if let Some(first) = aligns.first() {
+                return Err(first
+                    .span
+                    .clone()
+                    .into_error(anyhow!("alignment specifier is not allowed on a parameter")));
+            }
             let base = qualified_base(quals, base_ty);
             let (name, derived, trailing_attrs) = self.parse_declarator(Naming::Optional)?;
             // The parameter's declarator is complete, so a name it declares
@@ -1382,7 +1435,7 @@ impl Parser {
 
     fn parse_decl(&mut self) -> Result<Stmt> {
         let lo = self.cursor;
-        let (storage, func_specs, base, spec_attrs, item_lo, name, derived, trailing_attrs) =
+        let (storage, func_specs, base, spec_attrs, aligns, item_lo, name, derived, trailing_attrs) =
             match self.parse_decl_head()? {
                 DeclHead::Tag(spec, attrs) => {
                     let kind = StmtKind::TagDecl(spec);
@@ -1405,7 +1458,7 @@ impl Parser {
             trailing_attrs,
         )?;
         Ok(Stmt {
-            kind: StmtKind::Decl(declarators),
+            kind: StmtKind::Decl(declarators, aligns),
             attrs: Vec::new(),
             span: self.spanned(lo),
         })
@@ -2259,13 +2312,14 @@ enum DeclHead {
 }
 
 // The storage class, function specifiers, base type, specifier attributes,
-// the declarator's first token, its name, its derivations, and the
-// attributes after it.
+// alignment specifiers, the declarator's first token, its name, its
+// derivations, and the attributes after it.
 type DeclItem = (
     Option<StorageClass>,
     FuncSpecs,
     ParsedBase,
     Vec<Attr>,
+    Vec<AlignSpec>,
     usize,
     String,
     Vec<Derived>,

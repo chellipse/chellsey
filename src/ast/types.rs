@@ -1042,12 +1042,23 @@ pub enum ExtDeclKind {
     // `ret ident(params) { body }` (N3220 6.9.2)
     FuncDef { header: FuncHeader, body: Stmt },
     // `specifiers init-declarator-list ;` (N3220 6.7.1, 6.9)
-    Decl(Vec<InitDeclarator>),
+    Decl(Vec<InitDeclarator>, Vec<AlignSpec>),
     // `struct-or-union-specifier ;`: declares or defines only the tag
     // (6.7.3.4), with the specifier run's attributes
     TagDecl(Rc<RecordSpec>, Vec<Attr>),
     // `enum-specifier ;`: declares or defines only the tag (6.7.2.2)
     EnumDecl(Rc<EnumSpec>, Vec<Attr>),
+}
+
+pub struct AlignSpec {
+    pub kind: AlignSpecKind,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub enum AlignSpecKind {
+    Type(ParsedType),
+    Expr(Expr),
 }
 
 #[derive(Debug)]
@@ -1158,7 +1169,7 @@ pub enum StmtKind {
         kind: LabelKind,
         body: Option<Box<Stmt>>,
     },
-    Decl(Vec<InitDeclarator>),
+    Decl(Vec<InitDeclarator>, Vec<AlignSpec>),
     TagDecl(Rc<RecordSpec>),
     EnumDecl(Rc<EnumSpec>),
     // a block-scope `_Static_assert` declaration (6.7.12); checked in sema, emits no code
@@ -1365,6 +1376,14 @@ impl fmt::Debug for Stmt {
 impl fmt::Debug for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Expr").field("kind", &self.kind).finish()
+    }
+}
+
+impl fmt::Debug for AlignSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlignSpec")
+            .field("kind", &self.kind)
+            .finish()
     }
 }
 

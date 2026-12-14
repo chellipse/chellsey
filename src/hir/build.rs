@@ -387,14 +387,19 @@ impl FnGen {
         span: &Span,
     ) -> TempId {
         match place {
-            HirPlace::Slot(local) => self.load(items, *local, ty, span),
-            HirPlace::Mem(addr) => {
+            HirPlace::Slot(local)
+                if !matches!(self.locals[local.0 as usize].ty, Type::Agg { .. }) =>
+            {
+                self.load(items, *local, ty, span)
+            }
+            _ => {
+                let addr = self.place_addr(items, place, span);
                 let dst = self.new_temp();
                 self.emit(
                     items,
                     InstKind::LoadPtr {
                         dst,
-                        addr: *addr,
+                        addr,
                         ty: ty.machine_ty(),
                         signed: ty.is_signed(),
                         volatile: false,
@@ -415,12 +420,19 @@ impl FnGen {
         span: &Span,
     ) {
         match place {
-            HirPlace::Slot(local) => self.store(items, *local, val, ty, span),
-            HirPlace::Mem(addr) => self.emit(
-                items,
-                InstKind::StorePtr { addr: *addr, val, ty, volatile: false },
-                span,
-            ),
+            HirPlace::Slot(local)
+                if !matches!(self.locals[local.0 as usize].ty, Type::Agg { .. }) =>
+            {
+                self.store(items, *local, val, ty, span)
+            }
+            _ => {
+                let addr = self.place_addr(items, place, span);
+                self.emit(
+                    items,
+                    InstKind::StorePtr { addr, val, ty, volatile: false },
+                    span,
+                );
+            }
         }
     }
 
@@ -693,25 +705,47 @@ impl FnGen {
 
     fn declare_locals(&mut self, items: &mut Vec<Item>, decls: &[CheckedLocalDecl]) {
         for decl in decls {
-            let ty = match decl.kind() {
-                LocalKind::Scalar { ty, .. } => ty.machine_ty(),
-                LocalKind::Array { layout, .. } => array_storage_ty(*layout),
+            let slot_ty = match decl.kind() {
+                LocalKind::Scalar { ty, .. } => {
+                    let mty = ty.machine_ty();
+                    match decl.align() {
+                        Some(a) if (a as usize) > mty.align() => {
+                            Type::Agg { size: mty.size(), align: a as usize }
+                        }
+                        _ => mty,
+                    }
+                }
+                LocalKind::Array { layout, .. } => {
+                    let mut layout = *layout;
+                    if let Some(a) = decl.align() {
+                        layout.align = layout.align.max(a);
+                    }
+                    array_storage_ty(layout)
+                }
                 LocalKind::Record { layout, .. } => {
+                    let mut layout = *layout;
+                    if let Some(a) = decl.align() {
+                        layout.align = layout.align.max(a);
+                    }
                     Type::Agg { size: layout.size as usize, align: layout.align as usize }
                 }
             };
-            let local = self.new_local(ty);
+            let local = self.new_local(slot_ty);
             // Binding precedes initializer (N3220 6.2.1p7), matching sema.
             self.bind_local(decl.obj(), local);
             match decl.kind() {
-                LocalKind::Scalar { init: Some(init), .. } => {
+                LocalKind::Scalar { ty, init: Some(init) } => {
                     let val = self.val(items, init);
-                    self.store(items, local, val, ty, &decl.span);
+                    self.write_place(
+                        items,
+                        &HirPlace::Slot(local),
+                        val,
+                        ty.machine_ty(),
+                        &decl.span,
+                    );
                 }
-                LocalKind::Array { layout, init: Some(init) } => {
-                    self.init_array(items, local, layout.size, init, &decl.span);
-                }
-                LocalKind::Record { layout, init: Some(init) } => {
+                LocalKind::Array { layout, init: Some(init) }
+                | LocalKind::Record { layout, init: Some(init) } => {
                     self.init_array(items, local, layout.size, init, &decl.span);
                 }
                 _ => {}

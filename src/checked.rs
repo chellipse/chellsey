@@ -791,6 +791,7 @@ impl InitValue {
 pub struct LocalDecl {
     obj: ObjId,
     kind: LocalKind,
+    align: Option<u64>,
     pub(crate) span: Span,
 }
 
@@ -799,7 +800,7 @@ impl LocalDecl {
         if let Some(ref expr) = init {
             assert_eq!(expr.ty(), ty, "local initializer must match scalar type");
         }
-        Self { obj, kind: LocalKind::Scalar { ty, init }, span }
+        Self { obj, kind: LocalKind::Scalar { ty, init }, align: None, span }
     }
 
     /// An array local; `init` holds element stores whose values all have the
@@ -811,7 +812,12 @@ impl LocalDecl {
         span: Span,
     ) -> Self {
         let init = init.map(|stores| ArrayInit::new(stores, layout.size));
-        Self { obj, kind: LocalKind::Array { layout, init }, span }
+        Self {
+            obj,
+            kind: LocalKind::Array { layout, init },
+            align: None,
+            span,
+        }
     }
 
     // A structure or union, initialized by a brace list's stores, or by a
@@ -823,7 +829,17 @@ impl LocalDecl {
         span: Span,
     ) -> Self {
         let init = init.map(|stores| ArrayInit::new(stores, layout.size));
-        Self { obj, kind: LocalKind::Record { layout, init }, span }
+        Self {
+            obj,
+            kind: LocalKind::Record { layout, init },
+            align: None,
+            span,
+        }
+    }
+
+    pub(crate) fn with_align(mut self, align: Option<u64>) -> Self {
+        self.align = align;
+        self
     }
 
     pub fn obj(&self) -> ObjId {
@@ -832,6 +848,10 @@ impl LocalDecl {
 
     pub fn kind(&self) -> &LocalKind {
         &self.kind
+    }
+
+    pub fn align(&self) -> Option<u64> {
+        self.align
     }
 }
 

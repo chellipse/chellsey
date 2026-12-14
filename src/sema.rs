@@ -5,11 +5,12 @@ use std::rc::Rc;
 use anyhow::anyhow;
 
 use crate::ast::{
-    self, ArrayDim, BinOp, CType, Derived, Designator, Enum, EnumDef, EnumRef, EnumSpec,
-    Enumerator, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncSpecs, FuncTy, GenericAssoc,
-    GenericCtrl, InitDeclarator, InitItem, Initializer, IntTy, Layout, MAX_OBJECT_SIZE, Member,
-    MemberDecl, OffsetofStep, ParsedBase, ParsedType, Quals, Record, RecordDef, RecordKind,
-    RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
+    self, AlignSpec, AlignSpecKind, ArrayDim, BinOp, CType, Derived, Designator, Enum, EnumDef,
+    EnumRef, EnumSpec, Enumerator, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncSpecs, FuncTy,
+    GenericAssoc, GenericCtrl, InitDeclarator, InitItem, Initializer, IntTy, Layout,
+    MAX_OBJECT_SIZE, Member, MemberDecl, OffsetofStep, ParsedBase, ParsedType, Quals, Record,
+    RecordDef, RecordKind, RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass,
+    TranslationUnit, UnOp,
 };
 use crate::checked::{
     self, AggExpr, BreakTarget, CallArg, Callee, CheckedFuncTy, ForInit, InitValue, IntUnOp,
@@ -859,9 +860,15 @@ impl Sema {
                     self.check_attrs(&attrs)?;
                     self.resolve_enum(&spec, true)?;
                 }
-                ExtDeclKind::Decl(items) => {
+                ExtDeclKind::Decl(items, aligns) => {
+                    let (has_alignas, _) = self.resolve_align_specs(aligns)?;
                     for item in items {
                         if item.storage == Some(StorageClass::Typedef) {
+                            if has_alignas {
+                                return Err(item.span.into_error(anyhow!(
+                                    "alignment specifier is not allowed on a typedef"
+                                )));
+                            }
                             self.declare_typedef(item)?;
                             continue;
                         }
@@ -882,6 +889,11 @@ impl Sema {
                             )?;
                         }
                         if let Some(header) = func_header {
+                            if has_alignas {
+                                return Err(item.span.into_error(anyhow!(
+                                    "alignment specifier is not allowed on a function declaration"
+                                )));
+                            }
                             if item.init.is_some() {
                                 return Err(item.span.clone().into_error(anyhow!(
                                     "function `{}` cannot have an initializer",
@@ -894,9 +906,21 @@ impl Sema {
                         }
                         match split_func_declarator(item)? {
                             ExtItem::Func(header, header_span) => {
+                                if has_alignas {
+                                    return Err(header_span.into_error(anyhow!(
+                                        "alignment specifier is not allowed on a function declaration"
+                                    )));
+                                }
                                 self.declare_func(header, false, true, &header_span)?;
                             }
-                            ExtItem::Obj(item) => self.declare_static(item, true)?,
+                            ExtItem::Obj(item) => {
+                                if has_alignas {
+                                    return Err(item.span.into_error(anyhow!(
+                                        "alignment specifier on a file-scope object is not yet supported (TBD)"
+                                    )));
+                                }
+                                self.declare_static(item, true)?;
+                            }
                         }
                     }
                 }
@@ -2104,18 +2128,80 @@ impl Sema {
         })
     }
 
+    fn resolve_align_specs(
+        &mut self,
+        aligns: Vec<AlignSpec>,
+    ) -> Result<(bool, Option<(u64, Span)>)> {
+        let has_alignas = !aligns.is_empty();
+        let mut max_align = 0u64;
+        let mut max_span: Option<Span> = None;
+        for spec in aligns {
+            let align = match spec.kind {
+                AlignSpecKind::Type(parsed) => {
+                    let ty = self.resolve_type(parsed, &spec.span)?;
+                    if matches!(ty.unqual_top(), CType::Func(_)) {
+                        return Err(spec.span.into_error(anyhow!(
+                            "invalid application of `alignas` to a function type"
+                        )));
+                    }
+                    require_layout(&ty, "alignas", &spec.span)?.align
+                }
+                AlignSpecKind::Expr(expr) => {
+                    let checked = self.check_unevaluated_val(expr)?;
+                    let span = checked.span().clone();
+                    let Some(ity) = checked.scalar_ty().int() else {
+                        return Err(span.into_error(anyhow!(
+                            "alignment is not an integer constant expression"
+                        )));
+                    };
+                    let Some(v) = checked.const_val.into_ice()? else {
+                        return Err(span.into_error(anyhow!(
+                            "alignment is not an integer constant expression"
+                        )));
+                    };
+                    if ity.is_signed() && v < 0 {
+                        return Err(span.into_error(anyhow!("requested alignment is negative")));
+                    }
+                    let a = v as u64;
+                    if a != 0 && !a.is_power_of_two() {
+                        return Err(span
+                            .into_error(anyhow!("requested alignment {a} is not a power of two")));
+                    }
+                    a
+                }
+            };
+            if align > max_align {
+                max_align = align;
+                max_span = Some(spec.span);
+            }
+        }
+        Ok((has_alignas, max_span.map(|s| (max_align, s))))
+    }
+
     fn declare_locals(
         &mut self,
         func: FuncId,
         declarators: Vec<InitDeclarator>,
+        aligns: Vec<AlignSpec>,
     ) -> Result<Vec<LocalDecl>> {
+        let (has_alignas, explicit_align) = self.resolve_align_specs(aligns)?;
         let mut out = Vec::with_capacity(declarators.len());
         for item in declarators {
             if item.storage == Some(StorageClass::Typedef) {
+                if has_alignas {
+                    return Err(item
+                        .span
+                        .into_error(anyhow!("alignment specifier is not allowed on a typedef")));
+                }
                 self.declare_typedef(item)?;
                 continue;
             }
             if let Some(header) = self.typedef_func_header(&item) {
+                if has_alignas {
+                    return Err(item.span.into_error(anyhow!(
+                        "alignment specifier is not allowed on a function declaration"
+                    )));
+                }
                 if item.init.is_some() {
                     return Err(item.span.clone().into_error(anyhow!(
                         "function `{}` cannot have an initializer",
@@ -2128,6 +2214,11 @@ impl Sema {
             }
             match split_func_declarator(item)? {
                 ExtItem::Func(header, span) => {
+                    if has_alignas {
+                        return Err(span.into_error(anyhow!(
+                            "alignment specifier is not allowed on a function declaration"
+                        )));
+                    }
                     self.declare_func(header, false, false, &span)?;
                 }
                 // block-scope `static`/`extern` objects have static storage
@@ -2138,21 +2229,42 @@ impl Sema {
                         Some(StorageClass::Static | StorageClass::Extern)
                     ) =>
                 {
+                    if has_alignas {
+                        return Err(item.span.into_error(anyhow!(
+                            "alignment specifier on a `static` object is not yet supported (TBD)"
+                        )));
+                    }
                     self.declare_static(item, false)?;
                 }
                 ExtItem::Obj(item) => {
-                    out.push(self.declare_local(func, item)?);
+                    out.push(self.declare_local(
+                        func,
+                        item,
+                        has_alignas,
+                        explicit_align.as_ref(),
+                    )?);
                 }
             }
         }
         Ok(out)
     }
 
-    fn declare_local(&mut self, func: FuncId, item: InitDeclarator) -> Result<LocalDecl> {
+    fn declare_local(
+        &mut self,
+        func: FuncId,
+        item: InitDeclarator,
+        has_alignas: bool,
+        explicit_align: Option<&(u64, Span)>,
+    ) -> Result<LocalDecl> {
         self.check_attrs(&item.attrs)?;
         check_storage_class(item.storage, StorageCtx::Block, false, &item.span)?;
         check_func_specs(item.func_specs, "variable", Some(&item.name), &item.span)?;
         let register = item.storage == Some(StorageClass::Register);
+        if register && has_alignas {
+            return Err(item.span.into_error(anyhow!(
+                "alignment specifier is not allowed on a `register` declaration"
+            )));
+        }
         let name = item.name;
         let ty = self.resolve_type(item.ty, &item.span)?;
         let mut init = item.init;
@@ -2203,6 +2315,17 @@ impl Sema {
             }
         };
         let (qual_ty, obj_ty) = self.resolve_complete_object(ty, &name, &item.span)?;
+        let align = if let Some(&(req_align, ref align_span)) = explicit_align {
+            let nat_align = qual_ty.layout().expect("complete object has layout").align;
+            if req_align < nat_align {
+                return Err(align_span.clone().into_error(anyhow!(
+                    "requested alignment {req_align} is less than natural alignment {nat_align} of `{qual_ty}`"
+                )));
+            }
+            Some(req_align)
+        } else {
+            None
+        };
         if self.scopes.lookup_current(&name).is_some() {
             return Err(item.span.into_error(anyhow!("redeclaration of `{name}`")));
         }
@@ -2241,7 +2364,7 @@ impl Sema {
                     }
                     (None, None) => None,
                 };
-                Ok(LocalDecl::array(obj, layout, stores, item.span))
+                Ok(LocalDecl::array(obj, layout, stores, item.span).with_align(align))
             }
             ObjectTy::Record { layout, .. } => {
                 let stores = match init {
@@ -2256,7 +2379,7 @@ impl Sema {
                     }
                     None => None,
                 };
-                Ok(LocalDecl::record(obj, layout, stores, item.span))
+                Ok(LocalDecl::record(obj, layout, stores, item.span).with_align(align))
             }
             ObjectTy::Scalar(scalar) => {
                 let init = match init {
@@ -2271,7 +2394,7 @@ impl Sema {
                     }
                     None => None,
                 };
-                Ok(LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span))
+                Ok(LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span).with_align(align))
             }
         }
     }
@@ -3130,8 +3253,8 @@ impl Sema {
                 self.resolve_enum(&spec, true)?;
                 Ok(checked::Stmt::empty(span))
             }
-            StmtKind::Decl(decls) => {
-                let locals = self.declare_locals(func, decls)?;
+            StmtKind::Decl(decls, aligns) => {
+                let locals = self.declare_locals(func, decls, aligns)?;
                 if locals.is_empty() {
                     Ok(checked::Stmt::empty(span))
                 } else {
@@ -3253,11 +3376,11 @@ impl Sema {
                         this.resolve_enum(&spec, true)?;
                         None
                     }
-                    StmtKind::Decl(decls) => {
+                    StmtKind::Decl(decls, aligns) => {
                         // `static`/`extern` objects are accepted here in
                         // every mode: C23 dropped C17 6.8.5p3's restriction,
                         // which gcc and clang diagnose only under -pedantic
-                        let locals = this.declare_locals(func, decls)?;
+                        let locals = this.declare_locals(func, decls, aligns)?;
                         if locals.is_empty() {
                             None
                         } else {

@@ -30,21 +30,39 @@ type Result<T> = std::result::Result<T, Error>;
 // Single source of truth for SSA spill-slot width and scratch registers used
 // by instruction selection.
 const SPILL_WIDTH: ScalarWidth = ScalarWidth::B8;
+// Maximum supported stack realignment for over-aligned local objects.
+const MAX_LOCAL_ALIGN: usize = 4096;
+
+#[derive(Debug, Clone, Copy)]
+pub enum LocalLoc {
+    Rbp(FrameOffset),
+    Rsp(OutgoingOffset),
+}
+
+impl LocalLoc {
+    fn mem(self) -> Mem {
+        match self {
+            Self::Rbp(off) => Mem::Frame(off),
+            Self::Rsp(off) => Mem::Outgoing(off),
+        }
+    }
+}
 
 /// Single owner of stack-frame offsets for one function: fixed SSA spill slots
-/// at `[rbp - SPILL_WIDTH*(v+1)]`, sized/aligned local objects below them,
-/// incoming stack parameters above `rbp`, and a fixed outgoing call-argument
-/// area at `[rsp + 0..outgoing]` sized to the maximum over the function's calls.
-/// An `f80` register's value outgrows its eightbyte, so it spills to its own
-/// 16-byte slot below the fixed ones instead; a function touching `f80` also
-/// gets one 16-byte x87 scratch slot (constants headed for `fld`, the saved
-/// and the truncating control word).
+/// at `[rbp - SPILL_WIDTH*(v+1)]`, sized/aligned local objects below them (or
+/// above `rsp` after dynamic realignment when any local exceeds 16-byte
+/// alignment), incoming stack parameters above `rbp`, and a fixed outgoing
+/// call-argument area at `[rsp + 0..outgoing]` sized to the maximum over the
+/// function's calls. An `f80` register's value outgrows its eightbyte, so it
+/// spills to its own 16-byte slot below the fixed ones instead; a function
+/// touching `f80` also gets one 16-byte x87 scratch slot (constants headed
+/// for `fld`, the saved and the truncating control word).
 #[derive(Debug, Clone)]
 pub struct FrameLayout {
     spills: u32,
     wide_spills: HashMap<RegId, FrameOffset>,
     x87_scratch: Option<FrameOffset>,
-    locals: Vec<FrameOffset>,
+    locals: Vec<LocalLoc>,
     incoming_base: u32,
     incoming: u32,
     outgoing: u32,
@@ -56,6 +74,7 @@ pub struct FrameLayout {
     sret_save: Option<FrameOffset>,
     // the result storage of each call returning an aggregate, by its `dst`
     ret_bufs: HashMap<RegId, FrameOffset>,
+    realign: Option<i32>,
 }
 
 // Bytes of `FrameLayout::stage`: one eightbyte per integer and SSE
@@ -135,6 +154,8 @@ impl FrameLayout {
             || sig_mentions_f80(sig)
             || insts().any(|i| mentions_f80(&i.kind, decls));
         let x87_scratch = if x87 { Some(slot16(&mut used)?) } else { None };
+        let mut rsp_used = outgoing as usize;
+        let mut max_align = frame_align;
         let mut locals = Vec::with_capacity(func.slots.len());
         let mut reserve = |size: usize, align: usize| -> Result<FrameOffset> {
             used = used
@@ -156,13 +177,23 @@ impl FrameLayout {
             };
             let align = ty.align();
             debug_assert!(size > 0 && align.is_power_of_two());
-            if align > frame_align {
+            if align > MAX_LOCAL_ALIGN {
                 return Err(diag(
                     &func.span,
-                    "over-aligned local objects are not yet supported (TBD)",
+                    "over-aligned local objects (> 4096 bytes) are not yet supported (TBD)",
                 ));
             }
-            locals.push(reserve(size, align)?);
+            if align > frame_align {
+                max_align = max_align.max(align);
+                let off = rsp_used
+                    .checked_next_multiple_of(align)
+                    .ok_or_else(too_large)?;
+                let disp = i32::try_from(off).map_err(|_| too_large())?;
+                rsp_used = off.checked_add(size).ok_or_else(too_large)?;
+                locals.push(LocalLoc::Rsp(OutgoingOffset::new(disp)));
+            } else {
+                locals.push(LocalLoc::Rbp(reserve(size, align)?));
+            }
         }
         let stage = needs_stage.then(|| reserve(STAGE_BYTES, 8)).transpose()?;
         let sret_save = matches!(callee.ret(), RetLoc::AggMemory { .. })
@@ -173,12 +204,13 @@ impl FrameLayout {
             ret_bufs.insert(dst, reserve(size.next_multiple_of(8), 8)?);
         }
 
-        let total = used.checked_add(outgoing as usize).ok_or_else(too_large)?;
+        let total = used.checked_add(rsp_used).ok_or_else(too_large)?;
         let aligned = total
             .checked_next_multiple_of(frame_align)
             .ok_or_else(too_large)?;
         let size = i32::try_from(aligned).map_err(|_| too_large())?;
         let alloc = NonZeroI32::new(size).map(FrameSize::new);
+        let realign = (max_align > frame_align).then_some(-(max_align as i32));
         Ok(Self {
             spills,
             wide_spills,
@@ -191,6 +223,7 @@ impl FrameLayout {
             stage,
             sret_save,
             ret_bufs,
+            realign,
         })
     }
 
@@ -236,8 +269,12 @@ impl FrameLayout {
         OutgoingOffset::new(offset as i32)
     }
 
-    pub fn try_local(&self, slot: SlotId) -> Option<FrameOffset> {
+    pub fn try_local(&self, slot: SlotId) -> Option<LocalLoc> {
         self.locals.get(slot.0 as usize).copied()
+    }
+
+    pub fn realign_mask(&self) -> Option<i32> {
+        self.realign
     }
 
     pub fn incoming(&self, slot: StackSlot) -> IncomingOffset {
@@ -427,32 +464,35 @@ impl<'a> FuncSel<'a> {
         if let Some(size) = self.frame.alloc_size() {
             code.push(MInst::SubRsp(size));
         }
+        if let Some(mask) = self.frame.realign_mask() {
+            code.push(MInst::AndRsp(mask));
+        }
         // Save register parameters before loading stack parameters through
         // `rax` so a convention that passes a register argument in `rax`
         // cannot be clobbered. Each parameter is stored at its scalar width;
         // typed loads canonicalize narrow values without relying on high bits
         // of registers or stack slots.
         for (i, reg, pass) in self.plan.reg_args() {
-            let offset = self.local_offset(SlotId(i as u32), &self.func.span)?;
-            code.push(MInst::Store { addr: Mem::Frame(offset), src: reg, width: pass.width() });
+            let addr = self.local_mem(SlotId(i as u32), &self.func.span)?;
+            code.push(MInst::Store { addr, src: reg, width: pass.width() });
         }
         for (i, reg, width) in self.plan.xmm_args() {
-            let offset = self.local_offset(SlotId(i as u32), &self.func.span)?;
-            code.push(MInst::FStore { addr: Mem::Frame(offset), src: reg, width });
+            let addr = self.local_mem(SlotId(i as u32), &self.func.span)?;
+            code.push(MInst::FStore { addr, src: reg, width });
         }
         for (i, offset) in self.plan.x87_args() {
-            let local = self.local_offset(SlotId(i as u32), &self.func.span)?;
-            let addr = Mem::Incoming(self.frame.incoming_x87(offset));
-            code.push(MInst::Fld { addr, fmt: X87Mem::F80 });
-            code.push(MInst::Fstp { addr: Mem::Frame(local), fmt: X87Mem::F80 });
+            let addr = self.local_mem(SlotId(i as u32), &self.func.span)?;
+            let src = Mem::Incoming(self.frame.incoming_x87(offset));
+            code.push(MInst::Fld { addr: src, fmt: X87Mem::F80 });
+            code.push(MInst::Fstp { addr, fmt: X87Mem::F80 });
         }
         // Register aggregates land eightbyte by eightbyte in their (padded)
         // slots; the hidden return-storage pointer is kept for `ret`.
         for (i, loc) in self.plan.args().iter().enumerate() {
             if let ArgLoc::AggReg { lo, hi, .. } = *loc {
-                let offset = self.local_offset(SlotId(i as u32), &self.func.span)?;
                 for (k, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
-                    let addr = Mem::Frame(FrameOffset::new(offset.disp() + 8 * k as i32));
+                    let addr =
+                        self.local_mem_at(SlotId(i as u32), &self.func.span, 8 * k as i32)?;
                     store_eightbyte(part, addr, &mut code);
                 }
             }
@@ -462,28 +502,26 @@ impl<'a> FuncSel<'a> {
             code.push(MInst::Store { addr: Mem::Frame(save), src: ptr, width: ScalarWidth::B8 });
         }
         for (i, slot, pass) in self.plan.stack_args() {
-            let offset = self.local_offset(SlotId(i as u32), &self.func.span)?;
+            let addr = self.local_mem(SlotId(i as u32), &self.func.span)?;
             code.push(MInst::Load {
                 dst: Reg::Rax,
                 addr: Mem::Incoming(self.frame.incoming(slot)),
                 mode: LoadMode::from_width(slot.slot_width(), Extend::Zero),
             });
-            code.push(MInst::Store {
-                addr: Mem::Frame(offset),
-                src: Reg::Rax,
-                width: pass.width(),
-            });
+            code.push(MInst::Store { addr, src: Reg::Rax, width: pass.width() });
         }
         // Stack aggregates are copied in once every register is saved.
         for (i, loc) in self.plan.args().iter().enumerate() {
             if let ArgLoc::AggStack { offset, size } = *loc {
-                let local = self.local_offset(SlotId(i as u32), &self.func.span)?;
                 let src = self.frame.incoming_base + offset;
                 code.push(MInst::Lea {
                     dst: Reg::Rsi,
                     addr: Mem::Incoming(IncomingOffset::new(src as i32)),
                 });
-                code.push(MInst::LeaFrame { dst: Reg::Rdi, offset: local });
+                match self.local_loc(SlotId(i as u32), &self.func.span)? {
+                    LocalLoc::Rbp(off) => code.push(MInst::LeaFrame { dst: Reg::Rdi, offset: off }),
+                    LocalLoc::Rsp(off) => code.push(MInst::LeaRsp { dst: Reg::Rdi, offset: off }),
+                }
                 code.push(MInst::MovImm { dst: Reg::Rcx, imm: size as i64 });
                 code.push(MInst::RepMovsb);
             }
@@ -498,10 +536,21 @@ impl<'a> FuncSel<'a> {
         Ok(code)
     }
 
-    fn local_offset(&self, slot: SlotId, span: &Span) -> Result<FrameOffset> {
+    fn local_loc(&self, slot: SlotId, span: &Span) -> Result<LocalLoc> {
         self.frame
             .try_local(slot)
             .ok_or_else(|| diag(span, &format!("internal: stack slot {slot} out of bounds")))
+    }
+
+    fn local_mem(&self, slot: SlotId, span: &Span) -> Result<Mem> {
+        Ok(self.local_loc(slot, span)?.mem())
+    }
+
+    fn local_mem_at(&self, slot: SlotId, span: &Span, add: i32) -> Result<Mem> {
+        Ok(match self.local_loc(slot, span)? {
+            LocalLoc::Rbp(off) => Mem::Frame(FrameOffset::new(off.disp() + add)),
+            LocalLoc::Rsp(off) => Mem::Outgoing(OutgoingOffset::new(off.disp() + add)),
+        })
     }
 
     fn load_val(&self, v: &Value, reg: Reg, code: &mut Vec<MInst>) -> Result<()> {
@@ -974,14 +1023,14 @@ impl<'a> FuncSel<'a> {
                 Ok(())
             }
             InstKind::Load { dst, slot, ty: Type::F80, .. } => {
-                let addr = Mem::Frame(self.local_offset(*slot, &inst.span)?);
+                let addr = self.local_mem(*slot, &inst.span)?;
                 code.push(MInst::Fld { addr, fmt: X87Mem::F80 });
                 self.fstp_spill(*dst, code);
                 Ok(())
             }
             InstKind::Store { slot, val, ty: Type::F80 } => {
                 self.fld(val, Type::F80, code)?;
-                let addr = Mem::Frame(self.local_offset(*slot, &inst.span)?);
+                let addr = self.local_mem(*slot, &inst.span)?;
                 code.push(MInst::Fstp { addr, fmt: X87Mem::F80 });
                 Ok(())
             }
@@ -1035,22 +1084,24 @@ impl<'a> FuncSel<'a> {
             InstKind::Load { dst, slot, ty, signed } => {
                 let mode = mem_load_mode(*ty, *signed)
                     .ok_or_else(|| diag(&inst.span, "unsupported scalar load type (TBD)"))?;
-                let offset = self.local_offset(*slot, &inst.span)?;
-                code.push(MInst::Load { dst: Reg::Rax, addr: Mem::Frame(offset), mode });
+                let addr = self.local_mem(*slot, &inst.span)?;
+                code.push(MInst::Load { dst: Reg::Rax, addr, mode });
                 self.store_spill(*dst, Reg::Rax, code);
                 Ok(())
             }
             InstKind::Store { slot, val, ty } => {
                 let width = mem_width(*ty)
                     .ok_or_else(|| diag(&inst.span, "unsupported scalar store type (TBD)"))?;
-                let offset = self.local_offset(*slot, &inst.span)?;
+                let addr = self.local_mem(*slot, &inst.span)?;
                 self.load_bits(val, *ty, Reg::Rax, code)?;
-                code.push(MInst::Store { addr: Mem::Frame(offset), src: Reg::Rax, width });
+                code.push(MInst::Store { addr, src: Reg::Rax, width });
                 Ok(())
             }
             InstKind::SlotAddr { dst, slot } => {
-                let offset = self.local_offset(*slot, &inst.span)?;
-                code.push(MInst::LeaFrame { dst: Reg::Rax, offset });
+                match self.local_loc(*slot, &inst.span)? {
+                    LocalLoc::Rbp(offset) => code.push(MInst::LeaFrame { dst: Reg::Rax, offset }),
+                    LocalLoc::Rsp(offset) => code.push(MInst::LeaRsp { dst: Reg::Rax, offset }),
+                }
                 self.store_spill(*dst, Reg::Rax, code);
                 Ok(())
             }
