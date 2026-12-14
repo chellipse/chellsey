@@ -2224,10 +2224,12 @@ impl Parser {
     /// type name or (GNU) a unary-expression (6.5.4.5).
     fn parse_unary(&mut self) -> Result<Expr> {
         let lo = self.cursor;
-        // GNU `__extension__` before an expression changes nothing
+        // GNU `__extension__` before an expression changes nothing; the
+        // operand is a cast-expression, so `__extension__ (F)(x)` is a
+        // cast, not a call of the parenthesised type name.
         if self.at(TokenKind::Kw(Kw::extension)) {
             self.consume(1);
-            return self.parse_unary();
+            return self.parse_cast_expr();
         }
         // prefix `++`/`--`: the operand is a cast-expression (6.5.4), so a
         // compound literal may carry it; the node yields the *new* value,

@@ -1,6 +1,8 @@
 /* Explicit casts (6.5.4): the same conversions assignment performs, spelled
    at an expression position — narrowing re-extension, same-width sign flips,
    and the bool `!= 0` rule. */
+static int seven(int x) { return x + 7; }
+
 int main(void) {
     if ((char)300 != 44) { /* narrow to the low byte, sign-extended */
         return 1;
@@ -45,6 +47,14 @@ int main(void) {
     /* a cast in an argument and in a condition */
     if ((short)(65536 + 7) != 7) {
         return 11;
+    }
+    /* GNU `__extension__` before a cast changes nothing (lua's cast_func) */
+    {
+        typedef int (*Fn)(int);
+        Fn p = (__extension__ (Fn)(seven));
+        if (!p || p(0) != 7) {
+            return 12;
+        }
     }
     return 70;
 }
