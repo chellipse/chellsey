@@ -341,7 +341,23 @@ pub fn select_program_with<C: CallConv<Reg = Reg>>(
         .iter()
         .map(|f| select_function(f, &program.decls, &program.globals, abi))
         .collect::<Result<Vec<_>>>()?;
-    Ok(MProgram { funcs, data })
+    // Undefined weak names: weak declarations with no definition here
+    // (a defined weak symbol is in `funcs`/`data` instead).
+    let defined_funcs: std::collections::HashSet<_> = program.funcs.iter().map(|f| f.id).collect();
+    let mut weak_undefined: Vec<String> = program
+        .decls
+        .iter()
+        .filter(|(id, decl)| decl.weak && !defined_funcs.contains(id))
+        .map(|(_, decl)| decl.name.clone())
+        .collect();
+    weak_undefined.extend(
+        program
+            .globals
+            .iter()
+            .filter(|(_, g)| g.weak && g.init.is_none())
+            .map(|(_, g)| g.name.clone()),
+    );
+    Ok(MProgram { funcs, data, weak_undefined })
 }
 
 fn select_data(
@@ -385,6 +401,7 @@ fn select_data(
         out.push(EncodedData {
             name: g.name.clone(),
             linkage: g.linkage,
+            weak: g.weak,
             section,
             align: g.align,
             size: g.size,
@@ -456,7 +473,12 @@ fn select_function<C: CallConv<Reg = Reg>>(
     let next_label = Cell::new(func.blocks.len() as u32);
     let sel = FuncSel { func, decls, globals, frame, plan, call_plans, next_label };
     let insts = sel.select()?;
-    Ok(MFunc { name: decl.name.clone(), linkage: decl.linkage, insts })
+    Ok(MFunc {
+        name: decl.name.clone(),
+        linkage: decl.linkage,
+        weak: decl.weak,
+        insts,
+    })
 }
 
 struct FuncSel<'a> {
@@ -1767,6 +1789,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let ext7_id = decls.push(FuncDecl {
             name: "ext7".into(),
@@ -1776,6 +1799,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let ext9_id = decls.push(FuncDecl {
             name: "ext9".into(),
@@ -1785,11 +1809,13 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         let callee = Function {
             id: seven_id,
@@ -1864,11 +1890,13 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         let call = Inst {
             kind: InstKind::Call {
@@ -1899,11 +1927,13 @@ mod tests {
             name: "narrow_stack".into(),
             sig: Signature { params, ret: None, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         let mut slots = vec![Type::I64; 6];
         slots.push(Type::I8);
@@ -1970,6 +2000,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -1979,6 +2010,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let call = Inst {
             kind: InstKind::Call {
@@ -2030,6 +2062,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let ext_a = decls.push(FuncDecl {
             name: "ext_a".into(),
@@ -2039,6 +2072,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let ext_b = decls.push(FuncDecl {
             name: "ext_b".into(),
@@ -2056,11 +2090,13 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let caller = decls.push(FuncDecl {
             name: "caller".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         let func = Function {
             id: caller,
@@ -2157,6 +2193,7 @@ mod tests {
             name: "f".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
 
         // Spill register u32::MAX must diagnose frame overflow, never panic on `d + 1`.
@@ -2250,6 +2287,7 @@ mod tests {
         let g_data = globals.push(GlobalDecl {
             name: "g".into(),
             linkage: Linkage::External,
+            weak: false,
             size: 4,
             align: 4,
             readonly: false,
@@ -2259,6 +2297,7 @@ mod tests {
         let g_bss = globals.push(GlobalDecl {
             name: "z".into(),
             linkage: Linkage::Internal,
+            weak: false,
             size: 8,
             align: 8,
             readonly: false,
@@ -2268,6 +2307,7 @@ mod tests {
         let g_ext = globals.push(GlobalDecl {
             name: "ext_g".into(),
             linkage: Linkage::External,
+            weak: false,
             size: 4,
             align: 4,
             readonly: false,
@@ -2373,11 +2413,13 @@ mod tests {
             name: "f".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         let mut globals = IdTable::new();
         let t_init = globals.push(GlobalDecl {
             name: "t_init".into(),
             linkage: Linkage::External,
+            weak: false,
             size: 4,
             align: 4,
             readonly: true,
@@ -2387,6 +2429,7 @@ mod tests {
         let t_zero = globals.push(GlobalDecl {
             name: "t_zero".into(),
             linkage: Linkage::Internal,
+            weak: false,
             size: 8,
             align: 8,
             readonly: true,
@@ -2396,6 +2439,7 @@ mod tests {
         let t_ext = globals.push(GlobalDecl {
             name: "t_ext".into(),
             linkage: Linkage::External,
+            weak: false,
             size: 4,
             align: 4,
             readonly: false,

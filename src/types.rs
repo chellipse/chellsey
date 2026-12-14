@@ -957,6 +957,9 @@ pub struct FuncDecl {
     // linkage and for an inline definition with no external declaration
     // (6.7.4p7), which provides no external definition
     pub linkage: Linkage,
+    // STB_WEAK: a strong definition elsewhere overrides this one, and an
+    // undefined weak reference resolves to zero (GNU `weak` attribute)
+    pub weak: bool,
 }
 
 /// One 64-bit pointer relocation inside a static initializer's byte image
@@ -1014,6 +1017,7 @@ pub enum GlobalInit {
 pub struct GlobalDecl {
     pub name: String,
     pub linkage: Linkage,
+    pub weak: bool,
     pub size: usize,
     pub align: usize,
     pub readonly: bool,
@@ -1559,6 +1563,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         };
         assert_eq!(
             decl.to_string(),

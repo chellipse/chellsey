@@ -129,10 +129,6 @@ int main(void) { return g(); }
 int g __attribute__((section(".mine"))) = 1;
 int main(void) { return g; }
 // ---
-// tbd: `weak` attribute is not yet supported
-__attribute__((weak)) int g;
-int main(void) { return g; }
-// ---
 // tbd: `aligned` attribute is not yet supported
 static int g __attribute__((aligned(64)));
 int main(void) { return g; }

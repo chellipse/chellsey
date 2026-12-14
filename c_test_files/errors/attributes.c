@@ -50,8 +50,12 @@ int main(void) { __attribute__((packed)) int x = 0; return x; }
 __attribute__((section(".text"))) int f(void) { return 0; }
 int main(void) { return f(); }
 // ---
-// tbd: `weak` attribute is not yet supported (TBD)
-__attribute__((weak)) int f(void) { return 0; }
+// error: weak declaration of `sx` must be public
+static __attribute__((weak)) int sx = 1;
+int main(void) { return sx; }
+// ---
+// error: weak declaration of `f` must be public
+__attribute__((weak)) static int f(void) { return 1; }
 int main(void) { return f(); }
 // ---
 // tbd: `constructor` attribute is not yet supported (TBD)

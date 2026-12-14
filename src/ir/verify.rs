@@ -938,6 +938,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let f = Function { id, slots, blocks, span: span() };
         Program { decls, globals: IdTable::new(), funcs: vec![f] }
@@ -1281,6 +1282,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let f = Function {
             id,
@@ -1321,11 +1323,13 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let void_ext = decls.push(FuncDecl {
             name: "vext".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -1335,6 +1339,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
 
         // Nonexistent callee declaration.
@@ -1544,6 +1549,7 @@ mod tests {
             name: "f".into(),
             sig: Signature { params, ret, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         Program {
             decls,
@@ -1565,11 +1571,13 @@ mod tests {
             name: "ext".into(),
             sig: ext_sig.clone(),
             linkage: Linkage::External,
+            weak: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: f_ret, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         let blocks = make_blocks(ext, ext_sig);
         Program {
@@ -2442,6 +2450,7 @@ mod tests {
             name: String::new(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         assert!(
             verify(&Program {
@@ -2457,11 +2466,13 @@ mod tests {
             name: "same".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         dup_name_decls.push(FuncDecl {
             name: "same".into(),
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         assert!(
             verify(&Program { decls: dup_name_decls, globals: IdTable::new(), funcs: vec![] })

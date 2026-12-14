@@ -1280,6 +1280,15 @@ impl Sema {
     // everything else (standard attributes in a merely warned-about
     // position, unknown attributes, `gnu::`/`clang::` scoped ones) is
     // accepted and ignored — no attribute here has a codegen effect.
+    // Whether any attribute is GNU `weak` (STB_WEAK binding).
+    fn has_weak(&self, attrs: &[ast::Attr]) -> bool {
+        attrs.iter().any(|attr| {
+            attr.name == "weak"
+                && (attr.style == ast::AttrStyle::Gnu
+                    || matches!(attr.prefix.as_deref(), Some("gnu" | "__gnu__")))
+        })
+    }
+
     // Is this a GNU `mode` attribute (`__attribute__((mode(...)))`,
     // `__attribute__((__mode__(...)))`, or `[[gnu::mode(...))]]`)?
     fn is_mode_attr(attr: &ast::Attr) -> bool {
@@ -1444,6 +1453,14 @@ impl Sema {
         // `static` gives internal linkage (6.2.2p3); otherwise a function
         // takes the linkage of the entity already declared (p4–p5)
         let is_static = header.storage.class == Some(StorageClass::Static);
+        // GNU `weak` sticks to the entity from any declaration (gcc marks
+        // even a later plain definition weak); it needs external linkage.
+        let weak = self.has_weak(&header.attrs) || self.has_weak(&header.func_attrs);
+        if weak && is_static {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("weak declaration of `{name}` must be public")));
+        }
 
         let (func_id, visible_ty) = match self.extern_funcs.get(&entity_key).copied() {
             None => {
@@ -1461,6 +1478,7 @@ impl Sema {
                     defined,
                     defined && header.func_specs.inline,
                     external_decl,
+                    weak,
                     span.clone(),
                 );
                 self.extern_funcs.insert(entity_key.clone(), func_id);
@@ -1481,7 +1499,15 @@ impl Sema {
                         .into_error(anyhow!("conflicting declaration of `{name}`")));
                 };
                 self.qual_funcs.insert(func_id, entity_comp.clone());
+                if weak && self.info.funcs()[func_id].linkage() == Linkage::Internal {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("weak declaration of `{name}` must be public")));
+                }
                 let prev = self.info.func_mut(func_id);
+                if weak {
+                    prev.mark_weak();
+                }
                 prev.set_ty(erase_func_ty(&entity_comp));
                 if defined {
                     if prev.defined() {
@@ -3788,6 +3814,8 @@ impl Sema {
         let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
         self.check_attrs(&attrs)?;
         check_func_specs(func_specs, "variable", Some(&name), &span)?;
+        // `weak` may ride the specifier run or trail the declarator.
+        let spec_weak = self.has_weak(&parsed.attrs);
         let ty = self.resolve_type(parsed, &span)?;
         let ty = self.apply_mode_attrs(ty, &attrs)?;
         // GNU C lets `extern void v;` name an object only to take its address
@@ -3797,12 +3825,16 @@ impl Sema {
             ));
         }
         check_static_type(&ty, &name, &span)?;
+        let weak = spec_weak || self.has_weak(&attrs);
 
         // A block-scope `static` object has no linkage: always a new
         // entity (6.2.2p6). An asm label is its symbol; without one the
         // symbol is invented (`x.0`, ...) and deferred until every user
         // symbol is known, so it cannot collide with an asm label.
         if !file_scope && storage == Some(StorageClass::Static) {
+            if weak {
+                return Err(err(format!("weak declaration of `{name}` must be public")));
+            }
             if self.scopes.lookup_current(&name).is_some() {
                 return Err(err(format!("redeclaration of `{name}`")));
             }
@@ -3827,6 +3859,7 @@ impl Sema {
                 Linkage::Internal,
                 readonly,
                 thread_local,
+                false,
                 span.clone(),
             );
             if invented {
@@ -3876,6 +3909,9 @@ impl Sema {
             }
             _ => Linkage::External,
         };
+        if weak && linkage == Linkage::Internal {
+            return Err(err(format!("weak declaration of `{name}` must be public")));
+        }
         let id = match entity {
             Some(id) => {
                 // 6.2.2p7: one identifier with both linkages is undefined
@@ -3908,6 +3944,9 @@ impl Sema {
                     return Err(err(format!("conflicting types for `{name}`")));
                 };
                 self.qual_statics.insert(id, comp);
+                if weak {
+                    self.info.mark_static_weak(id);
+                }
                 id
             }
             None => {
@@ -3918,6 +3957,7 @@ impl Sema {
                     linkage,
                     readonly,
                     thread_local,
+                    weak,
                     span.clone(),
                 );
                 self.linked_objs.insert(entity_key.clone(), id);
@@ -4892,6 +4932,7 @@ impl Sema {
                     Linkage::Internal,
                     true,
                     false,
+                    false,
                     span.clone(),
                 );
                 self.deferred_symbols.push((id, ".Lfunc".to_owned()));
@@ -5006,6 +5047,7 @@ impl Sema {
                     symbol,
                     Linkage::Internal,
                     true,
+                    false,
                     false,
                     span.clone(),
                 );
@@ -5144,6 +5186,7 @@ impl Sema {
                 Linkage::Internal,
                 is_readonly(&ty),
                 thread_local,
+                false,
                 span.clone(),
             );
             self.deferred_symbols.push((id, ".Lcl".to_owned()));
@@ -5786,6 +5829,7 @@ impl Sema {
             false,
             false,
             true,
+            false,
             span.clone(),
         );
         self.extern_funcs.insert(plain.to_owned(), id);
@@ -7323,7 +7367,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "transparent_union"
             | "vector_size"
             | "warning"
-            | "weak"
             | "weakref"
     )
 }

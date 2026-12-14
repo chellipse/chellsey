@@ -289,6 +289,8 @@ pub struct FuncSig {
     // some file-scope declaration lacked `inline` or carried `extern`
     // (6.7.4p7), so the definition is an external definition
     external_decl: bool,
+    // any declaration carried GNU `weak`: the entity's symbol is STB_WEAK
+    weak: bool,
     span: Span,
 }
 
@@ -331,6 +333,14 @@ impl FuncSig {
 
     pub(crate) fn note_external_decl(&mut self) {
         self.external_decl = true;
+    }
+
+    pub(crate) fn mark_weak(&mut self) {
+        self.weak = true;
+    }
+
+    pub fn weak(&self) -> bool {
+        self.weak
     }
 
     // The symbol's binding: local for internal linkage (6.2.2p3), and for an
@@ -446,6 +456,8 @@ pub struct StaticObj {
     array: bool,
     readonly: bool,
     thread_local: bool,
+    // any declaration carried GNU `weak`: the entity's symbol is STB_WEAK
+    weak: bool,
     init: Option<GlobalInit>,
     span: Span,
 }
@@ -477,6 +489,10 @@ impl StaticObj {
 
     pub fn thread_local(&self) -> bool {
         self.thread_local
+    }
+
+    pub fn weak(&self) -> bool {
+        self.weak
     }
 
     pub fn init(&self) -> Option<&GlobalInit> {
@@ -527,6 +543,7 @@ impl ProgramInfo {
         defined: bool,
         inline_definition: bool,
         external_decl: bool,
+        weak: bool,
         span: Span,
     ) -> (DeclId, FuncId) {
         let func_id = self.funcs.next_id();
@@ -543,6 +560,7 @@ impl ProgramInfo {
             defined,
             inline_definition,
             external_decl,
+            weak,
             span,
         });
         debug_assert_eq!(pushed, func_id);
@@ -559,6 +577,7 @@ impl ProgramInfo {
         linkage: Linkage,
         readonly: bool,
         thread_local: bool,
+        weak: bool,
         span: Span,
     ) -> GlobalId {
         let id = self.statics.next_id();
@@ -575,11 +594,16 @@ impl ProgramInfo {
             array: false,
             readonly,
             thread_local,
+            weak,
             init: None,
             span,
         });
         debug_assert_eq!(pushed, id);
         id
+    }
+
+    pub(crate) fn mark_static_weak(&mut self, id: GlobalId) {
+        self.statics[id].weak = true;
     }
 
     pub(crate) fn rename_static(&mut self, id: GlobalId, symbol: String) {

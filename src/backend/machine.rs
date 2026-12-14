@@ -533,6 +533,7 @@ pub enum MInst {
 pub struct MFunc {
     pub name: String,
     pub linkage: Linkage,
+    pub weak: bool,
     pub insts: Vec<MInst>,
 }
 
@@ -575,6 +576,7 @@ pub enum DataSection {
 pub struct EncodedData {
     pub name: String,
     pub linkage: Linkage,
+    pub weak: bool,
     pub section: DataSection,
     pub align: usize,
     pub size: usize,
@@ -587,6 +589,10 @@ pub struct EncodedData {
 pub struct MProgram {
     pub funcs: Vec<MFunc>,
     pub data: Vec<EncodedData>,
+    // Names of undefined weak symbols (STB_WEAK with no definition here):
+    // references to them must stay weak so the linker resolves a missing
+    // definition to zero instead of erroring.
+    pub weak_undefined: Vec<String>,
 }
 
 /// Single consumer interface over a function's selected instruction stream.
@@ -622,6 +628,7 @@ pub struct Reloc {
 pub struct EncodedFunc {
     pub name: String,
     pub linkage: Linkage,
+    pub weak: bool,
     pub bytes: Vec<u8>,
     pub relocs: Vec<Reloc>,
 }
@@ -630,6 +637,7 @@ pub struct EncodedFunc {
 pub struct EncodedProgram {
     pub funcs: Vec<EncodedFunc>,
     pub data: Vec<EncodedData>,
+    pub weak_undefined: Vec<String>,
 }
 
 // ----- byte encoder --------------------------------------------------------
@@ -637,6 +645,7 @@ pub struct EncodedProgram {
 struct Encoder {
     name: String,
     linkage: Linkage,
+    weak: bool,
     out: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, LabelId)>,
@@ -644,10 +653,11 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn new(name: &str, linkage: Linkage) -> Self {
+    fn new(name: &str, linkage: Linkage, weak: bool) -> Self {
         Self {
             name: name.to_string(),
             linkage,
+            weak,
             out: Vec::new(),
             labels: Vec::new(),
             fixups: Vec::new(),
@@ -1079,6 +1089,7 @@ impl InstSink for Encoder {
         EncodedFunc {
             name: self.name,
             linkage: self.linkage,
+            weak: self.weak,
             bytes: self.out,
             relocs: self.relocs,
         }
@@ -1089,9 +1100,13 @@ pub fn encode_program(program: &MProgram) -> EncodedProgram {
     let funcs = program
         .funcs
         .iter()
-        .map(|f| f.consume(Encoder::new(&f.name, f.linkage)))
+        .map(|f| f.consume(Encoder::new(&f.name, f.linkage, f.weak)))
         .collect();
-    EncodedProgram { funcs, data: program.data.clone() }
+    EncodedProgram {
+        funcs,
+        data: program.data.clone(),
+        weak_undefined: program.weak_undefined.clone(),
+    }
 }
 
 // ----- textual assembly renderer -------------------------------------------
@@ -1413,8 +1428,14 @@ mod tests {
             MInst::Ret,
         ];
         let prog = MProgram {
-            funcs: vec![MFunc { name: "all_ops".into(), linkage: Linkage::External, insts }],
+            funcs: vec![MFunc {
+                name: "all_ops".into(),
+                linkage: Linkage::External,
+                weak: false,
+                insts,
+            }],
             data: vec![],
+            weak_undefined: vec![],
         };
 
         let asm = render_asm(&prog);
@@ -1467,8 +1488,14 @@ mod tests {
             },
         ];
         let prog = MProgram {
-            funcs: vec![MFunc { name: "stack_ops".into(), linkage: Linkage::External, insts }],
+            funcs: vec![MFunc {
+                name: "stack_ops".into(),
+                linkage: Linkage::External,
+                weak: false,
+                insts,
+            }],
             data: vec![],
+            weak_undefined: vec![],
         };
         let bytes = encode_program(&prog).funcs.pop().unwrap().bytes;
         assert_eq!(
@@ -1677,8 +1704,14 @@ mod tests {
         insts.push(MInst::Ret);
 
         let prog = MProgram {
-            funcs: vec![MFunc { name: "exhaust".into(), linkage: Linkage::External, insts }],
+            funcs: vec![MFunc {
+                name: "exhaust".into(),
+                linkage: Linkage::External,
+                weak: false,
+                insts,
+            }],
             data: vec![],
+            weak_undefined: vec![],
         };
         let encoded = encode_program(&prog);
         let elf = emit_object(&encoded).unwrap();
@@ -1766,8 +1799,14 @@ mod tests {
             MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx },
         ];
         let prog = MProgram {
-            funcs: vec![MFunc { name: "tls_ops".into(), linkage: Linkage::External, insts }],
+            funcs: vec![MFunc {
+                name: "tls_ops".into(),
+                linkage: Linkage::External,
+                weak: false,
+                insts,
+            }],
             data: vec![],
+            weak_undefined: vec![],
         };
         let asm = render_asm(&prog);
         assert!(asm.contains("mov rax, qword ptr fs:[0]\n"));

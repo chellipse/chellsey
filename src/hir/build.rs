@@ -39,6 +39,7 @@ pub fn build(program: &checked::Program) -> Program {
             name: sig.name().to_owned(),
             sig: lower_sig(sig.ty()),
             linkage: sig.binding(),
+            weak: sig.weak(),
         });
         debug_assert_eq!(pushed, id);
     }
@@ -58,6 +59,7 @@ pub fn build(program: &checked::Program) -> Program {
         let pushed = globals.push(GlobalDecl {
             name: obj.symbol().to_owned(),
             linkage: obj.linkage(),
+            weak: obj.weak(),
             size: layout.size as usize,
             align: align as usize,
             readonly: obj.readonly(),

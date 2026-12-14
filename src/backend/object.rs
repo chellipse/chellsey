@@ -49,7 +49,7 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
             size: func.bytes.len() as u64,
             kind: SymbolKind::Text,
             scope: symbol_scope(func.linkage),
-            weak: false,
+            weak: func.weak,
             section: SymbolSection::Section(text),
             flags: SymbolFlags::None,
         });
@@ -119,7 +119,7 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
             size: item.size as u64,
             kind,
             scope: symbol_scope(item.linkage),
-            weak: false,
+            weak: item.weak,
             section: SymbolSection::Section(sec),
             flags: SymbolFlags::None,
         });
@@ -145,7 +145,10 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
                     size: 0,
                     kind: undef_kind,
                     scope: SymbolScope::Dynamic,
-                    weak: false,
+                    weak: encoded
+                        .weak_undefined
+                        .iter()
+                        .any(|n| n == reloc.symbol.as_str()),
                     section: SymbolSection::Undefined,
                     flags: SymbolFlags::None,
                 })
@@ -190,7 +193,10 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
                     size: 0,
                     kind: SymbolKind::Unknown,
                     scope: SymbolScope::Dynamic,
-                    weak: false,
+                    weak: encoded
+                        .weak_undefined
+                        .iter()
+                        .any(|n| n == reloc.symbol.as_str()),
                     section: SymbolSection::Undefined,
                     flags: SymbolFlags::None,
                 })

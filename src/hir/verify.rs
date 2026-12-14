@@ -621,6 +621,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let locals = (0..locals)
             .map(|_| LocalDecl { ty: Type::I32, addr_taken: false, volatile: false })
@@ -788,6 +789,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -797,6 +799,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let load = InstKind::LoadLocal {
             dst: TempId(0),
@@ -875,6 +878,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -884,6 +888,7 @@ mod tests {
                 variadic: false,
             },
             linkage: Linkage::External,
+            weak: false,
         });
         let wrong_arity = Program {
             decls: decls.clone(),
@@ -1056,6 +1061,7 @@ mod tests {
             name: "f".into(),
             sig: Signature { params, ret, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         let locals = local_tys
             .into_iter()
@@ -1086,11 +1092,13 @@ mod tests {
             name: "ext".into(),
             sig: ext_sig.clone(),
             linkage: Linkage::External,
+            weak: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
             sig: Signature { params: vec![], ret: f_ret, variadic: false },
             linkage: Linkage::External,
+            weak: false,
         });
         let body = make_body(ext, ext_sig);
         let locals = f_local_tys

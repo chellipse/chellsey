@@ -512,3 +512,40 @@ fn shared_library_builds_and_links() {
     );
     assert_eq!(exit_code(&s.0.join("prog")), 0);
 }
+
+// Weak definitions (STB_WEAK) are overridden by strong definitions in
+// other translation units — Unity's weak test stubs rely on exactly
+// this — in either link order.
+#[test]
+fn weak_definitions_are_overridden_by_strong_ones() {
+    let s = Scratch::new("weakoverride");
+    s.write(
+        "weak.c",
+        "__attribute__((weak)) int impl(void) { return 1; }\n\
+         __attribute__((weak)) int wobj = 1;\n",
+    )
+    .write("strong.c", "int impl(void) { return 2; }\nint wobj = 2;\n")
+    .write(
+        "main.c",
+        "int impl(void); extern int wobj;\n\
+         int main(void) { return impl() == 2 && wobj == 2 ? 0 : 1; }\n",
+    );
+    for (weak_first, out) in [(true, "prog_wf"), (false, "prog_sf")] {
+        let mut args = vec!["-std=c17", "main.c"];
+        if weak_first {
+            args.extend(["weak.c", "strong.c"]);
+        } else {
+            args.extend(["strong.c", "weak.c"]);
+        }
+        args.extend(["-o", out]);
+        chellsey(&s.0, &args);
+        assert_eq!(exit_code(&s.0.join(out)), 0, "weak_first={weak_first}");
+    }
+    // And the weak definition alone still links and runs.
+    chellsey(
+        &s.0,
+        &["-std=c17", "main.c", "weak.c", "-o", "prog_weakonly"],
+    );
+    // (main expects the strong values, so this exits 1 by design)
+    assert_eq!(exit_code(&s.0.join("prog_weakonly")), 1);
+}
