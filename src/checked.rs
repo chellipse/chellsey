@@ -591,27 +591,65 @@ impl Param {
 pub enum LocalKind {
     Scalar { ty: ScalarTy, init: Option<ValExpr> },
     Array { layout: Layout, init: Option<ArrayInit> },
-    Record { layout: Layout, init: Option<AggExpr> },
+    Record { layout: Layout, init: Option<ArrayInit> },
 }
 
-/// A brace initializer flattened to scalar element stores (N3220 6.7.10):
-/// `(byte offset, converted value)` in initializer-list order, each value
-/// evaluated exactly once; a later store to an offset overrides an earlier
-/// one (6.7.10p20). `zero_fill` is set when some element has no store, all of
-/// which are then implicitly zero (6.7.10p22).
+/// A brace initializer of an array or structure/union flattened to stores
+/// (N3220 6.7.10): `(byte offset, value)` in initializer-list order, each
+/// value evaluated exactly once; a later store over the same bytes overrides
+/// an earlier one (6.7.10p20). `zero_fill` is set when some byte has no
+/// store, all of which are then implicitly zero (6.7.10p22).
 #[derive(Debug)]
 pub struct ArrayInit {
-    stores: Vec<(u64, ValExpr)>,
+    stores: Vec<(u64, InitValue)>,
     zero_fill: bool,
 }
 
 impl ArrayInit {
-    pub fn stores(&self) -> &[(u64, ValExpr)] {
+    /// Validate in-bounds stores over an object of `size` bytes.
+    fn new(stores: Vec<(u64, InitValue)>, size: u64) -> Self {
+        let mut ranges: Vec<(u64, u64)> = stores
+            .iter()
+            .map(|(offset, value)| (*offset, offset + value.size()))
+            .collect();
+        assert!(
+            ranges.iter().all(|&(_, end)| end <= size),
+            "initializer stores must lie within the object"
+        );
+        ranges.sort_unstable();
+        let mut covered = 0;
+        let mut reach = 0;
+        for (start, end) in ranges {
+            covered += end.saturating_sub(start.max(reach));
+            reach = reach.max(end);
+        }
+        Self { stores, zero_fill: covered < size }
+    }
+
+    pub fn stores(&self) -> &[(u64, InitValue)] {
         &self.stores
     }
 
     pub fn zero_fill(&self) -> bool {
         self.zero_fill
+    }
+}
+
+/// One store of a flattened initializer: a converted scalar, or a copy of
+/// a structure or union value (6.7.10p13).
+#[derive(Debug)]
+pub enum InitValue {
+    Scalar(ValExpr),
+    Agg(AggExpr),
+}
+
+impl InitValue {
+    /// The bytes the store writes.
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::Scalar(v) => v.ty().machine_ty().size() as u64,
+            Self::Agg(a) => a.layout().size,
+        }
     }
 }
 
@@ -635,37 +673,22 @@ impl LocalDecl {
     pub(crate) fn array(
         obj: ObjId,
         layout: Layout,
-        init: Option<Vec<(u64, ValExpr)>>,
+        init: Option<Vec<(u64, InitValue)>>,
         span: Span,
     ) -> Self {
-        let init = init.map(|stores| {
-            let elem_size = stores
-                .first()
-                .map_or(1, |(_, value)| value.ty().machine_ty().size() as u64);
-            let mut covered = std::collections::HashSet::new();
-            for (offset, value) in &stores {
-                assert!(
-                    value.ty().machine_ty().size() as u64 == elem_size
-                        && offset % elem_size == 0
-                        && offset + elem_size <= layout.size,
-                    "array initializer stores must be in-bounds elements of one type"
-                );
-                covered.insert(*offset);
-            }
-            let zero_fill = (covered.len() as u64) * elem_size < layout.size;
-            ArrayInit { stores, zero_fill }
-        });
+        let init = init.map(|stores| ArrayInit::new(stores, layout.size));
         Self { obj, kind: LocalKind::Array { layout, init }, span }
     }
 
-    pub(crate) fn record(obj: ObjId, layout: Layout, init: Option<AggExpr>, span: Span) -> Self {
-        if let Some(ref expr) = init {
-            assert_eq!(
-                expr.layout(),
-                layout,
-                "local initializer must match record layout"
-            );
-        }
+    // A structure or union, initialized by a brace list's stores, or by a
+    // value of its own type as one whole-object store at offset 0.
+    pub(crate) fn record(
+        obj: ObjId,
+        layout: Layout,
+        init: Option<Vec<(u64, InitValue)>>,
+        span: Span,
+    ) -> Self {
+        let init = init.map(|stores| ArrayInit::new(stores, layout.size));
         Self { obj, kind: LocalKind::Record { layout, init }, span }
     }
 

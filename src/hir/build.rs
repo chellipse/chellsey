@@ -13,10 +13,10 @@
 use super::types::*;
 use crate::ast::{CType, Conv, IntTy, Layout};
 use crate::checked::{
-    self, AggExpr, AggExprKind, ArrayInit, BreakTarget, CallArg, CheckedFuncTy, ForInit, IntUnOp,
-    LabelKind, LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, ParamTy, Place, PlaceKind,
-    PtrStepDir, ScalarTy, Stmt, StmtKind, UpdateOp, UpdateYield, ValExpr, ValExprKind, ValueTy,
-    VoidExpr, VoidExprKind,
+    self, AggExpr, AggExprKind, ArrayInit, BreakTarget, CallArg, CheckedFuncTy, ForInit, InitValue,
+    IntUnOp, LabelKind, LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, ParamTy, Place,
+    PlaceKind, PtrStepDir, ScalarTy, Stmt, StmtKind, UpdateOp, UpdateYield, ValExpr, ValExprKind,
+    ValueTy, VoidExpr, VoidExprKind,
 };
 use crate::diagnostic::Span;
 use crate::types::AggBytes;
@@ -671,9 +671,7 @@ impl FnGen {
                     self.init_array(items, local, layout.size, init, &decl.span);
                 }
                 LocalKind::Record { layout, init: Some(init) } => {
-                    let src = self.agg(items, init);
-                    let dst = self.place_addr(items, &HirPlace::Slot(local), &decl.span);
-                    self.copy(items, dst, src, *layout, &decl.span);
+                    self.init_array(items, local, layout.size, init, &decl.span);
                 }
                 _ => {}
             }
@@ -695,14 +693,26 @@ impl FnGen {
             self.zero_fill(items, local, size, span);
         }
         for (offset, value) in init.stores() {
-            let val = self.val(items, value);
-            let addr = self.local_offset_addr(items, local, Value::Const(*offset as i64), span);
-            let ty = value.ty().machine_ty();
-            self.emit(
-                items,
-                InstKind::StorePtr { addr, val, ty, volatile: false },
-                span,
-            );
+            match value {
+                InitValue::Scalar(value) => {
+                    let val = self.val(items, value);
+                    let offset = Value::Const(*offset as i64);
+                    let addr = self.local_offset_addr(items, local, offset, span);
+                    let ty = value.ty().machine_ty();
+                    self.emit(
+                        items,
+                        InstKind::StorePtr { addr, val, ty, volatile: false },
+                        span,
+                    );
+                }
+                // a structure or union value, copied whole
+                InitValue::Agg(value) => {
+                    let src = self.agg(items, value);
+                    let offset = Value::Const(*offset as i64);
+                    let dst = self.local_offset_addr(items, local, offset, span);
+                    self.copy(items, dst, src, value.layout(), span);
+                }
+            }
         }
     }
 

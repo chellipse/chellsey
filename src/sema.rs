@@ -10,9 +10,9 @@ use crate::ast::{
     RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
 };
 use crate::checked::{
-    self, AggExpr, BreakTarget, CallArg, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl,
-    LogicOp, ObjectTy, ParamTy, Place, Program, ProgramInfo, PtrStepDir, ScalarCType, ScalarTy,
-    UpdateYield, ValExpr, ValueTy, VoidExpr,
+    self, AggExpr, BreakTarget, CallArg, CheckedFuncTy, ForInit, InitValue, IntUnOp, LabelKind,
+    LocalDecl, LogicOp, ObjectTy, ParamTy, Place, Program, ProgramInfo, PtrStepDir, ScalarCType,
+    ScalarTy, UpdateYield, ValExpr, ValueTy, VoidExpr,
 };
 use crate::diagnostic::{Error, Span};
 use crate::types::{
@@ -1673,16 +1673,19 @@ impl Sema {
                 Ok(LocalDecl::array(obj, layout, stores, item.span))
             }
             ObjectTy::Record { layout, .. } => {
-                let init = match init {
-                    Some(Initializer::Expr(e)) => Some(self.check_agg(e, &qual_ty)?),
-                    Some(Initializer::List { span, .. }) => {
-                        return Err(span.into_error(anyhow!(
-                            "structure and union brace initializers are not yet supported (TBD)"
-                        )));
+                let stores = match init {
+                    // a value of the structure's own type (6.7.10p13)
+                    Some(Initializer::Expr(e)) => {
+                        Some(vec![(0, InitValue::Agg(self.check_agg(e, &qual_ty)?))])
+                    }
+                    Some(Initializer::List { items, span }) => {
+                        let mut stores = Vec::new();
+                        self.init_braced(&qual_ty, 0, items, &span, &mut stores)?;
+                        Some(stores)
                     }
                     None => None,
                 };
-                Ok(LocalDecl::record(obj, layout, init, item.span))
+                Ok(LocalDecl::record(obj, layout, stores, item.span))
             }
             ObjectTy::Scalar(scalar) => {
                 let init = match init {
@@ -1690,7 +1693,9 @@ impl Sema {
                         let mut stores = Vec::new();
                         let mut rest = Vec::new().into_iter().peekable();
                         self.init_sub(&qual_ty, 0, init, &mut rest, &mut stores)?;
-                        let (_, value) = stores.pop().expect("a scalar takes one store");
+                        let Some((_, InitValue::Scalar(value))) = stores.pop() else {
+                            unreachable!("a scalar takes one scalar store");
+                        };
                         Some(value)
                     }
                     None => None,
@@ -1728,11 +1733,15 @@ impl Sema {
         offset: u64,
         items: Vec<InitItem>,
         span: &Span,
-        out: &mut Vec<(u64, ValExpr)>,
+        out: &mut Vec<(u64, InitValue)>,
     ) -> Result<u64> {
         // An empty list (C23 `{}`) is the GNU extension before C23, so it
         // is accepted in every mode (XC-6).
         let mut rest = items.into_iter().peekable();
+        if ty.record().is_some() {
+            self.init_record_list(ty, offset, &mut rest, out)?;
+            return Ok(1);
+        }
         let CType::Array(elem, len) = ty.unqual_top() else {
             // A scalar takes one, optionally braced, expression (6.7.10p11);
             // like gcc and clang, redundant inner braces are accepted.
@@ -1741,7 +1750,7 @@ impl Sema {
                     kind: ExprKind::IntLit { value: 0, ty: IntTy::Int },
                     span: span.clone(),
                 };
-                out.push((offset, self.init_scalar(ty, zero)?));
+                out.push((offset, InitValue::Scalar(self.init_scalar(ty, zero)?)));
                 return Ok(1);
             };
             if let Some(d) = item.designators.into_iter().next() {
@@ -1789,35 +1798,231 @@ impl Sema {
     }
 
     /// Initialize the object of type `ty` at `offset` from one initializer of
-    /// an enclosing list whose remaining items are `rest`. An expression for
-    /// an array begins a brace-elided initialization of it (6.7.10p21).
+    /// an enclosing list whose remaining items are `rest`. A braced list
+    /// replaces every earlier initializer of the subobject (6.7.10p20); an
+    /// expression for an aggregate it does not initialize whole begins a
+    /// brace-elided initialization of it (6.7.10p21).
     fn init_sub(
         &mut self,
         ty: &CType,
         offset: u64,
         init: Initializer,
         rest: &mut InitItems,
-        out: &mut Vec<(u64, ValExpr)>,
+        out: &mut Vec<(u64, InitValue)>,
     ) -> Result<()> {
-        if ty.record().is_some() {
-            return Err(init.span().clone().into_error(anyhow!(
-                "structure and union brace initializers are not yet supported (TBD)"
-            )));
-        }
-        match (ty.unqual_top(), init) {
-            (_, Initializer::List { items, span }) => {
+        match init {
+            Initializer::List { items, span } => {
+                clear_range(out, offset, layout_of(ty).size);
                 self.init_braced(ty, offset, items, &span, out)?;
             }
-            (CType::Array(elem, Some(len)), init @ Initializer::Expr(_)) => {
-                self.init_sub(elem, offset, init, rest, out)?;
-                self.fill_elided(elem, *len, offset, 1, rest, out)?;
-            }
-            (_, Initializer::Expr(e)) => {
-                let value = self.init_scalar(ty, e)?;
-                out.push((offset, value));
+            Initializer::Expr(e) => {
+                let span = e.span.clone();
+                let value = self.check_maybe_void(e)?;
+                self.init_value(ty, offset, value, &span, rest, out)?;
             }
         }
         Ok(())
+    }
+
+    /// Initialize the `ty` at `offset` from an already checked expression:
+    /// a structure or union of its own type whole, a scalar converted as by
+    /// assignment, and otherwise the aggregate's first scalar, brace elided.
+    fn init_value(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        value: CheckedOptVal,
+        span: &Span,
+        rest: &mut InitItems,
+        out: &mut Vec<(u64, InitValue)>,
+    ) -> Result<()> {
+        match (ty.unqual_top(), value) {
+            (CType::Record(_), CheckedOptVal::Agg(a))
+                if a.ty.compatible(&ty.without_top_quals()) =>
+            {
+                out.push((offset, InitValue::Agg(a.expr)));
+            }
+            (CType::Record(_), value) => {
+                self.init_member_value(ty, offset, 0, value, span, rest, out)?;
+                self.fill_record(ty, offset, 1, rest, out)?;
+            }
+            (CType::Array(elem, Some(len)), value) => {
+                self.init_value(elem, offset, value, span, rest, out)?;
+                self.fill_elided(elem, *len, offset, 1, rest, out)?;
+            }
+            (_, CheckedOptVal::Val(v)) => {
+                out.push((offset, InitValue::Scalar(convert_assign(ty, v)?.val)));
+            }
+            (_, CheckedOptVal::Void(_)) => {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("void value not ignored as it ought to be")));
+            }
+            (_, CheckedOptVal::Agg(a)) => {
+                return Err(span.clone().into_error(incompatible_assign(&a.ty, ty)));
+            }
+        }
+        Ok(())
+    }
+
+    /// A structure or union from a braced list (6.7.10p17–p18): its members
+    /// in declaration order — a union only its first — or as designated.
+    fn init_record_list(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        rest: &mut InitItems,
+        out: &mut Vec<(u64, InitValue)>,
+    ) -> Result<()> {
+        let record = ty.record().expect("a record type").clone();
+        let len = record.0.def().expect("objects are complete").members.len();
+        let limit = if record.0.kind == RecordKind::Union {
+            1
+        } else {
+            len
+        };
+        let mut next = 0;
+        while let Some(item) = rest.next() {
+            let mut designators = item.designators.into_iter();
+            if let Some(d) = designators.next() {
+                let Designator::Member { name, span } = d else {
+                    return Err(designator_mismatch(d));
+                };
+                let index = self.designate_member(
+                    ty,
+                    offset,
+                    name,
+                    span,
+                    designators,
+                    item.init,
+                    rest,
+                    out,
+                )?;
+                next = index + 1;
+                continue;
+            }
+            if next >= limit {
+                return Err(item.init.span().clone().into_error(anyhow!(
+                    "excess elements in {} initializer",
+                    record.0.kind.name()
+                )));
+            }
+            self.init_member(ty, offset, next, item.init, rest, out)?;
+            next += 1;
+        }
+        Ok(())
+    }
+
+    /// The `index`th member of the structure or union `ty` at `offset`: its
+    /// type, qualified like the record (6.5.3.4p3), and its offset. A union
+    /// member's initializer replaces whatever initialized the union before.
+    fn member_slot(
+        &self,
+        ty: &CType,
+        offset: u64,
+        index: usize,
+        span: &Span,
+        out: &mut Vec<(u64, InitValue)>,
+    ) -> Result<(CType, u64)> {
+        let record = ty.record().expect("a record type");
+        let def = record.0.def().expect("objects are complete");
+        let member = &def.members[index];
+        if matches!(member.ty.unqual_top(), CType::Array(_, None)) {
+            return Err(span.clone().into_error(anyhow!(
+                "non-static initialization of a flexible array member"
+            )));
+        }
+        if record.0.kind == RecordKind::Union {
+            clear_range(out, offset, def.layout.size);
+        }
+        Ok((member.ty.add_quals(ty.quals()), offset + member.offset))
+    }
+
+    fn init_member(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        index: usize,
+        init: Initializer,
+        rest: &mut InitItems,
+        out: &mut Vec<(u64, InitValue)>,
+    ) -> Result<()> {
+        let (mty, moffset) = self.member_slot(ty, offset, index, init.span(), out)?;
+        self.init_sub(&mty, moffset, init, rest, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init_member_value(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        index: usize,
+        value: CheckedOptVal,
+        span: &Span,
+        rest: &mut InitItems,
+        out: &mut Vec<(u64, InitValue)>,
+    ) -> Result<()> {
+        let (mty, moffset) = self.member_slot(ty, offset, index, span, out)?;
+        self.init_value(&mty, moffset, value, span, rest, out)
+    }
+
+    /// Continue a brace-elided structure from member `start`, as
+    /// `fill_elided` does an array; a union has no members after its first.
+    fn fill_record(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        start: usize,
+        rest: &mut InitItems,
+        out: &mut Vec<(u64, InitValue)>,
+    ) -> Result<()> {
+        let record = ty.record().expect("a record type");
+        if record.0.kind == RecordKind::Union {
+            return Ok(());
+        }
+        let len = record.0.def().expect("objects are complete").members.len();
+        for index in start..len {
+            let Some(item) = rest.next_if(|item| item.designators.is_empty()) else {
+                break;
+            };
+            self.init_member(ty, offset, index, item.init, rest, out)?;
+        }
+        Ok(())
+    }
+
+    /// Initialize the member `.name` of the structure or union `ty` at
+    /// `offset` and the subobject the remaining `designators` pick out of
+    /// it; returns the member's index. A member of an anonymous member is
+    /// designated through it (6.7.3.2p15), continuing inside it after.
+    #[allow(clippy::too_many_arguments)]
+    fn designate_member(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        name: String,
+        span: Span,
+        designators: std::vec::IntoIter<Designator>,
+        init: Initializer,
+        rest: &mut InitItems,
+        out: &mut Vec<(u64, InitValue)>,
+    ) -> Result<usize> {
+        let record = ty.record().expect("a record type");
+        let def = record.0.def().expect("objects are complete");
+        let Some(index) = def.members.iter().position(|m| member_has_name(m, &name)) else {
+            return Err(span.into_error(anyhow!("`{ty}` has no member named `{name}`")));
+        };
+        let anonymous = def.members[index].name.is_none();
+        let (mty, moffset) = self.member_slot(ty, offset, index, &span, out)?;
+        let designators = if anonymous {
+            std::iter::once(Designator::Member { name, span })
+                .chain(designators)
+                .collect::<Vec<_>>()
+                .into_iter()
+        } else {
+            designators
+        };
+        self.designate(&mty, moffset, designators, init, rest, out)?;
+        Ok(index)
     }
 
     /// Continue a brace-elided array of `len` `elem`s at `offset` from element
@@ -1831,7 +2036,7 @@ impl Sema {
         offset: u64,
         start: u64,
         rest: &mut InitItems,
-        out: &mut Vec<(u64, ValExpr)>,
+        out: &mut Vec<(u64, InitValue)>,
     ) -> Result<()> {
         let elem_size = layout_of(elem).size;
         for index in start..len {
@@ -1853,11 +2058,19 @@ impl Sema {
         mut designators: std::vec::IntoIter<Designator>,
         init: Initializer,
         rest: &mut InitItems,
-        out: &mut Vec<(u64, ValExpr)>,
+        out: &mut Vec<(u64, InitValue)>,
     ) -> Result<()> {
         let Some(d) = designators.next() else {
             return self.init_sub(ty, offset, init, rest, out);
         };
+        if ty.record().is_some() {
+            let Designator::Member { name, span } = d else {
+                return Err(designator_mismatch(d));
+            };
+            let index =
+                self.designate_member(ty, offset, name, span, designators, init, rest, out)?;
+            return self.fill_record(ty, offset, index + 1, rest, out);
+        }
         let CType::Array(elem, Some(len)) = ty.unqual_top() else {
             return Err(designator_mismatch(d));
         };
@@ -3396,6 +3609,12 @@ fn check_no_fallthrough(attrs: &[ast::Attr]) -> Result<()> {
 
 // The not-yet-consumed items of the braced list being initialized.
 type InitItems = std::iter::Peekable<std::vec::IntoIter<InitItem>>;
+
+// Drop the stores an initializer of the `size` bytes at `offset` replaces
+// (6.7.10p20): those it overlaps.
+fn clear_range(out: &mut Vec<(u64, InitValue)>, offset: u64, size: u64) {
+    out.retain(|(at, value)| at + value.size() <= offset || *at >= offset + size);
+}
 
 fn layout_of(elem: &CType) -> Layout {
     elem.layout()
