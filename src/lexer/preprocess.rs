@@ -923,8 +923,10 @@ impl<'a> Preprocessor<'a> {
             let options = self.sm.add_source(&text, PathBuf::from("<command-line>"));
             self.run_file(options, 0, &mut Vec::new())?;
         }
-        let path = fs::canonicalize(path)?;
-        self.load_file(&path)
+        // keep the path as spelled: `__FILE__` and diagnostics name the
+        // file as invoked, as gcc's do (identity for `#pragma once`
+        // canonicalizes separately in `file_key`)
+        self.load_file(path.as_ref())
     }
 
     // gcc's `-include file`: each file is processed before the main source,
