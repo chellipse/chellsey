@@ -429,6 +429,8 @@ pub enum MInst {
     CvtFToF { to: FloatWidth, dst: Xmm, src: Xmm },
     // `rep movsb`: copy `rcx` bytes from `[rsi]` to `[rdi]`
     RepMovsb,
+    // `lea dst, addr` for any memory operand
+    Lea { dst: Reg, addr: Mem },
 }
 
 /// Selected machine code for one function — the artifact shared by assembly
@@ -673,6 +675,11 @@ impl InstSink for Encoder {
                 self.rex_w(dst.code(), RBP_CODE);
                 self.b(0x8D);
                 self.mem_rbp(dst.code(), offset.disp());
+            }
+            MInst::Lea { dst, addr } => {
+                self.rex_w(dst.code(), addr.base_code());
+                self.b(0x8D);
+                self.mem(dst.code(), addr);
             }
             MInst::Alu { op, dst, src } => {
                 self.rex_w(src.code(), dst.code());
@@ -927,6 +934,9 @@ impl InstSink for AsmRenderer {
             }
             MInst::LeaFrame { dst, offset } => {
                 let _ = write!(self.out, "lea {}, [rbp{:+}]", dst.name64(), offset.disp());
+            }
+            MInst::Lea { dst, addr } => {
+                let _ = write!(self.out, "lea {}, {addr}", dst.name64());
             }
             MInst::Alu { op, dst, src } => {
                 let _ = write!(
@@ -1340,6 +1350,8 @@ mod tests {
         insts.push(MInst::Label(LabelId(1)));
         insts.push(MInst::Call { callee: "ext_fn".into() });
         insts.push(MInst::RepMovsb);
+        insts.push(MInst::Lea { dst: Reg::Rsi, addr: Mem::Incoming(IncomingOffset::new(24)) });
+        insts.push(MInst::Lea { dst: Reg::Rdi, addr: Mem::Outgoing(OutgoingOffset::new(8)) });
         insts.push(MInst::Leave);
         insts.push(MInst::Ret);
 

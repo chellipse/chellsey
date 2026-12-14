@@ -10,9 +10,9 @@ use crate::ast::{
     RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
 };
 use crate::checked::{
-    self, AggExpr, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl, LogicOp,
-    ObjectTy, Place, Program, ProgramInfo, PtrStepDir, ScalarCType, ScalarTy, UpdateYield, ValExpr,
-    VoidExpr,
+    self, AggExpr, BreakTarget, CallArg, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl,
+    LogicOp, ObjectTy, ParamTy, Place, Program, ProgramInfo, PtrStepDir, ScalarCType, ScalarTy,
+    UpdateYield, ValExpr, ValueTy, VoidExpr,
 };
 use crate::diagnostic::{Error, Span};
 use crate::types::{
@@ -618,7 +618,7 @@ enum CastTarget {
 
 struct ProtoParam {
     decl: DeclId,
-    ty: ScalarTy,
+    ty: ParamTy,
 }
 
 #[derive(Default)]
@@ -1317,15 +1317,22 @@ impl Sema {
                     return Err(p.span.into_error(anyhow!("parameter has `void` type")));
                 }
                 check_function_pointer(&ty, &p.span)?;
-                let scalar_cty = match into_supported_scalar(ty.clone()) {
-                    Ok(s) => s,
-                    Err(ty) => {
-                        return Err(p
-                            .span
-                            .into_error(anyhow!("`{ty}` parameters are not yet supported (TBD)")));
-                    }
+                let (scalar_cty, obj_ty, scalar) = if let Some(layout) = record_value_layout(&ty) {
+                    let obj_ty = ObjectTy::Record { ty: ty.without_top_quals(), layout };
+                    (ty, obj_ty, ParamTy::Record(layout))
+                } else {
+                    let scalar_cty = match into_supported_scalar(ty.clone()) {
+                        Ok(s) => s,
+                        Err(ty) => {
+                            return Err(p.span.into_error(anyhow!(
+                                "`{ty}` parameters are not yet supported (TBD)"
+                            )));
+                        }
+                    };
+                    let obj_ty = ObjectTy::Scalar(erase_scalar(&scalar_cty));
+                    let scalar = ParamTy::Scalar(scalar_ty_of(&scalar_cty));
+                    (scalar_cty, obj_ty, scalar)
                 };
-                let scalar = scalar_ty_of(&scalar_cty);
                 // Top-level qualifiers on a parameter do not affect function
                 // type compatibility (6.7.7.4p14): the adjusted type used for
                 // compatibility and calls drops them, while `scalar_cty`
@@ -1341,9 +1348,7 @@ impl Sema {
                         .span
                         .into_error(anyhow!("redeclaration of parameter `{name}`")));
                 }
-                let decl =
-                    this.info
-                        .insert_proto_param(p.name.clone(), erase_scalar(&scalar_cty), p.span);
+                let decl = this.info.insert_proto_param(p.name.clone(), obj_ty, p.span);
                 if register {
                     this.register_decls.insert(decl);
                 }
@@ -2209,6 +2214,9 @@ impl Sema {
                     )),
                 }
             }
+            (Some(expr), Some(ret)) if ret.record().is_some() => {
+                Ok(checked::Stmt::ret_agg(self.check_agg(expr, ret)?, span))
+            }
             (Some(expr), Some(ret)) => {
                 let checked = self.check_val(expr)?;
                 // converts to the return type as if by assignment (6.8.6.4p3)
@@ -2738,15 +2746,26 @@ impl Sema {
         }
         let mut checked_args = Vec::with_capacity(args.len());
         for (arg, pty) in args.into_iter().zip(&param_tys) {
-            let v = self.check_val(arg)?;
             // each argument converts to its parameter's type as if by assignment (6.5.2.2p4)
-            checked_args.push(convert_assign(pty, v)?.val);
+            if pty.record().is_some() {
+                checked_args.push(CallArg::Agg(self.check_agg(arg, pty)?));
+                continue;
+            }
+            let v = self.check_val(arg)?;
+            checked_args.push(CallArg::Val(convert_assign(pty, v)?.val));
         }
         match ret {
             None => Ok(CheckedOptVal::Void(CheckedVoid {
                 expr: VoidExpr::call(func_id, checked_args, span),
                 const_void: ConstVoid::NotIce,
             })),
+            Some(ret) if ret.record().is_some() => {
+                let layout = ret.layout().expect("by-value records are complete");
+                Ok(CheckedOptVal::Agg(CheckedAgg {
+                    expr: AggExpr::call(func_id, checked_args, layout, span),
+                    ty: ret,
+                }))
+            }
             Some(ret) => {
                 let val = ValExpr::call(func_id, checked_args, scalar_ty_of(&ret), span);
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
@@ -3497,13 +3516,16 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
 // parameters, or `int` plus `char **` (plus an optional third `char **`).
 fn check_main_signature(ty: &CheckedFuncTy, varargs: bool, span: &Span) -> Result<()> {
     let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
-    if ty.ret() != Some(&ScalarCType::Int(IntTy::Int)) {
+    let int = ValueTy::Scalar(ScalarCType::Int(IntTy::Int));
+    if ty.ret() != Some(&int) {
         return Err(err("return type of `main` is not `int`".into()));
     }
     let params = ty.params();
-    let char_ptr_ptr = ScalarCType::Ptr(Box::new(CType::Ptr(Box::new(CType::Int(IntTy::Char)))));
+    let char_ptr_ptr = ValueTy::Scalar(ScalarCType::Ptr(Box::new(CType::Ptr(Box::new(
+        CType::Int(IntTy::Char),
+    )))));
     if let Some(first) = params.first()
-        && *first != ScalarCType::Int(IntTy::Int)
+        && *first != int
     {
         return Err(err("first argument of `main` should be `int`".into()));
     }
@@ -3526,6 +3548,9 @@ fn check_main_signature(ty: &CheckedFuncTy, varargs: bool, span: &Span) -> Resul
 fn resolve_return_type(ty: CType, span: &Span) -> Result<Option<CType>> {
     if *ty.unqual_top() == CType::Void {
         return Ok(None);
+    }
+    if record_value_layout(&ty).is_some() {
+        return Ok(Some(ty.without_top_quals()));
     }
     match into_supported_scalar(ty) {
         // top-level qualifiers on the return type do not affect the
@@ -3920,9 +3945,21 @@ fn erase_scalar(ty: &CType) -> ScalarCType {
 }
 
 fn erase_func_ty(ty: &QFuncTy) -> CheckedFuncTy {
-    let ret = ty.ret.as_ref().map(erase_scalar);
-    let params = ty.params.iter().map(erase_scalar).collect();
+    let erase = |ty: &CType| match record_value_layout(ty) {
+        Some(layout) => ValueTy::Record { ty: ty.without_top_quals(), layout },
+        None => ValueTy::Scalar(erase_scalar(ty)),
+    };
+    let ret = ty.ret.as_ref().map(erase);
+    let params = ty.params.iter().map(erase).collect();
     CheckedFuncTy::new(ret, params, ty.varargs)
+}
+
+// The layout of a structure or union passed or returned by value. One
+// still incomplete where a function is declared is TBD: its layout would
+// have to be looked up again where the function is called.
+fn record_value_layout(ty: &CType) -> Option<Layout> {
+    ty.record()?;
+    ty.layout()
 }
 
 /// Validate a `CType` as a scalar in the currently supported subset: integer
@@ -4091,8 +4128,10 @@ mod tests {
             *program.info().decls()[sig.decl()].kind(),
             DeclKind::Func(f_id)
         );
-        let expected_arr_ptr =
-            ScalarCType::Ptr(Box::new(CType::Array(Box::new(CType::INT), Some(3))));
+        let expected_arr_ptr = ValueTy::Scalar(ScalarCType::Ptr(Box::new(CType::Array(
+            Box::new(CType::INT),
+            Some(3),
+        ))));
         assert_eq!(sig.ty().ret(), Some(&expected_arr_ptr));
         assert_eq!(sig.ty().params(), &[expected_arr_ptr]);
 
@@ -4682,8 +4721,13 @@ mod tests {
             CType::Ptr(Box::new(CType::Array(Box::new(CType::INT), None)))
         );
         // Function entity carries the composite `int (*)[3]` return and `int (*)[4]` param.
-        let arr3 = ScalarCType::Ptr(Box::new(CType::Array(Box::new(CType::INT), Some(3))));
-        let arr4 = ScalarCType::Ptr(Box::new(CType::Array(Box::new(CType::INT), Some(4))));
+        let arr = |n| {
+            ValueTy::Scalar(ScalarCType::Ptr(Box::new(CType::Array(
+                Box::new(CType::INT),
+                n,
+            ))))
+        };
+        let (arr3, arr4) = (arr(Some(3)), arr(Some(4)));
         assert_eq!(program.info().funcs()[f_def.id()].ty().ret(), Some(&arr3));
         assert_eq!(program.info().funcs()[f_def.id()].ty().params(), &[arr4]);
 

@@ -194,6 +194,20 @@ pub enum ArgLoc<R> {
     Reg { reg: R, pass: ScalarPass },
     Xmm { reg: Xmm, width: FloatWidth },
     Stack { slot: StackSlot, pass: ScalarPass },
+    // an aggregate of `size` bytes in registers: its first eightbyte in
+    // `lo`, its second (if any) in `hi`
+    AggReg { lo: Eightbyte<R>, hi: Option<Eightbyte<R>>, size: u32 },
+    // an aggregate copied whole into the stack argument area: MEMORY class,
+    // or too few registers left for its eightbytes (psABI §3.2.3)
+    AggStack { offset: u32, size: u32 },
+}
+
+/// The register one eightbyte of a register-passed aggregate travels in:
+/// a general register for an INTEGER eightbyte, an SSE one for SSE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eightbyte<R> {
+    Int(R),
+    Sse(Xmm),
 }
 
 /// Where a function's return value travels. `pass` describes the scalar width
@@ -204,6 +218,26 @@ pub enum RetLoc<R> {
     Void,
     Reg { reg: R, pass: ScalarPass },
     Xmm { reg: Xmm, width: FloatWidth },
+    // an aggregate in registers, eightbyte by eightbyte
+    AggReg { lo: Eightbyte<R>, hi: Option<Eightbyte<R>>, size: u32 },
+    // a MEMORY-class aggregate written to caller storage whose address the
+    // caller passes in `ptr` and the callee returns in `ret`
+    AggMemory { ptr: R, ret: R, size: u32 },
+}
+
+/// The class of one eightbyte of an aggregate (psABI §3.2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EightbyteClass {
+    Integer,
+    Sse,
+}
+
+/// The class of an aggregate argument or return (psABI §3.2.3): passed in
+/// memory, or eightbyte by eightbyte in registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggClass {
+    Memory,
+    Regs(EightbyteClass, Option<EightbyteClass>),
 }
 
 /// Structural violation rejected when constructing a `TransportPlan`.
@@ -237,37 +271,44 @@ impl<R: Copy + Eq> TransportPlan<R> {
         if i32::try_from(stack_arg_bytes).is_err() {
             return Err(PlanError::StackAreaTooLarge);
         }
-        let mut used_regs: Vec<R> = Vec::new();
-        let mut used_xmms: Vec<Xmm> = Vec::new();
+        // the hidden return-storage pointer occupies its register too
+        let mut used_regs: Vec<Eightbyte<R>> = match ret {
+            RetLoc::AggMemory { ptr, .. } => vec![Eightbyte::Int(ptr)],
+            _ => Vec::new(),
+        };
         let mut used_slots: Vec<(u32, u32)> = Vec::new();
         for &loc in &args {
-            match loc {
-                ArgLoc::Reg { reg, .. } => {
-                    if used_regs.contains(&reg) {
-                        return Err(PlanError::DuplicateArgReg);
-                    }
-                    used_regs.push(reg);
-                }
-                ArgLoc::Xmm { reg, .. } => {
-                    if used_xmms.contains(&reg) {
-                        return Err(PlanError::DuplicateArgReg);
-                    }
-                    used_xmms.push(reg);
-                }
+            let (regs, range) = match loc {
+                ArgLoc::Reg { reg, .. } => ([Some(Eightbyte::Int(reg)), None], None),
+                ArgLoc::Xmm { reg, .. } => ([Some(Eightbyte::Sse(reg)), None], None),
+                ArgLoc::AggReg { lo, hi, .. } => ([Some(lo), hi], None),
                 ArgLoc::Stack { slot, pass } => {
                     if pass.width().bytes() > slot.slot_width().bytes() {
                         return Err(PlanError::SlotNarrowerThanValue);
                     }
-                    let start = slot.offset();
-                    let end = slot.end();
-                    if end > stack_arg_bytes {
-                        return Err(PlanError::StackAreaTooSmall);
-                    }
-                    if used_slots.iter().any(|&(s, e)| start < e && s < end) {
-                        return Err(PlanError::OverlappingStackSlots);
-                    }
-                    used_slots.push((start, end));
+                    ([None, None], Some((slot.offset(), slot.end())))
                 }
+                ArgLoc::AggStack { offset, size } => {
+                    let end = offset
+                        .checked_add(size.next_multiple_of(8))
+                        .ok_or(PlanError::StackAreaTooLarge)?;
+                    ([None, None], Some((offset, end)))
+                }
+            };
+            for reg in regs.into_iter().flatten() {
+                if used_regs.contains(&reg) {
+                    return Err(PlanError::DuplicateArgReg);
+                }
+                used_regs.push(reg);
+            }
+            if let Some((start, end)) = range {
+                if end > stack_arg_bytes {
+                    return Err(PlanError::StackAreaTooSmall);
+                }
+                if used_slots.iter().any(|&(s, e)| start < e && s < end) {
+                    return Err(PlanError::OverlappingStackSlots);
+                }
+                used_slots.push((start, end));
             }
         }
         Ok(Self { args, ret, stack_arg_bytes })
@@ -292,7 +333,7 @@ impl<R: Copy + Eq> TransportPlan<R> {
             .enumerate()
             .filter_map(|(i, loc)| match *loc {
                 ArgLoc::Reg { reg, pass } => Some((i, reg, pass)),
-                ArgLoc::Xmm { .. } | ArgLoc::Stack { .. } => None,
+                _ => None,
             })
     }
 
@@ -303,7 +344,7 @@ impl<R: Copy + Eq> TransportPlan<R> {
             .enumerate()
             .filter_map(|(i, loc)| match *loc {
                 ArgLoc::Xmm { reg, width } => Some((i, reg, width)),
-                ArgLoc::Reg { .. } | ArgLoc::Stack { .. } => None,
+                _ => None,
             })
     }
 
@@ -314,7 +355,7 @@ impl<R: Copy + Eq> TransportPlan<R> {
             .enumerate()
             .filter_map(|(i, loc)| match *loc {
                 ArgLoc::Stack { slot, pass } => Some((i, slot, pass)),
-                ArgLoc::Reg { .. } | ArgLoc::Xmm { .. } => None,
+                _ => None,
             })
     }
 }
@@ -360,6 +401,8 @@ impl SysV64 {
     // System V AMD64 psABI §3.2.3 Figure 3.4: integer argument registers.
     const INT_ARG_REGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
     const INT_RET_REG: Reg = Reg::Rax;
+    const INT_RET_REG2: Reg = Reg::Rdx;
+    const SSE_RET_REGS: [Xmm; 2] = [Xmm::X0, Xmm::X1];
     // System V AMD64 psABI §3.2.2: 16-byte stack alignment at call sites and
     // 16 bytes of saved `rbp` + return address below the first incoming stack arg.
     pub const STACK_ALIGN: usize = 16;
@@ -379,6 +422,52 @@ impl SysV64 {
             ScalarWidth::B4 => ScalarPass::Narrow { width: NarrowWidth::B4, caller_ext: None },
             ScalarWidth::B8 => ScalarPass::Wide,
         })
+    }
+
+    // psABI §3.2.3: an aggregate over two eightbytes is MEMORY; otherwise
+    // each eightbyte is INTEGER if any integer or pointer scalar overlaps it,
+    // else SSE if a floating one does. SSE eightbytes are TBD (`None`), and
+    // so is an eightbyte holding neither (only explicit alignment pads one).
+    pub fn classify_agg(param: AbiParam) -> Option<AggClass> {
+        let size = param.ty().size();
+        if size > 16 {
+            return Some(AggClass::Memory);
+        }
+        let bytes = param.agg_bytes();
+        let class = |i: usize| {
+            let mask = 0xffu16 << (8 * i);
+            (bytes.int & mask != 0).then_some(EightbyteClass::Integer)
+        };
+        let lo = class(0)?;
+        let hi = if size > 8 { Some(class(1)?) } else { None };
+        Some(AggClass::Regs(lo, hi))
+    }
+
+    // Registers for a register aggregate's eightbytes, taken in order from
+    // the integer and SSE sequences, which advance independently.
+    fn eightbytes(
+        lo: EightbyteClass,
+        hi: Option<EightbyteClass>,
+        ints: &[Reg],
+        sses: &[Xmm],
+    ) -> Option<(Eightbyte<Reg>, Option<Eightbyte<Reg>>, usize, usize)> {
+        let (mut ni, mut ns) = (0, 0);
+        let mut pick = |c: EightbyteClass| match c {
+            EightbyteClass::Integer => {
+                ni += 1;
+                ints.get(ni - 1).map(|&r| Eightbyte::Int(r))
+            }
+            EightbyteClass::Sse => {
+                ns += 1;
+                sses.get(ns - 1).map(|&x| Eightbyte::Sse(x))
+            }
+        };
+        let lo = pick(lo)?;
+        let hi = match hi {
+            Some(c) => Some(pick(c)?),
+            None => None,
+        };
+        Some((lo, hi, ni, ns))
     }
 
     // psABI §3.2.3 leaves upper bits of narrow return registers unspecified
@@ -405,7 +494,70 @@ impl CallConv for SysV64 {
         let mut next_int = 0usize;
         let mut next_sse = 0usize;
         let mut stack_bytes = 0u32;
+        // The return comes first: a MEMORY-class return takes the first
+        // integer register for its hidden storage pointer (§3.2.3).
+        let ret = match sig.ret {
+            None => RetLoc::Void,
+            Some(ret) if ret.ty().is_agg() => {
+                let size = ret.ty().size() as u32;
+                match Self::classify_agg(ret).ok_or(AbiError::UnsupportedReturnType(ret.ty()))? {
+                    AggClass::Memory => {
+                        next_int = 1;
+                        RetLoc::AggMemory {
+                            ptr: Self::INT_ARG_REGS[0],
+                            ret: Self::INT_RET_REG,
+                            size,
+                        }
+                    }
+                    AggClass::Regs(lo, hi) => {
+                        let ints = [Self::INT_RET_REG, Self::INT_RET_REG2];
+                        let (lo, hi, _, _) = Self::eightbytes(lo, hi, &ints, &Self::SSE_RET_REGS)
+                            .expect("two return registers of each class");
+                        RetLoc::AggReg { lo, hi, size }
+                    }
+                }
+            }
+            Some(ret) => match FloatWidth::from_type(ret.ty()) {
+                // a float returns in `xmm0` (psABI §3.2.3)
+                Some(width) => RetLoc::Xmm { reg: Xmm::X0, width },
+                None => {
+                    let pass = Self::classify_ret_pass(ret)
+                        .ok_or(AbiError::UnsupportedReturnType(ret.ty()))?;
+                    RetLoc::Reg { reg: Self::INT_RET_REG, pass }
+                }
+            },
+        };
         for &param in &sig.params {
+            if param.ty().is_agg() {
+                let size =
+                    u32::try_from(param.ty().size()).map_err(|_| AbiError::StackArgsTooLarge)?;
+                let class =
+                    Self::classify_agg(param).ok_or(AbiError::UnsupportedParamType(param.ty()))?;
+                // a register aggregate goes whole into registers, or whole
+                // onto the stack if too few of either class are left
+                if let AggClass::Regs(lo, hi) = class
+                    && let Some((lo, hi, ni, ns)) = Self::eightbytes(
+                        lo,
+                        hi,
+                        &Self::INT_ARG_REGS[next_int..],
+                        &Xmm::ALL[next_sse..],
+                    )
+                {
+                    next_int += ni;
+                    next_sse += ns;
+                    args.push(ArgLoc::AggReg { lo, hi, size });
+                    continue;
+                }
+                let align = (param.ty().align() as u32).max(8);
+                let offset = stack_bytes.next_multiple_of(align);
+                let end = offset
+                    .checked_add(size.next_multiple_of(8))
+                    .filter(|&end| i32::try_from(end).is_ok())
+                    .ok_or(AbiError::StackArgsTooLarge)?;
+                stack_bytes = end;
+                args.push(ArgLoc::AggStack { offset, size });
+                continue;
+            }
             // psABI §3.2.3: a `float`/`double` is class SSE — the next of
             // `xmm0`–`xmm7`, else an eightbyte stack slot (`float` in its
             // low four bytes); the two register sequences advance independently.
@@ -434,18 +586,6 @@ impl CallConv for SysV64 {
                 args.push(ArgLoc::Stack { slot, pass });
             }
         }
-        let ret = match sig.ret {
-            None => RetLoc::Void,
-            Some(ret) => match FloatWidth::from_type(ret.ty()) {
-                // a float returns in `xmm0` (psABI §3.2.3)
-                Some(width) => RetLoc::Xmm { reg: Xmm::X0, width },
-                None => {
-                    let pass = Self::classify_ret_pass(ret)
-                        .ok_or(AbiError::UnsupportedReturnType(ret.ty()))?;
-                    RetLoc::Reg { reg: Self::INT_RET_REG, pass }
-                }
-            },
-        };
         let plan = TransportPlan::try_new(args, ret, stack_bytes)
             .expect("SysV64 classifier produces non-aliasing transport plans");
         Ok(plan)
@@ -455,6 +595,7 @@ impl CallConv for SysV64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::AggBytes;
 
     #[test]
     fn classifies_six_integer_params_and_return() {
@@ -662,6 +803,65 @@ mod tests {
                 size: 16,
                 align: 8
             }))
+        );
+    }
+
+    #[test]
+    fn classifies_aggregates_by_eightbyte() {
+        let int_bytes =
+            |size: usize| AggBytes { int: (1u32 << size.min(16)).wrapping_sub(1) as u16, float: 0 };
+        let agg = |size, align| AbiParam::agg(size, align, int_bytes(size));
+        // 12 bytes: two INTEGER eightbytes; 24 bytes: MEMORY
+        let sig = Signature {
+            params: vec![agg(12, 4), agg(24, 8), agg(3, 1)],
+            ret: Some(agg(24, 8)),
+        };
+        let plan = SysV64.classify(&sig).unwrap();
+        assert_eq!(
+            plan.ret(),
+            RetLoc::AggMemory { ptr: Reg::Rdi, ret: Reg::Rax, size: 24 }
+        );
+        assert_eq!(
+            plan.args(),
+            &[
+                ArgLoc::AggReg {
+                    lo: Eightbyte::Int(Reg::Rsi),
+                    hi: Some(Eightbyte::Int(Reg::Rdx)),
+                    size: 12
+                },
+                ArgLoc::AggStack { offset: 0, size: 24 },
+                ArgLoc::AggReg { lo: Eightbyte::Int(Reg::Rcx), hi: None, size: 3 },
+            ]
+        );
+        assert_eq!(plan.stack_arg_bytes(), 24);
+
+        // a two-eightbyte record with one register left goes whole on the
+        // stack, and the register stays free for a later scalar
+        let mut params = vec![AbiParam::i64(); 5];
+        params.extend([agg(16, 8), AbiParam::i64()]);
+        let plan = SysV64
+            .classify(&Signature { params, ret: Some(agg(16, 8)) })
+            .unwrap();
+        assert_eq!(plan.args()[5], ArgLoc::AggStack { offset: 0, size: 16 });
+        assert_eq!(
+            plan.args()[6],
+            ArgLoc::Reg { reg: Reg::R9, pass: ScalarPass::Wide }
+        );
+        assert_eq!(
+            plan.ret(),
+            RetLoc::AggReg {
+                lo: Eightbyte::Int(Reg::Rax),
+                hi: Some(Eightbyte::Int(Reg::Rdx)),
+                size: 16
+            }
+        );
+
+        // an SSE eightbyte is not supported yet
+        let sse = AbiParam::agg(8, 8, AggBytes { int: 0, float: 0xff });
+        let sig = Signature { params: vec![sse], ret: None };
+        assert_eq!(
+            SysV64.classify(&sig),
+            Err(AbiError::UnsupportedParamType(sse.ty()))
         );
     }
 

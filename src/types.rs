@@ -456,6 +456,17 @@ pub enum NarrowInt {
 pub struct AbiParam {
     ty: Type,
     sign: Option<Signedness>,
+    agg: AggBytes,
+}
+
+/// Which bytes of an aggregate's first two eightbytes hold integer or
+/// pointer scalars (`int`) and which hold floating-point ones (`float`), one
+/// bit per byte: the layout facts the psABI's eightbyte classification
+/// (§3.2.3) merges. Bytes beyond 16 are irrelevant to it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AggBytes {
+    pub int: u16,
+    pub float: u16,
 }
 
 impl AbiParam {
@@ -465,7 +476,7 @@ impl AbiParam {
             NarrowInt::I16 => Type::I16,
             NarrowInt::I32 => Type::I32,
         };
-        Self { ty, sign: Some(sign) }
+        Self { ty, sign: Some(sign), agg: AggBytes { int: 0, float: 0 } }
     }
 
     pub const fn signed(width: NarrowInt) -> Self {
@@ -477,11 +488,11 @@ impl AbiParam {
     }
 
     pub const fn i64() -> Self {
-        Self { ty: Type::I64, sign: None }
+        Self { ty: Type::I64, sign: None, agg: AggBytes { int: 0, float: 0 } }
     }
 
     pub const fn ptr() -> Self {
-        Self { ty: Type::Ptr, sign: None }
+        Self { ty: Type::Ptr, sign: None, agg: AggBytes { int: 0, float: 0 } }
     }
 
     /// Construct a non-narrow, non-void slot (`i64`, `ptr`, floats, aggregates).
@@ -489,8 +500,18 @@ impl AbiParam {
     pub const fn wide(ty: Type) -> Option<Self> {
         match ty {
             Type::Void | Type::I8 | Type::I16 | Type::I32 => None,
-            _ => Some(Self { ty, sign: None }),
+            _ => Some(Self { ty, sign: None, agg: AggBytes { int: 0, float: 0 } }),
         }
+    }
+
+    /// An aggregate slot: its value travels as the address of its storage
+    /// through HIR and the BB IR, and `bytes` lets the ABI classify it.
+    pub const fn agg(size: usize, align: usize, bytes: AggBytes) -> Self {
+        Self { ty: Type::Agg { size, align }, sign: None, agg: bytes }
+    }
+
+    pub const fn agg_bytes(self) -> AggBytes {
+        self.agg
     }
 
     pub const fn ty(self) -> Type {

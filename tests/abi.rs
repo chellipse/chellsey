@@ -944,3 +944,207 @@ int main(void) {
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
 }
+
+// Structures and unions by value (psABI §3.2.3): INTEGER records of one and
+// two eightbytes (odd sizes included), MEMORY records on the stack and
+// returned through the hidden pointer, and a record that no longer fits the
+// remaining registers.
+#[test]
+fn sysv_struct_abi_matches_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    let records = r#"
+struct s3 { char c[3]; };
+struct s12 { int a, b, c; };
+struct s16 { long a; short b; };
+struct big { long v[4]; char tail; };
+union u12 { int i; char c[12]; };
+"#;
+    fs::write(
+        &chellsey_src,
+        format!(
+            "{records}{}",
+            r#"
+struct s3 gcc_s3(struct s3 x, int k);
+struct s12 gcc_s12(struct s12 x, struct s12 y);
+struct s16 gcc_s16(long pad1, struct s16 x);
+struct big gcc_big(struct big x, long k);
+long gcc_crowded(long a, long b, long c, long d, long e, struct s12 x, struct s3 y);
+union u12 gcc_u12(union u12 u);
+
+struct s3 chellsey_s3(struct s3 x, int k) {
+    x.c[0] += k;
+    x.c[2] -= k;
+    return x;
+}
+
+struct s12 chellsey_s12(struct s12 x, struct s12 y) {
+    x.a *= y.a;
+    x.b *= y.b;
+    x.c *= y.c;
+    return x;
+}
+
+struct s16 chellsey_s16(long pad1, struct s16 x) {
+    x.a += pad1;
+    x.b = -x.b;
+    return x;
+}
+
+struct big chellsey_big(struct big x, long k) {
+    for (int i = 0; i < 4; i++)
+        x.v[i] += k * i;
+    x.tail++;
+    return x;
+}
+
+long chellsey_crowded(long a, long b, long c, long d, long e, struct s12 x, struct s3 y) {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + x.a * 6 + x.c * 7 + y.c[1] * 8;
+}
+
+union u12 chellsey_u12(union u12 u) {
+    u.c[11] = (char)(u.i & 0x7f);
+    return u;
+}
+
+int call_gcc_structs(void) {
+    struct s3 a;
+    a.c[0] = 1;
+    a.c[1] = 2;
+    a.c[2] = 3;
+    struct s3 r3 = gcc_s3(a, 5);
+    if (r3.c[0] != 6 || r3.c[1] != 2 || r3.c[2] != -2) return 1;
+    struct s12 p;
+    p.a = 2;
+    p.b = 3;
+    p.c = 4;
+    struct s12 r12 = gcc_s12(p, p);
+    if (r12.a != 4 || r12.b != 9 || r12.c != 16) return 2;
+    struct s16 q;
+    q.a = 100;
+    q.b = 7;
+    struct s16 r16 = gcc_s16(5, q);
+    if (r16.a != 105 || r16.b != -7) return 3;
+    struct big b;
+    for (int i = 0; i < 4; i++)
+        b.v[i] = i;
+    b.tail = 'a';
+    struct big rb = gcc_big(b, 10);
+    if (rb.v[3] != 33 || rb.tail != 'b' || b.v[3] != 3) return 4;
+    if (gcc_crowded(1, 2, 3, 4, 5, p, a) != 1 + 4 + 9 + 16 + 25 + 12 + 28 + 16) return 5;
+    union u12 u;
+    u.i = 0x41;
+    if (gcc_u12(u).c[11] != 0x41) return 6;
+    return 0;
+}
+"#
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        &driver_src,
+        format!(
+            "{records}{}",
+            r#"
+#include <stdio.h>
+
+#define CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "line %d: %s\n", __LINE__, #cond); return 1; \
+} } while (0)
+
+int call_gcc_structs(void);
+struct s3 chellsey_s3(struct s3 x, int k);
+struct s12 chellsey_s12(struct s12 x, struct s12 y);
+struct s16 chellsey_s16(long pad1, struct s16 x);
+struct big chellsey_big(struct big x, long k);
+long chellsey_crowded(long a, long b, long c, long d, long e, struct s12 x, struct s3 y);
+union u12 chellsey_u12(union u12 u);
+
+struct s3 gcc_s3(struct s3 x, int k) {
+    x.c[0] += k;
+    x.c[2] -= k;
+    return x;
+}
+
+struct s12 gcc_s12(struct s12 x, struct s12 y) {
+    x.a *= y.a;
+    x.b *= y.b;
+    x.c *= y.c;
+    return x;
+}
+
+struct s16 gcc_s16(long pad1, struct s16 x) {
+    x.a += pad1;
+    x.b = -x.b;
+    return x;
+}
+
+struct big gcc_big(struct big x, long k) {
+    for (int i = 0; i < 4; i++)
+        x.v[i] += k * i;
+    x.tail++;
+    return x;
+}
+
+long gcc_crowded(long a, long b, long c, long d, long e, struct s12 x, struct s3 y) {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + x.a * 6 + x.c * 7 + y.c[1] * 8;
+}
+
+union u12 gcc_u12(union u12 u) {
+    u.c[11] = (char)(u.i & 0x7f);
+    return u;
+}
+
+int main(void) {
+    CHECK(call_gcc_structs() == 0);
+    struct s3 a = { { 1, 2, 3 } };
+    struct s3 r3 = chellsey_s3(a, 5);
+    CHECK(r3.c[0] == 6 && r3.c[1] == 2 && r3.c[2] == -2);
+    struct s12 p = { 2, 3, 4 };
+    struct s12 r12 = chellsey_s12(p, p);
+    CHECK(r12.a == 4 && r12.b == 9 && r12.c == 16);
+    struct s16 r16 = chellsey_s16(5, (struct s16){ 100, 7 });
+    CHECK(r16.a == 105 && r16.b == -7);
+    struct big b = { { 0, 1, 2, 3 }, 'a' };
+    struct big rb = chellsey_big(b, 10);
+    CHECK(rb.v[3] == 33 && rb.tail == 'b' && b.v[3] == 3);
+    CHECK(chellsey_crowded(1, 2, 3, 4, 5, p, a) == 1 + 4 + 9 + 16 + 25 + 12 + 28 + 16);
+    union u12 u = { .i = 0x41 };
+    CHECK(chellsey_u12(u).c[11] == 0x41);
+    puts("struct abi OK");
+    return 0;
+}
+"#
+        ),
+    )
+    .unwrap();
+
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=c23", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(input)
+            .arg("-o")
+            .arg(output));
+    }
+
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}

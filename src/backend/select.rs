@@ -6,11 +6,15 @@
 
 use std::num::NonZeroI32;
 
+use std::collections::HashMap;
+
 use anyhow::anyhow;
 
 use std::cell::Cell;
 
-use super::abi::{CallConv, RetLoc, ScalarPass, StackSlot, SysV64, TransportPlan};
+use super::abi::{
+    ArgLoc, CallConv, Eightbyte, RetLoc, ScalarPass, StackSlot, SysV64, TransportPlan,
+};
 use super::machine::{
     AluOp, Cc, Extend, FAluOp, FloatWidth, FrameOffset, FrameSize, IncomingOffset, LabelId,
     LoadMode, MFunc, MInst, MProgram, Mem, NarrowWidth, OutgoingOffset, Reg, ScalarWidth, ShiftOp,
@@ -40,7 +44,18 @@ pub struct FrameLayout {
     incoming: u32,
     outgoing: u32,
     alloc: Option<FrameSize>,
+    // where register aggregates pass through on their way between memory
+    // and registers, one eightbyte per argument register
+    stage: Option<FrameOffset>,
+    // where the incoming hidden return-storage pointer is kept
+    sret_save: Option<FrameOffset>,
+    // the result storage of each call returning an aggregate, by its `dst`
+    ret_bufs: HashMap<RegId, FrameOffset>,
 }
+
+// Bytes of `FrameLayout::stage`: one eightbyte per integer and SSE
+// argument register (6 + 8).
+const STAGE_BYTES: usize = 8 * 14;
 
 impl FrameLayout {
     pub fn compute<'a, C: CallConv>(
@@ -48,6 +63,7 @@ impl FrameLayout {
         _abi: &C,
         callee: &TransportPlan<C::Reg>,
         calls: impl IntoIterator<Item = &'a TransportPlan<C::Reg>>,
+        agg_calls: &[(RegId, usize)],
     ) -> Result<Self>
     where
         C::Reg: 'a,
@@ -78,16 +94,37 @@ impl FrameLayout {
 
         let frame_align = SysV64::STACK_ALIGN;
         let mut outgoing = 0u32;
+        let mut needs_stage = matches!(callee.ret(), RetLoc::AggReg { .. });
         for call_plan in calls {
             outgoing = outgoing.max(call_plan.stack_arg_bytes());
+            needs_stage |= call_plan
+                .args()
+                .iter()
+                .any(|a| matches!(a, ArgLoc::AggReg { .. }));
         }
 
         let mut used = spills_usize
             .checked_mul(SPILL_WIDTH.bytes())
             .ok_or_else(too_large)?;
         let mut locals = Vec::with_capacity(func.slots.len());
+        let mut reserve = |size: usize, align: usize| -> Result<FrameOffset> {
+            used = used
+                .checked_add(size)
+                .and_then(|n| n.checked_next_multiple_of(align))
+                .ok_or_else(too_large)?;
+            let neg = -i32::try_from(used).map_err(|_| too_large())?;
+            Ok(FrameOffset::new(neg))
+        };
         for &ty in &func.slots {
-            let size = ty.size();
+            // aggregates are padded to whole eightbytes so a register
+            // parameter can be stored into one eightbyte at a time
+            let size = if ty.is_agg() {
+                ty.size()
+                    .checked_next_multiple_of(8)
+                    .ok_or_else(too_large)?
+            } else {
+                ty.size()
+            };
             let align = ty.align();
             debug_assert!(size > 0 && align.is_power_of_two());
             if align > frame_align {
@@ -96,12 +133,15 @@ impl FrameLayout {
                     "over-aligned local objects are not yet supported (TBD)",
                 ));
             }
-            used = used
-                .checked_add(size)
-                .and_then(|n| n.checked_next_multiple_of(align))
-                .ok_or_else(too_large)?;
-            let neg = -i32::try_from(used).map_err(|_| too_large())?;
-            locals.push(FrameOffset::new(neg));
+            locals.push(reserve(size, align)?);
+        }
+        let stage = needs_stage.then(|| reserve(STAGE_BYTES, 8)).transpose()?;
+        let sret_save = matches!(callee.ret(), RetLoc::AggMemory { .. })
+            .then(|| reserve(8, 8))
+            .transpose()?;
+        let mut ret_bufs = HashMap::new();
+        for &(dst, size) in agg_calls {
+            ret_bufs.insert(dst, reserve(size.next_multiple_of(8), 8)?);
         }
 
         let total = used.checked_add(outgoing as usize).ok_or_else(too_large)?;
@@ -110,7 +150,25 @@ impl FrameLayout {
             .ok_or_else(too_large)?;
         let size = i32::try_from(aligned).map_err(|_| too_large())?;
         let alloc = NonZeroI32::new(size).map(FrameSize::new);
-        Ok(Self { spills, locals, incoming_base, incoming, outgoing, alloc })
+        Ok(Self {
+            spills,
+            locals,
+            incoming_base,
+            incoming,
+            outgoing,
+            alloc,
+            stage,
+            sret_save,
+            ret_bufs,
+        })
+    }
+
+    /// The `k`th eightbyte of the aggregate staging area.
+    fn stage(&self, k: usize) -> FrameOffset {
+        let base = self
+            .stage
+            .expect("a frame passing aggregates in registers has a stage");
+        FrameOffset::new(base.disp() + 8 * k as i32)
     }
 
     pub fn spill(&self, reg: RegId) -> FrameOffset {
@@ -212,7 +270,16 @@ fn select_function<C: CallConv<Reg = Reg>>(
             }
         }
     }
-    let frame = FrameLayout::compute(func, abi, &plan, call_plans.values())?;
+    let mut agg_calls = Vec::new();
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        if let InstKind::Call { dst: Some(dst), callee, .. } = &inst.kind
+            && let Some(ret) = decls[*callee].sig.ret
+            && ret.ty().is_agg()
+        {
+            agg_calls.push((*dst, ret.ty().size()));
+        }
+    }
+    let frame = FrameLayout::compute(func, abi, &plan, call_plans.values(), &agg_calls)?;
     let next_label = Cell::new(func.blocks.len() as u32);
     let sel = FuncSel { func, decls, frame, plan, call_plans, next_label };
     let insts = sel.select()?;
@@ -253,6 +320,21 @@ impl<'a> FuncSel<'a> {
             let offset = self.local_offset(SlotId(i as u32), &self.func.span)?;
             code.push(MInst::FStore { addr: Mem::Frame(offset), src: reg, width });
         }
+        // Register aggregates land eightbyte by eightbyte in their (padded)
+        // slots; the hidden return-storage pointer is kept for `ret`.
+        for (i, loc) in self.plan.args().iter().enumerate() {
+            if let ArgLoc::AggReg { lo, hi, .. } = *loc {
+                let offset = self.local_offset(SlotId(i as u32), &self.func.span)?;
+                for (k, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
+                    let addr = Mem::Frame(FrameOffset::new(offset.disp() + 8 * k as i32));
+                    store_eightbyte(part, addr, &mut code);
+                }
+            }
+        }
+        if let (RetLoc::AggMemory { ptr, .. }, Some(save)) = (self.plan.ret(), self.frame.sret_save)
+        {
+            code.push(MInst::Store { addr: Mem::Frame(save), src: ptr, width: ScalarWidth::B8 });
+        }
         for (i, slot, pass) in self.plan.stack_args() {
             let offset = self.local_offset(SlotId(i as u32), &self.func.span)?;
             code.push(MInst::Load {
@@ -265,6 +347,20 @@ impl<'a> FuncSel<'a> {
                 src: Reg::Rax,
                 width: pass.width(),
             });
+        }
+        // Stack aggregates are copied in once every register is saved.
+        for (i, loc) in self.plan.args().iter().enumerate() {
+            if let ArgLoc::AggStack { offset, size } = *loc {
+                let local = self.local_offset(SlotId(i as u32), &self.func.span)?;
+                let src = self.frame.incoming_base + offset;
+                code.push(MInst::Lea {
+                    dst: Reg::Rsi,
+                    addr: Mem::Incoming(IncomingOffset::new(src as i32)),
+                });
+                code.push(MInst::LeaFrame { dst: Reg::Rdi, offset: local });
+                code.push(MInst::MovImm { dst: Reg::Rcx, imm: size as i64 });
+                code.push(MInst::RepMovsb);
+            }
         }
         for block in &self.func.blocks {
             code.push(MInst::Label(LabelId::from(block.id)));
@@ -659,6 +755,31 @@ impl<'a> FuncSel<'a> {
                         "internal: call argument count does not match ABI plan",
                     ));
                 }
+                // Aggregates go first, while no argument register is live:
+                // stack ones are copied whole into the outgoing area, register
+                // ones into the stage, from where whole eightbytes load
+                // without reading past the source object.
+                let mut staged = 0;
+                let mut stage_at = Vec::new();
+                for (i, loc) in call_plan.args().iter().enumerate() {
+                    let (dst, size) = match *loc {
+                        ArgLoc::AggStack { offset, size } => {
+                            let dst = Mem::Outgoing(OutgoingOffset::new(offset as i32));
+                            (dst, size)
+                        }
+                        ArgLoc::AggReg { hi, size, .. } => {
+                            stage_at.push((i, staged));
+                            let dst = Mem::Frame(self.frame.stage(staged));
+                            staged += 1 + usize::from(hi.is_some());
+                            (dst, size)
+                        }
+                        _ => continue,
+                    };
+                    self.load_val(&args[i], Reg::Rsi, code)?;
+                    code.push(MInst::Lea { dst: Reg::Rdi, addr: dst });
+                    code.push(MInst::MovImm { dst: Reg::Rcx, imm: size as i64 });
+                    code.push(MInst::RepMovsb);
+                }
                 // Marshall stack arguments via `rax` before populating argument
                 // registers so scratch use cannot clobber any register argument.
                 // `TransportPlan` guarantees all stack slots are disjoint and
@@ -681,6 +802,18 @@ impl<'a> FuncSel<'a> {
                     self.load_val(&args[i], reg, code)?;
                     emit_pass_norm(reg, pass, code);
                 }
+                for (i, k) in stage_at {
+                    let ArgLoc::AggReg { lo, hi, .. } = call_plan.args()[i] else {
+                        unreachable!("staged only register aggregates");
+                    };
+                    for (j, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
+                        load_eightbyte(part, Mem::Frame(self.frame.stage(k + j)), code);
+                    }
+                }
+                let ret_buf = dst.and_then(|d| self.frame.ret_bufs.get(&d).copied());
+                if let (RetLoc::AggMemory { ptr, .. }, Some(buf)) = (call_plan.ret(), ret_buf) {
+                    code.push(MInst::LeaFrame { dst: ptr, offset: buf });
+                }
                 code.push(MInst::Call { callee: callee_name.clone() });
                 match (*dst, call_plan.ret()) {
                     (Some(dst), RetLoc::Reg { reg, pass }) => {
@@ -689,6 +822,20 @@ impl<'a> FuncSel<'a> {
                     }
                     (Some(dst), RetLoc::Xmm { reg, width }) => {
                         self.store_fspill(dst, reg, width, code);
+                    }
+                    // the result's value is its storage's address
+                    (Some(dst), RetLoc::AggReg { lo, hi, .. }) if ret_buf.is_some() => {
+                        let buf = ret_buf.unwrap();
+                        for (j, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
+                            let addr = Mem::Frame(FrameOffset::new(buf.disp() + 8 * j as i32));
+                            store_eightbyte(part, addr, code);
+                        }
+                        code.push(MInst::LeaFrame { dst: Reg::Rax, offset: buf });
+                        self.store_spill(dst, Reg::Rax, code);
+                    }
+                    (Some(dst), RetLoc::AggMemory { .. }) if ret_buf.is_some() => {
+                        code.push(MInst::LeaFrame { dst: Reg::Rax, offset: ret_buf.unwrap() });
+                        self.store_spill(dst, Reg::Rax, code);
                     }
                     (None, RetLoc::Void) => {}
                     _ => {
@@ -713,7 +860,27 @@ impl<'a> FuncSel<'a> {
                     (Some(v), RetLoc::Xmm { reg, width }) => {
                         self.load_fval(v, width, reg, code)?;
                     }
-                    (None, RetLoc::Void | RetLoc::Reg { .. } | RetLoc::Xmm { .. }) => {}
+                    // `v` is the returned aggregate's address: copy it into
+                    // the stage, then load whole eightbytes from there
+                    (Some(v), RetLoc::AggReg { lo, hi, size }) => {
+                        self.load_val(v, Reg::Rsi, code)?;
+                        code.push(MInst::LeaFrame { dst: Reg::Rdi, offset: self.frame.stage(0) });
+                        code.push(MInst::MovImm { dst: Reg::Rcx, imm: size as i64 });
+                        code.push(MInst::RepMovsb);
+                        for (j, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
+                            load_eightbyte(part, Mem::Frame(self.frame.stage(j)), code);
+                        }
+                    }
+                    // copy it to the caller's storage, whose address returns
+                    (Some(v), RetLoc::AggMemory { ret, size, .. }) => {
+                        let save = Mem::Frame(self.frame.sret_save.expect("sret pointer saved"));
+                        self.load_val(v, Reg::Rsi, code)?;
+                        code.push(MInst::Load { dst: Reg::Rdi, addr: save, mode: LoadMode::Qword });
+                        code.push(MInst::MovImm { dst: Reg::Rcx, imm: size as i64 });
+                        code.push(MInst::RepMovsb);
+                        code.push(MInst::Load { dst: ret, addr: save, mode: LoadMode::Qword });
+                    }
+                    (None, _) => {}
                     (Some(_), RetLoc::Void) => {
                         return Err(diag(
                             &self.func.span,
@@ -734,6 +901,21 @@ impl<'a> FuncSel<'a> {
         }
         Ok(())
     }
+}
+
+// Move one eightbyte of a register aggregate between its register and memory.
+fn store_eightbyte(part: Eightbyte<Reg>, addr: Mem, code: &mut Vec<MInst>) {
+    code.push(match part {
+        Eightbyte::Int(src) => MInst::Store { addr, src, width: ScalarWidth::B8 },
+        Eightbyte::Sse(src) => MInst::FStore { addr, src, width: FloatWidth::F64 },
+    });
+}
+
+fn load_eightbyte(part: Eightbyte<Reg>, addr: Mem, code: &mut Vec<MInst>) {
+    code.push(match part {
+        Eightbyte::Int(dst) => MInst::Load { dst, addr, mode: LoadMode::Qword },
+        Eightbyte::Sse(dst) => MInst::FLoad { dst, addr, width: FloatWidth::F64 },
+    });
 }
 
 fn emit_pass_norm(reg: Reg, pass: ScalarPass, code: &mut Vec<MInst>) {

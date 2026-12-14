@@ -331,6 +331,9 @@ fn verify_inst_contract(
             }
             match (dst, callee_decl.sig.ret) {
                 (None, None) => Ok(None),
+                (Some(dst), Some(ret)) if ret.ty().is_agg() => {
+                    Ok(Some((*dst, ValShape::of_type(Type::Ptr)?)))
+                }
                 (Some(dst), Some(ret)) => Ok(Some((*dst, ValShape::of_type(ret.ty())?))),
                 _ => Err("call result does not match its return type".into()),
             }
@@ -452,10 +455,12 @@ fn check_value_param(
     def_shape: &HashMap<RegId, ValShape>,
     ctx: &str,
 ) -> Result<(), String> {
-    let target = param.ty();
-    if target.is_agg() {
-        return Err(format!("{ctx} has non-scalar parameter type {target}"));
-    }
+    // an aggregate argument or return value travels as its storage's address
+    let target = if param.ty().is_agg() {
+        Type::Ptr
+    } else {
+        param.ty()
+    };
     match *v {
         Value::Const(_) if target.is_float() => {
             Err(format!("{ctx}: integer constant passed for {target}"))
@@ -1613,8 +1618,9 @@ mod tests {
         );
     }
 
+    // an aggregate argument is the address of its storage
     #[test]
-    fn rejects_call_agg_param() {
+    fn rejects_call_agg_param_that_is_not_an_address() {
         let prog = ext_prog(
             vec![AbiParam::wide(Type::Agg { size: 4, align: 4 }).unwrap()],
             None,
@@ -1623,14 +1629,14 @@ mod tests {
             |ext| {
                 vec![blk(
                     0,
-                    vec![call_inst(None, ext, vec![Value::Const(1)])],
+                    vec![call_inst(None, ext, vec![Value::FConst(1.0)])],
                     Terminator::Ret(Some(Value::Const(0))),
                 )]
             },
         );
         expect_err(
             &prog,
-            "argument 0 of call to @ext has non-scalar parameter type agg(4, align 4)",
+            "argument 0 of call to @ext: float constant passed for ptr",
         );
     }
 
@@ -1735,12 +1741,9 @@ mod tests {
             vec![],
             AbiParam::wide(Type::Agg { size: 4, align: 4 }),
             vec![],
-            vec![blk(0, vec![], Terminator::Ret(Some(Value::Const(1))))],
+            vec![blk(0, vec![], Terminator::Ret(Some(Value::FConst(1.0))))],
         );
-        expect_err(
-            &agg_ret,
-            "return value has non-scalar parameter type agg(4, align 4)",
-        );
+        expect_err(&agg_ret, "return value: float constant passed for ptr");
     }
 
     #[test]

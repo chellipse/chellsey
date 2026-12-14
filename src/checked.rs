@@ -192,25 +192,45 @@ impl ObjectTy {
     }
 }
 
-/// A validated function signature with adjusted scalar parameter types
-/// (N3220 6.7.6.3p7) and optional scalar return type (`None` for `void`).
+/// A type passed to or returned from a function: a scalar, or a complete
+/// structure or union, passed by value (N3220 6.5.3.3p4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueTy {
+    Scalar(ScalarCType),
+    Record { ty: CType, layout: Layout },
+}
+
+impl ValueTy {
+    pub fn composite(&self, other: &Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Scalar(a), Self::Scalar(b)) => Some(Self::Scalar(a.composite(b)?)),
+            (Self::Record { ty: a, .. }, Self::Record { ty: b, .. }) if a.compatible(b) => {
+                Some(self.clone())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A validated function signature with adjusted parameter types
+/// (N3220 6.7.6.3p7) and optional return type (`None` for `void`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedFuncTy {
-    ret: Option<ScalarCType>,
-    params: Vec<ScalarCType>,
+    ret: Option<ValueTy>,
+    params: Vec<ValueTy>,
     varargs: bool,
 }
 
 impl CheckedFuncTy {
-    pub(crate) fn new(ret: Option<ScalarCType>, params: Vec<ScalarCType>, varargs: bool) -> Self {
+    pub(crate) fn new(ret: Option<ValueTy>, params: Vec<ValueTy>, varargs: bool) -> Self {
         Self { ret, params, varargs }
     }
 
-    pub fn ret(&self) -> Option<&ScalarCType> {
+    pub fn ret(&self) -> Option<&ValueTy> {
         self.ret.as_ref()
     }
 
-    pub fn params(&self) -> &[ScalarCType] {
+    pub fn params(&self) -> &[ValueTy] {
         &self.params
     }
 
@@ -299,7 +319,7 @@ impl FuncSig {
 pub enum DeclKind {
     Func(FuncId),
     Obj(ObjId),
-    ProtoParam { ty: ScalarCType },
+    ProtoParam { ty: ObjectTy },
 }
 
 /// One ordinary-namespace declaration (N3220 6.2.3), indexed by `DeclId`.
@@ -438,7 +458,7 @@ impl ProgramInfo {
     pub(crate) fn insert_proto_param(
         &mut self,
         name: Option<String>,
-        ty: ScalarCType,
+        ty: ObjectTy,
         span: Span,
     ) -> DeclId {
         self.decls
@@ -456,7 +476,7 @@ impl ProgramInfo {
             decl,
             name: info.name.clone(),
             kind: ObjKind::Param { func, index },
-            ty: ObjectTy::Scalar(ty.clone()),
+            ty: ty.clone(),
             span: info.span.clone(),
         });
         info.kind = DeclKind::Obj(obj);
@@ -544,11 +564,18 @@ impl Function {
 #[derive(Debug)]
 pub struct Param {
     obj: ObjId,
-    pub(crate) ty: ScalarTy,
+    pub(crate) ty: ParamTy,
+}
+
+/// A defined parameter's storage: a scalar, or a structure or union.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamTy {
+    Scalar(ScalarTy),
+    Record(Layout),
 }
 
 impl Param {
-    pub(crate) fn new(obj: ObjId, ty: ScalarTy) -> Self {
+    pub(crate) fn new(obj: ObjId, ty: ParamTy) -> Self {
         Self { obj, ty }
     }
 
@@ -701,6 +728,10 @@ impl Stmt {
         Self { kind: StmtKind::ReturnVoid(expr), span }
     }
 
+    pub(crate) fn ret_agg(expr: AggExpr, span: Span) -> Self {
+        Self { kind: StmtKind::ReturnAgg(expr), span }
+    }
+
     pub(crate) fn if_(cond: ValExpr, then: Stmt, els: Option<Stmt>, span: Span) -> Self {
         Self {
             kind: StmtKind::If { cond, then: Box::new(then), els: els.map(Box::new) },
@@ -776,6 +807,8 @@ pub enum StmtKind {
     Expr(VoidExpr),
     Return(Option<ValExpr>),
     ReturnVoid(VoidExpr),
+    // `return` of a structure or union value
+    ReturnAgg(AggExpr),
     If {
         cond: ValExpr,
         then: Box<Stmt>,
@@ -1210,7 +1243,7 @@ impl ValExpr {
         }
     }
 
-    pub(crate) fn call(callee: FuncId, args: Vec<ValExpr>, ret: ScalarTy, span: Span) -> Self {
+    pub(crate) fn call(callee: FuncId, args: Vec<CallArg>, ret: ScalarTy, span: Span) -> Self {
         Self { kind: ValExprKind::Call { callee, args }, ty: ret, span }
     }
 
@@ -1303,8 +1336,16 @@ pub enum ValExprKind {
     },
     Call {
         callee: FuncId,
-        args: Vec<ValExpr>,
+        args: Vec<CallArg>,
     },
+}
+
+/// One converted call argument: a scalar value, or a structure or union
+/// passed by value.
+#[derive(Debug)]
+pub enum CallArg {
+    Val(ValExpr),
+    Agg(AggExpr),
 }
 
 /// A checked expression of structure or union type (N3220 6.2.5p25). An
@@ -1357,6 +1398,12 @@ impl AggExpr {
         }
     }
 
+    // a call returning a structure or union: its value lands in storage
+    // the call provides
+    pub(crate) fn call(callee: FuncId, args: Vec<CallArg>, layout: Layout, span: Span) -> Self {
+        Self { kind: AggExprKind::Call { callee, args }, layout, span }
+    }
+
     pub fn kind(&self) -> &AggExprKind {
         &self.kind
     }
@@ -1372,6 +1419,7 @@ pub enum AggExprKind {
     Assign { lhs: Place, rhs: Box<AggExpr> },
     Comma { lhs: Box<VoidExpr>, rhs: Box<AggExpr> },
     Cond { cond: Box<ValExpr>, then: Box<AggExpr>, els: Box<AggExpr> },
+    Call { callee: FuncId, args: Vec<CallArg> },
 }
 
 /// A checked expression evaluated strictly for side effects, yielding no value
@@ -1395,7 +1443,7 @@ impl VoidExpr {
         Self { kind: VoidExprKind::Cast(Box::new(inner)), span }
     }
 
-    pub(crate) fn call(callee: FuncId, args: Vec<ValExpr>, span: Span) -> Self {
+    pub(crate) fn call(callee: FuncId, args: Vec<CallArg>, span: Span) -> Self {
         Self { kind: VoidExprKind::Call { callee, args }, span }
     }
 
@@ -1423,7 +1471,7 @@ pub enum VoidExprKind {
     Discard(ValExpr),
     DiscardAgg(AggExpr),
     Cast(Box<VoidExpr>),
-    Call { callee: FuncId, args: Vec<ValExpr> },
+    Call { callee: FuncId, args: Vec<CallArg> },
     Comma { lhs: Box<VoidExpr>, rhs: Box<VoidExpr> },
     Cond { cond: ValExpr, then: Box<VoidExpr>, els: Box<VoidExpr> },
 }

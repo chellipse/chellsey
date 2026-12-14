@@ -11,13 +11,15 @@
 //! made explicit here so the language rule never leaks below the frontend.
 
 use super::types::*;
-use crate::ast::{Conv, IntTy, Layout};
+use crate::ast::{CType, Conv, IntTy, Layout};
 use crate::checked::{
-    self, AggExpr, AggExprKind, ArrayInit, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind,
-    LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, Place, PlaceKind, PtrStepDir, ScalarTy,
-    Stmt, StmtKind, UpdateOp, UpdateYield, ValExpr, ValExprKind, VoidExpr, VoidExprKind,
+    self, AggExpr, AggExprKind, ArrayInit, BreakTarget, CallArg, CheckedFuncTy, ForInit, IntUnOp,
+    LabelKind, LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, ParamTy, Place, PlaceKind,
+    PtrStepDir, ScalarTy, Stmt, StmtKind, UpdateOp, UpdateYield, ValExpr, ValExprKind, ValueTy,
+    VoidExpr, VoidExprKind,
 };
 use crate::diagnostic::Span;
+use crate::types::AggBytes;
 use crate::types::{LoopId, ObjId, SwitchId};
 
 /// A lowered place: where a read loads from and a write stores to. `Mem`
@@ -68,13 +70,50 @@ fn abi_param(ty: ScalarTy) -> AbiParam {
 }
 
 fn lower_sig(fty: &CheckedFuncTy) -> Signature {
-    let params = fty
-        .params()
-        .iter()
-        .map(|ty| abi_param(ty.scalar_ty()))
-        .collect();
-    let ret = fty.ret().map(|ty| abi_param(ty.scalar_ty()));
+    let lower = |ty: &ValueTy| match ty {
+        ValueTy::Scalar(s) => abi_param(s.scalar_ty()),
+        ValueTy::Record { ty, layout } => {
+            let mut bytes = AggBytes::default();
+            agg_bytes(ty, 0, &mut bytes);
+            AbiParam::agg(layout.size as usize, layout.align as usize, bytes)
+        }
+    };
+    let params = fty.params().iter().map(lower).collect();
+    let ret = fty.ret().map(lower);
     Signature { params, ret }
+}
+
+/// Mark which of the first 16 bytes of an object of type `ty` at byte
+/// `offset` hold integer/pointer and which floating scalars — the layout
+/// facts the ABI classifies an aggregate by.
+fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
+    if offset >= 16 {
+        return;
+    }
+    match ty.unqual_top() {
+        CType::Record(r) => {
+            for m in &r.0.def().expect("by-value records are complete").members {
+                agg_bytes(&m.ty, offset + m.offset, bytes);
+            }
+        }
+        CType::Array(elem, n) => {
+            let size = elem.layout().expect("array elements are complete").size;
+            for i in 0..n.unwrap_or(0) {
+                agg_bytes(elem, offset + i * size, bytes);
+            }
+        }
+        scalar => {
+            let size = scalar.layout().expect("members are complete").size;
+            let float = matches!(scalar, CType::Float | CType::Double);
+            for b in offset..(offset + size).min(16) {
+                if float {
+                    bytes.float |= 1 << b;
+                } else {
+                    bytes.int |= 1 << b;
+                }
+            }
+        }
+    }
 }
 
 fn function(decl: &FuncDecl, func: &checked::Function) -> Function {
@@ -82,7 +121,10 @@ fn function(decl: &FuncDecl, func: &checked::Function) -> Function {
 
     // Parameters occupy the leading locals in declaration order, including unnamed ones.
     for p in func.params() {
-        let local = g.new_local(p.ty.machine_ty());
+        let local = g.new_local(match p.ty {
+            ParamTy::Scalar(s) => s.machine_ty(),
+            ParamTy::Record(layout) => agg_storage_ty(layout),
+        });
         g.bind_local(p.obj(), local);
     }
 
@@ -92,16 +134,18 @@ fn function(decl: &FuncDecl, func: &checked::Function) -> Function {
     // 0 from `main` (N3220 5.1.2.2.3); from any other function, using the
     // result is undefined (C17 6.9.1p12), but falling off is valid, so it
     // returns the same fixed 0 (a null pointer for a pointer return type).
+    // (A structure or union result is an indeterminate object instead.)
     let mut items = g.block_items(func.body());
-    if let Some(ret) = decl.sig.ret
-        && !matches!(items.last(), Some(Item::Ret(_)))
-    {
-        let zero = if ret.ty().is_float() {
-            Value::FConst(0.0)
-        } else {
-            Value::Const(0)
-        };
-        items.push(Item::Ret(Some(zero)));
+    match decl.sig.ret {
+        _ if matches!(items.last(), Some(Item::Ret(_))) => {}
+        Some(ret) if ret.ty().is_agg() => {
+            let local = g.new_local(ret.ty());
+            let addr = g.place_addr(&mut items, &HirPlace::Slot(local), &func.body_span);
+            items.push(Item::Ret(Some(addr)));
+        }
+        Some(ret) if ret.ty().is_float() => items.push(Item::Ret(Some(Value::FConst(0.0)))),
+        Some(_) => items.push(Item::Ret(Some(Value::Const(0)))),
+        None => {}
     }
     let root = Region {
         id: g.new_region_id(),
@@ -252,6 +296,18 @@ impl FnGen {
             AggExprKind::Comma { lhs, rhs } => {
                 self.void_expr(items, lhs);
                 self.agg(items, rhs)
+            }
+            // an aggregate result's storage belongs to the call (the ABI
+            // decides where it lives); its `dst` is that storage's address
+            AggExprKind::Call { callee, args } => {
+                let arg_vals = self.eval_args(items, args);
+                let dst = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::Call { dst: Some(dst), callee: *callee, args: arg_vals },
+                    span,
+                );
+                Value::Temp(dst)
             }
             // the arms' addresses join like scalar `?:` arms do
             AggExprKind::Cond { cond, then, els } => {
@@ -759,6 +815,10 @@ impl FnGen {
                 self.void_expr(items, expr);
                 items.push(Item::Ret(None));
             }
+            StmtKind::ReturnAgg(expr) => {
+                let addr = self.agg(items, expr);
+                items.push(Item::Ret(Some(addr)));
+            }
             StmtKind::If { cond, then, els } => {
                 let c = self.cond_val(items, cond);
                 let mut then_items = Vec::new();
@@ -964,8 +1024,15 @@ impl FnGen {
         }
     }
 
-    fn eval_args(&mut self, items: &mut Vec<Item>, args: &[ValExpr]) -> Vec<Value> {
-        args.iter().map(|a| self.val(items, a)).collect()
+    // An aggregate argument travels as the address of storage holding its
+    // value; the ABI copies it out at the call.
+    fn eval_args(&mut self, items: &mut Vec<Item>, args: &[CallArg]) -> Vec<Value> {
+        args.iter()
+            .map(|a| match a {
+                CallArg::Val(v) => self.val(items, v),
+                CallArg::Agg(e) => self.agg(items, e),
+            })
+            .collect()
     }
 
     fn val(&mut self, items: &mut Vec<Item>, e: &ValExpr) -> Value {
@@ -1274,4 +1341,9 @@ fn array_storage_ty(layout: Layout) -> Type {
     let align = layout.align as usize;
     let align = if size >= 16 { align.max(16) } else { align };
     Type::Agg { size, align }
+}
+
+/// Storage type of a structure or union object: exactly its layout.
+fn agg_storage_ty(layout: Layout) -> Type {
+    Type::Agg { size: layout.size as usize, align: layout.align as usize }
 }
