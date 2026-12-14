@@ -6342,12 +6342,12 @@ impl Sema {
                 }
                 Some(parsed) => {
                     let ty = self.resolve_type(parsed, &assoc.span)?;
-                    if seen_types.iter().any(|prev| prev.compatible(&ty)) {
+                    if seen_types.iter().any(|prev| generic_compatible(prev, &ty)) {
                         return Err(assoc.span.into_error(anyhow!(
                             "duplicate compatible type `{ty}` in `_Generic` association"
                         )));
                     }
-                    if ctrl_ty.as_ref().is_ok_and(|c| c.compatible(&ty)) {
+                    if ctrl_ty.as_ref().is_ok_and(|c| generic_compatible(c, &ty)) {
                         if matched_idx.is_some() {
                             return Err(assoc.span.into_error(anyhow!(
                                 "controlling type `{shown}` is compatible with more than one `_Generic` association"
@@ -8353,6 +8353,26 @@ fn can_init_array_from_string(ty: &CType, enc: StrEnc) -> bool {
 /// A structure or union type carrying a flexible array member
 /// (6.7.2.1p18): such a type may not be a member of a structure or an
 /// element of an array.
+/// `_Generic` type compatibility (6.5.1.1): besides ordinary type
+/// compatibility, an enumeration type is compatible with its
+/// underlying integer type — the fixed type of a fixed enumeration,
+/// else the type chellsey (like gcc and clang) chooses for it:
+/// `unsigned int` when every enumerator is non-negative and fits,
+/// a signed type when any is negative. This governs both duplicate
+/// associations and controlling-type matching, for enum objects and
+/// (whose settled type is that underlying type or `int`) enumerators.
+fn generic_compatible(a: &CType, b: &CType) -> bool {
+    fn enum_underlying(ty: &CType) -> Option<IntTy> {
+        match ty.unqual_top() {
+            CType::Enum(e) => e.0.underlying(),
+            _ => None,
+        }
+    }
+    a.compatible(b)
+        || enum_underlying(a).is_some_and(|u| matches!(b.unqual_top(), CType::Int(t) if *t == u))
+        || enum_underlying(b).is_some_and(|u| matches!(a.unqual_top(), CType::Int(t) if *t == u))
+}
+
 fn has_flexible_member(ty: &CType) -> bool {
     matches!(ty.unqual_top(), CType::Record(r) if r.0.def().is_some_and(|d| d.flexible))
 }

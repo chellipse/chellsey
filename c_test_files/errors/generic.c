@@ -34,3 +34,15 @@ int main(void) { register int a[3]; return _Generic(a, int *: 0, default: 1); }
 // ---
 // error: left operand of `=` is not assignable
 int main(void) { int x = 0; _Generic(x, int: 1, long: x) = 2; return x; }
+// ---
+// error: duplicate compatible type `enum U` in `_Generic` association
+enum U : unsigned int { UA = 1 };
+int main(void) { enum U u = UA; return _Generic(u, unsigned int: 1, enum U: 3, default: 2); }
+// ---
+// error: duplicate compatible type `enum N` in `_Generic` association
+enum N { NA = 1 };
+int main(void) { enum N n = NA; return _Generic(n, unsigned int: 1, enum N: 3, default: 2); }
+// ---
+// error: duplicate compatible type `enum N` in `_Generic` association
+enum N { NA = -1 };
+int main(void) { enum N n = NA; return _Generic(n, int: 1, enum N: 3, default: 2); }
