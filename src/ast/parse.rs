@@ -33,6 +33,8 @@ pub struct Parser {
     next_record: u32,
     // the next `EnumSpec::id`
     next_enum: u32,
+    // the next member-declaration `alignas` group id
+    next_align_group: u32,
 }
 
 impl Parser {
@@ -46,6 +48,7 @@ impl Parser {
             scopes: vec![HashMap::from([(VA_LIST.to_owned(), true)])],
             next_record: 0,
             next_enum: 0,
+            next_align_group: 0,
         }
     }
 
@@ -601,7 +604,7 @@ impl Parser {
     /// by external declarations, function definitions, and block declarations.
     fn parse_decl_head(&mut self) -> Result<DeclHead> {
         let (storage, func_specs, base_ty, quals, spec_attrs, aligns) =
-            self.parse_type_specifiers(true)?;
+            self.parse_type_specifiers(true, true)?;
         let base = qualified_base(quals, base_ty);
         if self.at(TokenKind::Punct(Punct::SemiColon)) {
             // `struct S;`, `struct S { ... };`: the declaration is the tag's
@@ -740,6 +743,7 @@ impl Parser {
     fn parse_type_specifiers(
         &mut self,
         allow_storage: bool,
+        allow_alignas: bool,
     ) -> Result<(
         Option<StorageClass>,
         FuncSpecs,
@@ -880,7 +884,7 @@ impl Parser {
                     }
                 }
                 Kw::alignas => {
-                    if !allow_storage {
+                    if !allow_alignas {
                         return Err(self.error("alignment specifier is not allowed in a type name"));
                     }
                     let align_lo = self.cursor;
@@ -1095,7 +1099,7 @@ impl Parser {
                 matches!(tok.kind, TokenKind::Kw(Kw::attribute)) || self.is_type_start(&tok.kind)
             });
         let fixed = if fixed_colon && self.eat(TokenKind::Punct(Punct::Colon)) {
-            let (_, _, fixed_base, _, _, _) = self.parse_type_specifiers(false)?;
+            let (_, _, fixed_base, _, _, _) = self.parse_type_specifiers(false, false)?;
             match fixed_base {
                 ParsedBase::Type(CType::Int(i)) => Some(i),
                 _ => return Err(self.error_at(lo, "invalid `enum` underlying type")),
@@ -1166,14 +1170,31 @@ impl Parser {
             // Member names live in the record's own name space (6.2.3), so
             // they are never bound in the lexer-hack scopes: `T T;` declares
             // a member `T` and leaves the typedef `T` visible.
-            let (_, _, base_ty, quals, spec_attrs, _) = self.parse_type_specifiers(false)?;
+            let (_, _, base_ty, quals, spec_attrs, mut aligns) =
+                self.parse_type_specifiers(false, true)?;
+            // One `alignas` run serves every declarator of this member
+            // declaration: the first field carries the specs, the rest
+            // share their resolved value by group.
+            let align_group = (!aligns.is_empty()).then(|| {
+                let group = self.next_align_group;
+                self.next_align_group += 1;
+                group
+            });
             let base = qualified_base(quals, base_ty);
             // specifiers alone: an anonymous member, or a nested tag declaration
             if self.eat(TokenKind::Punct(Punct::SemiColon)) {
                 let ty = ParsedType { base, derived: Vec::new(), attrs: spec_attrs };
                 let span = self.spanned(lo);
                 let attrs = Vec::new();
-                members.push(MemberDecl::Field { ty, name: None, bits: None, attrs, span });
+                members.push(MemberDecl::Field {
+                    ty,
+                    name: None,
+                    bits: None,
+                    attrs,
+                    aligns,
+                    align_group,
+                    span,
+                });
                 continue;
             }
             loop {
@@ -1197,6 +1218,8 @@ impl Parser {
                     name,
                     bits,
                     attrs,
+                    aligns: std::mem::take(&mut aligns),
+                    align_group,
                     span: self.spanned(item_lo),
                 });
                 if !self.eat(TokenKind::Punct(Punct::Comma)) {
@@ -1475,7 +1498,7 @@ impl Parser {
         if self.at_c23_attr_start() {
             return Err(self.error("expected a type specifier"));
         }
-        let (_, _, base_ty, quals, spec_attrs, _) = self.parse_type_specifiers(false)?;
+        let (_, _, base_ty, quals, spec_attrs, _) = self.parse_type_specifiers(false, false)?;
         let base = qualified_base(quals, base_ty);
         let (_, derived, trailing) = self.parse_declarator(Naming::Abstract)?;
         let mut attrs = spec_attrs;
@@ -1564,7 +1587,7 @@ impl Parser {
             }
             let lo = self.cursor;
             let (storage, func_specs, base_ty, quals, spec_attrs, aligns) =
-                self.parse_type_specifiers(true)?;
+                self.parse_type_specifiers(true, true)?;
             if matches!(base_ty, ParsedBase::Auto(_)) {
                 return Err(self.error("`auto` type inference is not allowed on a parameter"));
             }

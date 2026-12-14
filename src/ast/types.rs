@@ -939,6 +939,10 @@ pub enum MemberDecl {
         name: Option<String>,
         bits: Option<Expr>,
         attrs: Vec<Attr>,
+        // the specifier run's `alignas`es, carried by the first declarator
+        // of the declaration and shared (by `align_group`) with the rest
+        aligns: Vec<AlignSpec>,
+        align_group: Option<u32>,
         span: Span,
     },
     StaticAssert {

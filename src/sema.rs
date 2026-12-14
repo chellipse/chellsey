@@ -1959,15 +1959,18 @@ impl Sema {
         let mut members: Vec<Member> = Vec::new();
         let (mut size, mut align) = (0u64, 1u64);
         let mut flexible: Option<Span> = None;
+        // resolved `alignas` values by specifier-run group, so the run
+        // shared by one declaration's declarators resolves only once
+        let mut align_cache: HashMap<u32, Option<(u64, Span)>> = HashMap::new();
         for decl in decls {
-            let (ty, name, bits, span) = match decl {
+            let (ty, name, bits, aligns, align_group, span) = match decl {
                 MemberDecl::StaticAssert { expr, message, span } => {
                     self.check_static_assert(expr, message, &span)?;
                     continue;
                 }
-                MemberDecl::Field { ty, name, bits, attrs, span } => {
+                MemberDecl::Field { ty, name, bits, attrs, aligns, align_group, span } => {
                     self.check_attrs(&attrs)?;
-                    (ty, name, bits, span)
+                    (ty, name, bits, aligns, align_group, span)
                 }
             };
             let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
@@ -1981,6 +1984,19 @@ impl Sema {
                 && matches!(&ty.base, ParsedBase::Record { spec, .. }
                     if spec.tag.is_none() && spec.members.is_some());
             let ty = self.resolve_type(ty, &span)?;
+            // `alignas` on a member raises its alignment (and so the
+            // record's); it never lowers it below the natural alignment.
+            let member_align = match align_group {
+                Some(group) => match align_cache.get(&group) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let resolved = self.resolve_align_specs(aligns)?.1;
+                        align_cache.insert(group, resolved.clone());
+                        resolved
+                    }
+                },
+                None => None,
+            };
             if name.is_none() && !anonymous {
                 // a nested tag declaration, or a declaration of nothing
                 continue;
@@ -1994,7 +2010,7 @@ impl Sema {
             if let CType::Func(_) = ty.unqual_top() {
                 return Err(err(format!("member `{shown}` declared as a function")));
             }
-            let layout = match ty.unqual_top() {
+            let mut layout = match ty.unqual_top() {
                 CType::Func(_) => unreachable!("rejected above"),
                 CType::Array(elem, None) => {
                     if union {
@@ -2018,6 +2034,20 @@ impl Sema {
             };
             if !supported_object(&ty) {
                 return Err(err(format!("`{ty}` members are not yet supported (TBD)")));
+            }
+            if let Some((req_align, align_span)) = &member_align {
+                if *req_align > MAX_OBJECT_SIZE {
+                    return Err(align_span
+                        .clone()
+                        .into_error(anyhow!("requested alignment {req_align} is too large")));
+                }
+                if *req_align < layout.align {
+                    return Err(align_span.clone().into_error(anyhow!(
+                        "requested alignment {req_align} is less than natural alignment {} of `{ty}`",
+                        layout.align
+                    )));
+                }
+                layout.align = *req_align;
             }
             let mut names = Vec::new();
             match &name {

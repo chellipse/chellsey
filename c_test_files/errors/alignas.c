@@ -10,6 +10,10 @@ int main(void) { _Alignas(4) char c = 0, *p = &c; return *p; }
 // error: requested alignment 3 is not a power of two
 int main(void) { _Alignas(3) char x = 0; return x; }
 // ---
+// error: requested alignment 4 is less than natural alignment 8
+struct B { alignas(4) long v; };
+int main(void) { struct B b; return (int)sizeof b; }
+// ---
 // error: requested alignment is negative
 int main(void) { _Alignas(-4) int x = 0; return x; }
 // ---
