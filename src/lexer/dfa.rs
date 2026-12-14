@@ -283,10 +283,11 @@ pub(crate) fn decode_ucn<T: Borrow<char>>(s: &[T]) -> Option<(char, usize)> {
     Some((ch, 2 + digits))
 }
 
-// N3220 6.4.3p2: a UCN below 0x00A0 may only name $, @, or `, none of which
-// are valid identifier characters.
+// N3220 6.4.3p2: a UCN below 0x00A0 may only name $, @, or `; of those,
+// only $ can appear in an identifier here (a gcc extension chellsey
+// also accepts spelled plain), so it is the one exception below 0xA0.
 fn is_ucn_ident_char(ch: char) -> bool {
-    (ch as u32) >= 0xA0
+    (ch as u32) >= 0xA0 || ch == '$'
 }
 
 // N3220 6.4.2.1: approximates XID_Start/XID_Continue with std's Unicode
@@ -726,7 +727,9 @@ mod tests {
         assert_eq("é", Some("é"));
         assert_eq("a\\u00e91", Some("a\\u00e91"));
         assert_eq("\\u0041", None);
-        assert_eq("\\u0024", None);
+        // `$` is an identifier character here, spelled plain or by UCN
+        assert_eq("\\u0024", Some("\\u0024"));
+        assert_eq("a\\u0024b", Some("a\\u0024b"));
         assert_eq("\\uD800", None);
         assert_eq("\\u00a9", None);
 
