@@ -617,6 +617,10 @@ impl Sema {
                 ExtDeclKind::StaticAssert { expr, message } => {
                     self.check_static_assert(expr, message, &span)?;
                 }
+                ExtDeclKind::AttrDecl(attrs) => {
+                    self.check_attrs(&attrs)?;
+                    check_no_fallthrough(&attrs)?;
+                }
                 ExtDeclKind::Decl(items) => {
                     for item in items {
                         // Function declarators are validated in `declare_func`;
@@ -629,6 +633,8 @@ impl Sema {
                                 self.declare_func(header, false, true, &header_span)?;
                             }
                             ExtItem::Obj(item) => {
+                                self.check_attrs(&item.ty.attrs)?;
+                                self.check_attrs(&item.attrs)?;
                                 return Err(item.span.into_error(anyhow!(
                                     "file-scope variable declarations are not yet supported (TBD)"
                                 )));
@@ -707,6 +713,23 @@ impl Sema {
     //   calls in the declaring scope.
     // - `proto_params` keep each parameter's own declared (adjusted) type
     //   because parameters have no linkage (6.2.2p6).
+    // Attribute validation shared by every position: a GNU attribute that
+    // would change layout, ABI, or codegen is a TBD diagnostic naming it;
+    // everything else (standard attributes in a merely warned-about
+    // position, unknown attributes, `gnu::`/`clang::` scoped ones) is
+    // accepted and ignored — no attribute here has a codegen effect.
+    fn check_attrs(&mut self, attrs: &[ast::Attr]) -> Result<()> {
+        for attr in attrs {
+            if attr.style == ast::AttrStyle::Gnu && gnu_attr_is_tbd(&attr.name) {
+                return Err(attr.span.clone().into_error(anyhow!(
+                    "`{}` attribute is not yet supported (TBD)",
+                    attr.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn declare_func(
         &mut self,
         header: FuncHeader,
@@ -714,6 +737,8 @@ impl Sema {
         file_scope: bool,
         span: &Span,
     ) -> Result<(FuncId, QFuncTy, Vec<ProtoParam>)> {
+        self.check_attrs(&header.attrs)?;
+        self.check_attrs(&header.func_attrs)?;
         check_storage_class(
             header.storage,
             if file_scope {
@@ -836,14 +861,19 @@ impl Sema {
     // Callers impose context-specific constraints (complete object, scalar,
     // return type, cast target) through the typed validators below.
     fn resolve_type(&mut self, parsed: ParsedType, span: &Span) -> Result<CType> {
+        self.check_attrs(&parsed.attrs)?;
         let mut ty = parsed.base;
         for d in parsed.derived.into_iter().rev() {
             ty = match d {
-                Derived::Ptr(quals) => CType::qualified(quals, CType::Ptr(Box::new(ty))),
+                Derived::Ptr(quals, pattrs) => {
+                    self.check_attrs(&pattrs)?;
+                    CType::qualified(quals, CType::Ptr(Box::new(ty)))
+                }
                 Derived::Array(dim) => self.array_of(ty, dim)?,
                 // A nested `()` needs no prototype flag yet: every such type
                 // is a function pointer (TBD) or misused (`sizeof`, return).
-                Derived::Func { params, varargs, span, .. } => {
+                Derived::Func { params, varargs, span, attrs: fattrs, .. } => {
+                    self.check_attrs(&fattrs)?;
                     if matches!(ty.unqual_top(), CType::Array(..) | CType::Func(_)) {
                         return Err(
                             span.into_error(anyhow!("function returning an array or function"))
@@ -900,6 +930,7 @@ impl Sema {
     }
 
     fn array_of(&mut self, elem: CType, dim: ArrayDim) -> Result<CType> {
+        self.check_attrs(&dim.attrs)?;
         let span = dim.span;
         let err = |msg: &str| span.clone().into_error(anyhow!("{msg}"));
         if *elem.unqual_top() == CType::Void {
@@ -928,6 +959,7 @@ impl Sema {
             let mut param_tys = Vec::with_capacity(params.len());
             let mut proto_params = Vec::with_capacity(params.len());
             for p in params {
+                this.check_attrs(&p.attrs)?;
                 check_storage_class(p.storage, StorageCtx::Param, false, &p.span)?;
                 let register = p.storage == Some(StorageClass::Register);
                 let raw_ty = this.resolve_type(p.ty, &p.span)?;
@@ -1107,6 +1139,7 @@ impl Sema {
     }
 
     fn declare_local(&mut self, func: FuncId, item: InitDeclarator) -> Result<LocalDecl> {
+        self.check_attrs(&item.attrs)?;
         check_storage_class(item.storage, StorageCtx::Block, false, &item.span)?;
         let register = item.storage == Some(StorageClass::Register);
         let name = item.name;
@@ -1144,6 +1177,17 @@ impl Sema {
                 Ok(LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span))
             }
         }
+    }
+
+    fn in_switch(&self) -> bool {
+        self.cf
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                CfEntry::Switch(_) => Some(true),
+                CfEntry::Loop(_) => None,
+            })
+            .unwrap_or(false)
     }
 
     fn current_switch_mut(&mut self) -> Option<&mut SwitchAcc> {
@@ -1208,16 +1252,45 @@ impl Sema {
         ret: Option<&CType>,
     ) -> Result<checked::Stmt> {
         let span = stmt.span;
+        self.check_attrs(&stmt.attrs)?;
         match stmt.kind {
             StmtKind::Compound(stmts) => {
                 // a block opens a scope; its declarations vanish at the `}`
                 let checked = self.in_scope(|this| {
-                    stmts
-                        .into_iter()
-                        .map(|s| this.check_stmt(s, func, ret))
-                        .collect::<Result<Vec<_>>>()
+                    let mut out = Vec::with_capacity(stmts.len());
+                    let mut iter = stmts.into_iter().peekable();
+                    while let Some(stmt) = iter.next() {
+                        if matches!(stmt.kind, StmtKind::AttrDecl)
+                            && stmt.attrs.iter().any(|a| a.is_fallthrough())
+                        {
+                            // A fallthrough declaration is only in place
+                            // directly before a switch label in this block.
+                            let next_is_label = matches!(
+                                iter.peek().map(|s| &s.kind),
+                                Some(StmtKind::Label {
+                                    kind: ast::LabelKind::Case(_) | ast::LabelKind::Default,
+                                    ..
+                                })
+                            );
+                            if next_is_label && this.in_switch() {
+                                this.check_attrs(&stmt.attrs)?;
+                                out.push(checked::Stmt::empty(stmt.span));
+                                continue;
+                            }
+                            check_no_fallthrough(&stmt.attrs)?;
+                        }
+                        out.push(this.check_stmt(stmt, func, ret)?);
+                    }
+                    Ok(out)
                 })?;
                 Ok(checked::Stmt::compound(checked, span))
+            }
+            StmtKind::AttrDecl => {
+                // `stmt.attrs` carries the declaration's attributes; a
+                // fallthrough seen here was not directly before a switch
+                // label (the compound arm above handles the valid place).
+                check_no_fallthrough(&stmt.attrs)?;
+                Ok(checked::Stmt::empty(span))
             }
             StmtKind::StaticAssert { expr, message } => {
                 self.check_static_assert(expr, message, &span)?;
@@ -1328,7 +1401,9 @@ impl Sema {
         // (6.8.5.3); the body's own block still nests inside it.
         self.in_scope(|this| {
             let init = match init {
-                Some(init) => match init.kind {
+                Some(init) => {
+                    this.check_attrs(&init.attrs)?;
+                    match init.kind {
                     StmtKind::StaticAssert { expr, message } => {
                         this.check_static_assert(expr, message, &init.span)?;
                         None
@@ -1342,9 +1417,14 @@ impl Sema {
                         }
                     }
                     StmtKind::Expr(expr) => Some(ForInit::Expr(this.check_void(expr)?.expr)),
+                    StmtKind::AttrDecl => {
+                        check_no_fallthrough(&init.attrs)?;
+                        None
+                    }
                     _ => unreachable!(
-                        "parser builds only decl, expr, or static_assert for `for` init"
+                        "parser builds only decl, expr, static_assert, or attr_decl for `for` init"
                     ),
+                }
                 },
                 None => None,
             };
@@ -2279,6 +2359,64 @@ fn check_storage_class(
     }
 }
 
+// The GNU attributes whose meaning would change layout, ABI, or codegen if
+// honored — silently ignoring them would miscompile, so they are TBD.
+// Hint-only and warning-only GNU attributes (`unused`, `noinline`, `cold`,
+// `format`, ...) are accepted and ignored instead, as are unknown ones.
+fn gnu_attr_is_tbd(name: &str) -> bool {
+    matches!(
+        name,
+        "alias"
+            | "aligned"
+            | "alloc_align"
+            | "bnd_instrument"
+            | "bnd_legacy"
+            | "bnd_legacy_load_bypass"
+            | "cleanup"
+            | "common"
+            | "constructor"
+            | "copy"
+            | "destructor"
+            | "error"
+            | "fastcall"
+            | "gnu_inline"
+            | "ifunc"
+            | "interrupt"
+            | "may_alias"
+            | "mode"
+            | "model"
+            | "ms_abi"
+            | "naked"
+            | "nocommon"
+            | "no_icf"
+            | "no_reorder"
+            | "optimize"
+            | "packed"
+            | "regparm"
+            | "retain"
+            | "returns_twice"
+            | "section"
+            | "stdcall"
+            | "sysv_abi"
+            | "target"
+            | "thiscall"
+            | "transparent_union"
+            | "vector_size"
+            | "warning"
+            | "weak"
+            | "weakref"
+    )
+}
+
+fn check_no_fallthrough(attrs: &[ast::Attr]) -> Result<()> {
+    if let Some(attr) = attrs.iter().find(|a| a.is_fallthrough()) {
+        return Err(attr.span.clone().into_error(anyhow!(
+            "`fallthrough` attribute must directly precede a `case` or `default` label"
+        )));
+    }
+    Ok(())
+}
+
 /// Extract a function header from a declarator whose outermost derivation is a
 /// function, rejecting initializers on functions (N3220 6.7.10p2).
 fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
@@ -2291,9 +2429,14 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
             item.name
         )));
     }
-    let Derived::Func { params, varargs, empty_parens, .. } = item.ty.derived.remove(0) else {
+    let Derived::Func { params, varargs, empty_parens, attrs: func_attrs, .. } =
+        item.ty.derived.remove(0)
+    else {
         unreachable!("just matched");
     };
+    let spec_attrs = std::mem::take(&mut item.ty.attrs);
+    let mut func_attrs = func_attrs;
+    func_attrs.extend(item.attrs);
     Ok(ExtItem::Func(
         FuncHeader {
             ret: item.ty,
@@ -2302,6 +2445,8 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
             varargs,
             empty_parens,
             storage: item.storage,
+            attrs: spec_attrs,
+            func_attrs,
         },
         item.span,
     ))
@@ -2769,6 +2914,26 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         let unit = Parser::new(tokens).parse().unwrap();
         Sema::new(LangMode::default()).analyze(unit)
+    }
+
+    #[test]
+    fn fallthrough_must_directly_precede_a_switch_label() {
+        let msg = "`fallthrough` attribute must directly precede a `case` or `default` label";
+        for source in [
+            "int main(void) { [[fallthrough]]; return 0; }",
+            "int main(void) { switch (0) { case 0: [[fallthrough]]; return 1; default: return 0; } }",
+            "int main(void) { __attribute__((fallthrough)); return 0; }",
+            "[[fallthrough]]; int main(void) { return 0; }",
+        ] {
+            let error = analyze(source).unwrap_err();
+            assert!(error.to_string().contains(msg), "{source}: {error}");
+        }
+        for source in [
+            "int main(void) { switch (0) { case 0: [[fallthrough]]; default: return 0; } }",
+            "int main(void) { switch (1) { case 1: __attribute__((fallthrough)); case 2: return 0; } }",
+        ] {
+            analyze(source).unwrap();
+        }
     }
 
     #[test]

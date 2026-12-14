@@ -91,24 +91,182 @@ impl Parser {
     }
 
     /// Reject the not-yet-supported constructs that can start at the cursor
-    /// wherever a declaration, declarator, or expression may continue:
-    /// attributes and `asm`. (Two consecutive `[` tokens only ever begin an
-    /// attribute, N3220 6.7.13.1.)
+    /// wherever a declaration, declarator, or expression may continue: `asm`.
     fn reject_tbd_syntax(&self) -> Result<()> {
         let msg = match self.peek().map(|t| &t.kind) {
-            Ok(TokenKind::Punct(Punct::LBracket))
-                if matches!(
-                    self.peek2().map(|t| &t.kind),
-                    Some(TokenKind::Punct(Punct::LBracket))
-                ) =>
-            {
-                "attributes `[[...]]` are not yet supported (TBD)"
-            }
-            Ok(TokenKind::Kw(Kw::attribute)) => "`__attribute__` is not yet supported (TBD)",
             Ok(TokenKind::Kw(Kw::asm)) => "`asm` is not yet supported (TBD)",
             _ => return Ok(()),
         };
         Err(self.error(msg))
+    }
+
+    // ----- attributes (6.7.13, GNU `__attribute__`) -------------------------
+
+    fn at_c23_attr_start(&self) -> bool {
+        self.at(TokenKind::Punct(Punct::LBracket))
+            && matches!(
+                self.peek2().map(|t| &t.kind),
+                Some(TokenKind::Punct(Punct::LBracket))
+            )
+    }
+
+    fn at_attr_start(&self) -> bool {
+        self.at_c23_attr_start() || self.at(TokenKind::Kw(Kw::attribute))
+    }
+
+    /// One or more consecutive attribute-specifier-sequences / GNU
+    /// `__attribute__((...))` directives (6.7.13), in whatever position the
+    /// caller is parsing. Both spellings are accepted in every language
+    /// mode, as gcc and clang accept them as extensions before C23.
+    fn parse_attrs(&mut self) -> Result<Vec<Attr>> {
+        let mut attrs = Vec::new();
+        loop {
+            if self.at_c23_attr_start() {
+                attrs.extend(self.parse_c23_attr_seq()?);
+            } else if self.at(TokenKind::Kw(Kw::attribute)) {
+                attrs.extend(self.parse_gnu_attrs()?);
+            } else {
+                break;
+            }
+        }
+        Ok(attrs)
+    }
+
+    fn parse_c23_attr_seq(&mut self) -> Result<Vec<Attr>> {
+        self.consume(2); // `[[`
+        let mut attrs = Vec::new();
+        loop {
+            if self.at(TokenKind::Punct(Punct::RBracket))
+                && matches!(
+                    self.peek2().map(|t| &t.kind),
+                    Some(TokenKind::Punct(Punct::RBracket))
+                )
+            {
+                self.consume(2);
+                return Ok(attrs);
+            }
+            if self.eat(TokenKind::Punct(Punct::Comma)) {
+                continue;
+            }
+            let lo = self.cursor;
+            let first = self.parse_attr_name()?;
+            let (prefix, name) = if self.eat(TokenKind::Punct(Punct::ColonColon)) {
+                (Some(first), self.parse_attr_name()?)
+            } else {
+                (None, first)
+            };
+            let args = if self.at(TokenKind::Punct(Punct::LParen)) {
+                self.parse_attr_args()?
+            } else {
+                AttrArgs::None
+            };
+            let attr = Attr {
+                style: AttrStyle::C23,
+                prefix,
+                name: normalize_attr_name(name),
+                args,
+                span: self.spanned(lo),
+            };
+            check_attr_args(&attr)?;
+            attrs.push(attr);
+        }
+    }
+
+    fn parse_gnu_attrs(&mut self) -> Result<Vec<Attr>> {
+        self.consume(1); // `__attribute__`
+        self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+        self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+        let mut attrs = Vec::new();
+        loop {
+            if self.at(TokenKind::Punct(Punct::RParen)) {
+                break;
+            }
+            let lo = self.cursor;
+            let name = self.parse_gnu_attr_name()?;
+            let args = if self.at(TokenKind::Punct(Punct::LParen)) {
+                self.parse_attr_args()?
+            } else {
+                AttrArgs::None
+            };
+            let attr = Attr {
+                style: AttrStyle::Gnu,
+                prefix: None,
+                name: normalize_attr_name(name),
+                args,
+                span: self.spanned(lo),
+            };
+            check_attr_args(&attr)?;
+            attrs.push(attr);
+            if !self.eat(TokenKind::Punct(Punct::Comma)) {
+                break;
+            }
+        }
+        self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+        self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+        Ok(attrs)
+    }
+
+    fn parse_attr_name(&mut self) -> Result<String> {
+        let tok = self.peek()?;
+        let TokenKind::Ident { value } = &tok.kind else {
+            return Err(self.error("expected an attribute name"));
+        };
+        let value = value.clone();
+        self.consume(1);
+        Ok(value)
+    }
+
+    fn parse_gnu_attr_name(&mut self) -> Result<String> {
+        let tok = self.peek()?.clone();
+        let name = match &tok.kind {
+            TokenKind::Ident { value } => value.clone(),
+            TokenKind::Kw(kw) => kw.as_ref().to_owned(),
+            _ => return Err(self.error("expected an attribute name")),
+        };
+        self.consume(1);
+        Ok(name)
+    }
+
+    /// A balanced parenthesised argument clause, kept only as far as the
+    /// constraints need: empty, one string literal, or anything else.
+    fn parse_attr_args(&mut self) -> Result<AttrArgs> {
+        self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+        if self.eat(TokenKind::Punct(Punct::RParen)) {
+            return Ok(AttrArgs::Empty);
+        }
+        let mut depth = 1usize;
+        let mut kinds: Vec<TokenKind> = Vec::new();
+        loop {
+            let tok = self.peek()?.clone();
+            match &tok.kind {
+                TokenKind::Punct(Punct::LParen) => depth += 1,
+                TokenKind::Punct(Punct::RParen) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.consume(1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            kinds.push(tok.kind);
+            self.consume(1);
+        }
+        let mut string: Option<Vec<u8>> = Some(Vec::new());
+        for kind in &kinds {
+            match kind {
+                TokenKind::StrLit { value, .. } => {
+                    if let Some(bytes) = string.as_mut() {
+                        bytes.extend(value);
+                    }
+                }
+                _ => string = None,
+            }
+        }
+        Ok(match string {
+            Some(bytes) => AttrArgs::StringLit(String::from_utf8_lossy(&bytes).into_owned()),
+            None => AttrArgs::Other,
+        })
     }
 
     /// Parse one nesting level deeper.
@@ -183,7 +341,18 @@ impl Parser {
                 span: self.spanned(lo),
             });
         }
-        let (storage, base, item_lo, name, mut derived) = self.parse_decl_head()?;
+        if self.at_attr_start() {
+            // An attribute declaration (`[[...]] ;`) or a declaration whose
+            // specifiers carry the attributes: peek past them to tell.
+            let save = self.cursor;
+            let attrs = self.parse_attrs()?;
+            if self.eat(TokenKind::Punct(Punct::SemiColon)) {
+                return Ok(ExtDecl { kind: ExtDeclKind::AttrDecl(attrs), span: self.spanned(lo) });
+            }
+            self.cursor = save;
+        }
+        let (storage, base, spec_attrs, item_lo, name, mut derived, trailing_attrs) =
+            self.parse_decl_head()?;
 
         // `{` opens a function definition when the sole declarator derives a
         // function first (6.9.2).
@@ -191,16 +360,33 @@ impl Parser {
             if !matches!(derived.first(), Some(Derived::Func { .. })) {
                 return Err(self.error("expected ';'"));
             }
-            let Derived::Func { params, varargs, empty_parens, .. } = derived.remove(0) else {
+            let Derived::Func { params, varargs, empty_parens, attrs: func_derived_attrs, .. } =
+                derived.remove(0)
+            else {
                 unreachable!("just matched");
             };
+            // gcc: a GNU attribute after the declarator in a definition is
+            // an error (a C23 one is only warned about and ignored).
+            if func_derived_attrs
+                .iter()
+                .chain(&trailing_attrs)
+                .any(|a| a.style == AttrStyle::Gnu)
+            {
+                return Err(self.error(
+                    "attributes should be specified before the declarator in a function definition",
+                ));
+            }
+            let mut func_attrs = func_derived_attrs;
+            func_attrs.extend(trailing_attrs);
             let header = FuncHeader {
-                ret: ParsedType { base, derived },
+                ret: ParsedType { base, derived, attrs: Vec::new() },
                 name,
                 params,
                 varargs,
                 empty_parens,
                 storage,
+                attrs: spec_attrs,
+                func_attrs,
             };
             let body = self.parse_comp_stmt()?;
             return Ok(ExtDecl {
@@ -209,7 +395,15 @@ impl Parser {
             });
         }
 
-        let decls = self.parse_init_declarator_list(storage, base, item_lo, name, derived)?;
+        let decls = self.parse_init_declarator_list(
+            storage,
+            base,
+            spec_attrs,
+            item_lo,
+            name,
+            derived,
+            trailing_attrs,
+        )?;
         Ok(ExtDecl { kind: ExtDeclKind::Decl(decls), span: self.spanned(lo) })
     }
 
@@ -217,21 +411,37 @@ impl Parser {
     /// by external declarations, function definitions, and block declarations.
     fn parse_decl_head(
         &mut self,
-    ) -> Result<(Option<StorageClass>, CType, usize, String, Vec<Derived>)> {
-        let (storage, base_ty, quals) = self.parse_type_specifiers(true)?;
+    ) -> Result<(
+        Option<StorageClass>,
+        CType,
+        Vec<Attr>,
+        usize,
+        String,
+        Vec<Derived>,
+        Vec<Attr>,
+    )> {
+        let (storage, base_ty, quals, spec_attrs) = self.parse_type_specifiers(true)?;
         let base = CType::qualified(quals, base_ty);
         if self.at(TokenKind::Punct(Punct::SemiColon)) {
             return Err(self.error("declaration must declare an identifier"));
         }
         let item_lo = self.cursor;
-        let (name, derived) = self.parse_declarator(Naming::Required)?;
+        let (name, derived, trailing_attrs) = self.parse_declarator(Naming::Required)?;
         let name = name.ok_or_else(|| self.error("expected an identifier"))?;
         // `typedef` is rejected here rather than in sema: a later use of the
         // new name would otherwise fail to parse as a type first.
         if storage == Some(StorageClass::Typedef) {
             return Err(self.error("`typedef` declarations are not yet supported (TBD)"));
         }
-        Ok((storage, base, item_lo, name, derived))
+        Ok((
+            storage,
+            base,
+            spec_attrs,
+            item_lo,
+            name,
+            derived,
+            trailing_attrs,
+        ))
     }
 
     /// Parse an optional initializer for the first declarator, any remaining
@@ -240,12 +450,15 @@ impl Parser {
         &mut self,
         storage: Option<StorageClass>,
         base: CType,
+        spec_attrs: Vec<Attr>,
         mut item_lo: usize,
         mut name: String,
         mut derived: Vec<Derived>,
+        mut trailing_attrs: Vec<Attr>,
     ) -> Result<Vec<InitDeclarator>> {
         let mut declarators = Vec::new();
         loop {
+            let item_attrs = std::mem::take(&mut trailing_attrs);
             let init = if self.eat(TokenKind::Punct(Punct::Eq)) {
                 if self.at(TokenKind::Punct(Punct::LBrace)) {
                     return Err(self.error("brace initializers are not yet supported (TBD)"));
@@ -256,18 +469,21 @@ impl Parser {
             };
             declarators.push(InitDeclarator {
                 name,
-                ty: ParsedType { base: base.clone(), derived },
+                ty: ParsedType { base: base.clone(), derived, attrs: spec_attrs.clone() },
                 init,
                 span: self.spanned(item_lo),
                 storage,
+                attrs: item_attrs,
             });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
                 break;
             }
             item_lo = self.cursor;
-            let (next_name, next_derived) = self.parse_declarator(Naming::Required)?;
+            let (next_name, next_derived, next_trailing) =
+                self.parse_declarator(Naming::Required)?;
             name = next_name.ok_or_else(|| self.error("expected an identifier"))?;
             derived = next_derived;
+            trailing_attrs = next_trailing;
         }
         self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
         Ok(declarators)
@@ -280,9 +496,11 @@ impl Parser {
     fn parse_type_specifiers(
         &mut self,
         allow_storage: bool,
-    ) -> Result<(Option<StorageClass>, CType, Quals)> {
+    ) -> Result<(Option<StorageClass>, CType, Quals, Vec<Attr>)> {
         // the base-type keyword, at most one of: void bool char int float double
         let mut base: Option<Kw> = None;
+        // attribute specifiers anywhere in the run (6.7.13)
+        let mut attrs: Vec<Attr> = Vec::new();
         // type qualifiers (6.7.4), in any position and any number of times
         let mut quals = Quals::NONE;
         let mut signed: Option<bool> = None;
@@ -293,7 +511,14 @@ impl Parser {
         let mut storage: Option<StorageClass> = None;
 
         self.reject_tbd_syntax()?;
-        while let Ok(Token { kind: TokenKind::Kw(kw), .. }) = self.peek() {
+        loop {
+            if self.at_attr_start() {
+                attrs.extend(self.parse_attrs()?);
+                continue;
+            }
+            let Ok(Token { kind: TokenKind::Kw(kw), .. }) = self.peek() else {
+                break;
+            };
             match kw {
                 Kw::void | Kw::bool | Kw::char | Kw::int | Kw::float | Kw::double => {
                     if base.is_some() {
@@ -403,7 +628,7 @@ impl Parser {
             None => return Err(self.error("expected a type specifier")),
             Some(_) => unreachable!("base is only set to a base-type keyword"),
         };
-        Ok((storage, ty, quals))
+        Ok((storage, ty, quals, attrs))
     }
 
     /// A declarator (6.7.6) — or, under `Naming::Abstract`, an abstract one
@@ -413,21 +638,37 @@ impl Parser {
     /// suffixes bind tighter than the `*`s and the parenthesized part binds
     /// tightest, so the derivations read: the inner declarator's, then the
     /// suffixes left to right, then one `Ptr` per `*`.
-    fn parse_declarator(&mut self, naming: Naming) -> Result<(Option<String>, Vec<Derived>)> {
+    fn parse_declarator(
+        &mut self,
+        naming: Naming,
+    ) -> Result<(Option<String>, Vec<Derived>, Vec<Attr>)> {
         // Each derivation is one level of the declared type, so it counts as a
         // nesting level, and the levels stay open while anything nested in
         // them (an inner declarator, a parameter's) is parsed. A parenthesized
         // declarator is a level of its own only when no `*` already counted
         // one: `(*(*p))` nests as deep as `**p`.
         let base = self.depth;
-        let mut ptrs = Vec::new();
+        let mut ptrs: Vec<(Quals, Vec<Attr>)> = Vec::new();
         while self.at(TokenKind::Punct(Punct::Star)) {
             self.deepen("declarator", 1)?;
             self.consume(1);
-            ptrs.push(self.parse_quals());
+            let quals = self.parse_quals();
+            let pattrs = self.parse_attrs()?;
+            ptrs.push((quals, pattrs));
         }
         self.reject_tbd_syntax()?;
-        let (name, mut derived) = if self.nested_declarator(naming) {
+        // Attributes between the `*`s/name and the declarator proper
+        // (`int * [[maybe_unused]] p`) ride with the last pointer, or as
+        // trailing attributes when there is no pointer.
+        let mut trailing: Vec<Attr> = Vec::new();
+        if self.at_attr_start() {
+            let mid = self.parse_attrs()?;
+            match ptrs.last_mut() {
+                Some((_, pattrs)) => pattrs.extend(mid),
+                None => trailing.extend(mid),
+            }
+        }
+        let (name, mut derived, inner_trailing) = if self.nested_declarator(naming) {
             if ptrs.is_empty() {
                 self.deepen("declarator", 1)?;
             }
@@ -437,19 +678,27 @@ impl Parser {
             inner
         } else if naming != Naming::Abstract && matches!(self.peek()?.kind, TokenKind::Ident { .. })
         {
-            (Some(self.parse_ident()?), Vec::new())
+            (Some(self.parse_ident()?), Vec::new(), Vec::new())
         } else if naming == Naming::Required {
             return Err(self.error("expected an identifier"));
         } else {
-            (None, Vec::new())
+            (None, Vec::new(), Vec::new())
         };
+        trailing.extend(inner_trailing);
         self.deepen("declarator", derived.len())?;
         loop {
             self.reject_tbd_syntax()?;
+            if self.at_attr_start() {
+                // Attributes after the name (or a parenthesised declarator)
+                // and before a suffix: they apply to the declared entity.
+                trailing.extend(self.parse_attrs()?);
+                continue;
+            }
             let lo = self.cursor;
             if self.at(TokenKind::Punct(Punct::LBracket)) {
                 self.deepen("declarator", 1)?;
                 self.consume(1);
+                let dim_attrs = self.parse_attrs()?;
                 // `[static 3]`, `[const]`: only in a parameter's array declarator
                 if let Ok(Token {
                     kind:
@@ -472,16 +721,24 @@ impl Parser {
                     Some(self.parse_assign()?)
                 };
                 self.consume_expect(TokenKind::Punct(Punct::RBracket))?;
-                derived.push(Derived::Array(ArrayDim { size, span: self.spanned(lo) }));
+                let mut after = dim_attrs;
+                after.extend(self.parse_attrs()?);
+                derived.push(Derived::Array(ArrayDim {
+                    size,
+                    attrs: after,
+                    span: self.spanned(lo),
+                }));
             } else if self.at(TokenKind::Punct(Punct::LParen)) {
                 self.deepen("declarator", 1)?;
                 let (params, varargs) = self.parse_params()?;
                 // `( )`: nothing between the parentheses
                 let empty_parens = self.cursor - lo == 2;
+                let func_attrs = self.parse_attrs()?;
                 derived.push(Derived::Func {
                     params,
                     varargs,
                     empty_parens,
+                    attrs: func_attrs,
                     span: self.spanned(lo),
                 });
             } else {
@@ -491,9 +748,9 @@ impl Parser {
         // The `*` nearest the name is outermost, so the stars, written
         // left-to-right, become derivations right-to-left: in
         // `*const *volatile p` the volatile pointer is `p` itself.
-        derived.extend(ptrs.into_iter().rev().map(Derived::Ptr));
+        derived.extend(ptrs.into_iter().rev().map(|(q, a)| Derived::Ptr(q, a)));
         self.depth = base;
-        Ok((name, derived))
+        Ok((name, derived, trailing))
     }
 
     /// A run of type qualifiers after a `*` (6.7.4): any of
@@ -533,11 +790,28 @@ impl Parser {
 
     /// A type name (6.7.7) — specifiers and an abstract declarator, as in a
     /// cast — returned as a `ParsedType`.
+    /// Does the `(` at the cursor open a type name rather than a
+    /// parenthesised expression? A GNU attribute may introduce one
+    /// (`sizeof(__attribute__((unused)) int)`); a C23 `[[...]]` there is
+    /// an error in gcc, so it does not count.
+    fn type_name_ahead(&self) -> bool {
+        match self.peek2().map(|t| &t.kind) {
+            Some(TokenKind::Kw(Kw::attribute)) => true,
+            Some(kind) => is_type_start(kind),
+            None => false,
+        }
+    }
+
     fn parse_type_name(&mut self) -> Result<ParsedType> {
-        let (_, base_ty, quals) = self.parse_type_specifiers(false)?;
+        if self.at_c23_attr_start() {
+            return Err(self.error("expected a type specifier"));
+        }
+        let (_, base_ty, quals, spec_attrs) = self.parse_type_specifiers(false)?;
         let base = CType::qualified(quals, base_ty);
-        let (_, derived) = self.parse_declarator(Naming::Abstract)?;
-        Ok(ParsedType { base, derived })
+        let (_, derived, trailing) = self.parse_declarator(Naming::Abstract)?;
+        let mut attrs = spec_attrs;
+        attrs.extend(trailing);
+        Ok(ParsedType { base, derived, attrs })
     }
 
     fn parse_ident(&mut self) -> Result<String> {
@@ -601,13 +875,14 @@ impl Parser {
                 return Err(self.error("variadic functions are not yet supported (TBD)"));
             }
             let lo = self.cursor;
-            let (storage, base_ty, quals) = self.parse_type_specifiers(true)?;
+            let (storage, base_ty, quals, spec_attrs) = self.parse_type_specifiers(true)?;
             let base = CType::qualified(quals, base_ty);
-            let (name, derived) = self.parse_declarator(Naming::Optional)?;
+            let (name, derived, trailing_attrs) = self.parse_declarator(Naming::Optional)?;
             params.push(Param {
-                ty: ParsedType { base, derived },
+                ty: ParsedType { base, derived, attrs: spec_attrs },
                 name,
                 storage,
+                attrs: trailing_attrs,
                 span: self.spanned(lo),
             });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
@@ -629,8 +904,23 @@ impl Parser {
             let (expr, message) = self.parse_static_assert()?;
             return Ok(Stmt {
                 kind: StmtKind::StaticAssert { expr, message },
+                attrs: Vec::new(),
                 span: self.spanned(lo),
             });
+        }
+        if self.at_attr_start() {
+            // Attributes may introduce a declaration, a statement, or stand
+            // alone as an attribute declaration: peek past them to tell.
+            let save = self.cursor;
+            let attrs = self.parse_attrs()?;
+            if self.eat(TokenKind::Punct(Punct::SemiColon)) {
+                return Ok(Stmt { kind: StmtKind::AttrDecl, attrs, span: self.spanned(save) });
+            }
+            let is_decl = is_type_start(&self.peek()?.kind);
+            self.cursor = save;
+            if is_decl {
+                return self.parse_decl();
+            }
         }
         if is_type_start(&self.peek()?.kind) {
             return self.parse_decl();
@@ -640,9 +930,22 @@ impl Parser {
 
     fn parse_decl(&mut self) -> Result<Stmt> {
         let lo = self.cursor;
-        let (storage, base, item_lo, name, derived) = self.parse_decl_head()?;
-        let declarators = self.parse_init_declarator_list(storage, base, item_lo, name, derived)?;
-        Ok(Stmt { kind: StmtKind::Decl(declarators), span: self.spanned(lo) })
+        let (storage, base, spec_attrs, item_lo, name, derived, trailing_attrs) =
+            self.parse_decl_head()?;
+        let declarators = self.parse_init_declarator_list(
+            storage,
+            base,
+            spec_attrs,
+            item_lo,
+            name,
+            derived,
+            trailing_attrs,
+        )?;
+        Ok(Stmt {
+            kind: StmtKind::Decl(declarators),
+            attrs: Vec::new(),
+            span: self.spanned(lo),
+        })
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt> {
@@ -661,6 +964,21 @@ impl Parser {
 
     fn parse_stmt_context(&mut self, block_item: bool) -> Result<Stmt> {
         let lo = self.cursor;
+        if self.at_attr_start() {
+            // `[[fallthrough]];` stands alone; any other attributes belong
+            // to the statement that follows (labels included).
+            let attrs = self.parse_attrs()?;
+            if self.eat(TokenKind::Punct(Punct::SemiColon)) {
+                return Ok(Stmt { kind: StmtKind::AttrDecl, attrs, span: self.spanned(lo) });
+            }
+            let mut stmt = self.parse_stmt_context(block_item)?;
+            let span = self.tokens[lo].span.union(&stmt.span);
+            let mut all = attrs;
+            all.extend(std::mem::take(&mut stmt.attrs));
+            stmt.attrs = all;
+            stmt.span = span;
+            return Ok(stmt);
+        }
         let kind = match &self.peek()?.kind {
             TokenKind::Kw(Kw::_return) => {
                 self.consume(1);
@@ -741,7 +1059,7 @@ impl Parser {
             }
         };
 
-        Ok(Stmt { kind, span: self.spanned(lo) })
+        Ok(Stmt { kind, attrs: Vec::new(), span: self.spanned(lo) })
     }
 
     fn parse_comp_stmt(&mut self) -> Result<Stmt> {
@@ -754,7 +1072,11 @@ impl Parser {
             stmts.push(self.parse_block_item()?);
         }
         self.consume_expect(TokenKind::Punct(Punct::RBrace))?;
-        Ok(Stmt { kind: StmtKind::Compound(stmts), span: self.spanned(lo) })
+        Ok(Stmt {
+            kind: StmtKind::Compound(stmts),
+            attrs: Vec::new(),
+            span: self.spanned(lo),
+        })
     }
 
     /// `if ( expr ) stmt [ else stmt ]`. The `else` binds to the nearest `if`,
@@ -771,7 +1093,11 @@ impl Parser {
         } else {
             None
         };
-        Ok(Stmt { kind: StmtKind::If { cond, then, els }, span: self.spanned(lo) })
+        Ok(Stmt {
+            kind: StmtKind::If { cond, then, els },
+            attrs: Vec::new(),
+            span: self.spanned(lo),
+        })
     }
 
     /// `for ( init ; cond ; step ) stmt` — each clause may be empty; `init`
@@ -790,8 +1116,27 @@ impl Parser {
             let (expr, message) = self.parse_static_assert()?;
             Some(Box::new(Stmt {
                 kind: StmtKind::StaticAssert { expr, message },
+                attrs: Vec::new(),
                 span: self.spanned(lo),
             }))
+        } else if self.at_attr_start() {
+            let save = self.cursor;
+            let attrs = self.parse_attrs()?;
+            if self.eat(TokenKind::Punct(Punct::SemiColon)) {
+                Some(Box::new(Stmt {
+                    kind: StmtKind::AttrDecl,
+                    attrs,
+                    span: self.spanned(save),
+                }))
+            } else if is_type_start(&self.peek()?.kind) {
+                self.cursor = save;
+                Some(Box::new(self.parse_decl()?))
+            } else {
+                let expr = self.parse_expr()?;
+                self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
+                let span = expr.span.clone();
+                Some(Box::new(Stmt { kind: StmtKind::Expr(expr), attrs, span }))
+            }
         } else if is_type_start(&self.peek()?.kind) {
             // a declaration consumes its own `;`
             Some(Box::new(self.parse_decl()?))
@@ -799,7 +1144,11 @@ impl Parser {
             let expr = self.parse_expr()?;
             self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
             let span = expr.span.clone();
-            Some(Box::new(Stmt { kind: StmtKind::Expr(expr), span }))
+            Some(Box::new(Stmt {
+                kind: StmtKind::Expr(expr),
+                attrs: Vec::new(),
+                span,
+            }))
         };
 
         let cond = if self.at(TokenKind::Punct(Punct::SemiColon)) {
@@ -819,6 +1168,7 @@ impl Parser {
         let body = Box::new(self.parse_stmt()?);
         Ok(Stmt {
             kind: StmtKind::For { init, cond, step, body },
+            attrs: Vec::new(),
             span: self.spanned(lo),
         })
     }
@@ -831,7 +1181,11 @@ impl Parser {
         let cond = self.parse_expr()?;
         self.consume_expect(TokenKind::Punct(Punct::RParen))?;
         let body = Box::new(self.parse_stmt()?);
-        Ok(Stmt { kind: StmtKind::While { cond, body }, span: self.spanned(lo) })
+        Ok(Stmt {
+            kind: StmtKind::While { cond, body },
+            attrs: Vec::new(),
+            span: self.spanned(lo),
+        })
     }
 
     /// `switch ( expr ) stmt` — the body is usually a compound holding the
@@ -844,7 +1198,11 @@ impl Parser {
         let disc = self.parse_expr()?;
         self.consume_expect(TokenKind::Punct(Punct::RParen))?;
         let body = Box::new(self.parse_stmt()?);
-        Ok(Stmt { kind: StmtKind::Switch { disc, body }, span: self.spanned(lo) })
+        Ok(Stmt {
+            kind: StmtKind::Switch { disc, body },
+            attrs: Vec::new(),
+            span: self.spanned(lo),
+        })
     }
 
     /// `do stmt while ( expr ) ;` — the body runs once before the first test.
@@ -857,7 +1215,11 @@ impl Parser {
         let cond = self.parse_expr()?;
         self.consume_expect(TokenKind::Punct(Punct::RParen))?;
         self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
-        Ok(Stmt { kind: StmtKind::DoWhile { body, cond }, span: self.spanned(lo) })
+        Ok(Stmt {
+            kind: StmtKind::DoWhile { body, cond },
+            attrs: Vec::new(),
+            span: self.spanned(lo),
+        })
     }
 
     // ----- expression tower (FE-19) ----------------------------------------
@@ -958,9 +1320,7 @@ impl Parser {
     /// yet, so a keyword decides). The operand is itself a cast-expression
     /// (6.5.4), so `(long)(int)x` nests and `(int)x + y` binds only `x`.
     fn parse_cast_expr(&mut self) -> Result<Expr> {
-        if self.at(TokenKind::Punct(Punct::LParen))
-            && self.peek2().is_some_and(|tok| is_type_start(&tok.kind))
-        {
+        if self.at(TokenKind::Punct(Punct::LParen)) && self.type_name_ahead() {
             let lo = self.cursor;
             self.consume(1);
             let ty = self.parse_type_name()?;
@@ -1016,9 +1376,7 @@ impl Parser {
             }
             TokenKind::Kw(Kw::sizeof) => {
                 self.consume(1);
-                if self.at(TokenKind::Punct(Punct::LParen))
-                    && self.peek2().is_some_and(|tok| is_type_start(&tok.kind))
-                {
+                if self.at(TokenKind::Punct(Punct::LParen)) && self.type_name_ahead() {
                     self.consume(1);
                     let ty = self.parse_type_name()?;
                     self.consume_expect(TokenKind::Punct(Punct::RParen))?;
@@ -1255,6 +1613,48 @@ fn compound_assign_op(kind: &TokenKind) -> Option<BinOp> {
         Punct::PipeEq => BinOp::BitOr,
         _ => return None,
     })
+}
+
+/// The `__attr__` spelling of an attribute name is the same attribute as
+/// `attr` (6.7.13.1p3 for `[[...]]`, and gcc's spelling inside
+/// `__attribute__((...))`).
+fn normalize_attr_name(name: String) -> String {
+    match name.strip_prefix("__").and_then(|n| n.strip_suffix("__")) {
+        Some(inner) if !inner.is_empty() => inner.to_owned(),
+        _ => name,
+    }
+}
+
+/// The argument-clause constraints gcc enforces as errors (6.7.13.3): an
+/// empty clause must be omitted, the no-argument standard attributes take
+/// none, and `deprecated` takes at most one string literal. Unknown and
+/// vendor-scoped attributes take any balanced clause.
+fn check_attr_args(attr: &Attr) -> Result<()> {
+    let err = |msg: String| attr.span.clone().into_error(anyhow!("{msg}"));
+    if attr.style == AttrStyle::C23 && attr.args == AttrArgs::Empty {
+        return Err(err(
+            "parentheses must be omitted if attribute argument list is empty".into(),
+        ));
+    }
+    if let Some(name) = attr.standard_name() {
+        return match (name, &attr.args) {
+            ("deprecated", AttrArgs::None | AttrArgs::StringLit(_)) => Ok(()),
+            ("deprecated", _) => Err(err(
+                "expected string literal in `deprecated` attribute".into()
+            )),
+            (_, AttrArgs::None) => Ok(()),
+            (_, _) => Err(err(format!(
+                "`{name}` attribute does not take any arguments"
+            ))),
+        };
+    }
+    if attr.style == AttrStyle::Gnu
+        && attr.name == "deprecated"
+        && !matches!(attr.args, AttrArgs::None | AttrArgs::StringLit(_))
+    {
+        return Err(err("deprecated message is not a string".into()));
+    }
+    Ok(())
 }
 
 /// A keyword that begins a type specifier (used to detect declarations and to

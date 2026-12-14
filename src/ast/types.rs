@@ -519,6 +519,59 @@ pub struct TranslationUnit {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttrStyle {
+    C23,
+    Gnu,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttrArgs {
+    None,
+    Empty,
+    StringLit(String),
+    Other,
+}
+
+#[derive(Clone)]
+pub struct Attr {
+    pub style: AttrStyle,
+    pub prefix: Option<String>,
+    pub name: String,
+    pub args: AttrArgs,
+    pub span: Span,
+}
+
+impl Attr {
+    // The unscoped C23 standard-attribute name, if this is one: `gnu::x` and
+    // `__attribute__((x))` spellings are not the standard attribute.
+    pub fn standard_name(&self) -> Option<&str> {
+        if self.style == AttrStyle::C23 && self.prefix.is_none() && is_standard_attr(&self.name) {
+            Some(&self.name)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_fallthrough(&self) -> bool {
+        self.name == "fallthrough"
+            && (self.style == AttrStyle::Gnu || self.standard_name().is_some())
+    }
+}
+
+pub fn is_standard_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "deprecated"
+            | "fallthrough"
+            | "maybe_unused"
+            | "nodiscard"
+            | "noreturn"
+            | "unsequenced"
+            | "reproducible"
+    )
+}
+
 pub struct ExtDecl {
     pub kind: ExtDeclKind,
     pub span: Span,
@@ -530,6 +583,7 @@ pub struct ExtDecl {
 pub struct ParsedType {
     pub base: CType,
     pub derived: Vec<Derived>,
+    pub attrs: Vec<Attr>,
 }
 
 /// A storage-class specifier (N3220 6.7.2). Parsed once, in
@@ -566,6 +620,7 @@ pub struct Param {
     pub ty: ParsedType,
     pub name: Option<String>,
     pub storage: Option<StorageClass>,
+    pub attrs: Vec<Attr>,
     pub span: Span,
 }
 
@@ -574,7 +629,7 @@ pub struct Param {
 /// `[Array(3), Ptr]` ("array of 3 pointers to int"), `int (*p)[3]` is
 /// `[Ptr, Array(3)]` ("pointer to array of 3 int").
 pub enum Derived {
-    Ptr(Quals),
+    Ptr(Quals, Vec<Attr>),
     Array(ArrayDim),
     // a function declarator's parameter list `(params)`; `empty_parens` marks
     // `()`, which sema reads per language mode (no prototype before C23)
@@ -582,6 +637,7 @@ pub enum Derived {
         params: Vec<Param>,
         varargs: bool,
         empty_parens: bool,
+        attrs: Vec<Attr>,
         span: Span,
     },
 }
@@ -592,6 +648,7 @@ pub enum Derived {
 /// producing an incomplete array type (6.7.6.2).
 pub struct ArrayDim {
     pub size: Option<Expr>,
+    pub attrs: Vec<Attr>,
     pub span: Span,
 }
 
@@ -604,12 +661,16 @@ pub struct FuncHeader {
     pub varargs: bool,
     pub empty_parens: bool,
     pub storage: Option<StorageClass>,
+    pub attrs: Vec<Attr>,
+    pub func_attrs: Vec<Attr>,
 }
 
 #[derive(Debug)]
 pub enum ExtDeclKind {
     // `_Static_assert ( constant-expression , string-literal? ) ;` (N3220 6.7.12)
     StaticAssert { expr: Expr, message: Option<String> },
+    // `[[...]] ;` (N3220 6.7.1)
+    AttrDecl(Vec<Attr>),
     // `ret ident(params) { body }` (N3220 6.9.2)
     FuncDef { header: FuncHeader, body: Stmt },
     // `specifiers init-declarator-list ;` (N3220 6.7.1, 6.9)
@@ -623,6 +684,7 @@ pub struct InitDeclarator {
     pub ty: ParsedType,
     pub init: Option<Expr>,
     pub storage: Option<StorageClass>,
+    pub attrs: Vec<Attr>,
 }
 
 // Case values are integer constant expressions (6.8.4.2p3). Statements
@@ -636,6 +698,7 @@ pub enum LabelKind {
 
 pub struct Stmt {
     pub kind: StmtKind,
+    pub attrs: Vec<Attr>,
     pub span: Span,
 }
 
@@ -696,6 +759,8 @@ pub enum StmtKind {
     },
     // an expression evaluated for its side effects (`x = 5;`)
     Expr(Expr),
+    // an attribute declaration (`[[fallthrough]];`, `__attribute__((fallthrough));`)
+    AttrDecl,
     Empty,
 }
 
@@ -802,6 +867,17 @@ pub enum UnOp {
 // Debug for the span-carrying nodes is manual for one reason: the dumps skip
 // the `span` field (as `Token`'s Debug does) — offsets are noise next to the
 // tree structure.
+impl fmt::Debug for Attr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Attr")
+            .field("style", &self.style)
+            .field("prefix", &self.prefix)
+            .field("name", &self.name)
+            .field("args", &self.args)
+            .finish()
+    }
+}
+
 impl fmt::Debug for TranslationUnit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TranslationUnit")
@@ -828,7 +904,7 @@ impl fmt::Debug for Param {
 impl fmt::Debug for Derived {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Derived::Ptr(q) => write!(f, "Ptr({q})"),
+            Derived::Ptr(q, _) => write!(f, "Ptr({q})"),
             Derived::Array(dim) => f.debug_tuple("Array").field(dim).finish(),
             Derived::Func { params, varargs, empty_parens, .. } => f
                 .debug_struct("Func")
