@@ -4691,8 +4691,10 @@ impl Sema {
         };
         // gcc's builtins are not ordinary identifiers: they cannot be
         // declared away, so they resolve before any scope lookup
+        // (gcc predeclares the C23 `va_start` builtin only in C23 modes)
         if let Some(name) = &name
-            && (name.starts_with("__builtin_va_") || name == "__builtin_c23_va_start")
+            && (name.starts_with("__builtin_va_")
+                || (name == "__builtin_c23_va_start" && self.mode.std >= Std::C23))
         {
             return self
                 .check_va_builtin(name, args, &span)
