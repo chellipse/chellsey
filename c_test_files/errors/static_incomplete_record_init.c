@@ -7,3 +7,11 @@ struct S s = {};
 // ---
 // error: storage size of `u` isn't known
 union U u = {};
+// ---
+// error: storage size of `x` isn't known
+struct s;
+extern struct s x = {1};
+int main(void) { return 0; }
+// ---
+// error: storage size of `s` isn't known
+int main(void) { static struct S s = {}; return 0; }
