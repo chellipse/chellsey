@@ -935,6 +935,9 @@ pub struct Sema {
     linked_objs: HashMap<String, GlobalId>,
     // The qualified composite type of each linked object entity (6.2.7p2).
     qual_statics: HashMap<GlobalId, CType>,
+    // The largest `_Alignas` alignment requested for a static-storage
+    // object across its declarations, applied to its layout (6.7.5)
+    static_aligns: HashMap<GlobalId, u64>,
     // Entities with a tentative definition (6.9.2p2) and, so far, no
     // definition: each becomes a zero-initialized definition at the end of
     // the translation unit.
@@ -1016,7 +1019,7 @@ impl Sema {
                             )));
                         }
                     }
-                    let (has_alignas, _) = self.resolve_align_specs(aligns)?;
+                    let (has_alignas, explicit_align) = self.resolve_align_specs(aligns)?;
                     for item in items {
                         if item.storage.class == Some(StorageClass::Typedef) {
                             if has_alignas {
@@ -1069,12 +1072,7 @@ impl Sema {
                                 self.declare_func(header, false, true, &header_span)?;
                             }
                             ExtItem::Obj(item) => {
-                                if has_alignas {
-                                    return Err(item.span.into_error(anyhow!(
-                                        "alignment specifier on a file-scope object is not yet supported (TBD)"
-                                    )));
-                                }
-                                self.declare_static(item, true)?;
+                                self.declare_static(item, true, explicit_align.clone())?;
                             }
                         }
                     }
@@ -1123,6 +1121,8 @@ impl Sema {
                     obj.name().unwrap_or_default()
                 )));
             };
+            let obj_span = self.info.statics()[id].span().clone();
+            let layout = self.aligned_layout(id, layout, &obj_span)?;
             let array = matches!(ty.unqual_top(), CType::Array(..));
             self.info.set_static_layout(id, Some(layout), array);
             self.info.define_static(id, GlobalInit::Zero);
@@ -2918,12 +2918,7 @@ impl Sema {
                         Some(StorageClass::Static | StorageClass::Extern)
                     ) =>
                 {
-                    if has_alignas {
-                        return Err(item.span.into_error(anyhow!(
-                            "alignment specifier on a `static` object is not yet supported (TBD)"
-                        )));
-                    }
-                    self.declare_static(item, false)?;
+                    self.declare_static(item, false, explicit_align.clone())?;
                 }
                 ExtItem::Obj(item) => {
                     out.push(self.declare_local(
@@ -3731,7 +3726,37 @@ impl Sema {
     // (N3220 6.2.4p3): file-scope objects and block-scope `static`/`extern`
     // ones. Linkage (6.2.2), the entity's composite type (6.2.7p2), and its
     // definition status (6.9.2) resolve here.
-    fn declare_static(&mut self, item: InitDeclarator, file_scope: bool) -> Result<()> {
+    fn note_static_align(&mut self, id: GlobalId, align: &Option<(u64, Span)>) {
+        if let Some((req, _)) = align {
+            let entry = self.static_aligns.entry(id).or_insert(0);
+            *entry = (*entry).max(*req);
+        }
+    }
+
+    fn aligned_layout(&self, id: GlobalId, layout: Layout, span: &Span) -> Result<Layout> {
+        let Some(req) = self.static_aligns.get(&id) else {
+            return Ok(layout);
+        };
+        if *req > MAX_OBJECT_SIZE {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("requested alignment {req} is too large")));
+        }
+        if *req < layout.align {
+            return Err(span.clone().into_error(anyhow!(
+                "requested alignment {req} is less than natural alignment {} of the object",
+                layout.align
+            )));
+        }
+        Ok(Layout { size: layout.size, align: *req })
+    }
+
+    fn declare_static(
+        &mut self,
+        item: InitDeclarator,
+        file_scope: bool,
+        explicit_align: Option<(u64, Span)>,
+    ) -> Result<()> {
         let InitDeclarator {
             span,
             name,
@@ -3794,6 +3819,7 @@ impl Sema {
             }
             // in scope from its declarator on, initializer included (6.2.1p7)
             self.scopes.bind_static(name.clone(), id, ty.clone());
+            self.note_static_align(id, &explicit_align);
             let ty = self.define_static_obj(id, ty, init, &name, &span)?;
             self.scopes.bind_static(name, id, ty);
             return Ok(());
@@ -3882,6 +3908,7 @@ impl Sema {
                 id
             }
         };
+        self.note_static_align(id, &explicit_align);
         // the type in this scope composes only with a visible prior
         // declaration of the entity (6.2.7p4)
         let visible_ty = match visible {
@@ -3907,8 +3934,16 @@ impl Sema {
             None => {
                 if !defined {
                     let array = matches!(self.qual_statics[&id].unqual_top(), CType::Array(..));
-                    let layout = self.qual_statics[&id].layout();
+                    let layout = match self.qual_statics[&id].layout() {
+                        Some(layout) => Some(self.aligned_layout(id, layout, &span)?),
+                        None => None,
+                    };
                     self.info.set_static_layout(id, layout, array);
+                } else if let Some(layout) = self.info.statics()[id].layout() {
+                    // a later declaration may raise the alignment
+                    let layout = self.aligned_layout(id, layout, &span)?;
+                    let array = matches!(self.qual_statics[&id].unqual_top(), CType::Array(..));
+                    self.info.set_static_layout(id, Some(layout), array);
                 }
                 // a file-scope declaration without `extern` or an
                 // initializer is a tentative definition (6.9.2p2); with
@@ -4102,6 +4137,7 @@ impl Sema {
                 .clone()
                 .into_error(anyhow!("array size missing in `{name}`")));
         };
+        let layout = self.aligned_layout(id, layout, span)?;
         let array = matches!(ty.unqual_top(), CType::Array(..));
         self.info.set_static_layout(id, Some(layout), array);
         self.info.define_static(id, image);
