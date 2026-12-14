@@ -25,3 +25,36 @@ For the currently implemented feature set, you'll wanna look at which
 [test files](c_test_files/) are passing by running
 [run_tests.py](run_tests.py), a convenience harness around
 [run.py](run.py), which diffs artifact execution outputs against gcc.
+
+## CI and the regression corpus
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main`
+and every pull request, inside the pinned Nix dev shells, so the reference
+gcc/clang are exactly the ones `flake.lock` pins:
+
+- **Rust** — `cargo fmt --check`, a warnings-denied build, and `cargo test`.
+- **Differential vs gcc** — `run_tests.py --failed-only` over all of
+  `c_test_files/` (programs diffed against gcc, plus the `// error:`
+  diagnostic cases in `c_test_files/errors/`), and `pp_diff.py` comparing
+  preprocessor `-E` output token-for-token against gcc.
+- **Fuzz regression recipes** — `fuzz/fuzz.py corpora` fetches the pinned
+  external corpora (gcc torture, wacc, c-testsuite) into the gitignored
+  `fuzz/cache/`, then `materialize --check` rebuilds and runs every recipe
+  in `fuzz/recipes/`.
+- **Matrix** (push to `main`, nightly, and on demand — not PRs; measured
+  locally at ~1 min on 12 jobs / ~2 min on 4) — `run_tests.py --matrix
+  --fail-on-alone` compares gcc, clang and chellsey under every `-std=`
+  mode and fails if chellsey disagrees with both references on a non-`tbd/`
+  unit. The full report is uploaded as a workflow artifact.
+
+The rule for a new test when a bug is found, so it stays fixed:
+
+- If you can write the reproducer fresh, in your own words, add a
+  hand-written test under the right `c_test_files/<area>/` directory
+  (diagnostic/expect-rejection cases go to `c_test_files/errors/`). It must
+  be UB-free and pass under the reference compiler.
+- If the reproducer derives from an external corpus file (the gcc torture
+  suite is GPL — its text must never be committed here), reduce it with
+  `fuzz/fuzz.py reduce` and commit only the resulting edit recipe in
+  `fuzz/recipes/`; CI fetches the corpus at the pinned commit and
+  materializes the recipe from its hashes.

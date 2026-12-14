@@ -5,4 +5,5 @@
 /.claude/
 # fuzz/fuzz.py: fetched corpora, sweep reports, materialized recipes, crash findings
 /fuzz/cache/
+/ci-logs/
 /fuzz/findings/

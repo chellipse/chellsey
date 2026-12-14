@@ -1,0 +1,198 @@
+name: CI
+
+# Every job runs inside the pinned Nix dev shells (flake.lock), so the
+# reference gcc/clang are exactly the unwrapped ones flake.nix names.
+# `RUSTC_WRAPPER=` is set explicitly so an inherited sccache wrapper can
+# never break the nested cargo builds the test scripts drive.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Nightly matrix (03:17 UTC); also on push to main and on demand.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (fmt, build, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          use-flakehub: disabled
+          use-gha-cache: enabled
+
+      - uses: actions/cache@v6
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('flake.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-cargo-
+
+      - name: Format check
+        run: nix develop --command cargo fmt --check
+
+      # Warnings denied for the build; cargo test compiles the suite too.
+      - name: Build (warnings denied)
+        run: nix develop --command env RUSTC_WRAPPER= RUSTFLAGS=-Dwarnings cargo build --locked --all-targets
+
+      - name: Rust tests
+        run: nix develop --command env RUSTC_WRAPPER= cargo test --locked
+
+  differential:
+    name: Differential vs gcc (c_test_files + preprocessor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          use-flakehub: disabled
+          use-gha-cache: enabled
+
+      - uses: actions/cache@v6
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('flake.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-cargo-
+
+      # run_tests.py diffs every c_test_files program (and every errors/
+      # diagnostic case) against the pinned gcc; it exits non-zero on any
+      # mismatch or unexpected tbd/ pass, and builds the compiler itself.
+      - name: c_test_files vs gcc
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          nix develop --command env RUSTC_WRAPPER= NO_COLOR=1 ./run_tests.py --failed-only 2>&1 | tee ci-logs/run_tests.log
+
+      # Preprocessor output diffed token-for-token against gcc -E -P.
+      # --fail-on-unexpected-skip makes a rejection outside errors//tbd/ a
+      # failure instead of a silent coverage loss.
+      - name: Preprocessor vs gcc -E
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          nix develop --command env RUSTC_WRAPPER= NO_COLOR=1 ./pp_diff.py --fail-on-unexpected-skip 2>&1 | tee ci-logs/pp_diff.log
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: differential-logs
+          path: ci-logs/
+          if-no-files-found: ignore
+
+  fuzz-recipes:
+    name: Fuzz regression recipes
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          use-flakehub: disabled
+          use-gha-cache: enabled
+
+      - uses: actions/cache@v6
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('flake.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-cargo-
+
+      # The corpora live in the gitignored fuzz/cache/ (gcc torture text is
+      # GPL and never committed here); they are fetched at the commits pinned
+      # in fuzz/fuzz.py, and recipe hashes pin the exact upstream files.
+      - uses: actions/cache@v6
+        with:
+          path: fuzz/cache/corpora
+          key: ${{ runner.os }}-corpora-${{ hashFiles('fuzz/fuzz.py') }}
+          restore-keys: |
+            ${{ runner.os }}-corpora-
+
+      - name: Fetch corpora
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          nix develop .#fuzz --command env RUSTC_WRAPPER= python3 fuzz/fuzz.py corpora 2>&1 | tee ci-logs/fuzz-corpora.log
+
+      # Materializes every fuzz/recipes/*.json and checks each one passes
+      # (miscompiles now match gcc; crashes/rejects-valid now compile).
+      - name: Check recipes
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          nix develop .#fuzz --command env RUSTC_WRAPPER= python3 fuzz/fuzz.py materialize --check 2>&1 | tee ci-logs/fuzz-materialize.log
+
+      - name: Upload logs and materialized recipes
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-recipes-logs
+          path: |
+            ci-logs/
+            fuzz/cache/materialized/
+          if-no-files-found: ignore
+
+  matrix:
+    name: Matrix (gcc x clang x chellsey, all -std modes)
+    # Measured locally at ~1 min with 12 jobs and ~2 min with 4 jobs, plus
+    # Nix setup on the runner — kept off pull requests, run on push to main,
+    # nightly, and on demand. --fail-on-alone gates on the one verdict that
+    # is never a legitimate dialect difference: chellsey disagreeing with
+    # both references on a non-tbd unit.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          use-flakehub: disabled
+          use-gha-cache: enabled
+
+      - uses: actions/cache@v6
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('flake.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-cargo-
+
+      - name: Run matrix
+        run: |
+          set -o pipefail
+          mkdir -p ci-logs
+          nix develop --command env RUSTC_WRAPPER= NO_COLOR=1 ./run_tests.py --matrix --fail-on-alone 2>&1 | tee ci-logs/matrix.log
+
+      - name: Upload matrix report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: matrix-report
+          path: |
+            target/matrix/report.json
+            ci-logs/matrix.log
+          if-no-files-found: warn
