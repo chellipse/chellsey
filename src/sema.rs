@@ -924,6 +924,10 @@ pub struct Sema {
     // definition: each becomes a zero-initialized definition at the end of
     // the translation unit.
     tentative: Vec<GlobalId>,
+    // Identical string literals in one translation unit denote one
+    // object (6.4.5p7 leaves sharing unspecified; gcc merges them, and
+    // the static-initializer folder's pointer differences rely on it).
+    string_literals: HashMap<Vec<u8>, GlobalId>,
     // the body being checked belongs to a variadic function (`va_start`)
     variadic_body: bool,
 }
@@ -4248,18 +4252,27 @@ impl Sema {
     }
 
     // A string literal is an lvalue designating a static array of `char`
-    // holding its bytes and a null terminator (N3220 6.4.5p6), here one
-    // read-only object per occurrence (p7 leaves sharing unspecified).
+    // holding its bytes and a null terminator (N3220 6.4.5p6): one
+    // read-only object per distinct contents in the translation unit.
     fn string_literal(&mut self, mut value: Vec<u8>, span: Span) -> CheckedPlace {
         let ty = string_literal_type(&value);
         value.push(0);
-        let symbol = format!(".Lstr.{}", self.info.statics().next_id().index());
-        let id = self
-            .info
-            .insert_static(None, symbol, Linkage::Internal, true, span.clone());
-        self.info.set_static_layout(id, ty.layout(), true);
-        self.info
-            .define_static(id, GlobalInit::Bytes { bytes: value, relocs: Vec::new() });
+        let id = match self.string_literals.get(&value) {
+            Some(id) => *id,
+            None => {
+                let symbol = format!(".Lstr.{}", self.info.statics().next_id().index());
+                let id =
+                    self.info
+                        .insert_static(None, symbol, Linkage::Internal, true, span.clone());
+                self.info.set_static_layout(id, ty.layout(), true);
+                self.info.define_static(
+                    id,
+                    GlobalInit::Bytes { bytes: value.clone(), relocs: Vec::new() },
+                );
+                self.string_literals.insert(value, id);
+                id
+            }
+        };
         CheckedPlace {
             place: Place::static_(id),
             ty: PlaceTy::from_object(&ty),
@@ -7728,7 +7741,7 @@ mod tests {
             "int a[]; extern int a[];\n\
              static int s = 2;\n\
              int *p = &s + 1;\n\
-             int main(void) { extern int s; static int n; return s + n + \"hi\"[0]; }",
+             int main(void) { extern int s; static int n; return s + n + \"hi\"[0] + \"hi\"[1]; }",
         )
         .unwrap();
         let statics = program.info().statics();
@@ -7753,8 +7766,16 @@ mod tests {
         };
         let target = RelocTarget::Global(s_id);
         assert_eq!(relocs, &[DataReloc { offset: 0, target, addend: 4 }]);
-        // a static local gets a private symbol; the literal a read-only array
+        // a static local gets a private symbol; the literal a read-only array,
+        // interned: both occurrences denote the one object
         assert!(statics.iter().any(|(_, o)| o.symbol().starts_with("n.")));
+        assert_eq!(
+            statics
+                .iter()
+                .filter(|(_, o)| o.symbol().starts_with(".Lstr."))
+                .count(),
+            1
+        );
         let (_, lit) = statics
             .iter()
             .find(|(_, o)| o.symbol().starts_with(".Lstr."))
