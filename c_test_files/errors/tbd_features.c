@@ -10,11 +10,11 @@ int main(void) { return _Generic(1, int: 0, default: 1); }
 // tbd: compound literals are not yet supported (TBD)
 int main(void) { return (int){0}; }
 // ---
-// tbd: brace initializers are not yet supported (TBD)
-int main(void) { int a[3] = {1, 2, 3}; return a[0] - 1; }
+// tbd: string literals are not yet supported (TBD)
+int main(void) { char s[3] = "ab"; return s[0] - 'a'; }
 // ---
-// tbd: brace initializers are not yet supported (TBD)
-int main(void) { int x = {0}; return x; }
+// tbd: string literals are not yet supported (TBD)
+int main(void) { char s[] = {"ab"}; return s[0] - 'a'; }
 // ---
 // tbd: statement expressions are not yet supported (TBD)
 int main(void) { return ({ int y = 0; y; }); }

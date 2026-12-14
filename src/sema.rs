@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use anyhow::anyhow;
 
 use crate::ast::{
-    self, ArrayDim, BinOp, CType, Derived, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncSpecs,
-    FuncTy, InitDeclarator, IntTy, Layout, MAX_OBJECT_SIZE, ParsedBase, ParsedType, Quals, SIZE_T,
-    Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
+    self, ArrayDim, BinOp, CType, Derived, Designator, Expr, ExprKind, ExtDeclKind, FuncHeader,
+    FuncSpecs, FuncTy, InitDeclarator, Initializer, IntTy, Layout, MAX_OBJECT_SIZE, ParsedBase,
+    ParsedType, Quals, SIZE_T, Stmt, StmtKind, StorageClass, TranslationUnit, UnOp,
 };
 use crate::checked::{
     self, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy,
@@ -964,11 +964,10 @@ impl Sema {
     // (N3220 6.7p7).
     fn resolve_complete_object(
         &mut self,
-        parsed: ParsedType,
+        ty: CType,
         name: &str,
         span: &Span,
     ) -> Result<(CType, ObjectTy)> {
-        let ty = self.resolve_type(parsed, span)?;
         check_function_pointer(&ty, span)?;
         match ty.unqual_top().clone() {
             CType::Array(_, None) => Err(span
@@ -1326,8 +1325,10 @@ impl Sema {
         check_func_specs(item.func_specs, "variable", Some(&item.name), &item.span)?;
         let register = item.storage == Some(StorageClass::Register);
         let name = item.name;
-        let (qual_ty, obj_ty) = self.resolve_complete_object(item.ty, &name, &item.span)?;
-        if matches!(obj_ty, ObjectTy::Array { .. }) && item.init.is_some() {
+        let ty = self.resolve_type(item.ty, &item.span)?;
+        let init = item.init;
+        let (qual_ty, obj_ty) = self.resolve_complete_object(ty, &name, &item.span)?;
+        if matches!(obj_ty, ObjectTy::Array { .. }) && init.is_some() {
             return Err(item
                 .span
                 .into_error(anyhow!("array initializers are not yet supported (TBD)")));
@@ -1349,12 +1350,8 @@ impl Sema {
         match obj_ty {
             ObjectTy::Array { layout, .. } => Ok(LocalDecl::array(obj, layout, item.span)),
             ObjectTy::Scalar(scalar) => {
-                let init = match item.init {
-                    Some(init) => {
-                        let v = self.check_val(init)?;
-                        // initialization converts as assignment does (6.7.10p12)
-                        Some(convert_assign(&qual_ty, v)?.val)
-                    }
+                let init = match init {
+                    Some(init) => Some(self.init_scalar(&qual_ty, init)?),
                     None => None,
                 };
                 Ok(LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span))
@@ -1371,6 +1368,41 @@ impl Sema {
                 CfEntry::Loop(_) => None,
             })
             .unwrap_or(false)
+    }
+
+    // ----- brace initializers (N3220 6.7.10) --------------------------------
+
+    /// A scalar's initializer: one expression, optionally braced (6.7.10p11)
+    /// — like gcc and clang, redundant inner braces are accepted — or C23's
+    /// empty `{}` for zero; converted as by assignment (6.7.10p12).
+    fn init_scalar(&mut self, ty: &CType, init: Initializer) -> Result<ValExpr> {
+        let (items, span) = match init {
+            Initializer::Expr(e) => {
+                let v = self.check_val(e)?;
+                return Ok(convert_assign(ty, v)?.val);
+            }
+            Initializer::List { items, span } => (items, span),
+        };
+        if items.is_empty() && self.mode.std < Std::C23 {
+            return Err(span.into_error(anyhow!("empty initializer braces are a C23 feature")));
+        }
+        let mut items = items.into_iter();
+        let Some(item) = items.next() else {
+            let zero = Expr { kind: ExprKind::IntLit { value: 0, ty: IntTy::Int }, span };
+            return self.init_scalar(ty, Initializer::Expr(zero));
+        };
+        if let Some(d) = item.designators.into_iter().next() {
+            return Err(designator_mismatch(d));
+        }
+        let value = self.init_scalar(ty, item.init)?;
+        if let Some(extra) = items.next() {
+            return Err(extra
+                .init
+                .span()
+                .clone()
+                .into_error(anyhow!("excess elements in scalar initializer")));
+        }
+        Ok(value)
     }
 
     fn current_switch_mut(&mut self) -> Option<&mut SwitchAcc> {
@@ -2627,6 +2659,19 @@ fn check_no_fallthrough(attrs: &[ast::Attr]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// A designator that does not fit the current object (6.7.10p6–p7): an index
+/// into a non-array, or a member of a non-structure (no structures yet).
+fn designator_mismatch(d: Designator) -> Error {
+    match d {
+        Designator::Index(expr) => expr
+            .span
+            .into_error(anyhow!("array index in non-array initializer")),
+        Designator::Member { span, .. } => {
+            span.into_error(anyhow!("field name not in record or union initializer"))
+        }
+    }
 }
 
 /// Extract a function header from a declarator whose outermost derivation is a

@@ -541,10 +541,7 @@ impl Parser {
             self.bind_name(&name, storage == Some(StorageClass::Typedef));
             let item_attrs = std::mem::take(&mut trailing_attrs);
             let init = if self.eat(TokenKind::Punct(Punct::Eq)) {
-                if self.at(TokenKind::Punct(Punct::LBrace)) {
-                    return Err(self.error("brace initializers are not yet supported (TBD)"));
-                }
-                Some(self.parse_assign()?)
+                Some(self.parse_initializer()?)
             } else {
                 None
             };
@@ -569,6 +566,54 @@ impl Parser {
         }
         self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
         Ok(declarators)
+    }
+
+    /// `initializer` (6.7.10): an assignment expression or a braced list of
+    /// optionally designated initializers, with an optional trailing comma.
+    /// The list may be empty (C23 `= {}`); sema checks it against the type.
+    fn parse_initializer(&mut self) -> Result<Initializer> {
+        if !self.at(TokenKind::Punct(Punct::LBrace)) {
+            return Ok(Initializer::Expr(self.parse_assign()?));
+        }
+        let lo = self.cursor;
+        self.consume(1);
+        let mut items = Vec::new();
+        while !self.eat(TokenKind::Punct(Punct::RBrace)) {
+            let designators = self.parse_designation()?;
+            let init = self.nested("initializer", Self::parse_initializer)?;
+            items.push(InitItem { designators, init });
+            if !self.eat(TokenKind::Punct(Punct::Comma)) {
+                self.consume_expect(TokenKind::Punct(Punct::RBrace))?;
+                break;
+            }
+        }
+        Ok(Initializer::List { items, span: self.spanned(lo) })
+    }
+
+    /// An optional `designation` (6.7.10): designators followed by `=`.
+    fn parse_designation(&mut self) -> Result<Vec<Designator>> {
+        let mut designators = Vec::new();
+        loop {
+            if self.eat(TokenKind::Punct(Punct::LBracket)) {
+                let index = self.parse_cond()?;
+                if self.at(TokenKind::Punct(Punct::Ellipsis)) {
+                    return Err(self.error("designator ranges are not yet supported (TBD)"));
+                }
+                self.consume_expect(TokenKind::Punct(Punct::RBracket))?;
+                designators.push(Designator::Index(index));
+            } else if self.at(TokenKind::Punct(Punct::Dot)) {
+                let lo = self.cursor;
+                self.consume(1);
+                let name = self.parse_ident()?;
+                designators.push(Designator::Member { name, span: self.spanned(lo) });
+            } else {
+                break;
+            }
+        }
+        if !designators.is_empty() {
+            self.consume_expect(TokenKind::Punct(Punct::Eq))?;
+        }
+        Ok(designators)
     }
 
     /// Fold a specifier run (`unsigned long int`, `long long`, ...) into one

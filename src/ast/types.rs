@@ -709,10 +709,42 @@ pub struct InitDeclarator {
     pub span: Span,
     pub name: String,
     pub ty: ParsedType,
-    pub init: Option<Expr>,
+    pub init: Option<Initializer>,
     pub storage: Option<StorageClass>,
     pub attrs: Vec<Attr>,
     pub func_specs: FuncSpecs,
+}
+
+/// An initializer (N3220 6.7.10): an assignment expression, or a braced list
+/// (empty in C23's `= {}`) whose items may carry designations.
+#[derive(Debug)]
+pub enum Initializer {
+    Expr(Expr),
+    List { items: Vec<InitItem>, span: Span },
+}
+
+impl Initializer {
+    pub fn span(&self) -> &Span {
+        match self {
+            Initializer::Expr(e) => &e.span,
+            Initializer::List { span, .. } => span,
+        }
+    }
+}
+
+// one `designation? initializer` of a braced list; `designators` is empty
+// when the item continues positionally (6.7.10p18)
+#[derive(Debug)]
+pub struct InitItem {
+    pub designators: Vec<Designator>,
+    pub init: Initializer,
+}
+
+// `[constant-expression]` or `.identifier` (6.7.10p1)
+#[derive(Debug)]
+pub enum Designator {
+    Index(Expr),
+    Member { name: String, span: Span },
 }
 
 // Case values are integer constant expressions (6.8.4.2p3). Statements
