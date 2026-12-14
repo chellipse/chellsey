@@ -605,6 +605,10 @@ impl Stmt {
         Self { kind: StmtKind::Return(expr), span }
     }
 
+    pub(crate) fn ret_void(expr: VoidExpr, span: Span) -> Self {
+        Self { kind: StmtKind::ReturnVoid(expr), span }
+    }
+
     pub(crate) fn if_(cond: ValExpr, then: Stmt, els: Option<Stmt>, span: Span) -> Self {
         Self {
             kind: StmtKind::If { cond, then: Box::new(then), els: els.map(Box::new) },
@@ -679,6 +683,7 @@ pub enum StmtKind {
     Decls(Vec<LocalDecl>),
     Expr(VoidExpr),
     Return(Option<ValExpr>),
+    ReturnVoid(VoidExpr),
     If {
         cond: ValExpr,
         then: Box<Stmt>,

@@ -540,6 +540,10 @@ impl FnGen {
                 let val = expr.as_ref().map(|e| self.val(items, e));
                 items.push(Item::Ret(val));
             }
+            StmtKind::ReturnVoid(expr) => {
+                self.void_expr(items, expr);
+                items.push(Item::Ret(None));
+            }
             StmtKind::If { cond, then, els } => {
                 let c = self.cond_val(items, cond);
                 let mut then_items = Vec::new();

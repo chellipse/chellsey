@@ -1628,15 +1628,16 @@ impl Sema {
     ) -> Result<checked::Stmt> {
         match (expr, ret) {
             (Some(expr), None) => {
-                // ISO C forbids it outright (6.8.6.4p1); GNU C accepts a `void` operand
+                // ISO C forbids an operand in a `void` function (6.8.6.4p1),
+                // but GNU C accepts a `void` expression and evaluates it for
+                // its side effects.
                 let expr_span = expr.span.clone();
-                let msg = match self.check_maybe_void(expr)? {
-                    CheckedOptVal::Void(_) => {
-                        "`return` of a `void` expression is not yet supported (TBD)"
-                    }
-                    CheckedOptVal::Val(_) => "`return` with a value in a function returning `void`",
-                };
-                Err(expr_span.into_error(anyhow!("{msg}")))
+                match self.check_maybe_void(expr)? {
+                    CheckedOptVal::Void(v) => Ok(checked::Stmt::ret_void(v.expr, span)),
+                    CheckedOptVal::Val(_) => Err(expr_span.into_error(anyhow!(
+                        "`return` with a value in a function returning `void`"
+                    ))),
+                }
             }
             (Some(expr), Some(ret)) => {
                 let checked = self.check_val(expr)?;

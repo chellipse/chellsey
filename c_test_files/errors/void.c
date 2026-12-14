@@ -39,11 +39,6 @@ int main(void) { int x = 1; return x ? f() : 1; }
 void f(void) {}
 int main(void) { int x = (f(), f()); return x; }
 // ---
-// tbd: `return` of a `void` expression is not yet supported
-void f(void) {}
-void g(void) { return f(); }
-int main(void) { return 0; }
-// ---
 // error: `return` with a value in a function returning `void`
 void g(void) { return 1; }
 int main(void) { return 0; }
