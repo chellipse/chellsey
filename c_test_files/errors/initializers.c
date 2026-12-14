@@ -62,14 +62,6 @@ int main(void) { int *p[1] = {{5}}; return 0; }
 void f(void);
 int main(void) { int a[1] = {f()}; return a[0]; }
 // ---
-// error: empty initializer braces are a C23 feature
-// std: c17
-int main(void) { int x = {}; return x; }
-// ---
-// error: empty initializer braces are a C23 feature
-// std: c17
-int main(void) { int a[2] = {1, {}}; return a[0]; }
-// ---
 // error: expected '}'
 int main(void) { int a[2] = {1 2}; return a[0]; }
 // ---

@@ -1439,11 +1439,8 @@ impl Sema {
         span: &Span,
         out: &mut Vec<(u64, ValExpr)>,
     ) -> Result<u64> {
-        if items.is_empty() && self.mode.std < Std::C23 {
-            return Err(span
-                .clone()
-                .into_error(anyhow!("empty initializer braces are a C23 feature")));
-        }
+        // An empty list (C23 `{}`) is the GNU extension before C23, so it
+        // is accepted in every mode (XC-6).
         let mut rest = items.into_iter().peekable();
         let CType::Array(elem, len) = ty.unqual_top() else {
             // A scalar takes one, optionally braced, expression (6.7.10p11);
