@@ -709,6 +709,8 @@ pub enum ExprKind {
     // the `nullptr` constant (N3220 6.4.4.6), of type `nullptr_t`
     Nullptr,
     IntLit { value: u64, ty: IntTy },
+    // a floating constant: `ty` is `Float` or `Double`, `value` exact in it
+    FloatLit { value: f64, ty: CType },
     Ident { name: String },
     Unary { op: UnOp, expr: Box<Expr> },
     Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },

@@ -11,7 +11,7 @@
 //! made explicit here so the language rule never leaks below the frontend.
 
 use super::types::*;
-use crate::ast::{Conv, Layout};
+use crate::ast::{Conv, IntTy, Layout};
 use crate::checked::{
     self, BreakTarget, CheckedFuncTy, ForInit, IntUnOp, LabelKind, LocalDecl as CheckedLocalDecl,
     LocalKind, LogicOp, Place, PlaceKind, PtrStepDir, ScalarTy, Stmt, StmtKind, UpdateOp,
@@ -45,6 +45,8 @@ pub fn build(program: &checked::Program) -> Program {
 fn abi_param(ty: ScalarTy) -> AbiParam {
     match ty {
         ScalarTy::Ptr => AbiParam::ptr(),
+        ScalarTy::Float => AbiParam::wide(Type::F32).expect("f32 is a wide ABI slot"),
+        ScalarTy::Double => AbiParam::wide(Type::F64).expect("f64 is a wide ABI slot"),
         ScalarTy::Int(i) => {
             let sign = if i.is_signed() {
                 Signedness::Signed
@@ -87,8 +89,15 @@ fn function(decl: &FuncDecl, func: &checked::Function) -> Function {
     // result is undefined (C17 6.9.1p12), but falling off is valid, so it
     // returns the same fixed 0 (a null pointer for a pointer return type).
     let mut items = g.block_items(func.body());
-    if decl.sig.ret.is_some() && !matches!(items.last(), Some(Item::Ret(_))) {
-        items.push(Item::Ret(Some(Value::Const(0))));
+    if let Some(ret) = decl.sig.ret
+        && !matches!(items.last(), Some(Item::Ret(_)))
+    {
+        let zero = if ret.ty().is_float() {
+            Value::FConst(0.0)
+        } else {
+            Value::Const(0)
+        };
+        items.push(Item::Ret(Some(zero)));
     }
     let root = Region {
         id: g.new_region_id(),
@@ -282,6 +291,104 @@ impl FnGen {
         }
     }
 
+    /// Lower a value conversion between any two scalars: integer/pointer pairs
+    /// reduce by `Conv`; a floating side takes a float `CastKind` (N3220
+    /// 6.3.1.4, 6.3.1.5). Constants fold only where Rust's `as` *is* the IEEE
+    /// round-to-nearest conversion the instruction would perform.
+    fn convert(
+        &mut self,
+        items: &mut Vec<Item>,
+        val: Value,
+        from: ScalarTy,
+        to: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        if !from.is_float() && !to.is_float() {
+            return self.apply_conv(items, val, from, from.conversion(to), span);
+        }
+        if from == to {
+            return val;
+        }
+        let u64_ty = |ty: ScalarTy| matches!(ty.int(), Some(i) if i.bits() == 64 && !i.is_signed());
+        let kind = match (from.is_float(), to) {
+            // to `bool`: the `!= 0` test, not a truncation (6.3.1.2)
+            (true, ScalarTy::Int(IntTy::Bool)) => {
+                return self.test_nonzero(items, val, from, span);
+            }
+            (true, ScalarTy::Double) => CastKind::FExt,
+            (true, ScalarTy::Float) => CastKind::FTrunc,
+            (true, _) if u64_ty(to) => CastKind::FToUI(from.machine_ty()),
+            (true, _) => CastKind::FToSI(from.machine_ty()),
+            (false, _) if u64_ty(from) => CastKind::UIToF(to.machine_ty()),
+            (false, _) => CastKind::SIToF(to.machine_ty()),
+        };
+        let single = to == ScalarTy::Float;
+        let folded = match (val, kind) {
+            (Value::Const(c), CastKind::SIToF(_)) if single => Some(f64::from(c as f32)),
+            (Value::Const(c), CastKind::SIToF(_)) => Some(c as f64),
+            (Value::Const(c), CastKind::UIToF(_)) if single => Some(f64::from(c as u64 as f32)),
+            (Value::Const(c), CastKind::UIToF(_)) => Some(c as u64 as f64),
+            (Value::FConst(x), CastKind::FExt) => Some(x),
+            (Value::FConst(x), CastKind::FTrunc) => Some(f64::from(x as f32)),
+            _ => None,
+        };
+        if let Some(x) = folded {
+            return Value::FConst(x);
+        }
+        let dst = self.new_temp();
+        self.emit(items, InstKind::Convert { dst, kind, val }, span);
+        if to.is_float() {
+            return Value::Temp(dst);
+        }
+        // the 64-bit result re-extends to a narrower target, keeping the
+        // canonical form even for an out-of-range (undefined) input
+        let wide = ScalarTy::Int(IntTy::LongLong);
+        self.apply_conv(items, Value::Temp(dst), wide, to.wrap(), span)
+    }
+
+    /// The 0/1 `int` "compares unequal to 0" (N3220 6.8.4.1p2, 6.5.3.3p5):
+    /// a NaN is unequal to everything, so it tests true.
+    fn test_nonzero(
+        &mut self,
+        items: &mut Vec<Item>,
+        val: Value,
+        ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        let dst = self.new_temp();
+        let kind = if ty.is_float() {
+            InstKind::FCmp {
+                dst,
+                pred: FPred::UNe,
+                lhs: val,
+                rhs: Value::FConst(0.0),
+                ty: ty.machine_ty(),
+                mode: FpMode::Strict,
+            }
+        } else {
+            InstKind::ICmp {
+                dst,
+                pred: IPred::Ne,
+                lhs: val,
+                rhs: Value::Const(0),
+                ty: ty.machine_ty(),
+            }
+        };
+        self.emit(items, kind, span);
+        Value::Temp(dst)
+    }
+
+    /// A controlling expression's value for an `If` region, which branches
+    /// on an integer being nonzero: a floating one is tested first.
+    fn cond_val(&mut self, items: &mut Vec<Item>, e: &ValExpr) -> Value {
+        let v = self.val(items, e);
+        if e.ty().is_float() {
+            self.test_nonzero(items, v, e.ty(), e.span())
+        } else {
+            v
+        }
+    }
+
     /// Emit `IBin` at `ty` and restore canonical 64-bit form for narrower
     /// integer arithmetic. Shared by binary ops, unary `-`/`~`, and updates.
     fn emit_int_bin(
@@ -307,6 +414,24 @@ impl FnGen {
             span,
         );
         self.apply_conv(items, Value::Temp(dst), ty, ty.wrap(), span)
+    }
+
+    fn emit_float_bin(
+        &mut self,
+        items: &mut Vec<Item>,
+        op: FBinOp,
+        lhs: Value,
+        rhs: Value,
+        ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        let dst = self.new_temp();
+        self.emit(
+            items,
+            InstKind::FBin { dst, op, lhs, rhs, ty: ty.machine_ty(), mode: FpMode::Strict },
+            span,
+        );
+        Value::Temp(dst)
     }
 
     /// The element-scaled byte offset for pointer arithmetic: the index's
@@ -416,7 +541,7 @@ impl FnGen {
                 items.push(Item::Ret(val));
             }
             StmtKind::If { cond, then, els } => {
-                let c = self.val(items, cond);
+                let c = self.cond_val(items, cond);
                 let mut then_items = Vec::new();
                 self.stmt(&mut then_items, then);
                 let mut els_items = Vec::new();
@@ -486,7 +611,7 @@ impl FnGen {
         if body_first {
             self.push_loop_body(&mut li, body_id, body);
         }
-        let c = self.val(&mut li, cond);
+        let c = self.cond_val(&mut li, cond);
         self.break_unless(&mut li, c, loop_id, cond.span());
         if !body_first {
             self.push_loop_body(&mut li, body_id, body);
@@ -522,7 +647,7 @@ impl FnGen {
         self.loop_regions.insert(id, (loop_id, body_id));
         let mut li = Vec::new();
         if let Some(cond) = cond {
-            let c = self.val(&mut li, cond);
+            let c = self.cond_val(&mut li, cond);
             self.break_unless(&mut li, c, loop_id, cond.span());
         }
         self.push_loop_body(&mut li, body_id, body);
@@ -602,7 +727,7 @@ impl FnGen {
                 self.void_expr(items, rhs);
             }
             VoidExprKind::Cond { cond, then, els } => {
-                let c = self.val(items, cond);
+                let c = self.cond_val(items, cond);
                 let mut then_items = Vec::new();
                 self.void_expr(&mut then_items, then);
                 let mut els_items = Vec::new();
@@ -626,6 +751,41 @@ impl FnGen {
         let ty = e.ty();
         match e.kind() {
             ValExprKind::IntLit(v) => Value::Const(*v),
+            ValExprKind::FloatLit(v) => Value::FConst(*v),
+            ValExprKind::FloatNeg(expr) => {
+                let v = self.val(items, expr);
+                let dst = self.new_temp();
+                let mty = ty.machine_ty();
+                self.emit(
+                    items,
+                    InstKind::FNeg { dst, val: v, ty: mty, mode: FpMode::Strict },
+                    span,
+                );
+                Value::Temp(dst)
+            }
+            ValExprKind::FloatBin { op, lhs, rhs } => {
+                let l = self.val(items, lhs);
+                let r = self.val(items, rhs);
+                self.emit_float_bin(items, *op, l, r, ty, span)
+            }
+            ValExprKind::FloatCmp { pred, lhs, rhs } => {
+                let l = self.val(items, lhs);
+                let r = self.val(items, rhs);
+                let dst = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::FCmp {
+                        dst,
+                        pred: *pred,
+                        lhs: l,
+                        rhs: r,
+                        ty: lhs.ty().machine_ty(),
+                        mode: FpMode::Strict,
+                    },
+                    span,
+                );
+                Value::Temp(dst)
+            }
             ValExprKind::Load(place) => {
                 let p = self.place(items, place);
                 Value::Temp(self.read_place(items, &p, ty, span))
@@ -636,8 +796,7 @@ impl FnGen {
             }
             ValExprKind::Convert(expr) => {
                 let v = self.val(items, expr);
-                let conv = expr.ty().conversion(ty);
-                self.apply_conv(items, v, expr.ty(), conv, span)
+                self.convert(items, v, expr.ty(), ty, span)
             }
             ValExprKind::IntUn { op, expr } => {
                 let v = self.val(items, expr);
@@ -653,17 +812,26 @@ impl FnGen {
             ValExprKind::LogNot(expr) => {
                 let v = self.val(items, expr);
                 let dst = self.new_temp();
-                self.emit(
-                    items,
+                // `!x` is `x == 0` (6.5.4.3p5): false for a NaN
+                let kind = if expr.ty().is_float() {
+                    InstKind::FCmp {
+                        dst,
+                        pred: FPred::OEq,
+                        lhs: v,
+                        rhs: Value::FConst(0.0),
+                        ty: expr.ty().machine_ty(),
+                        mode: FpMode::Strict,
+                    }
+                } else {
                     InstKind::ICmp {
                         dst,
                         pred: IPred::Eq,
                         lhs: v,
                         rhs: Value::Const(0),
                         ty: expr.ty().machine_ty(),
-                    },
-                    span,
-                );
+                    }
+                };
+                self.emit(items, kind, span);
                 Value::Temp(dst)
             }
             ValExprKind::IntBin { op, lhs, rhs } => {
@@ -774,23 +942,12 @@ impl FnGen {
     ) -> Value {
         let mty = ty.machine_ty();
         let join = self.new_local(mty);
-        let l = self.val(items, lhs);
+        let l = self.cond_val(items, lhs);
 
         let mut rhs_items = Vec::new();
         let r = self.val(&mut rhs_items, rhs);
-        let norm = self.new_temp();
-        self.emit(
-            &mut rhs_items,
-            InstKind::ICmp {
-                dst: norm,
-                pred: IPred::Ne,
-                lhs: r,
-                rhs: Value::Const(0),
-                ty: rhs.ty().machine_ty(),
-            },
-            span,
-        );
-        self.store(&mut rhs_items, join, Value::Temp(norm), mty, span);
+        let norm = self.test_nonzero(&mut rhs_items, r, rhs.ty(), span);
+        self.store(&mut rhs_items, join, norm, mty, span);
 
         let mut short_items = Vec::new();
         let short_val = match op {
@@ -843,6 +1000,12 @@ impl FnGen {
                 let idx = self.val(items, index);
                 self.emit_ptr_step(items, Value::Temp(cur), idx, *dir, *elem_size, span)
             }
+            UpdateOp::Float { op, comp_ty, rhs } => {
+                let r = self.val(items, rhs);
+                let cur_c = self.convert(items, Value::Temp(cur), ty, *comp_ty, span);
+                let res = self.emit_float_bin(items, *op, cur_c, r, *comp_ty, span);
+                self.convert(items, res, *comp_ty, ty, span)
+            }
         };
         self.write_place(items, &place, next, ty.machine_ty(), span);
         match yield_val {
@@ -862,7 +1025,7 @@ impl FnGen {
     ) -> Value {
         let mty = ty.machine_ty();
         let join = self.new_local(mty);
-        let c = self.val(items, cond);
+        let c = self.cond_val(items, cond);
 
         let mut then_items = Vec::new();
         let t = self.val(&mut then_items, then);

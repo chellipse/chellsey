@@ -24,6 +24,8 @@
 //!   the computation type.
 //! - `ValExpr::cmp` requires matching operand types and predicate signedness
 //!   matching the operand signedness.
+//! - `ValExpr::float_bin`, `float_cmp`, `float_neg`, and `float_update`
+//!   require floating operands of one type (the update's computation type).
 //! - `ValExpr::ptr_step`, `ValExpr::ptr_update`, and `ValExpr::ptr_diff`
 //!   require pointer/integer operands and positive element stride.
 //! - `ValExpr::cond` requires both arms to share one `ScalarTy`.
@@ -42,7 +44,7 @@
 use crate::ast::{CType, Conv, IntTy, Layout, PTRDIFF};
 use crate::diagnostic::Span;
 use crate::types::{
-    DeclId, FuncId, IBinOp, IPred, IdTable, LabelId, LoopId, ObjId, SwitchId, Type,
+    DeclId, FBinOp, FPred, FuncId, IBinOp, IPred, IdTable, LabelId, LoopId, ObjId, SwitchId, Type,
 };
 
 /// A scalar value type that can flow through a checked expression
@@ -51,14 +53,20 @@ use crate::types::{
 pub enum ScalarTy {
     Int(IntTy),
     Ptr,
+    Float,
+    Double,
 }
 
 impl ScalarTy {
     pub fn int(self) -> Option<IntTy> {
         match self {
             Self::Int(i) => Some(i),
-            Self::Ptr => None,
+            Self::Ptr | Self::Float | Self::Double => None,
         }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Self::Float | Self::Double)
     }
 
     pub fn is_signed(self) -> bool {
@@ -75,6 +83,8 @@ impl ScalarTy {
                 _ => Type::I64,
             },
             Self::Ptr => Type::Ptr,
+            Self::Float => Type::F32,
+            Self::Double => Type::F64,
         }
     }
 
@@ -82,21 +92,25 @@ impl ScalarTy {
     pub fn wrap(self) -> Conv {
         match self {
             Self::Int(i) => i.wrap(),
-            Self::Ptr => Conv::Keep,
+            Self::Ptr | Self::Float | Self::Double => Conv::Keep,
         }
     }
 
-    /// Value conversion between any two scalars (N3220 6.3.1.2, 6.3.1.3, 6.3.2.3).
+    /// Value conversion between two integer or pointer scalars (N3220
+    /// 6.3.1.2, 6.3.1.3, 6.3.2.3). Conversions involving a floating type
+    /// (6.3.1.4, 6.3.1.5) are not bit reductions; hir-gen lowers them.
     pub fn conversion(self, to: Self) -> Conv {
         let from = match self {
             Self::Int(i) => i,
             Self::Ptr => IntTy::ULong,
+            Self::Float | Self::Double => unreachable!("float conversions have no `Conv`"),
         };
         match to {
             Self::Ptr => Conv::Keep,
             Self::Int(to) if to.holds(from) => Conv::Keep,
             Self::Int(IntTy::Bool) => Conv::Test,
             Self::Int(to) => to.wrap(),
+            Self::Float | Self::Double => unreachable!("float conversions have no `Conv`"),
         }
     }
 }
@@ -107,6 +121,8 @@ impl ScalarTy {
 pub enum ScalarCType {
     Int(IntTy),
     Ptr(Box<CType>),
+    Float,
+    Double,
 }
 
 impl ScalarCType {
@@ -114,6 +130,8 @@ impl ScalarCType {
         match self {
             Self::Int(i) => ScalarTy::Int(*i),
             Self::Ptr(_) => ScalarTy::Ptr,
+            Self::Float => ScalarTy::Float,
+            Self::Double => ScalarTy::Double,
         }
     }
 
@@ -125,6 +143,8 @@ impl ScalarCType {
         match self {
             Self::Int(i) => CType::Int(*i),
             Self::Ptr(inner) => CType::Ptr(inner.clone()),
+            Self::Float => CType::Float,
+            Self::Double => CType::Double,
         }
     }
 
@@ -132,6 +152,8 @@ impl ScalarCType {
         match self {
             Self::Int(i) => CType::Int(i),
             Self::Ptr(inner) => CType::Ptr(inner),
+            Self::Float => CType::Float,
+            Self::Double => CType::Double,
         }
     }
 
@@ -139,6 +161,8 @@ impl ScalarCType {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) if a == b => Some(Self::Int(*a)),
             (Self::Ptr(a), Self::Ptr(b)) => Some(Self::Ptr(Box::new(a.composite(b)?))),
+            (Self::Float, Self::Float) => Some(Self::Float),
+            (Self::Double, Self::Double) => Some(Self::Double),
             _ => None,
         }
     }
@@ -765,6 +789,8 @@ pub enum UpdateYield {
 pub enum UpdateOp {
     Int { op: IBinOp, comp_ty: IntTy, rhs: Box<ValExpr> },
     PtrStep { dir: PtrStepDir, elem_size: i64, index: Box<ValExpr> },
+    // `comp_ty` is the floating common type the update computes in
+    Float { op: FBinOp, comp_ty: ScalarTy, rhs: Box<ValExpr> },
 }
 
 fn assert_int_op_signedness(op: IBinOp, ty: IntTy) {
@@ -796,6 +822,67 @@ pub struct ValExpr {
 impl ValExpr {
     pub(crate) fn int_lit(value: i64, ty: IntTy, span: Span) -> Self {
         Self { kind: ValExprKind::IntLit(value), ty: ScalarTy::Int(ty), span }
+    }
+
+    pub(crate) fn float_lit(value: f64, ty: ScalarTy, span: Span) -> Self {
+        assert!(ty.is_float(), "FloatLit requires a floating type");
+        Self { kind: ValExprKind::FloatLit(value), ty, span }
+    }
+
+    pub(crate) fn float_neg(expr: ValExpr, span: Span) -> Self {
+        let ty = expr.ty();
+        assert!(ty.is_float(), "FloatNeg requires a floating operand");
+        Self { kind: ValExprKind::FloatNeg(Box::new(expr)), ty, span }
+    }
+
+    pub(crate) fn float_bin(op: FBinOp, lhs: ValExpr, rhs: ValExpr, span: Span) -> Self {
+        let ty = lhs.ty();
+        assert!(ty.is_float(), "FloatBin requires floating operands");
+        assert_eq!(ty, rhs.ty(), "FloatBin operands must have equal types");
+        Self {
+            kind: ValExprKind::FloatBin { op, lhs: Box::new(lhs), rhs: Box::new(rhs) },
+            ty,
+            span,
+        }
+    }
+
+    pub(crate) fn float_cmp(pred: FPred, lhs: ValExpr, rhs: ValExpr, span: Span) -> Self {
+        assert!(lhs.ty().is_float(), "FloatCmp requires floating operands");
+        assert_eq!(
+            lhs.ty(),
+            rhs.ty(),
+            "FloatCmp operands must have equal types"
+        );
+        Self {
+            kind: ValExprKind::FloatCmp { pred, lhs: Box::new(lhs), rhs: Box::new(rhs) },
+            ty: ScalarTy::Int(IntTy::Int),
+            span,
+        }
+    }
+
+    pub(crate) fn float_update(
+        lhs: Place,
+        place_ty: ScalarTy,
+        op: FBinOp,
+        comp_ty: ScalarTy,
+        rhs: ValExpr,
+        yield_val: UpdateYield,
+        span: Span,
+    ) -> Self {
+        assert!(
+            comp_ty.is_float(),
+            "float Update computes in a floating type"
+        );
+        assert_eq!(rhs.ty(), comp_ty, "float Update rhs must match comp_ty");
+        Self {
+            kind: ValExprKind::Update {
+                lhs,
+                op: UpdateOp::Float { op, comp_ty, rhs: Box::new(rhs) },
+                yield_val,
+            },
+            ty: place_ty,
+            span,
+        }
     }
 
     pub(crate) fn load(place: Place, ty: ScalarTy, span: Span) -> Self {
@@ -1038,6 +1125,18 @@ impl ValExpr {
 #[derive(Debug)]
 pub enum ValExprKind {
     IntLit(i64),
+    FloatLit(f64),
+    FloatNeg(Box<ValExpr>),
+    FloatBin {
+        op: FBinOp,
+        lhs: Box<ValExpr>,
+        rhs: Box<ValExpr>,
+    },
+    FloatCmp {
+        pred: FPred,
+        lhs: Box<ValExpr>,
+        rhs: Box<ValExpr>,
+    },
     Load(Place),
     AddrOf(Place),
     ArrayDecay(Place),

@@ -2,7 +2,7 @@ use anyhow::anyhow;
 
 use super::types::*;
 use crate::diagnostic::{Error, Span};
-use crate::lexer::{CharEnc, Kw, Punct, Token, TokenKind, TokenStream};
+use crate::lexer::{CharEnc, FloatSuf, Kw, Punct, Token, TokenKind, TokenStream};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -1147,8 +1147,20 @@ impl Parser {
                 self.consume(1);
                 Ok(Expr { kind: ExprKind::Ident { name: value }, span: self.spanned(lo) })
             }
-            TokenKind::FloatConst { .. } => {
-                Err(self.error("floating-point literals are not yet supported (TBD)"))
+            // A floating constant is `double`, or `float` with `f` (6.4.4.2p4);
+            // the lexer already rounded its value to that type.
+            TokenKind::FloatConst { value, suf } => {
+                let ty = match suf {
+                    FloatSuf::Double => CType::Double,
+                    FloatSuf::Float => CType::Float,
+                    FloatSuf::LongDouble => {
+                        return Err(
+                            self.error("`long double` constants are not yet supported (TBD)")
+                        );
+                    }
+                };
+                self.consume(1);
+                Ok(Expr { kind: ExprKind::FloatLit { value, ty }, span: self.spanned(lo) })
             }
             // A character constant is an `int` (6.4.4.4p10); the lexer already
             // computed its value. (Binding `Plain` keeps a future encoding

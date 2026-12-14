@@ -13,7 +13,8 @@ use crate::checked::{
 };
 use crate::diagnostic::{Error, Span};
 use crate::types::{
-    DeclId, FuncId, IBinOp, IPred, Id, LabelId, LangMode, LoopId, ObjId, Std, SwitchId,
+    DeclId, FBinOp, FPred, FuncId, IBinOp, IPred, Id, LabelId, LangMode, LoopId, ObjId, Std,
+    SwitchId,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -329,6 +330,24 @@ impl ConstVal {
     }
 }
 
+// A floating constant cast to an integer type (6.6p6): truncated toward zero
+// (6.3.1.4p1), undefined when the result does not fit; to `bool` it is the
+// `!= 0` test instead (6.3.1.2).
+fn fold_float_cast(value: f64, to: IntTy, span: &Span) -> ConstVal {
+    if to == IntTy::Bool {
+        return ConstVal::Known((value != 0.0) as i64);
+    }
+    let t = value.trunc();
+    let (lo, hi) = to.range();
+    // within ±2^100 the integral `t` converts to i128 exactly
+    if t.abs() < 1e30 && (lo..=hi).contains(&(t as i128)) {
+        return ConstVal::Known(t as i128 as i64);
+    }
+    ConstVal::Ub(span.clone().into_error(anyhow!(
+        "floating constant `{value}` is out of range of `{to}`"
+    )))
+}
+
 fn exact_int(r: i128, ty: IntTy, span: &Span) -> ConstVal {
     if ty.wrap().apply(r as i64) as i128 == r {
         ConstVal::Known(r as i64)
@@ -358,6 +377,8 @@ struct PtrMeta {
 enum ValTy<'a> {
     Int(IntTy),
     Ptr(&'a CType),
+    // `ScalarTy::Float` or `ScalarTy::Double`
+    Float(ScalarTy),
 }
 
 // A checked scalar value paired only with pointer-pointee metadata (present iff
@@ -404,7 +425,9 @@ impl CheckedVal {
     fn from_scalar(val: ValExpr, ty: CType, const_val: ConstVal) -> Self {
         let quals = ty.quals();
         match ty.without_top_quals() {
-            CType::Int(_) => Self { val, ptr: None, quals, const_val },
+            CType::Int(_) | CType::Float | CType::Double => {
+                Self { val, ptr: None, quals, const_val }
+            }
             CType::Ptr(pointee) => Self {
                 val,
                 ptr: Some(PtrMeta { pointee: *pointee, is_void_ptr_npc: false, is_nullptr: false }),
@@ -434,6 +457,7 @@ impl CheckedVal {
         match (self.scalar_ty(), &self.ptr) {
             (ScalarTy::Int(i), None) => ValTy::Int(i),
             (ScalarTy::Ptr, Some(p)) => ValTy::Ptr(&p.pointee),
+            (f @ (ScalarTy::Float | ScalarTy::Double), None) => ValTy::Float(f),
             _ => unreachable!("CheckedVal pointer metadata matches ScalarTy"),
         }
     }
@@ -445,6 +469,7 @@ impl CheckedVal {
         let base = match self.val_ty() {
             ValTy::Int(i) => CType::Int(i),
             ValTy::Ptr(p) => CType::Ptr(Box::new(p.clone())),
+            ValTy::Float(f) => float_ctype(f),
         };
         CType::qualified(self.quals, base)
     }
@@ -492,8 +517,8 @@ impl PlaceTy {
         match ty.unqual_top() {
             CType::Void => Self::Void,
             CType::Array(elem, len) => Self::Array { elem: elem.clone(), len: *len },
-            CType::Int(_) | CType::Ptr(_) => Self::Scalar(ty),
-            CType::Float | CType::Double | CType::Func(_) | CType::Nullptr => {
+            CType::Int(_) | CType::Ptr(_) | CType::Float | CType::Double => Self::Scalar(ty),
+            CType::Func(_) | CType::Nullptr => {
                 unreachable!("validated pointers only point to void, arrays, or supported scalars")
             }
             CType::Qual(..) => unreachable!("unqual_top peels the wrapper"),
@@ -1541,6 +1566,16 @@ impl Sema {
                     ConstVal::Known(v),
                 )))
             }
+            // A floating constant is no integer constant expression on its own
+            // (6.6p6); `check_cast` folds the one form that is.
+            ExprKind::FloatLit { value, ty } => {
+                let val = ValExpr::float_lit(value, scalar_ty_of(&ty), span);
+                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                    val,
+                    ty,
+                    ConstVal::NotIce,
+                )))
+            }
             ExprKind::Ident { name } => Ok(rvalue_conversion(self.check_ident(&name, span)?)?),
             ExprKind::Deref { expr: inner } => {
                 Ok(rvalue_conversion(self.check_deref(*inner, span)?)?)
@@ -1752,6 +1787,10 @@ impl Sema {
                 // arithmetic arms balance under UAC (p5).
                 let result_ty = match (t.val_ty(), v.val_ty()) {
                     (ValTy::Int(lt), ValTy::Int(rt)) => CType::Int(IntTy::usual_arith(lt, rt)),
+                    (ValTy::Float(_), ValTy::Int(_) | ValTy::Float(_))
+                    | (ValTy::Int(_), ValTy::Float(_)) => {
+                        float_ctype(float_common(t.scalar_ty(), v.scalar_ty()))
+                    }
                     (ValTy::Ptr(lp), ValTy::Ptr(rp)) => {
                         if let Some(common) = lp.common(rp) {
                             CType::Ptr(Box::new(common))
@@ -1880,6 +1919,35 @@ impl Sema {
                     ConstVal::NotIce,
                 )))
             }
+            // a floating side computes in the floating common type (6.5.16.2p3)
+            (CType::Int(_) | CType::Float | CType::Double, ValTy::Int(_) | ValTy::Float(_))
+                if (rhs.scalar_ty().is_float() || !place_ty.is_integer())
+                    && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) =>
+            {
+                let place_sty = scalar_ty_of(&place_ty);
+                let comp_ty = float_common(place_sty, rhs.scalar_ty());
+                let rhs = convert_val(rhs, float_ctype(comp_ty));
+                let fop = match op {
+                    BinOp::Add => FBinOp::Add,
+                    BinOp::Sub => FBinOp::Sub,
+                    BinOp::Mul => FBinOp::Mul,
+                    _ => FBinOp::Div,
+                };
+                let val = ValExpr::float_update(
+                    target.place,
+                    place_sty,
+                    fop,
+                    comp_ty,
+                    rhs.val,
+                    yield_val,
+                    span,
+                );
+                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                    val,
+                    place_ty.without_top_quals(),
+                    ConstVal::NotIce,
+                )))
+            }
             (CType::Int(l_ity), ValTy::Int(r_ity)) => {
                 let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, *l_ity, r_ity);
                 let rhs = convert_val(rhs, CType::Int(rhs_ty));
@@ -1904,6 +1972,19 @@ impl Sema {
     fn check_unary(&mut self, op: UnOp, inner: Expr, span: Span) -> Result<CheckedOptVal> {
         let operand = self.check_val(inner)?;
         match op {
+            // a floating operand is not promoted; `-` flips its sign (6.5.4.3)
+            UnOp::Plus | UnOp::Neg if operand.scalar_ty().is_float() => {
+                let ty = float_ctype(operand.scalar_ty());
+                let val = match op {
+                    UnOp::Plus => ValExpr::with_span(operand.val, span),
+                    _ => ValExpr::float_neg(operand.val, span),
+                };
+                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                    val,
+                    ty,
+                    ConstVal::NotIce,
+                )))
+            }
             // `+x`/`-x`/`~x` need arithmetic/integer operands and yield the promoted type (6.5.4.3).
             UnOp::Plus | UnOp::Neg | UnOp::BitNot => {
                 let Some(ity) = operand.scalar_ty().int() else {
@@ -1961,6 +2042,11 @@ impl Sema {
                 const_void: ConstVoid::NotIce,
             }));
         }
+        // a floating constant as the immediate operand of a cast (6.6p6)
+        let float_lit = match inner.kind {
+            ExprKind::FloatLit { value, .. } => Some(value),
+            _ => None,
+        };
         let operand = self.check_val(inner)?;
         // `nullptr` casts to a pointer type or `bool`, never to another integer (6.3.1.2)
         if operand.is_nullptr()
@@ -1973,11 +2059,25 @@ impl Sema {
             unreachable!("void cast handled above");
         };
         let from_ty = operand.scalar_ty();
+        let target_sty = scalar_ty_of(&target);
+        // no conversion exists between pointers and floating types (6.5.5p4)
+        if from_ty == ScalarTy::Ptr && target_sty.is_float() {
+            return Err(span.into_error(anyhow!(
+                "pointer value used where a floating-point value was expected"
+            )));
+        }
+        if from_ty.is_float() && target_sty == ScalarTy::Ptr {
+            return Err(span.into_error(anyhow!(
+                "cannot convert a floating-point value to a pointer type"
+            )));
+        }
         let is_void_ptr_npc = matches!(target.unqual_top(), CType::Ptr(inner) if *inner.unqual_top() == CType::Void)
             && from_ty.int().is_some()
             && operand.const_val.is_zero();
-        let target_sty = scalar_ty_of(&target);
-        let const_val = operand.const_val.convert(from_ty, target_sty);
+        let const_val = match (float_lit, target_sty.int()) {
+            (Some(value), Some(to)) => fold_float_cast(value, to, &span),
+            _ => operand.const_val.convert(from_ty, target_sty),
+        };
         let val = ValExpr::convert(operand.val, target_sty, span);
         // a cast converts without qualification constraints (6.5.4p4): the
         // target's qualifiers, added or dropped, are the result's
@@ -2005,6 +2105,10 @@ impl Sema {
             let const_val = l.const_val.logic(r.const_val, logic);
             let val = ValExpr::logic(logic, l.val, r.val, span);
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, const_val)));
+        }
+
+        if l.scalar_ty().is_float() || r.scalar_ty().is_float() {
+            return check_float_binary(op, l, r, span);
         }
 
         let (l_ity, r_ity) = match (l.val_ty(), r.val_ty()) {
@@ -2333,6 +2437,7 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool) -> bool {
             (n.is_none() || m.is_none() || n == m) && pointee_assignable(a, b, add_quals)
         }
         (CType::Int(a), CType::Int(b)) => a == b,
+        (CType::Float, CType::Float) | (CType::Double, CType::Double) => true,
         (CType::Func(a), CType::Func(b)) => {
             a.ret.erase_quals() == b.ret.erase_quals()
                 && a.params.iter().map(CType::erase_quals).collect::<Vec<_>>()
@@ -2355,6 +2460,9 @@ fn convert_assign(dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
         (CType::Int(IntTy::Bool), ValTy::Ptr(_)) => true,
         (CType::Int(_), ValTy::Ptr(_)) => false,
         (CType::Int(_), ValTy::Int(_)) => true,
+        // arithmetic types convert to one another (6.5.16.1p1)
+        (CType::Int(_) | CType::Float | CType::Double, ValTy::Float(_))
+        | (CType::Float | CType::Double, ValTy::Int(_)) => true,
         _ => false,
     };
     if !ok {
@@ -2396,6 +2504,74 @@ fn resolve_int_op(op: BinOp, l: IntTy, r: IntTy) -> (IBinOp, IntTy, IntTy) {
         _ => unreachable!("non-arithmetic op `{op}` passed to resolve_int_op"),
     };
     (ibin, comp_ty, rhs_ty)
+}
+
+/// A binary operator with a floating operand: `+ - * /` and the comparisons,
+/// both operands converted to the floating common type (6.3.1.8p1); the
+/// integer-only operators and pointer operands are constraint violations
+/// (6.5.6–6.5.12). Comparisons are NaN-aware: `!=` holds for unordered
+/// operands, every other predicate fails.
+fn check_float_binary(
+    op: BinOp,
+    l: CheckedVal,
+    r: CheckedVal,
+    span: Span,
+) -> Result<CheckedOptVal> {
+    let arithmetic = |v: &CheckedVal| matches!(v.val_ty(), ValTy::Int(_) | ValTy::Float(_));
+    let fop = match op {
+        BinOp::Add => Some(FBinOp::Add),
+        BinOp::Sub => Some(FBinOp::Sub),
+        BinOp::Mul => Some(FBinOp::Mul),
+        BinOp::Div => Some(FBinOp::Div),
+        _ => None,
+    };
+    if !arithmetic(&l) || !arithmetic(&r) || (fop.is_none() && !is_comparison(op)) {
+        return Err(span.into_error(anyhow!(
+            "invalid operands to binary `{op}` (`{}` and `{}`)",
+            l.to_ctype(),
+            r.to_ctype()
+        )));
+    }
+    let ty = float_ctype(float_common(l.scalar_ty(), r.scalar_ty()));
+    let l = convert_val(l, ty.clone());
+    let r = convert_val(r, ty.clone());
+    let Some(fop) = fop else {
+        let pred = match op {
+            BinOp::Eq => FPred::OEq,
+            BinOp::Ne => FPred::UNe,
+            BinOp::Lt => FPred::OLt,
+            BinOp::Le => FPred::OLe,
+            BinOp::Gt => FPred::OGt,
+            _ => FPred::OGe,
+        };
+        let val = ValExpr::float_cmp(pred, l.val, r.val, span);
+        return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
+    };
+    let val = ValExpr::float_bin(fop, l.val, r.val, span);
+    Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+        val,
+        ty,
+        ConstVal::NotIce,
+    )))
+}
+
+/// The floating common type of the usual arithmetic conversions
+/// (6.3.1.8p1), at least one of `a`/`b` being floating: the wider floating
+/// type wins, and an integer operand converts to the other's type.
+fn float_common(a: ScalarTy, b: ScalarTy) -> ScalarTy {
+    if a == ScalarTy::Double || b == ScalarTy::Double {
+        ScalarTy::Double
+    } else {
+        ScalarTy::Float
+    }
+}
+
+fn float_ctype(ty: ScalarTy) -> CType {
+    match ty {
+        ScalarTy::Float => CType::Float,
+        ScalarTy::Double => CType::Double,
+        other => unreachable!("float_ctype takes a floating type, not `{other:?}`"),
+    }
 }
 
 fn is_comparison(op: BinOp) -> bool {
@@ -2493,6 +2669,8 @@ fn scalar_ty_of(ty: &CType) -> ScalarTy {
     match ty.unqual_top() {
         CType::Int(i) => ScalarTy::Int(*i),
         CType::Ptr(_) => ScalarTy::Ptr,
+        CType::Float => ScalarTy::Float,
+        CType::Double => ScalarTy::Double,
         other => unreachable!("scalar_ty_of takes a scalar type, not `{other}`"),
     }
 }
@@ -2505,6 +2683,8 @@ fn erase_scalar(ty: &CType) -> ScalarCType {
     match ty.erase_quals().unqual_top().clone() {
         CType::Int(i) => ScalarCType::Int(i),
         CType::Ptr(inner) => ScalarCType::Ptr(inner),
+        CType::Float => ScalarCType::Float,
+        CType::Double => ScalarCType::Double,
         other => unreachable!("erase_scalar takes a scalar type, not `{other}`"),
     }
 }
@@ -2516,11 +2696,11 @@ fn erase_func_ty(ty: &QFuncTy) -> CheckedFuncTy {
 }
 
 /// Validate a `CType` as a scalar in the currently supported subset: integer
-/// types (`bool`..`long long`, both signednesses) and pointers to `void` or
-/// any supported object.
+/// types (`bool`..`long long`, both signednesses), `float`, `double`, and
+/// pointers to `void` or any supported object.
 fn into_supported_scalar(ty: CType) -> std::result::Result<CType, CType> {
     match ty.unqual_top() {
-        CType::Int(_) => Ok(ty),
+        CType::Int(_) | CType::Float | CType::Double => Ok(ty),
         CType::Ptr(inner) if *inner.unqual_top() == CType::Void || supported_object(inner) => {
             Ok(ty)
         }
@@ -2533,7 +2713,7 @@ fn supported_object(ty: &CType) -> bool {
     match ty.unqual_top() {
         CType::Array(elem, _) => supported_object(elem),
         CType::Ptr(inner) => *inner.unqual_top() == CType::Void || supported_object(inner),
-        CType::Int(_) => true,
+        CType::Int(_) | CType::Float | CType::Double => true,
         _ => false,
     }
 }
@@ -3053,6 +3233,75 @@ mod tests {
                 converted
             );
         }
+    }
+
+    #[test]
+    fn floating_operands_balance_to_the_floating_common_type() {
+        let program = analyze(
+            "int main(void) {
+                 float f = 1;
+                 long l = 2;
+                 f + l;
+                 f < 2.0;
+                 f != f;
+                 -f;
+                 l *= 0.5f;
+                 switch (3) { case (int)3.9: break; }
+                 return 0;
+             }",
+        )
+        .unwrap();
+        let body = program.funcs()[0].body();
+        let discarded = |idx: usize| {
+            let checked::StmtKind::Expr(void_expr) = body[idx].kind() else {
+                panic!("expected expr stmt at {idx}");
+            };
+            let VoidExprKind::Discard(expr) = void_expr.kind() else {
+                panic!("expected a discarded value at stmt {idx}");
+            };
+            expr
+        };
+        // `long` converts to `float`; the sum is a float `FloatBin`
+        let sum = discarded(2);
+        assert_eq!(sum.ty(), ScalarTy::Float);
+        let ValExprKind::FloatBin { op: FBinOp::Add, rhs, .. } = sum.kind() else {
+            panic!("expected fadd");
+        };
+        assert!(
+            matches!(rhs.kind(), ValExprKind::Convert(inner) if inner.ty() == ScalarTy::Int(IntTy::Long))
+        );
+        // `float < double` compares in double, ordered; `!=` is unordered
+        let lt = discarded(3);
+        assert_eq!(lt.ty(), ScalarTy::Int(IntTy::Int));
+        assert!(
+            matches!(lt.kind(), ValExprKind::FloatCmp { pred: FPred::OLt, lhs, .. } if lhs.ty() == ScalarTy::Double)
+        );
+        assert!(matches!(
+            discarded(4).kind(),
+            ValExprKind::FloatCmp { pred: FPred::UNe, .. }
+        ));
+        assert!(matches!(discarded(5).kind(), ValExprKind::FloatNeg(_)));
+        // `long *= float` computes in float, typed as the `long` lvalue
+        let update = discarded(6);
+        assert_eq!(update.ty(), ScalarTy::Int(IntTy::Long));
+        assert!(matches!(
+            update.kind(),
+            ValExprKind::Update {
+                op: UpdateOp::Float { op: FBinOp::Mul, comp_ty: ScalarTy::Float, .. },
+                ..
+            }
+        ));
+        // `(int)3.9` folds to the case value 3
+        let checked::StmtKind::Switch { body: sw, .. } = body[7].kind() else {
+            panic!("expected switch");
+        };
+        let checked::StmtKind::Compound(stmts) = sw.kind() else {
+            panic!("expected compound switch body");
+        };
+        assert!(matches!(
+            stmts[0].kind(),
+            checked::StmtKind::Label { kind: LabelKind::Case(3), .. }
+        ));
     }
 
     #[test]
