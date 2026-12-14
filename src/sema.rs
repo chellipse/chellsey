@@ -865,14 +865,15 @@ impl Sema {
                 }
             }
         }
-        self.finish_tentative();
+        self.finish_tentative()?;
         Ok(Program::new(self.info, funcs))
     }
 
     // N3220 6.9.2p2: a tentatively defined entity still undefined at the end
     // of the translation unit is defined as if by `= {0}` with its composite
     // type — an unknown-bound array thereby gets one element (EXAMPLE 2).
-    fn finish_tentative(&mut self) {
+    // A structure type must be complete by then (6.9.2p2 needs its size).
+    fn finish_tentative(&mut self) -> Result<()> {
         for id in std::mem::take(&mut self.tentative) {
             if self.info.statics()[id].init().is_some() {
                 continue;
@@ -881,9 +882,17 @@ impl Sema {
                 CType::Array(elem, None) => CType::Array(elem.clone(), Some(1)),
                 _ => self.qual_statics[&id].clone(),
             };
-            self.info.set_static_layout(id, ty.layout());
+            let Some(layout) = ty.layout() else {
+                let obj = &self.info.statics()[id];
+                return Err(obj.span().clone().into_error(anyhow!(
+                    "storage size of `{}` isn't known",
+                    obj.name().unwrap_or_default()
+                )));
+            };
+            self.info.set_static_layout(id, Some(layout));
             self.info.define_static(id, GlobalInit::Zero);
         }
+        Ok(())
     }
 
     fn in_scope<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -2851,49 +2860,59 @@ impl Sema {
         init: Initializer,
         name: &str,
     ) -> Result<(CType, GlobalInit)> {
+        let span = init.span().clone();
+        let string = matches!(
+            &init,
+            Initializer::Expr(Expr { kind: ExprKind::StrLit { .. }, .. })
+        ) && is_char_array(&ty);
         let init = match init {
-            Initializer::Expr(e) => e,
-            Initializer::List { span, .. } => {
-                return Err(span.into_error(anyhow!(
-                    "brace initializers for static objects are not yet supported (TBD)"
-                )));
+            // a braced list, or a string literal for a character array,
+            // flattens as an automatic object's does (6.7.10p11); every
+            // store must then be constant
+            Initializer::Expr(e) if !string => e,
+            init => {
+                let mut stores = Vec::new();
+                let ty = match (ty.unqual_top(), init) {
+                    (CType::Array(elem, None), init) => {
+                        let len = match init {
+                            Initializer::List { items, span } => {
+                                self.init_braced(&ty, 0, items, &span, &mut stores)?
+                            }
+                            Initializer::Expr(Expr {
+                                kind: ExprKind::StrLit { value },
+                                span,
+                                ..
+                            }) => self.init_string(&ty, 0, &value, &span, &mut stores)?,
+                            Initializer::Expr(_) => unreachable!("only a string flattens"),
+                        };
+                        if len == 0 {
+                            return Err(
+                                span.into_error(anyhow!("zero or negative size array `{name}`"))
+                            );
+                        }
+                        CType::qualified(ty.quals(), CType::Array(elem.clone(), Some(len)))
+                    }
+                    (_, init) => {
+                        let mut rest = Vec::new().into_iter().peekable();
+                        self.init_sub(&ty, 0, init, &mut rest, &mut stores)?;
+                        ty
+                    }
+                };
+                let size = layout_of(&ty).size;
+                return Ok((ty, static_image(size, stores, &span)?));
             }
         };
-        let span = init.span.clone();
-        if let CType::Array(elem, len) = ty.unqual_top() {
-            // a character array may be initialized by a string literal, its
-            // bytes filling successive elements (6.7.10p15); an unknown
-            // bound takes the literal's size, null terminator included
-            let ExprKind::StrLit { value } = init.kind else {
-                return Err(span.into_error(anyhow!("invalid initializer for array `{name}`")));
-            };
-            if !matches!(
-                elem.unqual_top(),
-                CType::Int(IntTy::Char | IntTy::SChar | IntTy::UChar)
-            ) {
+        if let CType::Array(elem, _) = ty.unqual_top() {
+            if matches!(init.kind, ExprKind::StrLit { .. }) {
                 return Err(span.into_error(anyhow!(
                     "cannot initialize array of `{elem}` from a string literal"
                 )));
             }
-            // the null terminator is dropped when exactly the bound is left for it
-            let len = len.unwrap_or(value.len() as u64 + 1);
-            if value.len() as u64 > len {
-                return Err(span.into_error(anyhow!(
-                    "initializer-string for array of `char` is too long"
-                )));
-            }
-            let ty = CType::qualified(ty.quals(), CType::Array(elem.clone(), Some(len)));
-            let mut bytes = value;
-            bytes.resize(len as usize, 0);
-            let image = if bytes.iter().all(|&b| b == 0) {
-                GlobalInit::Zero
-            } else {
-                GlobalInit::Bytes { bytes, relocs: Vec::new() }
-            };
-            return Ok((ty, image));
+            return Err(span.into_error(anyhow!("invalid initializer for array `{name}`")));
         }
         // a structure's value is never an arithmetic or address constant
         if ty.record().is_some() {
+            self.check_agg(init, &ty)?;
             return Err(span.into_error(anyhow!("initializer element is not constant")));
         }
         // initialization converts as assignment does (6.7.10p12)
@@ -5469,24 +5488,64 @@ fn float_to_int(x: f64, ty: IntTy) -> Option<i64> {
 /// `Zero`, so it lands in `.bss` like an uninitialized object (`-0.0` is not
 /// all zero bits).
 fn scalar_image(ty: ScalarTy, value: StaticConst) -> GlobalInit {
+    let mut bytes = vec![0; ty.machine_ty().size()];
+    let mut relocs = Vec::new();
+    write_scalar(&mut bytes, &mut relocs, 0, ty, value);
+    finish_image(bytes, relocs)
+}
+
+/// The byte image of a static aggregate from its flattened initializer
+/// (N3220 6.7.10p11): each store, in list order, must be an arithmetic or
+/// address constant; a later store replaces what an earlier one wrote over
+/// the same bytes (p20), and bytes no store covers are zero (p22).
+fn static_image(size: u64, stores: Vec<(u64, InitValue)>, span: &Span) -> Result<GlobalInit> {
+    let not_constant = |span: &Span| {
+        span.clone()
+            .into_error(anyhow!("initializer element is not constant"))
+    };
+    let mut bytes = vec![0; size as usize];
+    let mut relocs = Vec::new();
+    for (offset, value) in stores {
+        // a structure value is never constant (6.6p7)
+        let InitValue::Scalar(v) = value else {
+            return Err(not_constant(span));
+        };
+        let value = static_const(&v).ok_or_else(|| not_constant(v.span()))?;
+        write_scalar(&mut bytes, &mut relocs, offset as usize, v.ty(), value);
+    }
+    Ok(finish_image(bytes, relocs))
+}
+
+/// Write one scalar constant into an image at `offset`, replacing whatever
+/// an earlier store put there, relocations included.
+fn write_scalar(
+    bytes: &mut [u8],
+    relocs: &mut Vec<DataReloc>,
+    offset: usize,
+    ty: ScalarTy,
+    value: StaticConst,
+) {
+    let size = ty.machine_ty().size();
+    relocs.retain(|r| r.offset + 8 <= offset || r.offset >= offset + size);
     let bits = match value {
         StaticConst::Addr(target, addend) => {
-            return GlobalInit::Bytes {
-                bytes: vec![0; 8],
-                relocs: vec![DataReloc { offset: 0, target, addend }],
-            };
+            relocs.push(DataReloc { offset, target, addend });
+            0
         }
         StaticConst::Int(v) => v,
         StaticConst::Float(x) if ty == ScalarTy::Float => i64::from((x as f32).to_bits()),
         StaticConst::Float(x) => x.to_bits() as i64,
     };
-    if bits == 0 {
+    bytes[offset..offset + size].copy_from_slice(&bits.to_le_bytes()[..size]);
+}
+
+/// An all-zero image without relocations is `Zero`, so it lands in `.bss`
+/// like an uninitialized object.
+fn finish_image(bytes: Vec<u8>, relocs: Vec<DataReloc>) -> GlobalInit {
+    if relocs.is_empty() && bytes.iter().all(|&b| b == 0) {
         GlobalInit::Zero
     } else {
-        GlobalInit::Bytes {
-            bytes: bits.to_le_bytes()[..ty.machine_ty().size()].to_vec(),
-            relocs: Vec::new(),
-        }
+        GlobalInit::Bytes { bytes, relocs }
     }
 }
 

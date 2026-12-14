@@ -82,6 +82,41 @@ int main(void) { c = 2; return c; }
 int a[2] = 0;
 int main(void) { return 0; }
 // ---
+// error: initializer element is not constant
+int x = 1;
+int a[2] = {1, x};
+int main(void) { return a[0]; }
+// ---
+// error: initializer element is not constant
+struct p { int x, y; };
+int main(void) { int l = 1; static struct p v = {.y = l}; return v.x; }
+// ---
+// error: initializer element is not constant
+struct p { int x, y; };
+struct p a = {1, 2};
+struct p b = a;
+int main(void) { return b.x; }
+// ---
+// error: initializer element is not constant
+struct p { int x, y; };
+struct q { struct p in; int z; };
+struct p a = {1, 2};
+struct q b = {a, 3};
+int main(void) { return b.z; }
+// ---
+// error: excess elements in array initializer
+int a[2] = {1, 2, 3};
+int main(void) { return a[0]; }
+// ---
+// error: zero or negative size array `a`
+int a[] = {};
+int main(void) { return 0; }
+// ---
+// error: storage size of `s` isn't known
+struct never;
+struct never s;
+int main(void) { return 0; }
+// ---
 // error: invalid application of `sizeof` to incomplete type `int[]`
 extern int a[];
 int main(void) { return (int)sizeof a; }
