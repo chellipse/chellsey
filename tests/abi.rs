@@ -1251,3 +1251,201 @@ int main(void) {
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
 }
+
+// `long double` (class X87/X87UP): arguments in 16-byte, 16-aligned stack
+// slots interleaved with overflowing integer/SSE arguments, the result in
+// st(0); a record that is one `long double` returns in st(0) too, any other
+// record holding one is MEMORY; calls through function pointers; the x87
+// stack is left balanced and the control word restored after the
+// truncating conversions.
+#[test]
+fn sysv_long_double_abi_matches_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    let records = r#"
+struct lone { long double x; };
+struct wrap { struct lone in; };
+struct tagged { char tag; long double x; };
+union lu { long double x; int i; };
+"#;
+    // each side defines `PFX_*` with the same bodies and calls the other's
+    let record_fns = r#"
+struct lone PFX_lone(int pad, struct lone a, long double k) {
+    a.x = a.x * k + pad;
+    return a;
+}
+struct wrap PFX_wrap(struct wrap w) {
+    w.in.x = -w.in.x;
+    return w;
+}
+struct tagged PFX_tagged(struct tagged t, double d) {
+    t.tag++;
+    t.x += d;
+    return t;
+}
+union lu PFX_lu(union lu u) {
+    u.x = u.x / 4;
+    return u;
+}
+long double PFX_through(long double (*f)(long double, long double), long double a) {
+    return f(a, 0x1p-63L);
+}
+"#;
+    let call_records = r#"
+int PFX_call_records(void) {
+    struct lone a = { 1.0L + 0x1p-63L };
+    struct lone r = OTHER_lone(3, a, 2);
+    if (r.x != 5.0L + 0x1p-62L || a.x != 1.0L + 0x1p-63L) return 11;
+    struct wrap w = { { 0x1p-16400L } };
+    if (OTHER_wrap(w).in.x != -0x1p-16400L) return 12;
+    struct tagged t = { 'a', 0.5L };
+    struct tagged rt = OTHER_tagged(t, 0.25);
+    if (rt.tag != 'b' || rt.x != 0.75L) return 13;
+    union lu u;
+    u.x = 1.0L;
+    if (OTHER_lu(u).x != 0.25L) return 14;
+    if (OTHER_through(OTHER_pair, 1.0L) != 1.0L + 0x1p-62L) return 15;
+    return 0;
+}
+"#;
+    let unit = |pfx: &str, other: &str| {
+        format!("{record_fns}{call_records}")
+            .replace("PFX_", pfx)
+            .replace("OTHER_", other)
+    };
+
+    fs::write(
+        &chellsey_src,
+        format!(
+            r#"{records}
+long double gcc_mix(int a, long double x, double d, int b, int c, int e, int f, int g,
+                    long h, long double y, float s, int i);
+long double gcc_pair(long double x, long double y);
+struct lone gcc_lone(int, struct lone, long double);
+struct wrap gcc_wrap(struct wrap);
+struct tagged gcc_tagged(struct tagged, double);
+union lu gcc_lu(union lu);
+long double gcc_through(long double (*)(long double, long double), long double);
+
+int call_gcc_long_double(void) {{
+    long double r = gcc_mix(1, 1.0L + 0x1p-63L, 0.5, 2, 3, 4, 5, 6, -7, 0x1p-16400L, 0.25f, 8);
+    if (r != 3.0L + 0x1p-63L) return 1;
+    if (gcc_pair(1.0L, 0x1p-63L) != 1.0L + 0x1p-62L) return 2;
+    for (int k = 0; k < 16; k++)
+        gcc_pair(k, k);
+    return 0;
+}}
+
+long double chellsey_mix(int a, long double x, double d, int b, int c, int e, int f, int g,
+                         long h, long double y, float s, int i) {{
+    if (a != 1 || d != 0.5 || b + c + e + f + g != 20 || h != -7 || s != 0.25f || i != 8)
+        return -1;
+    if (y != 0x1p-16400L) return -2;
+    return x + 2;
+}}
+
+long double chellsey_pair(long double x, long double y) {{ return x + 2 * y; }}
+unsigned long chellsey_to_u64(long double x) {{ return x; }}
+long chellsey_to_i64(long double x) {{ return x; }}
+long double chellsey_from_u64(unsigned long v) {{ return v; }}
+{}"#,
+            unit("chellsey_", "gcc_")
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        &driver_src,
+        format!(
+            r#"
+#include <stdio.h>
+
+#define CHECK(cond) do {{ if (!(cond)) {{ \
+    fprintf(stderr, "line %d: %s\n", __LINE__, #cond); return 1; \
+}} }} while (0)
+{records}
+int call_gcc_long_double(void);
+long double chellsey_mix(int, long double, double, int, int, int, int, int, long, long double,
+                         float, int);
+long double chellsey_pair(long double, long double);
+unsigned long chellsey_to_u64(long double);
+long chellsey_to_i64(long double);
+long double chellsey_from_u64(unsigned long);
+struct lone chellsey_lone(int, struct lone, long double);
+struct wrap chellsey_wrap(struct wrap);
+struct tagged chellsey_tagged(struct tagged, double);
+union lu chellsey_lu(union lu);
+long double chellsey_through(long double (*)(long double, long double), long double);
+int chellsey_call_records(void);
+
+long double gcc_mix(int a, long double x, double d, int b, int c, int e, int f, int g,
+                    long h, long double y, float s, int i) {{
+    if (a != 1 || d != 0.5 || b + c + e + f + g != 20 || h != -7 || s != 0.25f || i != 8)
+        return -1;
+    if (y != 0x1p-16400L) return -2;
+    return x + 2;
+}}
+
+long double gcc_pair(long double x, long double y) {{ return x + 2 * y; }}
+{}
+static unsigned short control_word(void) {{
+    unsigned short cw;
+    __asm__ volatile("fnstcw %0" : "=m"(cw));
+    return cw;
+}}
+
+int main(void) {{
+    CHECK(call_gcc_long_double() == 0);
+    CHECK(chellsey_mix(1, 1.0L + 0x1p-63L, 0.5, 2, 3, 4, 5, 6, -7, 0x1p-16400L, 0.25f, 8)
+          == 3.0L + 0x1p-63L);
+    unsigned short cw = control_word();
+    CHECK(chellsey_to_u64(0x1.fffffffffffffffep63L) == 18446744073709551615ul);
+    CHECK(chellsey_to_u64(0x1p63L + 1) == 9223372036854775809ul);
+    CHECK(chellsey_to_u64(2.75L) == 2);
+    CHECK(chellsey_to_i64(-2.75L) == -2);
+    CHECK(control_word() == cw);
+    CHECK(chellsey_from_u64(18446744073709551615ul) == 0x1.fffffffffffffffep63L);
+    /* an unbalanced x87 stack would overflow into NaNs here */
+    long double acc = 0;
+    for (int k = 0; k < 20; k++)
+        acc += chellsey_from_u64(k);
+    CHECK(acc == 190);
+    CHECK(chellsey_call_records() == 0);
+    CHECK(gcc_call_records() == 0);
+    puts("abi long double OK");
+    return 0;
+}}
+"#,
+            unit("gcc_", "chellsey_")
+        ),
+    )
+    .unwrap();
+
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=c23", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(input)
+            .arg("-o")
+            .arg(output));
+    }
+
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}

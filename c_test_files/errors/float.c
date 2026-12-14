@@ -75,11 +75,56 @@ int main(void) { return 1e+ != 0; }
 // error: hexadecimal floating constants require a `p` exponent
 int main(void) { return 0x1.8 != 0; }
 // ---
-// tbd: `long double` is not yet supported (TBD)
-int main(void) { long double x = 1.0; return x != 0; }
+// error: invalid type specifier combination
+int main(void) { long long double x = 1.0; return x != 0; }
 // ---
-// tbd: `long double` constants are not yet supported (TBD)
-int main(void) { double x = 1.0L; return x != 0; }
+// error: invalid type specifier combination
+int main(void) { unsigned long double x = 1.0; return x != 0; }
+// ---
+// error: invalid type specifier combination
+int main(void) { short double x = 1.0; return x != 0; }
+// ---
+// error: `long double` constant is out of range of `int`
+int main(void) { _Static_assert((int)1e10L, ""); return 0; }
+// ---
+// error: `long double` constant is out of range of `unsigned char`
+int main(void) { switch (0) { case (unsigned char)256.0L: return 1; } return 0; }
+// ---
+// error: case label is not an integer constant expression
+int main(void) { switch (1) { case (int)(1.5L + 1): return 1; } return 0; }
+// ---
+// error: switch quantity is not an integer
+int main(void) { switch (1.5L) { default: return 1; } }
+// ---
+// error: size of array has non-integer type `long double`
+int main(void) { int a[2.0L]; return 0; }
+// ---
+// error: invalid operands to binary `%` (`long double` and `int`)
+int main(void) { return 1.5L % 2; }
+// ---
+// error: wrong type argument (`long double`) to unary `-`/`~`
+int main(void) { return ~1.5L; }
+// ---
+// error: invalid operands to binary `+` (`long double *` and `long double`)
+int main(void) { long double a[2]; return *(a + 1.0L) != 0; }
+// ---
+// error: pointer value used where a floating-point value was expected
+int main(void) { int x; long double d = (long double)&x; return d != 0; }
+// ---
+// error: cannot convert a floating-point value to a pointer type
+int main(void) { int *p = (int *)1.5L; return p != 0; }
+// ---
+// error: incompatible types assigning `long double` to `int *`
+int main(void) { int *p = 1.5L; return p != 0; }
+// ---
+// error: invalid operands to `<<=` (`int` and `long double`)
+int main(void) { int i = 1; i <<= 1.0L; return i; }
+// ---
+// error: invalid floating constant
+int main(void) { return 1e+L != 0; }
+// ---
+// error: invalid suffix `Lf` on floating constant
+int main(void) { return 1.0Lf != 0; }
 // ---
 // tbd: floating constant suffix `df` is not yet supported (TBD)
 int main(void) { return 1.0df != 0; }
