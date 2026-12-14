@@ -2,6 +2,15 @@
 struct s { int a : 33; };
 int main(void) { return 0; }
 // ---
+// error: width of `a` exceeds its type
+struct s { long a : 65; };
+int main(void) { return 0; }
+// ---
+// error: width of `a` exceeds its type
+enum small { A, B };
+struct s { enum small a : 40; };
+int main(void) { return 0; }
+// ---
 // error: width of `c` exceeds its type
 struct s { char c : 9; };
 int main(void) { return 0; }
