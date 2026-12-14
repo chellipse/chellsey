@@ -53,6 +53,8 @@ struct Cli {
     // Comma-separated compiler stages to print to stdout.
     #[arg(long = "dump", value_delimiter = ',')]
     dump: Vec<DumpStage>,
+    #[arg(long, hide = true)]
+    no_share_spill_slots: bool,
     // Language mode, spelled as gcc's `-std=` (gcc 15's default).
     #[arg(long = "std", value_name = "MODE", default_value = "gnu23")]
     // (repeated `-std` spellings are collapsed to the last by the scan,
@@ -587,7 +589,15 @@ fn run() {
                 }
             };
             object_paths[i] = Some(out.clone());
-            compile(&sources, path, &out, cli.std, &options, &cli.dump)
+            compile(
+                &sources,
+                path,
+                &out,
+                cli.std,
+                &options,
+                &cli.dump,
+                !cli.no_share_spill_slots,
+            )
         };
         if let Err(e) = result {
             // A span-carrying error resolves against the source store;
@@ -723,6 +733,7 @@ fn compile(
     mode: LangMode,
     options: &PPOptions,
     dumps: &[DumpStage],
+    share_spills: bool,
 ) -> anyhow::Result<()> {
     let dump = |stage: DumpStage| dumps.contains(&stage);
 
@@ -760,7 +771,7 @@ fn compile(
 
     ir::verify(&ir).map_err(|e| anyhow::anyhow!("internal compiler error: invalid IR: {e}"))?;
 
-    let machine = backend::select(&ir)?;
+    let machine = backend::select::select_program_with(&ir, &backend::SysV64, share_spills)?;
     if dump(DumpStage::Asm) {
         println!("ASM:\n{}\n", backend::render_asm(&machine));
     }

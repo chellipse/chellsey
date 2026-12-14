@@ -4,7 +4,7 @@
 //! alignment, and return value moves all consume the `CallConv` and its
 //! validated `TransportPlan` instead of embedding calling-convention rules here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroI32;
 
 use anyhow::anyhow;
@@ -19,6 +19,7 @@ use super::machine::{
     FrameSize, IncomingOffset, LabelId, LoadMode, MFunc, MInst, MProgram, Mem, NarrowWidth,
     OutgoingOffset, Reg, ScalarWidth, ShiftOp, X87Mem, Xmm,
 };
+use super::regalloc::{live_intervals, pack_slots};
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
     self, AbiParam, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId, GlobalDecl, GlobalId,
@@ -49,19 +50,13 @@ impl LocalLoc {
     }
 }
 
-/// Single owner of stack-frame offsets for one function: fixed SSA spill slots
-/// at `[rbp - SPILL_WIDTH*(v+1)]`, sized/aligned local objects below them (or
-/// above `rsp` after dynamic realignment when any local exceeds 16-byte
-/// alignment), incoming stack parameters above `rbp`, and a fixed outgoing
-/// call-argument area at `[rsp + 0..outgoing]` sized to the maximum over the
-/// function's calls. An `f80` register's value outgrows its eightbyte, so it
-/// spills to its own 16-byte slot below the fixed ones instead; a function
-/// touching `f80` also gets one 16-byte x87 scratch slot (constants headed
-/// for `fld`, the saved and the truncating control word).
+/// Single owner of stack-frame offsets for one function. Values use eightbyte
+/// homes or aligned 16-byte f80 homes. Source locals, parameter homes and ABI
+/// buffers are separate. Incoming stack parameters are above rbp, and outgoing
+/// arguments and over-aligned locals use the stable rsp after realignment.
 #[derive(Debug, Clone)]
 pub struct FrameLayout {
-    spills: u32,
-    wide_spills: HashMap<RegId, FrameOffset>,
+    spills: HashMap<RegId, FrameOffset>,
     x87_scratch: Option<FrameOffset>,
     locals: Vec<LocalLoc>,
     incoming_base: u32,
@@ -84,6 +79,75 @@ pub struct FrameLayout {
 // argument register (6 + 8).
 const STAGE_BYTES: usize = 8 * 14;
 
+fn value_homes(
+    func: &ir::Function,
+    share_spills: bool,
+    too_large: impl Fn() -> Error,
+) -> Result<(HashMap<RegId, FrameOffset>, usize, bool)> {
+    let defs: Vec<_> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| {
+            i.dst()
+                .map(|reg| (reg, i.kind.dst_type() == Some(Type::F80)))
+        })
+        .collect();
+    let ((scalar, scalar_count), (wide, wide_count)) = if share_spills {
+        let wide_regs: HashSet<_> = defs
+            .iter()
+            .filter(|(_, wide)| *wide)
+            .map(|&(reg, _)| reg)
+            .collect();
+        let (wide, scalar) = live_intervals(func)
+            .into_iter()
+            .partition(|range| wide_regs.contains(&range.reg));
+        (pack_slots(scalar), pack_slots(wide))
+    } else {
+        // Preserve the dedicated layout exactly, including holes and the
+        // legacy eightbytes reserved for f80 IDs.
+        let mut scalar = Vec::new();
+        let mut wide = Vec::new();
+        let mut scalar_count = 0;
+        for (reg, is_wide) in defs {
+            let index = reg.0 as usize;
+            scalar_count = scalar_count.max(index.checked_add(1).ok_or_else(&too_large)?);
+            if is_wide {
+                wide.push((reg, wide.len()));
+            } else {
+                scalar.push((reg, index));
+            }
+        }
+        let wide_count = wide.len();
+        ((scalar, scalar_count), (wide, wide_count))
+    };
+    let scalar_bytes = scalar_count
+        .checked_mul(SPILL_WIDTH.bytes())
+        .ok_or_else(&too_large)?;
+    let wide_base = if wide_count > 0 {
+        scalar_bytes
+            .checked_next_multiple_of(16)
+            .ok_or_else(&too_large)?
+    } else {
+        scalar_bytes
+    };
+    let bytes = wide_count
+        .checked_mul(16)
+        .and_then(|wide_bytes| wide_base.checked_add(wide_bytes))
+        .filter(|&total| i32::try_from(total).is_ok())
+        .ok_or_else(&too_large)?;
+    let offset = |base, size, slot| FrameOffset::new(-((base + size * (slot + 1usize)) as i32));
+    let homes = scalar
+        .into_iter()
+        .map(|(reg, slot)| (reg, offset(0, SPILL_WIDTH.bytes(), slot)))
+        .chain(
+            wide.into_iter()
+                .map(|(reg, slot)| (reg, offset(wide_base, 16, slot))),
+        )
+        .collect();
+    Ok((homes, bytes, wide_count > 0))
+}
+
 impl FrameLayout {
     pub fn compute<'a, C: CallConv>(
         func: &ir::Function,
@@ -92,22 +156,17 @@ impl FrameLayout {
         callee: &TransportPlan<C::Reg>,
         calls: impl IntoIterator<Item = &'a TransportPlan<C::Reg>>,
         agg_calls: &[(RegId, usize)],
+        share_spills: bool,
     ) -> Result<Self>
     where
         C::Reg: 'a,
     {
         let too_large = || diag(&func.span, "stack frame too large (over 2 GiB)");
-        let mut spills_usize = 0usize;
-        for dst in func
-            .blocks
-            .iter()
-            .flat_map(|b| b.insts.iter())
-            .filter_map(|i| i.dst())
-        {
-            let needed = (dst.0 as usize).checked_add(1).ok_or_else(too_large)?;
-            spills_usize = spills_usize.max(needed);
-        }
-        let spills = u32::try_from(spills_usize).map_err(|_| too_large())?;
+        let (spills, mut used, has_wide_spills) = value_homes(
+            func,
+            share_spills && !func.calls_returns_twice(decls),
+            too_large,
+        )?;
 
         // Frame and stack-argument accesses use disp32 relative to `rbp`/`rsp`;
         // accumulate with checked `usize` arithmetic so huge objects cannot wrap.
@@ -131,9 +190,6 @@ impl FrameLayout {
                 .any(|a| matches!(a, ArgLoc::AggReg { .. }));
         }
 
-        let mut used = spills_usize
-            .checked_mul(SPILL_WIDTH.bytes())
-            .ok_or_else(too_large)?;
         let slot16 = |used: &mut usize| -> Result<FrameOffset> {
             *used = used
                 .checked_next_multiple_of(16)
@@ -144,16 +200,8 @@ impl FrameLayout {
             ))
         };
         let insts = || func.blocks.iter().flat_map(|b| b.insts.iter());
-        let mut wide_spills = HashMap::new();
-        for inst in insts() {
-            if let Some(dst) = inst.dst()
-                && inst.kind.dst_type() == Some(Type::F80)
-            {
-                wide_spills.insert(dst, slot16(&mut used)?);
-            }
-        }
         let sig = &decls[func.id].sig;
-        let x87 = !wide_spills.is_empty()
+        let x87 = has_wide_spills
             || sig_mentions_f80(sig)
             || insts().any(|i| mentions_f80(&i.kind, decls));
         let x87_scratch = if x87 { Some(slot16(&mut used)?) } else { None };
@@ -233,7 +281,6 @@ impl FrameLayout {
         let realign = (max_align > frame_align).then_some(-(max_align as i32));
         Ok(Self {
             spills,
-            wide_spills,
             x87_scratch,
             locals,
             incoming_base,
@@ -264,12 +311,7 @@ impl FrameLayout {
     }
 
     pub fn spill(&self, reg: RegId) -> FrameOffset {
-        debug_assert!(reg.0 < self.spills, "spill register {reg} out of bounds");
-        if let Some(&wide) = self.wide_spills.get(&reg) {
-            return wide;
-        }
-        let slot_bytes = SPILL_WIDTH.bytes() as i32;
-        FrameOffset::new(-slot_bytes * (reg.0 as i32 + 1))
+        self.spills[&reg]
     }
 
     /// The x87 scratch slot, `byte` bytes in; only a function touching `f80`
@@ -329,18 +371,19 @@ impl FrameLayout {
 }
 
 pub fn select_program(program: &ir::Program) -> Result<MProgram> {
-    select_program_with(program, &SysV64)
+    select_program_with(program, &SysV64, true)
 }
 
 pub fn select_program_with<C: CallConv<Reg = Reg>>(
     program: &ir::Program,
     abi: &C,
+    share_spills: bool,
 ) -> Result<MProgram> {
     let data = select_data(&program.decls, &program.globals);
     let funcs = program
         .funcs
         .iter()
-        .map(|f| select_function(f, &program.decls, &program.globals, abi))
+        .map(|f| select_function(f, &program.decls, &program.globals, abi, share_spills))
         .collect::<Result<Vec<_>>>()?;
     // Undefined weak names: weak declarations with no definition here
     // (a defined weak symbol is in `funcs`/`data` instead).
@@ -418,6 +461,7 @@ fn select_function<C: CallConv<Reg = Reg>>(
     decls: &IdTable<FuncId, FuncDecl>,
     globals: &IdTable<GlobalId, GlobalDecl>,
     abi: &C,
+    share_spills: bool,
 ) -> Result<MFunc> {
     let decl = decls.get(func.id).ok_or_else(|| {
         diag(
@@ -470,7 +514,15 @@ fn select_function<C: CallConv<Reg = Reg>>(
             agg_calls.push((*dst, param.ty().size()));
         }
     }
-    let frame = FrameLayout::compute(func, decls, abi, &plan, call_plans.values(), &agg_calls)?;
+    let frame = FrameLayout::compute(
+        func,
+        decls,
+        abi,
+        &plan,
+        call_plans.values(),
+        &agg_calls,
+        share_spills,
+    )?;
     let next_label = Cell::new(func.blocks.len() as u32);
     let sel = FuncSel { func, decls, globals, frame, plan, call_plans, next_label };
     let insts = sel.select()?;
@@ -1773,6 +1825,67 @@ mod tests {
     }
 
     #[test]
+    fn short_lived_values_share_a_small_frame_except_at_returns_twice() {
+        let mut decls = IdTable::new();
+        let checkpoint_sig = Signature { params: vec![], ret: None, variadic: false };
+        let checkpoint = decls.push(FuncDecl {
+            name: "checkpoint".into(),
+            sig: checkpoint_sig.clone(),
+            linkage: Linkage::External,
+            weak: false,
+            returns_twice: false,
+        });
+        let id = decls.push(FuncDecl {
+            name: "chain".into(),
+            sig: Signature { params: vec![], ret: Some(AbiParam::i64()), variadic: false },
+            linkage: Linkage::External,
+            weak: false,
+            returns_twice: false,
+        });
+        let count = 4096;
+        let mut value = Value::Const(0);
+        let mut insts: Vec<_> = (0..count)
+            .map(|i| {
+                let dst = RegId(i);
+                let lhs = std::mem::replace(&mut value, Value::Reg(dst));
+                Inst {
+                    kind: InstKind::IBin {
+                        dst,
+                        op: IBinOp::Add,
+                        lhs,
+                        rhs: Value::Const(1),
+                        ty: Type::I64,
+                        flags: UbFlags::default(),
+                    },
+                    span: span(),
+                }
+            })
+            .collect();
+        insts.push(Inst {
+            kind: InstKind::Call {
+                dst: None,
+                callee: Callee::Direct(checkpoint, checkpoint_sig),
+                args: vec![],
+                varargs: vec![],
+            },
+            span: span(),
+        });
+        let block = Block { id: BlockId(0), insts, term: Terminator::Ret(Some(value)) };
+        let func = Function { id, slots: vec![], blocks: vec![block], span: span() };
+        let mut prog = Program { decls, globals: IdTable::new(), funcs: vec![func] };
+        let frame_size = |share, prog: &Program| {
+            select_program_with(prog, &SysV64, share).unwrap().funcs[0]
+                .frame_size()
+                .unwrap()
+                .bytes()
+        };
+        assert_eq!(frame_size(true, &prog), 16);
+        assert_eq!(frame_size(false, &prog), count as i32 * 8);
+        prog.decls[checkpoint].returns_twice = true;
+        assert_eq!(frame_size(true, &prog), frame_size(false, &prog));
+    }
+
+    #[test]
     fn selects_seven_param_callee_and_nine_arg_caller() {
         let mut decls = IdTable::new();
         let seven_id = decls.push(FuncDecl {
@@ -2205,7 +2318,8 @@ mod tests {
             returns_twice: false,
         });
 
-        // Spill register u32::MAX must diagnose frame overflow, never panic on `d + 1`.
+        // A sparse ID is harmless when packing, but the dedicated frame
+        // still diagnoses overflow rather than panicking on `d + 1`.
         let huge_reg = Function {
             id: f_id,
             slots: vec![],
@@ -2226,14 +2340,18 @@ mod tests {
             }],
             span: span(),
         };
-        assert!(
-            select_program(&Program {
-                decls: decls.clone(),
-                globals: IdTable::new(),
-                funcs: vec![huge_reg],
-            })
-            .is_err()
+        let sparse = Program {
+            decls: decls.clone(),
+            globals: IdTable::new(),
+            funcs: vec![huge_reg],
+        };
+        assert_eq!(
+            select_program(&sparse).unwrap().funcs[0]
+                .frame_size()
+                .map(FrameSize::bytes),
+            Some(16)
         );
+        assert!(select_program_with(&sparse, &SysV64, false).is_err());
 
         // Aggregate size overflowing usize must diagnose, never panic in `used + size`.
         let huge_agg = Function {

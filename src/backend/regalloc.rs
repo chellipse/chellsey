@@ -1,6 +1,7 @@
 //! CFG liveness and closed, whole-value intervals for the backend.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use crate::ir::{Function, RegId, Value};
 
@@ -155,6 +156,33 @@ pub fn live_intervals(func: &Function) -> Vec<LiveInterval> {
     intervals
 }
 
+/// Assign slot indices in one size/alignment class. Intervals arrive in
+/// start order. Strict expiration protects inputs and outputs of the same
+/// instruction, including multi-step call and x87 expansions.
+pub(super) fn pack_slots(intervals: Vec<LiveInterval>) -> (Vec<(RegId, usize)>, usize) {
+    let mut active: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
+    let mut free = Vec::new();
+    let mut count = 0;
+    let mut homes = Vec::with_capacity(intervals.len());
+    for range in intervals {
+        while let Some(&Reverse((last, slot))) = active.peek() {
+            if last >= range.first {
+                break;
+            }
+            active.pop();
+            free.push(slot);
+        }
+        let slot = free.pop().unwrap_or_else(|| {
+            let slot = count;
+            count += 1;
+            slot
+        });
+        homes.push((range.reg, slot));
+        active.push(Reverse((range.last, slot)));
+    }
+    (homes, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +304,12 @@ mod tests {
                 range(0, 1, 2)
             ]
         );
+    }
+
+    #[test]
+    fn slots_reuse_only_after_a_closed_interval_ends() {
+        let (homes, count) = pack_slots(vec![range(0, 1, 3), range(1, 3, 4), range(2, 4, 5)]);
+        assert_eq!(homes, [(RegId(0), 0), (RegId(1), 1), (RegId(2), 0)]);
+        assert_eq!(count, 2);
     }
 }
