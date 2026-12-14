@@ -757,6 +757,23 @@ pub enum FpMode {
     Strict,
 }
 
+/// How an instruction interacts with the world beyond its result — the one
+/// classification passes consult, shared by HIR and the BB IR
+/// (hir_design.org §8). `Pure` operations may be deleted when unused, moved
+/// or duplicated. `MayTrap` ones compute a pure result but can fault
+/// (integer division and remainder), so they are never deleted or hoisted
+/// past a condition. `Read`/`Write` touch memory; `Opaque` ones (calls,
+/// `va_arg`, traps) may do anything and never move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum Effect {
+    Pure,
+    MayTrap,
+    Read,
+    Write,
+    Opaque,
+}
+
 /// Undefined-behaviour assumptions carried by an integer op (ME-5 design
 /// update, HIR-UB-1). Reserved from day one so `-fwrapv` etc. can suppress a
 /// flag *at generation time*; unused (all `false`) in v1.

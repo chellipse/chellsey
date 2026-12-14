@@ -5,9 +5,9 @@ use crate::diagnostic::Span;
 // cross-stage (`src/types.rs`); re-exported so this module stays the one-stop
 // import for IR consumers.
 pub use crate::types::{
-    AbiParam, CastKind, DataReloc, F80, FBinOp, FPred, FpMode, FuncDecl, FuncId, GlobalDecl,
-    GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable, Linkage, NarrowInt, Signature, Signedness,
-    Type, UbFlags,
+    AbiParam, CastKind, DataReloc, Effect, F80, FBinOp, FPred, FpMode, FuncDecl, FuncId,
+    GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable, Linkage, NarrowInt, Signature,
+    Signedness, Type, UbFlags,
 };
 
 /// An SSA register identity (`%{n}`) within one function.
@@ -76,6 +76,164 @@ impl Inst {
             | InstKind::Copy { .. }
             | InstKind::Trap
             | InstKind::VaStart { .. } => None,
+        }
+    }
+}
+
+// The walkers below are exhaustive over `InstKind`, so a new instruction
+// must state its operands, slot, result type and effect here, once, for the
+// verifier, the backend and every later pass.
+impl InstKind {
+    /// The operands this instruction reads, in operand order (an indirect
+    /// callee before its arguments).
+    pub fn uses(&self) -> impl Iterator<Item = &Value> {
+        let (fixed, rest): ([Option<&Value>; 2], &[Value]) = match self {
+            InstKind::IBin { lhs, rhs, .. }
+            | InstKind::ICmp { lhs, rhs, .. }
+            | InstKind::FBin { lhs, rhs, .. }
+            | InstKind::FCmp { lhs, rhs, .. } => ([Some(lhs), Some(rhs)], &[]),
+            InstKind::Convert { val, .. }
+            | InstKind::FNeg { val, .. }
+            | InstKind::Store { val, .. }
+            | InstKind::LoadPtr { addr: val, .. }
+            | InstKind::VaStart { ap: val }
+            | InstKind::VaArg { ap: val, .. } => ([Some(val), None], &[]),
+            InstKind::StorePtr { addr, val, .. } => ([Some(addr), Some(val)], &[]),
+            InstKind::Copy { dst, src, .. } => ([Some(dst), Some(src)], &[]),
+            InstKind::Load { .. }
+            | InstKind::SlotAddr { .. }
+            | InstKind::FuncAddr { .. }
+            | InstKind::GlobalAddr { .. }
+            | InstKind::Trap => ([None, None], &[]),
+            InstKind::Call { callee: Callee::Direct(..), args, .. } => ([None, None], args),
+            InstKind::Call { callee: Callee::Indirect { ptr, .. }, args, .. } => {
+                ([Some(ptr), None], args)
+            }
+        };
+        fixed.into_iter().flatten().chain(rest)
+    }
+
+    /// `uses`, for rewriting operands in place.
+    #[allow(dead_code)]
+    pub fn uses_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+        let (fixed, rest): ([Option<&mut Value>; 2], &mut [Value]) = match self {
+            InstKind::IBin { lhs, rhs, .. }
+            | InstKind::ICmp { lhs, rhs, .. }
+            | InstKind::FBin { lhs, rhs, .. }
+            | InstKind::FCmp { lhs, rhs, .. } => ([Some(lhs), Some(rhs)], &mut []),
+            InstKind::Convert { val, .. }
+            | InstKind::FNeg { val, .. }
+            | InstKind::Store { val, .. }
+            | InstKind::LoadPtr { addr: val, .. }
+            | InstKind::VaStart { ap: val }
+            | InstKind::VaArg { ap: val, .. } => ([Some(val), None], &mut []),
+            InstKind::StorePtr { addr, val, .. } => ([Some(addr), Some(val)], &mut []),
+            InstKind::Copy { dst, src, .. } => ([Some(dst), Some(src)], &mut []),
+            InstKind::Load { .. }
+            | InstKind::SlotAddr { .. }
+            | InstKind::FuncAddr { .. }
+            | InstKind::GlobalAddr { .. }
+            | InstKind::Trap => ([None, None], &mut []),
+            InstKind::Call { callee: Callee::Direct(..), args, .. } => ([None, None], args),
+            InstKind::Call { callee: Callee::Indirect { ptr, .. }, args, .. } => {
+                ([Some(ptr), None], args)
+            }
+        };
+        fixed.into_iter().flatten().chain(rest)
+    }
+
+    /// The stack slot this instruction names directly, if any: a scalar
+    /// access, or `SlotAddr` (the only way a slot's address escapes).
+    pub fn slot(&self) -> Option<SlotId> {
+        match self {
+            InstKind::Load { slot, .. }
+            | InstKind::Store { slot, .. }
+            | InstKind::SlotAddr { slot, .. } => Some(*slot),
+            InstKind::IBin { .. }
+            | InstKind::ICmp { .. }
+            | InstKind::FBin { .. }
+            | InstKind::FCmp { .. }
+            | InstKind::FNeg { .. }
+            | InstKind::Convert { .. }
+            | InstKind::FuncAddr { .. }
+            | InstKind::GlobalAddr { .. }
+            | InstKind::LoadPtr { .. }
+            | InstKind::StorePtr { .. }
+            | InstKind::Copy { .. }
+            | InstKind::VaStart { .. }
+            | InstKind::VaArg { .. }
+            | InstKind::Trap
+            | InstKind::Call { .. } => None,
+        }
+    }
+
+    /// The machine type of the register this instruction defines, present
+    /// exactly when `Inst::dst` is: the operation's result type. A 0/1
+    /// comparison is an `i32` (C's `int`); a conversion yields its target,
+    /// whose integer side is the canonical 64-bit form (`i64`); an address,
+    /// and an aggregate call result or `va_arg` (which travel as their
+    /// storage's address), are `ptr`.
+    pub fn dst_type(&self) -> Option<Type> {
+        let agg_as_ptr = |ty: Type| if ty.is_agg() { Type::Ptr } else { ty };
+        match self {
+            InstKind::IBin { ty, .. }
+            | InstKind::FBin { ty, .. }
+            | InstKind::FNeg { ty, .. }
+            | InstKind::Load { ty, .. }
+            | InstKind::LoadPtr { ty, .. } => Some(*ty),
+            InstKind::ICmp { .. } | InstKind::FCmp { .. } => Some(Type::I32),
+            InstKind::Convert { kind, .. } => Some(match kind {
+                CastKind::Sext8 | CastKind::Zext8 => Type::I8,
+                CastKind::Sext16 | CastKind::Zext16 => Type::I16,
+                CastKind::Sext32 | CastKind::Zext32 => Type::I32,
+                CastKind::FToSI(_) | CastKind::FToUI(_) => Type::I64,
+                CastKind::SIToF(to)
+                | CastKind::UIToF(to)
+                | CastKind::FExt(_, to)
+                | CastKind::FTrunc(_, to) => *to,
+            }),
+            InstKind::SlotAddr { .. } | InstKind::FuncAddr { .. } | InstKind::GlobalAddr { .. } => {
+                Some(Type::Ptr)
+            }
+            InstKind::Call { dst: None, .. } => None,
+            InstKind::Call { dst: Some(_), callee, .. } => {
+                let (Callee::Direct(_, sig) | Callee::Indirect { sig, .. }) = callee;
+                sig.ret.map(|ret| agg_as_ptr(ret.ty()))
+            }
+            InstKind::VaArg { param, .. } => Some(agg_as_ptr(param.ty())),
+            InstKind::Store { .. }
+            | InstKind::StorePtr { .. }
+            | InstKind::Copy { .. }
+            | InstKind::VaStart { .. }
+            | InstKind::Trap => None,
+        }
+    }
+
+    /// The instruction's effect class (`Effect`): integer division and
+    /// remainder may trap, so they are not `Pure`.
+    #[allow(dead_code)]
+    pub fn effect(&self) -> Effect {
+        match self {
+            InstKind::IBin {
+                op: IBinOp::SDiv | IBinOp::UDiv | IBinOp::SRem | IBinOp::URem,
+                ..
+            } => Effect::MayTrap,
+            InstKind::IBin { .. }
+            | InstKind::ICmp { .. }
+            | InstKind::FBin { .. }
+            | InstKind::FCmp { .. }
+            | InstKind::FNeg { .. }
+            | InstKind::Convert { .. }
+            | InstKind::SlotAddr { .. }
+            | InstKind::FuncAddr { .. }
+            | InstKind::GlobalAddr { .. } => Effect::Pure,
+            InstKind::Load { .. } | InstKind::LoadPtr { .. } => Effect::Read,
+            // `copy` reads `src` as well, but the write is what orders it
+            InstKind::Store { .. }
+            | InstKind::StorePtr { .. }
+            | InstKind::Copy { .. }
+            | InstKind::VaStart { .. } => Effect::Write,
+            InstKind::Call { .. } | InstKind::VaArg { .. } | InstKind::Trap => Effect::Opaque,
         }
     }
 }
@@ -231,13 +389,88 @@ impl Callee {
     }
 }
 
-/// A basic block's exit. Defined as an enum so `Br`/`CondBr`/`Switch` slot in
-/// later (ME-7) without reshaping.
+/// One CFG edge: the successor block and the values it passes. No block
+/// takes parameters yet, so `args` is always empty (the verifier rejects
+/// anything else).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockCall {
+    pub block: BlockId,
+    pub args: Vec<Value>,
+}
+
+impl BlockCall {
+    pub fn new(block: BlockId) -> Self {
+        Self { block, args: Vec::new() }
+    }
+}
+
+/// A basic block's exit. Its successors are reached only through `edges`,
+/// so a new terminator (`Switch`) teaches every CFG walk at once.
 #[derive(Debug)]
 pub enum Terminator {
     Ret(Option<Value>),
-    Br(BlockId),
-    CondBr { cond: Value, then_bb: BlockId, else_bb: BlockId },
+    Br(BlockCall),
+    CondBr { cond: Value, then_bb: BlockCall, else_bb: BlockCall },
+}
+
+impl Terminator {
+    pub fn br(block: BlockId) -> Self {
+        Terminator::Br(BlockCall::new(block))
+    }
+
+    pub fn cond_br(cond: Value, then_bb: BlockId, else_bb: BlockId) -> Self {
+        Terminator::CondBr {
+            cond,
+            then_bb: BlockCall::new(then_bb),
+            else_bb: BlockCall::new(else_bb),
+        }
+    }
+
+    /// The edges leaving the block, in successor order: the one enumeration
+    /// of a block's successors.
+    pub fn edges(&self) -> impl Iterator<Item = &BlockCall> {
+        let edges: [Option<&BlockCall>; 2] = match self {
+            Terminator::Ret(_) => [None, None],
+            Terminator::Br(edge) => [Some(edge), None],
+            Terminator::CondBr { then_bb, else_bb, .. } => [Some(then_bb), Some(else_bb)],
+        };
+        edges.into_iter().flatten()
+    }
+
+    #[allow(dead_code)]
+    pub fn edges_mut(&mut self) -> impl Iterator<Item = &mut BlockCall> {
+        self.parts_mut().1.into_iter().flatten()
+    }
+
+    /// The values the terminator reads: the returned value or the branch
+    /// condition, then every edge's arguments.
+    pub fn uses(&self) -> impl Iterator<Item = &Value> {
+        let own = match self {
+            Terminator::Ret(v) => v.as_ref(),
+            Terminator::Br(_) => None,
+            Terminator::CondBr { cond, .. } => Some(cond),
+        };
+        own.into_iter()
+            .chain(self.edges().flat_map(|edge| &edge.args))
+    }
+
+    #[allow(dead_code)]
+    pub fn uses_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+        let (own, edges) = self.parts_mut();
+        own.into_iter()
+            .chain(edges.into_iter().flatten().flat_map(|edge| &mut edge.args))
+    }
+
+    // the terminator's own operand and its edges, borrowed apart
+    fn parts_mut(&mut self) -> (Option<&mut Value>, [Option<&mut BlockCall>; 2]) {
+        match self {
+            Terminator::Ret(v) => (v.as_mut(), [None, None]),
+            Terminator::Br(edge) => (None, [Some(edge), None]),
+            Terminator::CondBr { cond, then_bb, else_bb } => {
+                (Some(cond), [Some(then_bb), Some(else_bb)])
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -485,6 +718,24 @@ fn fmt_inst(
     }
 }
 
+// `bb3`, or `bb3(%1, 0)` with arguments
+impl fmt::Display for BlockCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.block)?;
+        if self.args.is_empty() {
+            return Ok(());
+        }
+        f.write_str("(")?;
+        for (i, arg) in self.args.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{arg}")?;
+        }
+        f.write_str(")")
+    }
+}
+
 impl fmt::Display for Terminator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -495,5 +746,142 @@ impl fmt::Display for Terminator {
                 write!(f, "condbr {cond}, {then_bb}, {else_bb}")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reg(n: u32) -> Value {
+        Value::Reg(RegId(n))
+    }
+
+    fn targets(term: &Terminator) -> Vec<BlockId> {
+        term.edges().map(|e| e.block).collect()
+    }
+
+    #[test]
+    fn terminator_edges_and_uses() {
+        let ret = Terminator::Ret(Some(reg(4)));
+        assert_eq!(targets(&ret), vec![]);
+        assert_eq!(ret.uses().collect::<Vec<_>>(), vec![&reg(4)]);
+        assert_eq!(Terminator::Ret(None).uses().count(), 0);
+
+        let br = Terminator::br(BlockId(3));
+        assert_eq!(targets(&br), vec![BlockId(3)]);
+        assert_eq!(br.uses().count(), 0);
+        assert_eq!(br.to_string(), "br bb3");
+
+        let cond = Terminator::cond_br(reg(1), BlockId(2), BlockId(5));
+        assert_eq!(targets(&cond), vec![BlockId(2), BlockId(5)]);
+        assert_eq!(cond.uses().collect::<Vec<_>>(), vec![&reg(1)]);
+        assert_eq!(cond.to_string(), "condbr %1, bb2, bb5");
+
+        // edge arguments are uses too, after the terminator's own operand
+        let mut cond = Terminator::CondBr {
+            cond: reg(1),
+            then_bb: BlockCall { block: BlockId(2), args: vec![reg(7)] },
+            else_bb: BlockCall { block: BlockId(5), args: vec![Value::Const(0), reg(8)] },
+        };
+        let uses: Vec<_> = cond.uses().copied().collect();
+        assert_eq!(uses, vec![reg(1), reg(7), Value::Const(0), reg(8)]);
+        assert_eq!(cond.to_string(), "condbr %1, bb2(%7), bb5(0, %8)");
+        for v in cond.uses_mut() {
+            *v = Value::Const(9);
+        }
+        for edge in cond.edges_mut() {
+            edge.block = BlockId(6);
+        }
+        assert_eq!(cond.to_string(), "condbr 9, bb6(9), bb6(9, 9)");
+    }
+
+    #[test]
+    fn instruction_uses_in_operand_order() {
+        let store = InstKind::StorePtr { addr: reg(1), val: reg(2), ty: Type::I32 };
+        assert_eq!(store.uses().collect::<Vec<_>>(), vec![&reg(1), &reg(2)]);
+        assert_eq!(store.dst_type(), None);
+        assert_eq!(store.effect(), Effect::Write);
+
+        let load = InstKind::Load { dst: RegId(0), slot: SlotId(3), ty: Type::I16, signed: true };
+        assert_eq!(load.uses().count(), 0);
+        assert_eq!(load.slot(), Some(SlotId(3)));
+        assert_eq!(load.effect(), Effect::Read);
+
+        let sig = Signature { params: vec![AbiParam::i64()], ret: None, variadic: false };
+        let mut call = InstKind::Call {
+            dst: None,
+            callee: Callee::Indirect { ptr: reg(5), sig },
+            args: vec![reg(6)],
+            varargs: vec![],
+        };
+        assert_eq!(call.uses().collect::<Vec<_>>(), vec![&reg(5), &reg(6)]);
+        assert_eq!(call.slot(), None);
+        assert_eq!(call.dst_type(), None);
+        assert_eq!(call.effect(), Effect::Opaque);
+        for v in call.uses_mut() {
+            *v = Value::Const(0);
+        }
+        assert!(call.uses().all(|v| *v == Value::Const(0)));
+    }
+
+    #[test]
+    fn result_types_and_effects() {
+        let ibin = |op| InstKind::IBin {
+            dst: RegId(0),
+            op,
+            lhs: reg(1),
+            rhs: reg(2),
+            ty: Type::I32,
+            flags: UbFlags::default(),
+        };
+        assert_eq!(ibin(IBinOp::Add).dst_type(), Some(Type::I32));
+        assert_eq!(ibin(IBinOp::Add).effect(), Effect::Pure);
+        for op in [IBinOp::SDiv, IBinOp::UDiv, IBinOp::SRem, IBinOp::URem] {
+            assert_eq!(ibin(op).effect(), Effect::MayTrap);
+        }
+
+        let icmp = InstKind::ICmp {
+            dst: RegId(0),
+            pred: IPred::Eq,
+            lhs: reg(1),
+            rhs: reg(2),
+            ty: Type::I64,
+        };
+        assert_eq!(icmp.dst_type(), Some(Type::I32));
+
+        let convert = |kind| InstKind::Convert { dst: RegId(0), kind, val: reg(1) };
+        assert_eq!(convert(CastKind::Zext8).dst_type(), Some(Type::I8));
+        assert_eq!(convert(CastKind::Sext32).dst_type(), Some(Type::I32));
+        assert_eq!(
+            convert(CastKind::FToSI(Type::F64)).dst_type(),
+            Some(Type::I64)
+        );
+        assert_eq!(
+            convert(CastKind::FExt(Type::F64, Type::F80)).dst_type(),
+            Some(Type::F80)
+        );
+
+        let addr = InstKind::SlotAddr { dst: RegId(0), slot: SlotId(1) };
+        assert_eq!(addr.dst_type(), Some(Type::Ptr));
+        assert_eq!(addr.slot(), Some(SlotId(1)));
+
+        // an aggregate result is the address of its storage
+        let agg = AbiParam::agg(24, 8, crate::types::AggBytes::NONE);
+        let sig = Signature { params: vec![], ret: Some(agg), variadic: false };
+        let call = InstKind::Call {
+            dst: Some(RegId(0)),
+            callee: Callee::Indirect { ptr: reg(1), sig },
+            args: vec![],
+            varargs: vec![],
+        };
+        assert_eq!(call.dst_type(), Some(Type::Ptr));
+        let va = InstKind::VaArg {
+            dst: RegId(0),
+            ap: reg(1),
+            param: AbiParam::agg(16, 8, crate::types::AggBytes::NONE),
+        };
+        assert_eq!(va.dst_type(), Some(Type::Ptr));
+        assert_eq!(va.effect(), Effect::Opaque);
     }
 }

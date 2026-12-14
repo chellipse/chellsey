@@ -19,9 +19,9 @@ use crate::diagnostic::Span;
 // cross-stage (`src/types.rs`); re-exported so this module stays the one-stop
 // import for HIR consumers.
 pub use crate::types::{
-    AbiParam, CastKind, DataReloc, F80, FBinOp, FPred, FpMode, FuncDecl, FuncId, GlobalDecl,
-    GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable, LabelId, Linkage, NarrowInt, Signature,
-    Signedness, Type, UbFlags,
+    AbiParam, CastKind, DataReloc, Effect, F80, FBinOp, FPred, FpMode, FuncDecl, FuncId,
+    GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable, LabelId, Linkage, NarrowInt,
+    Signature, Signedness, Type, UbFlags,
 };
 
 /// A single-assignment temporary, `%n`.
@@ -46,19 +46,6 @@ pub enum Value {
     FConst(f64),
     // an `f80` immediate, for values no `f64` holds
     F80Const(F80),
-}
-
-/// How an instruction interacts with the world — the *one* place effects are
-/// classified (hir_design.org §8): the graph builder floats `Pure` ops and
-/// chains the rest in program order. No pass may re-derive this by matching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum Effect {
-    Pure,
-    Read,
-    Write,
-    // reads + writes + may not move: calls (and later asm)
-    Opaque,
 }
 
 /// One instruction, carrying its source location (HIR-SRC-1) so the
@@ -100,6 +87,10 @@ impl InstKind {
     #[allow(dead_code)]
     pub fn effect(&self) -> Effect {
         match self {
+            InstKind::IBin {
+                op: IBinOp::SDiv | IBinOp::UDiv | IBinOp::SRem | IBinOp::URem,
+                ..
+            } => Effect::MayTrap,
             InstKind::IBin { .. }
             | InstKind::ICmp { .. }
             | InstKind::FBin { .. }

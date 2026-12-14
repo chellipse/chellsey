@@ -153,12 +153,12 @@ impl Elab {
                 // exit test is an `If { els: [Break] }` inside the body.
                 let header = self.new_block();
                 if !self.terminated {
-                    self.set_term(Terminator::Br(header));
+                    self.set_term(Terminator::br(header));
                 }
                 self.switch_to(header);
                 self.items(body);
                 if !self.terminated {
-                    self.set_term(Terminator::Br(header)); // the back edge
+                    self.set_term(Terminator::br(header)); // the back edge
                 }
                 self.end_region(region.id);
             }
@@ -166,18 +166,18 @@ impl Elab {
                 let then_bb = self.new_block();
                 let else_bb = self.new_block();
                 let cont_bb = self.new_block();
-                self.set_term(Terminator::CondBr { cond: value(cond), then_bb, else_bb });
+                self.set_term(Terminator::cond_br(value(cond), then_bb, else_bb));
 
                 self.switch_to(then_bb);
                 self.items(then);
                 if !self.terminated {
-                    self.set_term(Terminator::Br(cont_bb));
+                    self.set_term(Terminator::br(cont_bb));
                 }
 
                 self.switch_to(else_bb);
                 self.items(els);
                 if !self.terminated {
-                    self.set_term(Terminator::Br(cont_bb));
+                    self.set_term(Terminator::br(cont_bb));
                 }
 
                 self.switch_to(cont_bb);
@@ -190,7 +190,7 @@ impl Elab {
                 let dispatch_bb = self.new_block();
                 let exit_bb = self.exit_for(region.id); // `Break`'s target
                 let body_entry = self.new_block();
-                self.set_term(Terminator::Br(dispatch_bb));
+                self.set_term(Terminator::br(dispatch_bb));
 
                 self.switch_to(body_entry);
                 self.switches.push(SwitchFrame {
@@ -202,7 +202,7 @@ impl Elab {
                 });
                 self.items(body);
                 if !self.terminated {
-                    self.set_term(Terminator::Br(exit_bb)); // fall off the end
+                    self.set_term(Terminator::br(exit_bb)); // fall off the end
                 }
                 let frame = self.switches.pop().unwrap();
 
@@ -251,14 +251,10 @@ impl Elab {
                         }
                     }
                     let next = self.new_block();
-                    self.set_term(Terminator::CondBr {
-                        cond: Value::Reg(t),
-                        then_bb: target,
-                        else_bb: next,
-                    });
+                    self.set_term(Terminator::cond_br(Value::Reg(t), target, next));
                     self.switch_to(next);
                 }
-                self.set_term(Terminator::Br(frame.default.unwrap_or(exit_bb)));
+                self.set_term(Terminator::br(frame.default.unwrap_or(exit_bb)));
 
                 self.switch_to(exit_bb);
             }
@@ -271,7 +267,7 @@ impl Elab {
     fn end_region(&mut self, id: hir::RegionId) {
         if let Some(&exit) = self.exits.get(&id) {
             if !self.terminated {
-                self.set_term(Terminator::Br(exit));
+                self.set_term(Terminator::br(exit));
             }
             self.switch_to(exit);
         }
@@ -299,17 +295,17 @@ impl Elab {
                 hir::Item::Region(region) => self.region(region),
                 hir::Item::Break(rid) => {
                     let exit = self.exit_for(*rid);
-                    self.set_term(Terminator::Br(exit));
+                    self.set_term(Terminator::br(exit));
                 }
                 hir::Item::Goto(l) => {
                     let target = self.labels[l];
-                    self.set_term(Terminator::Br(target));
+                    self.set_term(Terminator::br(target));
                 }
                 hir::Item::Label(l) => {
                     let bb = self.labels[l];
                     // the preceding code falls into the label unless it jumped
                     if !self.terminated {
-                        self.set_term(Terminator::Br(bb));
+                        self.set_term(Terminator::br(bb));
                     }
                     self.switch_to(bb);
                 }
@@ -322,7 +318,7 @@ impl Elab {
                     frame.cases.push((*value, None, bb));
                     // fall through from the preceding code into this case
                     if !self.terminated {
-                        self.set_term(Terminator::Br(bb));
+                        self.set_term(Terminator::br(bb));
                     }
                     self.switch_to(bb);
                 }
@@ -334,7 +330,7 @@ impl Elab {
                         .expect("the HIR verifier kept `case` inside a switch");
                     frame.cases.push((*lo, Some(*hi), bb));
                     if !self.terminated {
-                        self.set_term(Terminator::Br(bb));
+                        self.set_term(Terminator::br(bb));
                     }
                     self.switch_to(bb);
                 }
@@ -346,7 +342,7 @@ impl Elab {
                         .expect("the HIR verifier kept `default` inside a switch");
                     frame.default = Some(bb);
                     if !self.terminated {
-                        self.set_term(Terminator::Br(bb));
+                        self.set_term(Terminator::br(bb));
                     }
                     self.switch_to(bb);
                 }

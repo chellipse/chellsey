@@ -147,7 +147,7 @@ impl FrameLayout {
         let mut wide_spills = HashMap::new();
         for inst in insts() {
             if let Some(dst) = inst.dst()
-                && dst_type(&inst.kind, decls) == Some(Type::F80)
+                && inst.kind.dst_type() == Some(Type::F80)
             {
                 wide_spills.insert(dst, slot16(&mut used)?);
             }
@@ -1580,6 +1580,13 @@ impl<'a> FuncSel<'a> {
     }
 
     fn term(&self, term: &Terminator, code: &mut Vec<MInst>) -> Result<()> {
+        // no block takes parameters yet, so an edge carries no moves
+        if term.edges().any(|edge| !edge.args.is_empty()) {
+            return Err(diag(
+                &self.func.span,
+                "internal: edge arguments are not supported",
+            ));
+        }
         match term {
             Terminator::Ret(v) => {
                 match (v, self.plan.ret()) {
@@ -1627,12 +1634,12 @@ impl<'a> FuncSel<'a> {
                 code.push(MInst::Leave);
                 code.push(MInst::Ret);
             }
-            Terminator::Br(bb) => code.push(MInst::Jmp(LabelId::from(*bb))),
+            Terminator::Br(edge) => code.push(MInst::Jmp(LabelId::from(edge.block))),
             Terminator::CondBr { cond, then_bb, else_bb } => {
                 self.load_val(cond, Reg::Rax, code)?;
                 code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
-                code.push(MInst::JmpCc { cc: Cc::Ne, target: LabelId::from(*then_bb) });
-                code.push(MInst::Jmp(LabelId::from(*else_bb)));
+                code.push(MInst::JmpCc { cc: Cc::Ne, target: LabelId::from(then_bb.block) });
+                code.push(MInst::Jmp(LabelId::from(else_bb.block)));
             }
         }
         Ok(())
@@ -1697,20 +1704,6 @@ fn fcmp_flags(pred: FPred) -> (bool, Cc) {
         FPred::OLe => (true, Cc::Ae),
         FPred::OEq => (false, Cc::E),
         FPred::UNe => (false, Cc::Ne),
-    }
-}
-
-// The machine type an instruction defines, where frame layout needs it.
-fn dst_type(kind: &InstKind, decls: &IdTable<FuncId, FuncDecl>) -> Option<Type> {
-    match kind {
-        InstKind::FBin { ty, .. }
-        | InstKind::FNeg { ty, .. }
-        | InstKind::Load { ty, .. }
-        | InstKind::LoadPtr { ty, .. } => Some(*ty),
-        InstKind::Convert { kind, .. } => kind.float_sides().1,
-        InstKind::Call { callee, .. } => callee.sig(decls)?.ret.map(|r| r.ty()),
-        InstKind::VaArg { param, .. } => Some(param.ty()),
-        _ => None,
     }
 }
 

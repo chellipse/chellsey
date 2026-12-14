@@ -305,12 +305,19 @@ fn verify_fn(
         {
             return Err(format!("{} returns a value from a void function", block.id));
         }
-        for bb in term_targets(&block.term) {
+        for edge in block.term.edges() {
+            let bb = edge.block;
             if bb.0 as usize >= n {
                 return Err(format!("{} branches to nonexistent {bb}", block.id));
             }
             if bb.0 == 0 {
                 return Err(format!("{} branches to entry block bb0", block.id));
+            }
+            if !edge.args.is_empty() {
+                return Err(format!(
+                    "{} passes arguments to {bb}, which takes no parameters",
+                    block.id
+                ));
             }
         }
     }
@@ -324,12 +331,12 @@ fn verify_fn(
     // component), and type-compatible on instructions, calls, and terminators.
     for (i, block) in func.blocks.iter().enumerate() {
         for (k, inst) in block.insts.iter().enumerate() {
-            for v in inst_uses(&inst.kind) {
+            for v in inst.kind.uses() {
                 check_availability(v, i, Some(k), &def_site, &reachable, &dom, &unreachable_dom)?;
             }
             verify_inst_operands(decls, &inst.kind, &def_shape)?;
         }
-        for v in term_uses(&block.term) {
+        for v in block.term.uses() {
             check_availability(v, i, None, &def_site, &reachable, &dom, &unreachable_dom)?;
         }
         match (&block.term, decl.sig.ret) {
@@ -357,7 +364,7 @@ fn verify_inst_contract(
     func: &Function,
     kind: &InstKind,
 ) -> Result<Option<(RegId, ValShape)>, String> {
-    if let Some(s) = inst_slot(kind)
+    if let Some(s) = kind.slot()
         && s.0 as usize >= func.slots.len()
     {
         return Err(format!("access to nonexistent stack slot {s}"));
@@ -679,13 +686,16 @@ fn check_value_param(
 /// including irreducible loops (MIR-STR-3).
 fn compute_dominators(blocks: &[Block]) -> (Vec<bool>, DomTree, DomTree) {
     let n = blocks.len();
+    let succs: Vec<Vec<usize>> = blocks
+        .iter()
+        .map(|b| b.term.edges().map(|e| e.block.0 as usize).collect())
+        .collect();
     let mut reachable = vec![false; n];
     let mut worklist = VecDeque::new();
     reachable[0] = true;
     worklist.push_back(0usize);
     while let Some(b) = worklist.pop_front() {
-        for target in term_targets(&blocks[b].term) {
-            let t = target.0 as usize;
+        for &t in &succs[b] {
             if !reachable[t] {
                 reachable[t] = true;
                 worklist.push_back(t);
@@ -696,9 +706,8 @@ fn compute_dominators(blocks: &[Block]) -> (Vec<bool>, DomTree, DomTree) {
     // Only reachable predecessors lie on paths from entry.
     let mut preds = vec![Vec::new(); n];
     let mut unreach_preds = vec![Vec::new(); n];
-    for (b, block) in blocks.iter().enumerate() {
-        for target in term_targets(&block.term) {
-            let t = target.0 as usize;
+    for (b, targets) in succs.iter().enumerate() {
+        for &t in targets {
             if reachable[b] {
                 preds[t].push(b);
             } else if !reachable[t] {
@@ -707,14 +716,9 @@ fn compute_dominators(blocks: &[Block]) -> (Vec<bool>, DomTree, DomTree) {
         }
     }
 
-    let reach_succs: Vec<Vec<usize>> = (0..n)
-        .map(|b| {
-            term_targets(&blocks[b].term)
-                .into_iter()
-                .map(|t| t.0 as usize)
-                .filter(|&t| reachable[t])
-                .collect()
-        })
+    let reach_succs: Vec<Vec<usize>> = succs
+        .iter()
+        .map(|targets| targets.iter().copied().filter(|&t| reachable[t]).collect())
         .collect();
     let reach_idom = immediate_dominators(0, &reach_succs, &preds, &reachable);
     let reach_tree = dom_tree(&reach_idom, 0, &reachable);
@@ -734,8 +738,7 @@ fn compute_dominators(blocks: &[Block]) -> (Vec<bool>, DomTree, DomTree) {
     }
     let drain = |q: &mut VecDeque<usize>, covered: &mut [bool]| {
         while let Some(u) = q.pop_front() {
-            for target in term_targets(&blocks[u].term) {
-                let t = target.0 as usize;
+            for &t in &succs[u] {
                 if !reachable[t] && !covered[t] {
                     covered[t] = true;
                     q.push_back(t);
@@ -763,9 +766,9 @@ fn compute_dominators(blocks: &[Block]) -> (Vec<bool>, DomTree, DomTree) {
     for b in 0..n {
         if !reachable[b] {
             unreach_include[b] = true;
-            unreach_succs[b] = term_targets(&blocks[b].term)
-                .into_iter()
-                .map(|t| t.0 as usize)
+            unreach_succs[b] = succs[b]
+                .iter()
+                .copied()
                 .filter(|&t| !reachable[t])
                 .collect();
         }
@@ -833,73 +836,6 @@ fn check_availability(
         ));
     }
     Ok(())
-}
-
-// Exhaustive over `InstKind` so any new instruction teaches the verifier its uses.
-fn inst_uses(kind: &InstKind) -> Vec<&Value> {
-    match kind {
-        InstKind::IBin { lhs, rhs, .. }
-        | InstKind::ICmp { lhs, rhs, .. }
-        | InstKind::FBin { lhs, rhs, .. }
-        | InstKind::FCmp { lhs, rhs, .. } => vec![lhs, rhs],
-        InstKind::Convert { val, .. }
-        | InstKind::FNeg { val, .. }
-        | InstKind::Store { val, .. }
-        | InstKind::LoadPtr { addr: val, .. }
-        | InstKind::VaStart { ap: val }
-        | InstKind::VaArg { ap: val, .. } => vec![val],
-        InstKind::StorePtr { addr, val, .. } => vec![addr, val],
-        InstKind::Copy { dst, src, .. } => vec![dst, src],
-        InstKind::Load { .. }
-        | InstKind::SlotAddr { .. }
-        | InstKind::FuncAddr { .. }
-        | InstKind::Trap
-        | InstKind::GlobalAddr { .. } => vec![],
-        InstKind::Call { callee, args, .. } => match callee {
-            Callee::Direct(..) => args.iter().collect(),
-            Callee::Indirect { ptr, .. } => std::iter::once(ptr).chain(args).collect(),
-        },
-    }
-}
-
-// Exhaustive over `InstKind` so any new slot-touching instruction is checked.
-fn inst_slot(kind: &InstKind) -> Option<SlotId> {
-    match kind {
-        InstKind::Load { slot, .. }
-        | InstKind::Store { slot, .. }
-        | InstKind::SlotAddr { slot, .. } => Some(*slot),
-        InstKind::IBin { .. }
-        | InstKind::ICmp { .. }
-        | InstKind::FBin { .. }
-        | InstKind::FCmp { .. }
-        | InstKind::FNeg { .. }
-        | InstKind::Convert { .. }
-        | InstKind::FuncAddr { .. }
-        | InstKind::GlobalAddr { .. }
-        | InstKind::LoadPtr { .. }
-        | InstKind::StorePtr { .. }
-        | InstKind::Copy { .. }
-        | InstKind::VaStart { .. }
-        | InstKind::VaArg { .. }
-        | InstKind::Trap
-        | InstKind::Call { .. } => None,
-    }
-}
-
-fn term_uses(term: &Terminator) -> Vec<&Value> {
-    match term {
-        Terminator::Ret(v) => v.iter().collect(),
-        Terminator::Br(_) => vec![],
-        Terminator::CondBr { cond, .. } => vec![cond],
-    }
-}
-
-fn term_targets(term: &Terminator) -> Vec<BlockId> {
-    match term {
-        Terminator::Ret(_) => vec![],
-        Terminator::Br(bb) => vec![*bb],
-        Terminator::CondBr { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],
-    }
 }
 
 #[cfg(test)]
@@ -992,7 +928,7 @@ mod tests {
         let block = Block {
             id: BlockId(0),
             insts: vec![],
-            term: Terminator::Br(BlockId(7)),
+            term: Terminator::br(BlockId(7)),
         };
         assert!(verify(&func(vec![], vec![block])).is_err());
     }
@@ -1080,17 +1016,21 @@ mod tests {
             Block {
                 id: BlockId(0),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
-                term: Terminator::CondBr { cond: reg(0), then_bb: BlockId(1), else_bb: BlockId(2) },
+                term: Terminator::CondBr {
+                    cond: reg(0),
+                    then_bb: BlockCall::new(BlockId(1)),
+                    else_bb: BlockCall::new(BlockId(2)),
+                },
             },
             Block {
                 id: BlockId(1),
                 insts: vec![ibin(1, reg(0), Value::Const(3))],
-                term: Terminator::Br(BlockId(3)),
+                term: Terminator::br(BlockId(3)),
             },
             Block {
                 id: BlockId(2),
                 insts: vec![ibin(2, reg(0), Value::Const(4))],
-                term: Terminator::Br(BlockId(3)),
+                term: Terminator::br(BlockId(3)),
             },
             Block {
                 id: BlockId(3),
@@ -1109,8 +1049,8 @@ mod tests {
                 insts: vec![],
                 term: Terminator::CondBr {
                     cond: Value::Const(1),
-                    then_bb: BlockId(1),
-                    else_bb: BlockId(2),
+                    then_bb: BlockCall::new(BlockId(1)),
+                    else_bb: BlockCall::new(BlockId(2)),
                 },
             },
             Block {
@@ -1135,19 +1075,19 @@ mod tests {
                 insts: vec![],
                 term: Terminator::CondBr {
                     cond: Value::Const(1),
-                    then_bb: BlockId(1),
-                    else_bb: BlockId(2),
+                    then_bb: BlockCall::new(BlockId(1)),
+                    else_bb: BlockCall::new(BlockId(2)),
                 },
             },
             Block {
                 id: BlockId(1),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
-                term: Terminator::Br(BlockId(3)),
+                term: Terminator::br(BlockId(3)),
             },
             Block {
                 id: BlockId(2),
                 insts: vec![],
-                term: Terminator::Br(BlockId(3)),
+                term: Terminator::br(BlockId(3)),
             },
             Block {
                 id: BlockId(3),
@@ -1164,17 +1104,21 @@ mod tests {
             Block {
                 id: BlockId(0),
                 insts: vec![],
-                term: Terminator::Br(BlockId(1)),
+                term: Terminator::br(BlockId(1)),
             },
             Block {
                 id: BlockId(1),
                 insts: vec![],
-                term: Terminator::CondBr { cond: reg(0), then_bb: BlockId(2), else_bb: BlockId(3) },
+                term: Terminator::CondBr {
+                    cond: reg(0),
+                    then_bb: BlockCall::new(BlockId(2)),
+                    else_bb: BlockCall::new(BlockId(3)),
+                },
             },
             Block {
                 id: BlockId(2),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
-                term: Terminator::Br(BlockId(1)),
+                term: Terminator::br(BlockId(1)),
             },
             Block {
                 id: BlockId(3),
@@ -1192,17 +1136,29 @@ mod tests {
             Block {
                 id: BlockId(0),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
-                term: Terminator::CondBr { cond: reg(0), then_bb: BlockId(1), else_bb: BlockId(2) },
+                term: Terminator::CondBr {
+                    cond: reg(0),
+                    then_bb: BlockCall::new(BlockId(1)),
+                    else_bb: BlockCall::new(BlockId(2)),
+                },
             },
             Block {
                 id: BlockId(1),
                 insts: vec![ibin(1, reg(0), Value::Const(10))],
-                term: Terminator::CondBr { cond: reg(1), then_bb: BlockId(2), else_bb: BlockId(3) },
+                term: Terminator::CondBr {
+                    cond: reg(1),
+                    then_bb: BlockCall::new(BlockId(2)),
+                    else_bb: BlockCall::new(BlockId(3)),
+                },
             },
             Block {
                 id: BlockId(2),
                 insts: vec![ibin(2, reg(0), Value::Const(20))],
-                term: Terminator::CondBr { cond: reg(2), then_bb: BlockId(1), else_bb: BlockId(3) },
+                term: Terminator::CondBr {
+                    cond: reg(2),
+                    then_bb: BlockCall::new(BlockId(1)),
+                    else_bb: BlockCall::new(BlockId(3)),
+                },
             },
             Block {
                 id: BlockId(3),
@@ -1222,19 +1178,23 @@ mod tests {
                 insts: vec![],
                 term: Terminator::CondBr {
                     cond: Value::Const(1),
-                    then_bb: BlockId(1),
-                    else_bb: BlockId(2),
+                    then_bb: BlockCall::new(BlockId(1)),
+                    else_bb: BlockCall::new(BlockId(2)),
                 },
             },
             Block {
                 id: BlockId(1),
                 insts: vec![ibin(1, Value::Const(1), Value::Const(2))],
-                term: Terminator::Br(BlockId(2)),
+                term: Terminator::br(BlockId(2)),
             },
             Block {
                 id: BlockId(2),
                 insts: vec![ibin(2, reg(1), Value::Const(3))],
-                term: Terminator::CondBr { cond: reg(2), then_bb: BlockId(1), else_bb: BlockId(3) },
+                term: Terminator::CondBr {
+                    cond: reg(2),
+                    then_bb: BlockCall::new(BlockId(1)),
+                    else_bb: BlockCall::new(BlockId(3)),
+                },
             },
             Block {
                 id: BlockId(3),
@@ -1647,7 +1607,7 @@ mod tests {
                             load(0, 0, Type::I32),
                             call_inst(Some(1), ext, sig, vec![reg(0)]),
                         ],
-                        Terminator::Br(BlockId(1)),
+                        Terminator::br(BlockId(1)),
                     ),
                     blk(
                         1,
@@ -1660,14 +1620,14 @@ mod tests {
                         })],
                         Terminator::CondBr {
                             cond: reg(2),
-                            then_bb: BlockId(2),
-                            else_bb: BlockId(3),
+                            then_bb: BlockCall::new(BlockId(2)),
+                            else_bb: BlockCall::new(BlockId(3)),
                         },
                     ),
                     blk(
                         2,
                         vec![ibin(3, reg(1), Value::Const(1))],
-                        Terminator::Br(BlockId(1)),
+                        Terminator::br(BlockId(1)),
                     ),
                     blk(3, vec![], Terminator::Ret(Some(reg(1)))),
                 ]
@@ -1829,8 +1789,8 @@ mod tests {
                     vec![],
                     Terminator::CondBr {
                         cond: Value::Const(1),
-                        then_bb: BlockId(1),
-                        else_bb: BlockId(7),
+                        then_bb: BlockCall::new(BlockId(1)),
+                        else_bb: BlockCall::new(BlockId(7)),
                     },
                 ),
                 blk(1, vec![], Terminator::Ret(Some(Value::Const(0)))),
@@ -1968,7 +1928,11 @@ mod tests {
                 blk(
                     0,
                     vec![],
-                    Terminator::CondBr { cond: reg(9), then_bb: BlockId(1), else_bb: BlockId(1) },
+                    Terminator::CondBr {
+                        cond: reg(9),
+                        then_bb: BlockCall::new(BlockId(1)),
+                        else_bb: BlockCall::new(BlockId(1)),
+                    },
                 ),
                 blk(1, vec![], Terminator::Ret(Some(Value::Const(0)))),
             ],
@@ -2025,11 +1989,27 @@ mod tests {
         let prog = func(
             vec![],
             vec![
-                blk(0, vec![], Terminator::Br(BlockId(1))),
-                blk(1, vec![], Terminator::Br(BlockId(0))),
+                blk(0, vec![], Terminator::br(BlockId(1))),
+                blk(1, vec![], Terminator::br(BlockId(0))),
             ],
         );
         expect_err(&prog, "bb1 branches to entry block bb0");
+    }
+
+    #[test]
+    fn rejects_edge_arguments_without_parameters() {
+        let edge = BlockCall { block: BlockId(1), args: vec![Value::Const(1)] };
+        let prog = func(
+            vec![],
+            vec![
+                blk(0, vec![], Terminator::Br(edge)),
+                blk(1, vec![], Terminator::Ret(Some(Value::Const(0)))),
+            ],
+        );
+        expect_err(
+            &prog,
+            "bb0 passes arguments to bb1, which takes no parameters",
+        );
     }
 
     #[test]
@@ -2170,7 +2150,11 @@ mod tests {
                 blk(
                     0,
                     vec![load(0, 0, Type::F64)],
-                    Terminator::CondBr { cond: reg(0), then_bb: BlockId(1), else_bb: BlockId(1) },
+                    Terminator::CondBr {
+                        cond: reg(0),
+                        then_bb: BlockCall::new(BlockId(1)),
+                        else_bb: BlockCall::new(BlockId(1)),
+                    },
                 ),
                 blk(1, vec![], Terminator::Ret(Some(Value::Const(0)))),
             ],
@@ -2277,7 +2261,7 @@ mod tests {
                 blk(
                     1,
                     vec![ibin(0, Value::Const(1), Value::Const(2))],
-                    Terminator::Br(BlockId(2)),
+                    Terminator::br(BlockId(2)),
                 ),
                 blk(2, vec![], Terminator::Ret(Some(reg(0)))),
             ],
@@ -2421,8 +2405,8 @@ mod tests {
                 insts: vec![],
                 term: Terminator::CondBr {
                     cond: Value::FConst(1.0),
-                    then_bb: BlockId(1),
-                    else_bb: BlockId(1),
+                    then_bb: BlockCall::new(BlockId(1)),
+                    else_bb: BlockCall::new(BlockId(1)),
                 },
             },
             Block {
@@ -2443,12 +2427,12 @@ mod tests {
             Block {
                 id: BlockId(0),
                 insts: vec![],
-                term: Terminator::Br(BlockId(1)),
+                term: Terminator::br(BlockId(1)),
             },
             Block {
                 id: BlockId(1),
                 insts: vec![],
-                term: Terminator::Br(BlockId(0)),
+                term: Terminator::br(BlockId(0)),
             },
         ];
         assert!(verify(&func(vec![], branch_to_entry)).is_err());
