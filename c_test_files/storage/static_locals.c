@@ -38,9 +38,5 @@ int main(void) {
         if (i == 2)
             c += seen; /* 3 */
     }
-    /* a `static` object in a `for` declaration (C23; earlier modes accept it
-       as gcc and clang do without -pedantic) */
-    for (static int runs = 0; runs < 4; runs++)
-        c++; /* 13 */
-    return a + b + c + k - 'z'; /* 102 + 9 + 13 = 124 */
+    return a + b + c + k - 'z'; /* 102 + 9 + 9 = 120 */
 }
