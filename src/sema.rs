@@ -814,6 +814,9 @@ struct CheckedPlace {
     place: Place,
     ty: PlaceTy,
     span: Span,
+    // statements that initialize this place's storage before it is read,
+    // taken, or assigned through: a compound literal's synthetic object
+    prelude: Vec<checked::Stmt>,
     // the named object this place designates was declared `register`
     // (6.7.2p5): its address may not be taken, and a `register` array
     // may not decay (6.3.2.1p3). Dereferenced places are never register.
@@ -4481,6 +4484,9 @@ impl Sema {
                 place
             }
             ExprKind::StrLit { value, enc } => self.string_literal(value, enc, span),
+            ExprKind::CompoundLit(ty, storage, init) => {
+                self.check_compound_place(ty, storage, *init, span)?
+            }
             ExprKind::Generic { ctrl, ctrl_span, assocs } => {
                 let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
                 return self.check_place(selected, non_lvalue_msg, outer_span, allow_func);
@@ -4524,6 +4530,7 @@ impl Sema {
                     place: Place::deref(val),
                     ty: PlaceTy::Record(pointee),
                     span: span.clone(),
+                    prelude: Vec::new(),
                     register: false,
                     lvalue: true,
                 },
@@ -4536,12 +4543,13 @@ impl Sema {
         } else {
             let base_span = base.span.clone();
             match base.kind {
-                ExprKind::Ident { .. } | ExprKind::Deref { .. } => self.check_place(
-                    base,
-                    "request for member in something not a structure or union",
-                    &base_span,
-                    false,
-                )?,
+                ExprKind::Ident { .. } | ExprKind::Deref { .. } | ExprKind::CompoundLit(..) => self
+                    .check_place(
+                        base,
+                        "request for member in something not a structure or union",
+                        &base_span,
+                        false,
+                    )?,
                 ExprKind::Member { expr, name, arrow } => {
                     self.check_member(*expr, &name, arrow, base_span)?
                 }
@@ -4554,6 +4562,7 @@ impl Sema {
                         place: Place::agg(a.expr),
                         ty: PlaceTy::Record(a.ty),
                         span: base_span,
+                        prelude: Vec::new(),
                         register: false,
                         lvalue: false,
                     },
@@ -4580,6 +4589,7 @@ impl Sema {
             place,
             ty: PlaceTy::from_object(&mty),
             span,
+            prelude: base.prelude,
             register: base.register,
             lvalue: base.lvalue,
         })
@@ -4610,6 +4620,7 @@ impl Sema {
                 place: Place::deref(ValExpr::func_addr(id, span.clone())),
                 ty: PlaceTy::Func(ty.func_ty()),
                 span,
+                prelude: Vec::new(),
                 register: false,
                 // a function designator is not an lvalue (6.3.2.1p1)
                 lvalue: false,
@@ -4617,12 +4628,20 @@ impl Sema {
             ScopeEntry::Obj(obj_id) => {
                 let ty = PlaceTy::from_object(&self.qual_objs[&obj_id]);
                 let register = self.register_objs.contains(&obj_id);
-                Ok(CheckedPlace { place: Place::local(obj_id), ty, span, register, lvalue: true })
+                Ok(CheckedPlace {
+                    place: Place::local(obj_id),
+                    ty,
+                    span,
+                    prelude: Vec::new(),
+                    register,
+                    lvalue: true,
+                })
             }
             ScopeEntry::Static { id, ref ty } => Ok(CheckedPlace {
                 place: Place::static_(id),
                 ty: PlaceTy::from_object(ty),
                 span,
+                prelude: Vec::new(),
                 register: false,
                 lvalue: true,
             }),
@@ -4641,6 +4660,7 @@ impl Sema {
                     )),
                     ty: PlaceTy::from_object(&self.qual_decls[&decl_id]),
                     span,
+                    prelude: Vec::new(),
                     register,
                     lvalue: true,
                 })
@@ -4681,9 +4701,178 @@ impl Sema {
             place: Place::static_(id),
             ty: PlaceTy::from_object(&ty),
             span,
+            prelude: Vec::new(),
             register: false,
             lvalue: true,
         }
+    }
+
+    // A compound literal (N3220 6.5.2.5): resolve its type name in the
+    // enclosing scope, then build the designated object.
+    fn check_compound_place(
+        &mut self,
+        parsed: ParsedType,
+        storage: StorageSpecs,
+        init: Initializer,
+        span: Span,
+    ) -> Result<CheckedPlace> {
+        let ty = self.resolve_type(parsed, &span)?;
+        self.compound_place(ty, storage, init, &span)
+    }
+
+    // Build a compound literal's object from its resolved type and braced
+    // initializer: automatic storage inside a function body, static
+    // storage outside one (6.5.2.5p6), or as a C23 storage-class specifier
+    // dictates. The initializer flattens exactly as an object's does, an
+    // unknown array bound completed by its element count (6.7.10p25).
+    fn compound_place(
+        &mut self,
+        ty: CType,
+        storage: StorageSpecs,
+        init: Initializer,
+        span: &Span,
+    ) -> Result<CheckedPlace> {
+        let (static_storage, thread_local) = if storage == StorageSpecs::default() {
+            (self.current_func.is_none(), false)
+        } else if storage.class == Some(StorageClass::Constexpr) {
+            return Err(span.clone().into_error(anyhow!(
+                "`constexpr` compound literals are not yet supported (TBD)"
+            )));
+        } else if storage.class.is_none() && storage.thread_local && self.current_func.is_some() {
+            // `_Thread_local` alone cannot override the implicit `auto` of
+            // a block-scope literal, as gcc diagnoses it
+            return Err(span.clone().into_error(anyhow!(
+                "compound literal implicitly auto and declared `_Thread_local`"
+            )));
+        } else if self.mode.std < Std::C23 {
+            let what = match storage.class {
+                Some(class) => class.name(),
+                None => "thread_local",
+            };
+            return Err(span
+                .clone()
+                .into_error(anyhow!("`{what}` compound literal requires C23")));
+        } else {
+            match storage.class {
+                Some(StorageClass::Static) => (true, storage.thread_local),
+                None => (true, storage.thread_local),
+                Some(class) => {
+                    return Err(span.clone().into_error(anyhow!(
+                        "storage class `{}` is not allowed on a compound literal",
+                        class.name()
+                    )));
+                }
+            }
+        };
+        match ty.unqual_top() {
+            CType::Void => {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("compound literal of `void` type")));
+            }
+            CType::Func(_) => {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("compound literal of function type `{ty}`")));
+            }
+            CType::Record(_) | CType::Enum(_) if ty.layout().is_none() => {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("compound literal of incomplete type `{ty}`")));
+            }
+            CType::Array(elem, _) if elem.layout().is_none() => {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("compound literal of incomplete type `{ty}`")));
+            }
+            _ => {}
+        }
+        if !supported_object(&ty) {
+            return Err(span.clone().into_error(anyhow!(
+                "compound literal of type `{ty}` is not yet supported (TBD)"
+            )));
+        }
+        let Initializer::List { items, span: init_span } = init else {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("compound literal requires an initializer list")));
+        };
+        let mut stores = Vec::new();
+        let ty = match ty.unqual_top().clone() {
+            CType::Array(elem, None) => {
+                let count = self.init_braced(&ty, 0, items, &init_span, &mut stores)?;
+                if count == 0 {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("zero or negative size array `compound literal`")));
+                }
+                CType::qualified(ty.quals(), CType::Array(elem, Some(count)))
+            }
+            _ => {
+                self.init_braced(&ty, 0, items, &init_span, &mut stores)?;
+                ty
+            }
+        };
+        if static_storage {
+            let layout = ty.layout().expect("compound literal type is complete");
+            let symbol = format!(".Lcl.{}", self.info.statics().next_id().index());
+            let id = self.info.insert_static(
+                None,
+                symbol,
+                Linkage::Internal,
+                is_readonly(&ty),
+                thread_local,
+                span.clone(),
+            );
+            self.deferred_symbols.push((id, ".Lcl".to_owned()));
+            let array = matches!(ty.unqual_top(), CType::Array(..));
+            self.info.set_static_layout(id, Some(layout), array);
+            let statics = self.info.statics();
+            let image = static_image(layout.size, stores, statics, span)?;
+            self.info.define_static(id, image);
+            return Ok(CheckedPlace {
+                place: Place::static_(id),
+                ty: PlaceTy::from_object(&ty),
+                span: span.clone(),
+                prelude: Vec::new(),
+                register: false,
+                lvalue: true,
+            });
+        }
+        let Some((func, _)) = self.current_func.clone() else {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("automatic compound literal outside a function")));
+        };
+        let (qual_ty, obj_ty) = self.resolve_complete_object(ty, "compound literal", span)?;
+        let obj = self
+            .info
+            .insert_local(func, String::new(), obj_ty.clone(), span.clone());
+        self.qual_objs.insert(obj, qual_ty.clone());
+        let decl = match obj_ty {
+            ObjectTy::Scalar(scalar) => {
+                let mut rest = stores.into_iter();
+                let value = match rest.next() {
+                    Some((_, InitValue::Scalar(value))) => value,
+                    _ => unreachable!("a scalar compound literal takes one scalar store"),
+                };
+                LocalDecl::scalar(obj, scalar.scalar_ty(), Some(value), span.clone())
+            }
+            ObjectTy::Array { layout, .. } => {
+                LocalDecl::array(obj, layout, Some(stores), span.clone())
+            }
+            ObjectTy::Record { layout, .. } => {
+                LocalDecl::record(obj, layout, Some(stores), span.clone())
+            }
+        };
+        Ok(CheckedPlace {
+            place: Place::local(obj),
+            ty: PlaceTy::from_object(&qual_ty),
+            span: span.clone(),
+            prelude: vec![checked::Stmt::decls(vec![decl], span.clone())],
+            register: false,
+            lvalue: true,
+        })
     }
 
     fn check_deref(&mut self, inner: Expr, span: Span) -> Result<CheckedPlace> {
@@ -4706,6 +4895,7 @@ impl Sema {
                 place: Place::deref(ptr_val),
                 ty: PlaceTy::from_pointee(pointee),
                 span,
+                prelude: Vec::new(),
                 register: false,
                 lvalue: true,
             }),
@@ -4757,6 +4947,7 @@ impl Sema {
                         place: Place::deref(ValExpr::func_addr(id, span.clone())),
                         ty: PlaceTy::Func(visible.func_ty()),
                         span: span.clone(),
+                        prelude: Vec::new(),
                         register: false,
                         lvalue: false,
                     };
@@ -4793,7 +4984,7 @@ impl Sema {
             ExprKind::AddrOf { expr: inner } => {
                 // `&` needs an lvalue or function designator (6.5.4.2p1). `&*p`
                 // cancels without an access (p3); an array operand keeps its type.
-                let target =
+                let mut target =
                     self.check_place(*inner, "lvalue required as unary `&` operand", &span, true)?;
                 if target.register {
                     return Err(
@@ -4808,7 +4999,8 @@ impl Sema {
                     return rvalue_conversion(CheckedPlace { span, ..target });
                 }
                 let pointee = target.ty.into_ctype();
-                let val = ValExpr::addr_of(target.place, span);
+                let prelude = std::mem::take(&mut target.prelude);
+                let val = wrap_val(prelude, ValExpr::addr_of(target.place, span.clone()), &span);
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, pointee, false)))
             }
             ExprKind::Call { callee, args } => self.check_call(*callee, args, span),
@@ -4864,14 +5056,20 @@ impl Sema {
                 )))
             }
             ExprKind::Assign { lhs, rhs } => {
-                let target =
+                let mut target =
                     self.check_place(*lhs, "left operand of `=` is not assignable", &span, false)?;
                 if let PlaceTy::Record(_) = target.ty {
                     // structure assignment copies the whole object (6.5.16.1p2)
                     let place_ty = check_modifiable(&target)?;
                     let rhs = self.check_agg(*rhs, &place_ty)?;
+                    let prelude = std::mem::take(&mut target.prelude);
+                    let agg = wrap_agg(
+                        prelude,
+                        AggExpr::assign(target.place, rhs, span.clone()),
+                        &span,
+                    );
                     return Ok(CheckedOptVal::Agg(CheckedAgg {
-                        expr: AggExpr::assign(target.place, rhs, span),
+                        expr: agg,
                         ty: place_ty.without_top_quals(),
                     }));
                 }
@@ -4879,7 +5077,12 @@ impl Sema {
                 let place_ty = check_modifiable(&target)?;
                 let rhs = convert_assign(&place_ty, rhs)?;
                 let bits = target.place.bits();
-                let val = ValExpr::assign(target.place, rhs.val, span);
+                let prelude = std::mem::take(&mut target.prelude);
+                let val = wrap_val(
+                    prelude,
+                    ValExpr::assign(target.place, rhs.val, span.clone()),
+                    &span,
+                );
                 // a bit-field yields the value it now holds, truncated
                 if let Some(bits) = bits {
                     return Ok(CheckedOptVal::Val(bit_field_value(val, &place_ty, bits)));
@@ -4898,9 +5101,9 @@ impl Sema {
             }
             ExprKind::Unary { op, expr: inner } => self.check_unary(op, *inner, span),
             ExprKind::Cast { ty, expr: inner } => self.check_cast(ty, *inner, span),
-            ExprKind::CompoundLit(..) => {
-                Err(span.into_error(anyhow!("compound literals are not yet supported (TBD)")))
-            }
+            ExprKind::CompoundLit(ty, storage, init) => Ok(rvalue_conversion(
+                self.check_compound_place(ty, storage, *init, span)?,
+            )?),
             ExprKind::Binary { op, lhs, rhs } => self.check_binary(op, *lhs, *rhs, span),
             ExprKind::SizeofExpr { expr: inner } => self.check_sizeof_expr(*inner, span),
             ExprKind::SizeofType { ty } => self.check_sizeof_or_alignof_type(ty, false, span),
@@ -5562,6 +5765,10 @@ impl Sema {
                 Ok(place.ty.into_ctype())
             }
             ExprKind::StrLit { value, enc } => Ok(string_literal_type(&value, enc, self.mode)),
+            ExprKind::CompoundLit(ty, storage, init) => Ok(self
+                .check_compound_place(ty, storage, *init, span)?
+                .ty
+                .into_ctype()),
             _ => match self.check_maybe_void(Expr { kind: expr.kind, span })? {
                 CheckedOptVal::Val(CheckedVal { bit_field: Some(narrow), .. }) => {
                     Ok(narrow.sized_like())
@@ -6169,6 +6376,7 @@ impl Sema {
             Some(bits) => bit_field_value(val, &place_ty, bits),
             None => CheckedVal::from_scalar(val, ty, ConstVal::NotIce),
         };
+        let CheckedPlace { place, prelude, .. } = target;
         match (place_ty.unqual_top(), rhs.val_ty()) {
             (CType::Ptr(pointee), ValTy::Int(_)) if matches!(op, BinOp::Add | BinOp::Sub) => {
                 let elem_size = resolve_ptr_step(pointee, &span)?;
@@ -6177,8 +6385,11 @@ impl Sema {
                 } else {
                     PtrStepDir::Sub
                 };
-                let val =
-                    ValExpr::ptr_update(target.place, dir, elem_size, rhs.val, yield_val, span);
+                let val = wrap_val(
+                    prelude,
+                    ValExpr::ptr_update(place, dir, elem_size, rhs.val, yield_val, span.clone()),
+                    &span,
+                );
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                     val,
                     place_ty,
@@ -6201,14 +6412,18 @@ impl Sema {
                     BinOp::Mul => FBinOp::Mul,
                     _ => FBinOp::Div,
                 };
-                let val = ValExpr::float_update(
-                    target.place,
-                    place_sty,
-                    fop,
-                    comp_ty,
-                    rhs.val,
-                    yield_val,
-                    span,
+                let val = wrap_val(
+                    prelude,
+                    ValExpr::float_update(
+                        place,
+                        place_sty,
+                        fop,
+                        comp_ty,
+                        rhs.val,
+                        yield_val,
+                        span.clone(),
+                    ),
+                    &span,
                 );
                 Ok(CheckedOptVal::Val(result(
                     val,
@@ -6224,14 +6439,18 @@ impl Sema {
                 };
                 let (ibin, comp_ty, rhs_ty) = resolve_int_op(op, read_ity, r_ity);
                 let rhs = convert_val(rhs, CType::Int(rhs_ty));
-                let val = ValExpr::int_update(
-                    target.place,
-                    l_ity,
-                    ibin,
-                    comp_ty,
-                    rhs.val,
-                    yield_val,
-                    span,
+                let val = wrap_val(
+                    prelude,
+                    ValExpr::int_update(
+                        place,
+                        l_ity,
+                        ibin,
+                        comp_ty,
+                        rhs.val,
+                        yield_val,
+                        span.clone(),
+                    ),
+                    &span,
                 );
                 Ok(CheckedOptVal::Val(result(val, CType::Int(l_ity))))
             }
@@ -6990,23 +7209,31 @@ fn resolve_cast_target(ty: CType, span: &Span) -> Result<CastTarget> {
 /// lvalue type's top-level qualifiers (6.3.2.1p2), while a pointee's
 /// qualifiers (`const int *`) survive in the resulting pointer type.
 fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
-    let span = target.span;
-    match target.ty {
+    let CheckedPlace { place, ty, span, prelude, register, .. } = target;
+    match ty {
         PlaceTy::Void => Ok(CheckedOptVal::Void(CheckedVoid {
-            expr: VoidExpr::discard(target.place.into_deref_ptr(), span),
+            expr: wrap_void(
+                prelude,
+                VoidExpr::discard(place.into_deref_ptr(), span.clone()),
+                &span,
+            ),
             const_void: ConstVoid::NotIce,
         })),
-        PlaceTy::Array { .. } if target.register => {
+        PlaceTy::Array { .. } if register => {
             Err(span.into_error(anyhow!("cannot decay a `register` array to a pointer")))
         }
         PlaceTy::Array { elem, .. } => {
-            let val = ValExpr::array_decay(target.place, span);
+            let val = wrap_val(prelude, ValExpr::array_decay(place, span.clone()), &span);
             Ok(CheckedOptVal::Val(CheckedVal::ptr(val, *elem, false)))
         }
         // function-to-pointer conversion (6.3.2.1p4): the place is already
         // the dereferenced pointer, so the value is that pointer
         PlaceTy::Func(sig) => {
-            let val = ValExpr::with_span(target.place.into_deref_ptr(), span);
+            let val = wrap_val(
+                prelude,
+                ValExpr::with_span(place.into_deref_ptr(), span.clone()),
+                &span,
+            );
             Ok(CheckedOptVal::Val(CheckedVal::ptr(
                 val,
                 CType::Func(Box::new(sig)),
@@ -7014,8 +7241,12 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
             )))
         }
         PlaceTy::Scalar(scalar) => {
-            let bits = target.place.bits();
-            let val = ValExpr::load(target.place, scalar_ty_of(&scalar), span);
+            let bits = place.bits();
+            let val = wrap_val(
+                prelude,
+                ValExpr::load(place, scalar_ty_of(&scalar), span.clone()),
+                &span,
+            );
             if let Some(bits) = bits {
                 return Ok(CheckedOptVal::Val(bit_field_value(val, &scalar, bits)));
             }
@@ -7032,10 +7263,39 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
                 return Err(span.into_error(anyhow!("invalid use of incomplete type `{ty}`")));
             };
             Ok(CheckedOptVal::Agg(CheckedAgg {
-                expr: AggExpr::place(target.place, layout, span),
+                expr: wrap_agg(prelude, AggExpr::place(place, layout, span.clone()), &span),
                 ty: ty.without_top_quals(),
             }))
         }
+    }
+}
+
+// Run a place's initialization statements before the expression that
+// consumes the place (a compound literal's synthetic object, 6.5.2.5p6):
+// each evaluation of the consuming expression re-initializes it.
+fn wrap_val(prelude: Vec<checked::Stmt>, val: ValExpr, span: &Span) -> ValExpr {
+    if prelude.is_empty() {
+        val
+    } else {
+        ValExpr::stmt_expr(prelude, val, span.clone())
+    }
+}
+
+fn wrap_agg(prelude: Vec<checked::Stmt>, agg: AggExpr, span: &Span) -> AggExpr {
+    if prelude.is_empty() {
+        agg
+    } else {
+        AggExpr::stmt_expr(prelude, Box::new(agg), span.clone())
+    }
+}
+
+fn wrap_void(prelude: Vec<checked::Stmt>, expr: VoidExpr, span: &Span) -> VoidExpr {
+    if prelude.is_empty() {
+        expr
+    } else {
+        let mut stmts = prelude;
+        stmts.push(checked::Stmt::expr(expr, span.clone()));
+        VoidExpr::stmt_expr(stmts, span.clone())
     }
 }
 

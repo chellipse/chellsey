@@ -1,6 +1,3 @@
-// tbd: compound literals are not yet supported (TBD)
-int main(void) { return (int){0}; }
-// ---
 // tbd: labels as values are not yet supported (TBD)
 int main(void) { void *p = &&out; goto *p; out: return 0; }
 // ---
