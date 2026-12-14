@@ -36,11 +36,22 @@ pub fn build(program: &checked::Program) -> Program {
         let pushed = decls.push(FuncDecl {
             name: sig.name().to_owned(),
             sig: lower_sig(sig.ty()),
-            linkage: if sig.local_binding() {
-                Linkage::Internal
-            } else {
-                Linkage::External
-            },
+            linkage: sig.binding(),
+        });
+        debug_assert_eq!(pushed, id);
+    }
+    // Static objects keep their `GlobalId`s; an undefined `extern` object of
+    // unknown layout is only a symbol reference, so its size is moot.
+    let mut globals = IdTable::new();
+    for (id, obj) in program.info().statics().iter() {
+        let layout = obj.layout().unwrap_or(Layout { size: 0, align: 1 });
+        let pushed = globals.push(GlobalDecl {
+            name: obj.symbol().to_owned(),
+            linkage: obj.linkage(),
+            size: layout.size as usize,
+            align: layout.align as usize,
+            readonly: obj.readonly(),
+            init: obj.init().cloned(),
         });
         debug_assert_eq!(pushed, id);
     }
@@ -49,7 +60,7 @@ pub fn build(program: &checked::Program) -> Program {
         .iter()
         .map(|f| function(&decls[f.id()], f))
         .collect();
-    Program { decls, globals: IdTable::new(), funcs }
+    Program { decls, globals, funcs }
 }
 
 fn abi_param(ty: ScalarTy) -> AbiParam {
@@ -243,6 +254,12 @@ impl FnGen {
     fn place(&mut self, items: &mut Vec<Item>, place: &Place, span: &Span) -> HirPlace {
         match place.kind() {
             PlaceKind::Local(obj) => HirPlace::Slot(self.local_slots[*obj]),
+            // a static object lives at its symbol's address (N3220 6.2.4p3)
+            PlaceKind::Static(global) => {
+                let dst = self.new_temp();
+                self.emit(items, InstKind::AddrGlobal { dst, global: *global }, span);
+                HirPlace::Mem(Value::Temp(dst))
+            }
             PlaceKind::Deref(ptr) => HirPlace::Mem(self.val(items, ptr)),
             // `s.f`: the record's address plus the folded member offset
             PlaceKind::Member { base, offset } => {

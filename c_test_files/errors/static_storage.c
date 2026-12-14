@@ -1,0 +1,99 @@
+// error: initializer element is not constant
+int x = 1;
+int y = x;
+int main(void) { return y; }
+// ---
+// error: initializer element is not constant
+int main(void) { int l = 0; static int *p = &l; return *p; }
+// ---
+// error: initializer element is not constant
+int f(void);
+int x = f();
+int main(void) { return x; }
+// ---
+// error: initializer element is not constant
+int a[3];
+int n = (int)(long)&a[1];
+int main(void) { return n; }
+// ---
+// error: redefinition of `x`
+int x = 1;
+int x = 2;
+int main(void) { return x; }
+// ---
+// error: conflicting types for `x`
+int x;
+long x;
+int main(void) { return 0; }
+// ---
+// error: conflicting types for `a`
+int a[2];
+extern int a[3];
+int main(void) { return 0; }
+// ---
+// error: static declaration of `x` follows non-static declaration
+int x;
+static int x;
+int main(void) { return 0; }
+// ---
+// error: non-static declaration of `x` follows static declaration
+static int x;
+int x;
+int main(void) { return 0; }
+// ---
+// error: static declaration of `f` follows non-static declaration
+int f(void);
+static int f(void) { return 0; }
+int main(void) { return f(); }
+// ---
+// error: `x` has both `extern` and initializer
+int main(void) { extern int x = 1; return x; }
+// ---
+// error: invalid storage class `static` for a block-scope function declaration
+int main(void) { static int f(void); return 0; }
+// ---
+// error: conflicting declaration of `f`
+int f;
+int f(void);
+int main(void) { return 0; }
+// ---
+// error: conflicting declaration of `f`
+int f(void);
+int main(void) { extern int f; return 0; }
+// ---
+// error: array size missing in `a`
+static int a[];
+int main(void) { return 0; }
+// ---
+// error: array size missing in `a`
+int main(void) { static int a[]; return 0; }
+// ---
+// error: redeclaration of `x`
+int main(void) { int x = 0; static int x; return x; }
+// ---
+// error: redeclaration of `x`
+int main(void) { int x = 0; extern int x; return x; }
+// ---
+// error: assignment of read-only lvalue
+const int c = 1;
+int main(void) { c = 2; return c; }
+// ---
+// error: invalid initializer for array `a`
+int a[2] = 0;
+int main(void) { return 0; }
+// ---
+// error: invalid application of `sizeof` to incomplete type `int[]`
+extern int a[];
+int main(void) { return (int)sizeof a; }
+// ---
+// error: called object `g` is not a function
+int g;
+int main(void) { return g(); }
+// ---
+// tbd: `extern void` objects are not yet supported
+extern void v;
+int main(void) { return 0; }
+// ---
+// tbd: `thread_local` declarations are not yet supported
+_Thread_local int t;
+int main(void) { return t; }

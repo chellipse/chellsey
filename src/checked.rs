@@ -4,7 +4,9 @@
 //! - Namespace separation of `DeclId`, `ObjId`, `FuncId`, `LabelId`, `LoopId`,
 //!   and `SwitchId`.
 //! - `PlaceKind::Local(ObjId)` cannot name a function or prototype-only
-//!   parameter (only storage-bearing objects receive an `ObjId`).
+//!   parameter (only storage-bearing objects receive an `ObjId`); objects of
+//!   static storage duration and string literals are `PlaceKind::Static`
+//!   (`GlobalId`), never a frame slot.
 //! - `StmtKind::Continue(LoopId)` cannot target a `switch`; `BreakTarget` can
 //!   target only a loop or switch.
 //! - `ScalarTy` and `ScalarCType` exclude `void`, arrays, and functions
@@ -35,6 +37,8 @@
 //! - `LocalDecl::scalar` requires any initializer to match the local's type.
 //! - `LocalDecl::array` requires initializer stores to be in-bounds,
 //!   element-aligned, and of one scalar element type.
+//! - `ProgramInfo::define_static` requires the initializer image to fill the
+//!   object's layout exactly.
 //! - `Stmt::switch` requires an integer controlling expression.
 //!
 //! Enforced by sema construction discipline:
@@ -49,7 +53,8 @@
 use crate::ast::{CType, Conv, IntTy, Layout, PTRDIFF};
 use crate::diagnostic::Span;
 use crate::types::{
-    DeclId, FBinOp, FPred, FuncId, IBinOp, IPred, IdTable, LabelId, LoopId, ObjId, SwitchId, Type,
+    DeclId, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred, IdTable, LabelId, Linkage,
+    LoopId, ObjId, SwitchId, Type,
 };
 
 /// A scalar value type that can flow through a checked expression
@@ -262,6 +267,7 @@ pub struct FuncSig {
     decl: DeclId,
     name: String,
     ty: CheckedFuncTy,
+    linkage: Linkage,
     defined: bool,
     // the definition carried `inline` (6.7.4p6)
     inline_definition: bool,
@@ -272,6 +278,10 @@ pub struct FuncSig {
 }
 
 impl FuncSig {
+    pub fn linkage(&self) -> Linkage {
+        self.linkage
+    }
+
     pub fn decl(&self) -> DeclId {
         self.decl
     }
@@ -308,10 +318,15 @@ impl FuncSig {
         self.external_decl = true;
     }
 
-    // An inline definition with no external declaration (6.7.4p7) has no
-    // external definition: codegen emits it with local binding.
-    pub fn local_binding(&self) -> bool {
-        self.defined && self.inline_definition && !self.external_decl
+    // The symbol's binding: local for internal linkage (6.2.2p3), and for an
+    // inline definition with no external declaration (6.7.4p7), which
+    // provides no external definition — so TU-local calls still resolve.
+    pub fn binding(&self) -> Linkage {
+        if self.defined && self.inline_definition && !self.external_decl {
+            Linkage::Internal
+        } else {
+            self.linkage
+        }
     }
 }
 
@@ -320,6 +335,7 @@ impl FuncSig {
 pub enum DeclKind {
     Func(FuncId),
     Obj(ObjId),
+    Static(GlobalId),
     ProtoParam { ty: ObjectTy },
 }
 
@@ -398,6 +414,53 @@ impl LabelInfo {
     }
 }
 
+/// One object of static storage duration (N3220 6.2.4p3), indexed by
+/// `GlobalId`: a file-scope or block-scope `static`/`extern` object entity —
+/// compatible redeclarations share one, as functions do (6.2.7p2) — or a
+/// string literal's array (6.4.5p6). `init: None` is an object declared but
+/// not defined in this translation unit, whose layout may be unknown
+/// (`extern int a[];`); a defined object's `init` is its full byte image.
+#[derive(Debug)]
+pub struct StaticObj {
+    name: Option<String>,
+    symbol: String,
+    linkage: Linkage,
+    layout: Option<Layout>,
+    readonly: bool,
+    init: Option<GlobalInit>,
+    span: Span,
+}
+
+impl StaticObj {
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub fn symbol(&self) -> &str {
+        &self.symbol
+    }
+
+    pub fn linkage(&self) -> Linkage {
+        self.linkage
+    }
+
+    pub fn layout(&self) -> Option<Layout> {
+        self.layout
+    }
+
+    pub fn readonly(&self) -> bool {
+        self.readonly
+    }
+
+    pub fn init(&self) -> Option<&GlobalInit> {
+        self.init.as_ref()
+    }
+
+    pub fn span(&self) -> &Span {
+        &self.span
+    }
+}
+
 /// Resolved symbol tables owned by a checked `Program`.
 #[derive(Debug, Default)]
 pub struct ProgramInfo {
@@ -405,6 +468,7 @@ pub struct ProgramInfo {
     objs: IdTable<ObjId, ObjInfo>,
     funcs: IdTable<FuncId, FuncSig>,
     labels: IdTable<LabelId, LabelInfo>,
+    statics: IdTable<GlobalId, StaticObj>,
 }
 
 impl ProgramInfo {
@@ -424,10 +488,15 @@ impl ProgramInfo {
         &self.labels
     }
 
+    pub fn statics(&self) -> &IdTable<GlobalId, StaticObj> {
+        &self.statics
+    }
+
     pub(crate) fn insert_func(
         &mut self,
         name: String,
         ty: CheckedFuncTy,
+        linkage: Linkage,
         defined: bool,
         inline_definition: bool,
         external_decl: bool,
@@ -443,6 +512,7 @@ impl ProgramInfo {
             decl: decl_id,
             name,
             ty,
+            linkage,
             defined,
             inline_definition,
             external_decl,
@@ -450,6 +520,58 @@ impl ProgramInfo {
         });
         debug_assert_eq!(pushed, func_id);
         (decl_id, func_id)
+    }
+
+    /// A new static-storage entity, not yet defined. String literals and
+    /// block-scope statics are unnamed in the ordinary name space but still
+    /// get a (TU-unique, never C-spellable) `symbol`.
+    pub(crate) fn insert_static(
+        &mut self,
+        name: Option<String>,
+        symbol: String,
+        linkage: Linkage,
+        readonly: bool,
+        span: Span,
+    ) -> GlobalId {
+        let id = self.statics.next_id();
+        self.decls.push(DeclInfo {
+            name: name.clone(),
+            kind: DeclKind::Static(id),
+            span: span.clone(),
+        });
+        let pushed = self.statics.push(StaticObj {
+            name,
+            symbol,
+            linkage,
+            layout: None,
+            readonly,
+            init: None,
+            span,
+        });
+        debug_assert_eq!(pushed, id);
+        id
+    }
+
+    /// Record the entity's (composite) layout as far as it is known.
+    pub(crate) fn set_static_layout(&mut self, id: GlobalId, layout: Option<Layout>) {
+        self.statics[id].layout = layout;
+    }
+
+    /// Define the entity with its initializer image (N3220 6.9.2).
+    pub(crate) fn define_static(&mut self, id: GlobalId, init: GlobalInit) {
+        let obj = &mut self.statics[id];
+        let size = obj
+            .layout
+            .expect("a defined static object has a complete type")
+            .size;
+        if let GlobalInit::Bytes { bytes, .. } = &init {
+            assert_eq!(
+                bytes.len() as u64,
+                size,
+                "static initializer image must fill the object"
+            );
+        }
+        obj.init = Some(init);
     }
 
     pub(crate) fn func_mut(&mut self, id: FuncId) -> &mut FuncSig {
@@ -881,6 +1003,7 @@ pub struct Place {
 #[derive(Debug)]
 pub enum PlaceKind {
     Local(ObjId),
+    Static(GlobalId),
     Deref(Box<ValExpr>),
     // a member at a byte offset within a structure or union place (6.5.3.4)
     Member { base: Box<Place>, offset: u64 },
@@ -892,6 +1015,10 @@ pub enum PlaceKind {
 impl Place {
     pub(crate) fn local(obj: ObjId) -> Self {
         Self { kind: PlaceKind::Local(obj) }
+    }
+
+    pub(crate) fn static_(id: GlobalId) -> Self {
+        Self { kind: PlaceKind::Static(id) }
     }
 
     pub(crate) fn member(base: Place, offset: u64) -> Self {

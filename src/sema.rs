@@ -12,13 +12,13 @@ use crate::ast::{
 };
 use crate::checked::{
     self, AggExpr, BreakTarget, CallArg, Callee, CheckedFuncTy, ForInit, InitValue, IntUnOp,
-    LabelKind, LocalDecl, LogicOp, ObjectTy, ParamTy, Place, Program, ProgramInfo, PtrStepDir,
-    ScalarCType, ScalarTy, UpdateYield, ValExpr, ValExprKind, ValueTy, VoidExpr,
+    LabelKind, LocalDecl, LogicOp, ObjectTy, ParamTy, Place, PlaceKind, Program, ProgramInfo,
+    PtrStepDir, ScalarCType, ScalarTy, UpdateYield, ValExpr, ValExprKind, ValueTy, VoidExpr,
 };
 use crate::diagnostic::{Error, Span};
 use crate::types::{
-    DeclId, FBinOp, FPred, FuncId, IBinOp, IPred, Id, LabelId, LangMode, LoopId, ObjId, Std,
-    SwitchId,
+    DataReloc, DeclId, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred, Id, LabelId,
+    LangMode, Linkage, LoopId, ObjId, Std, SwitchId,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -36,6 +36,8 @@ enum ScopeEntry {
     // An enumerator constant (6.7.2.2): its mathematical value and the
     // integer type it has in this scope.
     Enum { value: i128, ty: IntTy },
+    // an object of static storage duration, with the type visible here
+    Static { id: GlobalId, ty: CType },
 }
 
 // A function type with qualifiers intact (N3220 6.7.4), as sema checks it;
@@ -158,6 +160,15 @@ impl OrdinaryScopes {
             .last_mut()
             .unwrap()
             .insert(name, ScopeEntry::Func { id, ty });
+    }
+
+    // Like `bind_func`: a redeclaration of the same entity in one scope
+    // replaces the binding with the refined (composite) type.
+    fn bind_static(&mut self, name: String, id: GlobalId, ty: CType) {
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(name, ScopeEntry::Static { id, ty });
     }
 }
 
@@ -755,6 +766,16 @@ pub struct Sema {
     enum_specs: HashMap<u32, EnumRef>,
     // enumerations whose definitions are being checked, innermost last
     defining_enums: Vec<EnumRef>,
+    // Object entities with linkage (N3220 6.2.2), internal or external, by
+    // name: as for `extern_funcs`, every declaration of the name with
+    // linkage denotes the one `GlobalId`, even from disjoint block scopes.
+    linked_objs: HashMap<String, GlobalId>,
+    // The qualified composite type of each linked object entity (6.2.7p2).
+    qual_statics: HashMap<GlobalId, CType>,
+    // Entities with a tentative definition (6.9.2p2) and, so far, no
+    // definition: each becomes a zero-initialized definition at the end of
+    // the translation unit.
+    tentative: Vec<GlobalId>,
 }
 
 impl Sema {
@@ -821,13 +842,7 @@ impl Sema {
                             ExtItem::Func(header, header_span) => {
                                 self.declare_func(header, false, true, &header_span)?;
                             }
-                            ExtItem::Obj(item) => {
-                                self.check_attrs(&item.ty.attrs)?;
-                                self.check_attrs(&item.attrs)?;
-                                return Err(item.span.into_error(anyhow!(
-                                    "file-scope variable declarations are not yet supported (TBD)"
-                                )));
-                            }
+                            ExtItem::Obj(item) => self.declare_static(item, true)?,
                         }
                     }
                 }
@@ -850,7 +865,25 @@ impl Sema {
                 }
             }
         }
+        self.finish_tentative();
         Ok(Program::new(self.info, funcs))
+    }
+
+    // N3220 6.9.2p2: a tentatively defined entity still undefined at the end
+    // of the translation unit is defined as if by `= {0}` with its composite
+    // type — an unknown-bound array thereby gets one element (EXAMPLE 2).
+    fn finish_tentative(&mut self) {
+        for id in std::mem::take(&mut self.tentative) {
+            if self.info.statics()[id].init().is_some() {
+                continue;
+            }
+            let ty = match self.qual_statics[&id].unqual_top() {
+                CType::Array(elem, None) => CType::Array(elem.clone(), Some(1)),
+                _ => self.qual_statics[&id].clone(),
+            };
+            self.info.set_static_layout(id, ty.layout());
+            self.info.define_static(id, GlobalInit::Zero);
+        }
     }
 
     fn in_scope<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -1007,25 +1040,38 @@ impl Sema {
         if name == "main" && defined {
             check_main_signature(&erase_func_ty(&ty), header.varargs, span)?;
         }
+        // objects and functions with linkage share one name space of
+        // entities (6.2.2p2), so an object entity of the name conflicts
         if matches!(
             self.scopes.lookup_current(&name),
             Some(
                 ScopeEntry::Obj(_)
                     | ScopeEntry::ProtoParam(_)
                     | ScopeEntry::Typedef(_)
-                    | ScopeEntry::Enum { .. },
+                    | ScopeEntry::Enum { .. }
+                    | ScopeEntry::Static { .. }
             )
-        ) {
+        ) || self.linked_objs.contains_key(&name)
+        {
             return Err(span
                 .clone()
                 .into_error(anyhow!("conflicting declaration of `{name}`")));
         }
+        // `static` gives internal linkage (6.2.2p3); otherwise a function
+        // takes the linkage of the entity already declared (p4–p5)
+        let is_static = header.storage == Some(StorageClass::Static);
 
         let (func_id, visible_ty) = match self.extern_funcs.get(&name).copied() {
             None => {
+                let linkage = if is_static {
+                    Linkage::Internal
+                } else {
+                    Linkage::External
+                };
                 let (_, func_id) = self.info.insert_func(
                     name.clone(),
                     erase_func_ty(&ty),
+                    linkage,
                     defined,
                     defined && header.func_specs.inline,
                     external_decl,
@@ -1036,6 +1082,11 @@ impl Sema {
                 (func_id, ty)
             }
             Some(func_id) => {
+                if is_static && self.info.funcs()[func_id].linkage() == Linkage::External {
+                    return Err(span.clone().into_error(anyhow!(
+                        "static declaration of `{name}` follows non-static declaration"
+                    )));
+                }
                 let prev = self.qual_funcs[&func_id].clone();
                 // an unprototyped entity that is defined was defined with `()`
                 let prev_defined = self.info.funcs()[func_id].defined();
@@ -2016,6 +2067,16 @@ impl Sema {
                 ExtItem::Func(header, span) => {
                     self.declare_func(header, false, false, &span)?;
                 }
+                // block-scope `static`/`extern` objects have static storage
+                // duration (6.2.4p3): no frame slot, no code at the declaration
+                ExtItem::Obj(item)
+                    if matches!(
+                        item.storage,
+                        Some(StorageClass::Static | StorageClass::Extern)
+                    ) =>
+                {
+                    self.declare_static(item, false)?;
+                }
                 ExtItem::Obj(item) => {
                     out.push(self.declare_local(func, item)?);
                 }
@@ -2415,6 +2476,148 @@ impl Sema {
         Ok(())
     }
 
+    // Single owner for declarations of objects with static storage duration
+    // (N3220 6.2.4p3): file-scope objects and block-scope `static`/`extern`
+    // ones. Linkage (6.2.2), the entity's composite type (6.2.7p2), and its
+    // definition status (6.9.2) resolve here.
+    fn declare_static(&mut self, item: InitDeclarator, file_scope: bool) -> Result<()> {
+        let InitDeclarator { span, name, ty: parsed, init, storage, attrs, func_specs } = item;
+        let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
+        self.check_attrs(&attrs)?;
+        check_func_specs(func_specs, "variable", Some(&name), &span)?;
+        let ty = self.resolve_type(parsed, &span)?;
+        // GNU C lets `extern void v;` name an object only to take its address
+        if *ty.unqual_top() == CType::Void && storage == Some(StorageClass::Extern) {
+            return Err(err(
+                "`extern void` objects are not yet supported (TBD)".into()
+            ));
+        }
+        check_static_type(&ty, &name, &span)?;
+
+        // a block-scope `static` object has no linkage: always a new entity,
+        // under a symbol no C identifier can spell (6.2.2p6)
+        if !file_scope && storage == Some(StorageClass::Static) {
+            if self.scopes.lookup_current(&name).is_some() {
+                return Err(err(format!("redeclaration of `{name}`")));
+            }
+            let symbol = format!("{name}.{}", self.info.statics().next_id().index());
+            let readonly = is_readonly(&ty);
+            let id = self.info.insert_static(
+                Some(name.clone()),
+                symbol,
+                Linkage::Internal,
+                readonly,
+                span.clone(),
+            );
+            // in scope from its declarator on, initializer included (6.2.1p7)
+            self.scopes.bind_static(name.clone(), id, ty.clone());
+            let ty = self.define_static_obj(id, ty, init, &name, &span)?;
+            self.scopes.bind_static(name, id, ty);
+            return Ok(());
+        }
+
+        if !file_scope && init.is_some() {
+            return Err(err(format!("`{name}` has both `extern` and initializer")));
+        }
+        if self.extern_funcs.contains_key(&name) {
+            return Err(err(format!("conflicting declaration of `{name}`")));
+        }
+        let entity = self.linked_objs.get(&name).copied();
+        // a visible declaration of the entity gives an `extern` its linkage
+        // (6.2.2p4); one hidden by a no-linkage declaration does not
+        let visible = match self.scopes.lookup(&name) {
+            Some(ScopeEntry::Static { id, ty }) if Some(*id) == entity => Some(ty.clone()),
+            _ => None,
+        };
+        match self.scopes.lookup_current(&name) {
+            None => {}
+            Some(ScopeEntry::Static { id, .. }) if Some(*id) == entity => {}
+            Some(_) => return Err(err(format!("redeclaration of `{name}`"))),
+        }
+        let linkage = match (storage, entity) {
+            (Some(StorageClass::Static), _) => Linkage::Internal,
+            (Some(StorageClass::Extern), Some(id)) if visible.is_some() => {
+                self.info.statics()[id].linkage()
+            }
+            _ => Linkage::External,
+        };
+        let id = match entity {
+            Some(id) => {
+                // 6.2.2p7: one identifier with both linkages is undefined
+                if self.info.statics()[id].linkage() != linkage {
+                    return Err(err(match linkage {
+                        Linkage::Internal => {
+                            format!("static declaration of `{name}` follows non-static declaration")
+                        }
+                        Linkage::External => {
+                            format!("non-static declaration of `{name}` follows static declaration")
+                        }
+                    }));
+                }
+                let Some(comp) = self.qual_statics[&id].composite(&ty) else {
+                    return Err(err(format!("conflicting types for `{name}`")));
+                };
+                self.qual_statics.insert(id, comp);
+                id
+            }
+            None => {
+                let readonly = is_readonly(&ty);
+                let id = self.info.insert_static(
+                    Some(name.clone()),
+                    name.clone(),
+                    linkage,
+                    readonly,
+                    span.clone(),
+                );
+                self.linked_objs.insert(name.clone(), id);
+                self.qual_statics.insert(id, ty.clone());
+                id
+            }
+        };
+        // the type in this scope composes only with a visible prior
+        // declaration of the entity (6.2.7p4)
+        let visible_ty = match visible {
+            Some(prev) => prev
+                .composite(&ty)
+                .expect("visible declaration is compatible with entity composite"),
+            None => ty,
+        };
+        let defined = self.info.statics()[id].init().is_some();
+        match init {
+            Some(init) => {
+                if defined {
+                    return Err(err(format!("redefinition of `{name}`")));
+                }
+                self.scopes
+                    .bind_static(name.clone(), id, visible_ty.clone());
+                let entity_ty = self.qual_statics[&id].clone();
+                let full = self.define_static_obj(id, entity_ty, Some(init), &name, &span)?;
+                self.qual_statics.insert(id, full.clone());
+                let visible_ty = visible_ty.composite(&full).unwrap_or(full);
+                self.scopes.bind_static(name, id, visible_ty);
+            }
+            None => {
+                if !defined {
+                    self.info
+                        .set_static_layout(id, self.qual_statics[&id].layout());
+                }
+                // a file-scope declaration without `extern` or an
+                // initializer is a tentative definition (6.9.2p2); with
+                // internal linkage its type must be complete (p3)
+                if file_scope && storage != Some(StorageClass::Extern) {
+                    if linkage == Linkage::Internal && visible_ty.layout().is_none() {
+                        return Err(err(format!("array size missing in `{name}`")));
+                    }
+                    if !defined && !self.tentative.contains(&id) {
+                        self.tentative.push(id);
+                    }
+                }
+                self.scopes.bind_static(name, id, visible_ty);
+            }
+        }
+        Ok(())
+    }
+
     /// Initialize the member `.name` of the structure or union `ty` at
     /// `offset` and the subobject the remaining `designators` pick out of
     /// it; returns the member's index. A member of an anonymous member is
@@ -2541,6 +2744,76 @@ impl Sema {
     fn init_scalar(&mut self, ty: &CType, expr: Expr) -> Result<ValExpr> {
         let v = self.check_val(expr)?;
         Ok(convert_assign(ty, v)?.val)
+    }
+
+    // Define a static object, zero-filled or from its initializer (N3220
+    // 6.7.10p11), returning its type — complete now, or it is an error.
+    fn define_static_obj(
+        &mut self,
+        id: GlobalId,
+        ty: CType,
+        init: Option<Initializer>,
+        name: &str,
+        span: &Span,
+    ) -> Result<CType> {
+        let (ty, image) = match init {
+            None => (ty, GlobalInit::Zero),
+            Some(init) => self.static_initializer(ty, init, name)?,
+        };
+        let Some(layout) = ty.layout() else {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("array size missing in `{name}`")));
+        };
+        self.info.set_static_layout(id, Some(layout));
+        self.info.define_static(id, image);
+        Ok(ty)
+    }
+
+    // An initializer for an object of static storage duration must be a
+    // constant expression (N3220 6.7.10p4): an arithmetic constant or an
+    // address constant (6.6p7–p9), folded here into the object's bytes.
+    fn static_initializer(
+        &mut self,
+        ty: CType,
+        init: Initializer,
+        name: &str,
+    ) -> Result<(CType, GlobalInit)> {
+        let init = match init {
+            Initializer::Expr(e) => e,
+            Initializer::List { span, .. } => {
+                return Err(span.into_error(anyhow!(
+                    "brace initializers for static objects are not yet supported (TBD)"
+                )));
+            }
+        };
+        let span = init.span.clone();
+        if matches!(ty.unqual_top(), CType::Array(..)) {
+            return Err(span.into_error(anyhow!("invalid initializer for array `{name}`")));
+        }
+        // a structure's value is never an arithmetic or address constant
+        if ty.record().is_some() {
+            return Err(span.into_error(anyhow!("initializer element is not constant")));
+        }
+        // initialization converts as assignment does (6.7.10p12)
+        let v = convert_assign(&ty, self.check_val(init)?)?;
+        let sty = v.scalar_ty();
+        let value = match sty {
+            ScalarTy::Int(_) => match v.const_val.into_ice()? {
+                Some(c) => Some(StaticConst::Int(c)),
+                None => static_const(&v.val),
+            },
+            ScalarTy::Ptr => static_const(&v.val),
+            ScalarTy::Float | ScalarTy::Double => {
+                return Err(span.into_error(anyhow!(
+                    "floating initializers of static objects are not yet supported (TBD)"
+                )));
+            }
+        };
+        let Some(value) = value else {
+            return Err(span.into_error(anyhow!("initializer element is not constant")));
+        };
+        Ok((ty, scalar_image(sty, value)))
     }
 
     fn current_switch_mut(&mut self) -> Option<&mut SwitchAcc> {
@@ -2778,6 +3051,9 @@ impl Sema {
                         None
                     }
                     StmtKind::Decl(decls) => {
+                        // `static`/`extern` objects are accepted here in
+                        // every mode: C23 dropped C17 6.8.5p3's restriction,
+                        // which gcc and clang diagnose only under -pedantic
                         let locals = this.declare_locals(func, decls)?;
                         if locals.is_empty() {
                             None
@@ -3092,6 +3368,13 @@ impl Sema {
                 let register = self.register_objs.contains(&obj_id);
                 Ok(CheckedPlace { place: Place::local(obj_id), ty, span, register, lvalue: true })
             }
+            ScopeEntry::Static { id, ref ty } => Ok(CheckedPlace {
+                place: Place::static_(id),
+                ty: PlaceTy::from_object(ty),
+                span,
+                register: false,
+                lvalue: true,
+            }),
             ScopeEntry::ProtoParam(decl_id) => {
                 assert!(
                     self.unevaluated,
@@ -3294,6 +3577,7 @@ impl Sema {
                     Err(span.into_error(anyhow!("`{name}` is a typedef name, not an object")))
                 }
                 Some(ScopeEntry::Enum { ty, .. }) => Ok(CType::Int(*ty)),
+                Some(ScopeEntry::Static { ty, .. }) => Ok(ty.clone()),
             },
             ExprKind::Deref { expr: inner } => Ok(self.check_deref(*inner, span)?.ty.into_ctype()),
             ExprKind::Member { expr: inner, name, arrow } => Ok(self
@@ -3430,7 +3714,9 @@ impl Sema {
                         span.into_error(anyhow!("called object `{name}` is not a function"))
                     );
                 }
-                Some(ScopeEntry::Obj(_) | ScopeEntry::ProtoParam(_)) => {}
+                Some(
+                    ScopeEntry::Obj(_) | ScopeEntry::ProtoParam(_) | ScopeEntry::Static { .. },
+                ) => {}
             }
         }
         let ptr = self.check_val(callee)?;
@@ -4055,14 +4341,19 @@ fn check_storage_class(
                 Ok(())
             }
         }
-        StorageClass::Extern if is_function => Ok(()),
+        StorageClass::Extern => Ok(()),
+        StorageClass::Static if !is_function || ctx == StorageCtx::File => Ok(()),
+        // a block-scope function declaration may only be `extern` (6.7.2p6)
+        StorageClass::Static => err("invalid storage class `static` for a block-scope function \
+             declaration"
+            .into()),
         // `typedef` declarations are handled by `declare_typedef` before
         // this is consulted; one reaching here (a parameter, say, is caught
         // above) names no object this context can declare.
         StorageClass::Typedef => err("`typedef` is not allowed in this declaration".into()),
-        // `static`/`extern`/`thread_local` objects need global data emission;
-        // `static` functions and `constexpr` are likewise later items — all
-        // rejected here as TBD rather than silently accepted.
+        // `thread_local` objects need TLS data emission and `constexpr` is
+        // likewise a later item — rejected here as TBD rather than silently
+        // accepted.
         _ => err(format!(
             "`{}` declarations are not yet supported (TBD)",
             class.name()
@@ -4816,6 +5107,161 @@ fn member_has_name(m: &Member, name: &str) -> bool {
     match &m.name {
         Some(n) => n == name,
         None => m.ty.record().is_some_and(|r| r.0.member(name).is_some()),
+    }
+}
+
+/// The declared type of an object with static storage duration, within the
+/// supported subset. An unknown-bound array is fine until it must be
+/// defined (`define_static_obj` checks completeness then).
+fn check_static_type(ty: &CType, name: &str, span: &Span) -> Result<()> {
+    if *ty.unqual_top() == CType::Void {
+        return Err(span
+            .clone()
+            .into_error(anyhow!("variable `{name}` declared `void`")));
+    }
+    if !supported_object(ty) {
+        return Err(span.clone().into_error(anyhow!(
+            "`{ty}` objects of static storage duration are not yet supported (TBD)"
+        )));
+    }
+    Ok(())
+}
+
+/// A `const` object (an array is as qualified as its elements, 6.7.4.1p10),
+/// which may live in read-only storage: modifying it is undefined (6.7.4.1p7).
+fn is_readonly(ty: &CType) -> bool {
+    match ty.unqual_top() {
+        CType::Array(elem, _) => is_readonly(elem),
+        _ => ty.quals().contains(Quals::CONST),
+    }
+}
+
+/// The value of a static initializer (N3220 6.6p7–p9): an arithmetic
+/// constant, or an address constant — a static object's address plus a byte
+/// offset.
+#[derive(Clone, Copy)]
+enum StaticConst {
+    Int(i64),
+    Addr(GlobalId, i64),
+}
+
+/// Fold a pointer-valued static initializer to an address constant, or
+/// `None` if it is not one. Integer operands (array indexes, `?:`
+/// conditions) fold through the same `ConstVal` rules as integer constant
+/// expressions; anything reading an object's value is not constant.
+fn static_const(e: &ValExpr) -> Option<StaticConst> {
+    let int = |e: &ValExpr| match static_const(e)? {
+        StaticConst::Int(v) => Some(v),
+        StaticConst::Addr(..) => None,
+    };
+    let known = |c: ConstVal| match c {
+        ConstVal::Known(v) => Some(StaticConst::Int(v)),
+        _ => None,
+    };
+    match e.kind() {
+        ValExprKind::IntLit(v) => Some(StaticConst::Int(*v)),
+        ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => static_place(place),
+        // floating values fold through `ConstVal`, never into addresses
+        ValExprKind::Convert(inner)
+            if matches!(inner.ty(), ScalarTy::Float | ScalarTy::Double)
+                || matches!(e.ty(), ScalarTy::Float | ScalarTy::Double) =>
+        {
+            None
+        }
+        ValExprKind::Convert(inner) => match static_const(inner)? {
+            StaticConst::Int(v) => Some(StaticConst::Int(inner.ty().conversion(e.ty()).apply(v))),
+            // an address survives a cast to a pointer, or (GNU C) to an
+            // integer type wide enough to hold it; a narrowing cast truncates
+            // it to bits only the loader knows
+            addr @ StaticConst::Addr(..) if e.ty().machine_ty().size() == 8 => Some(addr),
+            StaticConst::Addr(..) => None,
+        },
+        ValExprKind::PtrStep { ptr, index, dir, elem_size, .. } => {
+            let step = int(index)?.checked_mul(*elem_size)?;
+            let step = match dir {
+                PtrStepDir::Add => step,
+                PtrStepDir::Sub => step.checked_neg()?,
+            };
+            match static_const(ptr)? {
+                StaticConst::Int(v) => Some(StaticConst::Int(v.wrapping_add(step))),
+                StaticConst::Addr(id, off) => Some(StaticConst::Addr(id, off.checked_add(step)?)),
+            }
+        }
+        // GNU C folds the distance between two addresses in one object
+        ValExprKind::PtrDiff { lhs, rhs, elem_size } => {
+            match (static_const(lhs)?, static_const(rhs)?) {
+                (StaticConst::Addr(a, x), StaticConst::Addr(b, y)) if a == b => {
+                    let bytes = x.checked_sub(y)?;
+                    (bytes % elem_size == 0).then_some(StaticConst::Int(bytes / elem_size))
+                }
+                _ => None,
+            }
+        }
+        ValExprKind::IntUn { op, expr } => {
+            known(ConstVal::Known(int(expr)?).int_un(*op, e.ty().int()?, e.span()))
+        }
+        ValExprKind::LogNot(expr) => known(ConstVal::Known(int(expr)?).log_not()),
+        ValExprKind::IntBin { op, lhs, rhs } => known(ConstVal::Known(int(lhs)?).int_bin(
+            ConstVal::Known(int(rhs)?),
+            *op,
+            e.ty().int()?,
+            rhs.ty().int()?,
+            e.span(),
+        )),
+        ValExprKind::Cmp { pred, lhs, rhs } => {
+            known(ConstVal::Known(int(lhs)?).cmp(ConstVal::Known(int(rhs)?), *pred))
+        }
+        ValExprKind::Logic { op, lhs, rhs } => {
+            let l = int(lhs)? != 0;
+            if l == (*op == LogicOp::Or) {
+                Some(StaticConst::Int(l as i64))
+            } else {
+                Some(StaticConst::Int((int(rhs)? != 0) as i64))
+            }
+        }
+        ValExprKind::Cond { cond, then, els } => {
+            if int(cond)? != 0 {
+                static_const(then)
+            } else {
+                static_const(els)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The address a place designates, if it is an address constant: a static
+/// object, `*p` / `p[i]` of an address constant `p`, or a member of either
+/// at its byte offset (`&s.m`, 6.6p9).
+fn static_place(place: &Place) -> Option<StaticConst> {
+    match place.kind() {
+        PlaceKind::Static(id) => Some(StaticConst::Addr(*id, 0)),
+        PlaceKind::Deref(ptr) => static_const(ptr),
+        PlaceKind::Member { base, offset } => match static_place(base)? {
+            StaticConst::Addr(id, off) => Some(StaticConst::Addr(
+                id,
+                off.checked_add(i64::try_from(*offset).ok()?)?,
+            )),
+            StaticConst::Int(v) => Some(StaticConst::Int(v.wrapping_add(*offset as i64))),
+        },
+        PlaceKind::Local(_) | PlaceKind::Agg(_) => None,
+    }
+}
+
+/// The byte image of a scalar static object (little-endian; an address is
+/// an 8-byte `R_X86_64_64`-style relocation over zero bytes). An all-zero
+/// value is `Zero`, so it lands in `.bss` like an uninitialized object.
+fn scalar_image(ty: ScalarTy, value: StaticConst) -> GlobalInit {
+    match value {
+        StaticConst::Int(0) => GlobalInit::Zero,
+        StaticConst::Int(v) => GlobalInit::Bytes {
+            bytes: v.to_le_bytes()[..ty.machine_ty().size()].to_vec(),
+            relocs: Vec::new(),
+        },
+        StaticConst::Addr(target, addend) => GlobalInit::Bytes {
+            bytes: vec![0; 8],
+            relocs: vec![DataReloc { offset: 0, target, addend }],
+        },
     }
 }
 

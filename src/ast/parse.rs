@@ -2283,7 +2283,7 @@ mod tests {
             ("int main(void) { int a = 1, b[]; }", "b[]"),
             ("int main(void) { void *a, b; }", "b"),
             ("int f(void), g(void)[3];", "g(void)[3]"),
-            ("int f(void), x;", "x"),
+            ("int f(void), f;", "f"),
         ] {
             let unit = parse(source).unwrap();
             let error = Sema::new(LangMode::default()).analyze(unit).unwrap_err();

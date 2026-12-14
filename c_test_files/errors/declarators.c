@@ -48,10 +48,6 @@ int main(void) { return 0; }
 int f(void)(void);
 int main(void) { return 0; }
 // ---
-// tbd: file-scope variable declarations are not yet supported
-int x;
-int main(void) { return 0; }
-// ---
 // error: array type has incomplete element type
 int main(void) { int a[2][]; return 0; }
 // ---
