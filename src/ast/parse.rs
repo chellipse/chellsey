@@ -35,6 +35,10 @@ pub struct Parser {
     next_enum: u32,
     // the next member-declaration `alignas` group id
     next_align_group: u32,
+    // GNU asm label from the declarator just parsed, taken by the
+    // declaration-list parser that owns the declarator (`None` in any
+    // context an asm label cannot appear in)
+    pending_asm: Option<String>,
 }
 
 impl Parser {
@@ -45,10 +49,14 @@ impl Parser {
             cursor: 0,
             depth: 0,
             // the predeclared `__builtin_va_list` typedef (see sema)
-            scopes: vec![HashMap::from([(VA_LIST.to_owned(), true)])],
+            scopes: vec![HashMap::from([
+                (VA_LIST.to_owned(), true),
+                (NULLPTR_T.to_owned(), true),
+            ])],
             next_record: 0,
             next_enum: 0,
             next_align_group: 0,
+            pending_asm: None,
         }
     }
 
@@ -578,6 +586,7 @@ impl Parser {
                 attrs: spec_attrs,
                 func_attrs,
                 func_specs,
+                asm_label: self.pending_asm.take(),
             };
             let body = self.parse_comp_stmt()?;
             self.pop_scope();
@@ -659,6 +668,8 @@ impl Parser {
             // point and still saw any outer binding.
             self.bind_name(&name, storage == Some(StorageClass::Typedef));
             let item_attrs = std::mem::take(&mut trailing_attrs);
+            // the asm label the declarator parse left behind, if any
+            let asm_label = self.pending_asm.take();
             let init = if self.eat(TokenKind::Punct(Punct::Eq)) {
                 Some(self.parse_initializer()?)
             } else {
@@ -672,6 +683,7 @@ impl Parser {
                 storage,
                 attrs: item_attrs,
                 func_specs,
+                asm_label,
             });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
                 break;
@@ -782,6 +794,11 @@ impl Parser {
 
         self.reject_tbd_syntax()?;
         loop {
+            // GNU `__extension__` in a declaration changes nothing
+            if self.at(TokenKind::Kw(Kw::extension)) {
+                self.consume(1);
+                continue;
+            }
             if self.at_attr_start() {
                 attrs.extend(self.parse_attrs()?);
                 continue;
@@ -1204,6 +1221,7 @@ impl Parser {
                 } else {
                     self.parse_declarator(Naming::Required)?
                 };
+                self.pending_asm = None;
                 let bits = if self.eat(TokenKind::Punct(Punct::Colon)) {
                     Some(self.parse_cond()?)
                 } else {
@@ -1294,6 +1312,21 @@ impl Parser {
         trailing.extend(inner_trailing);
         self.deepen("declarator", derived.len())?;
         loop {
+            // GNU asm label after a declarator suffix (`name(...) __asm__("x")`):
+            // parsed here and taken by the owning declaration parser (see
+            // `pending_asm`); glibc's redirect declarations spell it so.
+            if self.at(TokenKind::Kw(Kw::asm)) {
+                self.consume(1);
+                self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+                let label = match self.peek()?.kind.clone() {
+                    TokenKind::StrLit { value, .. } => String::from_utf8_lossy(&value).into_owned(),
+                    _ => return Err(self.error("expected a string literal in asm label")),
+                };
+                self.consume(1);
+                self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                self.pending_asm = Some(label);
+                continue;
+            }
             self.reject_tbd_syntax()?;
             if self.at_attr_start() {
                 // Attributes after the name (or a parenthesised declarator)
@@ -1501,6 +1534,7 @@ impl Parser {
         let (_, _, base_ty, quals, spec_attrs, _) = self.parse_type_specifiers(false, false)?;
         let base = qualified_base(quals, base_ty);
         let (_, derived, trailing) = self.parse_declarator(Naming::Abstract)?;
+        self.pending_asm = None;
         let mut attrs = spec_attrs;
         attrs.extend(trailing);
         Ok(ParsedType { base, derived, attrs })
@@ -1599,6 +1633,7 @@ impl Parser {
             }
             let base = qualified_base(quals, base_ty);
             let (name, derived, trailing_attrs) = self.parse_declarator(Naming::Optional)?;
+            self.pending_asm = None;
             // The parameter's declarator is complete, so a name it declares
             // shadows any outer typedef for the parameters that follow.
             if let Some(param_name) = &name {
@@ -2100,6 +2135,11 @@ impl Parser {
     /// type name (6.5.4.5).
     fn parse_unary(&mut self) -> Result<Expr> {
         let lo = self.cursor;
+        // GNU `__extension__` before an expression changes nothing
+        if self.at(TokenKind::Kw(Kw::extension)) {
+            self.consume(1);
+            return self.parse_unary();
+        }
         // prefix `++`/`--`: the operand is a unary-expression (6.5.4), and the
         // node yields the *new* value; distinct from the `+ - ! ~` folds below.
         if let Some(TokenKind::Punct(p @ (Punct::PlusPlus | Punct::MinusMinus))) =

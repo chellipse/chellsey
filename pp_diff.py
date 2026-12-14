@@ -3,9 +3,13 @@
 `gcc -E -P` over C files, re-lex both outputs with the small independent
 pp-tokenizer below, and compare them token for token.
 
-Files our compiler cannot preprocess are skipped (counted, not compared). Both
-compilers run with the same `-std=`: the file's `// std: <mode>` header line
-if it has one (as in run.py), else c23. gcc's base64 form of a large `#embed`
+Files our compiler cannot preprocess are skipped (counted, not compared).
+Files that include a system header by angle brackets are skipped too: the
+header text is each compiler's own (gcc's internal headers, ours in
+`src/headers/`, glibc's), so their expansions legitimately differ — only a
+header found beside the including file is shared text worth comparing.
+Both compilers run with the same `-std=`: the file's `// std: <mode>` header
+line if it has one (as in run.py), else c23. gcc's base64 form of a large `#embed`
 (`#embed "." __gnu__::__base64__("...")`) is decoded back into the integer list
 both compilers print for small resources.
 
@@ -81,6 +85,18 @@ def tokenize(text: str) -> list[str]:
     ]
 
 
+ANGLE_INCLUDE = re.compile(r"^\s*#\s*include\s*<([^>\n]+)>")
+
+
+def includes_system_header(path: Path) -> bool:
+    for line in path.read_text(errors="replace").splitlines():
+        if m := ANGLE_INCLUDE.match(line):
+            name = m.group(1).strip()
+            if not (path.parent / name).is_file() and not (ROOT / name).is_file():
+                return True
+    return False
+
+
 def std_flag(path: Path) -> str:
     for line in path.read_text(errors="replace").lstrip("\n").splitlines():
         if not line.startswith("//"):
@@ -115,8 +131,11 @@ def main() -> int:
     # include path matters to the preprocessor.
     gcc = [os.environ["REFCC"], *(f for f in shlex.split(os.environ["REFCC_FLAGS"]) if f.startswith("-I"))]
 
-    matched, mismatched, skipped, gcc_failed = [], [], [], []
+    matched, mismatched, skipped, gcc_failed, system_header = [], [], [], [], []
     for path in files:
+        if includes_system_header(path):
+            system_header.append(path)
+            continue
         std = std_flag(path)
         ours = run([BIN, std, "-E", "-P", path])
         if ours.returncode != 0:
@@ -138,10 +157,13 @@ def main() -> int:
             print(f"skipped ({CRATE_NAME} rejects it): {path.relative_to(ROOT)}")
         for path in gcc_failed:
             print(f"skipped (gcc rejects it): {path.relative_to(ROOT)}")
+        for path in system_header:
+            print(f"skipped (system header text is implementation-defined): {path.relative_to(ROOT)}")
     compared = len(matched) + len(mismatched)
     print(
         f"{len(matched)}/{compared} match token for token "
-        f"({len(skipped)} skipped: {CRATE_NAME} rejects them; {len(gcc_failed)} skipped: gcc rejects them)"
+        f"({len(skipped)} skipped: {CRATE_NAME} rejects them; {len(gcc_failed)} skipped: gcc rejects them; "
+        f"{len(system_header)} skipped: system header text differs by implementation)"
     )
     return 0 if not mismatched else 1
 

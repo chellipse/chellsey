@@ -28,7 +28,7 @@ pub enum Kw {
     _break,
     case,
     char,
-    #[strum(serialize = "const")]
+    #[strum(serialize = "const", serialize = "__const", serialize = "__const__")]
     _const,
     constexpr,
     #[strum(serialize = "continue")]
@@ -43,6 +43,8 @@ pub enum Kw {
     _enum,
     #[strum(serialize = "extern")]
     _extern,
+    #[strum(serialize = "__extension__")]
+    extension,
     #[strum(serialize = "false")]
     _false,
     float,
@@ -57,6 +59,11 @@ pub enum Kw {
     long,
     nullptr,
     register,
+    #[strum(
+        serialize = "restrict",
+        serialize = "__restrict",
+        serialize = "__restrict__"
+    )]
     restrict,
     #[strum(serialize = "return")]
     _return,
@@ -81,6 +88,11 @@ pub enum Kw {
     union,
     unsigned,
     void,
+    #[strum(
+        serialize = "volatile",
+        serialize = "__volatile",
+        serialize = "__volatile__"
+    )]
     volatile,
     #[strum(serialize = "while")]
     _while,

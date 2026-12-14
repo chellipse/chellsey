@@ -8,8 +8,8 @@ use crate::ast::{
     self, AlignSpec, AlignSpecKind, ArrayDim, BinOp, CType, Derived, Designator, Enum, EnumDef,
     EnumRef, EnumSpec, Enumerator, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncSpecs, FuncTy,
     GenericAssoc, GenericCtrl, InitDeclarator, InitItem, Initializer, IntTy, Layout,
-    MAX_OBJECT_SIZE, Member, MemberDecl, OffsetofStep, ParsedBase, ParsedType, Quals, Record,
-    RecordDef, RecordKind, RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass,
+    MAX_OBJECT_SIZE, Member, MemberDecl, NULLPTR_T, OffsetofStep, ParsedBase, ParsedType, Quals,
+    Record, RecordDef, RecordKind, RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass,
     TranslationUnit, UnOp, VA_LIST,
 };
 use crate::checked::{
@@ -188,7 +188,10 @@ impl Default for OrdinaryScopes {
     fn default() -> Self {
         // gcc's predeclared `__builtin_va_list`: SysV's `__va_list_tag[1]`
         let va_list = CType::Array(Box::new(CType::VaListTag), Some(1));
-        let builtins = HashMap::from([(VA_LIST.to_owned(), ScopeEntry::Typedef(va_list))]);
+        let builtins = HashMap::from([
+            (VA_LIST.to_owned(), ScopeEntry::Typedef(va_list)),
+            (NULLPTR_T.to_owned(), ScopeEntry::Typedef(CType::Nullptr)),
+        ]);
         Self { scopes: vec![builtins] }
     }
 }
@@ -1297,6 +1300,10 @@ impl Sema {
         if name == "main" && defined {
             check_main_signature(&erase_func_ty(&ty), header.varargs, span)?;
         }
+        // An asm label identifies the entity by its symbol: a later plain
+        // declaration of the label's name is the same entity (as gcc's
+        // redirect declarations rely on)
+        let entity_key = header.asm_label.clone().unwrap_or_else(|| name.clone());
         // objects and functions with linkage share one name space of
         // entities (6.2.2p2), so an object entity of the name conflicts
         if matches!(
@@ -1308,7 +1315,7 @@ impl Sema {
                     | ScopeEntry::Enum { .. }
                     | ScopeEntry::Static { .. }
             )
-        ) || self.linked_objs.contains_key(&name)
+        ) || self.linked_objs.contains_key(&entity_key)
         {
             return Err(span
                 .clone()
@@ -1318,15 +1325,17 @@ impl Sema {
         // takes the linkage of the entity already declared (p4–p5)
         let is_static = header.storage == Some(StorageClass::Static);
 
-        let (func_id, visible_ty) = match self.extern_funcs.get(&name).copied() {
+        let (func_id, visible_ty) = match self.extern_funcs.get(&entity_key).copied() {
             None => {
                 let linkage = if is_static {
                     Linkage::Internal
                 } else {
                     Linkage::External
                 };
+                // an asm label renames the symbol, not the declared name
+                let entity_name = header.asm_label.clone().unwrap_or_else(|| name.clone());
                 let (_, func_id) = self.info.insert_func(
-                    name.clone(),
+                    entity_name,
                     erase_func_ty(&ty),
                     linkage,
                     defined,
@@ -1334,7 +1343,7 @@ impl Sema {
                     external_decl,
                     span.clone(),
                 );
-                self.extern_funcs.insert(name.clone(), func_id);
+                self.extern_funcs.insert(entity_key.clone(), func_id);
                 self.qual_funcs.insert(func_id, ty.clone());
                 (func_id, ty)
             }
@@ -2528,6 +2537,7 @@ impl Sema {
             attrs: item.ty.attrs.clone(),
             func_attrs: item.attrs.clone(),
             func_specs: item.func_specs,
+            asm_label: item.asm_label.clone(),
         })
     }
 
@@ -3282,7 +3292,16 @@ impl Sema {
     // ones. Linkage (6.2.2), the entity's composite type (6.2.7p2), and its
     // definition status (6.9.2) resolve here.
     fn declare_static(&mut self, item: InitDeclarator, file_scope: bool) -> Result<()> {
-        let InitDeclarator { span, name, ty: parsed, init, storage, attrs, func_specs } = item;
+        let InitDeclarator {
+            span,
+            name,
+            ty: parsed,
+            init,
+            storage,
+            attrs,
+            func_specs,
+            asm_label,
+        } = item;
         let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
         self.check_attrs(&attrs)?;
         check_func_specs(func_specs, "variable", Some(&name), &span)?;
@@ -3320,10 +3339,13 @@ impl Sema {
         if !file_scope && init.is_some() {
             return Err(err(format!("`{name}` has both `extern` and initializer")));
         }
-        if self.extern_funcs.contains_key(&name) {
+        // an asm label identifies the entity by its symbol, as for
+        // functions in `declare_func`
+        let entity_key = asm_label.clone().unwrap_or_else(|| name.clone());
+        if self.extern_funcs.contains_key(&entity_key) {
             return Err(err(format!("conflicting declaration of `{name}`")));
         }
-        let entity = self.linked_objs.get(&name).copied();
+        let entity = self.linked_objs.get(&entity_key).copied();
         // a visible declaration of the entity gives an `extern` its linkage
         // (6.2.2p4); one hidden by a no-linkage declaration does not
         let visible = match self.scopes.lookup(&name) {
@@ -3365,12 +3387,12 @@ impl Sema {
                 let readonly = is_readonly(&ty);
                 let id = self.info.insert_static(
                     Some(name.clone()),
-                    name.clone(),
+                    entity_key.clone(),
                     linkage,
                     readonly,
                     span.clone(),
                 );
-                self.linked_objs.insert(name.clone(), id);
+                self.linked_objs.insert(entity_key.clone(), id);
                 self.qual_statics.insert(id, ty.clone());
                 id
             }
@@ -6411,6 +6433,7 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
             attrs: spec_attrs,
             func_attrs,
             func_specs: item.func_specs,
+            asm_label: item.asm_label,
         },
         item.span,
     ))

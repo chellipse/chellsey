@@ -24,6 +24,82 @@ use crate::types::{LangMode, Std};
 const MAX_INCLUDE_DEPTH: usize = 200;
 const MAX_IF_EXPR_DEPTH: usize = 256;
 
+// The built-in system include directory holding this compiler's own
+// freestanding headers (src/headers/), searched after `-I`/`-isystem` and
+// before the system directories, like gcc's internal include dir. It is a
+// sentinel path: no such directory exists on disk.
+const BUILTIN_INCLUDE_DIR: &str = "<chellsey-builtin>";
+
+fn builtin_header(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "stdarg.h" => include_str!("../headers/stdarg.h"),
+        "stddef.h" => include_str!("../headers/stddef.h"),
+        "stdint.h" => include_str!("../headers/stdint.h"),
+        "limits.h" => include_str!("../headers/limits.h"),
+        "float.h" => include_str!("../headers/float.h"),
+        "stdbool.h" => include_str!("../headers/stdbool.h"),
+        "stdalign.h" => include_str!("../headers/stdalign.h"),
+        "stdnoreturn.h" => include_str!("../headers/stdnoreturn.h"),
+        "iso646.h" => include_str!("../headers/iso646.h"),
+        _ => return None,
+    })
+}
+
+fn is_builtin_path(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|p| p == Path::new(BUILTIN_INCLUDE_DIR))
+        && path
+            .file_name()
+            .is_some_and(|name| builtin_header(&name.to_string_lossy()).is_some())
+}
+
+// The system include tier after the built-in directory: gcc's
+// `C_INCLUDE_PATH`/`CPATH` environment directories, the `-I`/`-isystem`
+// directories the reference flags carry in this repo's dev shell
+// (`REFCC_FLAGS`, where glibc's headers live under nix), and finally the
+// usual Linux defaults.
+fn system_include_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for var in ["C_INCLUDE_PATH", "CPATH"] {
+        if let Ok(value) = std::env::var(var) {
+            dirs.extend(std::env::split_paths(&value));
+        }
+    }
+    if let Ok(flags) = std::env::var("REFCC_FLAGS") {
+        let mut toks = flags.split_whitespace().peekable();
+        while let Some(tok) = toks.next() {
+            let value = |toks: &mut std::iter::Peekable<std::str::SplitWhitespace<'_>>| {
+                toks.next().map(PathBuf::from)
+            };
+            if let Some(dir) = tok.strip_prefix("-I") {
+                if dir.is_empty() {
+                    if let Some(dir) = value(&mut toks) {
+                        dirs.push(dir);
+                    }
+                } else {
+                    dirs.push(PathBuf::from(dir));
+                }
+            } else if let Some(dir) = tok.strip_prefix("-isystem") {
+                if dir.is_empty() {
+                    if let Some(dir) = value(&mut toks) {
+                        dirs.push(dir);
+                    }
+                } else {
+                    dirs.push(PathBuf::from(dir));
+                }
+            }
+        }
+    }
+    for dir in [
+        "/usr/local/include",
+        "/usr/include",
+        "/usr/include/x86_64-linux-gnu",
+    ] {
+        dirs.push(PathBuf::from(dir));
+    }
+    dirs
+}
+
 // N3220 6.10.10.2. `__STDC_VERSION__` follows the language mode
 // (`Preprocessor::new`).
 const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
@@ -244,6 +320,8 @@ const TARGET_MACROS: &str = "\
 #define __LDBL_HAS_QUIET_NAN__ 1
 #define __LDBL_IS_IEC_60559__ 1
 #define __DECIMAL_DIG__ 21
+#define __USER_LABEL_PREFIX__
+#define __REGISTER_PREFIX__
 ";
 
 // gcc's GNU-mode-only spellings without leading underscores (plus the C23
@@ -708,8 +786,14 @@ impl<'a> Preprocessor<'a> {
             loaded: HashMap::new(),
             once_files: HashSet::new(),
             events: None,
-            // The standard directory for `<...>` names is the cwd.
-            search: vec![PathBuf::from(".")],
+            // The standard directories for `<...>` names: the built-in
+            // freestanding headers, then the cwd, then the system tier.
+            // `with_options` splices the user's `-I`/`-isystem` ahead of
+            // all of these and `-idirafter` behind them.
+            search: std::iter::once(PathBuf::from(BUILTIN_INCLUDE_DIR))
+                .chain(std::iter::once(PathBuf::from(".")))
+                .chain(system_include_dirs())
+                .collect(),
             angle_start: 0,
             found_in: HashMap::new(),
             command_line: Vec::new(),
@@ -824,6 +908,13 @@ impl<'a> Preprocessor<'a> {
 
     fn load_file(&mut self, path: &Path) -> Result<SourceId> {
         if let Some(&id) = self.loaded.get(path) {
+            return Ok(id);
+        }
+        if is_builtin_path(path) {
+            let name = path.file_name().unwrap().to_string_lossy();
+            let text = builtin_header(&name).expect("is_builtin_path checked the name");
+            let id = self.sm.add_source(text, path.to_path_buf());
+            self.loaded.insert(path.to_path_buf(), id);
             return Ok(id);
         }
         let buf = fs::read_to_string(path)?;
@@ -1182,7 +1273,11 @@ impl<'a> Preprocessor<'a> {
         };
         for (i, dir) in self.search.iter().enumerate().skip(start) {
             let path = dir.join(&header.name);
-            if open_readable_file(&path).is_ok() {
+            if dir == Path::new(BUILTIN_INCLUDE_DIR) {
+                if builtin_header(&header.name).is_some() {
+                    return (path, Some(i));
+                }
+            } else if open_readable_file(&path).is_ok() {
                 return (path, Some(i));
             }
         }
@@ -1280,8 +1375,12 @@ impl<'a> Preprocessor<'a> {
         }
         let (path, found) = self.find_include(current_src, &header, name.text == "include_next");
         let anchor = rest.first().unwrap_or(name);
-        let path = fs::canonicalize(&path)
-            .map_err(|e| anchor.err(format!("cannot include {}: {e}", path.display())))?;
+        let path = if is_builtin_path(&path) {
+            path
+        } else {
+            fs::canonicalize(&path)
+                .map_err(|e| anchor.err(format!("cannot include {}: {e}", path.display())))?
+        };
         if self.once_files.contains(&path) {
             return Ok(false);
         }
@@ -2098,7 +2197,7 @@ impl<'t, 'p> Eval<'t, 'p> {
             return Err(extra.err("extra tokens in `__has_include`").into());
         }
         let (path, _) = self.pp.find_include(self.current_src, &header, false);
-        let found = live && open_readable_file(&path).is_ok();
+        let found = live && (is_builtin_path(&path) || open_readable_file(&path).is_ok());
         Ok(PPInt::Signed(found as i64))
     }
 

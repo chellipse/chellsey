@@ -347,6 +347,9 @@ pub const SIZE_T: IntTy = IntTy::ULong;
 /// gcc's predeclared typedef name for `va_list` (7.16), an array of one
 /// `CType::VaListTag`; `<stdarg.h>` builds on it and the `__builtin_va_*`s.
 pub const VA_LIST: &str = "__builtin_va_list";
+// The predeclared `nullptr_t` spelling <stddef.h> aliases in C23 (the type
+// itself has no declarator syntax, like `__builtin_va_list`'s pointee)
+pub const NULLPTR_T: &str = "__builtin_nullptr_t";
 /// The largest object size: `ptrdiff_t` must span any object (6.5.7p10).
 pub const MAX_OBJECT_SIZE: u64 = i64::MAX as u64;
 
@@ -1054,6 +1057,9 @@ pub struct FuncHeader {
     pub attrs: Vec<Attr>,
     pub func_attrs: Vec<Attr>,
     pub func_specs: FuncSpecs,
+    // GNU asm label (`name __asm__("alias")`): the symbol the entity is
+    // emitted and linked under, where the declared name stays `name`
+    pub asm_label: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1093,6 +1099,8 @@ pub struct InitDeclarator {
     pub storage: Option<StorageClass>,
     pub attrs: Vec<Attr>,
     pub func_specs: FuncSpecs,
+    // GNU asm label after the declarator, when present (see `FuncHeader`)
+    pub asm_label: Option<String>,
 }
 
 /// An initializer (N3220 6.7.10): an assignment expression, or a braced list
