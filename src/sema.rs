@@ -3255,6 +3255,9 @@ impl Sema {
                 clear_range(out, offset, layout_of(ty).size);
                 self.init_string(ty, offset, &value, enc, &span, out)?;
             }
+            Initializer::Expr(e) if matches!(e.kind, ExprKind::CompoundLit(..)) => {
+                self.init_compound_sub(ty, offset, e, rest, out)?;
+            }
             Initializer::Expr(e) => {
                 let span = e.span.clone();
                 let value = self.check_maybe_void(e)?;
@@ -3262,6 +3265,74 @@ impl Sema {
             }
         }
         Ok(())
+    }
+
+    // A compound literal as an initializer (6.7.10p13): of scalar or
+    // record type it initializes the object from its value. When the
+    // literal has static storage its braced list can stand in for the
+    // object's own, so a static object's image folds from the same
+    // stores; an automatic literal contributes its loaded or copied
+    // value, as any other lvalue does.
+    fn init_compound_sub(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        e: Expr,
+        rest: &mut InitItems,
+        out: &mut Vec<(u64, InitValue)>,
+    ) -> Result<()> {
+        let span = e.span.clone();
+        let ExprKind::CompoundLit(parsed, storage, init) = e.kind else {
+            unreachable!("init_compound_sub takes a compound literal");
+        };
+        let cty = self.resolve_type(parsed, &span)?;
+        let static_storage = match storage.class {
+            Some(StorageClass::Static) => true,
+            Some(_) => false,
+            None => self.current_func.is_none(),
+        };
+        if static_storage {
+            let flatten = match (ty.unqual_top(), cty.unqual_top()) {
+                (CType::Record(_), CType::Record(_)) => {
+                    ty.without_top_quals().compatible(&cty.without_top_quals())
+                }
+                _ => {
+                    let placeholder = |s: CType| {
+                        let sty = scalar_ty_of(&s);
+                        let val = match sty {
+                            ScalarTy::Int(i) => ValExpr::int_lit(0, i, span.clone()),
+                            ScalarTy::Ptr => ValExpr::convert(
+                                ValExpr::int_lit(0, IntTy::Int, span.clone()),
+                                ScalarTy::Ptr,
+                                span.clone(),
+                            ),
+                            f => ValExpr::float_lit(0.0, f, span.clone()),
+                        };
+                        CheckedVal::from_scalar(val, s, ConstVal::NotIce)
+                    };
+                    match (
+                        into_supported_scalar(ty.clone()).ok(),
+                        into_supported_scalar(cty.clone()).ok(),
+                    ) {
+                        (Some(dst), Some(src)) => convert_assign(&dst, placeholder(src)).is_ok(),
+                        _ => false,
+                    }
+                }
+            };
+            if flatten {
+                let Initializer::List { items, span: list_span } = *init else {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("compound literal requires an initializer list")));
+                };
+                clear_range(out, offset, layout_of(ty).size);
+                self.init_braced(ty, offset, items, &list_span, out)?;
+                return Ok(());
+            }
+        }
+        let place = self.compound_place(cty, storage, *init, &span)?;
+        let value = rvalue_conversion(place)?;
+        self.init_value(ty, offset, value, &span, rest, out)
     }
 
     /// A character or wide-character array from a compatible string literal
@@ -3953,14 +4024,21 @@ impl Sema {
                 if can_init_array_from_string(&ty, *enc)
         );
         let init = match init {
-            // a braced list, or a string literal for a compatible array,
-            // flattens as an automatic object's does (6.7.10p11); every
-            // store must then be constant
-            Initializer::Expr(e) if !string => e,
+            // a braced list, a string literal for a compatible array, or a
+            // compound literal (whose own list `init_sub` flattens against
+            // a scalar or record object) flattens as an automatic object's
+            // does (6.7.10p11); every store must then be constant
+            Initializer::Expr(e) if !string && !matches!(e.kind, ExprKind::CompoundLit(..)) => e,
             init => {
                 let mut stores = Vec::new();
                 let ty = match (ty.unqual_top(), init) {
-                    (CType::Array(elem, None), init) => {
+                    (CType::Array(elem, None), init)
+                        if matches!(
+                            init,
+                            Initializer::List { .. }
+                                | Initializer::Expr(Expr { kind: ExprKind::StrLit { .. }, .. })
+                        ) =>
+                    {
                         let len = match init {
                             Initializer::List { items, span } => {
                                 self.init_braced(&ty, 0, items, &span, &mut stores)?
