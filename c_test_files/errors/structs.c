@@ -17,6 +17,15 @@ int main(void) { int *q = 0; return q->x; }
 struct q;
 int main(void) { struct q x; return 0; }
 // ---
+// error: storage size of `x` isn't known
+typedef struct q Q;
+int main(void) { Q x; return 0; }
+// ---
+// error: `struct p` has no member named `x`
+typedef int T;
+struct p { T T; };
+int main(void) { struct p a; a.T = 1; T b = 2; struct p *q = &a; return q->x + b; }
+// ---
 // error: invalid use of incomplete type `struct q`
 struct q;
 int f(struct q *p) { return p->x; }
