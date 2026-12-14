@@ -481,21 +481,36 @@ impl FnGen {
             (true, ScalarTy::Int(IntTy::Bool)) => {
                 return self.test_nonzero(items, val, from, span);
             }
-            (true, ScalarTy::Double) => CastKind::FExt,
-            (true, ScalarTy::Float) => CastKind::FTrunc,
+            (true, _) if to.is_float() => {
+                let (f, t) = (from.machine_ty(), to.machine_ty());
+                if t.float_rank() > f.float_rank() {
+                    CastKind::FExt(f, t)
+                } else {
+                    CastKind::FTrunc(f, t)
+                }
+            }
             (true, _) if u64_ty(to) => CastKind::FToUI(from.machine_ty()),
             (true, _) => CastKind::FToSI(from.machine_ty()),
             (false, _) if u64_ty(from) => CastKind::UIToF(to.machine_ty()),
             (false, _) => CastKind::SIToF(to.machine_ty()),
         };
         let single = to == ScalarTy::Float;
+        // an `FConst` at `f80` stands for its exact value, so widening it is
+        // free and narrowing it back rounds only the once `as` does
         let folded = match (val, kind) {
+            (Value::Const(c), CastKind::SIToF(Type::F80)) => {
+                return Value::F80Const(F80::from_int(c < 0, c.unsigned_abs()));
+            }
+            (Value::Const(c), CastKind::UIToF(Type::F80)) => {
+                return Value::F80Const(F80::from_int(false, c as u64));
+            }
             (Value::Const(c), CastKind::SIToF(_)) if single => Some(f64::from(c as f32)),
             (Value::Const(c), CastKind::SIToF(_)) => Some(c as f64),
             (Value::Const(c), CastKind::UIToF(_)) if single => Some(f64::from(c as u64 as f32)),
             (Value::Const(c), CastKind::UIToF(_)) => Some(c as u64 as f64),
-            (Value::FConst(x), CastKind::FExt) => Some(x),
-            (Value::FConst(x), CastKind::FTrunc) => Some(f64::from(x as f32)),
+            (Value::FConst(x), CastKind::FExt(..)) => Some(x),
+            (Value::FConst(x), CastKind::FTrunc(_, Type::F64)) => Some(x),
+            (Value::FConst(x), CastKind::FTrunc(_, _)) => Some(f64::from(x as f32)),
             _ => None,
         };
         if let Some(x) = folded {

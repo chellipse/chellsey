@@ -157,6 +157,59 @@ impl FAluOp {
     }
 }
 
+impl FAluOp {
+    // `f<op>p st(1), st` (`DE /r`-style register form): st(1) = st(1) op
+    // st(0), then pop — Intel operand order, which GNU as's Intel mode keeps
+    fn x87_popping(self) -> (u8, &'static str) {
+        match self {
+            FAluOp::Add => (0xC1, "faddp"),
+            FAluOp::Mul => (0xC9, "fmulp"),
+            FAluOp::Sub => (0xE9, "fsubp"),
+            FAluOp::Div => (0xF9, "fdivp"),
+        }
+    }
+}
+
+/// An x87 memory operand's format: the IEEE reals `fld`/`fstp` move
+/// (converting to and from the 80-bit register format), and the 64-bit
+/// integer `fild`/`fistp` move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X87Mem {
+    F32,
+    F64,
+    F80,
+    I64,
+}
+
+impl X87Mem {
+    pub fn from_float(width: FloatWidth) -> Self {
+        match width {
+            FloatWidth::F32 => Self::F32,
+            FloatWidth::F64 => Self::F64,
+        }
+    }
+
+    // (opcode, ModRM reg field, mnemonic, size) of the load and of the
+    // store-and-pop forms
+    fn load(self) -> (u8, u8, &'static str, &'static str) {
+        match self {
+            Self::F32 => (0xD9, 0, "fld", "dword"),
+            Self::F64 => (0xDD, 0, "fld", "qword"),
+            Self::F80 => (0xDB, 5, "fld", "tbyte"),
+            Self::I64 => (0xDF, 5, "fild", "qword"),
+        }
+    }
+
+    fn store_pop(self) -> (u8, u8, &'static str, &'static str) {
+        match self {
+            Self::F32 => (0xD9, 3, "fstp", "dword"),
+            Self::F64 => (0xDD, 3, "fstp", "qword"),
+            Self::F80 => (0xDB, 7, "fstp", "tbyte"),
+            Self::I64 => (0xDF, 7, "fistp", "qword"),
+        }
+    }
+}
+
 // The scalar-single / scalar-double mandatory prefix and mnemonic suffix.
 fn sse_prefix(width: FloatWidth) -> (u8, &'static str) {
     match width {
@@ -440,6 +493,19 @@ pub enum MInst {
     Lea { dst: Reg, addr: Mem },
     // `call target`: through a function pointer held in a register
     CallIndirect { target: Reg },
+    // x87 (`long double`): push a memory operand / store it and pop
+    Fld { addr: Mem, fmt: X87Mem },
+    Fstp { addr: Mem, fmt: X87Mem },
+    // `f<op>p st(1), st`: st(1) = st(1) op st(0), pop
+    FArithP { op: FAluOp },
+    Fchs,
+    // `fucomip st, st(1)`: ZF/PF/CF as `ucomis*` sets them, then pop
+    Fucomip,
+    // `fstp st(0)`: discard the top of the register stack
+    FPop,
+    // store / load the x87 control word (rounding control lives there)
+    Fnstcw { addr: Mem },
+    Fldcw { addr: Mem },
 }
 
 /// Selected machine code for one function — the artifact shared by assembly
@@ -624,6 +690,13 @@ impl Encoder {
             Mem::Outgoing(off) => self.mem_rsp(reg, off.disp()),
             Mem::Indirect(base) => self.mem_indirect(reg, base.code()),
         }
+    }
+
+    // an x87 memory form: `opcode /ext`, REX only for an extended base
+    fn x87_mem(&mut self, opcode: u8, ext: u8, addr: Mem) {
+        self.rex(false, 0, addr.base_code(), false);
+        self.b(opcode);
+        self.mem(ext, addr);
     }
 }
 
@@ -900,6 +973,20 @@ impl InstSink for Encoder {
                 self.b(0xFF);
                 self.modrm(0b11, 2, target.code());
             }
+            MInst::Fld { addr, fmt } => {
+                let (opcode, ext, ..) = fmt.load();
+                self.x87_mem(opcode, ext, addr);
+            }
+            MInst::Fstp { addr, fmt } => {
+                let (opcode, ext, ..) = fmt.store_pop();
+                self.x87_mem(opcode, ext, addr);
+            }
+            MInst::Fnstcw { addr } => self.x87_mem(0xD9, 7, addr),
+            MInst::Fldcw { addr } => self.x87_mem(0xD9, 5, addr),
+            MInst::FArithP { op } => self.out.extend_from_slice(&[0xDE, op.x87_popping().0]),
+            MInst::Fchs => self.out.extend_from_slice(&[0xD9, 0xE0]),
+            MInst::Fucomip => self.out.extend_from_slice(&[0xDF, 0xE9]),
+            MInst::FPop => self.out.extend_from_slice(&[0xDD, 0xD8]),
         }
     }
 
@@ -1114,6 +1201,26 @@ impl InstSink for AsmRenderer {
             MInst::CallIndirect { target } => {
                 let _ = write!(self.out, "call {}", target.name64());
             }
+            MInst::Fld { addr, fmt } => {
+                let (_, _, op, size) = fmt.load();
+                let _ = write!(self.out, "{op} {size} ptr {addr}");
+            }
+            MInst::Fstp { addr, fmt } => {
+                let (_, _, op, size) = fmt.store_pop();
+                let _ = write!(self.out, "{op} {size} ptr {addr}");
+            }
+            MInst::Fnstcw { addr } => {
+                let _ = write!(self.out, "fnstcw word ptr {addr}");
+            }
+            MInst::Fldcw { addr } => {
+                let _ = write!(self.out, "fldcw word ptr {addr}");
+            }
+            MInst::FArithP { op } => {
+                let _ = write!(self.out, "{} st(1), st", op.x87_popping().1);
+            }
+            MInst::Fchs => self.out.push_str("fchs"),
+            MInst::Fucomip => self.out.push_str("fucomip st, st(1)"),
+            MInst::FPop => self.out.push_str("fstp st(0)"),
         }
         self.out.push('\n');
     }
@@ -1444,6 +1551,18 @@ mod tests {
                 }
             }
         }
+        for &addr in &sample_mems {
+            for fmt in [X87Mem::F32, X87Mem::F64, X87Mem::F80, X87Mem::I64] {
+                insts.push(MInst::Fld { addr, fmt });
+                insts.push(MInst::Fstp { addr, fmt });
+            }
+            insts.push(MInst::Fnstcw { addr });
+            insts.push(MInst::Fldcw { addr });
+        }
+        for op in [FAluOp::Add, FAluOp::Sub, FAluOp::Mul, FAluOp::Div] {
+            insts.push(MInst::FArithP { op });
+        }
+        insts.extend([MInst::Fchs, MInst::Fucomip, MInst::FPop]);
         for &cc in &all_ccs {
             insts.push(MInst::JmpCc { cc, target: LabelId(1) });
         }

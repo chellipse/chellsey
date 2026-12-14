@@ -407,6 +407,9 @@ impl Checker<'_> {
             Value::FConst(_) if !target.is_float() => {
                 Err(format!("{ctx}: float constant passed for {target}"))
             }
+            Value::F80Const(_) if target != Type::F80 => {
+                Err(format!("{ctx}: f80 constant passed for {target}"))
+            }
             Value::Temp(t) => {
                 let shape = self.defined[&t];
                 if !shape.fits(target) {
@@ -414,7 +417,7 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
-            Value::Const(_) | Value::FConst(_) => Ok(()),
+            Value::Const(_) | Value::FConst(_) | Value::F80Const(_) => Ok(()),
         }
     }
 

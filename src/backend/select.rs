@@ -4,9 +4,8 @@
 //! alignment, and return value moves all consume the `CallConv` and its
 //! validated `TransportPlan` instead of embedding calling-convention rules here.
 
-use std::num::NonZeroI32;
-
 use std::collections::HashMap;
+use std::num::NonZeroI32;
 
 use anyhow::anyhow;
 
@@ -18,11 +17,11 @@ use super::abi::{
 use super::machine::{
     AluOp, Cc, DataRelocRecord, DataSection, EncodedData, Extend, FAluOp, FloatWidth, FrameOffset,
     FrameSize, IncomingOffset, LabelId, LoadMode, MFunc, MInst, MProgram, Mem, NarrowWidth,
-    OutgoingOffset, Reg, ScalarWidth, ShiftOp, Xmm,
+    OutgoingOffset, Reg, ScalarWidth, ShiftOp, X87Mem, Xmm,
 };
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
-    self, Callee, CastKind, FBinOp, FPred, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit,
+    self, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit,
     IBinOp, IPred, IdMap, IdTable, InstKind, RegId, Signature, SlotId, Terminator, Type, Value,
 };
 
@@ -36,9 +35,15 @@ const SPILL_WIDTH: ScalarWidth = ScalarWidth::B8;
 /// at `[rbp - SPILL_WIDTH*(v+1)]`, sized/aligned local objects below them,
 /// incoming stack parameters above `rbp`, and a fixed outgoing call-argument
 /// area at `[rsp + 0..outgoing]` sized to the maximum over the function's calls.
+/// An `f80` register's value outgrows its eightbyte, so it spills to its own
+/// 16-byte slot below the fixed ones instead; a function touching `f80` also
+/// gets one 16-byte x87 scratch slot (constants headed for `fld`, the saved
+/// and the truncating control word).
 #[derive(Debug, Clone)]
 pub struct FrameLayout {
     spills: u32,
+    wide_spills: HashMap<RegId, FrameOffset>,
+    x87_scratch: Option<FrameOffset>,
     locals: Vec<FrameOffset>,
     incoming_base: u32,
     incoming: u32,
@@ -60,6 +65,7 @@ const STAGE_BYTES: usize = 8 * 14;
 impl FrameLayout {
     pub fn compute<'a, C: CallConv>(
         func: &ir::Function,
+        decls: &IdTable<FuncId, FuncDecl>,
         _abi: &C,
         callee: &TransportPlan<C::Reg>,
         calls: impl IntoIterator<Item = &'a TransportPlan<C::Reg>>,
@@ -106,6 +112,29 @@ impl FrameLayout {
         let mut used = spills_usize
             .checked_mul(SPILL_WIDTH.bytes())
             .ok_or_else(too_large)?;
+        let slot16 = |used: &mut usize| -> Result<FrameOffset> {
+            *used = used
+                .checked_next_multiple_of(16)
+                .and_then(|n| n.checked_add(16))
+                .ok_or_else(too_large)?;
+            Ok(FrameOffset::new(
+                -i32::try_from(*used).map_err(|_| too_large())?,
+            ))
+        };
+        let insts = || func.blocks.iter().flat_map(|b| b.insts.iter());
+        let mut wide_spills = HashMap::new();
+        for inst in insts() {
+            if let Some(dst) = inst.dst()
+                && dst_type(&inst.kind, decls) == Some(Type::F80)
+            {
+                wide_spills.insert(dst, slot16(&mut used)?);
+            }
+        }
+        let sig = &decls[func.id].sig;
+        let x87 = !wide_spills.is_empty()
+            || sig_mentions_f80(sig)
+            || insts().any(|i| mentions_f80(&i.kind, decls));
+        let x87_scratch = if x87 { Some(slot16(&mut used)?) } else { None };
         let mut locals = Vec::with_capacity(func.slots.len());
         let mut reserve = |size: usize, align: usize| -> Result<FrameOffset> {
             used = used
@@ -152,6 +181,8 @@ impl FrameLayout {
         let alloc = NonZeroI32::new(size).map(FrameSize::new);
         Ok(Self {
             spills,
+            wide_spills,
+            x87_scratch,
             locals,
             incoming_base,
             incoming,
@@ -173,8 +204,36 @@ impl FrameLayout {
 
     pub fn spill(&self, reg: RegId) -> FrameOffset {
         debug_assert!(reg.0 < self.spills, "spill register {reg} out of bounds");
+        if let Some(&wide) = self.wide_spills.get(&reg) {
+            return wide;
+        }
         let slot_bytes = SPILL_WIDTH.bytes() as i32;
         FrameOffset::new(-slot_bytes * (reg.0 as i32 + 1))
+    }
+
+    /// The x87 scratch slot, `byte` bytes in; only a function touching `f80`
+    /// has one.
+    pub fn x87_scratch(&self, byte: i32) -> Option<FrameOffset> {
+        debug_assert!((0..16).contains(&byte));
+        self.x87_scratch.map(|s| FrameOffset::new(s.disp() + byte))
+    }
+
+    /// A memory-passed `long double` parameter's 16-byte incoming slot.
+    pub fn incoming_x87(&self, offset: u32) -> IncomingOffset {
+        debug_assert!(
+            offset + 16 <= self.incoming,
+            "incoming x87 argument out of bounds"
+        );
+        IncomingOffset::new(self.incoming_base as i32 + offset as i32)
+    }
+
+    /// A memory-passed `long double` argument's 16-byte outgoing slot.
+    pub fn outgoing_x87(&self, offset: u32) -> OutgoingOffset {
+        debug_assert!(
+            offset + 16 <= self.outgoing,
+            "outgoing x87 argument out of bounds"
+        );
+        OutgoingOffset::new(offset as i32)
     }
 
     pub fn try_local(&self, slot: SlotId) -> Option<FrameOffset> {
@@ -333,7 +392,7 @@ fn select_function<C: CallConv<Reg = Reg>>(
     let all_plans = call_plans
         .values()
         .chain(indirect_plans.iter().map(|(_, p)| p));
-    let frame = FrameLayout::compute(func, abi, &plan, all_plans, &agg_calls)?;
+    let frame = FrameLayout::compute(func, decls, abi, &plan, all_plans, &agg_calls)?;
     let next_label = Cell::new(func.blocks.len() as u32);
     let sel = FuncSel {
         func,
@@ -380,6 +439,12 @@ impl<'a> FuncSel<'a> {
         for (i, reg, width) in self.plan.xmm_args() {
             let offset = self.local_offset(SlotId(i as u32), &self.func.span)?;
             code.push(MInst::FStore { addr: Mem::Frame(offset), src: reg, width });
+        }
+        for (i, offset) in self.plan.x87_args() {
+            let local = self.local_offset(SlotId(i as u32), &self.func.span)?;
+            let addr = Mem::Incoming(self.frame.incoming_x87(offset));
+            code.push(MInst::Fld { addr, fmt: X87Mem::F80 });
+            code.push(MInst::Fstp { addr: Mem::Frame(local), fmt: X87Mem::F80 });
         }
         // Register aggregates land eightbyte by eightbyte in their (padded)
         // slots; the hidden return-storage pointer is kept for `ret`.
@@ -447,7 +512,7 @@ impl<'a> FuncSel<'a> {
                 addr: Mem::Frame(self.frame.spill(n)),
                 mode: LoadMode::from_width(SPILL_WIDTH, Extend::Zero),
             }),
-            Value::FConst(_) => {
+            Value::FConst(_) | Value::F80Const(_) => {
                 return Err(diag(
                     &self.func.span,
                     "floating-point operands are not yet supported in codegen (TBD)",
@@ -509,6 +574,12 @@ impl<'a> FuncSel<'a> {
                     "internal: integer constant used as a float operand",
                 ));
             }
+            Value::F80Const(_) => {
+                return Err(diag(
+                    &self.func.span,
+                    "internal: `f80` constant used as an SSE operand",
+                ));
+            }
         }
         Ok(())
     }
@@ -517,19 +588,161 @@ impl<'a> FuncSel<'a> {
         code.push(MInst::FStore { addr: Mem::Frame(self.frame.spill(dst)), src, width });
     }
 
+    fn x87_scratch(&self, byte: i32) -> Result<FrameOffset> {
+        self.frame.x87_scratch(byte).ok_or_else(|| {
+            diag(
+                &self.func.span,
+                "internal: x87 operation without a scratch slot",
+            )
+        })
+    }
+
+    // Write `x`'s ten bytes to the x87 scratch slot (through `rax`).
+    fn materialize_f80(&self, x: F80, code: &mut Vec<MInst>) -> Result<Mem> {
+        let (lo, hi) = (self.x87_scratch(0)?, self.x87_scratch(8)?);
+        code.push(MInst::MovImm { dst: Reg::Rax, imm: x.mant as i64 });
+        code.push(MInst::Store { addr: Mem::Frame(lo), src: Reg::Rax, width: ScalarWidth::B8 });
+        code.push(MInst::MovImm { dst: Reg::Rax, imm: i64::from(x.sign_exp) });
+        code.push(MInst::Store { addr: Mem::Frame(hi), src: Reg::Rax, width: ScalarWidth::B2 });
+        Ok(Mem::Frame(lo))
+    }
+
+    /// Push a float value of type `ty` onto the x87 stack: a register from
+    /// its spill slot in its own format, a constant as its exact `f80`.
+    fn fld(&self, v: &Value, ty: Type, code: &mut Vec<MInst>) -> Result<()> {
+        let (addr, fmt) = match (*v, ty) {
+            (Value::Reg(n), Type::F80) => (Mem::Frame(self.frame.spill(n)), X87Mem::F80),
+            (Value::Reg(n), _) => {
+                let width = fwidth(ty, &self.func.span)?;
+                (Mem::Frame(self.frame.spill(n)), X87Mem::from_float(width))
+            }
+            (Value::FConst(x), _) => (self.materialize_f80(F80::from_f64(x), code)?, X87Mem::F80),
+            (Value::F80Const(x), Type::F80) => (self.materialize_f80(x, code)?, X87Mem::F80),
+            _ => {
+                return Err(diag(
+                    &self.func.span,
+                    &format!("internal: non-float value used as `{ty}`"),
+                ));
+            }
+        };
+        code.push(MInst::Fld { addr, fmt });
+        Ok(())
+    }
+
+    fn fstp_spill(&self, dst: RegId, code: &mut Vec<MInst>) {
+        code.push(MInst::Fstp { addr: Mem::Frame(self.frame.spill(dst)), fmt: X87Mem::F80 });
+    }
+
+    // Pop st(0) into the qword at `dst`, truncated toward zero: `fistp`
+    // rounds per the control word, so switch its rounding control to
+    // chop (RC = 11) around it, as gcc does without SSE3's `fisttp`.
+    fn fistp_trunc(&self, dst: Mem, code: &mut Vec<MInst>) -> Result<()> {
+        let (saved, chop) = (
+            Mem::Frame(self.x87_scratch(0)?),
+            Mem::Frame(self.x87_scratch(2)?),
+        );
+        code.push(MInst::Fnstcw { addr: saved });
+        code.push(MInst::Load {
+            dst: Reg::Rax,
+            addr: saved,
+            mode: LoadMode::Narrow { width: NarrowWidth::B2, ext: Extend::Zero },
+        });
+        code.push(MInst::MovImm { dst: Reg::Rcx, imm: 0x0C00 });
+        code.push(MInst::Alu { op: AluOp::Or, dst: Reg::Rax, src: Reg::Rcx });
+        code.push(MInst::Store { addr: chop, src: Reg::Rax, width: ScalarWidth::B2 });
+        code.push(MInst::Fldcw { addr: chop });
+        code.push(MInst::Fstp { addr: dst, fmt: X87Mem::I64 });
+        code.push(MInst::Fldcw { addr: saved });
+        Ok(())
+    }
+
+    // A conversion with an `f80` side (the other an integer or a narrower
+    // float). Values meet the x87 stack through memory only.
+    fn convert_x87(
+        &self,
+        dst: RegId,
+        kind: CastKind,
+        val: &Value,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        let span = &self.func.span;
+        let out = Mem::Frame(self.frame.spill(dst));
+        match kind {
+            // `fild` reads the canonical qword as signed; a `u64` with its top
+            // bit set came out 2^64 too small, and adding 2^64 is exact
+            CastKind::SIToF(_) | CastKind::UIToF(_) => {
+                self.load_val(val, Reg::Rax, code)?;
+                code.push(MInst::Store { addr: out, src: Reg::Rax, width: ScalarWidth::B8 });
+                code.push(MInst::Fld { addr: out, fmt: X87Mem::I64 });
+                if matches!(kind, CastKind::UIToF(_)) {
+                    let done = self.new_label();
+                    code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
+                    code.push(MInst::JmpCc { cc: Cc::Ge, target: done });
+                    let two64 = self.materialize_f80(F80::round(false, 1, 64, false), code)?;
+                    code.push(MInst::Fld { addr: two64, fmt: X87Mem::F80 });
+                    code.push(MInst::FArithP { op: FAluOp::Add });
+                    code.push(MInst::Label(done));
+                }
+                self.fstp_spill(dst, code);
+            }
+            CastKind::FToSI(_) => {
+                self.fld(val, Type::F80, code)?;
+                self.fistp_trunc(out, code)?;
+            }
+            // below 2^63 a plain truncation; at or above, truncate `x - 2^63`
+            // and set the top bit back (gcc's sequence)
+            CastKind::FToUI(_) => {
+                let (big, done) = (self.new_label(), self.new_label());
+                self.fld(val, Type::F80, code)?;
+                let two63 = self.materialize_f80(F80::round(false, 1, 63, false), code)?;
+                code.push(MInst::Fld { addr: two63, fmt: X87Mem::F80 });
+                // compares 2^63 (st0) with x (st1): CF or ZF when x >= 2^63
+                code.push(MInst::Fucomip);
+                code.push(MInst::JmpCc { cc: Cc::Be, target: big });
+                self.fistp_trunc(out, code)?;
+                code.push(MInst::Jmp(done));
+                code.push(MInst::Label(big));
+                code.push(MInst::Fld { addr: two63, fmt: X87Mem::F80 });
+                code.push(MInst::FArithP { op: FAluOp::Sub });
+                self.fistp_trunc(out, code)?;
+                code.push(MInst::Load { dst: Reg::Rax, addr: out, mode: LoadMode::Qword });
+                code.push(MInst::MovImm { dst: Reg::Rcx, imm: i64::MIN });
+                code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rax, src: Reg::Rcx });
+                code.push(MInst::Store { addr: out, src: Reg::Rax, width: ScalarWidth::B8 });
+                code.push(MInst::Label(done));
+            }
+            // `fld` widens exactly; `fstp` to a narrower format rounds once
+            CastKind::FExt(from, _) => {
+                self.fld(val, from, code)?;
+                self.fstp_spill(dst, code);
+            }
+            CastKind::FTrunc(_, to) => {
+                self.fld(val, Type::F80, code)?;
+                let fmt = X87Mem::from_float(fwidth(to, span)?);
+                code.push(MInst::Fstp { addr: out, fmt });
+            }
+            _ => unreachable!("integer conversions are selected in `convert`"),
+        }
+        Ok(())
+    }
+
     // `ucomis*` + `setcc`: `>`/`>=` test CF/ZF directly (CF is set when
     // unordered, so NaN reads false); `<`/`<=` swap the operands into that
     // form; `==`/`!=` also consult PF, which only NaN sets.
     fn fcmp(&self, pred: FPred, width: FloatWidth, code: &mut Vec<MInst>) {
-        let (a, b, cc) = match pred {
-            FPred::OGt => (Xmm::X0, Xmm::X1, Cc::A),
-            FPred::OGe => (Xmm::X0, Xmm::X1, Cc::Ae),
-            FPred::OLt => (Xmm::X1, Xmm::X0, Cc::A),
-            FPred::OLe => (Xmm::X1, Xmm::X0, Cc::Ae),
-            FPred::OEq => (Xmm::X0, Xmm::X1, Cc::E),
-            FPred::UNe => (Xmm::X0, Xmm::X1, Cc::Ne),
+        let (swap, cc) = fcmp_flags(pred);
+        let (a, b) = if swap {
+            (Xmm::X1, Xmm::X0)
+        } else {
+            (Xmm::X0, Xmm::X1)
         };
         code.push(MInst::Ucomi { width, a, b });
+        self.fcmp_result(pred, cc, code);
+    }
+
+    // The 0/1 `rax` of an `fcmp` from the flags of comparing its (possibly
+    // swapped) operands, `fcmp_flags` picked `cc`.
+    fn fcmp_result(&self, pred: FPred, cc: Cc, code: &mut Vec<MInst>) {
         code.push(MInst::SetCc { cc, dst: Reg::Rax });
         match pred {
             FPred::OEq => {
@@ -593,6 +806,10 @@ impl<'a> FuncSel<'a> {
             unreachable!("convert() takes a Convert instruction");
         };
         let span = &inst.span;
+        let (from, to) = kind.float_sides();
+        if from == Some(Type::F80) || to == Some(Type::F80) {
+            return self.convert_x87(*dst, *kind, val, code);
+        }
         match *kind {
             CastKind::SIToF(t) | CastKind::UIToF(t) => {
                 let width = fwidth(t, span)?;
@@ -614,11 +831,8 @@ impl<'a> FuncSel<'a> {
                 }
                 self.store_spill(*dst, Reg::Rax, code);
             }
-            CastKind::FExt | CastKind::FTrunc => {
-                let (from, to) = match kind {
-                    CastKind::FExt => (FloatWidth::F32, FloatWidth::F64),
-                    _ => (FloatWidth::F64, FloatWidth::F32),
-                };
+            CastKind::FExt(from, to) | CastKind::FTrunc(from, to) => {
+                let (from, to) = (fwidth(from, span)?, fwidth(to, span)?);
                 self.load_fval(val, from, Xmm::X0, code)?;
                 code.push(MInst::CvtFToF { to, dst: Xmm::X0, src: Xmm::X0 });
                 self.store_fspill(*dst, Xmm::X0, to, code);
@@ -723,6 +937,64 @@ impl<'a> FuncSel<'a> {
                     ext: Extend::Zero,
                 });
                 self.store_spill(*dst, Reg::Rax, code);
+                Ok(())
+            }
+            // x87: push lhs, push rhs, `f<op>p` leaves `lhs op rhs`
+            InstKind::FBin { dst, op, lhs, rhs, ty: Type::F80, .. } => {
+                self.fld(lhs, Type::F80, code)?;
+                self.fld(rhs, Type::F80, code)?;
+                let op = match op {
+                    FBinOp::Add => FAluOp::Add,
+                    FBinOp::Sub => FAluOp::Sub,
+                    FBinOp::Mul => FAluOp::Mul,
+                    FBinOp::Div => FAluOp::Div,
+                };
+                code.push(MInst::FArithP { op });
+                self.fstp_spill(*dst, code);
+                Ok(())
+            }
+            // `fucomip` compares st(0) with st(1) as `ucomis*` does its two
+            // operands, so the second operand goes on first; `fstp st(0)`
+            // pops the other
+            InstKind::FCmp { dst, pred, lhs, rhs, ty: Type::F80, .. } => {
+                let (swap, cc) = fcmp_flags(*pred);
+                let (a, b) = if swap { (rhs, lhs) } else { (lhs, rhs) };
+                self.fld(b, Type::F80, code)?;
+                self.fld(a, Type::F80, code)?;
+                code.push(MInst::Fucomip);
+                code.push(MInst::FPop);
+                self.fcmp_result(*pred, cc, code);
+                self.store_spill(*dst, Reg::Rax, code);
+                Ok(())
+            }
+            InstKind::FNeg { dst, val, ty: Type::F80, .. } => {
+                self.fld(val, Type::F80, code)?;
+                code.push(MInst::Fchs);
+                self.fstp_spill(*dst, code);
+                Ok(())
+            }
+            InstKind::Load { dst, slot, ty: Type::F80, .. } => {
+                let addr = Mem::Frame(self.local_offset(*slot, &inst.span)?);
+                code.push(MInst::Fld { addr, fmt: X87Mem::F80 });
+                self.fstp_spill(*dst, code);
+                Ok(())
+            }
+            InstKind::Store { slot, val, ty: Type::F80 } => {
+                self.fld(val, Type::F80, code)?;
+                let addr = Mem::Frame(self.local_offset(*slot, &inst.span)?);
+                code.push(MInst::Fstp { addr, fmt: X87Mem::F80 });
+                Ok(())
+            }
+            InstKind::LoadPtr { dst, addr, ty: Type::F80, .. } => {
+                self.load_val(addr, Reg::Rcx, code)?;
+                code.push(MInst::Fld { addr: Mem::Indirect(Reg::Rcx), fmt: X87Mem::F80 });
+                self.fstp_spill(*dst, code);
+                Ok(())
+            }
+            InstKind::StorePtr { addr, val, ty: Type::F80 } => {
+                self.fld(val, Type::F80, code)?;
+                self.load_val(addr, Reg::Rcx, code)?;
+                code.push(MInst::Fstp { addr: Mem::Indirect(Reg::Rcx), fmt: X87Mem::F80 });
                 Ok(())
             }
             InstKind::FBin { dst, op, lhs, rhs, ty, .. } => {
@@ -875,6 +1147,11 @@ impl<'a> FuncSel<'a> {
                 // `TransportPlan` guarantees all stack slots are disjoint and
                 // all argument registers are distinct.
                 let params = &callee.sig(self.decls).expect("planned above").params;
+                for (i, offset) in call_plan.x87_args() {
+                    self.fld(&args[i], Type::F80, code)?;
+                    let addr = Mem::Outgoing(self.frame.outgoing_x87(offset));
+                    code.push(MInst::Fstp { addr, fmt: X87Mem::F80 });
+                }
                 for (i, slot, pass) in call_plan.stack_args() {
                     self.load_bits(&args[i], params[i].ty(), Reg::Rax, code)?;
                     emit_pass_norm(Reg::Rax, pass, code);
@@ -925,6 +1202,8 @@ impl<'a> FuncSel<'a> {
                     (Some(dst), RetLoc::Xmm { reg, width }) => {
                         self.store_fspill(dst, reg, width, code);
                     }
+                    // pops `st(0)`, leaving the x87 stack empty again
+                    (Some(dst), RetLoc::X87) => self.fstp_spill(dst, code),
                     // the result's value is its storage's address
                     (Some(dst), RetLoc::AggReg { lo, hi, .. }) if ret_buf.is_some() => {
                         let buf = ret_buf.unwrap();
@@ -937,6 +1216,13 @@ impl<'a> FuncSel<'a> {
                     }
                     (Some(dst), RetLoc::AggMemory { .. }) if ret_buf.is_some() => {
                         code.push(MInst::LeaFrame { dst: Reg::Rax, offset: ret_buf.unwrap() });
+                        self.store_spill(dst, Reg::Rax, code);
+                    }
+                    // a lone-`long double` aggregate: `st(0)` into its storage
+                    (Some(dst), RetLoc::AggX87 { .. }) if ret_buf.is_some() => {
+                        let buf = ret_buf.unwrap();
+                        code.push(MInst::Fstp { addr: Mem::Frame(buf), fmt: X87Mem::F80 });
+                        code.push(MInst::LeaFrame { dst: Reg::Rax, offset: buf });
                         self.store_spill(dst, Reg::Rax, code);
                     }
                     (None, RetLoc::Void) => {}
@@ -961,6 +1247,13 @@ impl<'a> FuncSel<'a> {
                     }
                     (Some(v), RetLoc::Xmm { reg, width }) => {
                         self.load_fval(v, width, reg, code)?;
+                    }
+                    (Some(v), RetLoc::X87) => self.fld(v, Type::F80, code)?,
+                    // `v` is the returned aggregate's address: its lone
+                    // `long double` member returns in `st(0)`
+                    (Some(v), RetLoc::AggX87 { .. }) => {
+                        self.load_val(v, Reg::Rcx, code)?;
+                        code.push(MInst::Fld { addr: Mem::Indirect(Reg::Rcx), fmt: X87Mem::F80 });
                     }
                     // `v` is the returned aggregate's address: copy it into
                     // the stage, then load whole eightbytes from there
@@ -1050,6 +1343,58 @@ fn extend_of(kind: CastKind) -> (NarrowWidth, Extend) {
         CastKind::Sext32 => (NarrowWidth::B4, Extend::Sign),
         CastKind::Zext32 => (NarrowWidth::B4, Extend::Zero),
         _ => unreachable!("float casts are selected in `convert`"),
+    }
+}
+
+// Whether an `fcmp` compares its operands swapped, and the condition that
+// reads the result from an unordered-aware compare (`ucomis*`/`fucomip`).
+fn fcmp_flags(pred: FPred) -> (bool, Cc) {
+    match pred {
+        FPred::OGt => (false, Cc::A),
+        FPred::OGe => (false, Cc::Ae),
+        FPred::OLt => (true, Cc::A),
+        FPred::OLe => (true, Cc::Ae),
+        FPred::OEq => (false, Cc::E),
+        FPred::UNe => (false, Cc::Ne),
+    }
+}
+
+// The machine type an instruction defines, where frame layout needs it.
+fn dst_type(kind: &InstKind, decls: &IdTable<FuncId, FuncDecl>) -> Option<Type> {
+    match kind {
+        InstKind::FBin { ty, .. }
+        | InstKind::FNeg { ty, .. }
+        | InstKind::Load { ty, .. }
+        | InstKind::LoadPtr { ty, .. } => Some(*ty),
+        InstKind::Convert { kind, .. } => kind.float_sides().1,
+        InstKind::Call { callee, .. } => callee.sig(decls)?.ret.map(|r| r.ty()),
+        _ => None,
+    }
+}
+
+fn sig_mentions_f80(sig: &Signature) -> bool {
+    sig.params
+        .iter()
+        .chain(&sig.ret)
+        .any(|p| p.ty() == Type::F80)
+}
+
+// Whether selecting `kind` may use the x87 scratch slot.
+fn mentions_f80(kind: &InstKind, decls: &IdTable<FuncId, FuncDecl>) -> bool {
+    match kind {
+        InstKind::FBin { ty, .. }
+        | InstKind::FCmp { ty, .. }
+        | InstKind::FNeg { ty, .. }
+        | InstKind::Load { ty, .. }
+        | InstKind::Store { ty, .. }
+        | InstKind::LoadPtr { ty, .. }
+        | InstKind::StorePtr { ty, .. } => *ty == Type::F80,
+        InstKind::Convert { kind, .. } => {
+            let (from, to) = kind.float_sides();
+            from == Some(Type::F80) || to == Some(Type::F80)
+        }
+        InstKind::Call { callee, .. } => callee.sig(decls).is_some_and(sig_mentions_f80),
+        _ => false,
     }
 }
 

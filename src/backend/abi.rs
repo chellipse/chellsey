@@ -107,7 +107,7 @@ impl ScalarWidth {
             Type::I16 => Some(Self::B2),
             Type::I32 => Some(Self::B4),
             Type::I64 | Type::Ptr => Some(Self::B8),
-            Type::Void | Type::F32 | Type::F64 | Type::Agg { .. } => None,
+            Type::Void | Type::F32 | Type::F64 | Type::F80 | Type::Agg { .. } => None,
         }
     }
 
@@ -189,11 +189,14 @@ impl StackSlot {
 /// before passing.
 /// A float travels in an SSE register (`Xmm`) or, past the last one, in a
 /// stack slot as raw bits (`pass` is then its unextended 4- or 8-byte width).
+/// A `long double` (class X87/X87UP) always travels in memory: a 16-byte,
+/// 16-aligned slot at `offset` in the stack argument area (`X87`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgLoc<R> {
     Reg { reg: R, pass: ScalarPass },
     Xmm { reg: Xmm, width: FloatWidth },
     Stack { slot: StackSlot, pass: ScalarPass },
+    X87 { offset: u32 },
     // an aggregate of `size` bytes in registers: its first eightbyte in
     // `lo`, its second (if any) in `hi`
     AggReg { lo: Eightbyte<R>, hi: Option<Eightbyte<R>>, size: u32 },
@@ -218,11 +221,16 @@ pub enum RetLoc<R> {
     Void,
     Reg { reg: R, pass: ScalarPass },
     Xmm { reg: Xmm, width: FloatWidth },
+    // a `long double` returns in `st(0)` (psABI §3.2.3, class X87)
+    X87,
     // an aggregate in registers, eightbyte by eightbyte
     AggReg { lo: Eightbyte<R>, hi: Option<Eightbyte<R>>, size: u32 },
     // a MEMORY-class aggregate written to caller storage whose address the
     // caller passes in `ptr` and the callee returns in `ret`
     AggMemory { ptr: R, ret: R, size: u32 },
+    // an aggregate that is exactly one `long double` (eightbytes X87,
+    // X87UP): its ten value bytes return in `st(0)`
+    AggX87 { size: u32 },
 }
 
 /// The class of one eightbyte of an aggregate (psABI §3.2.3).
@@ -233,11 +241,13 @@ pub enum EightbyteClass {
 }
 
 /// The class of an aggregate argument or return (psABI §3.2.3): passed in
-/// memory, or eightbyte by eightbyte in registers.
+/// memory, or eightbyte by eightbyte in registers; `X87` is a lone
+/// `long double` (X87, X87UP): memory as an argument, `st(0)` as a return.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggClass {
     Memory,
     Regs(EightbyteClass, Option<EightbyteClass>),
+    X87,
 }
 
 /// Structural violation rejected when constructing a `TransportPlan`.
@@ -248,6 +258,7 @@ pub enum PlanError {
     SlotNarrowerThanValue,
     StackAreaTooSmall,
     StackAreaTooLarge,
+    MisalignedX87Slot,
 }
 
 /// Validated ABI transport plan for one signature.
@@ -287,6 +298,13 @@ impl<R: Copy + Eq> TransportPlan<R> {
                         return Err(PlanError::SlotNarrowerThanValue);
                     }
                     ([None, None], Some((slot.offset(), slot.end())))
+                }
+                ArgLoc::X87 { offset } => {
+                    if offset % 16 != 0 {
+                        return Err(PlanError::MisalignedX87Slot);
+                    }
+                    let end = offset.checked_add(16).ok_or(PlanError::StackAreaTooLarge)?;
+                    ([None, None], Some((offset, end)))
                 }
                 ArgLoc::AggStack { offset, size } => {
                     let end = offset
@@ -333,6 +351,18 @@ impl<R: Copy + Eq> TransportPlan<R> {
             .enumerate()
             .filter_map(|(i, loc)| match *loc {
                 ArgLoc::Reg { reg, pass } => Some((i, reg, pass)),
+                _ => None,
+            })
+    }
+
+    /// Memory-passed `long double` arguments paired with their parameter
+    /// index and 16-aligned stack-area offset.
+    pub fn x87_args(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, loc)| match *loc {
+                ArgLoc::X87 { offset } => Some((i, offset)),
                 _ => None,
             })
     }
@@ -426,15 +456,25 @@ impl SysV64 {
 
     // psABI §3.2.3: an aggregate over two eightbytes is MEMORY; otherwise
     // each eightbyte is INTEGER if any integer or pointer scalar overlaps it,
-    // else SSE if a floating one does (`float`/`double` only: no x87 or
-    // vector members exist). An eightbyte holding neither is TBD (`None`):
-    // only explicit alignment could pad one.
+    // else SSE if a `float`/`double` one does. A `long double` makes its two
+    // eightbytes X87 and X87UP, and merging X87 with anything else gives
+    // MEMORY, so only an aggregate that is exactly one `long double` stays
+    // `X87`. An eightbyte holding none of them is TBD (`None`): only
+    // explicit alignment could pad one.
     pub fn classify_agg(param: AbiParam) -> Option<AggClass> {
         let size = param.ty().size();
         if size > 16 {
             return Some(AggClass::Memory);
         }
         let bytes = param.agg_bytes();
+        if bytes.x87 != 0 {
+            let lone = bytes.x87 == 0xffff && bytes.int == 0 && bytes.float == 0;
+            return Some(if lone {
+                AggClass::X87
+            } else {
+                AggClass::Memory
+            });
+        }
         let class = |i: usize| {
             let mask = 0xffu16 << (8 * i);
             if bytes.int & mask != 0 {
@@ -522,8 +562,10 @@ impl CallConv for SysV64 {
                             .expect("two return registers of each class");
                         RetLoc::AggReg { lo, hi, size }
                     }
+                    AggClass::X87 => RetLoc::AggX87 { size },
                 }
             }
+            Some(ret) if ret.ty() == Type::F80 => RetLoc::X87,
             Some(ret) => match FloatWidth::from_type(ret.ty()) {
                 // a float returns in `xmm0` (psABI §3.2.3)
                 Some(width) => RetLoc::Xmm { reg: Xmm::X0, width },
@@ -535,6 +577,17 @@ impl CallConv for SysV64 {
             },
         };
         for &param in &sig.params {
+            // psABI §3.2.3: a `long double` is class X87/X87UP — always in
+            // memory, a 16-byte slot at the next 16-aligned offset
+            if param.ty() == Type::F80 {
+                let offset = stack_bytes
+                    .checked_next_multiple_of(16)
+                    .filter(|o| o.checked_add(16).is_some_and(|e| i32::try_from(e).is_ok()))
+                    .ok_or(AbiError::StackArgsTooLarge)?;
+                stack_bytes = offset + 16;
+                args.push(ArgLoc::X87 { offset });
+                continue;
+            }
             if param.ty().is_agg() {
                 let size =
                     u32::try_from(param.ty().size()).map_err(|_| AbiError::StackArgsTooLarge)?;
@@ -815,8 +868,10 @@ mod tests {
 
     #[test]
     fn classifies_aggregates_by_eightbyte() {
-        let int_bytes =
-            |size: usize| AggBytes { int: (1u32 << size.min(16)).wrapping_sub(1) as u16, float: 0 };
+        let int_bytes = |size: usize| AggBytes {
+            int: (1u32 << size.min(16)).wrapping_sub(1) as u16,
+            ..AggBytes::NONE
+        };
         let agg = |size, align| AbiParam::agg(size, align, int_bytes(size));
         // 12 bytes: two INTEGER eightbytes; 24 bytes: MEMORY
         let sig = Signature {
@@ -866,9 +921,9 @@ mod tests {
         // SSE eightbytes take xmm registers, independently of INTEGER ones:
         // `{double, double}`, `{float, float, int}` (SSE then INTEGER), and
         // `{long, double}` returned in rax and xmm0
-        let dd = AbiParam::agg(16, 8, AggBytes { int: 0, float: 0xffff });
-        let ffi = AbiParam::agg(12, 4, AggBytes { int: 0x0f00, float: 0x00ff });
-        let ld = AbiParam::agg(16, 8, AggBytes { int: 0x00ff, float: 0xff00 });
+        let dd = AbiParam::agg(16, 8, AggBytes { int: 0, float: 0xffff, x87: 0 });
+        let ffi = AbiParam::agg(12, 4, AggBytes { int: 0x0f00, float: 0x00ff, x87: 0 });
+        let ld = AbiParam::agg(16, 8, AggBytes { int: 0x00ff, float: 0xff00, x87: 0 });
         let sig = Signature { params: vec![dd, ffi, AbiParam::i64()], ret: Some(ld) };
         let plan = SysV64.classify(&sig).unwrap();
         assert_eq!(
@@ -902,7 +957,7 @@ mod tests {
         let plan = SysV64.classify(&Signature { params, ret: None }).unwrap();
         assert_eq!(plan.args()[7], ArgLoc::AggStack { offset: 0, size: 16 });
         // an eightbyte holding no scalar at all is not supported
-        let pad = AbiParam::agg(8, 8, AggBytes { int: 0, float: 0 });
+        let pad = AbiParam::agg(8, 8, AggBytes::NONE);
         let sig = Signature { params: vec![pad], ret: None };
         assert_eq!(
             SysV64.classify(&sig),
@@ -975,5 +1030,59 @@ mod tests {
             TransportPlan::<Reg>::try_new(vec![], RetLoc::Void, i32::MAX as u32 + 1),
             Err(PlanError::StackAreaTooLarge)
         );
+    }
+
+    // psABI §3.2.3: X87 arguments go to memory at 16-aligned offsets, in
+    // source order with the eightbytes that overflow their registers; the
+    // result is returned in st(0)
+    #[test]
+    fn classifies_long_double_into_aligned_stack_slots() {
+        let f80 = AbiParam::wide(Type::F80).unwrap();
+        let mut params = vec![f80, AbiParam::i64()];
+        params.extend([AbiParam::i64(); 5]);
+        params.extend([AbiParam::i64(), f80, AbiParam::wide(Type::F64).unwrap()]);
+        let plan = SysV64
+            .classify(&Signature { params, ret: Some(f80) })
+            .unwrap();
+        assert_eq!(plan.args()[0], ArgLoc::X87 { offset: 0 });
+        assert_eq!(plan.x87_args().collect::<Vec<_>>(), vec![(0, 0), (8, 32)]);
+        // the seventh integer lands at 16; the next X87 slot skips to 32
+        let stack: Vec<_> = plan.stack_args().map(|(i, s, _)| (i, s.offset())).collect();
+        assert_eq!(stack, vec![(7, 16)]);
+        assert!(matches!(plan.args()[9], ArgLoc::Xmm { reg: Xmm::X0, .. }));
+        assert_eq!(plan.stack_arg_bytes(), 48);
+        assert_eq!(plan.ret(), RetLoc::X87);
+
+        assert_eq!(
+            TransportPlan::<Reg>::try_new(vec![ArgLoc::X87 { offset: 8 }], RetLoc::Void, 32),
+            Err(PlanError::MisalignedX87Slot)
+        );
+        assert_eq!(
+            TransportPlan::<Reg>::try_new(
+                vec![ArgLoc::X87 { offset: 0 }, ArgLoc::X87 { offset: 0 }],
+                RetLoc::Void,
+                16
+            ),
+            Err(PlanError::OverlappingStackSlots)
+        );
+
+        // `struct { long double }` (X87, X87UP): memory as an argument,
+        // `st(0)` as a return; any other scalar beside it makes it MEMORY
+        let lone = AbiParam::agg(16, 16, AggBytes { x87: 0xffff, ..AggBytes::NONE });
+        let mixed = AbiParam::agg(16, 16, AggBytes { int: 0x000f, x87: 0xffff, float: 0 });
+        assert_eq!(SysV64::classify_agg(lone), Some(AggClass::X87));
+        assert_eq!(SysV64::classify_agg(mixed), Some(AggClass::Memory));
+        let sig = Signature { params: vec![AbiParam::i64(), lone], ret: Some(lone) };
+        let plan = SysV64.classify(&sig).unwrap();
+        assert_eq!(
+            plan.args()[0],
+            ArgLoc::Reg { reg: Reg::Rdi, pass: ScalarPass::Wide }
+        );
+        assert_eq!(plan.args()[1], ArgLoc::AggStack { offset: 0, size: 16 });
+        assert_eq!(plan.ret(), RetLoc::AggX87 { size: 16 });
+        let plan = SysV64
+            .classify(&Signature { params: vec![], ret: Some(mixed) })
+            .unwrap();
+        assert!(matches!(plan.ret(), RetLoc::AggMemory { .. }));
     }
 }

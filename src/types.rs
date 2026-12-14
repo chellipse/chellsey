@@ -277,6 +277,9 @@ pub enum Type {
     I64,
     F32,
     F64,
+    // x87 binary64-extended (`long double`): 10 value bytes in a 16-byte,
+    // 16-aligned object (psABI §3.1.2)
+    F80,
     Ptr,
     Agg { size: usize, align: usize },
 }
@@ -290,6 +293,7 @@ impl Type {
             Type::I16 => 2,
             Type::I32 | Type::F32 => 4,
             Type::I64 | Type::F64 | Type::Ptr => 8,
+            Type::F80 => 16,
             Type::Agg { size, .. } => *size,
         }
     }
@@ -307,7 +311,136 @@ impl Type {
     }
 
     pub fn is_float(&self) -> bool {
-        matches!(self, Type::F32 | Type::F64)
+        matches!(self, Type::F32 | Type::F64 | Type::F80)
+    }
+
+    /// The rank of a float type's precision: `f32` < `f64` < `f80`.
+    pub fn float_rank(&self) -> Option<u8> {
+        match self {
+            Type::F32 => Some(0),
+            Type::F64 => Some(1),
+            Type::F80 => Some(2),
+            _ => None,
+        }
+    }
+}
+
+/// An x87 binary64-extended value, the `f80` constant form: sign and 15-bit
+/// biased exponent, and a 64-bit significand whose top (integer) bit is
+/// explicit — exactly the ten bytes `fld`/`fstp tbyte` move, little-endian
+/// significand first. Rust has no `f80`, so constants are built bit-exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct F80 {
+    pub sign_exp: u16,
+    pub mant: u64,
+}
+
+impl F80 {
+    const BIAS: i64 = 16383;
+    const INF_EXP: u16 = 0x7FFF;
+
+    /// `(-1)^neg · (m + sticky) · 2^e2`, rounded once to nearest-even, where
+    /// `sticky` stands for nonzero bits below `m`'s last one: subnormals and
+    /// overflow to infinity included.
+    pub fn round(neg: bool, m: u128, e2: i64, sticky: bool) -> Self {
+        let sign = if neg { 0x8000 } else { 0 };
+        if m == 0 {
+            return Self { sign_exp: sign, mant: 0 };
+        }
+        // round to 64 significant bits, or to the subnormal quantum
+        // 2^(emin-63) below the normal range
+        let (p, emin, emax) = (64i64, 1 - Self::BIAS, Self::BIAS);
+        let top = e2 + i64::from(128 - m.leading_zeros()) - 1;
+        let mut q = (top - p + 1).max(emin - p + 1);
+        let shift = q - e2;
+        let mut r = if shift <= 0 {
+            m << -shift // exact: at most `p` bits
+        } else if shift > 128 {
+            0 // below half the quantum
+        } else {
+            let kept = m.checked_shr(shift as u32).unwrap_or(0);
+            let rem = m & (u128::MAX >> (128 - shift));
+            let half = 1u128 << (shift - 1);
+            let up = rem > half || (rem == half && (sticky || kept & 1 == 1));
+            kept + u128::from(up)
+        };
+        if r >> 64 != 0 {
+            r >>= 1; // rounded up to 2^64: still exact
+            q += 1;
+        }
+        if r == 0 {
+            return Self { sign_exp: sign, mant: 0 };
+        }
+        if r >> 63 == 0 {
+            // subnormal: biased exponent 0, integer bit clear
+            return Self { sign_exp: sign, mant: r as u64 };
+        }
+        let exp = q + p - 1;
+        if exp > emax {
+            return Self { sign_exp: sign | Self::INF_EXP, mant: 1 << 63 };
+        }
+        Self { sign_exp: sign | (exp + Self::BIAS) as u16, mant: r as u64 }
+    }
+
+    /// The exact `f80` of a binary64 (every `f64` is one).
+    pub fn from_f64(x: f64) -> Self {
+        let bits = x.to_bits();
+        let neg = bits >> 63 == 1;
+        let exp = ((bits >> 52) & 0x7FF) as i64;
+        let frac = bits & ((1 << 52) - 1);
+        if exp == 0x7FF {
+            let sign = if neg { 0x8000 } else { 0 };
+            return Self { sign_exp: sign | Self::INF_EXP, mant: 1 << 63 | frac << 11 };
+        }
+        let (m, e2) = if exp == 0 {
+            (frac, -1074)
+        } else {
+            (frac | 1 << 52, exp - 1075)
+        };
+        Self::round(neg, u128::from(m), e2, false)
+    }
+
+    /// The exact `f80` of an integer `(-1)^neg · mag` (64 bits always fit).
+    pub fn from_int(neg: bool, mag: u64) -> Self {
+        Self::round(neg, u128::from(mag), 0, false)
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.sign_exp & 0x7FFF == 0 && self.mant == 0
+    }
+
+    /// The value truncated toward zero, if it is finite and below 2^100 in
+    /// magnitude (enough for every integer range check).
+    pub fn trunc_i128(self) -> Option<i128> {
+        let biased = i64::from(self.sign_exp & 0x7FFF);
+        if biased == i64::from(Self::INF_EXP) {
+            return None;
+        }
+        // value = mant · 2^(e - 63), with `e` the unbiased exponent
+        let e = biased.max(1) - Self::BIAS;
+        if e >= 100 {
+            return None;
+        }
+        let shift = 63 - e;
+        let mag = if shift >= 64 {
+            0
+        } else if shift >= 0 {
+            i128::from(self.mant >> shift)
+        } else {
+            i128::from(self.mant) << -shift
+        };
+        Some(if self.sign_exp & 0x8000 != 0 {
+            -mag
+        } else {
+            mag
+        })
+    }
+}
+
+// LLVM's spelling of an x86 `fp80` constant: sign/exponent then significand
+impl fmt::Display for F80 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "0xK{:04X}{:016X}", self.sign_exp, self.mant)
     }
 }
 
@@ -413,9 +546,9 @@ pub enum CastKind {
     UIToF(Type),
     FToSI(Type),
     FToUI(Type),
-    // f32 -> f64 (exact) and f64 -> f32 (rounded)
-    FExt,
-    FTrunc,
+    // to a wider float (exact) and to a narrower one (rounded): `from`, `to`
+    FExt(Type, Type),
+    FTrunc(Type, Type),
 }
 
 impl CastKind {
@@ -440,8 +573,7 @@ impl CastKind {
         match self {
             CastKind::SIToF(t) | CastKind::UIToF(t) => (None, Some(t)),
             CastKind::FToSI(t) | CastKind::FToUI(t) => (Some(t), None),
-            CastKind::FExt => (Some(Type::F32), Some(Type::F64)),
-            CastKind::FTrunc => (Some(Type::F64), Some(Type::F32)),
+            CastKind::FExt(from, to) | CastKind::FTrunc(from, to) => (Some(from), Some(to)),
             _ => (None, None),
         }
     }
@@ -475,13 +607,19 @@ pub struct AbiParam {
 }
 
 /// Which bytes of an aggregate's first two eightbytes hold integer or
-/// pointer scalars (`int`) and which hold floating-point ones (`float`), one
-/// bit per byte: the layout facts the psABI's eightbyte classification
-/// (§3.2.3) merges. Bytes beyond 16 are irrelevant to it.
+/// pointer scalars (`int`), which SSE floating-point ones (`float`), and
+/// which an x87 `long double` covers, padding included (`x87`), one bit per
+/// byte: the layout facts the psABI's eightbyte classification (§3.2.3)
+/// merges. Bytes beyond 16 are irrelevant to it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AggBytes {
     pub int: u16,
     pub float: u16,
+    pub x87: u16,
+}
+
+impl AggBytes {
+    pub const NONE: Self = Self { int: 0, float: 0, x87: 0 };
 }
 
 impl AbiParam {
@@ -491,7 +629,7 @@ impl AbiParam {
             NarrowInt::I16 => Type::I16,
             NarrowInt::I32 => Type::I32,
         };
-        Self { ty, sign: Some(sign), agg: AggBytes { int: 0, float: 0 } }
+        Self { ty, sign: Some(sign), agg: AggBytes::NONE }
     }
 
     pub const fn signed(width: NarrowInt) -> Self {
@@ -503,11 +641,11 @@ impl AbiParam {
     }
 
     pub const fn i64() -> Self {
-        Self { ty: Type::I64, sign: None, agg: AggBytes { int: 0, float: 0 } }
+        Self { ty: Type::I64, sign: None, agg: AggBytes::NONE }
     }
 
     pub const fn ptr() -> Self {
-        Self { ty: Type::Ptr, sign: None, agg: AggBytes { int: 0, float: 0 } }
+        Self { ty: Type::Ptr, sign: None, agg: AggBytes::NONE }
     }
 
     /// Construct a non-narrow, non-void slot (`i64`, `ptr`, floats, aggregates).
@@ -515,7 +653,7 @@ impl AbiParam {
     pub const fn wide(ty: Type) -> Option<Self> {
         match ty {
             Type::Void | Type::I8 | Type::I16 | Type::I32 => None,
-            _ => Some(Self { ty, sign: None, agg: AggBytes { int: 0, float: 0 } }),
+            _ => Some(Self { ty, sign: None, agg: AggBytes::NONE }),
         }
     }
 
@@ -740,6 +878,7 @@ impl fmt::Display for Type {
             Type::I64 => "i64",
             Type::F32 => "f32",
             Type::F64 => "f64",
+            Type::F80 => "f80",
             Type::Ptr => "ptr",
             Type::Agg { size, align } => return write!(f, "agg({size}, align {align})"),
         })
@@ -759,8 +898,8 @@ impl fmt::Display for CastKind {
             CastKind::UIToF(t) => return write!(f, "uitofp {t}"),
             CastKind::FToSI(t) => return write!(f, "fptosi {t}"),
             CastKind::FToUI(t) => return write!(f, "fptoui {t}"),
-            CastKind::FExt => "fpext",
-            CastKind::FTrunc => "fptrunc",
+            CastKind::FExt(from, to) => return write!(f, "fpext {from} to {to}"),
+            CastKind::FTrunc(from, to) => return write!(f, "fptrunc {from} to {to}"),
         })
     }
 }

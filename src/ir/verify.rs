@@ -430,7 +430,7 @@ fn check_int_ptr_value(
 ) -> Result<(), String> {
     match *v {
         Value::Const(_) => Ok(()),
-        Value::FConst(_) => Err(format!(
+        Value::FConst(_) | Value::F80Const(_) => Err(format!(
             "{ctx}: float constant used where integer/pointer expected"
         )),
         Value::Reg(r) => {
@@ -452,7 +452,10 @@ fn check_float_value(
 ) -> Result<(), String> {
     match *v {
         Value::Const(_) => Err(format!("{ctx}: integer constant used where {ty} expected")),
-        Value::FConst(_) => Ok(()),
+        Value::F80Const(_) if ty != Type::F80 => {
+            Err(format!("{ctx}: f80 constant used where {ty} expected"))
+        }
+        Value::FConst(_) | Value::F80Const(_) => Ok(()),
         Value::Reg(r) if def_shape[&r].fits(ty) => Ok(()),
         Value::Reg(r) => Err(format!("{ctx}: register {r} does not match {ty}")),
     }
@@ -467,6 +470,7 @@ fn check_store_value(
     match *v {
         Value::Const(_) if ty.is_float() => Err(format!("{ctx}: integer constant stored as {ty}")),
         Value::FConst(_) if !ty.is_float() => Err(format!("{ctx}: float constant stored as {ty}")),
+        Value::F80Const(_) if ty != Type::F80 => Err(format!("{ctx}: f80 constant stored as {ty}")),
         Value::Reg(r) => {
             let shape = def_shape[&r];
             if ty.is_float() {
@@ -478,7 +482,7 @@ fn check_store_value(
             }
             Ok(())
         }
-        Value::Const(_) | Value::FConst(_) => Ok(()),
+        Value::Const(_) | Value::FConst(_) | Value::F80Const(_) => Ok(()),
     }
 }
 
@@ -501,6 +505,9 @@ fn check_value_param(
         Value::FConst(_) if !target.is_float() => {
             Err(format!("{ctx}: float constant passed for {target}"))
         }
+        Value::F80Const(_) if target != Type::F80 => {
+            Err(format!("{ctx}: f80 constant passed for {target}"))
+        }
         Value::Reg(r) => {
             let shape = def_shape[&r];
             if !shape.fits(target) {
@@ -508,7 +515,7 @@ fn check_value_param(
             }
             Ok(())
         }
-        Value::Const(_) | Value::FConst(_) => Ok(()),
+        Value::Const(_) | Value::FConst(_) | Value::F80Const(_) => Ok(()),
     }
 }
 
@@ -1852,7 +1859,7 @@ mod tests {
         let good = ok(vec![
             load(0, 0, Type::F32),
             fbin(reg(0), Value::FConst(1.5), Type::F32),
-            conv(2, CastKind::FExt, reg(1)),
+            conv(2, CastKind::FExt(Type::F32, Type::F64), reg(1)),
             conv(4, CastKind::FToSI(Type::F64), reg(2)),
             conv(3, CastKind::Sext32, reg(4)),
         ]);
@@ -1885,8 +1892,27 @@ mod tests {
             "float register %0 used where integer/pointer expected",
         );
         expect_err(
-            &ok(vec![conv(1, CastKind::FTrunc, Value::Const(3))]),
+            &ok(vec![conv(
+                1,
+                CastKind::FTrunc(Type::F64, Type::F32),
+                Value::Const(3),
+            )]),
             "integer constant used where f64 expected",
+        );
+        // an `f80` constant only stands for an `f80` operand
+        let f80 = Value::F80Const(crate::types::F80::from_f64(0.5));
+        expect_err(
+            &ok(vec![fbin(f80, Value::FConst(1.0), Type::F64)]),
+            "f80 constant used where f64 expected",
+        );
+        assert_eq!(
+            verify(&ok(vec![
+                fbin(f80, Value::FConst(1.0), Type::F80),
+                conv(2, CastKind::FTrunc(Type::F80, Type::F32), reg(1)),
+                conv(4, CastKind::FToSI(Type::F80), reg(1)),
+                conv(3, CastKind::Sext32, reg(4)),
+            ])),
+            Ok(())
         );
     }
 

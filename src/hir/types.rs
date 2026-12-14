@@ -19,9 +19,9 @@ use crate::diagnostic::Span;
 // cross-stage (`src/types.rs`); re-exported so this module stays the one-stop
 // import for HIR consumers.
 pub use crate::types::{
-    AbiParam, CastKind, DataReloc, FBinOp, FPred, FpMode, FuncDecl, FuncId, GlobalDecl, GlobalId,
-    GlobalInit, IBinOp, IPred, IdMap, IdTable, LabelId, Linkage, NarrowInt, Signature, Signedness,
-    Type, UbFlags,
+    AbiParam, CastKind, DataReloc, F80, FBinOp, FPred, FpMode, FuncDecl, FuncId, GlobalDecl,
+    GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable, LabelId, Linkage, NarrowInt, Signature,
+    Signedness, Type, UbFlags,
 };
 
 /// A single-assignment temporary, `%n`.
@@ -41,8 +41,11 @@ pub struct RegionId(pub u32);
 pub enum Value {
     Const(i64),
     Temp(TempId),
-    // a floating immediate; at `f32` it holds an exactly representable value
+    // a floating immediate; at `f32` it holds an exactly representable value,
+    // at `f80` it stands for its exact (widened) value
     FConst(f64),
+    // an `f80` immediate, for values no `f64` holds
+    F80Const(F80),
 }
 
 /// How an instruction interacts with the world — the *one* place effects are
@@ -493,6 +496,7 @@ impl fmt::Display for Value {
             Value::Temp(t) => write!(f, "{t}"),
             // `{:?}` keeps the `.0` that tells `1.0` from the integer `1`
             Value::FConst(x) => write!(f, "{x:?}"),
+            Value::F80Const(x) => write!(f, "{x}"),
         }
     }
 }

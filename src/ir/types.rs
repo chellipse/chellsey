@@ -5,9 +5,9 @@ use crate::diagnostic::Span;
 // cross-stage (`src/types.rs`); re-exported so this module stays the one-stop
 // import for IR consumers.
 pub use crate::types::{
-    AbiParam, CastKind, DataReloc, FBinOp, FPred, FpMode, FuncDecl, FuncId, GlobalDecl, GlobalId,
-    GlobalInit, IBinOp, IPred, IdMap, IdTable, Linkage, NarrowInt, Signature, Signedness, Type,
-    UbFlags,
+    AbiParam, CastKind, DataReloc, F80, FBinOp, FPred, FpMode, FuncDecl, FuncId, GlobalDecl,
+    GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable, Linkage, NarrowInt, Signature, Signedness,
+    Type, UbFlags,
 };
 
 /// An SSA register identity (`%{n}`) within one function.
@@ -19,7 +19,9 @@ pub struct RegId(pub u32);
 pub enum Value {
     Const(i64),
     Reg(RegId),
+    // exact in its type; at `f80` the widened value
     FConst(f64),
+    F80Const(F80),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -323,6 +325,7 @@ impl fmt::Display for Value {
             Value::Const(c) => write!(f, "{c}"),
             Value::Reg(id) => write!(f, "{id}"),
             Value::FConst(x) => write!(f, "{x:?}"),
+            Value::F80Const(x) => write!(f, "{x}"),
         }
     }
 }
