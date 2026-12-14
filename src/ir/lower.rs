@@ -54,7 +54,7 @@ struct SwitchFrame {
     scrut: Value,
     ty: Type,
     span: Span,
-    cases: Vec<(i64, BlockId)>,
+    cases: Vec<(i64, Option<i64>, BlockId)>,
     default: Option<BlockId>,
 }
 
@@ -205,22 +205,51 @@ impl Elab {
                 // The dispatch: compare the discriminant against each case
                 // value in turn, falling to default (or the exit) if none match.
                 self.switch_to(dispatch_bb);
-                for (val, target) in &frame.cases {
+                for &(lo, hi, target) in &frame.cases {
                     let t = self.new_reg();
-                    self.emit(
-                        InstKind::ICmp {
-                            dst: t,
-                            pred: IPred::Eq,
-                            lhs: frame.scrut,
-                            rhs: Value::Const(*val),
-                            ty: frame.ty,
-                        },
-                        &frame.span,
-                    );
+                    match hi {
+                        None => {
+                            self.emit(
+                                InstKind::ICmp {
+                                    dst: t,
+                                    pred: IPred::Eq,
+                                    lhs: frame.scrut,
+                                    rhs: Value::Const(lo),
+                                    ty: frame.ty,
+                                },
+                                &frame.span,
+                            );
+                        }
+                        Some(hi) => {
+                            let diff = self.new_reg();
+                            self.emit(
+                                InstKind::IBin {
+                                    dst: diff,
+                                    op: IBinOp::Sub,
+                                    lhs: frame.scrut,
+                                    rhs: Value::Const(lo),
+                                    ty: frame.ty,
+                                    flags: UbFlags::default(),
+                                },
+                                &frame.span,
+                            );
+                            let span_hi = (hi as u64).wrapping_sub(lo as u64) as i64;
+                            self.emit(
+                                InstKind::ICmp {
+                                    dst: t,
+                                    pred: IPred::ULe,
+                                    lhs: Value::Reg(diff),
+                                    rhs: Value::Const(span_hi),
+                                    ty: frame.ty,
+                                },
+                                &frame.span,
+                            );
+                        }
+                    }
                     let next = self.new_block();
                     self.set_term(Terminator::CondBr {
                         cond: Value::Reg(t),
-                        then_bb: *target,
+                        then_bb: target,
                         else_bb: next,
                     });
                     self.switch_to(next);
@@ -252,7 +281,10 @@ impl Elab {
             // jump target, so it is elaborated into a fresh dead block.
             let is_target = matches!(
                 item,
-                hir::Item::Label(_) | hir::Item::Case { .. } | hir::Item::Default
+                hir::Item::Label(_)
+                    | hir::Item::Case { .. }
+                    | hir::Item::CaseRange { .. }
+                    | hir::Item::Default
             );
             if self.terminated && !is_target {
                 let dead = self.new_block();
@@ -283,8 +315,20 @@ impl Elab {
                         .switches
                         .last_mut()
                         .expect("the HIR verifier kept `case` inside a switch");
-                    frame.cases.push((*value, bb));
+                    frame.cases.push((*value, None, bb));
                     // fall through from the preceding code into this case
+                    if !self.terminated {
+                        self.set_term(Terminator::Br(bb));
+                    }
+                    self.switch_to(bb);
+                }
+                hir::Item::CaseRange { lo, hi } => {
+                    let bb = self.new_block();
+                    let frame = self
+                        .switches
+                        .last_mut()
+                        .expect("the HIR verifier kept `case` inside a switch");
+                    frame.cases.push((*lo, Some(*hi), bb));
                     if !self.terminated {
                         self.set_term(Terminator::Br(bb));
                     }

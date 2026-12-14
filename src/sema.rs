@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use anyhow::anyhow;
@@ -227,8 +227,41 @@ enum CfEntry {
 struct SwitchAcc {
     id: SwitchId,
     ty: IntTy,
-    values: HashSet<i64>,
+    ranges: BTreeMap<i128, i128>,
     has_default: bool,
+}
+
+fn switch_math_val(v: i64, ty: IntTy) -> i128 {
+    if ty.is_signed() {
+        v as i128
+    } else {
+        (v as u64) as i128
+    }
+}
+
+fn insert_case_range(acc: &mut SwitchAcc, lo: i128, hi: i128, span: &Span) -> Result<()> {
+    let overlaps_prev = acc
+        .ranges
+        .range(..=lo)
+        .next_back()
+        .is_some_and(|(_, &prev_hi)| prev_hi >= lo);
+    let overlaps_next = acc
+        .ranges
+        .range(lo..)
+        .next()
+        .is_some_and(|(&next_lo, _)| next_lo <= hi);
+    if overlaps_prev || overlaps_next {
+        return Err(if lo == hi {
+            span.clone()
+                .into_error(anyhow!("duplicate case value `{lo}`"))
+        } else {
+            span.clone().into_error(anyhow!(
+                "duplicate (or overlapping) case range `{lo} ... {hi}`"
+            ))
+        });
+    }
+    acc.ranges.insert(lo, hi);
+    Ok(())
 }
 
 // ----- integer constant expression folding (N3220 6.6) ---------------------
@@ -2961,7 +2994,28 @@ impl Sema {
         })
     }
 
-    fn check_label(&mut self, kind: ast::LabelKind, span: &Span) -> Result<LabelKind> {
+    fn eval_case_const(&mut self, value: Expr, switch_ty: IntTy) -> Result<(i64, Span)> {
+        // The label converts to the promoted controlling type, the type it
+        // dispatches in (6.8.4.2p5), and must be an integer constant
+        // expression (p3).
+        let checked = self.check_unevaluated_val(value)?;
+        let span = checked.span().clone();
+        if checked.scalar_ty().int().is_none() {
+            return Err(
+                span.into_error(anyhow!("case label is not an integer constant expression"))
+            );
+        }
+        let from_ty = checked.scalar_ty();
+        let converted = checked.const_val.convert(from_ty, ScalarTy::Int(switch_ty));
+        let Some(v) = converted.into_ice()? else {
+            return Err(
+                span.into_error(anyhow!("case label is not an integer constant expression"))
+            );
+        };
+        Ok((v, span))
+    }
+
+    fn check_label(&mut self, kind: ast::LabelKind, span: &Span) -> Result<Option<LabelKind>> {
         match kind {
             ast::LabelKind::Case(value) => {
                 let Some(switch_ty) = self.current_switch_mut().map(|acc| acc.ty) else {
@@ -2969,27 +3023,33 @@ impl Sema {
                         .clone()
                         .into_error(anyhow!("`case` label not within a switch")));
                 };
-                // The label converts to the promoted controlling type, the
-                // type it dispatches in (6.8.4.2p5), and must be an integer
-                // constant expression (p3).
-                let checked = self.check_unevaluated_val(value)?;
-                let span = checked.span().clone();
-                if checked.scalar_ty().int().is_none() {
-                    return Err(span
-                        .into_error(anyhow!("case label is not an integer constant expression")));
-                }
-                let from_ty = checked.scalar_ty();
-                let converted = checked.const_val.convert(from_ty, ScalarTy::Int(switch_ty));
-                let Some(v) = converted.into_ice()? else {
-                    return Err(span
-                        .into_error(anyhow!("case label is not an integer constant expression")));
-                };
+                let (v, val_span) = self.eval_case_const(value, switch_ty)?;
+                let m = switch_math_val(v, switch_ty);
                 let acc = self.current_switch_mut().unwrap();
-                // labels are distinct after that conversion (p3)
-                if !acc.values.insert(v) {
-                    return Err(span.into_error(anyhow!("duplicate case value `{v}`")));
+                insert_case_range(acc, m, m, &val_span)?;
+                Ok(Some(LabelKind::Case(v)))
+            }
+            ast::LabelKind::CaseRange(lo_expr, hi_expr) => {
+                let Some(switch_ty) = self.current_switch_mut().map(|acc| acc.ty) else {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("`case` label not within a switch")));
+                };
+                let (lo, _) = self.eval_case_const(lo_expr, switch_ty)?;
+                let (hi, _) = self.eval_case_const(hi_expr, switch_ty)?;
+                let mlo = switch_math_val(lo, switch_ty);
+                let mhi = switch_math_val(hi, switch_ty);
+                // GNU accepts empty ranges (warning only) and never matches them.
+                if mlo > mhi {
+                    return Ok(None);
                 }
-                Ok(LabelKind::Case(v))
+                let acc = self.current_switch_mut().unwrap();
+                insert_case_range(acc, mlo, mhi, span)?;
+                if mlo == mhi {
+                    Ok(Some(LabelKind::Case(lo)))
+                } else {
+                    Ok(Some(LabelKind::CaseRange(lo, hi)))
+                }
             }
             ast::LabelKind::Default => {
                 let Some(acc) = self.current_switch_mut() else {
@@ -3003,9 +3063,9 @@ impl Sema {
                         .into_error(anyhow!("multiple `default` labels in one switch")));
                 }
                 acc.has_default = true;
-                Ok(LabelKind::Default)
+                Ok(Some(LabelKind::Default))
             }
-            ast::LabelKind::Named(name) => Ok(LabelKind::Named(self.labels[&name])),
+            ast::LabelKind::Named(name) => Ok(Some(LabelKind::Named(self.labels[&name]))),
         }
     }
 
@@ -3032,7 +3092,9 @@ impl Sema {
                             let next_is_label = matches!(
                                 iter.peek().map(|s| &s.kind),
                                 Some(StmtKind::Label {
-                                    kind: ast::LabelKind::Case(_) | ast::LabelKind::Default,
+                                    kind: ast::LabelKind::Case(_)
+                                        | ast::LabelKind::CaseRange(_, _)
+                                        | ast::LabelKind::Default,
                                     ..
                                 })
                             );
@@ -3137,7 +3199,10 @@ impl Sema {
                     Some(b) => Some(self.check_stmt(*b, func, ret)?),
                     None => None,
                 };
-                Ok(checked::Stmt::label(kind, body, span))
+                match kind {
+                    Some(kind) => Ok(checked::Stmt::label(kind, body, span)),
+                    None => Ok(body.unwrap_or_else(|| checked::Stmt::empty(span))),
+                }
             }
             StmtKind::Return(expr) => self.check_return(expr, ret, span),
             StmtKind::Empty => Ok(checked::Stmt::empty(span)),
@@ -3248,7 +3313,7 @@ impl Sema {
         self.cf.push(CfEntry::Switch(SwitchAcc {
             id,
             ty: promoted,
-            values: HashSet::new(),
+            ranges: BTreeMap::new(),
             has_default: false,
         }));
         let body = self.check_stmt(body, func, ret);

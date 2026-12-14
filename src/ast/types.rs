@@ -1099,6 +1099,7 @@ pub enum Designator {
 pub enum LabelKind {
     Named(String),
     Case(Expr),
+    CaseRange(Expr, Expr),
     Default,
 }
 

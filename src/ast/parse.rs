@@ -1469,10 +1469,13 @@ impl Parser {
             TokenKind::Kw(Kw::case) => {
                 self.consume(1);
                 let value = self.parse_cond()?;
-                if self.at(TokenKind::Punct(Punct::Ellipsis)) {
-                    return Err(self.error("case ranges are not yet supported (TBD)"));
-                }
-                self.parse_label(LabelKind::Case(value), block_item)?
+                let kind = if self.eat(TokenKind::Punct(Punct::Ellipsis)) {
+                    let hi = self.parse_cond()?;
+                    LabelKind::CaseRange(value, hi)
+                } else {
+                    LabelKind::Case(value)
+                };
+                self.parse_label(kind, block_item)?
             }
             TokenKind::Kw(Kw::default) => {
                 self.consume(1);

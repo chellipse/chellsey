@@ -272,6 +272,7 @@ pub enum Item {
     // any statement depth inside the body (Duff's device), and execution
     // falls through markers exactly like labels.
     Case { value: i64 },
+    CaseRange { lo: i64, hi: i64 },
     Default,
     Ret(Option<Value>),
 }
@@ -462,6 +463,9 @@ fn fmt_items(
             Item::Label(l) => writeln!(f, "{:pad$}{l}:", "", pad = pad - INDENT / 2)?,
             Item::Case { value } => {
                 writeln!(f, "{:pad$}case {value}:", "", pad = pad - INDENT / 2)?
+            }
+            Item::CaseRange { lo, hi } => {
+                writeln!(f, "{:pad$}case {lo} ... {hi}:", "", pad = pad - INDENT / 2)?
             }
             Item::Default => writeln!(f, "{:pad$}default:", "", pad = pad - INDENT / 2)?,
             Item::Ret(None) => writeln!(f, "{:pad$}ret void", "")?,

@@ -41,7 +41,15 @@ pub fn verify(program: &Program) -> Result<(), String> {
 // Per-switch bookkeeping while its body is on the walk stack, innermost last.
 struct SwitchFrame {
     default_seen: bool,
-    cases: HashSet<i64>,
+    ranges: Vec<(i64, i64)>,
+}
+
+fn arc_contains(lo: i64, hi: i64, x: i64) -> bool {
+    (x as u64).wrapping_sub(lo as u64) <= (hi as u64).wrapping_sub(lo as u64)
+}
+
+fn arcs_overlap(a: (i64, i64), b: (i64, i64)) -> bool {
+    arc_contains(a.0, a.1, b.0) || arc_contains(b.0, b.1, a.0)
 }
 
 // Coarse value shape tracked per defined temp so call arguments and returns
@@ -170,7 +178,7 @@ impl Checker<'_> {
             RegionKind::Switch { scrut, body, .. } => {
                 self.uses(&[scrut])?;
                 self.switches
-                    .push(SwitchFrame { default_seen: false, cases: HashSet::new() });
+                    .push(SwitchFrame { default_seen: false, ranges: Vec::new() });
                 self.scoped(body)?;
                 self.switches.pop();
             }
@@ -211,9 +219,23 @@ impl Checker<'_> {
                     .switches
                     .last_mut()
                     .ok_or_else(|| format!("case {value}: outside a switch"))?;
-                if !frame.cases.insert(*value) {
+                let arc = (*value, *value);
+                if frame.ranges.iter().any(|&prev| arcs_overlap(prev, arc)) {
                     return Err(format!("duplicate case {value}: in one switch"));
                 }
+                frame.ranges.push(arc);
+                Ok(())
+            }
+            Item::CaseRange { lo, hi } => {
+                let frame = self
+                    .switches
+                    .last_mut()
+                    .ok_or_else(|| format!("case {lo} ... {hi}: outside a switch"))?;
+                let arc = (*lo, *hi);
+                if frame.ranges.iter().any(|&prev| arcs_overlap(prev, arc)) {
+                    return Err(format!("overlapping case {lo} ... {hi}: in one switch"));
+                }
+                frame.ranges.push(arc);
                 Ok(())
             }
             Item::Default => {

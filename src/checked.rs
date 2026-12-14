@@ -855,6 +855,7 @@ pub enum ForInit {
 pub enum LabelKind {
     Named(LabelId),
     Case(i64),
+    CaseRange(i64, i64),
     Default,
 }
 

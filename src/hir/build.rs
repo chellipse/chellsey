@@ -914,6 +914,7 @@ impl FnGen {
                 let item = match kind {
                     LabelKind::Named(label) => Item::Label(*label),
                     LabelKind::Case(value) => Item::Case { value: *value },
+                    LabelKind::CaseRange(lo, hi) => Item::CaseRange { lo: *lo, hi: *hi },
                     LabelKind::Default => Item::Default,
                 };
                 items.push(item);

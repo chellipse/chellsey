@@ -10,15 +10,6 @@ int main(void) { return (int){0}; }
 // tbd: statement expressions are not yet supported (TBD)
 int main(void) { return ({ int y = 0; y; }); }
 // ---
-// tbd: case ranges are not yet supported (TBD)
-int main(void) {
-    switch (2) {
-    case 1 ... 3:
-        return 0;
-    }
-    return 1;
-}
-// ---
 // tbd: labels as values are not yet supported (TBD)
 int main(void) { void *p = &&out; goto *p; out: return 0; }
 // ---
