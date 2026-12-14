@@ -10,7 +10,12 @@ use crate::types::{F80, LangMode, Std};
 pub enum Kw {
     #[strum(serialize = "_Alignas", to_string = "alignas")]
     alignas,
-    #[strum(serialize = "_Alignof", to_string = "alignof")]
+    #[strum(
+        serialize = "_Alignof",
+        serialize = "__alignof",
+        serialize = "__alignof__",
+        to_string = "alignof"
+    )]
     alignof,
     #[strum(serialize = "__asm", serialize = "__asm__", to_string = "asm")]
     asm,
