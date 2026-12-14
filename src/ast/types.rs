@@ -1068,6 +1068,11 @@ pub enum Derived {
 /// producing an incomplete array type (6.7.6.2).
 pub struct ArrayDim {
     pub size: Option<Expr>,
+    // `static` and type qualifiers written inside the brackets
+    // (6.7.6.2p1): legal only on a function's outermost array parameter,
+    // where sema applies the qualifiers to the adjusted pointer
+    pub quals: Quals,
+    pub is_static: bool,
     pub attrs: Vec<Attr>,
     pub span: Span,
 }

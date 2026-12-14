@@ -4,14 +4,6 @@ int main(void) { void *p = &&out; goto *p; out: return 0; }
 // tbd: computed `goto` is not yet supported (TBD)
 int main(void) { void *p = 0; if (p) goto *p; return 0; }
 // ---
-// tbd: `static` and type qualifiers in array declarators are not yet supported (TBD)
-int f(int a[static 3]) { return a[0]; }
-int main(void) { int a[3]; a[0] = 0; return f(a); }
-// ---
-// tbd: `static` and type qualifiers in array declarators are not yet supported (TBD)
-int f(int a[const 3]) { return a[0]; }
-int main(void) { int a[3]; a[0] = 0; return f(a); }
-// ---
 // tbd: `asm` is not yet supported (TBD)
 int main(void) { asm("nop"); return 0; }
 // ---

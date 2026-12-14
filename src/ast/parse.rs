@@ -1380,19 +1380,25 @@ impl Parser {
                 self.deepen("declarator", 1)?;
                 self.consume(1);
                 let dim_attrs = self.parse_attrs()?;
-                // `[static 3]`, `[const]`: only in a parameter's array declarator
-                if let Ok(Token {
-                    kind:
-                        TokenKind::Kw(
-                            Kw::_static | Kw::_const | Kw::volatile | Kw::restrict | Kw::_Atomic,
-                        ),
-                    ..
-                }) = self.peek()
-                {
-                    return Err(self.error(
-                        "`static` and type qualifiers in array declarators are not yet \
-                         supported (TBD)",
-                    ));
+                // `[static 3]`, `[const]`, `[restrict static 3]`: a run of
+                // type qualifiers and at most one `static`, in either order
+                // (gcc and clang accept `static` after the qualifiers too);
+                // sema decides where this is legal (6.7.6.3p7)
+                if self.at(TokenKind::Kw(Kw::_Atomic)) {
+                    return Err(
+                        self.error("`_Atomic` in an array declarator is not yet supported (TBD)")
+                    );
+                }
+                let mut quals = Quals::NONE;
+                let mut is_static = false;
+                loop {
+                    quals |= self.parse_quals();
+                    if !is_static && self.at(TokenKind::Kw(Kw::_static)) {
+                        is_static = true;
+                        self.consume(1);
+                        continue;
+                    }
+                    break;
                 }
                 // the sizes stay unfolded for sema, which also decides where
                 // a size may be omitted
@@ -1406,6 +1412,8 @@ impl Parser {
                 after.extend(self.parse_attrs()?);
                 derived.push(Derived::Array(ArrayDim {
                     size,
+                    quals,
+                    is_static,
                     attrs: after,
                     span: self.spanned(lo),
                 }));

@@ -1682,6 +1682,15 @@ impl Sema {
         self.check_attrs(&dim.attrs)?;
         let span = dim.span;
         let err = |msg: &str| span.clone().into_error(anyhow!("{msg}"));
+        // `static` and type qualifiers in brackets are legal only on the
+        // outermost array derivation of a function parameter (6.7.6.3p7);
+        // `resolve_func_params` strips them there before resolving, so
+        // any that reach this point are misplaced
+        if dim.is_static || !dim.quals.is_empty() {
+            return Err(err(
+                "`static` or type qualifiers in array declarator are not allowed here",
+            ));
+        }
         if *elem.unqual_top() == CType::Void {
             return Err(err("declaration of an array of `void`"));
         }
@@ -2329,16 +2338,34 @@ impl Sema {
         self.in_scope(|this| {
             let mut param_tys = Vec::with_capacity(params.len());
             let mut proto_params = Vec::with_capacity(params.len());
-            for p in params {
+            for mut p in params {
                 this.check_attrs(&p.attrs)?;
                 check_storage_class(p.storage, StorageCtx::Param, false, &p.span)?;
                 check_func_specs(p.func_specs, "parameter", p.name.as_deref(), &p.span)?;
                 let register = p.storage.class == Some(StorageClass::Register);
+                // Bracket qualifiers on the outermost array derivation
+                // (6.7.6.3p7): `int a[const]` is an `int *const` parameter.
+                // Strip them from the declarator (the size still folds as
+                // an array bound below); they are applied to the adjusted
+                // pointer, never to the pointee. `static` additionally
+                // promises at least that many elements (p8) but, the
+                // adjustment discarding the bound, has no code effect.
+                let mut dim_quals = Quals::NONE;
+                if let Some(Derived::Array(dim)) = p.ty.derived.first_mut() {
+                    if dim.is_static && dim.size.is_none() {
+                        return Err(dim.span.clone().into_error(anyhow!(
+                            "`static` may not be used without an array size"
+                        )));
+                    }
+                    dim_quals = dim.quals;
+                    dim.quals = Quals::NONE;
+                    dim.is_static = false;
+                }
                 let raw_ty = this.resolve_type(p.ty, &p.span)?;
                 let raw_ty = this.apply_mode_attrs(raw_ty, &p.attrs)?;
                 // Parameter adjustment (N3220 6.7.6.3p7–p8).
                 let ty = match raw_ty.unqual_top().clone() {
-                    CType::Array(elem, _) => CType::Ptr(elem),
+                    CType::Array(elem, _) => CType::qualified(dim_quals, CType::Ptr(elem)),
                     CType::Func(_) => CType::Ptr(Box::new(raw_ty.clone())),
                     _ => raw_ty.clone(),
                 };
