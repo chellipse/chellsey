@@ -150,10 +150,6 @@ int main(void) { return 0; }
 extern void v;
 int main(void) { return 0; }
 // ---
-// tbd: `thread_local` declarations are not yet supported
-_Thread_local int t;
-int main(void) { return t; }
-// ---
 // tbd: object too large to initialize
 /* A nonzero initializer of an object far past the size this compiler
    materializes for initialized data is a clean diagnostic, not an

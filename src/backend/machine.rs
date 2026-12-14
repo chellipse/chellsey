@@ -469,6 +469,12 @@ pub enum MInst {
     LoadGot { dst: Reg, sym: String },
     // `lea dst, [rip + sym]`: the address of a data object defined here
     LeaSymbol { dst: Reg, sym: String },
+    // `mov dst, qword ptr fs:[0]`: load the thread pointer
+    LoadThreadPtr { dst: Reg },
+    // `add dst, sym@tpoff`: Local-Exec TLS offset (TU-defined TLS object)
+    AddTlsOffset { dst: Reg, sym: String },
+    // `mov dst, qword ptr [rip + sym@gottpoff]`: Initial-Exec TLS offset (`extern` TLS)
+    LoadGotTls { dst: Reg, sym: String },
     LeaRsp { dst: Reg, offset: OutgoingOffset },
     Alu { op: AluOp, dst: Reg, src: Reg },
     IMul { dst: Reg, src: Reg },
@@ -561,6 +567,8 @@ pub enum DataSection {
     Data,
     Rodata,
     Bss,
+    Tdata,
+    Tbss,
 }
 
 #[derive(Debug, Clone)]
@@ -598,6 +606,8 @@ pub enum RelocKind {
     PltRel32,
     GotPcRelX,
     PcRel32,
+    Tpoff32,
+    GotTpoff,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -836,6 +846,41 @@ impl InstSink for Encoder {
                     offset: self.out.len(),
                     symbol: sym.clone(),
                     kind: RelocKind::PcRel32,
+                    addend: -4,
+                });
+                self.le32(0);
+            }
+            MInst::LoadThreadPtr { dst } => {
+                // `mov dst, qword ptr fs:[0]`: FS segment override + SIB disp32-only (0x25)
+                self.b(0x64);
+                self.rex_w(dst.code(), 0);
+                self.b(0x8B);
+                self.modrm(0b00, dst.code(), RSP_CODE);
+                self.b(0x25);
+                self.le32(0);
+            }
+            MInst::AddTlsOffset { dst, ref sym } => {
+                // `add r/m64, imm32` (sign-extended): TP-relative offsets are negative
+                self.rex_w(0, dst.code());
+                self.b(0x81);
+                self.modrm(0b11, 0, dst.code());
+                self.relocs.push(Reloc {
+                    offset: self.out.len(),
+                    symbol: sym.clone(),
+                    kind: RelocKind::Tpoff32,
+                    addend: 0,
+                });
+                self.le32(0);
+            }
+            MInst::LoadGotTls { dst, ref sym } => {
+                // `mov dst, qword ptr [rip + sym@GOTTPOFF]`: canonical IE form
+                self.rex_w(dst.code(), 0);
+                self.b(0x8B);
+                self.modrm(0b00, dst.code(), RBP_CODE);
+                self.relocs.push(Reloc {
+                    offset: self.out.len(),
+                    symbol: sym.clone(),
+                    kind: RelocKind::GotTpoff,
                     addend: -4,
                 });
                 self.le32(0);
@@ -1135,6 +1180,19 @@ impl InstSink for AsmRenderer {
             }
             MInst::LeaSymbol { dst, sym } => {
                 let _ = write!(self.out, "lea {}, [rip + {sym}]", dst.name64());
+            }
+            MInst::LoadThreadPtr { dst } => {
+                let _ = write!(self.out, "mov {}, qword ptr fs:[0]", dst.name64());
+            }
+            MInst::AddTlsOffset { dst, sym } => {
+                let _ = write!(self.out, "add {}, {sym}@TPOFF", dst.name64());
+            }
+            MInst::LoadGotTls { dst, sym } => {
+                let _ = write!(
+                    self.out,
+                    "mov {}, qword ptr [rip + {sym}@GOTTPOFF]",
+                    dst.name64()
+                );
             }
             MInst::LeaRsp { dst, offset } => {
                 let _ = write!(self.out, "lea {}, [rsp+{}]", dst.name64(), offset.disp());
@@ -1696,5 +1754,47 @@ mod tests {
                 "instruction #{i} encoding mismatch:\n  ours: {a}\n  ref:  {b}"
             );
         }
+    }
+
+    #[test]
+    fn encodes_and_renders_tls_sequences() {
+        let insts = vec![
+            MInst::LoadThreadPtr { dst: Reg::Rax },
+            MInst::AddTlsOffset { dst: Reg::Rax, sym: "tls_def".into() },
+            MInst::LoadThreadPtr { dst: Reg::Rcx },
+            MInst::LoadGotTls { dst: Reg::Rax, sym: "tls_ext".into() },
+            MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx },
+        ];
+        let prog = MProgram {
+            funcs: vec![MFunc { name: "tls_ops".into(), linkage: Linkage::External, insts }],
+            data: vec![],
+        };
+        let asm = render_asm(&prog);
+        assert!(asm.contains("mov rax, qword ptr fs:[0]\n"));
+        assert!(asm.contains("add rax, tls_def@TPOFF\n"));
+        assert!(asm.contains("mov rcx, qword ptr fs:[0]\n"));
+        assert!(asm.contains("mov rax, qword ptr [rip + tls_ext@GOTTPOFF]\n"));
+
+        let encoded = encode_program(&prog).funcs.pop().unwrap();
+        assert_eq!(
+            encoded.bytes,
+            vec![
+                // mov rax, qword ptr fs:[0]
+                0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
+                // add rax, tls_def@TPOFF
+                0x48, 0x81, 0xC0, 0x00, 0x00, 0x00, 0x00, // mov rcx, qword ptr fs:[0]
+                0x64, 0x48, 0x8B, 0x0C, 0x25, 0x00, 0x00, 0x00, 0x00,
+                // mov rax, qword ptr [rip + tls_ext@GOTTPOFF]
+                0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, // add rax, rcx
+                0x48, 0x01, 0xC8,
+            ]
+        );
+        assert_eq!(encoded.relocs.len(), 2);
+        assert_eq!(encoded.relocs[0].kind, RelocKind::Tpoff32);
+        assert_eq!(encoded.relocs[0].offset, 12);
+        assert_eq!(encoded.relocs[0].addend, 0);
+        assert_eq!(encoded.relocs[1].kind, RelocKind::GotTpoff);
+        assert_eq!(encoded.relocs[1].offset, 28);
+        assert_eq!(encoded.relocs[1].addend, -4);
     }
 }

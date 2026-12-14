@@ -512,7 +512,7 @@ impl Parser {
             // body's outermost block (6.2.1p4: they share that scope, which
             // the compound statement then nests inside for parsing). An
             // old-style definition's declaration list sits in that scope too.
-            self.bind_name(&name, storage == Some(StorageClass::Typedef));
+            self.bind_name(&name, storage.class == Some(StorageClass::Typedef));
             self.push_scope();
             let mut kr_decls = Vec::new();
             if kr_names.is_empty() {
@@ -649,7 +649,7 @@ impl Parser {
     /// comma-separated init-declarators, and the terminating `;` (6.7.1).
     fn parse_init_declarator_list(
         &mut self,
-        storage: Option<StorageClass>,
+        storage: StorageSpecs,
         func_specs: FuncSpecs,
         base: ParsedBase,
         spec_attrs: Vec<Attr>,
@@ -666,7 +666,7 @@ impl Parser {
             // is visible to the declarators that follow it in this list.
             // Sizes inside the declarator itself were parsed before this
             // point and still saw any outer binding.
-            self.bind_name(&name, storage == Some(StorageClass::Typedef));
+            self.bind_name(&name, storage.class == Some(StorageClass::Typedef));
             let item_attrs = std::mem::take(&mut trailing_attrs);
             // the asm label the declarator parse left behind, if any
             let asm_label = self.pending_asm.take();
@@ -757,7 +757,7 @@ impl Parser {
         allow_storage: bool,
         allow_alignas: bool,
     ) -> Result<(
-        Option<StorageClass>,
+        StorageSpecs,
         FuncSpecs,
         ParsedBase,
         Quals,
@@ -779,11 +779,14 @@ impl Parser {
         let mut signed: Option<bool> = None;
         let mut longs = 0u8;
         let mut short = false;
-        // the storage-class specifier (6.7.2), at most one per declaration;
-        // type names (casts, `sizeof`) carry none (6.7.7.4). C23 `auto` may
-        // pair with another storage class when inferring the type.
+        // the storage-class specifiers (6.7.2): at most one primary class,
+        // plus optional `_Thread_local` (which may combine with `static` or
+        // `extern`, 6.7.1p2); type names (casts, `sizeof`) carry none
+        // (6.7.7.4). C23 `auto` may pair with another storage class when
+        // inferring the type.
         let mut storage: Option<StorageClass> = None;
         let mut has_auto = false;
+        let mut thread_local = false;
         // a typedef name (6.7.2p2), at most one, and never together with any
         // other type specifier — qualifiers, a storage class, and function
         // specifiers may join it
@@ -868,17 +871,20 @@ impl Parser {
                     }
                     has_auto = true;
                 }
-                Kw::register
-                | Kw::_static
-                | Kw::_extern
-                | Kw::thread_local
-                | Kw::typedef
-                | Kw::constexpr => {
+                Kw::thread_local => {
+                    if !allow_storage {
+                        return Err(self.error("storage class specifier in a type name"));
+                    }
+                    if thread_local {
+                        return Err(self.error("duplicate `_Thread_local`"));
+                    }
+                    thread_local = true;
+                }
+                Kw::register | Kw::_static | Kw::_extern | Kw::typedef | Kw::constexpr => {
                     let class = match kw {
                         Kw::register => StorageClass::Register,
                         Kw::_static => StorageClass::Static,
                         Kw::_extern => StorageClass::Extern,
-                        Kw::thread_local => StorageClass::ThreadLocal,
                         Kw::typedef => StorageClass::Typedef,
                         _ => StorageClass::Constexpr,
                     };
@@ -943,6 +949,17 @@ impl Parser {
             self.consume(1);
         }
         self.reject_tbd_syntax()?;
+        let check_tl = |class: Option<StorageClass>| -> Result<StorageSpecs> {
+            if thread_local
+                && !matches!(
+                    class,
+                    None | Some(StorageClass::Static | StorageClass::Extern)
+                )
+            {
+                return Err(self.error("multiple storage classes in one declaration"));
+            }
+            Ok(StorageSpecs { class, thread_local })
+        };
         if let Some(spec) = enumeration {
             if record.is_some()
                 || typedef_name.is_some()
@@ -953,15 +970,27 @@ impl Parser {
             {
                 return Err(self.error("two base types in one specifier run"));
             }
+            if has_auto {
+                if storage.is_some() || thread_local {
+                    return Err(self.error("multiple storage classes in one declaration"));
+                }
+                storage = Some(StorageClass::Auto);
+            }
             let base = ParsedBase::Enum { quals: Quals::NONE, spec };
-            return Ok((storage, func_specs, base, quals, attrs, aligns));
+            return Ok((check_tl(storage)?, func_specs, base, quals, attrs, aligns));
         }
         if let Some(spec) = record {
             if typedef_name.is_some() || base.is_some() || signed.is_some() || short || longs > 0 {
                 return Err(self.error("two base types in one specifier run"));
             }
+            if has_auto {
+                if storage.is_some() || thread_local {
+                    return Err(self.error("multiple storage classes in one declaration"));
+                }
+                storage = Some(StorageClass::Auto);
+            }
             let base = ParsedBase::Record { quals: Quals::NONE, spec };
-            return Ok((storage, func_specs, base, quals, attrs, aligns));
+            return Ok((check_tl(storage)?, func_specs, base, quals, attrs, aligns));
         }
 
         // A typedef name *is* the type: a keyword specifier after it
@@ -974,7 +1003,7 @@ impl Parser {
                 return Err(self.error("`auto` cannot combine with a typedef name"));
             }
             return Ok((
-                storage,
+                check_tl(storage)?,
                 func_specs,
                 ParsedBase::Typedef(typedef_name.unwrap(), quals),
                 quals,
@@ -995,7 +1024,7 @@ impl Parser {
                     return Err(self.error("multiple storage classes in one declaration"));
                 }
                 return Ok((
-                    storage,
+                    check_tl(storage)?,
                     func_specs,
                     ParsedBase::Auto(quals),
                     quals,
@@ -1006,11 +1035,12 @@ impl Parser {
             return Err(self.error("expected a type specifier"));
         }
         if has_auto {
-            if storage.is_some() {
+            if storage.is_some() || thread_local {
                 return Err(self.error("multiple storage classes in one declaration"));
             }
             storage = Some(StorageClass::Auto);
         }
+        let storage = check_tl(storage)?;
         let ty = match base {
             Some(Kw::void) | Some(Kw::bool) | Some(Kw::float) if modified => {
                 return Err(self.error("invalid type specifier combination"));
@@ -2613,7 +2643,7 @@ enum DeclHead {
 // alignment specifiers, the declarator's first token, its name, its
 // derivations, and the attributes after it.
 type DeclItem = (
-    Option<StorageClass>,
+    StorageSpecs,
     FuncSpecs,
     ParsedBase,
     Vec<Attr>,

@@ -60,33 +60,64 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
     let mut data_sec: Option<SectionId> = None;
     let mut rodata_sec: Option<SectionId> = None;
     let mut bss_sec: Option<SectionId> = None;
+    let mut tdata_sec: Option<SectionId> = None;
+    let mut tbss_sec: Option<SectionId> = None;
     let mut data_places: Vec<(SectionId, u64)> = Vec::with_capacity(encoded.data.len());
     for item in &encoded.data {
         if sym_of.contains_key(item.name.as_str()) {
             anyhow::bail!("duplicate defined symbol `{}`", item.name);
         }
         let align = item.align as u64;
-        let (sec, base) = match item.section {
+        let (sec, base, kind) = match item.section {
             DataSection::Data => {
                 let sec = *data_sec.get_or_insert_with(|| obj.section_id(StandardSection::Data));
-                (sec, obj.append_section_data(sec, &item.bytes, align))
+                (
+                    sec,
+                    obj.append_section_data(sec, &item.bytes, align),
+                    SymbolKind::Data,
+                )
             }
             DataSection::Rodata => {
                 let sec = *rodata_sec
                     .get_or_insert_with(|| obj.section_id(StandardSection::ReadOnlyData));
-                (sec, obj.append_section_data(sec, &item.bytes, align))
+                (
+                    sec,
+                    obj.append_section_data(sec, &item.bytes, align),
+                    SymbolKind::Data,
+                )
             }
             DataSection::Bss => {
                 let sec = *bss_sec
                     .get_or_insert_with(|| obj.section_id(StandardSection::UninitializedData));
-                (sec, obj.append_section_bss(sec, item.size as u64, align))
+                (
+                    sec,
+                    obj.append_section_bss(sec, item.size as u64, align),
+                    SymbolKind::Data,
+                )
+            }
+            DataSection::Tdata => {
+                let sec = *tdata_sec.get_or_insert_with(|| obj.section_id(StandardSection::Tls));
+                (
+                    sec,
+                    obj.append_section_data(sec, &item.bytes, align),
+                    SymbolKind::Tls,
+                )
+            }
+            DataSection::Tbss => {
+                let sec = *tbss_sec
+                    .get_or_insert_with(|| obj.section_id(StandardSection::UninitializedTls));
+                (
+                    sec,
+                    obj.append_section_bss(sec, item.size as u64, align),
+                    SymbolKind::Tls,
+                )
             }
         };
         let sym = obj.add_symbol(Symbol {
             name: item.name.as_bytes().to_vec(),
             value: base,
             size: item.size as u64,
-            kind: SymbolKind::Data,
+            kind,
             scope: symbol_scope(item.linkage),
             weak: false,
             section: SymbolSection::Section(sec),
@@ -105,6 +136,7 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
                 RelocKind::PltRel32 => SymbolKind::Text,
                 RelocKind::PcRel32 => SymbolKind::Data,
                 RelocKind::GotPcRelX => SymbolKind::Unknown,
+                RelocKind::Tpoff32 | RelocKind::GotTpoff => SymbolKind::Tls,
             };
             let target = *sym_of.entry(reloc.symbol.as_str()).or_insert_with(|| {
                 obj.add_symbol(Symbol {
@@ -128,6 +160,12 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
                 RelocKind::PcRel32 => generic(RelocationKind::Relative),
                 RelocKind::GotPcRelX => {
                     RelocationFlags::Elf { r_type: object::elf::R_X86_64_REX_GOTPCRELX }
+                }
+                RelocKind::Tpoff32 => {
+                    RelocationFlags::Elf { r_type: object::elf::R_X86_64_TPOFF32 }
+                }
+                RelocKind::GotTpoff => {
+                    RelocationFlags::Elf { r_type: object::elf::R_X86_64_GOTTPOFF }
                 }
             };
             obj.add_relocation(

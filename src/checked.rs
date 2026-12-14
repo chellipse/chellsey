@@ -445,6 +445,7 @@ pub struct StaticObj {
     // type layout, then gets the psABI 16-byte variable alignment)
     array: bool,
     readonly: bool,
+    thread_local: bool,
     init: Option<GlobalInit>,
     span: Span,
 }
@@ -472,6 +473,10 @@ impl StaticObj {
 
     pub fn readonly(&self) -> bool {
         self.readonly
+    }
+
+    pub fn thread_local(&self) -> bool {
+        self.thread_local
     }
 
     pub fn init(&self) -> Option<&GlobalInit> {
@@ -553,6 +558,7 @@ impl ProgramInfo {
         symbol: String,
         linkage: Linkage,
         readonly: bool,
+        thread_local: bool,
         span: Span,
     ) -> GlobalId {
         let id = self.statics.next_id();
@@ -568,6 +574,7 @@ impl ProgramInfo {
             layout: None,
             array: false,
             readonly,
+            thread_local,
             init: None,
             span,
         });

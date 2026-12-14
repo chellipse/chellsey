@@ -289,3 +289,108 @@ int main(void) {
     assert_eq!(only.st_shndx, elf::SHN_UNDEF);
     assert_eq!(only.st_info >> 4, elf::STB_GLOBAL);
 }
+
+#[test]
+fn thread_local_emits_tls_sections_symbols_and_relocations() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "{}-tls-{}-{nonce}",
+        env!("CARGO_PKG_NAME"),
+        std::process::id()
+    )));
+    fs::create_dir(&scratch.0).unwrap();
+
+    let src = scratch.0.join("tls.c");
+    let obj_path = scratch.0.join("tls.o");
+    fs::write(
+        &src,
+        r#"
+_Thread_local int def_init = 42;
+_Thread_local int def_zero;
+static _Thread_local long stat_init = 7;
+static _Thread_local long stat_zero;
+extern _Thread_local int ext_tls;
+
+int read_all(void) {
+    return def_init + def_zero + (int)stat_init + (int)stat_zero + ext_tls;
+}
+"#,
+    )
+    .unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj_path)
+        .status()
+        .expect("run chellsey");
+    assert!(status.success(), "chellsey failed: {status}");
+
+    let bytes = fs::read(&obj_path).unwrap();
+    let (sections, symbols) = parse_elf64(&bytes);
+
+    let tls_flags = u64::from(elf::SHF_WRITE | elf::SHF_ALLOC | elf::SHF_TLS);
+    let tdata = sections
+        .iter()
+        .find(|s| s.name == ".tdata")
+        .expect("missing `.tdata` section");
+    assert_eq!(tdata.sh_type, elf::SHT_PROGBITS);
+    assert_eq!(tdata.sh_flags, tls_flags);
+
+    let tbss = sections
+        .iter()
+        .find(|s| s.name == ".tbss")
+        .expect("missing `.tbss` section");
+    assert_eq!(tbss.sh_type, elf::SHT_NOBITS);
+    assert_eq!(tbss.sh_flags, tls_flags);
+
+    let find_sym = |name: &str| {
+        symbols
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing symbol `{name}`"))
+    };
+    for (name, shndx, bind, size) in [
+        ("def_init", tdata.index, elf::STB_GLOBAL, 4),
+        ("def_zero", tbss.index, elf::STB_GLOBAL, 4),
+        ("stat_init", tdata.index, elf::STB_LOCAL, 8),
+        ("stat_zero", tbss.index, elf::STB_LOCAL, 8),
+        ("ext_tls", elf::SHN_UNDEF, elf::STB_GLOBAL, 0),
+    ] {
+        let sym = find_sym(name);
+        assert_eq!(sym.st_shndx, shndx, "`{name}` section mismatch");
+        assert_eq!(sym.st_info >> 4, bind, "`{name}` binding mismatch");
+        assert_eq!(sym.st_info & 0xf, elf::STT_TLS, "`{name}` must be STT_TLS");
+        assert_eq!(sym.st_size, size, "`{name}` size mismatch");
+    }
+
+    let rela = sections
+        .iter()
+        .find(|s| s.name == ".rela.text")
+        .expect("missing `.rela.text` section");
+    let mut relocs: Vec<(String, u32, i64)> = Vec::new();
+    for entry in rela.data.chunks_exact(24) {
+        let r_info = u64_le(entry, 8);
+        let sym_idx = (r_info >> 32) as usize;
+        let r_type = (r_info & 0xffff_ffff) as u32;
+        let r_addend = u64_le(entry, 16) as i64;
+        relocs.push((symbols[sym_idx].name.to_owned(), r_type, r_addend));
+    }
+    for name in ["def_init", "def_zero", "stat_init", "stat_zero"] {
+        assert!(
+            relocs
+                .iter()
+                .any(|(s, t, a)| s == name && *t == elf::R_X86_64_TPOFF32 && *a == 0),
+            "missing R_X86_64_TPOFF32 + 0 for `{name}` in {relocs:?}"
+        );
+    }
+    assert!(
+        relocs
+            .iter()
+            .any(|(s, t, a)| s == "ext_tls" && *t == elf::R_X86_64_GOTTPOFF && *a == -4),
+        "missing R_X86_64_GOTTPOFF - 4 for `ext_tls` in {relocs:?}"
+    );
+}

@@ -354,6 +354,7 @@ fn select_data(
             continue;
         };
         let (section, bytes, relocs) = match init {
+            GlobalInit::Zero if g.thread_local => (DataSection::Tbss, Vec::new(), Vec::new()),
             GlobalInit::Zero if g.readonly => (DataSection::Rodata, vec![0u8; g.size], Vec::new()),
             GlobalInit::Zero => (DataSection::Bss, Vec::new(), Vec::new()),
             GlobalInit::Bytes { bytes, relocs } => {
@@ -369,8 +370,11 @@ fn select_data(
                         addend: r.addend,
                     })
                     .collect();
-                // PIE links reject dynamic relocations in non-writable `.rodata`.
-                let section = if g.readonly && relocs.is_empty() {
+                // PIE links reject dynamic relocations in non-writable `.rodata`;
+                // TLS objects always live in `.tdata` even when `const`.
+                let section = if g.thread_local {
+                    DataSection::Tdata
+                } else if g.readonly && relocs.is_empty() {
                     DataSection::Rodata
                 } else {
                     DataSection::Data
@@ -1360,7 +1364,21 @@ impl<'a> FuncSel<'a> {
                     .get(*global)
                     .ok_or_else(|| diag(&inst.span, "internal: reference to nonexistent global"))?;
                 let sym = g.name.clone();
-                if g.init.is_some() {
+                if g.thread_local {
+                    if g.init.is_some() {
+                        // Local-Exec (LE): defined in this TU (valid in both PIE
+                        // and non-PIE executables).
+                        code.push(MInst::LoadThreadPtr { dst: Reg::Rax });
+                        code.push(MInst::AddTlsOffset { dst: Reg::Rax, sym });
+                    } else {
+                        // Initial-Exec (IE): `extern` TLS object; linker relaxes
+                        // IE -> LE if defined in another TU of the executable, or
+                        // fills a GOT slot if defined in a shared library.
+                        code.push(MInst::LoadThreadPtr { dst: Reg::Rcx });
+                        code.push(MInst::LoadGotTls { dst: Reg::Rax, sym });
+                        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx });
+                    }
+                } else if g.init.is_some() {
                     code.push(MInst::LeaSymbol { dst: Reg::Rax, sym });
                 } else {
                     code.push(MInst::LoadGot { dst: Reg::Rax, sym });
@@ -2235,6 +2253,7 @@ mod tests {
             size: 4,
             align: 4,
             readonly: false,
+            thread_local: false,
             init: Some(GlobalInit::Bytes { bytes: vec![1, 2, 3, 4], relocs: vec![] }),
         });
         let g_bss = globals.push(GlobalDecl {
@@ -2243,6 +2262,7 @@ mod tests {
             size: 8,
             align: 8,
             readonly: false,
+            thread_local: false,
             init: Some(GlobalInit::Zero),
         });
         let g_ext = globals.push(GlobalDecl {
@@ -2251,6 +2271,7 @@ mod tests {
             size: 4,
             align: 4,
             readonly: false,
+            thread_local: false,
             init: None,
         });
         let with_data = Program {
@@ -2343,5 +2364,92 @@ mod tests {
             }],
         };
         assert!(select_program(&bad_arity).is_err());
+    }
+
+    #[test]
+    fn selects_tls_sections_and_local_exec_vs_initial_exec() {
+        let mut decls = IdTable::new();
+        let f_id = decls.push(FuncDecl {
+            name: "f".into(),
+            sig: Signature { params: vec![], ret: None, variadic: false },
+            linkage: Linkage::External,
+        });
+        let mut globals = IdTable::new();
+        let t_init = globals.push(GlobalDecl {
+            name: "t_init".into(),
+            linkage: Linkage::External,
+            size: 4,
+            align: 4,
+            readonly: true,
+            thread_local: true,
+            init: Some(GlobalInit::Bytes { bytes: vec![7, 0, 0, 0], relocs: vec![] }),
+        });
+        let t_zero = globals.push(GlobalDecl {
+            name: "t_zero".into(),
+            linkage: Linkage::Internal,
+            size: 8,
+            align: 8,
+            readonly: true,
+            thread_local: true,
+            init: Some(GlobalInit::Zero),
+        });
+        let t_ext = globals.push(GlobalDecl {
+            name: "t_ext".into(),
+            linkage: Linkage::External,
+            size: 4,
+            align: 4,
+            readonly: false,
+            thread_local: true,
+            init: None,
+        });
+        let prog = Program {
+            decls,
+            globals,
+            funcs: vec![Function {
+                id: f_id,
+                slots: vec![],
+                blocks: vec![Block {
+                    id: BlockId(0),
+                    insts: vec![
+                        Inst {
+                            kind: InstKind::GlobalAddr { dst: RegId(0), global: t_init },
+                            span: span(),
+                        },
+                        Inst {
+                            kind: InstKind::GlobalAddr { dst: RegId(1), global: t_zero },
+                            span: span(),
+                        },
+                        Inst {
+                            kind: InstKind::GlobalAddr { dst: RegId(2), global: t_ext },
+                            span: span(),
+                        },
+                    ],
+                    term: Terminator::Ret(None),
+                }],
+                span: span(),
+            }],
+        };
+        let mprog = select_program(&prog).unwrap();
+        assert_eq!(mprog.data.len(), 2);
+        assert_eq!(mprog.data[0].section, DataSection::Tdata);
+        assert_eq!(mprog.data[1].section, DataSection::Tbss);
+        assert!(
+            mprog.funcs[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, MInst::AddTlsOffset { sym, .. } if sym == "t_init"))
+        );
+        assert!(
+            mprog.funcs[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, MInst::AddTlsOffset { sym, .. } if sym == "t_zero"))
+        );
+        assert!(
+            mprog.funcs[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, MInst::LoadGotTls { sym, .. } if sym == "t_ext"))
+        );
     }
 }

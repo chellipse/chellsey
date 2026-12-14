@@ -10,17 +10,18 @@ use crate::ast::{
     GenericAssoc, GenericCtrl, InitDeclarator, InitItem, Initializer, IntTy, Layout,
     MAX_OBJECT_SIZE, Member, MemberDecl, NULLPTR_T, OffsetofStep, ParsedBase, ParsedType, Quals,
     Record, RecordDef, RecordKind, RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass,
-    TranslationUnit, UnOp, VA_LIST,
+    StorageSpecs, TranslationUnit, UnOp, VA_LIST,
 };
 use crate::checked::{
     self, AggExpr, BreakTarget, CallArg, Callee, CheckedFuncTy, ForInit, InitValue, IntUnOp,
     LabelKind, LocalDecl, LogicOp, ObjectTy, ParamTy, Place, PlaceKind, Program, ProgramInfo,
-    PtrStepDir, ScalarCType, ScalarTy, UpdateYield, ValExpr, ValExprKind, ValueTy, VoidExpr,
+    PtrStepDir, ScalarCType, ScalarTy, StaticObj, UpdateYield, ValExpr, ValExprKind, ValueTy,
+    VoidExpr,
 };
 use crate::diagnostic::{Error, Span};
 use crate::types::{
     DataReloc, DeclId, F80, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred, Id,
-    LabelId, LangMode, Linkage, LoopId, ObjId, RelocTarget, Std, SwitchId,
+    IdTable, LabelId, LangMode, Linkage, LoopId, ObjId, RelocTarget, Std, SwitchId,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -1002,7 +1003,7 @@ impl Sema {
                     }
                     let (has_alignas, _) = self.resolve_align_specs(aligns)?;
                     for item in items {
-                        if item.storage == Some(StorageClass::Typedef) {
+                        if item.storage.class == Some(StorageClass::Typedef) {
                             if has_alignas {
                                 return Err(item.span.into_error(anyhow!(
                                     "alignment specifier is not allowed on a typedef"
@@ -1064,7 +1065,7 @@ impl Sema {
                     }
                 }
                 ExtDeclKind::FuncDef { header, body } => {
-                    if header.storage == Some(StorageClass::Typedef) {
+                    if header.storage.class == Some(StorageClass::Typedef) {
                         return Err(
                             span.into_error(anyhow!("a `typedef` cannot define a function"))
                         );
@@ -1352,7 +1353,7 @@ impl Sema {
         // 6.7.4p7: a file-scope declaration that is not `inline`, or that
         // carries `extern`, makes the definition an external definition.
         let external_decl = file_scope
-            && (!header.func_specs.inline || header.storage == Some(StorageClass::Extern));
+            && (!header.func_specs.inline || header.storage.class == Some(StorageClass::Extern));
         // 5.1.2.3.2 constrains the definition; gcc accepts a mismatched
         // declaration alone, and a later definition must agree with it anyway
         if name == "main" && defined {
@@ -1382,7 +1383,7 @@ impl Sema {
         }
         // `static` gives internal linkage (6.2.2p3); otherwise a function
         // takes the linkage of the entity already declared (p4–p5)
-        let is_static = header.storage == Some(StorageClass::Static);
+        let is_static = header.storage.class == Some(StorageClass::Static);
 
         let (func_id, visible_ty) = match self.extern_funcs.get(&entity_key).copied() {
             None => {
@@ -2163,7 +2164,7 @@ impl Sema {
                 this.check_attrs(&p.attrs)?;
                 check_storage_class(p.storage, StorageCtx::Param, false, &p.span)?;
                 check_func_specs(p.func_specs, "parameter", p.name.as_deref(), &p.span)?;
-                let register = p.storage == Some(StorageClass::Register);
+                let register = p.storage.class == Some(StorageClass::Register);
                 let raw_ty = this.resolve_type(p.ty, &p.span)?;
                 // Parameter adjustment (N3220 6.7.6.3p7–p8).
                 let ty = match raw_ty.unqual_top().clone() {
@@ -2573,7 +2574,7 @@ impl Sema {
                 attrs: Vec::new(),
             },
             name: None,
-            storage: None,
+            storage: StorageSpecs::default(),
             attrs: Vec::new(),
             func_specs: FuncSpecs::default(),
             span: item.span.clone(),
@@ -2676,7 +2677,7 @@ impl Sema {
         let (has_alignas, explicit_align) = self.resolve_align_specs(aligns)?;
         let mut out = Vec::with_capacity(declarators.len());
         for item in declarators {
-            if item.storage == Some(StorageClass::Typedef) {
+            if item.storage.class == Some(StorageClass::Typedef) {
                 if has_alignas {
                     return Err(item
                         .span
@@ -2714,7 +2715,7 @@ impl Sema {
                 // duration (6.2.4p3): no frame slot, no code at the declaration
                 ExtItem::Obj(item)
                     if matches!(
-                        item.storage,
+                        item.storage.class,
                         Some(StorageClass::Static | StorageClass::Extern)
                     ) =>
                 {
@@ -2751,7 +2752,7 @@ impl Sema {
         self.check_attrs(&item.attrs)?;
         check_storage_class(item.storage, StorageCtx::Block, false, &item.span)?;
         check_func_specs(item.func_specs, "variable", Some(&item.name), &item.span)?;
-        let register = item.storage == Some(StorageClass::Register);
+        let register = item.storage.class == Some(StorageClass::Register);
         if register && has_alignas {
             return Err(item.span.into_error(anyhow!(
                 "alignment specifier is not allowed on a `register` declaration"
@@ -2902,7 +2903,7 @@ impl Sema {
         self.check_attrs(&item.attrs)?;
         self.check_attrs(&item.ty.attrs)?;
         check_storage_class(item.storage, StorageCtx::Block, false, &item.span)?;
-        let register = item.storage == Some(StorageClass::Register);
+        let register = item.storage.class == Some(StorageClass::Register);
         if register && has_alignas {
             return Err(item.span.into_error(anyhow!(
                 "alignment specifier is not allowed on a `register` declaration"
@@ -3361,6 +3362,7 @@ impl Sema {
             func_specs,
             asm_label,
         } = item;
+        let StorageSpecs { class: storage, thread_local } = storage;
         let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
         self.check_attrs(&attrs)?;
         check_func_specs(func_specs, "variable", Some(&name), &span)?;
@@ -3401,6 +3403,7 @@ impl Sema {
                 symbol,
                 Linkage::Internal,
                 readonly,
+                thread_local,
                 span.clone(),
             );
             if invented {
@@ -3462,6 +3465,21 @@ impl Sema {
                         }
                     }));
                 }
+                // 6.7.1p3: if `_Thread_local` appears in any declaration of an
+                // object, it shall be present in every declaration of it
+                if self.info.statics()[id].thread_local() != thread_local {
+                    return Err(err(if thread_local {
+                        format!(
+                            "thread-local declaration of `{name}` follows non-thread-local \
+                             declaration"
+                        )
+                    } else {
+                        format!(
+                            "non-thread-local declaration of `{name}` follows thread-local \
+                             declaration"
+                        )
+                    }));
+                }
                 let Some(comp) = self.qual_statics[&id].composite(&ty) else {
                     return Err(err(format!("conflicting types for `{name}`")));
                 };
@@ -3475,6 +3493,7 @@ impl Sema {
                     entity_key.clone(),
                     linkage,
                     readonly,
+                    thread_local,
                     span.clone(),
                 );
                 self.linked_objs.insert(entity_key.clone(), id);
@@ -3748,7 +3767,7 @@ impl Sema {
                     }
                 };
                 let size = layout_of(&ty).size;
-                return Ok((ty, static_image(size, stores, &span)?));
+                return Ok((ty, static_image(size, stores, self.info.statics(), &span)?));
             }
         };
         if let CType::Array(elem, _) = ty.unqual_top() {
@@ -3770,10 +3789,10 @@ impl Sema {
         let value = match sty {
             ScalarTy::Int(_) => match v.const_val.into_ice()? {
                 Some(c) => Some(StaticConst::Int(c)),
-                None => static_const(&v.val),
+                None => static_const(&v.val, self.info.statics()),
             },
             ScalarTy::Ptr | ScalarTy::Float | ScalarTy::Double | ScalarTy::LongDouble => {
-                static_const(&v.val)
+                static_const(&v.val, self.info.statics())
             }
         };
         let Some(value) = value else {
@@ -4419,9 +4438,14 @@ impl Sema {
             Some(id) => *id,
             None => {
                 let symbol = format!(".Lstr.{}", self.info.statics().next_id().index());
-                let id =
-                    self.info
-                        .insert_static(None, symbol, Linkage::Internal, true, span.clone());
+                let id = self.info.insert_static(
+                    None,
+                    symbol,
+                    Linkage::Internal,
+                    true,
+                    false,
+                    span.clone(),
+                );
                 self.deferred_symbols.push((id, ".Lstr".to_owned()));
                 self.info.set_static_layout(id, ty.layout(), true);
                 self.info.define_static(
@@ -6235,15 +6259,35 @@ fn check_func_specs(specs: FuncSpecs, kind: &str, name: Option<&str>, span: &Spa
 }
 
 fn check_storage_class(
-    storage: Option<StorageClass>,
+    storage: StorageSpecs,
     ctx: StorageCtx,
     is_function: bool,
     span: &Span,
 ) -> Result<()> {
-    let Some(class) = storage else {
+    let err = |msg: String| Err(span.clone().into_error(anyhow!("{msg}")));
+    if storage.thread_local {
+        if ctx == StorageCtx::Param {
+            return err("storage class `_Thread_local` is not allowed on a parameter".into());
+        }
+        if is_function {
+            return err(
+                "storage class `_Thread_local` is not allowed on a function declaration".into(),
+            );
+        }
+        if ctx == StorageCtx::Block
+            && !matches!(
+                storage.class,
+                Some(StorageClass::Static | StorageClass::Extern)
+            )
+        {
+            return err(
+                "block-scope `_Thread_local` variable must also be `static` or `extern`".into(),
+            );
+        }
+    }
+    let Some(class) = storage.class else {
         return Ok(());
     };
-    let err = |msg: String| Err(span.clone().into_error(anyhow!("{msg}")));
     if ctx == StorageCtx::Param {
         return if class == StorageClass::Register {
             Ok(())
@@ -6280,10 +6324,7 @@ fn check_storage_class(
         // this is consulted; one reaching here (a parameter, say, is caught
         // above) names no object this context can declare.
         StorageClass::Typedef => err("`typedef` is not allowed in this declaration".into()),
-        // `thread_local` objects need TLS data emission and `constexpr` is
-        // likewise a later item — rejected here as TBD rather than silently
-        // accepted.
-        _ => err(format!(
+        StorageClass::Constexpr => err(format!(
             "`{}` declarations are not yet supported (TBD)",
             class.name()
         )),
@@ -7256,21 +7297,21 @@ enum StaticConst {
 /// `ConstVal` rules as integer constant expressions; floating ones are
 /// evaluated in their own type with IEEE round-to-nearest, as at run time
 /// (FLT_EVAL_METHOD 0); anything reading an object's value is not constant.
-fn static_const(e: &ValExpr) -> Option<StaticConst> {
-    let int = |e: &ValExpr| match static_const(e)? {
+fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<StaticConst> {
+    let int = |e: &ValExpr| match static_const(e, statics)? {
         StaticConst::Int(v) => Some(v),
         _ => None,
     };
-    let float = |e: &ValExpr| match static_const(e)? {
+    let float = |e: &ValExpr| match static_const(e, statics)? {
         StaticConst::Float(x) => Some(x),
         _ => None,
     };
-    let long_double = |e: &ValExpr| match static_const(e)? {
+    let long_double = |e: &ValExpr| match static_const(e, statics)? {
         StaticConst::LongDouble(x) => Some(x),
         _ => None,
     };
     // a scalar tested against zero (`!`, `&&`, `||`, `?:`); a NaN is true
-    let truth = |e: &ValExpr| match static_const(e)? {
+    let truth = |e: &ValExpr| match static_const(e, statics)? {
         StaticConst::Int(v) => Some(v != 0),
         StaticConst::Float(x) => Some(x != 0.0),
         StaticConst::LongDouble(x) => Some(!x.is_zero()),
@@ -7341,8 +7382,8 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
             };
             Some(StaticConst::Int(holds as i64))
         }
-        ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => static_place(place),
-        ValExprKind::Convert(inner) => match static_const(inner)? {
+        ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => static_place(place, statics),
+        ValExprKind::Convert(inner) => match static_const(inner, statics)? {
             // every 64-bit integer and every `f64` is exact in `f80`
             StaticConst::Int(v) if e.ty() == ScalarTy::LongDouble => {
                 let neg = inner.ty().is_signed() && v < 0;
@@ -7397,7 +7438,7 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
                 PtrStepDir::Add => step,
                 PtrStepDir::Sub => step.checked_neg()?,
             };
-            match static_const(ptr)? {
+            match static_const(ptr, statics)? {
                 StaticConst::Int(v) => Some(StaticConst::Int(v.wrapping_add(step))),
                 StaticConst::Addr(id, off) => Some(StaticConst::Addr(id, off.checked_add(step)?)),
                 StaticConst::Float(_) | StaticConst::LongDouble(_) => None,
@@ -7405,7 +7446,7 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
         }
         // GNU C folds the distance between two addresses in one object
         ValExprKind::PtrDiff { lhs, rhs, elem_size } => {
-            match (static_const(lhs)?, static_const(rhs)?) {
+            match (static_const(lhs, statics)?, static_const(rhs, statics)?) {
                 (StaticConst::Addr(a, x), StaticConst::Addr(b, y)) if a == b => {
                     let bytes = x.checked_sub(y)?;
                     (bytes % elem_size == 0).then_some(StaticConst::Int(bytes / elem_size))
@@ -7437,9 +7478,9 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
         }
         ValExprKind::Cond { cond, then, els } => {
             if truth(cond)? {
-                static_const(then)
+                static_const(then, statics)
             } else {
-                static_const(els)
+                static_const(els, statics)
             }
         }
         _ => None,
@@ -7447,13 +7488,16 @@ fn static_const(e: &ValExpr) -> Option<StaticConst> {
 }
 
 /// The address a place designates, if it is an address constant: a static
-/// object, `*p` / `p[i]` of an address constant `p`, or a member of either
-/// at its byte offset (`&s.m`, 6.6p9).
-fn static_place(place: &Place) -> Option<StaticConst> {
+/// object (not thread-local — a thread-local address is a run-time per-thread
+/// value, 6.6p9), `*p` / `p[i]` of an address constant `p`, or a member of
+/// either at its byte offset (`&s.m`, 6.6p9).
+fn static_place(place: &Place, statics: &IdTable<GlobalId, StaticObj>) -> Option<StaticConst> {
     match place.kind() {
-        PlaceKind::Static(id) => Some(StaticConst::Addr(RelocTarget::Global(*id), 0)),
-        PlaceKind::Deref(ptr) => static_const(ptr),
-        PlaceKind::Member { base, offset } => match static_place(base)? {
+        PlaceKind::Static(id) => {
+            (!statics[*id].thread_local()).then_some(StaticConst::Addr(RelocTarget::Global(*id), 0))
+        }
+        PlaceKind::Deref(ptr) => static_const(ptr, statics),
+        PlaceKind::Member { base, offset } => match static_place(base, statics)? {
             StaticConst::Addr(id, off) => Some(StaticConst::Addr(
                 id,
                 off.checked_add(i64::try_from(*offset).ok()?)?,
@@ -7495,7 +7539,12 @@ fn scalar_image(ty: ScalarTy, value: StaticConst) -> GlobalInit {
 /// (N3220 6.7.10p11): each store, in list order, must be an arithmetic or
 /// address constant; a later store replaces what an earlier one wrote over
 /// the same bytes (p20), and bytes no store covers are zero (p22).
-fn static_image(size: u64, stores: Vec<(u64, InitValue)>, span: &Span) -> Result<GlobalInit> {
+fn static_image(
+    size: u64,
+    stores: Vec<(u64, InitValue)>,
+    statics: &IdTable<GlobalId, StaticObj>,
+    span: &Span,
+) -> Result<GlobalInit> {
     // Initialized data is materialized as a full byte image below, so an
     // object past this size with any nonzero byte or relocation is
     // rejected rather than allocating its image; an all-zero one never
@@ -7516,7 +7565,7 @@ fn static_image(size: u64, stores: Vec<(u64, InitValue)>, span: &Span) -> Result
         let InitValue::Scalar(v) = value else {
             return Err(not_constant(span));
         };
-        let value = static_const(&v).ok_or_else(|| not_constant(v.span()))?;
+        let value = static_const(&v, statics).ok_or_else(|| not_constant(v.span()))?;
         let width = v.ty().machine_ty().size() as u64;
         let end = offset + width;
         let mut buf = vec![0; width as usize];

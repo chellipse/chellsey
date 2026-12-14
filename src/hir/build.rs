@@ -59,6 +59,7 @@ pub fn build(program: &checked::Program) -> Program {
             size: layout.size as usize,
             align: align as usize,
             readonly: obj.readonly(),
+            thread_local: obj.thread_local(),
             init: obj.init().cloned(),
         });
         debug_assert_eq!(pushed, id);

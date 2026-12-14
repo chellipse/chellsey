@@ -962,16 +962,15 @@ pub enum OffsetofStep {
     Index(Expr),
 }
 
-/// A storage-class specifier (N3220 6.7.2). Parsed once, in
-/// `parse_type_specifiers`, and carried by every declaration context
-/// (external, block, parameter); sema decides what each context allows.
+/// A mutually-exclusive storage-class specifier (N3220 6.7.2). `_Thread_local`
+/// may combine with `static` or `extern` (6.7.1p2) and travels beside this
+/// inside `StorageSpecs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageClass {
     Auto,
     Register,
     Static,
     Extern,
-    ThreadLocal,
     Typedef,
     Constexpr,
 }
@@ -983,11 +982,18 @@ impl StorageClass {
             StorageClass::Register => "register",
             StorageClass::Static => "static",
             StorageClass::Extern => "extern",
-            StorageClass::ThreadLocal => "thread_local",
             StorageClass::Typedef => "typedef",
             StorageClass::Constexpr => "constexpr",
         }
     }
+}
+
+// Storage-class specifiers in a declaration-specifier run: at most one
+// primary class plus an optional `_Thread_local` (`thread_local` / `__thread`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageSpecs {
+    pub class: Option<StorageClass>,
+    pub thread_local: bool,
 }
 
 // Function specifiers (6.7.4) in a declaration-specifier run: `inline`
@@ -1003,7 +1009,7 @@ pub struct FuncSpecs {
 pub struct Param {
     pub ty: ParsedType,
     pub name: Option<String>,
-    pub storage: Option<StorageClass>,
+    pub storage: StorageSpecs,
     pub attrs: Vec<Attr>,
     pub func_specs: FuncSpecs,
     pub span: Span,
@@ -1053,7 +1059,7 @@ pub struct FuncHeader {
     // merges the two (and rejects the form outside definitions / in C23)
     pub kr_names: Vec<(String, Span)>,
     pub kr_decls: Vec<Param>,
-    pub storage: Option<StorageClass>,
+    pub storage: StorageSpecs,
     pub attrs: Vec<Attr>,
     pub func_attrs: Vec<Attr>,
     pub func_specs: FuncSpecs,
@@ -1096,7 +1102,7 @@ pub struct InitDeclarator {
     pub name: String,
     pub ty: ParsedType,
     pub init: Option<Initializer>,
-    pub storage: Option<StorageClass>,
+    pub storage: StorageSpecs,
     pub attrs: Vec<Attr>,
     pub func_specs: FuncSpecs,
     // GNU asm label after the declarator, when present (see `FuncHeader`)

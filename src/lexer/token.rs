@@ -77,7 +77,11 @@ pub enum Kw {
     #[strum(serialize = "struct")]
     _struct,
     switch,
-    #[strum(serialize = "_Thread_local", to_string = "thread_local")]
+    #[strum(
+        serialize = "_Thread_local",
+        serialize = "__thread",
+        to_string = "thread_local"
+    )]
     thread_local,
     #[strum(serialize = "true")]
     _true,

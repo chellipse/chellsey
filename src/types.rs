@@ -985,6 +985,7 @@ pub struct GlobalDecl {
     pub size: usize,
     pub align: usize,
     pub readonly: bool,
+    pub thread_local: bool,
     pub init: Option<GlobalInit>,
 }
 
@@ -1041,6 +1042,14 @@ pub fn verify_globals(
             if reloc.target.symbol(decls, globals).is_none() {
                 return Err(format!(
                     "relocation in global @{} references nonexistent symbol {}",
+                    global.name, reloc.target
+                ));
+            }
+            if let RelocTarget::Global(target_id) = reloc.target
+                && globals.get(target_id).is_some_and(|g| g.thread_local)
+            {
+                return Err(format!(
+                    "relocation in global @{} cannot reference thread-local symbol {}",
                     global.name, reloc.target
                 ));
             }
@@ -1223,10 +1232,15 @@ impl fmt::Display for GlobalDecl {
             (Some(_), Linkage::Internal) => "static ",
             (Some(_), Linkage::External) => "",
         };
+        let tls = if self.thread_local {
+            "thread_local "
+        } else {
+            ""
+        };
         let ro = if self.readonly { "const " } else { "" };
         write!(
             f,
-            "{kw}{ro}global @{} (size {}, align {})",
+            "{kw}{tls}{ro}global @{} (size {}, align {})",
             self.name, self.size, self.align
         )?;
         match &self.init {
