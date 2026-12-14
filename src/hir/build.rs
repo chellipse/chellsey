@@ -976,6 +976,12 @@ impl<'a> FnGen<'a> {
                         span,
                     );
                 }
+                InitValue::Bits(value, bits) => {
+                    let val = self.val(items, value);
+                    let offset = Value::Const(*offset as i64);
+                    let addr = self.local_offset_addr(items, local, offset, span);
+                    self.write_bits(items, addr, val, *bits, span);
+                }
                 // a structure or union value, copied whole
                 InitValue::Agg(value) => {
                     let src = self.agg(items, value);

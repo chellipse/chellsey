@@ -769,10 +769,10 @@ impl ArrayInit {
     fn new(stores: Vec<(u64, InitValue)>, size: u64) -> Self {
         let mut ranges: Vec<(u64, u64)> = stores
             .iter()
-            .map(|(offset, value)| (*offset, offset + value.size()))
+            .map(|(offset, value)| value.bit_range(*offset))
             .collect();
         assert!(
-            ranges.iter().all(|&(_, end)| end <= size),
+            ranges.iter().all(|&(_, end)| end <= size * 8),
             "initializer stores must lie within the object"
         );
         ranges.sort_unstable();
@@ -782,7 +782,7 @@ impl ArrayInit {
             covered += end.saturating_sub(start.max(reach));
             reach = reach.max(end);
         }
-        Self { stores, zero_fill: covered < size }
+        Self { stores, zero_fill: covered < size * 8 }
     }
 
     pub fn stores(&self) -> &[(u64, InitValue)] {
@@ -794,21 +794,26 @@ impl ArrayInit {
     }
 }
 
-/// One store of a flattened initializer: a converted scalar, or a copy of
-/// a structure or union value (6.7.10p13).
+/// One store of a flattened initializer: a converted scalar, a copy of a
+/// structure or union value (6.7.10p13), or a bit-field's value (of its
+/// declared type) into its access unit.
 #[derive(Debug)]
 pub enum InitValue {
     Scalar(ValExpr),
     Agg(AggExpr),
+    Bits(ValExpr, BitField),
 }
 
 impl InitValue {
-    /// The bytes the store writes.
-    pub fn size(&self) -> u64 {
-        match self {
-            Self::Scalar(v) => v.ty().machine_ty().size() as u64,
-            Self::Agg(a) => a.layout().size,
-        }
+    /// The bits `[start, end)` of the object the store writes when made at
+    /// byte `offset`.
+    pub fn bit_range(&self, offset: u64) -> (u64, u64) {
+        let (start, len) = match self {
+            Self::Scalar(v) => (offset * 8, v.ty().machine_ty().size() as u64 * 8),
+            Self::Agg(a) => (offset * 8, a.layout().size * 8),
+            Self::Bits(_, bits) => (offset * 8 + u64::from(bits.shift), u64::from(bits.width)),
+        };
+        (start, start + len)
     }
 }
 

@@ -3337,9 +3337,14 @@ impl Sema {
             {
                 out.push((offset, InitValue::Agg(a.expr)));
             }
-            (CType::Record(_), value) => {
-                self.init_member_value(ty, offset, 0, value, span, rest, out)?;
-                self.fill_record(ty, offset, 1, rest, out)?;
+            (CType::Record(r), value) => {
+                let members = &r.0.def().expect("objects are complete").members;
+                let first = members
+                    .iter()
+                    .position(|m| !m.is_unnamed_bit_field())
+                    .expect("records have named members");
+                self.init_member_value(ty, offset, first, value, span, rest, out)?;
+                self.fill_record(ty, offset, first + 1, rest, out)?;
             }
             (CType::Array(elem, Some(len)), value) => {
                 self.init_value(elem, offset, value, span, rest, out)?;
@@ -3370,14 +3375,21 @@ impl Sema {
         out: &mut Vec<(u64, InitValue)>,
     ) -> Result<()> {
         let record = ty.record().expect("a record type").clone();
-        let len = record.0.def().expect("objects are complete").members.len();
+        let members = &record.0.def().expect("objects are complete").members;
+        // positional initializers skip unnamed bit-fields (6.7.10p9)
+        let named = |from: usize| {
+            (from..members.len())
+                .find(|&i| !members[i].is_unnamed_bit_field())
+                .unwrap_or(members.len())
+        };
         let limit = if record.0.kind == RecordKind::Union {
-            1
+            named(0) + 1
         } else {
-            len
+            members.len()
         };
         let mut next = 0;
         while let Some(item) = rest.next() {
+            next = named(next);
             let mut designators = item.designators.into_iter();
             if let Some(d) = designators.next() {
                 let Designator::Member { name, span } = d else {
@@ -3418,15 +3430,14 @@ impl Sema {
         index: usize,
         span: &Span,
         out: &mut Vec<(u64, InitValue)>,
-    ) -> Result<(CType, u64)> {
+    ) -> Result<(CType, u64, Option<BitField>)> {
         let record = ty.record().expect("a record type");
         let def = record.0.def().expect("objects are complete");
         let member = &def.members[index];
-        if member.bits.is_some() {
-            return Err(span.clone().into_error(anyhow!(
-                "initializing bit-fields is not yet supported (TBD)"
-            )));
-        }
+        debug_assert!(
+            !member.is_unnamed_bit_field(),
+            "unnamed bit-fields are skipped"
+        );
         if matches!(member.ty.unqual_top(), CType::Array(_, None)) {
             return Err(span.clone().into_error(anyhow!(
                 "non-static initialization of a flexible array member"
@@ -3435,7 +3446,8 @@ impl Sema {
         if record.0.kind == RecordKind::Union {
             clear_range(out, offset, def.layout.size);
         }
-        Ok((member.ty.add_quals(ty.quals()), offset + member.offset))
+        let mty = member.ty.add_quals(ty.quals());
+        Ok((mty, offset + member.offset, member.bits))
     }
 
     fn init_member(
@@ -3447,8 +3459,49 @@ impl Sema {
         rest: &mut InitItems,
         out: &mut Vec<(u64, InitValue)>,
     ) -> Result<()> {
-        let (mty, moffset) = self.member_slot(ty, offset, index, init.span(), out)?;
-        self.init_sub(&mty, moffset, init, rest, out)
+        let (mty, moffset, bits) = self.member_slot(ty, offset, index, init.span(), out)?;
+        match bits {
+            Some(bits) => self.init_bit_field(&mty, moffset, bits, init, out),
+            None => self.init_sub(&mty, moffset, init, rest, out),
+        }
+    }
+
+    /// A bit-field from its initializer: one expression, optionally braced
+    /// as for any scalar (6.7.10p11), converted as by assignment and stored
+    /// into its bits.
+    fn init_bit_field(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        bits: BitField,
+        init: Initializer,
+        out: &mut Vec<(u64, InitValue)>,
+    ) -> Result<()> {
+        let expr = match init {
+            Initializer::Expr(e) => e,
+            Initializer::List { items, span } => {
+                let mut items = items.into_iter();
+                match (items.next(), items.next()) {
+                    (None, _) => Expr { kind: ExprKind::IntLit { value: 0, ty: IntTy::Int }, span },
+                    (Some(_), Some(extra)) => {
+                        return Err(extra
+                            .init
+                            .span()
+                            .clone()
+                            .into_error(anyhow!("excess elements in scalar initializer")));
+                    }
+                    (Some(item), None) => {
+                        if let Some(d) = item.designators.into_iter().next() {
+                            return Err(designator_mismatch(d));
+                        }
+                        return self.init_bit_field(ty, offset, bits, item.init, out);
+                    }
+                }
+            }
+        };
+        let value = self.init_scalar(ty, expr)?;
+        out.push((offset, InitValue::Bits(value, bits)));
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3462,8 +3515,15 @@ impl Sema {
         rest: &mut InitItems,
         out: &mut Vec<(u64, InitValue)>,
     ) -> Result<()> {
-        let (mty, moffset) = self.member_slot(ty, offset, index, span, out)?;
-        self.init_value(&mty, moffset, value, span, rest, out)
+        let (mty, moffset, bits) = self.member_slot(ty, offset, index, span, out)?;
+        match (bits, value) {
+            (Some(bits), CheckedOptVal::Val(v)) => {
+                let value = convert_assign(&mty, v)?.val;
+                out.push((moffset, InitValue::Bits(value, bits)));
+                Ok(())
+            }
+            (_, value) => self.init_value(&mty, moffset, value, span, rest, out),
+        }
     }
 
     /// Continue a brace-elided structure from member `start`, as
@@ -3480,8 +3540,11 @@ impl Sema {
         if record.0.kind == RecordKind::Union {
             return Ok(());
         }
-        let len = record.0.def().expect("objects are complete").members.len();
-        for index in start..len {
+        let members = &record.0.def().expect("objects are complete").members;
+        for index in start..members.len() {
+            if members[index].is_unnamed_bit_field() {
+                continue;
+            }
             let Some(item) = rest.next_if(|item| item.designators.is_empty()) else {
                 break;
             };
@@ -3711,7 +3774,15 @@ impl Sema {
             return Err(span.into_error(anyhow!("`{ty}` has no member named `{name}`")));
         };
         let anonymous = def.members[index].name.is_none();
-        let (mty, moffset) = self.member_slot(ty, offset, index, &span, out)?;
+        let (mty, moffset, bits) = self.member_slot(ty, offset, index, &span, out)?;
+        if let Some(bits) = bits {
+            let mut designators = designators;
+            if let Some(d) = designators.next() {
+                return Err(designator_mismatch(d));
+            }
+            self.init_bit_field(&mty, moffset, bits, init, out)?;
+            return Ok(index);
+        }
         let designators = if anonymous {
             std::iter::once(Designator::Member { name, span })
                 .chain(designators)
@@ -6591,7 +6662,11 @@ type InitItems = std::iter::Peekable<std::vec::IntoIter<InitItem>>;
 // Drop the stores an initializer of the `size` bytes at `offset` replaces
 // (6.7.10p20): those it overlaps.
 fn clear_range(out: &mut Vec<(u64, InitValue)>, offset: u64, size: u64) {
-    out.retain(|(at, value)| at + value.size() <= offset || *at >= offset + size);
+    let (start, end) = (offset * 8, (offset + size) * 8);
+    out.retain(|(at, value)| {
+        let (from, to) = value.bit_range(*at);
+        to <= start || from >= end
+    });
 }
 
 fn layout_of(elem: &CType) -> Layout {
@@ -7875,6 +7950,34 @@ fn static_image(
     let mut sparse: BTreeMap<u64, u8> = BTreeMap::new();
     let mut relocs: BTreeMap<u64, DataReloc> = BTreeMap::new();
     for (offset, value) in stores {
+        // a bit-field's value replaces only its own bits of the bytes it
+        // shares with neighbouring bit-fields
+        if let InitValue::Bits(v, bits) = &value {
+            let Some(StaticConst::Int(raw)) = static_const(v) else {
+                return Err(not_constant(v.span()));
+            };
+            let field = bits.mask() << bits.shift;
+            let placed = ((raw as u64) << bits.shift) & field;
+            for i in 0..bits.unit.size() as u64 {
+                let m = (field >> (8 * i)) as u8;
+                if m == 0 {
+                    continue;
+                }
+                let at = offset + i;
+                let reloc_from = at.saturating_sub(7);
+                while let Some(r) = relocs.range(reloc_from..=at).next().map(|(&r, _)| r) {
+                    relocs.remove(&r);
+                }
+                let old = sparse.get(&at).copied().unwrap_or(0);
+                let new = (old & !m) | ((placed >> (8 * i)) as u8 & m);
+                if new == 0 {
+                    sparse.remove(&at);
+                } else {
+                    sparse.insert(at, new);
+                }
+            }
+            continue;
+        }
         // a structure value is never constant (6.6p7)
         let InitValue::Scalar(v) = value else {
             return Err(not_constant(span));
