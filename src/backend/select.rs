@@ -9,7 +9,7 @@ use std::num::NonZeroI32;
 
 use anyhow::anyhow;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use super::abi::{
     ArgLoc, CallConv, Eightbyte, RetLoc, ScalarPass, StackSlot, SysV64, TransportPlan,
@@ -99,13 +99,16 @@ fn plan_value_homes(
     share_spills: bool,
     too_large: impl Fn() -> Error,
 ) -> Result<(HashMap<RegId, SpillSlot>, SpillSlots)> {
+    // block parameters are eightbyte values too (never `f80`)
     let defs: Vec<_> = func
         .blocks
         .iter()
-        .flat_map(|b| &b.insts)
-        .filter_map(|i| {
-            i.dst()
-                .map(|reg| (reg, i.kind.dst_type() == Some(Type::F80)))
+        .flat_map(|b| {
+            let params = b.params.iter().map(|p| (p.reg, false));
+            params.chain(b.insts.iter().filter_map(|i| {
+                i.dst()
+                    .map(|reg| (reg, i.kind.dst_type() == Some(Type::F80)))
+            }))
         })
         .collect();
     let ((scalar, scalar_count), (wide, wide_count)) = if share_spills {
@@ -603,11 +606,20 @@ fn select_function<C: CallConv<Reg = Reg>>(
             agg_calls.push((*dst, param.ty().size()));
         }
     }
-    let (value_homes, spills) = plan_value_homes(
+    let (value_homes, mut spills) = plan_value_homes(
         func,
         share_spills && !func.calls_returns_twice(decls),
         || diag(&func.span, "stack frame too large (over 2 GiB)"),
     )?;
+    // one more eightbyte breaks cycles of edge copies, where edges pass values
+    let passes_args = func
+        .blocks
+        .iter()
+        .any(|b| b.term.edges().any(|e| !e.args.is_empty()));
+    let edge_scratch = passes_args.then(|| {
+        spills.scalar += 1;
+        SpillSlot::Scalar(spills.scalar - 1)
+    });
     let frame = FrameLayout::compute(
         func,
         decls,
@@ -627,6 +639,8 @@ fn select_function<C: CallConv<Reg = Reg>>(
         plan,
         call_plans,
         next_label,
+        edge_scratch,
+        edge_stubs: RefCell::new(Vec::new()),
     };
     let insts = sel.select()?;
     Ok(MFunc {
@@ -648,6 +662,11 @@ struct FuncSel<'a> {
     // labels for branches inside one instruction's expansion, numbered past
     // the block labels
     next_label: Cell<u32>,
+    // the eightbyte that breaks a cycle of edge copies, if any edge has any
+    edge_scratch: Option<SpillSlot>,
+    // edges with arguments that the current terminator branches to through
+    // a stub: their copies, emitted after it
+    edge_stubs: RefCell<Vec<(LabelId, BlockCall)>>,
 }
 
 impl<'a> FuncSel<'a> {
@@ -1731,13 +1750,82 @@ impl<'a> FuncSel<'a> {
     }
 
     fn term(&self, term: &Terminator, code: &mut Vec<MInst>) -> Result<()> {
-        // no block takes parameters yet, so an edge carries no moves
-        if term.edges().any(|edge| !edge.args.is_empty()) {
-            return Err(diag(
-                &self.func.span,
-                "internal: edge arguments are not supported",
-            ));
+        self.branch(term, code)?;
+        // the copies of the edges branched to through stubs, each on its own
+        // path, so a critical edge needs no split block
+        let stubs = self.edge_stubs.take();
+        for (stub, edge) in stubs {
+            code.push(MInst::Label(stub));
+            self.edge_moves(&edge, code)?;
+            code.push(MInst::Jmp(LabelId::from(edge.block)));
         }
+        Ok(())
+    }
+
+    // Where a branch along `edge` lands: its block, or a stub (emitted after
+    // the terminator) that first performs the edge's copies.
+    fn edge_label(&self, edge: &BlockCall) -> LabelId {
+        if edge.args.is_empty() {
+            return LabelId::from(edge.block);
+        }
+        let stub = self.new_label();
+        self.edge_stubs.borrow_mut().push((stub, edge.clone()));
+        stub
+    }
+
+    // The parallel copy an edge performs: each argument into its parameter's
+    // home, every argument read before any home is written. Homes are
+    // compared by frame offset, so a value already in place moves nowhere.
+    // A copy runs once nothing still pending reads its destination; when
+    // only a cycle remains, one destination's old value is saved in the
+    // scratch eightbyte and its readers read that instead. Constants go
+    // last: they read no home.
+    fn edge_moves(&self, edge: &BlockCall, code: &mut Vec<MInst>) -> Result<()> {
+        let params = &self.func.blocks[edge.block.0 as usize].params;
+        let mut pending: Vec<(FrameOffset, FrameOffset)> = Vec::new();
+        let mut consts = Vec::new();
+        for (arg, param) in edge.args.iter().zip(params) {
+            let dst = self.spill(param.reg);
+            match arg {
+                Value::Reg(r) if self.spill(*r) == dst => {}
+                Value::Reg(r) => pending.push((dst, self.spill(*r))),
+                _ => consts.push((dst, *arg, param.ty)),
+            }
+        }
+        let copy = |dst: FrameOffset, src: FrameOffset, code: &mut Vec<MInst>| {
+            let mode = LoadMode::from_width(SPILL_WIDTH, Extend::Zero);
+            code.push(MInst::Load { dst: Reg::Rax, addr: Mem::Frame(src), mode });
+            code.push(MInst::Store { addr: Mem::Frame(dst), src: Reg::Rax, width: SPILL_WIDTH });
+        };
+        while !pending.is_empty() {
+            let free = pending
+                .iter()
+                .position(|&(dst, _)| pending.iter().all(|&(_, src)| src != dst));
+            if let Some(i) = free {
+                let (dst, src) = pending.remove(i);
+                copy(dst, src, code);
+            } else {
+                let slot = self
+                    .edge_scratch
+                    .expect("a function passing edge values has a scratch");
+                let scratch = self.frame.spill(slot);
+                let saved = pending[0].0;
+                copy(scratch, saved, code);
+                for (_, src) in &mut pending {
+                    if *src == saved {
+                        *src = scratch;
+                    }
+                }
+            }
+        }
+        for (dst, value, ty) in consts {
+            self.load_bits(&value, ty, Reg::Rax, code)?;
+            code.push(MInst::Store { addr: Mem::Frame(dst), src: Reg::Rax, width: SPILL_WIDTH });
+        }
+        Ok(())
+    }
+
+    fn branch(&self, term: &Terminator, code: &mut Vec<MInst>) -> Result<()> {
         match term {
             Terminator::Ret(v) => {
                 match (v, self.plan.ret()) {
@@ -1784,16 +1872,21 @@ impl<'a> FuncSel<'a> {
                 }
                 self.frame.emit_epilogue(code);
             }
-            Terminator::Br(edge) => code.push(MInst::Jmp(LabelId::from(edge.block))),
+            Terminator::Br(edge) => {
+                self.edge_moves(edge, code)?;
+                code.push(MInst::Jmp(LabelId::from(edge.block)));
+            }
+            // the else edge's copies run after the branch, on its path only
             Terminator::CondBr { cond, then_bb, else_bb } => {
                 self.load_val(cond, Reg::Rax, code)?;
                 code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
-                code.push(MInst::JmpCc { cc: Cc::Ne, target: LabelId::from(then_bb.block) });
+                code.push(MInst::JmpCc { cc: Cc::Ne, target: self.edge_label(then_bb) });
+                self.edge_moves(else_bb, code)?;
                 code.push(MInst::Jmp(LabelId::from(else_bb.block)));
             }
             Terminator::Switch { scrut, signed, cases, default, .. } => {
                 if cases.len() <= 3 {
-                    self.switch_linear(scrut, cases, LabelId::from(default.block), code)?;
+                    self.switch_linear(scrut, cases, self.edge_label(default), code)?;
                 } else {
                     // Balanced binary search over the cases sorted under
                     // the discriminant's order; ranges are interval nodes.
@@ -1804,7 +1897,7 @@ impl<'a> FuncSel<'a> {
                     let miss = self.new_label();
                     self.switch_search(scrut, *signed, &sorted, miss, code)?;
                     code.push(MInst::Label(miss));
-                    code.push(MInst::Jmp(LabelId::from(default.block)));
+                    code.push(MInst::Jmp(self.edge_label(default)));
                 }
             }
         }
@@ -1845,13 +1938,13 @@ impl<'a> FuncSel<'a> {
         self.load_val(&Value::Const(*lo), Reg::Rcx, code)?;
         if lo == hi {
             code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-            code.push(MInst::JmpCc { cc: Cc::E, target: LabelId::from(edge.block) });
+            code.push(MInst::JmpCc { cc: Cc::E, target: self.edge_label(edge) });
         } else {
             code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
             let span = (*hi as u64).wrapping_sub(*lo as u64) as i64;
             self.load_val(&Value::Const(span), Reg::Rcx, code)?;
             code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-            code.push(MInst::JmpCc { cc: Cc::Be, target: LabelId::from(edge.block) });
+            code.push(MInst::JmpCc { cc: Cc::Be, target: self.edge_label(edge) });
         }
         Ok(())
     }
@@ -1899,7 +1992,7 @@ impl<'a> FuncSel<'a> {
                 code.push(MInst::JmpCc { cc: if signed { Cc::L } else { Cc::B }, target: left });
                 if lo == hi {
                     // flags still hold scrut vs lo: equal hits, above goes right
-                    code.push(MInst::JmpCc { cc: Cc::E, target: LabelId::from(edge.block) });
+                    code.push(MInst::JmpCc { cc: Cc::E, target: self.edge_label(edge) });
                 } else {
                     // scrut >= lo, rax still holds it and rcx still holds lo:
                     // in range hits, above the range falls through right
@@ -1907,7 +2000,7 @@ impl<'a> FuncSel<'a> {
                     let span = (hi as u64).wrapping_sub(lo as u64) as i64;
                     self.load_val(&Value::Const(span), Reg::Rcx, code)?;
                     code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-                    code.push(MInst::JmpCc { cc: Cc::Be, target: LabelId::from(edge.block) });
+                    code.push(MInst::JmpCc { cc: Cc::Be, target: self.edge_label(edge) });
                 }
                 self.switch_search(scrut, signed, &entries[mid + 1..], miss, code)?;
                 code.push(MInst::Label(left));
@@ -3618,6 +3711,215 @@ mod tests {
                 .insts
                 .iter()
                 .any(|i| matches!(i, MInst::LoadGotTls { sym, .. } if sym == "t_ext"))
+        );
+    }
+
+    // One program from single-function test programs, each renamed.
+    fn module(funcs: Vec<(&str, Program)>) -> Program {
+        let mut decls = IdTable::new();
+        let mut out = Vec::new();
+        for (name, mut prog) in funcs {
+            let mut func = prog.funcs.pop().expect("one function");
+            let mut decl = prog.decls[func.id].clone();
+            decl.name = name.into();
+            func.id = decls.push(decl);
+            out.push(func);
+        }
+        Program { decls, globals: IdTable::new(), funcs: out }
+    }
+
+    // Select, encode and link `prog` against a C `driver`, run the result
+    // under the test memory cap, and return its output.
+    fn run_ir(name: &str, prog: &Program, driver: &str) -> String {
+        crate::ir::verify(prog).expect("valid IR");
+        let machine = select_program(prog).expect("selects");
+        let elf = crate::backend::emit_object(&crate::backend::encode(&machine)).unwrap();
+        let dir = std::env::temp_dir().join(format!("chellsey-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ir.o"), elf).unwrap();
+        std::fs::write(dir.join("driver.c"), driver).unwrap();
+        let cc = std::process::Command::new("cc")
+            .current_dir(&dir)
+            .args([
+                "-fuse-ld=mold",
+                "-z",
+                "noexecstack",
+                "ir.o",
+                "driver.c",
+                "-o",
+                "prog",
+            ])
+            .output()
+            .expect("cc runs");
+        assert!(
+            cc.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let run = std::process::Command::new("sh")
+            .current_dir(&dir)
+            .args(["-c", "ulimit -v 4194304; timeout 60 ./prog"])
+            .output()
+            .expect("prog runs");
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(run.status.success(), "{:?}", run.status);
+        String::from_utf8(run.stdout).unwrap()
+    }
+
+    fn ibin(op: IBinOp, dst: u32, lhs: Value, rhs: Value) -> InstKind {
+        let (ty, flags) = (Type::I64, UbFlags::default());
+        InstKind::IBin { dst: RegId(dst), op, lhs, rhs, ty, flags }
+    }
+
+    // Edge copies end to end, with shared spill homes: a loop rotating
+    // three values and swapping two (cycles, on a critical back edge taken
+    // through a stub), a join fed a constant on one arm and a register on
+    // the other (both arms critical), the same through f64, and switch edges
+    // with arguments under both the search and the linear lowering.
+    #[test]
+    fn edge_arguments_copy_in_parallel() {
+        use crate::ir::analysis::build::{Builder, r};
+        let i64s = |n| vec![AbiParam::i64(); n];
+        let ret = Some(AbiParam::i64());
+        let edge = |block, args| BlockCall { block, args };
+
+        let mut f = Builder::new(&i64s(6), ret);
+        let (head, exit) = (f.block(), f.block());
+        for k in 0..6 {
+            f.load(k, SlotId(k));
+        }
+        f.jump(head, (0..6).map(r).collect());
+        f.at(head);
+        for k in 10..16 {
+            f.param(k, Type::I64);
+        }
+        f.inst(ibin(IBinOp::Add, 16, r(15), Value::Const(-1)));
+        let ne = InstKind::ICmp {
+            dst: RegId(17),
+            pred: IPred::Ne,
+            lhs: r(15),
+            rhs: Value::Const(0),
+            ty: Type::I64,
+        };
+        f.inst(ne).term(Terminator::CondBr {
+            cond: r(17),
+            then_bb: edge(head, vec![r(11), r(12), r(10), r(14), r(13), r(16)]),
+            else_bb: BlockCall::new(exit),
+        });
+        // ((((a*16 + b)*16 + c)*16 + x)*16 + y)
+        f.at(exit);
+        let mut acc = r(10);
+        for (k, next) in (11..15).enumerate() {
+            let k = k as u32;
+            f.inst(ibin(IBinOp::Mul, 20 + 2 * k, acc, Value::Const(16)));
+            f.inst(ibin(IBinOp::Add, 21 + 2 * k, r(20 + 2 * k), r(next)));
+            acc = r(21 + 2 * k);
+        }
+        f.ret(Some(acc));
+
+        let mut g = Builder::new(&i64s(1), ret);
+        let join = g.block();
+        g.load(0, SlotId(0)).term(Terminator::CondBr {
+            cond: r(0),
+            then_bb: edge(join, vec![Value::Const(7)]),
+            else_bb: edge(join, vec![r(0)]),
+        });
+        g.at(join).param(1, Type::I64);
+        g.inst(ibin(IBinOp::Add, 2, r(1), Value::Const(100)))
+            .ret(Some(r(2)));
+
+        let f64p = AbiParam::wide(Type::F64).unwrap();
+        let mut h = Builder::new(&[f64p], Some(f64p));
+        let join = h.block();
+        let gt = InstKind::FCmp {
+            dst: RegId(1),
+            pred: FPred::OGt,
+            lhs: r(0),
+            rhs: Value::FConst(0.0),
+            ty: Type::F64,
+            mode: crate::ir::FpMode::Strict,
+        };
+        h.load(0, SlotId(0)).inst(gt).term(Terminator::CondBr {
+            cond: r(1),
+            then_bb: edge(join, vec![r(0)]),
+            else_bb: edge(join, vec![Value::FConst(-1.5)]),
+        });
+        h.at(join).param(2, Type::F64).ret(Some(r(2)));
+
+        let switch = |cases: Vec<(i64, i64, BlockCall)>, default| {
+            let mut s = Builder::new(&i64s(1), ret);
+            let (one, two) = (s.block(), s.block());
+            let cases = cases
+                .into_iter()
+                .map(|(lo, hi, e): (i64, i64, BlockCall)| {
+                    (
+                        lo,
+                        hi,
+                        BlockCall { block: [one, two][e.block.0 as usize], ..e },
+                    )
+                })
+                .collect();
+            let default = BlockCall { block: [one, two][1], args: default };
+            s.load(0, SlotId(0)).term(Terminator::Switch {
+                scrut: r(0),
+                ty: Type::I64,
+                signed: true,
+                cases,
+                default,
+            });
+            s.at(one).param(1, Type::I64);
+            s.inst(ibin(IBinOp::Add, 2, r(1), Value::Const(1)))
+                .ret(Some(r(2)));
+            s.at(two).param(3, Type::I64);
+            s.inst(ibin(IBinOp::Add, 4, r(3), Value::Const(2)))
+                .ret(Some(r(4)));
+            s.finish()
+        };
+        // case targets name bb1 as index 0 and bb2 as index 1
+        let (to1, to2) = (BlockId(0), BlockId(1));
+        let search = switch(
+            vec![
+                (1, 1, edge(to1, vec![Value::Const(10)])),
+                (2, 2, edge(to1, vec![Value::Const(20)])),
+                (3, 5, edge(to2, vec![Value::Const(30)])),
+                (9, 9, edge(to1, vec![r(0)])),
+            ],
+            vec![r(0)],
+        );
+        let linear = switch(
+            vec![
+                (1, 1, edge(to1, vec![Value::Const(50)])),
+                (2, 2, edge(to2, vec![r(0)])),
+            ],
+            vec![Value::Const(-2)],
+        );
+
+        let prog = module(vec![
+            ("f", f.finish()),
+            ("g", g.finish()),
+            ("h", h.finish()),
+            ("s", search),
+            ("t", linear),
+        ]);
+        let driver = r#"
+            #include <stdio.h>
+            long f(long, long, long, long, long, long);
+            long g(long);
+            double h(double);
+            long s(long);
+            long t(long);
+            int main(void) {
+                for (long n = 0; n < 4; n++) printf("%lx ", f(1, 2, 3, 4, 5, n));
+                printf("| %ld %ld %g %g |", g(0), g(5), h(2.5), h(-3.0));
+                long xs[] = {1, 2, 4, 9, 7, -1};
+                for (int i = 0; i < 6; i++) printf(" %ld", s(xs[i]));
+                printf(" | %ld %ld %ld\n", t(1), t(2), t(3));
+                return 0;
+            }
+        "#;
+        assert_eq!(
+            run_ir("edge-args", &prog, driver),
+            "12345 23154 31245 12354 | 100 107 2.5 -1.5 | 11 21 32 10 9 1 | 51 4 0\n"
         );
     }
 }
