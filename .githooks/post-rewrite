@@ -1,0 +1,3 @@
+#!/bin/sh
+# git-authors: carry authorship notes across rebase and amend
+exec "/home/chelll/projects/python/git-authors/git-authors" --ref refs/notes/ai remap --stdin
