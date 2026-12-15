@@ -837,6 +837,150 @@ impl CastKind {
             _ => (None, None),
         }
     }
+
+    /// The conversion of a constant, exactly as the backend converts it, or
+    /// `None` where folding could disagree with it: an `f80` side, a NaN, or
+    /// a float out of the integer type's range (where `cvtt*` produces its
+    /// "integer indefinite" pattern rather than a value).
+    pub fn eval(self, v: Scalar) -> Option<Scalar> {
+        const TWO_63: f64 = 9223372036854775808.0;
+        let to_float = |ty: Type, x: f64| match ty {
+            Type::F32 => Some(Scalar::Float(f64::from(x as f32))),
+            Type::F64 => Some(Scalar::Float(x)),
+            _ => None,
+        };
+        match (self, v) {
+            (CastKind::SIToF(ty), Scalar::Int(i)) => match ty {
+                Type::F32 => Some(Scalar::Float(f64::from(i as f32))),
+                _ => to_float(ty, i as f64),
+            },
+            (CastKind::UIToF(ty), Scalar::Int(i)) => match ty {
+                Type::F32 => Some(Scalar::Float(f64::from(i as u64 as f32))),
+                _ => to_float(ty, i as u64 as f64),
+            },
+            (CastKind::FToSI(ty), Scalar::Float(x)) if ty != Type::F80 => {
+                let t = x.trunc();
+                (t >= -TWO_63 && t < TWO_63).then_some(Scalar::Int(t as i64))
+            }
+            (CastKind::FToUI(ty), Scalar::Float(x)) if ty != Type::F80 => {
+                let t = x.trunc();
+                (t >= 0.0 && t < 2.0 * TWO_63).then_some(Scalar::Int(t as u64 as i64))
+            }
+            (CastKind::FExt(from, to) | CastKind::FTrunc(from, to), Scalar::Float(x))
+                if from != Type::F80 && !x.is_nan() =>
+            {
+                to_float(to, x)
+            }
+            (_, Scalar::Int(i)) if self.float_sides() == (None, None) => {
+                Some(Scalar::Int(self.apply(i)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A constant as the folder evaluates it: an integer in its canonical
+/// 64-bit form, or a float (an `f32` held exactly as its `f64` value).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Scalar {
+    Int(i64),
+    Float(f64),
+}
+
+impl IBinOp {
+    /// The operation on canonical 64-bit operands, exactly as the backend
+    /// computes it whatever the operation's type (contract C4): wrapping
+    /// arithmetic, shift counts masked to their low six bits, and `None`
+    /// where the instruction traps (division or remainder by zero, or
+    /// `i64::MIN` divided by -1).
+    pub fn eval(self, a: i64, b: i64) -> Option<i64> {
+        let shift = (b & 63) as u32;
+        Some(match self {
+            IBinOp::Add => a.wrapping_add(b),
+            IBinOp::Sub => a.wrapping_sub(b),
+            IBinOp::Mul => a.wrapping_mul(b),
+            IBinOp::SDiv => a.checked_div(b)?,
+            IBinOp::SRem => a.checked_rem(b)?,
+            IBinOp::UDiv => (a as u64).checked_div(b as u64)? as i64,
+            IBinOp::URem => (a as u64).checked_rem(b as u64)? as i64,
+            IBinOp::And => a & b,
+            IBinOp::Or => a | b,
+            IBinOp::Xor => a ^ b,
+            IBinOp::Shl => a << shift,
+            IBinOp::AShr => a >> shift,
+            IBinOp::LShr => ((a as u64) >> shift) as i64,
+        })
+    }
+}
+
+impl IPred {
+    /// The comparison of two canonical 64-bit values: the meaning both
+    /// constant expressions and folded `icmp`s share.
+    pub fn eval(self, a: i64, b: i64) -> bool {
+        let (ua, ub) = (a as u64, b as u64);
+        match self {
+            IPred::Eq => a == b,
+            IPred::Ne => a != b,
+            IPred::SLt => a < b,
+            IPred::SLe => a <= b,
+            IPred::SGt => a > b,
+            IPred::SGe => a >= b,
+            IPred::ULt => ua < ub,
+            IPred::ULe => ua <= ub,
+            IPred::UGt => ua > ub,
+            IPred::UGe => ua >= ub,
+        }
+    }
+}
+
+impl FBinOp {
+    /// The IEEE operation at `ty` (`f32` or `f64`, round to nearest even, as
+    /// the backend's SSE instructions compute it), or `None` for `f80` or
+    /// when an operand or the result is a NaN: x86 produces NaNs whose sign
+    /// and payload a fold could not reproduce.
+    pub fn eval(self, ty: Type, a: f64, b: f64) -> Option<f64> {
+        if a.is_nan() || b.is_nan() {
+            return None;
+        }
+        let r = match ty {
+            Type::F32 => {
+                let (a, b) = (a as f32, b as f32);
+                f64::from(match self {
+                    FBinOp::Add => a + b,
+                    FBinOp::Sub => a - b,
+                    FBinOp::Mul => a * b,
+                    FBinOp::Div => a / b,
+                })
+            }
+            Type::F64 => match self {
+                FBinOp::Add => a + b,
+                FBinOp::Sub => a - b,
+                FBinOp::Mul => a * b,
+                FBinOp::Div => a / b,
+            },
+            _ => return None,
+        };
+        (!r.is_nan()).then_some(r)
+    }
+}
+
+impl FPred {
+    /// The comparison of two floats; a NaN compares unordered.
+    pub fn eval(self, a: f64, b: f64) -> bool {
+        match self {
+            FPred::OEq => a == b,
+            FPred::UNe => a != b,
+            FPred::OLt => a < b,
+            FPred::OLe => a <= b,
+            FPred::OGt => a > b,
+            FPred::OGe => a >= b,
+        }
+    }
+}
+
+/// `fneg` of a constant (a sign flip), `None` for a NaN.
+pub fn eval_fneg(x: f64) -> Option<f64> {
+    (!x.is_nan()).then_some(-x)
 }
 
 /// Integer signedness for narrow scalars crossing an ABI boundary (psABI §3.2.3).

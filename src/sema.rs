@@ -415,19 +415,8 @@ impl ConstVal {
             (Self::Ub(e), _) | (_, Self::Ub(e)) => return Self::Ub(e),
             (Self::Known(a), Self::Known(b)) => (a, b),
         };
-        let r = match pred {
-            IPred::Eq => a == b,
-            IPred::Ne => a != b,
-            IPred::SLt => a < b,
-            IPred::SLe => a <= b,
-            IPred::SGt => a > b,
-            IPred::SGe => a >= b,
-            IPred::ULt => (a as u64) < (b as u64),
-            IPred::ULe => (a as u64) <= (b as u64),
-            IPred::UGt => (a as u64) > (b as u64),
-            IPred::UGe => (a as u64) >= (b as u64),
-        };
-        Self::Known(r as i64)
+        // the comparison runtime `icmp`s and folded ones share
+        Self::Known(pred.eval(a, b) as i64)
     }
 
     fn int_bin(self, rhs: Self, op: IBinOp, ty: IntTy, rhs_ty: IntTy, span: &Span) -> Self {

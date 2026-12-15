@@ -5094,4 +5094,335 @@ mod tests {
             "12345 23154 31245 12354 | 100 107 2.5 -1.5 | 11 21 32 10 9 1 | 51 4 0\n"
         );
     }
+
+    // The constant folder's `eval` (src/types.rs) against the backend:
+    // every integer operation, comparison and extension, and the f32/f64
+    // arithmetic, comparisons, conversions and fneg, each compiled from
+    // hand-built IR and run on an operand grid. Every result must equal
+    // what `eval` computes; the pairs `eval` refuses (traps, NaNs,
+    // out-of-range conversions) are not run.
+    #[test]
+    fn eval_agrees_with_the_backend() {
+        use crate::ir::analysis::build::{Builder, r};
+        use crate::types::{Scalar, eval_fneg};
+        let (i64p, f64p, f32p) = (
+            AbiParam::i64(),
+            AbiParam::wide(Type::F64).unwrap(),
+            AbiParam::wide(Type::F32).unwrap(),
+        );
+        let float_param = |ty| if ty == Type::F64 { f64p } else { f32p };
+        // one function `name(params) -> ret` computing `kind` from its parameters
+        let func = |params: &[AbiParam], ret: AbiParam, kind: InstKind| {
+            let mut f = Builder::new(params, Some(ret));
+            for k in 0..params.len() as u32 {
+                f.load(k, SlotId(k));
+            }
+            f.inst(kind).ret(Some(r(9)));
+            f.finish()
+        };
+        let ints: Vec<i64> = vec![
+            0,
+            1,
+            -1,
+            2,
+            3,
+            7,
+            31,
+            32,
+            33,
+            63,
+            64,
+            65,
+            127,
+            128,
+            -128,
+            255,
+            256,
+            0x7FFF_FFFF,
+            -0x8000_0000,
+            0xFFFF_FFFF,
+            0x1_0000_0000,
+            i64::MAX,
+            i64::MIN,
+            0x5555_5555_5555_5555,
+        ];
+        let doubles: Vec<f64> = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -2.5,
+            3.0,
+            0.1,
+            1e10,
+            -1e10,
+            1e308,
+            -1e308,
+            5e-324,
+            2.2250738585072014e-308,
+            9007199254740993.0,
+            9223372036854775807.0,
+            -9223372036854775808.0,
+            18446744073709551615.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            1e-40,
+        ];
+        let mut funcs = Vec::new();
+        // The driver is a table of (function, operand bits) rows and one
+        // dispatcher: cc compiles that quickly, unlike 25k direct calls.
+        let mut rows = String::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut want: Vec<u64> = Vec::new();
+        let bits = |s: Scalar, ty: Type| match (s, ty) {
+            (Scalar::Int(i), _) => i as u64,
+            (Scalar::Float(x), Type::F32) => u64::from((x as f32).to_bits()),
+            (Scalar::Float(x), _) => x.to_bits(),
+        };
+        let mut case = |name: String, args: Vec<(Scalar, Type)>, ret: Type, got: Scalar| {
+            let f = names.iter().position(|n| *n == name).unwrap_or_else(|| {
+                names.push(name);
+                names.len() - 1
+            });
+            let a = args.first().map_or(0, |&(s, ty)| bits(s, ty));
+            let b = args.get(1).map_or(0, |&(s, ty)| bits(s, ty));
+            rows.push_str(&format!("{{{f}, {a}UL, {b}UL}},\n"));
+            want.push(match (ret, got) {
+                (Type::F32, Scalar::Float(x)) => u64::from((x as f32).to_bits()),
+                (Type::F64, Scalar::Float(x)) => x.to_bits(),
+                (_, Scalar::Int(i)) => i as u64,
+                _ => unreachable!("result class matches the return type"),
+            });
+        };
+        let int_ops = [
+            IBinOp::Add,
+            IBinOp::Sub,
+            IBinOp::Mul,
+            IBinOp::SDiv,
+            IBinOp::UDiv,
+            IBinOp::SRem,
+            IBinOp::URem,
+            IBinOp::And,
+            IBinOp::Or,
+            IBinOp::Xor,
+            IBinOp::Shl,
+            IBinOp::AShr,
+            IBinOp::LShr,
+        ];
+        for (k, op) in int_ops.into_iter().enumerate() {
+            let name = format!("ibin{k}");
+            let (ty, flags) = (Type::I64, UbFlags::default());
+            let kind = InstKind::IBin { dst: RegId(9), op, lhs: r(0), rhs: r(1), ty, flags };
+            funcs.push((name.clone(), func(&[i64p, i64p], i64p, kind)));
+            for &a in &ints {
+                for &b in &ints {
+                    let traps = matches!(
+                        op,
+                        IBinOp::SDiv | IBinOp::UDiv | IBinOp::SRem | IBinOp::URem
+                    ) && (b == 0
+                        || (matches!(op, IBinOp::SDiv | IBinOp::SRem) && a == i64::MIN && b == -1));
+                    assert_eq!(op.eval(a, b).is_none(), traps, "{op} {a} {b}");
+                    if let Some(v) = op.eval(a, b) {
+                        let args = vec![(Scalar::Int(a), Type::I64), (Scalar::Int(b), Type::I64)];
+                        case(name.clone(), args, Type::I64, Scalar::Int(v));
+                    }
+                }
+            }
+        }
+        let preds = [
+            IPred::Eq,
+            IPred::Ne,
+            IPred::SLt,
+            IPred::SLe,
+            IPred::SGt,
+            IPred::SGe,
+            IPred::ULt,
+            IPred::ULe,
+            IPred::UGt,
+            IPred::UGe,
+        ];
+        for (k, pred) in preds.into_iter().enumerate() {
+            let name = format!("icmp{k}");
+            let kind = InstKind::ICmp { dst: RegId(9), pred, lhs: r(0), rhs: r(1), ty: Type::I64 };
+            funcs.push((name.clone(), func(&[i64p, i64p], i64p, kind)));
+            for &a in &ints {
+                for &b in &ints {
+                    let args = vec![(Scalar::Int(a), Type::I64), (Scalar::Int(b), Type::I64)];
+                    case(
+                        name.clone(),
+                        args,
+                        Type::I64,
+                        Scalar::Int(pred.eval(a, b) as i64),
+                    );
+                }
+            }
+        }
+        // conversions: (kind, operand type, result type)
+        let mut casts = Vec::new();
+        for kind in [CastKind::Sext8, CastKind::Sext16, CastKind::Sext32] {
+            casts.push((kind, Type::I64, Type::I64));
+        }
+        for kind in [CastKind::Zext8, CastKind::Zext16, CastKind::Zext32] {
+            casts.push((kind, Type::I64, Type::I64));
+        }
+        for ty in [Type::F32, Type::F64] {
+            casts.push((CastKind::SIToF(ty), Type::I64, ty));
+            casts.push((CastKind::UIToF(ty), Type::I64, ty));
+            casts.push((CastKind::FToSI(ty), ty, Type::I64));
+            casts.push((CastKind::FToUI(ty), ty, Type::I64));
+        }
+        casts.push((CastKind::FExt(Type::F32, Type::F64), Type::F32, Type::F64));
+        casts.push((CastKind::FTrunc(Type::F64, Type::F32), Type::F64, Type::F32));
+        let param = |ty: Type| if ty.is_float() { float_param(ty) } else { i64p };
+        let operand = |ty: Type, i: usize| -> Option<Scalar> {
+            match ty {
+                Type::F32 => doubles.get(i).map(|&x| Scalar::Float(f64::from(x as f32))),
+                Type::F64 => doubles.get(i).map(|&x| Scalar::Float(x)),
+                _ => ints.get(i).map(|&x| Scalar::Int(x)),
+            }
+        };
+        for (k, (kind, from, to)) in casts.into_iter().enumerate() {
+            let name = format!("conv{k}");
+            let conv = InstKind::Convert { dst: RegId(9), kind, val: r(0) };
+            funcs.push((name.clone(), func(&[param(from)], param(to), conv)));
+            for i in 0.. {
+                let Some(v) = operand(from, i) else { break };
+                if let Some(got) = kind.eval(v) {
+                    case(name.clone(), vec![(v, from)], to, got);
+                }
+            }
+        }
+        for ty in [Type::F32, Type::F64] {
+            let fp = float_param(ty);
+            let mode = crate::ir::FpMode::Strict;
+            for (k, op) in [FBinOp::Add, FBinOp::Sub, FBinOp::Mul, FBinOp::Div]
+                .into_iter()
+                .enumerate()
+            {
+                let name = format!("fbin{k}_{ty}");
+                let kind = InstKind::FBin { dst: RegId(9), op, lhs: r(0), rhs: r(1), ty, mode };
+                funcs.push((name.clone(), func(&[fp, fp], fp, kind)));
+                for i in 0..doubles.len() {
+                    for j in 0..doubles.len() {
+                        let (Some(Scalar::Float(a)), Some(Scalar::Float(b))) =
+                            (operand(ty, i), operand(ty, j))
+                        else {
+                            unreachable!()
+                        };
+                        if let Some(v) = op.eval(ty, a, b) {
+                            let args = vec![(Scalar::Float(a), ty), (Scalar::Float(b), ty)];
+                            case(name.clone(), args, ty, Scalar::Float(v));
+                        }
+                    }
+                }
+            }
+            let preds = [
+                FPred::OEq,
+                FPred::UNe,
+                FPred::OLt,
+                FPred::OLe,
+                FPred::OGt,
+                FPred::OGe,
+            ];
+            for (k, pred) in preds.into_iter().enumerate() {
+                let name = format!("fcmp{k}_{ty}");
+                let kind = InstKind::FCmp { dst: RegId(9), pred, lhs: r(0), rhs: r(1), ty, mode };
+                funcs.push((name.clone(), func(&[fp, fp], i64p, kind)));
+                for i in 0..doubles.len() {
+                    for j in 0..doubles.len() {
+                        let (Some(Scalar::Float(a)), Some(Scalar::Float(b))) =
+                            (operand(ty, i), operand(ty, j))
+                        else {
+                            unreachable!()
+                        };
+                        let args = vec![(Scalar::Float(a), ty), (Scalar::Float(b), ty)];
+                        case(
+                            name.clone(),
+                            args,
+                            Type::I64,
+                            Scalar::Int(pred.eval(a, b) as i64),
+                        );
+                    }
+                }
+            }
+            let name = format!("fneg_{ty}");
+            let kind = InstKind::FNeg { dst: RegId(9), val: r(0), ty, mode };
+            funcs.push((name.clone(), func(&[fp], fp, kind)));
+            for i in 0..doubles.len() {
+                let Some(Scalar::Float(a)) = operand(ty, i) else {
+                    unreachable!()
+                };
+                if let Some(v) = eval_fneg(a) {
+                    case(
+                        name.clone(),
+                        vec![(Scalar::Float(a), ty)],
+                        ty,
+                        Scalar::Float(v),
+                    );
+                }
+            }
+        }
+        let mut decls = String::from(
+            "#include <stdio.h>\n#include <string.h>\n\
+             static double f64b(unsigned long b) { double x; memcpy(&x, &b, 8); return x; }\n\
+             static float f32b(unsigned b) { float x; memcpy(&x, &b, 4); return x; }\n\
+             static unsigned long b64(double x) { unsigned long b; memcpy(&b, &x, 8); return b; }\n\
+             static unsigned long b32(float x) { unsigned b; memcpy(&b, &x, 4); return b; }\n",
+        );
+        // each function's declaration, and its dispatcher case: operands
+        // from bits, the result back to bits
+        let mut dispatch = String::new();
+        for (name, prog) in &funcs {
+            let sig = &prog.decls[prog.funcs[0].id].sig;
+            let c = |p: &AbiParam| match p.ty() {
+                Type::F64 => "double",
+                Type::F32 => "float",
+                _ => "long",
+            };
+            let params: Vec<&str> = sig.params.iter().map(c).collect();
+            let ret = c(sig.ret.as_ref().unwrap());
+            decls.push_str(&format!("{ret} {name}({});\n", params.join(", ")));
+            let Some(f) = names.iter().position(|n| n == name) else {
+                continue;
+            };
+            let args: Vec<String> = sig
+                .params
+                .iter()
+                .zip(["a", "b"])
+                .map(|(p, v)| match p.ty() {
+                    Type::F64 => format!("f64b({v})"),
+                    Type::F32 => format!("f32b((unsigned){v})"),
+                    _ => format!("(long){v}"),
+                })
+                .collect();
+            let call = format!("{name}({})", args.join(", "));
+            let result = match ret {
+                "double" => format!("b64({call})"),
+                "float" => format!("b32({call})"),
+                _ => format!("(unsigned long){call}"),
+            };
+            dispatch.push_str(&format!("    case {f}: return {result};\n"));
+        }
+        let driver = format!(
+            "{decls}static const struct {{ int f; unsigned long a, b; }} rows[] = {{\n{rows}}};\n\
+             static unsigned long call(int f, unsigned long a, unsigned long b) {{\n\
+             switch (f) {{\n{dispatch}    }}\n    return 0;\n}}\n\
+             int main(void) {{\n    for (unsigned i = 0; i < sizeof rows / sizeof rows[0]; i++)\n\
+             printf(\"%lx\\n\", call(rows[i].f, rows[i].a, rows[i].b));\n    return 0;\n}}\n"
+        );
+        let calls: Vec<&str> = rows.lines().collect();
+        let names: Vec<String> = funcs.iter().map(|(n, _)| n.clone()).collect();
+        let progs = funcs.into_iter().map(|(_, p)| p);
+        let prog = module(names.iter().map(String::as_str).zip(progs).collect());
+        let got = run_ir("eval-grid", &prog, &driver);
+        let got: Vec<&str> = got.lines().collect();
+        assert_eq!(got.len(), want.len());
+        for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+            let f = calls[k].trim_start_matches('{').split(',').next().unwrap();
+            let name = &names[f.parse::<usize>().unwrap()];
+            assert_eq!(*g, format!("{w:x}"), "{name} {}", calls[k]);
+        }
+    }
 }
