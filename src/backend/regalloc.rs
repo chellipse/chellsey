@@ -1317,6 +1317,10 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
 
 type SymState = Vec<(AllocLoc, VReg)>;
 
+// Synthetic VReg indices for precolored parameter tokens, far above any
+// assigned virtual register index.
+const PARAM_TOKEN_BASE: u32 = 1 << 30;
+
 fn sym_get(state: &SymState, loc: AllocLoc) -> Option<VReg> {
     state.iter().find(|&&(l, _)| l == loc).map(|&(_, v)| v)
 }
@@ -1337,13 +1341,60 @@ pub fn check_assignment(
     vfunc: &VFunc,
     assignment: &Assignment,
     folds: &FoldPlan,
+    precolored: &[(SlotId, AllocLoc)],
 ) -> Result<(), String> {
+    // Incoming argument registers holding precolored parameter slots are
+    // modelled at entry by synthetic tokens (one per slot), so a clobber
+    // of the register before the slot's last load is caught at that load
+    // even though the slot value itself is not a virtual register.
+    let param_token = |slot: SlotId, loc: AllocLoc| VReg {
+        idx: PARAM_TOKEN_BASE + slot.0,
+        class: match loc {
+            AllocLoc::Xmm(_) => VClass::Xmm,
+            _ => VClass::Gpr,
+        },
+    };
+    let pc_map: std::collections::HashMap<SlotId, AllocLoc> = precolored.iter().copied().collect();
+    // load destinations per precolored slot: a load whose destination
+    // was assigned the argument register leaves the parameter value in
+    // that register, so a later load of the same slot accepts the
+    // earlier destination as holder
+    let mut pc_dsts: std::collections::HashMap<SlotId, Vec<VReg>> =
+        std::collections::HashMap::new();
+    for block in &vfunc.blocks {
+        for inst in &block.insts {
+            if let VInstKind::Load { dst, slot, .. } = &inst.kind {
+                if pc_map.contains_key(slot) {
+                    pc_dsts.entry(*slot).or_default().push(*dst);
+                }
+            }
+        }
+    }
     let loc_of = |reg: VReg| -> Result<AllocLoc, String> {
         assignment
             .locs
             .get(&reg)
             .copied()
             .ok_or_else(|| format!("register {reg} has no assigned location"))
+    };
+    // the precolored slot whose value `holder` at `loc` carries, if any:
+    // either the entry token, or a load destination of the slot that
+    // was assigned the argument register itself
+    let param_slot_of = |loc: AllocLoc, holder: VReg| -> Option<SlotId> {
+        for (&slot, &ploc) in pc_map.iter() {
+            if ploc != loc {
+                continue;
+            }
+            if holder == param_token(slot, loc) {
+                return Some(slot);
+            }
+            if assignment.locs.get(&holder) == Some(&loc)
+                && pc_dsts.get(&slot).is_some_and(|ds| ds.contains(&holder))
+            {
+                return Some(slot);
+            }
+        }
+        None
     };
     let n = vfunc.blocks.len();
     // per-block live-after sets (backward scan from live-out), for the
@@ -1393,7 +1444,12 @@ pub fn check_assignment(
     // forward symbolic execution in RPO with join poisoning
     let mut entry_states: Vec<Option<SymState>> = vec![None; n];
     if n > 0 {
-        entry_states[0] = Some(Vec::new());
+        entry_states[0] = Some(
+            precolored
+                .iter()
+                .map(|&(slot, loc)| (loc, param_token(slot, loc)))
+                .collect(),
+        );
     }
     let mut worklist: VecDeque<usize> = VecDeque::new();
     let mut queued = vec![false; n];
@@ -1468,6 +1524,23 @@ pub fn check_assignment(
                                 inst.kind, other, b
                             ));
                         }
+                    }
+                }
+            }
+            // a load of a precolored slot reads its argument register
+            // directly: the register must still hold the parameter
+            // (or an earlier load destination assigned that register)
+            if let VInstKind::Load { slot, .. } = &inst.kind {
+                if let Some(&ploc) = pc_map.get(slot) {
+                    let token = param_token(*slot, ploc);
+                    let holder = sym_get(&state, ploc);
+                    let ok = holder == Some(token)
+                        || holder.is_some_and(|h| param_slot_of(ploc, h) == Some(*slot));
+                    if !ok {
+                        return Err(format!(
+                            "{}: precolored parameter in slot {} clobbered before load (argument register {:?} holds {:?}) in block {} inst {}",
+                            inst.kind, slot.0, ploc, holder, b, ii
+                        ));
                     }
                 }
             }
@@ -1608,11 +1681,23 @@ pub fn check_assignment(
                     }
                 }
                 Some(existing) => {
-                    // poison locations whose holders disagree
+                    // poison locations whose holders disagree (holders
+                    // carrying the same precolored parameter -- token or
+                    // load destination -- count as agreeing)
                     let merged: SymState = existing
                         .iter()
                         .copied()
-                        .filter(|&(loc, v)| sym_get(&succ_state, loc) == Some(v))
+                        .filter(|&(loc, v)| {
+                            let other = sym_get(&succ_state, loc);
+                            other == Some(v)
+                                || matches!(
+                                    (
+                                        param_slot_of(loc, v),
+                                        other.and_then(|o| param_slot_of(loc, o))
+                                    ),
+                                    (Some(s1), Some(s2)) if s1 == s2
+                                )
+                        })
                         .collect();
                     if merged.len() != existing.len() {
                         *existing = merged;
@@ -2147,9 +2232,9 @@ mod tests {
         }]);
         let good = linear_scan(&f, &ScanOpts::default_pools());
         assert!(
-            check_assignment(&f, &good, &FoldPlan::empty()).is_ok(),
+            check_assignment(&f, &good, &FoldPlan::empty(), &[]).is_ok(),
             "{:?}",
-            check_assignment(&f, &good, &FoldPlan::empty())
+            check_assignment(&f, &good, &FoldPlan::empty(), &[])
         );
         // corrupt: alias %2 onto %1's location -- %2's definition then
         // destroys %1 before its last use in the next instruction
@@ -2157,8 +2242,50 @@ mod tests {
         let l1 = bad.locs[&vr(1)];
         bad.locs.insert(vr(2), l1);
         assert!(
-            check_assignment(&f, &bad, &FoldPlan::empty()).is_err(),
+            check_assignment(&f, &bad, &FoldPlan::empty(), &[]).is_err(),
             "aliased locations must be caught"
+        );
+    }
+
+    #[test]
+    fn checker_rejects_clobbered_precolored_argument() {
+        // Slot 0 is precolored in R8: its value lives in the argument
+        // register, not in any assigned location, until its last load.
+        // %0 (dead after its load) keeps the ordinary aliasing check
+        // quiet, so only the argument-register modelling can catch an
+        // intervening definition landing in R8.
+        let load = |dst: VReg| {
+            vinst(VInstKind::Load { dst, slot: SlotId(0), ty: Type::I64, signed: false })
+        };
+        let f = vfn(vec![VBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![
+                load(vr(0)),
+                ibin(vr(1), VOperand::Const(7)),
+                load(vr(2)),
+                ibin(vr(3), VOperand::Reg(vr(2))),
+            ],
+            term: VTerm::Ret(Some(VOperand::Reg(vr(3)))),
+        }]);
+        let pc = vec![(SlotId(0), AllocLoc::Gpr(Reg::R8))];
+        let mk = |mid: AllocLoc| Assignment {
+            locs: HashMap::from([
+                (vr(0), AllocLoc::Gpr(Reg::R8)),
+                (vr(1), mid),
+                (vr(2), AllocLoc::Gpr(Reg::R10)),
+                (vr(3), AllocLoc::Gpr(Reg::R11)),
+            ]),
+            scalar_spills: 0,
+            wide_spills: 0,
+            callee_saved: RegSet::EMPTY,
+        };
+        let good = check_assignment(&f, &mk(AllocLoc::Gpr(Reg::R9)), &FoldPlan::empty(), &pc);
+        assert!(good.is_ok(), "{good:?}");
+        let bad = check_assignment(&f, &mk(AllocLoc::Gpr(Reg::R8)), &FoldPlan::empty(), &pc);
+        assert!(
+            bad.is_err(),
+            "clobber of the argument register must be caught: {bad:?}"
         );
     }
 

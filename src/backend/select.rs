@@ -2805,7 +2805,11 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         .map_err(|e| diag(&func.span, &e.to_string()))?;
     if cfg!(debug_assertions) {
         if let Some(a) = &alloc {
-            super::regalloc::check_assignment(vfunc, a, &folds).map_err(|e| {
+            let pc: Vec<(SlotId, super::regalloc::AllocLoc)> = precolored_slots(vfunc, &plan)
+                .into_iter()
+                .map(|(slot, loc, _)| (slot, loc))
+                .collect();
+            super::regalloc::check_assignment(vfunc, a, &folds, &pc).map_err(|e| {
                 diag(
                     &func.span,
                     &format!("internal: allocation check failed: {e}"),
