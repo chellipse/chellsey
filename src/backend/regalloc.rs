@@ -166,6 +166,71 @@ pub(super) fn pack_slots(intervals: Vec<LiveInterval>) -> (Vec<(RegId, usize)>, 
     (homes, count)
 }
 
+// ----- parallel-move resolution (R4a) ------------------------------------
+//
+// Edge transfers (and, later, allocator register moves) are sets of
+// simultaneous copies `dst <- src` over locations. `resolve_parallel_moves`
+// sequentializes one such set: a copy runs once no pending copy still
+// reads its destination; a remaining cycle is broken by saving one
+// destination into the caller's scratch location and reading it from
+// there. Constants are not locations: emitters move them last, after the
+// register/resident copies (they read nothing).
+
+// One location a parallel move can read or write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveLoc {
+    Gpr(Reg),
+    Xmm(u8),
+    // A spill home identified by its frame offset (`rbp` displacement):
+    // scalar and wide homes occupy disjoint offset ranges, so offsets
+    // alone distinguish them.
+    Spill(i32),
+}
+
+// Sequentialize simultaneous copies `(dst, src)`. Destinations must be
+// distinct and different from `scratch` (which must itself not be a
+// pending destination); identity copies are dropped.
+pub fn resolve_parallel_moves(
+    moves: &[(MoveLoc, MoveLoc)],
+    scratch: MoveLoc,
+) -> Vec<(MoveLoc, MoveLoc)> {
+    debug_assert!(
+        moves
+            .iter()
+            .enumerate()
+            .all(|(i, &(dst, _))| moves[..i].iter().all(|&(other, _)| other != dst)),
+        "parallel move destinations must be distinct"
+    );
+    debug_assert!(
+        moves.iter().all(|&(dst, _)| dst != scratch),
+        "scratch is a destination"
+    );
+    let mut pending: Vec<(MoveLoc, MoveLoc)> = moves
+        .iter()
+        .copied()
+        .filter(|&(dst, src)| dst != src)
+        .collect();
+    let mut out = Vec::with_capacity(moves.len() + 1);
+    while !pending.is_empty() {
+        let free = pending
+            .iter()
+            .position(|&(dst, _)| pending.iter().all(|&(_, src)| src != dst));
+        if let Some(i) = free {
+            out.push(pending.remove(i));
+        } else {
+            // cycle: save one destination's old value, read it from scratch
+            let saved = pending[0].0;
+            out.push((scratch, saved));
+            for (_, src) in &mut pending {
+                if *src == saved {
+                    *src = scratch;
+                }
+            }
+        }
+    }
+    out
+}
+
 // ----- virtual-register machine CFG (R3a) --------------------------------
 //
 // Machine instructions over virtual registers, with explicit def/use
@@ -879,6 +944,71 @@ mod tests {
         assert!(text.contains("condbr %2, bb1, bb2"), "{text}");
         assert!(text.contains("trap"), "{text}");
         assert!(text.contains("ret %2"), "{text}");
+    }
+
+    fn loc(n: i32) -> MoveLoc {
+        MoveLoc::Spill(n)
+    }
+
+    #[test]
+    fn parallel_moves_chain_in_read_safe_order() {
+        let moves = [(loc(-8), loc(-16)), (loc(-16), loc(-24))];
+        assert_eq!(
+            resolve_parallel_moves(&moves, loc(-999)),
+            vec![(loc(-8), loc(-16)), (loc(-16), loc(-24))]
+        );
+        // identity copies move nowhere; the empty set stays empty
+        assert_eq!(
+            resolve_parallel_moves(&[(loc(-8), loc(-8))], loc(-999)),
+            vec![]
+        );
+        assert_eq!(resolve_parallel_moves(&[], loc(-999)), vec![]);
+        // a diamond reads one source twice, order between the copies free
+        let moves = [(loc(-8), loc(-24)), (loc(-16), loc(-24))];
+        let got = resolve_parallel_moves(&moves, loc(-999));
+        assert_eq!(got.len(), 2);
+        assert!(got.contains(&(loc(-8), loc(-24))) && got.contains(&(loc(-16), loc(-24))));
+    }
+
+    #[test]
+    fn parallel_moves_break_cycles_through_scratch() {
+        // swap a and b via the scratch location
+        let moves = [(loc(-8), loc(-16)), (loc(-16), loc(-8))];
+        assert_eq!(
+            resolve_parallel_moves(&moves, loc(-999)),
+            vec![
+                (loc(-999), loc(-8)),
+                (loc(-8), loc(-16)),
+                (loc(-16), loc(-999))
+            ]
+        );
+        // a three-cycle a<-b, b<-c, c<-a
+        let moves = [
+            (loc(-8), loc(-16)),
+            (loc(-16), loc(-24)),
+            (loc(-24), loc(-8)),
+        ];
+        let got = resolve_parallel_moves(&moves, loc(-999));
+        // simulate: the result must realize the simultaneous assignment
+        let mut vals: Vec<(MoveLoc, i32)> =
+            vec![(loc(-8), 8), (loc(-16), 16), (loc(-24), 24), (loc(-999), 0)];
+        let get = |vals: &Vec<(MoveLoc, i32)>, key: MoveLoc| {
+            vals.iter()
+                .find(|&&(l, _)| l == key)
+                .map(|&(_, v)| v)
+                .unwrap()
+        };
+        for &(dst, src) in &got {
+            let v = get(&vals, src);
+            if let Some(slot) = vals.iter_mut().find(|entry| entry.0 == dst) {
+                slot.1 = v;
+            } else {
+                vals.push((dst, v));
+            }
+        }
+        assert_eq!(get(&vals, loc(-8)), 16);
+        assert_eq!(get(&vals, loc(-16)), 24);
+        assert_eq!(get(&vals, loc(-24)), 8);
     }
 
     #[test]
