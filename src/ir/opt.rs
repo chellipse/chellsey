@@ -392,11 +392,10 @@ fn mem2reg(func: &mut Function, params: usize) {
                 _ => {}
             }
         }
-        for e in 0..func.blocks[b].term.edges().count() {
-            let target = func.blocks[b].term.edges().nth(e).expect("counted").block.0 as usize;
-            let args: Vec<Value> = placed[target].iter().map(|&s| read(&stacks, s)).collect();
-            let edge = func.blocks[b].term.edges_mut().nth(e).expect("counted");
-            edge.args.extend(args);
+        for edge in func.blocks[b].term.edges_mut() {
+            let target = edge.block.0 as usize;
+            edge.args
+                .extend(placed[target].iter().map(|&s| read(&stacks, s)));
         }
         for &child in doms.children(b).iter().rev() {
             walk.push((child, None));
@@ -588,22 +587,25 @@ impl Sccp {
     // target can execute and its parameters meet the edge's arguments
     fn branch(&mut self, func: &Function, b: usize) {
         let term = &func.blocks[b].term;
-        let edges: Vec<usize> = match term {
-            Terminator::Ret(_) => Vec::new(),
-            Terminator::Br(_) => vec![0],
+        // `None`: every edge; `Some(k)`: only edge k (or none, past the end)
+        let only: Option<usize> = match term {
+            Terminator::Ret(_) => return,
+            Terminator::Br(_) => None,
             Terminator::CondBr { cond, .. } => match lat_of(cond, &self.lat) {
-                Lat::Top => Vec::new(),
-                Lat::Const(Scalar::Int(c)) => vec![usize::from(c == 0)],
-                _ => vec![0, 1],
+                Lat::Top => return,
+                Lat::Const(Scalar::Int(c)) => Some(usize::from(c == 0)),
+                _ => None,
             },
             Terminator::Switch { scrut, .. } => match lat_of(scrut, &self.lat) {
-                Lat::Top => Vec::new(),
-                Lat::Const(Scalar::Int(v)) => term.switch_edge(v).into_iter().collect(),
-                _ => (0..term.edges().count()).collect(),
+                Lat::Top => return,
+                Lat::Const(Scalar::Int(v)) => term.switch_edge(v),
+                _ => None,
             },
         };
-        for e in edges {
-            let edge = term.edges().nth(e).expect("an edge of the terminator");
+        for (e, edge) in term.edges().enumerate() {
+            if only.is_some_and(|k| k != e) {
+                continue;
+            }
             let t = edge.block.0 as usize;
             self.reach(t);
             for (arg, param) in edge.args.iter().zip(&func.blocks[t].params) {
@@ -759,20 +761,29 @@ fn canonical_sets(func: &Function) -> Vec<u8> {
         Value::Reg(r) => sets[r.0 as usize],
         _ => 0,
     };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block in &func.blocks {
-            for edge in block.term.edges() {
-                let params = &func.blocks[edge.block.0 as usize].params;
-                for (arg, param) in edge.args.iter().zip(params) {
-                    let new = sets[param.reg.0 as usize] & arg_set(arg, &sets);
-                    if new != sets[param.reg.0 as usize] {
-                        sets[param.reg.0 as usize] = new;
-                        changed = true;
-                    }
-                }
-            }
+    // (parameter, argument) for every edge, revisited from a work list when
+    // the argument (itself a parameter) narrows: each set narrows at most six
+    // times, so this is linear in the edges
+    let mut flows: Vec<(RegId, Value)> = Vec::new();
+    for block in &func.blocks {
+        for edge in block.term.edges() {
+            let params = &func.blocks[edge.block.0 as usize].params;
+            flows.extend(params.iter().map(|p| p.reg).zip(edge.args.iter().copied()));
+        }
+    }
+    let mut readers: Vec<Vec<usize>> = vec![Vec::new(); sets.len()];
+    for (i, (_, arg)) in flows.iter().enumerate() {
+        if let Value::Reg(r) = arg {
+            readers[r.0 as usize].push(i);
+        }
+    }
+    let mut work: Vec<usize> = (0..flows.len()).collect();
+    while let Some(i) = work.pop() {
+        let (param, arg) = flows[i];
+        let new = sets[param.0 as usize] & arg_set(&arg, &sets);
+        if new != sets[param.0 as usize] {
+            sets[param.0 as usize] = new;
+            work.extend(&readers[param.0 as usize]);
         }
     }
     sets
@@ -983,10 +994,11 @@ fn dce(func: &mut Function) {
             work.push(*r);
         }
     };
-    let mut incoming: Vec<Vec<(usize, usize)>> = vec![Vec::new(); func.blocks.len()];
-    for (b, block) in func.blocks.iter().enumerate() {
-        for (e, edge) in block.term.edges().enumerate() {
-            incoming[edge.block.0 as usize].push((b, e));
+    // each block's incoming edges' arguments
+    let mut incoming: Vec<Vec<&[Value]>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        for edge in block.term.edges() {
+            incoming[edge.block.0 as usize].push(&edge.args);
         }
         for inst in &block.insts {
             if !removable(&inst.kind, &func.slots) {
@@ -1008,9 +1020,8 @@ fn dce(func: &mut Function) {
                 inst.kind.uses().for_each(|v| mark(v, &mut live, &mut work));
             }
             Some(Site { block, at: At::Param(k) }) => {
-                for &(src, e) in &incoming[block] {
-                    let edge = func.blocks[src].term.edges().nth(e).expect("incoming edge");
-                    mark(&edge.args[k], &mut live, &mut work);
+                for args in &incoming[block] {
+                    mark(&args[k], &mut live, &mut work);
                 }
             }
             _ => {}
