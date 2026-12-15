@@ -20,26 +20,40 @@ use crate::types::{Scalar, eval_fneg};
 pub enum Pass {
     Mem2Reg,
     Sccp,
+    Simplify,
 }
+
+const PASSES: [(Pass, &str); 3] = [
+    (Pass::Mem2Reg, "mem2reg"),
+    (Pass::Sccp, "sccp"),
+    (Pass::Simplify, "simplify"),
+];
 
 impl FromStr for Pass {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
-        match s {
-            "mem2reg" => Ok(Pass::Mem2Reg),
-            "sccp" => Ok(Pass::Sccp),
-            _ => Err(format!("unknown pass `{s}` (expected mem2reg or sccp)")),
+        match PASSES.iter().find(|(_, name)| *name == s) {
+            Some(&(pass, _)) => Ok(pass),
+            None => {
+                let names: Vec<&str> = PASSES.iter().map(|(_, name)| *name).collect();
+                Err(format!(
+                    "unknown pass `{s}` (expected one of {})",
+                    names.join(", ")
+                ))
+            }
         }
     }
 }
 
 impl fmt::Display for Pass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Pass::Mem2Reg => "mem2reg",
-            Pass::Sccp => "sccp",
-        })
+        let name = PASSES
+            .iter()
+            .find(|(pass, _)| pass == self)
+            .expect("every pass is named")
+            .1;
+        f.write_str(name)
     }
 }
 
@@ -55,6 +69,7 @@ pub fn optimize(prog: &mut Program, passes: &[Pass]) -> Result<(), String> {
             match pass {
                 Pass::Mem2Reg => mem2reg(func, decls[func.id].sig.params.len()),
                 Pass::Sccp => sccp(func),
+                Pass::Simplify => simplify(func),
             }
         }
         if cfg!(debug_assertions) {
@@ -664,6 +679,269 @@ fn rewrite_constants(func: &mut Function, lat: &[Lat], executable: &[bool]) {
     remove_unreachable(func);
 }
 
+// ----- simplify -------------------------------------------------------------
+
+// The six integer extensions, as the bits of a set: which of them leave a
+// value unchanged ("the value is canonical for them").
+const EXTS: [CastKind; 6] = [
+    CastKind::Sext8,
+    CastKind::Sext16,
+    CastKind::Sext32,
+    CastKind::Zext8,
+    CastKind::Zext16,
+    CastKind::Zext32,
+];
+
+fn ext_bit(kind: CastKind) -> u8 {
+    EXTS.iter().position(|&k| k == kind).map_or(0, |i| 1 << i)
+}
+
+// What a value of known form `fact` is canonical for, by C4's lattice.
+fn fact_set(fact: Known) -> u8 {
+    EXTS.iter()
+        .filter(|&&k| covers(fact, k))
+        .fold(0, |set, &k| set | ext_bit(k))
+}
+
+// What the constant `c` is canonical for.
+fn const_set(c: i64) -> u8 {
+    EXTS.iter()
+        .filter(|&&k| k.apply(c) == c)
+        .fold(0, |set, &k| set | ext_bit(k))
+}
+
+// The same operand: floats by their bits.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::FConst(x), Value::FConst(y)) => x.to_bits() == y.to_bits(),
+        _ => a == b,
+    }
+}
+
+// Per register, the extensions it is canonical for. Instructions state it
+// directly; a block parameter holds what every incoming argument holds,
+// found optimistically (all, then narrowed to a fixpoint) so a value carried
+// around a loop keeps its form. Needs every block reachable: a parameter
+// with no incoming edge would keep "all".
+fn canonical_sets(func: &Function) -> Vec<u8> {
+    let mut sets = vec![0u8; reg_bound(func) as usize];
+    for block in &func.blocks {
+        for param in &block.params {
+            sets[param.reg.0 as usize] = u8::MAX;
+        }
+        for inst in &block.insts {
+            let set = match &inst.kind {
+                InstKind::ICmp { .. } | InstKind::FCmp { .. } => fact_set(Known::Bool01),
+                InstKind::Convert { kind, .. } if ext_bit(*kind) != 0 => {
+                    fact_set(Known::Ext(*kind))
+                }
+                InstKind::Load { ty, signed, .. } | InstKind::LoadPtr { ty, signed, .. } => {
+                    load_ext(*ty, *signed).map_or(0, |k| fact_set(Known::Ext(k)))
+                }
+                // `x & m` for a constant m >= 0 lies in [0, m], which (the
+                // canonical ranges being intervals around 0) fits wherever m does
+                InstKind::IBin { op: IBinOp::And, lhs, rhs, .. } => match (lhs, rhs) {
+                    (Value::Const(m), _) | (_, Value::Const(m)) if *m >= 0 => const_set(*m),
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            if let Some(dst) = inst.dst() {
+                sets[dst.0 as usize] = set;
+            }
+        }
+    }
+    let arg_set = |v: &Value, sets: &[u8]| match v {
+        Value::Const(c) => const_set(*c),
+        Value::Reg(r) => sets[r.0 as usize],
+        _ => 0,
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            for edge in block.term.edges() {
+                let params = &func.blocks[edge.block.0 as usize].params;
+                for (arg, param) in edge.args.iter().zip(params) {
+                    let new = sets[param.reg.0 as usize] & arg_set(arg, &sets);
+                    if new != sets[param.reg.0 as usize] {
+                        sets[param.reg.0 as usize] = new;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    sets
+}
+
+// What simplifying an instruction yields: its value is another value (the
+// instruction goes), or it becomes a simpler instruction.
+enum Simpler {
+    Value(Value),
+    Inst(InstKind),
+}
+
+fn scalar_value(s: Scalar) -> Value {
+    match s {
+        Scalar::Int(c) => Value::Const(c),
+        Scalar::Float(x) => Value::FConst(x),
+    }
+}
+
+// One instruction's exact simplification, if any: constants fold through
+// `eval`; integer identities hold for every 64-bit operand (no float
+// identity does, given -0.0 and NaN); an extension of a value already
+// canonical for it is that value; an extension of a wider-or-equal one
+// reads the inner operand directly, since only the low bits matter.
+fn simplify_inst(
+    kind: &InstKind,
+    sets: &[u8],
+    converts: &[Option<(CastKind, Value)>],
+) -> Option<Simpler> {
+    if kind.uses().all(|v| !matches!(v, Value::Reg(_)))
+        && let Lat::Const(c) = transfer(kind, &[])
+    {
+        return Some(Simpler::Value(scalar_value(c)));
+    }
+    let int = |v: &Value| match v {
+        Value::Const(c) => Some(*c),
+        _ => None,
+    };
+    let keep = |v: &Value| Some(Simpler::Value(*v));
+    let zero = Some(Simpler::Value(Value::Const(0)));
+    match kind {
+        InstKind::IBin { op, lhs, rhs, .. } => {
+            let (l, r) = (int(lhs), int(rhs));
+            let same = matches!(lhs, Value::Reg(_)) && same_value(lhs, rhs);
+            match op {
+                IBinOp::Add | IBinOp::Or | IBinOp::Xor if r == Some(0) => keep(lhs),
+                IBinOp::Add | IBinOp::Or | IBinOp::Xor if l == Some(0) => keep(rhs),
+                IBinOp::Sub if r == Some(0) => keep(lhs),
+                IBinOp::Sub | IBinOp::Xor if same => zero,
+                IBinOp::And | IBinOp::Or if same => keep(lhs),
+                IBinOp::Mul if r == Some(1) => keep(lhs),
+                IBinOp::Mul if l == Some(1) => keep(rhs),
+                IBinOp::Mul | IBinOp::And if l == Some(0) || r == Some(0) => zero,
+                IBinOp::And if r == Some(-1) => keep(lhs),
+                IBinOp::And if l == Some(-1) => keep(rhs),
+                IBinOp::Or if l == Some(-1) || r == Some(-1) => keep(&Value::Const(-1)),
+                IBinOp::Shl | IBinOp::AShr | IBinOp::LShr if r.is_some_and(|c| c & 63 == 0) => {
+                    keep(lhs)
+                }
+                IBinOp::Shl | IBinOp::AShr | IBinOp::LShr if l == Some(0) => zero,
+                IBinOp::SDiv | IBinOp::UDiv if r == Some(1) => keep(lhs),
+                IBinOp::SRem | IBinOp::URem if r == Some(1) => zero,
+                _ => None,
+            }
+        }
+        InstKind::ICmp { pred, lhs, rhs, .. }
+            if matches!(lhs, Value::Reg(_)) && same_value(lhs, rhs) =>
+        {
+            Some(Simpler::Value(Value::Const(i64::from(pred.eval(0, 0)))))
+        }
+        InstKind::Convert { kind, val: Value::Reg(r), dst } if ext_bit(*kind) != 0 => {
+            if sets[r.0 as usize] & ext_bit(*kind) != 0 {
+                return keep(&Value::Reg(*r));
+            }
+            let (inner, of) = converts[r.0 as usize]?;
+            let width = |k| ext_parts(k).map(|(_, w)| w);
+            (width(inner) >= width(*kind) && ext_bit(inner) != 0)
+                .then(|| Simpler::Inst(InstKind::Convert { dst: *dst, kind: *kind, val: of }))
+        }
+        _ => None,
+    }
+}
+
+/// Exact local simplifications, repeated until nothing changes: constant
+/// folding, integer identities, extension elision by the known-extension
+/// lattice (C4), and block parameters whose every incoming argument is
+/// one value (or the parameter itself), which become that value.
+fn simplify(func: &mut Function) {
+    remove_unreachable(func);
+    while simplify_round(func) {}
+}
+
+fn simplify_round(func: &mut Function) -> bool {
+    let sets = canonical_sets(func);
+    let mut converts: Vec<Option<(CastKind, Value)>> = vec![None; sets.len()];
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        if let InstKind::Convert { dst, kind, val } = inst.kind {
+            converts[dst.0 as usize] = Some((kind, val));
+        }
+    }
+    let mut subst = Subst::default();
+    let mut changed = false;
+    for block in &mut func.blocks {
+        block
+            .insts
+            .retain_mut(|inst| match simplify_inst(&inst.kind, &sets, &converts) {
+                Some(Simpler::Value(v)) => {
+                    subst.replace(inst.dst().expect("a simplified value has a register"), v);
+                    changed = true;
+                    false
+                }
+                Some(Simpler::Inst(kind)) => {
+                    inst.kind = kind;
+                    changed = true;
+                    true
+                }
+                None => true,
+            });
+    }
+    // a parameter all of whose incoming arguments are one value `v` (or the
+    // parameter itself) is `v`; for a reachable block, `v` dominates it
+    let mut incoming: Vec<Vec<Vec<Value>>> = func
+        .blocks
+        .iter()
+        .map(|b| vec![Vec::new(); b.params.len()])
+        .collect();
+    for block in &func.blocks {
+        for edge in block.term.edges() {
+            for (k, arg) in edge.args.iter().enumerate() {
+                incoming[edge.block.0 as usize][k].push(*arg);
+            }
+        }
+    }
+    let mut dropped: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for (b, block) in func.blocks.iter().enumerate() {
+        for (k, param) in block.params.iter().enumerate() {
+            let me = Value::Reg(param.reg);
+            let mut only: Option<Value> = None;
+            let mut trivial = true;
+            for arg in &incoming[b][k] {
+                let arg = subst.resolve(*arg);
+                if same_value(&arg, &me) {
+                    continue;
+                }
+                match only {
+                    Some(v) if !same_value(&v, &arg) => trivial = false,
+                    _ => only = Some(arg),
+                }
+            }
+            if let (true, Some(v)) = (trivial, only) {
+                subst.replace(param.reg, v);
+                dropped[b].push(k);
+            }
+        }
+    }
+    for block in &mut func.blocks {
+        for edge in block.term.edges_mut() {
+            for &k in dropped[edge.block.0 as usize].iter().rev() {
+                edge.args.remove(k);
+            }
+        }
+    }
+    for (block, dropped) in func.blocks.iter_mut().zip(&dropped) {
+        for &k in dropped.iter().rev() {
+            block.params.remove(k);
+            changed = true;
+        }
+    }
+    subst.apply(func);
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,6 +1218,102 @@ mod tests {
         assert_eq!(
             sccp_text(f.finish()),
             "fn @f() -> i64 {\nbb0:\n    br bb1\nbb1:\n    ret 27\n}\n"
+        );
+    }
+
+    fn passes_text(mut prog: Program, passes: &[Pass]) -> String {
+        optimize(&mut prog, passes).expect("verifies");
+        prog.to_string()
+    }
+
+    fn convert(dst: u32, kind: CastKind, val: Value) -> InstKind {
+        InstKind::Convert { dst: RegId(dst), kind, val }
+    }
+
+    // Integer identities exact for every 64-bit operand fold away; the
+    // shift by 64 is one by 0 (counts are masked); x / 1 and x % 1 cannot
+    // trap. What is left is the sum of `x` and the folded constants.
+    #[test]
+    fn exact_integer_identities_simplify() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let x = r(0);
+        f.load(0, SlotId(0));
+        let steps = [
+            (IBinOp::Add, x, Value::Const(0)),
+            (IBinOp::Mul, r(1), Value::Const(1)),
+            (IBinOp::And, r(2), Value::Const(-1)),
+            (IBinOp::Shl, r(3), Value::Const(64)),
+            (IBinOp::SDiv, r(4), Value::Const(1)),
+            (IBinOp::Xor, r(5), r(5)),
+            (IBinOp::Or, r(6), r(5)),
+            (IBinOp::URem, r(5), Value::Const(1)),
+            (IBinOp::Mul, r(8), r(7)),
+            (IBinOp::Add, r(5), r(9)),
+        ];
+        for (k, (op, lhs, rhs)) in steps.into_iter().enumerate() {
+            f.inst(ibin(op, k as u32 + 1, lhs, rhs));
+        }
+        f.inst(icmp(IPred::ULe, 11, r(10), r(10)));
+        f.inst(ibin(IBinOp::Add, 12, r(10), r(11)));
+        f.ret(Some(r(12)));
+        assert_eq!(
+            passes_text(f.finish(), &[Pass::Simplify]),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    \
+             %12 = add i64 %0, 1\n    ret %12\n}\n"
+        );
+    }
+
+    // An unsigned char counter carried around a loop is zero-extended on
+    // every edge, so its re-extension on the header goes; a sign-extended
+    // byte is not zero-extended (C4's lattice), so that zext32 stays.
+    #[test]
+    fn extensions_elide_by_the_exact_lattice_through_parameters() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let (head, exit) = (f.block(), f.block());
+        f.load(0, SlotId(0)).inst(convert(1, CastKind::Zext8, r(0)));
+        f.inst(convert(2, CastKind::Sext8, r(0)))
+            .jump(head, vec![r(1)]);
+        f.at(head)
+            .param(3, Type::I8)
+            .inst(convert(4, CastKind::Zext8, r(3)));
+        f.inst(ibin(IBinOp::Add, 5, r(4), Value::Const(1)));
+        f.inst(convert(6, CastKind::Zext8, r(5)));
+        f.inst(convert(7, CastKind::Zext32, r(2)));
+        f.term(Terminator::CondBr {
+            cond: r(7),
+            then_bb: BlockCall { block: head, args: vec![r(6)] },
+            else_bb: BlockCall::new(exit),
+        });
+        f.at(exit).ret(Some(r(4)));
+        assert_eq!(
+            passes_text(f.finish(), &[Pass::Simplify]),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    \
+             %1 = zext8 %0\n    %2 = sext8 %0\n    br bb1(%1)\nbb1(%3: i8):\n    \
+             %5 = add i64 %3, 1\n    %6 = zext8 %5\n    %7 = zext32 %2\n    \
+             condbr %7, bb1(%6), bb2\nbb2:\n    ret %3\n}\n"
+        );
+    }
+
+    // A join receiving one value on every edge (or itself, around a loop)
+    // is that value.
+    #[test]
+    fn trivial_parameters_become_their_value() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let (head, exit) = (f.block(), f.block());
+        f.load(0, SlotId(0)).jump(head, vec![r(0), Value::Const(1)]);
+        f.at(head).param(1, Type::I64).param(2, Type::I64);
+        f.inst(ibin(IBinOp::Add, 3, r(2), Value::Const(1)));
+        f.term(Terminator::CondBr {
+            cond: r(3),
+            then_bb: BlockCall { block: head, args: vec![r(1), r(3)] },
+            else_bb: BlockCall::new(exit),
+        });
+        f.at(exit).ret(Some(r(1)));
+        assert_eq!(
+            passes_text(f.finish(), &[Pass::Simplify]),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    br bb1(1)\n\
+             bb1(%2: i64):\n    %3 = add i64 %2, 1\n    condbr %3, bb1(%3), bb2\n\
+             bb2:\n    ret %0\n}\n"
         );
     }
 }
