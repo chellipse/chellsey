@@ -639,6 +639,52 @@ fn shared_library_builds_and_links() {
     assert_eq!(exit_code(&s.0.join("prog")), 0);
 }
 
+#[test]
+fn jump_tables_link_in_pie_executable_and_shared_library() {
+    let s = Scratch::new("jump-tables");
+    s.write(
+        "switch.c",
+        include_str!("../c_test_files/switch/table_clusters.c"),
+    )
+    .write(
+        "main.c",
+        "int check(void); int main(void) { return check(); }\n",
+    );
+    for flags in [vec![], vec!["--virtual-cfg", "--passes=mem2reg,sccp"]] {
+        let mut args = flags.clone();
+        args.extend([
+            "--dump=asm",
+            "-Dmain=check",
+            "-c",
+            "switch.c",
+            "-o",
+            "switch.o",
+        ]);
+        let asm = String::from_utf8(chellsey(&s.0, &args).stdout).unwrap();
+        assert_eq!(asm.matches(".pushsection .rodata").count(), 3, "{asm}");
+        for kind in ["-pie", "-no-pie"] {
+            chellsey(&s.0, &[kind, "main.c", "switch.o", "-o", "prog"]);
+            assert_eq!(run_switch_probe(&s), 0);
+        }
+        chellsey(&s.0, &["-shared", "switch.o", "-o", "libswitch.so"]);
+        chellsey(
+            &s.0,
+            &["main.c", "libswitch.so", "-Wl,-rpath,$ORIGIN", "-o", "prog"],
+        );
+        assert_eq!(run_switch_probe(&s), 0);
+    }
+}
+
+fn run_switch_probe(s: &Scratch) -> i32 {
+    Command::new("sh")
+        .current_dir(&s.0)
+        .args(["-c", "ulimit -v 4194304; timeout 60 ./prog"])
+        .status()
+        .expect("run the jump-table probe")
+        .code()
+        .expect("exited normally")
+}
+
 // Weak definitions (STB_WEAK) are overridden by strong definitions in
 // other translation units — Unity's weak test stubs rely on exactly
 // this — in either link order.

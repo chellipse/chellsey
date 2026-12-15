@@ -130,6 +130,11 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
 
     // Pass 2: emit relocations for functions and initialized data.
     for (func, base) in encoded.funcs.iter().zip(func_bases) {
+        if !func.jump_tables.is_empty() {
+            let rodata =
+                *rodata_sec.get_or_insert_with(|| obj.section_id(StandardSection::ReadOnlyData));
+            emit_jump_tables(&mut obj, text, rodata, func, base)?;
+        }
         for reloc in &func.relocs {
             // a GOT load names a function or a data object alike, so its
             // undefined symbol is untyped (STT_NOTYPE), as gcc emits them
@@ -220,6 +225,45 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
 
     obj.write()
         .map_err(|e| anyhow::anyhow!("object write failed: {e}"))
+}
+
+fn emit_jump_tables(
+    obj: &mut Object<'_>,
+    text: SectionId,
+    rodata: SectionId,
+    func: &EncodedFunc,
+    func_base: u64,
+) -> anyhow::Result<()> {
+    let code = obj.section_symbol(text);
+    let data = obj.section_symbol(rodata);
+    let flags = RelocationFlags::Elf { r_type: elf::R_X86_64_PC32 };
+    for table in &func.jump_tables {
+        let base = obj.append_section_data(rodata, &vec![0; 4 * table.targets.len()], 4);
+        obj.add_relocation(
+            text,
+            Relocation {
+                offset: func_base + table.displacement as u64,
+                symbol: data,
+                addend: base as i64 - 4,
+                flags,
+            },
+        )?;
+        for (i, &target) in table.targets.iter().enumerate() {
+            let entry = i as u64 * 4;
+            // PC32 subtracts the entry address. Add its offset in the table
+            // so every entry measures from the same table base.
+            obj.add_relocation(
+                rodata,
+                Relocation {
+                    offset: base + entry,
+                    symbol: code,
+                    addend: (func_base + target as u64 + entry) as i64,
+                    flags,
+                },
+            )?;
+        }
+    }
+    Ok(())
 }
 
 // DWARF register numbers differ from x86 encoding numbers for the legacy GPRs.

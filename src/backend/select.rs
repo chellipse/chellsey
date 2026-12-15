@@ -15,9 +15,9 @@ use super::abi::{
     ArgLoc, CallConv, Eightbyte, RetLoc, ScalarPass, StackSlot, SysV64, TransportPlan,
 };
 use super::machine::{
-    AluOp, Cc, DataRelocRecord, DataSection, EncodedData, Extend, FAluOp, FloatWidth, FrameEvent,
-    FrameOffset, FrameSize, IncomingOffset, LabelId, LoadMode, MFunc, MInst, MProgram, Mem,
-    NarrowWidth, OutgoingOffset, Reg, RegSet, ScalarWidth, ShiftOp, X87Mem, Xmm,
+    AddrBase, AluOp, Cc, DataRelocRecord, DataSection, EncodedData, Extend, FAluOp, FloatWidth,
+    FrameEvent, FrameOffset, FrameSize, IncomingOffset, LabelId, LoadMode, MFunc, MInst, MProgram,
+    Mem, NarrowWidth, OutgoingOffset, Reg, RegSet, ScalarWidth, Scale, ShiftOp, X87Mem, Xmm,
 };
 use super::regalloc::{
     MoveLoc, VCalflee, VClass, VEdge, VFunc, VInst, VInstKind, VOperand, VReg, VTerm,
@@ -1908,7 +1908,7 @@ impl<'a> FuncSel<'a> {
 type SwitchCase<E> = (i64, i64, E);
 
 enum SwitchPlan<'a, E> {
-    Linear(Vec<&'a SwitchCase<E>>),
+    Linear(&'a [&'a SwitchCase<E>]),
     Pivot { case: &'a SwitchCase<E>, left: Box<Self>, right: Box<Self> },
     Split { boundary: i64, left: Box<Self>, right: Box<Self> },
     Table { cases: &'a [&'a SwitchCase<E>], len: usize },
@@ -1928,9 +1928,9 @@ fn switch_key(value: i64, signed: bool) -> i128 {
     }
 }
 
-fn binary_switch<'a, E>(cases: &[&'a SwitchCase<E>]) -> SwitchPlan<'a, E> {
+fn binary_switch<'a, E>(cases: &'a [&SwitchCase<E>]) -> SwitchPlan<'a, E> {
     if cases.len() <= 1 {
-        return SwitchPlan::Linear(cases.to_vec());
+        return SwitchPlan::Linear(cases);
     }
     let middle = cases.len() / 2;
     SwitchPlan::Pivot {
@@ -1943,16 +1943,9 @@ fn binary_switch<'a, E>(cases: &[&'a SwitchCase<E>]) -> SwitchPlan<'a, E> {
 // Cases are sorted in the discriminant's order for switches larger than the
 // linear cutoff. A cluster covers at least five arms and 40% of its span.
 // Limit the span and break at wide holes so sparse outliers cost comparisons.
-fn plan_switch<'a, E>(
-    cases: &'a [&SwitchCase<E>],
-    signed: bool,
-    tables: bool,
-) -> SwitchPlan<'a, E> {
+fn plan_switch<'a, E>(cases: &'a [&SwitchCase<E>], signed: bool) -> SwitchPlan<'a, E> {
     if cases.len() <= LINEAR_SWITCH_CASES {
-        return SwitchPlan::Linear(cases.to_vec());
-    }
-    if !tables {
-        return binary_switch(cases);
+        return SwitchPlan::Linear(cases);
     }
     let key = |value| switch_key(value, signed);
     let mut clusters = Vec::new();
@@ -2029,15 +2022,19 @@ fn emit_switch<E>(
     code: &mut Vec<MInst>,
 ) -> Result<()> {
     let mut ordered: Vec<_> = cases.iter().collect();
-    let search = ordered.len() > LINEAR_SWITCH_CASES;
-    if search {
+    if ordered.len() > LINEAR_SWITCH_CASES {
         ordered.sort_by_key(|c| switch_key(c.0, signed));
     }
-    let plan = plan_switch(&ordered, signed, false);
-    let miss = if search { label() } else { edge(default) };
+    let plan = plan_switch(&ordered, signed);
+    let needs_miss_label = matches!(plan, SwitchPlan::Pivot { .. });
+    let miss = if needs_miss_label {
+        label()
+    } else {
+        edge(default)
+    };
     let cc = if signed { Cc::L } else { Cc::B };
     emit_switch_plan(&plan, cc, &load, &label, &edge, miss, code)?;
-    if search {
+    if needs_miss_label {
         code.push(MInst::Label(miss));
         code.push(MInst::Jmp(edge(default)));
     }
@@ -2084,7 +2081,7 @@ fn emit_switch_plan<E>(
     };
     match plan {
         SwitchPlan::Linear(cases) => {
-            for &&(lo, hi, ref target) in cases {
+            for &&(lo, hi, ref target) in *cases {
                 load(code)?;
                 code.push(MInst::MovImm { dst: Reg::Rcx, imm: lo });
                 if lo == hi {
@@ -2100,12 +2097,53 @@ fn emit_switch_plan<E>(
         }
         SwitchPlan::Split { boundary, left, right } => branch(*boundary, None, left, right, code),
         SwitchPlan::Table { cases, len } => {
-            unreachable!(
-                "jump-table emission disabled ({} cases, {len} entries)",
-                cases.len()
-            )
+            emit_switch_table(cases, *len, load, label(), edge, miss, code)
         }
     }
+}
+
+fn emit_switch_table<E>(
+    cases: &[&SwitchCase<E>],
+    len: usize,
+    load: &impl Fn(&mut Vec<MInst>) -> Result<()>,
+    label: LabelId,
+    edge: &impl Fn(&E) -> LabelId,
+    miss: LabelId,
+    code: &mut Vec<MInst>,
+) -> Result<()> {
+    let min = cases[0].0;
+    load(code)?;
+    if let Ok(imm) = i32::try_from(min) {
+        if imm != 0 {
+            code.push(MInst::AluImm { op: AluOp::Sub, dst: Reg::Rax, imm });
+        }
+    } else {
+        code.push(MInst::MovImm { dst: Reg::Rcx, imm: min });
+        code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
+    }
+    code.push(MInst::AluImm { op: AluOp::Cmp, dst: Reg::Rax, imm: len as i32 - 1 });
+    code.push(MInst::JmpCc { cc: Cc::A, target: miss });
+
+    let mut targets = vec![miss; len];
+    for &&(lo, hi, ref target) in cases {
+        let first = lo.wrapping_sub(min) as usize;
+        let last = hi.wrapping_sub(min) as usize;
+        targets[first..=last].fill(edge(target));
+    }
+    code.push(MInst::LeaJumpTable { dst: Reg::Rcx, label, targets });
+    code.push(MInst::Load {
+        dst: Reg::Rax,
+        addr: Mem::Indexed {
+            base: AddrBase::Reg(Reg::Rcx),
+            index: Reg::Rax,
+            scale: Scale::Four,
+            disp: 0,
+        },
+        mode: LoadMode::from_width(ScalarWidth::B4, Extend::Sign),
+    });
+    code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx });
+    code.push(MInst::JmpIndirect { target: Reg::Rax });
+    Ok(())
 }
 
 // ----- virtual-CFG selection (R3a, integer slice) ----------------------
@@ -3826,7 +3864,7 @@ mod tests {
         let mut sorted: Vec<_> = cases.iter().collect();
         sorted.sort_by_key(|c| switch_key(c.0, signed));
         let mut tables = Vec::new();
-        entries(&plan_switch(&sorted, signed, true), &mut tables);
+        entries(&plan_switch(&sorted, signed), &mut tables);
         tables
     }
 
@@ -5238,8 +5276,12 @@ mod tests {
     // Select, encode and link `prog` against a C `driver`, run the result
     // under the test memory cap, and return its output.
     fn run_ir(name: &str, prog: &Program, driver: &str) -> String {
+        run_ir_cfg(name, prog, driver, false)
+    }
+
+    fn run_ir_cfg(name: &str, prog: &Program, driver: &str, virtual_cfg: bool) -> String {
         crate::ir::verify(prog).expect("valid IR");
-        let machine = select_program(prog).expect("selects");
+        let machine = select_program_cfg(prog, &SysV64, true, virtual_cfg).expect("selects");
         let elf = crate::backend::emit_object(&crate::backend::encode(&machine)).unwrap();
         let dir = std::env::temp_dir().join(format!("chellsey-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -5282,7 +5324,7 @@ mod tests {
     // three values and swapping two (cycles, on a critical back edge taken
     // through a stub), a join fed a constant on one arm and a register on
     // the other (both arms critical), the same through f64, and switch edges
-    // with arguments under both the search and the linear lowering.
+    // with arguments under search, linear and jump-table lowering.
     #[test]
     fn edge_arguments_copy_in_parallel() {
         use crate::ir::analysis::build::{Builder, r};
@@ -5400,6 +5442,16 @@ mod tests {
             ],
             vec![Value::Const(-2)],
         );
+        let table = switch(
+            vec![
+                (1, 1, edge(to1, vec![Value::Const(10)])),
+                (2, 2, edge(to1, vec![Value::Const(20)])),
+                (3, 5, edge(to2, vec![Value::Const(30)])),
+                (8, 8, edge(to2, vec![Value::Const(80)])),
+                (9, 9, edge(to1, vec![r(0)])),
+            ],
+            vec![r(0)],
+        );
 
         let prog = module(vec![
             ("f", f.finish()),
@@ -5407,6 +5459,7 @@ mod tests {
             ("h", h.finish()),
             ("s", search),
             ("t", linear),
+            ("u", table),
         ]);
         let driver = r#"
             #include <stdio.h>
@@ -5415,19 +5468,24 @@ mod tests {
             double h(double);
             long s(long);
             long t(long);
+            long u(long);
             int main(void) {
                 for (long n = 0; n < 4; n++) printf("%lx ", f(1, 2, 3, 4, 5, n));
                 printf("| %ld %ld %g %g |", g(0), g(5), h(2.5), h(-3.0));
                 long xs[] = {1, 2, 4, 9, 7, -1};
                 for (int i = 0; i < 6; i++) printf(" %ld", s(xs[i]));
-                printf(" | %ld %ld %ld\n", t(1), t(2), t(3));
+                printf(" | %ld %ld %ld |", t(1), t(2), t(3));
+                for (int i = 0; i < 6; i++) printf(" %ld", u(xs[i]));
+                printf(" %ld\n", u(8));
                 return 0;
             }
         "#;
-        assert_eq!(
-            run_ir("edge-args", &prog, driver),
-            "12345 23154 31245 12354 | 100 107 2.5 -1.5 | 11 21 32 10 9 1 | 51 4 0\n"
-        );
+        for virtual_cfg in [false, true] {
+            assert_eq!(
+                run_ir_cfg("edge-args", &prog, driver, virtual_cfg),
+                "12345 23154 31245 12354 | 100 107 2.5 -1.5 | 11 21 32 10 9 1 | 51 4 0 | 11 21 32 10 9 1 82\n"
+            );
+        }
     }
 
     // The constant folder's `eval` (src/types.rs) against the backend:

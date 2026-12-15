@@ -115,6 +115,49 @@ fn parse_elf64<'a>(bytes: &'a [u8]) -> (Vec<ElfSection<'a>>, Vec<ElfSymbol<'a>>)
 }
 
 #[test]
+fn jump_table_relocations_reference_the_text_section() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!("chellsey-jt-{nonce}")));
+    fs::create_dir(&scratch.0).unwrap();
+    let obj = scratch.0.join("switch.o");
+    let status = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .args([
+            "-c",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/c_test_files/switch/table_clusters.c"
+            ),
+            "-o",
+        ])
+        .arg(&obj)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let bytes = fs::read(obj).unwrap();
+    let (sections, symbols) = parse_elf64(&bytes);
+    let section = |name| sections.iter().find(|s| s.name == name).unwrap();
+    let text = section(".text");
+    let rodata = section(".rodata");
+    // Seven slots in the negative cluster, five in the positive one,
+    // six in the loop. Interior holes consume slots too.
+    assert!(rodata.data.len() >= 18 * 4);
+    let rela = section(".rela.rodata");
+    assert_eq!(rela.sh_type, elf::SHT_RELA);
+    assert_eq!(rela.data.len(), 18 * 24);
+    let table_start = u64_le(rela.data, 0);
+    for (i, record) in rela.data.chunks_exact(24).enumerate() {
+        assert_eq!(u64_le(record, 0), table_start + 4 * i as u64);
+        assert_eq!(u32_le(record, 8), elf::R_X86_64_PC32);
+        let symbol = &symbols[u32_le(record, 12) as usize];
+        assert_eq!(symbol.st_info & 0xf, elf::STT_SECTION);
+        assert_eq!(symbol.st_shndx, text.index);
+    }
+}
+
+#[test]
 fn emitted_elf_exports_global_default_symbols_and_nonexec_gnu_stack() {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)

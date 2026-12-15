@@ -579,6 +579,8 @@ pub enum MInst {
     LoadGot { dst: Reg, sym: String },
     // `lea dst, [rip + sym]`: the address of a data object defined here
     LeaSymbol { dst: Reg, sym: String },
+    // RIP-relative table address; entries are signed offsets from the table base.
+    LeaJumpTable { dst: Reg, label: LabelId, targets: Vec<LabelId> },
     // `mov dst, qword ptr fs:[0]`: load the thread pointer
     LoadThreadPtr { dst: Reg },
     // `add dst, sym@tpoff`: Local-Exec TLS offset (TU-defined TLS object)
@@ -759,7 +761,14 @@ pub struct EncodedFunc {
     pub weak: bool,
     pub bytes: Vec<u8>,
     pub relocs: Vec<Reloc>,
+    pub jump_tables: Vec<EncodedJumpTable>,
     pub frame_events: Vec<(usize, FrameEvent)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodedJumpTable {
+    pub displacement: usize,
+    pub targets: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -779,6 +788,7 @@ struct Encoder {
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, LabelId)>,
     relocs: Vec<Reloc>,
+    jump_tables: Vec<(usize, Vec<LabelId>)>,
     frame_events: Vec<(usize, FrameEvent)>,
 }
 
@@ -792,6 +802,7 @@ impl Encoder {
             labels: Vec::new(),
             fixups: Vec::new(),
             relocs: Vec::new(),
+            jump_tables: Vec::new(),
             frame_events: Vec::new(),
         }
     }
@@ -1024,6 +1035,13 @@ impl InstSink for Encoder {
                     kind: RelocKind::PcRel32,
                     addend: -4,
                 });
+                self.le32(0);
+            }
+            MInst::LeaJumpTable { dst, ref targets, .. } => {
+                self.rex_w(dst.code(), 0);
+                self.b(0x8D);
+                self.modrm(0b00, dst.code(), RBP_CODE);
+                self.jump_tables.push((self.out.len(), targets.clone()));
                 self.le32(0);
             }
             MInst::LoadThreadPtr { dst } => {
@@ -1289,12 +1307,30 @@ impl InstSink for Encoder {
                 .expect("jump displacement exceeded rel32 range");
             self.out[pos..pos + 4].copy_from_slice(&disp.to_le_bytes());
         }
+        let jump_tables = self
+            .jump_tables
+            .into_iter()
+            .map(|(displacement, labels)| {
+                let targets = labels
+                    .into_iter()
+                    .map(|LabelId(id)| {
+                        self.labels
+                            .get(id as usize)
+                            .copied()
+                            .flatten()
+                            .expect("every jump-table target label was emitted")
+                    })
+                    .collect();
+                EncodedJumpTable { displacement, targets }
+            })
+            .collect();
         EncodedFunc {
             name: self.name,
             linkage: self.linkage,
             weak: self.weak,
             bytes: self.out,
             relocs: self.relocs,
+            jump_tables,
             frame_events: self.frame_events,
         }
     }
@@ -1317,11 +1353,12 @@ pub fn encode_program(program: &MProgram) -> EncodedProgram {
 
 struct AsmRenderer {
     out: String,
+    func_index: usize,
 }
 
 impl AsmRenderer {
-    fn new(name: &str) -> Self {
-        Self { out: format!("{name}:\n") }
+    fn new(name: &str, func_index: usize) -> Self {
+        Self { out: format!("{name}:\n"), func_index }
     }
 }
 
@@ -1330,8 +1367,9 @@ impl InstSink for AsmRenderer {
 
     fn emit(&mut self, inst: &MInst) {
         use std::fmt::Write;
+        let idx = self.func_index;
         if let MInst::Label(LabelId(n)) = inst {
-            let _ = writeln!(self.out, "bb{n}:");
+            let _ = writeln!(self.out, ".LBB{idx}_{n}:");
             return;
         }
         if matches!(inst, MInst::FrameEvent(_)) {
@@ -1410,6 +1448,15 @@ impl InstSink for AsmRenderer {
             MInst::LeaSymbol { dst, sym } => {
                 let _ = write!(self.out, "lea {}, [rip + {sym}]", dst.name64());
             }
+            MInst::LeaJumpTable { dst, label: LabelId(id), targets } => {
+                let table = format!(".LJTI{idx}_{id}");
+                let _ = writeln!(self.out, "lea {}, [rip + {table}]", dst.name64());
+                let _ = writeln!(self.out, ".pushsection .rodata\n.p2align 2\n{table}:");
+                for LabelId(n) in targets {
+                    let _ = writeln!(self.out, "    .long .LBB{idx}_{n} - {table}");
+                }
+                self.out.push_str(".popsection");
+            }
             MInst::LoadThreadPtr { dst } => {
                 let _ = write!(self.out, "mov {}, qword ptr fs:[0]", dst.name64());
             }
@@ -1476,7 +1523,7 @@ impl InstSink for AsmRenderer {
             },
             MInst::Label(_) => unreachable!("handled above"),
             MInst::Jmp(LabelId(n)) => {
-                let _ = write!(self.out, "jmp bb{n}");
+                let _ = write!(self.out, "jmp .LBB{idx}_{n}");
             }
             MInst::JmpIndirect { target } => {
                 let _ = write!(self.out, "jmp {}", target.name64());
@@ -1485,7 +1532,7 @@ impl InstSink for AsmRenderer {
                 let _ = write!(self.out, "jmp qword ptr {addr}");
             }
             MInst::JmpCc { cc, target: LabelId(n) } => {
-                let _ = write!(self.out, "j{} bb{n}", cc.encoding().1);
+                let _ = write!(self.out, "j{} .LBB{idx}_{n}", cc.encoding().1);
             }
             MInst::Test { a, b } => {
                 let _ = write!(self.out, "test {}, {}", a.name64(), b.name64());
@@ -1574,8 +1621,8 @@ fn float_operand(width: FloatWidth) -> (&'static str, &'static str) {
 
 pub fn render_asm(program: &MProgram) -> String {
     let mut out = String::new();
-    for func in &program.funcs {
-        out.push_str(&func.consume(AsmRenderer::new(&func.name)));
+    for (idx, func) in program.funcs.iter().enumerate() {
+        out.push_str(&func.consume(AsmRenderer::new(&func.name, idx)));
     }
     out
 }
@@ -1589,7 +1636,7 @@ mod tests {
         let mut encoder = Encoder::new("golden", Linkage::External, false);
         encoder.emit(&inst);
         assert_eq!(encoder.finish().bytes, bytes, "{asm}");
-        let mut renderer = AsmRenderer::new("golden");
+        let mut renderer = AsmRenderer::new("golden", 0);
         renderer.emit(&inst);
         assert_eq!(renderer.finish().lines().last().unwrap().trim(), asm);
     }
@@ -2079,7 +2126,7 @@ mod tests {
         assert!(asm.contains("call helper\n"));
         assert!(asm.contains("mov rdx, qword ptr [rip + helper@GOTPCREL]\n"));
         assert!(asm.contains("call r9\n"));
-        assert!(asm.contains("jne bb1\n"));
+        assert!(asm.contains("jne .LBB0_1\n"));
 
         let encoded = encode_program(&prog);
         assert_eq!(encoded.funcs.len(), 1);
