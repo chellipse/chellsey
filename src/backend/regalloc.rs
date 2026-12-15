@@ -6,7 +6,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use super::abi::SysV64;
-use super::machine::{Reg, RegSet};
+use super::machine::{Reg, RegSet, Xmm};
+use super::select::SpillSlot;
 use crate::diagnostic::Span;
 use crate::ir::analysis::Cfg;
 use crate::ir::{
@@ -580,7 +581,8 @@ impl VTerm {
             .chain(default)
     }
 
-    // The values the terminator reads.
+    // The values the terminator reads: its own operand, then every
+    // edge's arguments in edge order.
     pub fn uses(&self) -> impl Iterator<Item = &VOperand> {
         let own = match self {
             Self::Ret(v) => v.as_ref(),
@@ -588,6 +590,7 @@ impl VTerm {
             Self::CondBr { cond, .. } | Self::Switch { scrut: cond, .. } => Some(cond),
         };
         own.into_iter()
+            .chain(self.edge_refs().flat_map(|edge| &edge.args))
     }
 }
 
@@ -750,6 +753,407 @@ impl fmt::Display for VFunc {
         }
         write!(f, "}}")
     }
+}
+
+// ----- whole-interval linear scan over the virtual CFG (R5a) ------------
+//
+// No splitting, no rematerialization, no coalescing beyond a cheap hint
+// (a block parameter prefers the register of an argument passed to it).
+// GPR and XMM classes allocate separately; x87 values always spill to
+// wide homes. Reserved scratch (never allocated): rax, rcx, rdx and
+// xmm0, xmm1 -- the stack-only templates drive spilled operands through
+// them, and edge transfers break cycles through rax. An interval live
+// across a call may only take a callee-saved GPR (SysV: no XMM register
+// survives a call); Copy/VaArg clobbers are per-interval forbidden sets.
+
+#[derive(Debug, Clone, Copy)]
+pub struct VInterval {
+    pub reg: VReg,
+    pub first: usize,
+    pub last: usize,
+    // live strictly across a call instruction point
+    cross_call: bool,
+    // GPRs this interval must avoid (Copy/VaArg clobbers inside its span)
+    forbid: RegSet,
+}
+
+// Where a virtual register lives after assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocLoc {
+    Gpr(Reg),
+    Xmm(Xmm),
+    Spill(SpillSlot),
+}
+
+#[derive(Debug)]
+pub struct Assignment {
+    pub locs: HashMap<VReg, AllocLoc>,
+    pub scalar_spills: usize,
+    pub wide_spills: usize,
+    // callee-saved GPRs actually assigned (for the frame save set)
+    pub callee_saved: RegSet,
+}
+
+// Allocatable register pools and the allocation order knob. The default
+// pools exclude the reserved scratch registers above.
+#[derive(Debug, Clone)]
+pub struct ScanOpts {
+    pub gpr_pool: Vec<Reg>,
+    pub xmm_pool: Vec<Xmm>,
+    pub callee_pool: Vec<Reg>,
+    pub shuffle_seed: Option<u64>,
+}
+
+impl ScanOpts {
+    pub fn default_pools() -> Self {
+        Self {
+            gpr_pool: vec![Reg::Rsi, Reg::Rdi, Reg::R8, Reg::R9, Reg::R10, Reg::R11],
+            xmm_pool: vec![Xmm::X2, Xmm::X3, Xmm::X4, Xmm::X5, Xmm::X6, Xmm::X7],
+            callee_pool: vec![Reg::Rbx, Reg::R12, Reg::R13, Reg::R14, Reg::R15],
+            shuffle_seed: None,
+        }
+    }
+
+    // Stress pool: two caller-saved GPRs, one XMM, no callee-saved.
+    pub fn restricted() -> Self {
+        Self {
+            gpr_pool: vec![Reg::R8, Reg::R9],
+            xmm_pool: vec![Xmm::X2],
+            callee_pool: vec![],
+            shuffle_seed: None,
+        }
+    }
+
+    pub fn spill_all() -> Self {
+        Self {
+            gpr_pool: vec![],
+            xmm_pool: vec![],
+            callee_pool: vec![],
+            shuffle_seed: None,
+        }
+    }
+}
+
+struct VBlockLiveness {
+    defs: HashSet<VReg>,
+    live_in: HashSet<VReg>,
+    live_out: HashSet<VReg>,
+}
+
+impl Default for VBlockLiveness {
+    fn default() -> Self {
+        Self {
+            defs: HashSet::default(),
+            live_in: HashSet::default(),
+            live_out: HashSet::default(),
+        }
+    }
+}
+
+fn vregs<'a>(operands: impl Iterator<Item = &'a VOperand> + 'a) -> impl Iterator<Item = VReg> + 'a {
+    operands.filter_map(|op| op.reg())
+}
+
+// Reverse postorder over successor lists (entry-rooted, explicit stack
+// like `ir::analysis::Cfg::new`, which is typed over the block IR).
+fn vrpo(successors: &[Vec<usize>]) -> Vec<usize> {
+    let mut post = Vec::with_capacity(successors.len());
+    let mut seen = vec![false; successors.len()];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    if !successors.is_empty() {
+        seen[0] = true;
+        stack.push((0, 0));
+    }
+    while let Some(top) = stack.last_mut() {
+        let (b, next) = *top;
+        if let Some(&s) = successors[b].get(next) {
+            top.1 += 1;
+            if !seen[s] {
+                seen[s] = true;
+                stack.push((s, 0));
+            }
+        } else {
+            post.push(b);
+            stack.pop();
+        }
+    }
+    post.reverse();
+    post
+}
+
+// Closed whole-value intervals over the virtual CFG, numbered like
+// `live_intervals`: block parameters define at block entry, edge
+// arguments are terminator uses, a use and a def at one instruction
+// overlap. Unreachable definitions span the whole numbering.
+pub fn vintervals(vfunc: &VFunc) -> Vec<VInterval> {
+    let successors: Vec<Vec<_>> = vfunc
+        .blocks
+        .iter()
+        .map(|b| b.term.edges().map(|bb| bb.0 as usize).collect())
+        .collect();
+    let order = vrpo(&successors);
+    let n = vfunc.blocks.len();
+    let mut preds = vec![Vec::new(); n];
+    let mut states: Vec<VBlockLiveness> = (0..n).map(|_| VBlockLiveness::default()).collect();
+    let mut queued = vec![false; n];
+    for &b in &order {
+        let block = &vfunc.blocks[b];
+        let state = &mut states[b];
+        state.defs.extend(block.params.iter().map(|param| VReg {
+            idx: param.reg.0,
+            class: match param.ty {
+                Type::F32 | Type::F64 => VClass::Xmm,
+                Type::F80 => VClass::X87,
+                _ => VClass::Gpr,
+            },
+        }));
+        for inst in &block.insts {
+            state
+                .live_in
+                .extend(vregs(inst.uses()).filter(|r| !state.defs.contains(r)));
+            state.defs.extend(inst.dst());
+        }
+        state
+            .live_in
+            .extend(vregs(block.term.uses()).filter(|r| !state.defs.contains(r)));
+        for &succ in &successors[b] {
+            preds[succ].push(b);
+        }
+        queued[b] = true;
+    }
+    let mut worklist: VecDeque<_> = order.iter().rev().copied().collect();
+    while let Some(b) = worklist.pop_front() {
+        queued[b] = false;
+        let out: HashSet<_> = successors[b]
+            .iter()
+            .flat_map(|&succ| states[succ].live_in.iter().copied())
+            .collect();
+        let state = &mut states[b];
+        let old_len = state.live_in.len();
+        state.live_in.extend(out.difference(&state.defs).copied());
+        state.live_out = out;
+        if state.live_in.len() != old_len {
+            for &pred in &preds[b] {
+                if !queued[pred] {
+                    worklist.push_back(pred);
+                }
+            }
+        }
+    }
+    // numbering pass, recording clobber points for the span constraints
+    let mut spans: HashMap<VReg, (usize, usize)> = HashMap::new();
+    let touch = |reg: VReg, point: usize, spans: &mut HashMap<VReg, (usize, usize)>| {
+        let entry = spans.entry(reg).or_insert((point, point));
+        entry.0 = entry.0.min(point);
+        entry.1 = entry.1.max(point);
+    };
+    let mut clobbers_at: Vec<(usize, RegSet, bool)> = Vec::new();
+    let mut reachable = vec![false; n];
+    let mut point = 0usize;
+    for b in order {
+        reachable[b] = true;
+        let block = &vfunc.blocks[b];
+        for &reg in &states[b].live_in {
+            touch(reg, point, &mut spans);
+        }
+        for param in &block.params {
+            touch(param.reg.into(), point, &mut spans);
+        }
+        for inst in &block.insts {
+            point += 1;
+            for reg in vregs(inst.uses()).chain(inst.dst()) {
+                touch(reg, point, &mut spans);
+            }
+            match &inst.kind {
+                VInstKind::Call { .. } => clobbers_at.push((point, RegSet::EMPTY, true)),
+                VInstKind::Copy { .. } => {
+                    clobbers_at.push((point, RegSet::from_regs(&[Reg::Rsi, Reg::Rdi]), false))
+                }
+                VInstKind::VaArg { .. } | VInstKind::VaStart { .. } => {
+                    clobbers_at.push((point, inst.clobbers(), false))
+                }
+                _ => {}
+            }
+        }
+        point += 1;
+        for reg in vregs(block.term.uses()).chain(states[b].live_out.iter().copied()) {
+            touch(reg, point, &mut spans);
+        }
+        point += 1;
+    }
+    for (b, block) in vfunc.blocks.iter().enumerate() {
+        if !reachable[b] {
+            let param_regs = block.params.iter().map(|p| VReg {
+                idx: p.reg.0,
+                class: match p.ty {
+                    Type::F32 | Type::F64 => VClass::Xmm,
+                    Type::F80 => VClass::X87,
+                    _ => VClass::Gpr,
+                },
+            });
+            for reg in param_regs.chain(block.insts.iter().filter_map(|i| i.dst())) {
+                touch(reg, 0, &mut spans);
+                touch(reg, usize::MAX, &mut spans);
+            }
+        }
+    }
+    let mut intervals: Vec<VInterval> = spans
+        .into_iter()
+        .map(|(reg, (first, last))| {
+            let mut cross_call = false;
+            let mut forbid = RegSet::EMPTY;
+            for &(p, regs, is_call) in &clobbers_at {
+                if first < p && p < last {
+                    cross_call |= is_call;
+                    for r in regs.iter() {
+                        forbid = forbid.union(r);
+                    }
+                }
+            }
+            VInterval { reg, first, last, cross_call, forbid }
+        })
+        .collect();
+    intervals.sort_unstable_by_key(|iv| (iv.first, iv.reg.idx));
+    intervals
+}
+
+// Whole-interval linear scan. Default order is by interval start; with a
+// shuffle seed the allocation order is permuted (splitmix64), which the
+// overlap-check formulation tolerates. Spilled intervals are packed by
+// overlap afterwards, per size class.
+pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
+    let intervals = vintervals(vfunc);
+    // cheap coalescing hints: a parameter prefers its argument's register
+    let mut hints: HashMap<VReg, VReg> = HashMap::new();
+    for block in &vfunc.blocks {
+        for edge in block.term.edge_refs() {
+            let params = &vfunc.blocks[edge.block.0 as usize].params;
+            for (arg, param) in edge.args.iter().zip(params) {
+                if let VOperand::Reg(src) = arg {
+                    hints.entry(param.reg.into()).or_insert(*src);
+                }
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..intervals.len()).collect();
+    if let Some(seed) = opts.shuffle_seed {
+        let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut next = move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        for i in (1..order.len()).rev() {
+            let j = (next() % (i as u64 + 1)) as usize;
+            order.swap(i, j);
+        }
+    }
+    let overlaps = |a: &VInterval, b: &VInterval| a.first <= b.last && b.first <= a.last;
+    let mut locs: HashMap<VReg, AllocLoc> = HashMap::new();
+    let mut placed: Vec<(VReg, AllocLoc, usize, usize)> = Vec::new();
+    let mut spill_scalar: Vec<VReg> = Vec::new();
+    let mut spill_wide: Vec<VReg> = Vec::new();
+    let mut callee_saved = RegSet::EMPTY;
+    for &idx in &order {
+        let iv = &intervals[idx];
+        let reg = iv.reg;
+        if reg.class == VClass::X87 {
+            spill_wide.push(reg);
+            continue;
+        }
+        // candidate registers in preference order
+        let mut candidates: Vec<AllocLoc> = Vec::new();
+        if let Some(&src) = hints.get(&reg) {
+            if let Some(loc) = locs.get(&src) {
+                candidates.push(*loc);
+            }
+        }
+        match reg.class {
+            VClass::Gpr => {
+                let pools: &[&[Reg]] = if iv.cross_call {
+                    &[&opts.callee_pool]
+                } else {
+                    &[&opts.gpr_pool, &opts.callee_pool]
+                };
+                for pool in pools {
+                    for &r in pool.iter() {
+                        if !iv.forbid.contains(r) {
+                            candidates.push(AllocLoc::Gpr(r));
+                        }
+                    }
+                }
+            }
+            VClass::Xmm => {
+                if !iv.cross_call {
+                    for &x in &opts.xmm_pool {
+                        candidates.push(AllocLoc::Xmm(x));
+                    }
+                }
+            }
+            VClass::X87 => unreachable!(),
+        }
+        let hint_src = hints.get(&reg);
+        let chosen = candidates.into_iter().find(|cand| {
+            placed.iter().all(|&(other, loc, ofirst, olast)| {
+                loc != *cand
+                    || !(iv.first <= olast && ofirst <= iv.last)
+                    || (hint_src == Some(&other) && olast == iv.first)
+            })
+        });
+        match chosen {
+            Some(loc @ AllocLoc::Gpr(r)) => {
+                if opts.callee_pool.contains(&r) {
+                    callee_saved = callee_saved.union(r);
+                }
+                placed.push((reg, loc, iv.first, iv.last));
+                locs.insert(reg, loc);
+            }
+            Some(loc @ AllocLoc::Xmm(_)) => {
+                placed.push((reg, loc, iv.first, iv.last));
+                locs.insert(reg, loc);
+            }
+            _ => spill_scalar.push(reg),
+        }
+    }
+    // pack spilled intervals by overlap, per size class (expire by last)
+    let pack = |mut regs: Vec<VReg>| -> (HashMap<VReg, usize>, usize) {
+        regs.sort_by_key(|r| {
+            let iv = intervals.iter().find(|iv| iv.reg == *r).unwrap();
+            (iv.first, iv.reg.idx)
+        });
+        let mut active: Vec<(usize, usize)> = Vec::new(); // (last, slot)
+        let mut out = HashMap::new();
+        let mut count = 0usize;
+        for reg in regs {
+            let iv = intervals.iter().find(|iv| iv.reg == reg).unwrap();
+            let expired: Vec<usize> = active
+                .iter()
+                .filter(|&&(last, _)| last < iv.first)
+                .map(|&(_, slot)| slot)
+                .collect();
+            active.retain(|&(last, _)| last >= iv.first);
+            let slot = expired.first().copied().unwrap_or_else(|| {
+                let s = count;
+                count += 1;
+                s
+            });
+            active.push((iv.last, slot));
+            out.insert(reg, slot);
+        }
+        (out, count)
+    };
+    let _ = overlaps;
+    let (scalar_slots, scalar_spills) = pack(spill_scalar);
+    let (wide_slots, wide_spills) = pack(spill_wide);
+    for (reg, slot) in scalar_slots {
+        locs.insert(reg, AllocLoc::Spill(SpillSlot::Scalar(slot)));
+    }
+    for (reg, slot) in wide_slots {
+        locs.insert(reg, AllocLoc::Spill(SpillSlot::Wide(slot)));
+    }
+    Assignment { locs, scalar_spills, wide_spills, callee_saved }
 }
 
 #[cfg(test)]
@@ -1062,6 +1466,124 @@ mod tests {
         assert_eq!(get(&vals, loc(-8)), 16);
         assert_eq!(get(&vals, loc(-16)), 24);
         assert_eq!(get(&vals, loc(-24)), 8);
+    }
+
+    fn vx(n: u32) -> VReg {
+        VReg { idx: n, class: VClass::Xmm }
+    }
+
+    fn vfn(blocks: Vec<VBlock>) -> VFunc {
+        VFunc {
+            id: FuncId::from_index(0),
+            locals: vec![],
+            blocks,
+            span: Span { start: 0, end: 0, src: 0 },
+        }
+    }
+
+    fn ibin(dst: VReg, lhs: VOperand) -> VInst {
+        vinst(VInstKind::IBin {
+            dst,
+            op: IBinOp::Add,
+            lhs,
+            rhs: VOperand::Const(1),
+            ty: Type::I64,
+            flags: UbFlags::default(),
+        })
+    }
+
+    #[test]
+    fn scan_gives_overlapping_values_different_registers() {
+        let f = vfn(vec![VBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![
+                ibin(vr(1), VOperand::Reg(vr(0))),
+                ibin(vr(2), VOperand::Reg(vr(1))),
+            ],
+            term: VTerm::Ret(Some(VOperand::Reg(vr(2)))),
+        }]);
+        let a = linear_scan(&f, &ScanOpts::default_pools());
+        let (l1, l2) = (a.locs[&vr(1)], a.locs[&vr(2)]);
+        assert!(matches!(l1, AllocLoc::Gpr(_)), "{l1:?}");
+        assert!(matches!(l2, AllocLoc::Gpr(_)), "{l2:?}");
+        assert_ne!(l1, l2, "def and use at one point overlap");
+    }
+
+    #[test]
+    fn scan_keeps_call_crossing_values_in_callee_saved_or_spills() {
+        let sig = crate::ir::Signature {
+            params: vec![crate::ir::AbiParam::i64()],
+            ret: Some(crate::ir::AbiParam::i64()),
+            variadic: false,
+        };
+        let call = vinst(VInstKind::Call {
+            dst: Some(vr(2)),
+            callee: VCalflee::Direct(FuncId::from_index(0), sig),
+            args: vec![VOperand::Reg(vr(1))],
+            varargs: vec![],
+        });
+        let f = vfn(vec![VBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![
+                ibin(vr(1), VOperand::Reg(vr(0))),
+                call,
+                ibin(vr(3), VOperand::Reg(vr(1))),
+            ],
+            term: VTerm::Ret(Some(VOperand::Reg(vr(3)))),
+        }]);
+        let a = linear_scan(&f, &ScanOpts::default_pools());
+        match a.locs[&vr(1)] {
+            AllocLoc::Gpr(r) => assert!(
+                ScanOpts::default_pools().callee_pool.contains(&r),
+                "call-crossing value in caller-saved {r:?}"
+            ),
+            AllocLoc::Spill(_) => {}
+            other => panic!("unexpected loc {other:?}"),
+        }
+        assert!(a.callee_saved.contains(Reg::Rbx) || a.callee_saved.contains(Reg::R12));
+    }
+
+    #[test]
+    fn scan_spills_xmm_across_calls_and_shuffle_is_deterministic() {
+        let sig = crate::ir::Signature { params: vec![], ret: None, variadic: false };
+        let fadd = |dst: VReg, lhs: VOperand| {
+            vinst(VInstKind::FBin {
+                dst,
+                op: crate::ir::FBinOp::Add,
+                lhs,
+                rhs: VOperand::FConst(1.0),
+                ty: Type::F64,
+                mode: crate::ir::FpMode::Strict,
+            })
+        };
+        let call = vinst(VInstKind::Call {
+            dst: None,
+            callee: VCalflee::Direct(FuncId::from_index(0), sig),
+            args: vec![],
+            varargs: vec![],
+        });
+        let f = vfn(vec![VBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![
+                fadd(vx(1), VOperand::Reg(vx(0))),
+                call,
+                fadd(vx(2), VOperand::Reg(vx(1))),
+            ],
+            term: VTerm::Ret(None),
+        }]);
+        let a = linear_scan(&f, &ScanOpts::default_pools());
+        assert!(
+            matches!(a.locs[&vx(1)], AllocLoc::Spill(_)),
+            "xmm across a call spills"
+        );
+        let opts = ScanOpts { shuffle_seed: Some(42), ..ScanOpts::default_pools() };
+        let a1 = linear_scan(&f, &opts);
+        let a2 = linear_scan(&f, &opts);
+        assert_eq!(a1.locs.get(&vx(1)), a2.locs.get(&vx(1)));
+        assert_eq!(a1.scalar_spills, a2.scalar_spills);
     }
 
     #[test]

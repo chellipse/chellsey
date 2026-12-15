@@ -155,6 +155,10 @@ impl RegSet {
         self.0 & (1 << reg.code()) != 0
     }
 
+    pub const fn union(self, reg: Reg) -> Self {
+        Self(self.0 | (1 << reg.code()))
+    }
+
     pub fn iter(self) -> impl Iterator<Item = Reg> {
         Reg::ALL.into_iter().filter(move |&reg| self.contains(reg))
     }

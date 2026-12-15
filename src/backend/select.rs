@@ -54,7 +54,7 @@ impl LocalLoc {
 }
 
 /// A spill home named by its index within a size/alignment class.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpillSlot {
     Scalar(usize),
     Wide(usize),
