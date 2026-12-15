@@ -802,6 +802,8 @@ pub struct ScanOpts {
     pub xmm_pool: Vec<Xmm>,
     pub callee_pool: Vec<Reg>,
     pub shuffle_seed: Option<u64>,
+    // address folds planned before scanning (empty when not folding)
+    pub folds: FoldPlan,
 }
 
 impl ScanOpts {
@@ -813,6 +815,7 @@ impl ScanOpts {
             xmm_pool: vec![Xmm::X2, Xmm::X3, Xmm::X4, Xmm::X5, Xmm::X6, Xmm::X7],
             callee_pool: vec![Reg::Rbx, Reg::R12, Reg::R13, Reg::R14, Reg::R15],
             shuffle_seed: None,
+            folds: FoldPlan::empty(),
         }
     }
 
@@ -823,6 +826,7 @@ impl ScanOpts {
             xmm_pool: vec![Xmm::X2, Xmm::X3],
             callee_pool: vec![],
             shuffle_seed: None,
+            folds: FoldPlan::empty(),
         }
     }
 
@@ -833,6 +837,7 @@ impl ScanOpts {
             xmm_pool: vec![Xmm::X2],
             callee_pool: vec![],
             shuffle_seed: None,
+            folds: FoldPlan::empty(),
         }
     }
 
@@ -842,6 +847,7 @@ impl ScanOpts {
             xmm_pool: vec![],
             callee_pool: vec![],
             shuffle_seed: None,
+            folds: FoldPlan::empty(),
         }
     }
 }
@@ -908,7 +914,52 @@ fn vrpo(successors: &[Vec<usize>]) -> Vec<usize> {
 // `live_intervals`: block parameters define at block entry, edge
 // arguments are terminator uses, a use and a def at one instruction
 // overlap. Unreachable definitions span the whole numbering.
-pub fn vintervals(vfunc: &VFunc) -> Vec<VInterval> {
+// An address computation folded into a memory operand (I7c), planned by
+// the selector before scanning so folded base/index operands get live
+// ranges extending to the load/store/lea that consumes them.
+#[derive(Debug, Clone)]
+pub enum FoldedAddr {
+    Slot {
+        slot: SlotId,
+        disp: i32,
+    },
+    BaseDisp {
+        base: VOperand,
+        disp: i32,
+    },
+    Indexed {
+        base: VOperand,
+        index: VOperand,
+        scale: crate::backend::machine::Scale,
+    },
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct FoldPlan {
+    pub loads: HashMap<(usize, usize), FoldedAddr>,
+    pub leas: HashMap<(usize, usize), FoldedAddr>,
+    pub skip: std::collections::HashSet<(usize, usize)>,
+}
+
+impl FoldPlan {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    // base/index operand registers a fold reads at its consumer point
+    fn operands_at(&self, key: (usize, usize)) -> impl Iterator<Item = &VOperand> {
+        let fold = self.loads.get(&key).or_else(|| self.leas.get(&key));
+        let ops: [&VOperand; 2] = match fold {
+            Some(FoldedAddr::BaseDisp { base, .. }) => [base, base],
+            Some(FoldedAddr::Indexed { base, index, .. }) => [base, index],
+            _ => [&VOperand::Const(0), &VOperand::Const(0)],
+        };
+        let has = fold.is_some();
+        ops.into_iter().filter(move |_| has)
+    }
+}
+
+pub fn vintervals(vfunc: &VFunc, folds: &FoldPlan) -> Vec<VInterval> {
     let successors: Vec<Vec<_>> = vfunc
         .blocks
         .iter()
@@ -982,10 +1033,17 @@ pub fn vintervals(vfunc: &VFunc) -> Vec<VInterval> {
         for param in &block.params {
             touch(param_vreg(param), point, &mut spans);
         }
-        for inst in &block.insts {
+        for (ii, inst) in block.insts.iter().enumerate() {
             point += 1;
             for reg in vregs(inst.uses()).chain(inst.dst()) {
                 touch(reg, point, &mut spans);
+            }
+            // folded base/index operands are read at the consumer point,
+            // which is later than their last unfolder use may be
+            for op in folds.operands_at((b, ii)) {
+                if let Some(reg) = op.reg() {
+                    touch(reg, point, &mut spans);
+                }
             }
             match &inst.kind {
                 VInstKind::Call { .. } => clobbers_at.push((point, RegSet::EMPTY, true)),
@@ -1045,7 +1103,7 @@ pub fn vintervals(vfunc: &VFunc) -> Vec<VInterval> {
 // overlap-check formulation tolerates. Spilled intervals are packed by
 // overlap afterwards, per size class.
 pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
-    let intervals = vintervals(vfunc);
+    let intervals = vintervals(vfunc, &opts.folds);
     // cheap coalescing hints: a parameter prefers its argument's register;
     // a two-address result prefers its left operand's register
     let mut hints: HashMap<VReg, VReg> = HashMap::new();
@@ -1225,7 +1283,11 @@ fn sym_clear(state: &mut SymState, loc: AllocLoc) {
     state.retain(|&(l, _)| l != loc);
 }
 
-pub fn check_assignment(vfunc: &VFunc, assignment: &Assignment) -> Result<(), String> {
+pub fn check_assignment(
+    vfunc: &VFunc,
+    assignment: &Assignment,
+    folds: &FoldPlan,
+) -> Result<(), String> {
     let loc_of = |reg: VReg| -> Result<AllocLoc, String> {
         assignment
             .locs
@@ -1330,7 +1392,43 @@ pub fn check_assignment(vfunc: &VFunc, assignment: &Assignment) -> Result<(), St
             live_after.reverse();
         }
         for (ii, inst) in block.insts.iter().enumerate() {
+            if folds.skip.contains(&(b, ii)) && !folds.leas.contains_key(&(b, ii)) {
+                continue; // consumed by an address fold, never emitted
+            }
+            // folded loads read their base/index operands here instead of
+            // the folded-away address register
+            let folded_addr: Option<&VOperand> = if folds.loads.contains_key(&(b, ii)) {
+                match &inst.kind {
+                    VInstKind::LoadPtr { addr, .. } | VInstKind::StorePtr { addr, .. } => {
+                        Some(addr)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            for operand in folds.operands_at((b, ii)) {
+                if let Some(reg) = operand.reg() {
+                    let loc = loc_of(reg)?;
+                    match sym_get(&state, loc) {
+                        Some(v) if v == reg => {}
+                        other => {
+                            return Err(format!(
+                                "{}: folded operand {reg} reads {:?} from {loc:?} in block {} inst {ii}",
+                                inst.kind, other, b
+                            ));
+                        }
+                    }
+                }
+            }
+            let is_lea = folds.leas.contains_key(&(b, ii));
             for operand in inst.uses() {
+                if is_lea {
+                    continue; // lea reads only its folded base/index operands
+                }
+                if folded_addr.is_some_and(|a| std::ptr::eq(operand, a)) {
+                    continue;
+                }
                 if let Some(reg) = operand.reg() {
                     let loc = loc_of(reg)?;
                     match sym_get(&state, loc) {
@@ -1999,9 +2097,9 @@ mod tests {
         }]);
         let good = linear_scan(&f, &ScanOpts::default_pools());
         assert!(
-            check_assignment(&f, &good).is_ok(),
+            check_assignment(&f, &good, &FoldPlan::empty()).is_ok(),
             "{:?}",
-            check_assignment(&f, &good)
+            check_assignment(&f, &good, &FoldPlan::empty())
         );
         // corrupt: alias %2 onto %1's location -- %2's definition then
         // destroys %1 before its last use in the next instruction
@@ -2009,7 +2107,7 @@ mod tests {
         let l1 = bad.locs[&vr(1)];
         bad.locs.insert(vr(2), l1);
         assert!(
-            check_assignment(&f, &bad).is_err(),
+            check_assignment(&f, &bad, &FoldPlan::empty()).is_err(),
             "aliased locations must be caught"
         );
     }

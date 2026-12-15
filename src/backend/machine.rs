@@ -437,6 +437,8 @@ pub enum Mem {
     Outgoing(OutgoingOffset),
     Indirect(Reg),
     Indexed { base: AddrBase, index: Reg, scale: Scale, disp: i32 },
+    // register base with displacement and no index: `[reg + disp]`
+    BaseDisp { base: Reg, disp: i32 },
 }
 
 impl Mem {
@@ -446,6 +448,7 @@ impl Mem {
             Self::Outgoing(_) => RSP_CODE,
             Self::Indirect(reg) => reg.code(),
             Self::Indexed { base, .. } => base.code(),
+            Self::BaseDisp { base, .. } => base.code(),
         }
     }
 }
@@ -457,6 +460,7 @@ impl fmt::Display for Mem {
             Self::Incoming(off) => write!(f, "[rbp+{}]", off.disp()),
             Self::Outgoing(off) => write!(f, "[rsp+{}]", off.disp()),
             Self::Indirect(reg) => write!(f, "[{}]", reg.name64()),
+            Self::BaseDisp { base, disp } => write!(f, "[{}{:+}]", base.name64(), disp),
             Self::Indexed { base, index, scale, disp } => {
                 write!(
                     f,
@@ -888,6 +892,7 @@ impl Encoder {
             Mem::Incoming(off) => self.mem_base(reg, RBP_CODE, off.disp()),
             Mem::Outgoing(off) => self.mem_base(reg, RSP_CODE, off.disp()),
             Mem::Indirect(base) => self.mem_base(reg, base.code(), 0),
+            Mem::BaseDisp { base, disp } => self.mem_base(reg, base.code(), disp),
             Mem::Indexed { base, index, scale, disp } => {
                 self.mem_indexed(reg, base.code(), index, scale, disp)
             }

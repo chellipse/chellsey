@@ -19,8 +19,9 @@ use super::machine::{
     FrameEvent, FrameOffset, FrameSize, IncomingOffset, LabelId, LoadMode, MFunc, MInst, MProgram,
     Mem, NarrowWidth, OutgoingOffset, Reg, RegSet, ScalarWidth, Scale, ShiftOp, X87Mem, Xmm,
 };
+use super::regalloc::FoldedAddr;
 use super::regalloc::{
-    MoveLoc, VCalflee, VClass, VEdge, VFunc, VInst, VInstKind, VOperand, VReg, VTerm,
+    FoldPlan, MoveLoc, VCalflee, VClass, VEdge, VFunc, VInst, VInstKind, VOperand, VReg, VTerm,
     live_intervals, pack_slots, resolve_parallel_moves,
 };
 use crate::diagnostic::{Error, Span};
@@ -578,13 +579,16 @@ fn select_function<C: CallConv<Reg = Reg>>(
     if !matches!(mode, CodegenMode::Legacy) && vcfg_eligible(func, decl) {
         if let Some(vfunc) = select_vcfg(func) {
             let returns_twice = func.calls_returns_twice(decls);
+            let folds = plan_folds(&vfunc, None);
             let alloc = match mode {
                 CodegenMode::Regalloc(opts) if !returns_twice => {
-                    Some(super::regalloc::linear_scan(&vfunc, opts))
+                    let mut opts = opts.clone();
+                    opts.folds = folds.clone();
+                    Some(super::regalloc::linear_scan(&vfunc, &opts))
                 }
                 _ => None,
             };
-            return select_function_vcfg(func, &vfunc, decl, decls, globals, abi, alloc);
+            return select_function_vcfg(func, &vfunc, decl, decls, globals, abi, alloc, folds);
         }
     }
     if strict && !matches!(mode, CodegenMode::Legacy) {
@@ -2479,6 +2483,218 @@ fn inv_cc(cc: Cc) -> Cc {
 // (rdx for division), storing its result home. This produces the same
 // code shape as the legacy selector while travelling through the new
 // representation; homes and the frame layout are the legacy ones.
+// Plan I7c address folds over one virtual function: same-block
+// single-use address computations (slot+const, base+const,
+// base+index*scale) become memory operands of their sole consumer;
+// adds consumed as values become LEAs. Returns (load folds, lea folds,
+// insts made dead by folding).
+fn plan_folds(
+    vfunc: &VFunc,
+    homes: Option<&HashMap<RegId, SpillSlot>>,
+) -> super::regalloc::FoldPlan {
+    use std::collections::HashSet;
+    let mut defs: HashMap<(usize, VReg), usize> = HashMap::new();
+    let mut uses: HashMap<VReg, usize> = HashMap::new();
+    for (bi, block) in vfunc.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            if let Some(dst) = inst.dst() {
+                defs.insert((bi, dst), ii);
+            }
+            for op in inst.uses() {
+                if let Some(r) = op.reg() {
+                    *uses.entry(r).or_insert(0) += 1;
+                }
+            }
+        }
+        for op in block.term.uses() {
+            if let Some(r) = op.reg() {
+                *uses.entry(r).or_insert(0) += 1;
+            }
+        }
+    }
+    let single_use = |reg: VReg| uses.get(&reg).copied().unwrap_or(0) == 1;
+    // Stack-only slot sharing ends a value's home at its last unfolder
+    // use; a fold reads operands later, so reject folds where an
+    // intervening definition reuses the operand's home slot. (Allocated
+    // mode needs no check: intervals were extended to the fold point.)
+    let fold_clobbered = |bi: usize, reg: VReg, from: usize, to: usize| -> bool {
+        let Some(homes) = homes else { return false };
+        let Some(home) = homes.get(&RegId::from(reg)) else {
+            return false;
+        };
+        vfunc.blocks[bi].insts[from + 1..to]
+            .iter()
+            .filter_map(|inst| inst.dst())
+            .any(|dst| homes.get(&RegId::from(dst)) == Some(home))
+    };
+    // The last use of `reg` strictly before inst `before` in its block
+    // (the folded-away use), or its definition index if none.
+    let orig_last_use = |bi: usize, reg: VReg, before: usize| -> usize {
+        let mut last = defs.get(&(bi, reg)).copied().unwrap_or(0);
+        for (ii, inst) in vfunc.blocks[bi].insts.iter().enumerate().take(before) {
+            if inst.uses().any(|op| op.reg() == Some(reg)) {
+                last = ii;
+            }
+        }
+        last
+    };
+    let local_at = |slot: SlotId, add: i32| -> Option<FoldedAddr> {
+        Some(FoldedAddr::Slot { slot, disp: add })
+    };
+    // Try to read `inst` (at bi,ii) as an address computation; on success
+    // also returns insts it consumes (itself last).
+    fn try_addr(
+        vfunc: &VFunc,
+        defs: &HashMap<(usize, VReg), usize>,
+        uses: &HashMap<VReg, usize>,
+        local_at: &dyn Fn(SlotId, i32) -> Option<FoldedAddr>,
+        bi: usize,
+        reg: VReg,
+    ) -> Option<(FoldedAddr, Vec<(usize, usize)>)> {
+        if uses.get(&reg).copied().unwrap_or(0) != 1 {
+            return None;
+        }
+        let ii = *defs.get(&(bi, reg))?;
+        let inst = &vfunc.blocks[bi].insts[ii];
+        match &inst.kind {
+            VInstKind::SlotAddr { slot, .. } => Some((local_at(*slot, 0)?, vec![(bi, ii)])),
+            VInstKind::IBin { op: IBinOp::Add, lhs, rhs, .. } => {
+                for (x, y) in [(lhs, rhs), (rhs, lhs)] {
+                    // base + const
+                    if let VOperand::Const(c) = y
+                        && let Ok(disp) = i32::try_from(*c)
+                    {
+                        if let VOperand::Reg(base) = x {
+                            if let Some(&bii) = defs.get(&(bi, *base))
+                                && matches!(
+                                    &vfunc.blocks[bi].insts[bii].kind,
+                                    VInstKind::SlotAddr { .. }
+                                )
+                                && uses.get(base).copied().unwrap_or(0) == 1
+                            {
+                                let VInstKind::SlotAddr { slot, .. } =
+                                    &vfunc.blocks[bi].insts[bii].kind
+                                else {
+                                    unreachable!()
+                                };
+                                return Some((local_at(*slot, disp)?, vec![(bi, ii), (bi, bii)]));
+                            }
+                            return Some((FoldedAddr::BaseDisp { base: *x, disp }, vec![(bi, ii)]));
+                        }
+                    }
+                    // base +index*scale (mul folded or a plain register addend
+                    // is left to the generic path)
+                    if let VOperand::Reg(m) = y
+                        && uses.get(m).copied().unwrap_or(0) == 1
+                        && let Some(&mii) = defs.get(&(bi, *m))
+                        && let VInstKind::IBin { op: IBinOp::Mul, lhs: ml, rhs: mr, .. } =
+                            &vfunc.blocks[bi].insts[mii].kind
+                    {
+                        let (idx, scale) = match (ml, mr) {
+                            (VOperand::Reg(ir), VOperand::Const(s)) => (*ir, *s),
+                            (VOperand::Const(s), VOperand::Reg(ir)) => (*ir, *s),
+                            _ => continue,
+                        };
+                        let scale = match scale {
+                            1 => Scale::One,
+                            2 => Scale::Two,
+                            4 => Scale::Four,
+                            8 => Scale::Eight,
+                            _ => continue,
+                        };
+                        return Some((
+                            FoldedAddr::Indexed { base: *x, index: VOperand::Reg(idx), scale },
+                            vec![(bi, ii), (bi, mii)],
+                        ));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    // A load fold is stack-only-safe iff no operand's home slot is
+    // redefined between its last unfolder use and the load itself.
+    let load_fold_ok =
+        |bi: usize, ii: usize, fold: &FoldedAddr, consumed: &[(usize, usize)]| -> bool {
+            let mut operands: Vec<VReg> = Vec::new();
+            match fold {
+                FoldedAddr::Slot { .. } => {
+                    for &(_, ci) in consumed {
+                        if let VInstKind::SlotAddr { dst, .. } = &vfunc.blocks[bi].insts[ci].kind
+                            && operands.is_empty()
+                        {
+                            operands.push(*dst);
+                        }
+                    }
+                }
+                FoldedAddr::BaseDisp { base, .. } => {
+                    if let VOperand::Reg(r) = base {
+                        operands.push(*r);
+                    }
+                }
+                FoldedAddr::Indexed { base, index, .. } => {
+                    for op in [base, index] {
+                        if let VOperand::Reg(r) = op {
+                            operands.push(*r);
+                        }
+                    }
+                }
+            }
+            operands
+                .iter()
+                .all(|&r| !fold_clobbered(bi, r, orig_last_use(bi, r, ii), ii))
+        };
+    let mut loads: HashMap<(usize, usize), FoldedAddr> = HashMap::new();
+    let mut leas: HashMap<(usize, usize), FoldedAddr> = HashMap::new();
+    let mut skip: HashSet<(usize, usize)> = HashSet::new();
+    for (bi, block) in vfunc.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            let addr_op = match &inst.kind {
+                VInstKind::LoadPtr { addr, .. } | VInstKind::StorePtr { addr, .. } => Some(addr),
+                _ => None,
+            };
+            if let Some(VOperand::Reg(r)) = addr_op
+                && let Some((fold, consumed)) = try_addr(vfunc, &defs, &uses, &local_at, bi, *r)
+                && load_fold_ok(bi, ii, &fold, &consumed)
+            {
+                loads.insert((bi, ii), fold);
+                skip.extend(consumed);
+            }
+        }
+        // LEA folds for adds consumed as plain values
+        for (ii, inst) in block.insts.iter().enumerate() {
+            if skip.contains(&(bi, ii)) {
+                continue;
+            }
+            let VInstKind::IBin { dst, .. } = &inst.kind else {
+                continue;
+            };
+            if !single_use(*dst) {
+                continue;
+            }
+            if let Some((fold, consumed)) = try_addr(vfunc, &defs, &uses, &local_at, bi, *dst) {
+                // the index operand is read at the lea, later than its
+                // unfolder last use (the mul): reject if its home was
+                // reused in between (stack-only slot sharing)
+                let idx_ok = match &fold {
+                    FoldedAddr::Indexed { index: VOperand::Reg(ir), .. } => {
+                        !fold_clobbered(bi, *ir, orig_last_use(bi, *ir, ii), ii)
+                    }
+                    _ => true,
+                };
+                if idx_ok {
+                    // the add itself is replaced by the lea; its consumed
+                    // helpers (mul/slotaddr) die too
+                    leas.insert((bi, ii), fold);
+                    skip.extend(consumed);
+                }
+            }
+        }
+    }
+    FoldPlan { loads, leas, skip }
+}
+
 struct VFuncSel<'a> {
     func: &'a ir::Function,
     vfunc: &'a VFunc,
@@ -2497,6 +2713,10 @@ struct VFuncSel<'a> {
     // linear-scan assignment when allocated emission is on; `None` is the
     // stack-only assignment (every value in its planned spill home)
     alloc: Option<super::regalloc::Assignment>,
+    // I7c: folded address computations keyed by (block, inst) index
+    folded_loads: HashMap<(usize, usize), FoldedAddr>,
+    lea_folds: HashMap<(usize, usize), FoldedAddr>,
+    skip_insts: std::collections::HashSet<(usize, usize)>,
 }
 
 fn select_function_vcfg<C: CallConv<Reg = Reg>>(
@@ -2507,13 +2727,14 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
     globals: &IdTable<GlobalId, GlobalDecl>,
     abi: &C,
     alloc: Option<super::regalloc::Assignment>,
+    folds: FoldPlan,
 ) -> Result<MFunc> {
     let plan = abi
         .classify(&decl.sig)
         .map_err(|e| diag(&func.span, &e.to_string()))?;
     if cfg!(debug_assertions) {
         if let Some(a) = &alloc {
-            super::regalloc::check_assignment(vfunc, a).map_err(|e| {
+            super::regalloc::check_assignment(vfunc, a, &folds).map_err(|e| {
                 diag(
                     &func.span,
                     &format!("internal: allocation check failed: {e}"),
@@ -2586,6 +2807,16 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         spills,
         callee_saved,
     )?;
+    // Stack-only slot sharing can reuse a folded operand's home between
+    // its last unfolder use and the fold point: replan with the homes at
+    // hand and drop folds that would read a reused slot. (Allocated mode
+    // planned its folds before scanning, with intervals extended.)
+    let folds = if alloc.is_none() {
+        plan_folds(vfunc, Some(&homes))
+    } else {
+        folds
+    };
+    let FoldPlan { loads: folded_loads, leas: lea_folds, skip: skip_insts } = folds;
     let sel = VFuncSel {
         func,
         vfunc,
@@ -2599,6 +2830,9 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         edge_scratch,
         edge_stubs: RefCell::new(Vec::new()),
         alloc,
+        folded_loads,
+        lea_folds,
+        skip_insts,
     };
     Ok(MFunc {
         name: decl.name.clone(),
@@ -2720,7 +2954,10 @@ impl VFuncSel<'_> {
                 if fused_here.is_some() && ii + 1 == block.insts.len() {
                     continue; // fused into the terminator's branch
                 }
-                self.inst(inst, &mut code)?;
+                if self.skip_insts.contains(&(bi, ii)) && !self.lea_folds.contains_key(&(bi, ii)) {
+                    continue; // consumed by an address fold
+                }
+                self.inst(inst, bi, ii, &mut code)?;
             }
             self.term(&block.term, next, fused_here, &mut code)?;
         }
@@ -3375,9 +3612,60 @@ impl VFuncSel<'_> {
         }
     }
 
-    fn inst(&self, inst: &VInst, code: &mut Vec<MInst>) -> Result<()> {
+    fn addr_reg(&self, operand: &VOperand, scratch: Reg, code: &mut Vec<MInst>) -> Result<Reg> {
+        use super::regalloc::AllocLoc;
+        match operand {
+            VOperand::Reg(reg) => match self.loc_of(*reg) {
+                AllocLoc::Gpr(g) => Ok(g),
+                _ => {
+                    self.load_operand(operand, scratch, code)?;
+                    Ok(scratch)
+                }
+            },
+            other => {
+                self.load_operand(other, scratch, code)?;
+                Ok(scratch)
+            }
+        }
+    }
+
+    fn resolve_folded(&self, fa: &FoldedAddr, code: &mut Vec<MInst>) -> Result<Mem> {
+        match fa {
+            FoldedAddr::Slot { slot, disp } => match self.frame.try_local(*slot) {
+                Some(LocalLoc::Rbp(off)) if off.disp() + *disp >= 0 => {
+                    // folded displacement would reach rbp: materialize instead
+                    code.push(MInst::LeaFrame { dst: Reg::Rcx, offset: off });
+                    code.push(MInst::MovImm { dst: Reg::Rdx, imm: i64::from(*disp) });
+                    code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rcx, src: Reg::Rdx });
+                    Ok(Mem::Indirect(Reg::Rcx))
+                }
+                _ => self.local_mem_at(*slot, *disp),
+            },
+            FoldedAddr::BaseDisp { base, disp } => {
+                let b = self.addr_reg(base, Reg::Rcx, code)?;
+                Ok(Mem::BaseDisp { base: b, disp: *disp })
+            }
+            FoldedAddr::Indexed { base, index, scale } => {
+                let b = self.addr_reg(base, Reg::Rcx, code)?;
+                let i = self.addr_reg(index, Reg::Rdx, code)?;
+                Ok(Mem::Indexed { base: AddrBase::Reg(b), index: i, scale: *scale, disp: 0 })
+            }
+        }
+    }
+
+    fn inst(&self, inst: &VInst, bi: usize, ii: usize, code: &mut Vec<MInst>) -> Result<()> {
         let span = &inst.span;
         match &inst.kind {
+            VInstKind::IBin { dst, op, lhs, rhs, .. } if self.lea_folds.contains_key(&(bi, ii)) => {
+                use super::regalloc::AllocLoc;
+                let rt = match self.loc_of(*dst) {
+                    AllocLoc::Gpr(r) => r,
+                    _ => Reg::Rax,
+                };
+                let mem = self.resolve_folded(&self.lea_folds[&(bi, ii)], code)?;
+                code.push(MInst::Lea { dst: rt, addr: mem });
+                self.store_result(*dst, rt, code)
+            }
             VInstKind::IBin { dst, op, lhs, rhs, .. } => {
                 use super::regalloc::AllocLoc;
                 // result register: the assigned GPR, else rax (spilled dst)
@@ -3641,30 +3929,34 @@ impl VFuncSel<'_> {
                 self.store_result(*dst, rt, code)
             }
             VInstKind::LoadPtr { dst, addr, ty, signed } if *ty == Type::F80 => {
-                self.load_operand(addr, Reg::Rcx, code)?;
-                code.push(MInst::Fld { addr: Mem::Indirect(Reg::Rcx), fmt: X87Mem::F80 });
+                let mem = match self.folded_loads.get(&(bi, ii)) {
+                    Some(fa) => self.resolve_folded(fa, code)?,
+                    None => {
+                        self.load_operand(addr, Reg::Rcx, code)?;
+                        Mem::Indirect(Reg::Rcx)
+                    }
+                };
+                code.push(MInst::Fld { addr: mem, fmt: X87Mem::F80 });
                 self.fstp_result(*dst, code)
             }
             VInstKind::LoadPtr { dst, addr, ty, signed } => {
                 use super::regalloc::AllocLoc;
                 let mode = mem_load_mode(*ty, *signed)
                     .ok_or_else(|| diag(span, "unsupported scalar load type (TBD)"))?;
-                self.load_operand(addr, Reg::Rcx, code)?;
-                match self.loc_of(*dst) {
-                    AllocLoc::Gpr(g) => {
-                        code.push(MInst::Load { dst: g, addr: Mem::Indirect(Reg::Rcx), mode })
+                let mem = match self.folded_loads.get(&(bi, ii)) {
+                    Some(fa) => self.resolve_folded(fa, code)?,
+                    None => {
+                        self.load_operand(addr, Reg::Rcx, code)?;
+                        Mem::Indirect(Reg::Rcx)
                     }
-                    AllocLoc::Xmm(x) => code.push(MInst::FLoad {
-                        dst: x,
-                        addr: Mem::Indirect(Reg::Rcx),
-                        width: fwidth(*ty, span)?,
-                    }),
+                };
+                match self.loc_of(*dst) {
+                    AllocLoc::Gpr(g) => code.push(MInst::Load { dst: g, addr: mem, mode }),
+                    AllocLoc::Xmm(x) => {
+                        code.push(MInst::FLoad { dst: x, addr: mem, width: fwidth(*ty, span)? })
+                    }
                     AllocLoc::Spill(_) => {
-                        code.push(MInst::Load {
-                            dst: Reg::Rax,
-                            addr: Mem::Indirect(Reg::Rcx),
-                            mode,
-                        });
+                        code.push(MInst::Load { dst: Reg::Rax, addr: mem, mode });
                         self.store_result(*dst, Reg::Rax, code)?;
                     }
                 }
@@ -3672,16 +3964,28 @@ impl VFuncSel<'_> {
             }
             VInstKind::StorePtr { addr, val, ty } if *ty == Type::F80 => {
                 self.fld_operand(val, Type::F80, code)?;
-                self.load_operand(addr, Reg::Rcx, code)?;
-                code.push(MInst::Fstp { addr: Mem::Indirect(Reg::Rcx), fmt: X87Mem::F80 });
+                let mem = match self.folded_loads.get(&(bi, ii)) {
+                    Some(fa) => self.resolve_folded(fa, code)?,
+                    None => {
+                        self.load_operand(addr, Reg::Rcx, code)?;
+                        Mem::Indirect(Reg::Rcx)
+                    }
+                };
+                code.push(MInst::Fstp { addr: mem, fmt: X87Mem::F80 });
                 Ok(())
             }
             VInstKind::StorePtr { addr, val, ty } => {
                 let width = mem_width(*ty)
                     .ok_or_else(|| diag(span, "unsupported scalar store type (TBD)"))?;
                 self.load_bits_operand(val, *ty, Reg::Rax, span, code)?;
-                self.load_operand(addr, Reg::Rcx, code)?;
-                code.push(MInst::Store { addr: Mem::Indirect(Reg::Rcx), src: Reg::Rax, width });
+                let mem = match self.folded_loads.get(&(bi, ii)) {
+                    Some(fa) => self.resolve_folded(fa, code)?,
+                    None => {
+                        self.load_operand(addr, Reg::Rcx, code)?;
+                        Mem::Indirect(Reg::Rcx)
+                    }
+                };
+                code.push(MInst::Store { addr: mem, src: Reg::Rax, width });
                 Ok(())
             }
             VInstKind::FBin { dst, op, lhs, rhs, ty, .. } if *ty == Type::F80 => {
@@ -4843,8 +5147,17 @@ mod tests {
         let id = decls.push(decl.clone());
         assert_eq!(id, func.id);
         let globals = IdTable::new();
-        let mfunc =
-            select_function_vcfg(&func, &vfunc, &decl, &decls, &globals, &SysV64, None).unwrap();
+        let mfunc = select_function_vcfg(
+            &func,
+            &vfunc,
+            &decl,
+            &decls,
+            &globals,
+            &SysV64,
+            None,
+            FoldPlan::empty(),
+        )
+        .unwrap();
         assert_eq!(mfunc.name, "f");
         assert!(matches!(mfunc.insts[0], MInst::PushRbp));
         assert!(
