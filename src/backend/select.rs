@@ -19,7 +19,7 @@ use super::machine::{
     FrameOffset, FrameSize, IncomingOffset, LabelId, LoadMode, MFunc, MInst, MProgram, Mem,
     NarrowWidth, OutgoingOffset, Reg, RegSet, ScalarWidth, ShiftOp, X87Mem, Xmm,
 };
-use super::regalloc::{live_intervals, pack_slots};
+use super::regalloc::{VFunc, VInst, VInstKind, VOperand, VReg, VTerm, live_intervals, pack_slots};
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
     self, AbiParam, BlockCall, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId, GlobalDecl,
@@ -1899,6 +1899,169 @@ fn switch_key(value: i64, signed: bool) -> i128 {
     }
 }
 
+// ----- virtual-CFG selection (R3a, integer slice) ----------------------
+//
+// The block IR's integer slice lowers one-to-one into the virtual CFG:
+// integer arithmetic/compare/convert, slot and pointer loads/stores,
+// address materialization, branches and integer returns. Anything else
+// (calls, floats, x87, copies, varargs, Switch -- R3c expands it in the
+// virtual CFG) keeps the legacy selector below, function by function.
+
+#[allow(dead_code)] // consumed by the emission path landing next
+fn vcfg_int_ty(ty: Type) -> bool {
+    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
+}
+
+#[allow(dead_code)]
+fn voperand(value: &Value) -> Option<VOperand> {
+    match *value {
+        Value::Const(c) => Some(VOperand::Const(c)),
+        Value::Reg(reg) => Some(VOperand::Reg(VReg::from(reg))),
+        Value::FConst(_) | Value::F80Const(_) => None,
+    }
+}
+
+#[allow(dead_code)]
+fn vcfg_supported_inst(kind: &InstKind) -> bool {
+    match kind {
+        InstKind::IBin { ty, .. } | InstKind::ICmp { ty, .. } => vcfg_int_ty(*ty),
+        InstKind::Convert { kind, .. } => kind.float_sides() == (None, None),
+        InstKind::Load { ty, .. }
+        | InstKind::Store { ty, .. }
+        | InstKind::LoadPtr { ty, .. }
+        | InstKind::StorePtr { ty, .. } => vcfg_int_ty(*ty),
+        InstKind::SlotAddr { .. }
+        | InstKind::FuncAddr { .. }
+        | InstKind::GlobalAddr { .. }
+        | InstKind::Trap => true,
+        InstKind::FBin { .. }
+        | InstKind::FCmp { .. }
+        | InstKind::FNeg { .. }
+        | InstKind::Copy { .. }
+        | InstKind::Call { .. }
+        | InstKind::VaStart { .. }
+        | InstKind::VaArg { .. } => false,
+    }
+}
+
+// Whether the whole function stays inside the virtual integer slice:
+// scalar integer/pointer signature (no variadic, aggregates or floats),
+// supported instructions only, and Ret/Br/CondBr terminators only.
+#[allow(dead_code)]
+pub(super) fn vcfg_eligible(func: &ir::Function, decl: &FuncDecl) -> bool {
+    if decl.sig.variadic
+        || !decl.sig.params.iter().all(|param| vcfg_int_ty(param.ty()))
+        || !decl.sig.ret.is_none_or(|param| vcfg_int_ty(param.ty()))
+    {
+        return false;
+    }
+    func.blocks.iter().all(|block| {
+        let insts_ok = block.insts.iter().all(|inst| {
+            vcfg_supported_inst(&inst.kind)
+                && inst.kind.uses().all(|value| voperand(value).is_some())
+        });
+        let term_ok = matches!(
+            &block.term,
+            Terminator::Ret(_) | Terminator::Br(_) | Terminator::CondBr { .. }
+        ) && block.term.uses().all(|value| voperand(value).is_some())
+            && block.term.edges().all(|edge| edge.args.is_empty());
+        insts_ok && term_ok
+    })
+}
+
+// Lower one eligible function into the virtual CFG, mirroring the block
+// IR instruction for instruction. Returns `None` defensively if anything
+// unexpected survives the eligibility check (the caller then falls back).
+#[allow(dead_code)]
+pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
+    let mut blocks = Vec::with_capacity(func.blocks.len());
+    for block in &func.blocks {
+        let mut insts = Vec::with_capacity(block.insts.len());
+        for inst in &block.insts {
+            let operand = |value: &Value| voperand(value);
+            let kind = match &inst.kind {
+                InstKind::IBin { dst, op, lhs, rhs, ty, flags } => VInstKind::IBin {
+                    dst: VReg::from(*dst),
+                    op: *op,
+                    lhs: operand(lhs)?,
+                    rhs: operand(rhs)?,
+                    ty: *ty,
+                    flags: *flags,
+                },
+                InstKind::ICmp { dst, pred, lhs, rhs, ty } => VInstKind::ICmp {
+                    dst: VReg::from(*dst),
+                    pred: *pred,
+                    lhs: operand(lhs)?,
+                    rhs: operand(rhs)?,
+                    ty: *ty,
+                },
+                InstKind::Convert { dst, kind, val } => {
+                    VInstKind::Convert { dst: VReg::from(*dst), kind: *kind, val: operand(val)? }
+                }
+                InstKind::Load { dst, slot, ty, signed } => {
+                    VInstKind::Load { dst: VReg::from(*dst), slot: *slot, ty: *ty, signed: *signed }
+                }
+                InstKind::Store { slot, val, ty } => {
+                    VInstKind::Store { slot: *slot, val: operand(val)?, ty: *ty }
+                }
+                InstKind::SlotAddr { dst, slot } => {
+                    VInstKind::SlotAddr { dst: VReg::from(*dst), slot: *slot }
+                }
+                InstKind::FuncAddr { dst, func: callee } => {
+                    VInstKind::FuncAddr { dst: VReg::from(*dst), func: *callee }
+                }
+                InstKind::GlobalAddr { dst, global } => {
+                    VInstKind::GlobalAddr { dst: VReg::from(*dst), global: *global }
+                }
+                InstKind::LoadPtr { dst, addr, ty, signed } => VInstKind::LoadPtr {
+                    dst: VReg::from(*dst),
+                    addr: operand(addr)?,
+                    ty: *ty,
+                    signed: *signed,
+                },
+                InstKind::StorePtr { addr, val, ty } => {
+                    VInstKind::StorePtr { addr: operand(addr)?, val: operand(val)?, ty: *ty }
+                }
+                InstKind::Trap => VInstKind::Trap,
+                InstKind::FBin { .. }
+                | InstKind::FCmp { .. }
+                | InstKind::FNeg { .. }
+                | InstKind::Copy { .. }
+                | InstKind::Call { .. }
+                | InstKind::VaStart { .. }
+                | InstKind::VaArg { .. } => return None,
+            };
+            insts.push(VInst { kind, span: inst.span.clone() });
+        }
+        let term = match &block.term {
+            Terminator::Ret(v) => VTerm::Ret(match v {
+                None => None,
+                Some(value) => Some(voperand(value)?),
+            }),
+            Terminator::Br(edge) if edge.args.is_empty() => VTerm::Br(edge.block),
+            Terminator::CondBr { cond, then_bb, else_bb }
+                if then_bb.args.is_empty() && else_bb.args.is_empty() =>
+            {
+                VTerm::CondBr {
+                    cond: voperand(cond)?,
+                    then_bb: then_bb.block,
+                    else_bb: else_bb.block,
+                }
+            }
+            Terminator::Br(_) | Terminator::CondBr { .. } | Terminator::Switch { .. } => {
+                return None;
+            }
+        };
+        blocks.push(super::regalloc::VBlock { id: block.id, insts, term });
+    }
+    Some(VFunc {
+        id: func.id,
+        locals: func.slots.clone(),
+        blocks,
+        span: func.span.clone(),
+    })
+}
+
 // Move one eightbyte of a register aggregate between its register and memory.
 fn store_eightbyte(part: Eightbyte<Reg>, addr: Mem, code: &mut Vec<MInst>) {
     code.push(match part {
@@ -2017,12 +2180,130 @@ fn diag(span: &Span, msg: &str) -> Error {
 mod tests {
     use super::*;
     use crate::ir::{
-        AbiParam, Block, BlockId, Function, Inst, Linkage, NarrowInt, Program, Signature, Type,
-        UbFlags,
+        AbiParam, Block, BlockId, FuncId, Function, Inst, InstKind, Linkage, NarrowInt, Program,
+        RegId, Signature, SlotId, Type, UbFlags, Value,
     };
 
     fn span() -> Span {
         Span { start: 0, end: 0, src: 0 }
+    }
+
+    fn vcfg_test_func(sig: Signature, blocks: Vec<Block>) -> (Function, FuncDecl) {
+        let decl = FuncDecl {
+            name: "f".into(),
+            sig,
+            linkage: Linkage::External,
+            weak: false,
+            returns_twice: false,
+        };
+        let func = Function {
+            id: <FuncId as crate::types::Id>::from_index(0),
+            slots: vec![Type::I64.into()],
+            blocks,
+            span: span(),
+        };
+        (func, decl)
+    }
+
+    fn vinst(kind: InstKind) -> Inst {
+        Inst { kind, span: span() }
+    }
+
+    fn int_blocks() -> Vec<Block> {
+        vec![
+            Block {
+                id: BlockId(0),
+                insts: vec![
+                    vinst(InstKind::Load {
+                        dst: RegId(0),
+                        slot: SlotId(0),
+                        ty: Type::I64,
+                        signed: true,
+                    }),
+                    vinst(InstKind::IBin {
+                        dst: RegId(1),
+                        op: crate::ir::IBinOp::Add,
+                        lhs: Value::Reg(RegId(0)),
+                        rhs: Value::Const(1),
+                        ty: Type::I64,
+                        flags: UbFlags::default(),
+                    }),
+                ],
+                term: Terminator::cond_br(Value::Reg(RegId(1)), BlockId(1), BlockId(2)),
+            },
+            Block {
+                id: BlockId(1),
+                insts: vec![],
+                term: Terminator::Ret(Some(Value::Reg(RegId(1)))),
+            },
+            Block {
+                id: BlockId(2),
+                insts: vec![],
+                term: Terminator::Ret(Some(Value::Const(0))),
+            },
+        ]
+    }
+
+    #[test]
+    fn vcfg_eligible_integer_slice_selects() {
+        let sig = Signature {
+            params: vec![AbiParam::i64()],
+            ret: Some(AbiParam::i64()),
+            variadic: false,
+        };
+        let (func, decl) = vcfg_test_func(sig, int_blocks());
+        assert!(vcfg_eligible(&func, &decl));
+        let vfunc = select_vcfg(&func).expect("eligible function selects");
+        assert_eq!(vfunc.blocks.len(), 3);
+        assert_eq!(vfunc.blocks[0].insts[1].dst(), Some(VReg(1)));
+        assert!(matches!(&vfunc.blocks[0].term, VTerm::CondBr { .. }));
+        assert!(vfunc.to_string().contains("%1 = add i64 %0, 1"));
+    }
+
+    #[test]
+    fn vcfg_ineligible_outside_slice_falls_back() {
+        let int_sig = || Signature {
+            params: vec![AbiParam::i64()],
+            ret: Some(AbiParam::i64()),
+            variadic: false,
+        };
+        // a floating-point instruction
+        let mut blocks = int_blocks();
+        blocks[0].insts[1] = vinst(InstKind::FBin {
+            dst: RegId(1),
+            op: crate::ir::FBinOp::Add,
+            lhs: Value::Reg(RegId(0)),
+            rhs: Value::FConst(1.0),
+            ty: Type::F64,
+            mode: crate::ir::FpMode::Strict,
+        });
+        let (func, decl) = vcfg_test_func(int_sig(), blocks);
+        assert!(!vcfg_eligible(&func, &decl));
+        assert!(select_vcfg(&func).is_none());
+        // a switch terminator (R3c expands it in the virtual CFG)
+        let mut blocks = int_blocks();
+        blocks[0].term = Terminator::Switch {
+            scrut: Value::Reg(RegId(0)),
+            ty: Type::I64,
+            signed: true,
+            cases: vec![(0, 0, crate::ir::BlockCall::new(BlockId(1)))],
+            default: crate::ir::BlockCall::new(BlockId(2)),
+        };
+        let (func, decl) = vcfg_test_func(int_sig(), blocks);
+        assert!(!vcfg_eligible(&func, &decl));
+        assert!(select_vcfg(&func).is_none());
+        // a variadic signature
+        let sig = Signature { variadic: true, ..int_sig() };
+        let (func, decl) = vcfg_test_func(sig, int_blocks());
+        assert!(!vcfg_eligible(&func, &decl));
+        // a floating-point parameter
+        let sig = Signature {
+            params: vec![AbiParam::wide(Type::F64).unwrap()],
+            ret: Some(AbiParam::i64()),
+            variadic: false,
+        };
+        let (func, decl) = vcfg_test_func(sig, int_blocks());
+        assert!(!vcfg_eligible(&func, &decl));
     }
 
     #[test]
