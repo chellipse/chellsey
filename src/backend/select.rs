@@ -2116,6 +2116,11 @@ pub(super) fn vcfg_eligible(func: &ir::Function, decl: &FuncDecl) -> bool {
     }
     let classes = vclasses(func);
     func.blocks.iter().all(|block| {
+        // Block parameters are R4b's business; reject them here even on a
+        // block no argument-carrying edge reaches.
+        if !block.params.is_empty() {
+            return false;
+        }
         let insts_ok = block.insts.iter().all(|inst| {
             vcfg_supported_inst(&inst.kind)
                 && inst
@@ -2142,6 +2147,9 @@ pub(super) fn vcfg_eligible(func: &ir::Function, decl: &FuncDecl) -> bool {
 // IR instruction for instruction. Returns `None` defensively if anything
 // unexpected survives the eligibility check (the caller then falls back).
 pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
+    if func.blocks.iter().any(|block| !block.params.is_empty()) {
+        return None;
+    }
     let classes = vclasses(func);
     let mut blocks = Vec::with_capacity(func.blocks.len());
     for block in &func.blocks {
@@ -3361,6 +3369,12 @@ mod tests {
             vfunc.blocks[0].term.edges().collect::<Vec<_>>(),
             vec![BlockId(1), BlockId(2)]
         );
+        // a block with parameters (even one no edge reaches with args)
+        let mut blocks = int_blocks();
+        blocks[1].params = vec![crate::ir::BlockParam { reg: RegId(9), ty: Type::I64 }];
+        let (func, decl) = vcfg_test_func(int_sig(), blocks);
+        assert!(!vcfg_eligible(&func, &decl));
+        assert!(select_vcfg(&func).is_none());
         // a variadic signature
         let sig = Signature { variadic: true, ..int_sig() };
         let (func, decl) = vcfg_test_func(sig, int_blocks());
