@@ -20,13 +20,14 @@ use super::machine::{
     NarrowWidth, OutgoingOffset, Reg, RegSet, ScalarWidth, ShiftOp, X87Mem, Xmm,
 };
 use super::regalloc::{
-    VCalflee, VClass, VFunc, VInst, VInstKind, VOperand, VReg, VTerm, live_intervals, pack_slots,
+    MoveLoc, VCalflee, VClass, VEdge, VFunc, VInst, VInstKind, VOperand, VReg, VTerm,
+    live_intervals, pack_slots, resolve_parallel_moves,
 };
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
-    self, AbiParam, BlockCall, BlockId, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId,
-    GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdTable, InstKind, RegId, Signature,
-    Signedness, SlotId, Terminator, Type, Value,
+    self, AbiParam, BlockCall, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId, GlobalDecl,
+    GlobalId, GlobalInit, IBinOp, IPred, IdTable, InstKind, RegId, Signature, Signedness, SlotId,
+    Terminator, Type, Value,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -2043,15 +2044,24 @@ fn vcfg_scalar_ty(ty: Type) -> bool {
 
 // Register classes by defining instruction result type: f32/f64 are XMM,
 // f80 is x87, everything else (including 0/1 comparisons) is a GPR.
+fn class_of(ty: Type) -> VClass {
+    match ty {
+        Type::F32 | Type::F64 => VClass::Xmm,
+        Type::F80 => VClass::X87,
+        _ => VClass::Gpr,
+    }
+}
+
 fn vclasses(func: &ir::Function) -> HashMap<RegId, VClass> {
     let mut classes = HashMap::new();
+    for block in &func.blocks {
+        for param in &block.params {
+            classes.insert(param.reg, class_of(param.ty));
+        }
+    }
     for inst in func.blocks.iter().flat_map(|block| &block.insts) {
         if let (Some(dst), Some(ty)) = (inst.dst(), inst.kind.dst_type()) {
-            let class = match ty {
-                Type::F32 | Type::F64 => VClass::Xmm,
-                Type::F80 => VClass::X87,
-                _ => VClass::Gpr,
-            };
+            let class = class_of(ty);
             classes.insert(dst, class);
         }
     }
@@ -2112,11 +2122,6 @@ fn vcfg_supported_inst(kind: &InstKind) -> bool {
 pub(super) fn vcfg_eligible(func: &ir::Function, _decl: &FuncDecl) -> bool {
     let classes = vclasses(func);
     func.blocks.iter().all(|block| {
-        // Block parameters are R4b's business; reject them here even on a
-        // block no argument-carrying edge reaches.
-        if !block.params.is_empty() {
-            return false;
-        }
         let insts_ok = block.insts.iter().all(|inst| {
             vcfg_supported_inst(&inst.kind)
                 && inst
@@ -2133,8 +2138,7 @@ pub(super) fn vcfg_eligible(func: &ir::Function, _decl: &FuncDecl) -> bool {
         ) && block
             .term
             .uses()
-            .all(|value| voperand(value, &classes).is_some())
-            && block.term.edges().all(|edge| edge.args.is_empty());
+            .all(|value| voperand(value, &classes).is_some());
         insts_ok && term_ok
     })
 }
@@ -2143,9 +2147,6 @@ pub(super) fn vcfg_eligible(func: &ir::Function, _decl: &FuncDecl) -> bool {
 // IR instruction for instruction. Returns `None` defensively if anything
 // unexpected survives the eligibility check (the caller then falls back).
 pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
-    if func.blocks.iter().any(|block| !block.params.is_empty()) {
-        return None;
-    }
     let classes = vclasses(func);
     let mut blocks = Vec::with_capacity(func.blocks.len());
     for block in &func.blocks {
@@ -2250,39 +2251,43 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
             };
             insts.push(VInst { kind, span: inst.span.clone() });
         }
+        let vedge = |edge: &BlockCall| -> Option<VEdge> {
+            Some(VEdge {
+                block: edge.block,
+                args: edge
+                    .args
+                    .iter()
+                    .map(|arg| voperand(arg, &classes))
+                    .collect::<Option<Vec<_>>>()?,
+            })
+        };
         let term = match &block.term {
             Terminator::Ret(v) => VTerm::Ret(match v {
                 None => None,
                 Some(value) => Some(voperand(value, &classes)?),
             }),
-            Terminator::Br(edge) if edge.args.is_empty() => VTerm::Br(edge.block),
-            Terminator::CondBr { cond, then_bb, else_bb }
-                if then_bb.args.is_empty() && else_bb.args.is_empty() =>
-            {
-                VTerm::CondBr {
-                    cond: voperand(cond, &classes)?,
-                    then_bb: then_bb.block,
-                    else_bb: else_bb.block,
-                }
-            }
-            Terminator::Switch { scrut, signed, cases, default, .. }
-                if cases.iter().all(|case| case.2.args.is_empty()) && default.args.is_empty() =>
-            {
-                VTerm::Switch {
-                    scrut: voperand(scrut, &classes)?,
-                    signed: *signed,
-                    cases: cases
-                        .iter()
-                        .map(|(lo, hi, edge)| (*lo, *hi, edge.block))
-                        .collect(),
-                    default: default.block,
-                }
-            }
-            Terminator::Br(_) | Terminator::CondBr { .. } | Terminator::Switch { .. } => {
-                return None;
-            }
+            Terminator::Br(edge) => VTerm::Br(vedge(edge)?),
+            Terminator::CondBr { cond, then_bb, else_bb } => VTerm::CondBr {
+                cond: voperand(cond, &classes)?,
+                then_bb: vedge(then_bb)?,
+                else_bb: vedge(else_bb)?,
+            },
+            Terminator::Switch { scrut, signed, cases, default, .. } => VTerm::Switch {
+                scrut: voperand(scrut, &classes)?,
+                signed: *signed,
+                cases: cases
+                    .iter()
+                    .map(|(lo, hi, edge)| Some((*lo, *hi, vedge(edge)?)))
+                    .collect::<Option<Vec<_>>>()?,
+                default: vedge(default)?,
+            },
         };
-        blocks.push(super::regalloc::VBlock { id: block.id, insts, term });
+        blocks.push(super::regalloc::VBlock {
+            id: block.id,
+            params: block.params.clone(),
+            insts,
+            term,
+        });
     }
     Some(VFunc {
         id: func.id,
@@ -2309,6 +2314,10 @@ struct VFuncSel<'a> {
     call_plans: HashMap<Signature, TransportPlan<Reg>>,
     // labels for branches inside one expansion, numbered past the blocks
     next_label: Cell<u32>,
+    // the eightbyte that breaks a cycle of edge copies, if any edge has any
+    edge_scratch: Option<SpillSlot>,
+    // edges with arguments branched to through a stub (see `term`)
+    edge_stubs: RefCell<Vec<(LabelId, VEdge)>>,
 }
 
 fn select_function_vcfg<C: CallConv<Reg = Reg>>(
@@ -2322,9 +2331,18 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
     let plan = abi
         .classify(&decl.sig)
         .map_err(|e| diag(&func.span, &e.to_string()))?;
-    let (homes, spills) = plan_value_homes(func, !func.calls_returns_twice(decls), || {
+    let (homes, mut spills) = plan_value_homes(func, !func.calls_returns_twice(decls), || {
         diag(&func.span, "stack frame too large (over 2 GiB)")
     })?;
+    // one more eightbyte breaks cycles of edge copies, where edges pass values
+    let passes_args = vfunc
+        .blocks
+        .iter()
+        .any(|b| b.term.edge_refs().any(|e| !e.args.is_empty()));
+    let edge_scratch = passes_args.then(|| {
+        spills.scalar += 1;
+        SpillSlot::Scalar(spills.scalar - 1)
+    });
     let mut call_plans: HashMap<Signature, TransportPlan<Reg>> = HashMap::new();
     for inst in vfunc.blocks.iter().flat_map(|b| &b.insts) {
         if let VInstKind::Call { callee, varargs, .. } = &inst.kind {
@@ -2378,6 +2396,8 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         plan,
         call_plans,
         next_label: Cell::new(func.blocks.len() as u32),
+        edge_scratch,
+        edge_stubs: RefCell::new(Vec::new()),
     };
     Ok(MFunc {
         name: decl.name.clone(),
@@ -3453,27 +3473,136 @@ impl VFuncSel<'_> {
                 }
                 self.frame.emit_epilogue(code);
             }
-            VTerm::Br(bb) => code.push(MInst::Jmp(LabelId::from(*bb))),
+            VTerm::Br(edge) => {
+                self.edge_moves_v(edge, code)?;
+                code.push(MInst::Jmp(LabelId::from(edge.block)));
+            }
             VTerm::CondBr { cond, then_bb, else_bb } => {
                 self.load_operand(cond, Reg::Rax, code)?;
                 code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
-                code.push(MInst::JmpCc { cc: Cc::Ne, target: LabelId::from(*then_bb) });
-                code.push(MInst::Jmp(LabelId::from(*else_bb)));
+                code.push(MInst::JmpCc { cc: Cc::Ne, target: self.edge_label_v(then_bb) });
+                self.edge_moves_v(else_bb, code)?;
+                code.push(MInst::Jmp(LabelId::from(else_bb.block)));
             }
             VTerm::Switch { scrut, signed, cases, default } => {
                 if cases.len() <= 3 {
-                    self.vswitch_linear(scrut, cases, LabelId::from(*default), code)?;
+                    self.vswitch_linear(scrut, cases, self.edge_label_v(default), code)?;
                 } else {
                     // Same balanced tree as the legacy selector (S2/R3c):
                     // sorted under the discriminant's order, median pivots,
                     // every search path jumps, miss lands on the default.
-                    let mut sorted: Vec<&(i64, i64, BlockId)> = cases.iter().collect();
+                    let mut sorted: Vec<&(i64, i64, VEdge)> = cases.iter().collect();
                     sorted.sort_by_key(|(lo, _, _)| switch_key(*lo, *signed));
                     let miss = self.new_label();
                     self.vswitch_search(scrut, *signed, &sorted, miss, code)?;
                     code.push(MInst::Label(miss));
-                    code.push(MInst::Jmp(LabelId::from(*default)));
+                    code.push(MInst::Jmp(self.edge_label_v(default)));
                 }
+            }
+        }
+        // the copies of edges branched to through stubs, each on its own
+        // path after the terminator (legacy shape)
+        let stubs = self.edge_stubs.take();
+        for (stub, edge) in stubs {
+            code.push(MInst::Label(stub));
+            self.edge_moves_v(&edge, code)?;
+            code.push(MInst::Jmp(LabelId::from(edge.block)));
+        }
+        Ok(())
+    }
+
+    // Where a branch along `edge` lands: its block, or a stub (emitted
+    // after the terminator) that first performs the edge's copies.
+    fn edge_label_v(&self, edge: &VEdge) -> LabelId {
+        if edge.args.is_empty() {
+            return LabelId::from(edge.block);
+        }
+        let stub = self.new_label();
+        self.edge_stubs.borrow_mut().push((stub, edge.clone()));
+        stub
+    }
+
+    // The parallel copy an edge performs: each argument into its
+    // parameter's home, resolved read-safely over spill offsets with the
+    // reserved scratch eightbyte breaking cycles; constants go last.
+    fn edge_moves_v(&self, edge: &VEdge, code: &mut Vec<MInst>) -> Result<()> {
+        if edge.args.is_empty() {
+            return Ok(());
+        }
+        let params = &self.vfunc.blocks[edge.block.0 as usize].params;
+        if params.len() != edge.args.len() {
+            return Err(diag(
+                &self.func.span,
+                "internal: edge argument count does not match block parameters",
+            ));
+        }
+        let offset_of = |reg: RegId| -> Result<i32> {
+            let slot = self.homes.get(&reg).ok_or_else(|| {
+                diag(
+                    &self.func.span,
+                    "internal: virtual register has no spill home",
+                )
+            })?;
+            Ok(self.frame.spill(*slot).disp())
+        };
+        let mut pending: Vec<(MoveLoc, MoveLoc)> = Vec::new();
+        let mut consts: Vec<(&crate::ir::BlockParam, &VOperand)> = Vec::new();
+        for (arg, param) in edge.args.iter().zip(params) {
+            match arg {
+                VOperand::Reg(src) if offset_of(src.reg_id())? == offset_of(param.reg)? => {}
+                VOperand::Reg(src) => pending.push((
+                    MoveLoc::Spill(offset_of(param.reg)?),
+                    MoveLoc::Spill(offset_of(src.reg_id())?),
+                )),
+                constant => consts.push((param, constant)),
+            }
+        }
+        let scratch = MoveLoc::Spill(
+            self.frame
+                .spill(
+                    self.edge_scratch
+                        .expect("a function passing edge values has a scratch"),
+                )
+                .disp(),
+        );
+        for (dst, src) in resolve_parallel_moves(&pending, scratch) {
+            let (MoveLoc::Spill(dst), MoveLoc::Spill(src)) = (dst, src) else {
+                unreachable!("edge moves are spill-to-spill")
+            };
+            code.push(MInst::Load {
+                dst: Reg::Rax,
+                addr: Mem::Frame(FrameOffset::new(src)),
+                mode: LoadMode::from_width(SPILL_WIDTH, Extend::Zero),
+            });
+            code.push(MInst::Store {
+                addr: Mem::Frame(FrameOffset::new(dst)),
+                src: Reg::Rax,
+                width: SPILL_WIDTH,
+            });
+        }
+        for (param, value) in consts {
+            let dst = self.home(param.reg.into())?;
+            match value {
+                VOperand::Const(imm) => {
+                    code.push(MInst::MovImm { dst: Reg::Rax, imm: *imm });
+                    code.push(MInst::Store { addr: dst, src: Reg::Rax, width: SPILL_WIDTH });
+                }
+                VOperand::FConst(_) => {
+                    let width = FloatWidth::from_type(param.ty).ok_or_else(|| {
+                        diag(
+                            &self.func.span,
+                            "internal: float constant for non-float parameter",
+                        )
+                    })?;
+                    self.load_xmm_operand(value, width, Xmm::X0, code)?;
+                    code.push(MInst::FStore { addr: dst, src: Xmm::X0, width });
+                }
+                VOperand::F80Const(x) => {
+                    let at = self.materialize_f80(*x, code)?;
+                    code.push(MInst::Fld { addr: at, fmt: X87Mem::F80 });
+                    code.push(MInst::Fstp { addr: dst, fmt: X87Mem::F80 });
+                }
+                VOperand::Reg(_) => unreachable!("register args are pending moves"),
             }
         }
         Ok(())
@@ -3482,7 +3611,7 @@ impl VFuncSel<'_> {
     fn vswitch_linear(
         &self,
         scrut: &VOperand,
-        cases: &[(i64, i64, BlockId)],
+        cases: &[(i64, i64, VEdge)],
         default: LabelId,
         code: &mut Vec<MInst>,
     ) -> Result<()> {
@@ -3496,21 +3625,22 @@ impl VFuncSel<'_> {
     fn vswitch_case_test(
         &self,
         scrut: &VOperand,
-        case: &(i64, i64, BlockId),
+        case: &(i64, i64, VEdge),
         code: &mut Vec<MInst>,
     ) -> Result<()> {
         let (lo, hi, target) = case;
+        let target = self.edge_label_v(target);
         self.load_operand(scrut, Reg::Rax, code)?;
         self.load_operand(&VOperand::Const(*lo), Reg::Rcx, code)?;
         if lo == hi {
             code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-            code.push(MInst::JmpCc { cc: Cc::E, target: LabelId::from(*target) });
+            code.push(MInst::JmpCc { cc: Cc::E, target });
         } else {
             code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
             let span = (*hi as u64).wrapping_sub(*lo as u64) as i64;
             self.load_operand(&VOperand::Const(span), Reg::Rcx, code)?;
             code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-            code.push(MInst::JmpCc { cc: Cc::Be, target: LabelId::from(*target) });
+            code.push(MInst::JmpCc { cc: Cc::Be, target });
         }
         Ok(())
     }
@@ -3518,7 +3648,7 @@ impl VFuncSel<'_> {
     fn vswitch_test(
         &self,
         scrut: &VOperand,
-        case: &(i64, i64, BlockId),
+        case: &(i64, i64, VEdge),
         miss: LabelId,
         code: &mut Vec<MInst>,
     ) -> Result<()> {
@@ -3531,7 +3661,7 @@ impl VFuncSel<'_> {
         &self,
         scrut: &VOperand,
         signed: bool,
-        entries: &[&(i64, i64, BlockId)],
+        entries: &[&(i64, i64, VEdge)],
         miss: LabelId,
         code: &mut Vec<MInst>,
     ) -> Result<()> {
@@ -3543,20 +3673,21 @@ impl VFuncSel<'_> {
             [only] => self.vswitch_test(scrut, only, miss, code),
             _ => {
                 let mid = entries.len() / 2;
-                let &(lo, hi, target) = entries[mid];
+                let &(lo, hi, ref target) = entries[mid];
+                let target = self.edge_label_v(target);
                 let left = self.new_label();
                 self.load_operand(scrut, Reg::Rax, code)?;
                 self.load_operand(&VOperand::Const(lo), Reg::Rcx, code)?;
                 code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
                 code.push(MInst::JmpCc { cc: if signed { Cc::L } else { Cc::B }, target: left });
                 if lo == hi {
-                    code.push(MInst::JmpCc { cc: Cc::E, target: LabelId::from(target) });
+                    code.push(MInst::JmpCc { cc: Cc::E, target });
                 } else {
                     code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
                     let span = (hi as u64).wrapping_sub(lo as u64) as i64;
                     self.load_operand(&VOperand::Const(span), Reg::Rcx, code)?;
                     code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-                    code.push(MInst::JmpCc { cc: Cc::Be, target: LabelId::from(target) });
+                    code.push(MInst::JmpCc { cc: Cc::Be, target });
                 }
                 self.vswitch_search(scrut, signed, &entries[mid + 1..], miss, code)?;
                 code.push(MInst::Label(left));
@@ -3768,6 +3899,23 @@ mod tests {
     }
 
     #[test]
+    fn vcfg_block_parameters_select() {
+        // bb1 takes %1 as a parameter; bb0 passes %0 on the edge
+        let sig = Signature {
+            params: vec![AbiParam::i64()],
+            ret: Some(AbiParam::i64()),
+            variadic: false,
+        };
+        let mut blocks = int_blocks();
+        blocks[1].params = vec![crate::ir::BlockParam { reg: RegId(9), ty: Type::I64 }];
+        let (func, decl) = vcfg_test_func(sig, blocks);
+        assert!(vcfg_eligible(&func, &decl));
+        let vfunc = select_vcfg(&func).expect("params select");
+        assert_eq!(vfunc.blocks[1].params.len(), 1);
+        assert_eq!(vfunc.blocks[1].params[0].reg, RegId(9));
+    }
+
+    #[test]
     fn vcfg_ineligible_outside_slice_falls_back() {
         let int_sig = || Signature {
             params: vec![AbiParam::i64()],
@@ -3922,6 +4070,132 @@ mod tests {
             i,
             MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx }
         )));
+    }
+
+    // Hand-built IR with block parameters (mem2reg is not on main yet):
+    // a loop swapping two parameters three times, selected through the
+    // virtual CFG, linked and run. 75 = 7*10+5 after three swaps.
+    #[test]
+    fn vcfg_parameter_loop_executes() {
+        let mut decls = IdTable::new();
+        let sig = Signature { params: vec![], ret: Some(AbiParam::i64()), variadic: false };
+        let id = decls.push(FuncDecl {
+            name: "f".into(),
+            sig,
+            linkage: Linkage::External,
+            weak: false,
+            returns_twice: false,
+        });
+        let const_inst = |dst: u32, v: i64| {
+            vinst(InstKind::IBin {
+                dst: RegId(dst),
+                op: crate::ir::IBinOp::Add,
+                lhs: Value::Const(v),
+                rhs: Value::Const(0),
+                ty: Type::I64,
+                flags: UbFlags::default(),
+            })
+        };
+        let bin = |dst: u32, op, lhs: RegId, rhs: Value| {
+            vinst(InstKind::IBin {
+                dst: RegId(dst),
+                op,
+                lhs: Value::Reg(lhs),
+                rhs,
+                ty: Type::I64,
+                flags: UbFlags::default(),
+            })
+        };
+        let call =
+            |block: u32, args: Vec<Value>| crate::ir::BlockCall { block: BlockId(block), args };
+        let bb1 = Block {
+            id: BlockId(1),
+            params: vec![
+                crate::ir::BlockParam { reg: RegId(3), ty: Type::I64 },
+                crate::ir::BlockParam { reg: RegId(4), ty: Type::I64 },
+                crate::ir::BlockParam { reg: RegId(5), ty: Type::I64 },
+            ],
+            insts: vec![
+                vinst(InstKind::ICmp {
+                    dst: RegId(6),
+                    pred: crate::ir::IPred::SLt,
+                    lhs: Value::Reg(RegId(5)),
+                    rhs: Value::Const(3),
+                    ty: Type::I64,
+                }),
+                bin(7, crate::ir::IBinOp::Add, RegId(5), Value::Const(1)),
+            ],
+            term: Terminator::CondBr {
+                cond: Value::Reg(RegId(6)),
+                then_bb: call(
+                    1,
+                    vec![
+                        Value::Reg(RegId(4)),
+                        Value::Reg(RegId(3)),
+                        Value::Reg(RegId(7)),
+                    ],
+                ),
+                else_bb: call(2, vec![]),
+            },
+        };
+        let func = Function {
+            id,
+            slots: vec![],
+            blocks: vec![
+                Block {
+                    id: BlockId(0),
+                    params: vec![],
+                    insts: vec![const_inst(0, 5), const_inst(1, 7), const_inst(2, 0)],
+                    term: Terminator::Br(call(
+                        1,
+                        vec![
+                            Value::Reg(RegId(0)),
+                            Value::Reg(RegId(1)),
+                            Value::Reg(RegId(2)),
+                        ],
+                    )),
+                },
+                bb1,
+                Block {
+                    id: BlockId(2),
+                    params: vec![],
+                    insts: vec![
+                        bin(8, crate::ir::IBinOp::Mul, RegId(3), Value::Const(10)),
+                        bin(9, crate::ir::IBinOp::Add, RegId(8), Value::Reg(RegId(4))),
+                    ],
+                    term: Terminator::Ret(Some(Value::Reg(RegId(9)))),
+                },
+            ],
+            span: span(),
+        };
+        let prog = Program { decls, globals: IdTable::new(), funcs: vec![func] };
+        let machine = select_program_cfg(&prog, &SysV64, true, true).expect("vcfg selection");
+        let encoded = crate::backend::encode(&machine);
+        let obj = crate::backend::emit_object(&encoded).expect("object emission");
+        let dir = std::env::temp_dir().join(format!("chellsey_vcfg_params_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let obj_path = dir.join("f.o");
+        std::fs::write(&obj_path, &obj).unwrap();
+        let driver = dir.join("driver.c");
+        std::fs::write(
+            &driver,
+            "extern long f(void);\nint main(void){ return f() != 75; }\n",
+        )
+        .unwrap();
+        let exe = dir.join("prog");
+        let linked = std::process::Command::new("gcc")
+            .arg(&driver)
+            .arg(&obj_path)
+            .arg("-o")
+            .arg(&exe)
+            .status();
+        let Ok(link_status) = linked else {
+            eprintln!("skipping execution test: gcc unavailable");
+            return;
+        };
+        assert!(link_status.success(), "linking the vcfg object failed");
+        let ran = std::process::Command::new(&exe).status().expect("run exec");
+        assert!(ran.success(), "parameter loop returned the wrong value");
     }
 
     #[test]

@@ -514,38 +514,69 @@ impl VInst {
 #[derive(Debug)]
 pub enum VTerm {
     Ret(Option<VOperand>),
-    Br(BlockId),
+    Br(VEdge),
     CondBr {
         cond: VOperand,
-        then_bb: BlockId,
-        else_bb: BlockId,
+        then_bb: VEdge,
+        else_bb: VEdge,
     },
     Switch {
         scrut: VOperand,
         signed: bool,
-        cases: Vec<(i64, i64, BlockId)>,
-        default: BlockId,
+        cases: Vec<(i64, i64, VEdge)>,
+        default: VEdge,
     },
+}
+
+// One CFG edge: the successor block and the values it passes to the
+// successor's parameters (empty until block parameters exist).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VEdge {
+    pub block: BlockId,
+    pub args: Vec<VOperand>,
+}
+
+impl VEdge {
+    pub fn new(block: BlockId) -> Self {
+        Self { block, args: Vec::new() }
+    }
 }
 
 impl VTerm {
     // The successor blocks, in successor order (a switch's cases in
     // order, then its default). Allocation-free.
     pub fn edges(&self) -> impl Iterator<Item = BlockId> {
-        let (fixed, cases, default): (
-            [Option<BlockId>; 2],
-            &[(i64, i64, BlockId)],
-            Option<BlockId>,
-        ) = match self {
-            Self::Ret(_) => ([None, None], &[], None),
-            Self::Br(bb) => ([Some(*bb), None], &[], None),
-            Self::CondBr { then_bb, else_bb, .. } => ([Some(*then_bb), Some(*else_bb)], &[], None),
-            Self::Switch { cases, default, .. } => ([None, None], cases, Some(*default)),
-        };
+        let (fixed, cases, default): ([Option<BlockId>; 2], &[(i64, i64, VEdge)], Option<BlockId>) =
+            match self {
+                Self::Ret(_) => ([None, None], &[], None),
+                Self::Br(bb) => ([Some(bb.block), None], &[], None),
+                Self::CondBr { then_bb, else_bb, .. } => {
+                    ([Some(then_bb.block), Some(else_bb.block)], &[], None)
+                }
+                Self::Switch { cases, default, .. } => ([None, None], cases, Some(default.block)),
+            };
         fixed
             .into_iter()
             .flatten()
-            .chain(cases.iter().map(|case| case.2))
+            .chain(cases.iter().map(|case| case.2.block))
+            .chain(default)
+    }
+
+    // The full edges (successor plus arguments), in successor order.
+    pub fn edge_refs(&self) -> impl Iterator<Item = &VEdge> {
+        let (fixed, cases, default): ([Option<&VEdge>; 2], &[(i64, i64, VEdge)], Option<&VEdge>) =
+            match self {
+                Self::Ret(_) => ([None, None], &[], None),
+                Self::Br(bb) => ([Some(bb), None], &[], None),
+                Self::CondBr { then_bb, else_bb, .. } => {
+                    ([Some(then_bb), Some(else_bb)], &[], None)
+                }
+                Self::Switch { cases, default, .. } => ([None, None], cases, Some(default)),
+            };
+        fixed
+            .into_iter()
+            .flatten()
+            .chain(cases.iter().map(|case| &case.2))
             .chain(default)
     }
 
@@ -565,6 +596,8 @@ impl VTerm {
 #[derive(Debug)]
 pub struct VBlock {
     pub id: BlockId,
+    // Block parameters (register + type), as in the block IR.
+    pub params: Vec<crate::ir::BlockParam>,
     pub insts: Vec<VInst>,
     pub term: VTerm,
 }
@@ -656,6 +689,23 @@ impl fmt::Display for VInstKind {
             Self::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
             Self::Trap => f.write_str("trap"),
         }
+    }
+}
+
+impl fmt::Display for VEdge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.block)?;
+        if self.args.is_empty() {
+            return Ok(());
+        }
+        f.write_str("(")?;
+        for (i, arg) in self.args.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{arg}")?;
+        }
+        f.write_str(")")
     }
 }
 
@@ -869,6 +919,7 @@ mod tests {
             blocks: vec![
                 VBlock {
                     id: BlockId(0),
+                    params: vec![],
                     insts: vec![
                         vinst(VInstKind::IBin {
                             dst: vr(1),
@@ -887,17 +938,19 @@ mod tests {
                     ],
                     term: VTerm::CondBr {
                         cond: VOperand::Reg(vr(2)),
-                        then_bb: BlockId(1),
-                        else_bb: BlockId(2),
+                        then_bb: VEdge::new(BlockId(1)),
+                        else_bb: VEdge::new(BlockId(2)),
                     },
                 },
                 VBlock {
                     id: BlockId(1),
+                    params: vec![],
                     insts: vec![vinst(VInstKind::Trap)],
                     term: VTerm::Ret(None),
                 },
                 VBlock {
                     id: BlockId(2),
+                    params: vec![],
                     insts: vec![],
                     term: VTerm::Ret(Some(VOperand::Reg(vr(2)))),
                 },
