@@ -828,43 +828,19 @@ impl Encoder {
         self.b((mode << 6) | ((reg & 7) << 3) | (rm & 7));
     }
 
-    fn mem_rbp(&mut self, reg: u8, disp: i32) {
-        self.modrm(0b10, reg, RBP_CODE);
-        self.le32(disp);
-    }
-
-    fn mem_rsp(&mut self, reg: u8, disp: i32) {
-        // ModRM rm=4 selects SIB; SIB 0x24 = scale 1, no index (4), base rsp (4).
-        self.modrm(0b10, reg, RSP_CODE);
-        self.b(0x24);
-        self.le32(disp);
-    }
-
-    fn mem_indirect(&mut self, reg: u8, base: u8) {
-        // r12 needs a SIB and r13 needs an explicit zero displacement.
-        match base & 7 {
-            4 => {
-                self.modrm(0b00, reg, 4);
-                self.b(0x24);
-            }
-            5 => {
-                self.modrm(0b01, reg, 5);
-                self.b(0);
-            }
-            _ => self.modrm(0b00, reg, base),
-        }
-    }
-
-    fn mem_indexed(&mut self, reg: u8, base: u8, index: Reg, scale: Scale, disp: i32) {
-        let mode = if disp == 0 && base & 7 != 5 {
+    fn disp_mode(base: u8, disp: i32) -> u8 {
+        // rbp and r13 need an explicit zero displacement to avoid the
+        // mod=00 special case, with or without a SIB byte.
+        if disp == 0 && base & 7 != 5 {
             0
         } else if i8::try_from(disp).is_ok() {
             1
         } else {
             2
-        };
-        self.modrm(mode, reg, 4);
-        self.b((scale as u8) << 6 | ((index.code() & 7) << 3) | (base & 7));
+        }
+    }
+
+    fn displacement(&mut self, mode: u8, disp: i32) {
         match mode {
             1 => self.b(disp as u8),
             2 => self.le32(disp),
@@ -872,19 +848,35 @@ impl Encoder {
         }
     }
 
+    fn mem_base(&mut self, reg: u8, base: u8, disp: i32) {
+        let mode = Self::disp_mode(base, disp);
+        self.modrm(mode, reg, base);
+        if base & 7 == 4 {
+            self.b(0x24); // rsp/r12 base with no index
+        }
+        self.displacement(mode, disp);
+    }
+
+    fn mem_indexed(&mut self, reg: u8, base: u8, index: Reg, scale: Scale, disp: i32) {
+        let mode = Self::disp_mode(base, disp);
+        self.modrm(mode, reg, 4);
+        self.b((scale as u8) << 6 | ((index.code() & 7) << 3) | (base & 7));
+        self.displacement(mode, disp);
+    }
+
     fn mem(&mut self, reg: u8, addr: Mem) {
         match addr {
-            Mem::Frame(off) => self.mem_rbp(reg, off.disp()),
-            Mem::Incoming(off) => self.mem_rbp(reg, off.disp()),
-            Mem::Outgoing(off) => self.mem_rsp(reg, off.disp()),
-            Mem::Indirect(base) => self.mem_indirect(reg, base.code()),
+            Mem::Frame(off) => self.mem_base(reg, RBP_CODE, off.disp()),
+            Mem::Incoming(off) => self.mem_base(reg, RBP_CODE, off.disp()),
+            Mem::Outgoing(off) => self.mem_base(reg, RSP_CODE, off.disp()),
+            Mem::Indirect(base) => self.mem_base(reg, base.code(), 0),
             Mem::Indexed { base, index, scale, disp } => {
                 self.mem_indexed(reg, base.code(), index, scale, disp)
             }
         }
     }
 
-    // an x87 memory form: `opcode /ext`, REX only for an extended base
+    // An x87 memory form uses REX only for extended address registers.
     fn x87_mem(&mut self, opcode: u8, ext: u8, addr: Mem) {
         self.rex_mem(false, 0, addr, false);
         self.b(opcode);
@@ -999,7 +991,7 @@ impl InstSink for Encoder {
             MInst::LeaFrame { dst, offset } => {
                 self.rex_w(dst.code(), RBP_CODE);
                 self.b(0x8D);
-                self.mem_rbp(dst.code(), offset.disp());
+                self.mem_base(dst.code(), RBP_CODE, offset.disp());
             }
             MInst::Lea { dst, addr } => {
                 self.rex_mem(true, dst.code(), addr, false);
@@ -1069,7 +1061,7 @@ impl InstSink for Encoder {
             MInst::LeaRsp { dst, offset } => {
                 self.rex_w(dst.code(), RSP_CODE);
                 self.b(0x8D);
-                self.mem_rsp(dst.code(), offset.disp());
+                self.mem_base(dst.code(), RSP_CODE, offset.disp());
             }
             MInst::Alu { op, dst, src } => {
                 self.rex_w(src.code(), dst.code());
@@ -2138,12 +2130,29 @@ mod tests {
             bytes,
             vec![
                 // mov rax, qword ptr [rbp+16]
-                0x48, 0x8B, 0x85, 0x10, 0x00, 0x00, 0x00, // mov qword ptr [rsp+0], rax
-                0x48, 0x89, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00,
-                // mov qword ptr [rsp+8], r8
-                0x4C, 0x89, 0x84, 0x24, 0x08, 0x00, 0x00, 0x00,
+                0x48, 0x8B, 0x45, 0x10, // mov qword ptr [rsp+0], rax
+                0x48, 0x89, 0x04, 0x24, // mov qword ptr [rsp+8], r8
+                0x4C, 0x89, 0x44, 0x24, 0x08,
             ]
         );
+    }
+
+    #[test]
+    fn frame_displacements_match_gnu_as_at_signed_byte_boundaries() {
+        for (disp, hex) in [(-129, "48 8d 85 7f ff ff ff"), (-128, "48 8d 45 80")] {
+            assert_golden(
+                MInst::LeaFrame { dst: Reg::Rax, offset: FrameOffset::new(disp) },
+                hex,
+                &format!("lea rax, [rbp{disp:+}]"),
+            );
+        }
+        for (disp, hex) in [(127, "4c 8d 64 24 7f"), (128, "4c 8d a4 24 80 00 00 00")] {
+            assert_golden(
+                MInst::LeaRsp { dst: Reg::R12, offset: OutgoingOffset::new(disp) },
+                hex,
+                &format!("lea r12, [rsp+{disp}]"),
+            );
+        }
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2408,8 +2417,7 @@ mod tests {
         assert_eq!(ours.len(), reference.len(), "instruction count mismatch");
         for (i, (a, b)) in ours.iter().zip(&reference).enumerate() {
             // Normalize jump/call relocation target offsets and `[rsp+0x0]` vs `[rsp]`
-            // (GNU `as` picks disp0/disp8/short-jmp encodings while our encoder uses
-            // uniform disp32/rel32).
+            // (GNU `as` can pick short jumps while our encoder uses rel32).
             let norm = |s: &str| {
                 if s.starts_with('j') || s.starts_with("call") {
                     s.split_whitespace().next().unwrap().to_string()
