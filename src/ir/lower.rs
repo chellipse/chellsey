@@ -25,7 +25,12 @@ fn function(func: &hir::Function) -> Function {
     // Entry block. Its terminator defaults to `ret void`, which an explicit
     // `Ret` item overwrites; `main`'s implicit `ret 0` is already explicit in
     // the HIR (hir-gen), so no special case survives to this stage.
-    let entry = Block { id: BlockId(0), insts: Vec::new(), term: Terminator::Ret(None) };
+    let entry = Block {
+        id: BlockId(0),
+        params: Vec::new(),
+        insts: Vec::new(),
+        term: Terminator::Ret(None),
+    };
     let mut e = Elab {
         blocks: vec![entry],
         current: 0,
@@ -80,8 +85,12 @@ impl Elab {
     /// Append a fresh, open block (default `ret void` terminator) and return its id.
     fn new_block(&mut self) -> BlockId {
         let id = BlockId(self.blocks.len() as u32);
-        self.blocks
-            .push(Block { id, insts: Vec::new(), term: Terminator::Ret(None) });
+        self.blocks.push(Block {
+            id,
+            params: Vec::new(),
+            insts: Vec::new(),
+            term: Terminator::Ret(None),
+        });
         id
     }
 

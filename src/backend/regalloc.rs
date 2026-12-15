@@ -39,7 +39,11 @@ fn registers<'a>(values: impl Iterator<Item = &'a Value>) -> impl Iterator<Item 
 /// in the instruction's expansion. Dead defs still occupy their write
 /// point. Unreachable definitions span the entire numbering so their
 /// emitted code can retain distinct homes without affecting reachable
-/// dataflow.
+/// dataflow. A block parameter is defined on entry to its block and is
+/// also written by each incoming edge, so its interval covers every
+/// predecessor's terminator, where the edge arguments are read: an edge's
+/// arguments, its parameters and the values live across it never share a
+/// home.
 pub fn live_intervals(func: &Function) -> Vec<LiveInterval> {
     let cfg = Cfg::new(func);
     let (successors, order) = (&cfg.succs, &cfg.rpo);
@@ -49,6 +53,7 @@ pub fn live_intervals(func: &Function) -> Vec<LiveInterval> {
     for &b in order {
         let block = &func.blocks[b];
         let state = &mut states[b];
+        state.defs.extend(block.params.iter().map(|p| p.reg));
         for inst in &block.insts {
             state
                 .live_in
@@ -96,7 +101,8 @@ pub fn live_intervals(func: &Function) -> Vec<LiveInterval> {
     let mut point = 0;
     for &b in order {
         let block = &func.blocks[b];
-        for &reg in &states[b].live_in {
+        let params = block.params.iter().map(|p| p.reg);
+        for reg in states[b].live_in.iter().copied().chain(params) {
             touch(reg, point);
         }
         for inst in &block.insts {
@@ -106,14 +112,22 @@ pub fn live_intervals(func: &Function) -> Vec<LiveInterval> {
             }
         }
         point += 1;
-        for reg in registers(block.term.uses()).chain(states[b].live_out.iter().copied()) {
+        // the edges write their targets' parameters here
+        let written = successors[b]
+            .iter()
+            .flat_map(|&s| func.blocks[s].params.iter().map(|p| p.reg));
+        for reg in registers(block.term.uses())
+            .chain(states[b].live_out.iter().copied())
+            .chain(written)
+        {
             touch(reg, point);
         }
         point += 1;
     }
     for (b, block) in func.blocks.iter().enumerate() {
         if !cfg.reachable(b) {
-            for reg in block.insts.iter().filter_map(|inst| inst.dst()) {
+            let params = block.params.iter().map(|p| p.reg);
+            for reg in params.chain(block.insts.iter().filter_map(|inst| inst.dst())) {
                 touch(reg, 0);
                 touch(reg, usize::MAX);
             }
@@ -498,7 +512,12 @@ mod tests {
             blocks: blocks
                 .into_iter()
                 .enumerate()
-                .map(|(b, (insts, term))| Block { id: BlockId(b as u32), insts, term })
+                .map(|(b, (insts, term))| Block {
+                    params: vec![],
+                    id: BlockId(b as u32),
+                    insts,
+                    term,
+                })
                 .collect(),
             span: Span { start: 0, end: 0, src: 0 },
         };
@@ -507,6 +526,29 @@ mod tests {
 
     fn range(id: u32, first: usize, last: usize) -> LiveInterval {
         LiveInterval { reg: RegId(id), first, last }
+    }
+
+    // bb0 enters the loop bb1(%1) with %0; bb1 feeds %2 back. The parameter
+    // is live from bb0's terminator, where the edge writes it, so it never
+    // shares a home with the argument %0 read there.
+    #[test]
+    fn block_parameter_lives_from_each_incoming_edge() {
+        use crate::ir::analysis::build::{Builder, r};
+        let mut f = Builder::new(&[], Some(crate::ir::AbiParam::i64()));
+        let (head, exit) = (f.block(), f.block());
+        f.add(0, Value::Const(1), Value::Const(0))
+            .jump(head, vec![r(0)]);
+        f.at(head).param(1, Type::I64).add(2, r(1), Value::Const(1));
+        f.term(Terminator::CondBr {
+            cond: r(2),
+            then_bb: crate::ir::BlockCall { block: head, args: vec![r(2)] },
+            else_bb: crate::ir::BlockCall::new(exit),
+        });
+        f.at(exit).ret(Some(r(1)));
+        let got = live_intervals(&f.finish().funcs[0]);
+        assert_eq!(got, [range(0, 1, 2), range(1, 2, 7), range(2, 4, 5)]);
+        let (homes, count) = pack_slots(got);
+        assert_eq!((homes[0].1 != homes[1].1, count), (true, 2));
     }
 
     #[test]

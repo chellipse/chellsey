@@ -44,17 +44,21 @@ pub fn verify(program: &Program) -> Result<(), String> {
     Ok(())
 }
 
+// `inst: None` is a block parameter, defined on entry before instruction 0
 #[derive(Clone, Copy)]
 struct DefSite {
     block: usize,
-    inst: usize,
+    inst: Option<usize>,
 }
 
 // Coarse value shape tracked per defined register so call arguments and
-// returns can be verified against `Signature` without C typing.
+// returns can be verified against `Signature` without C typing. Integer and
+// pointer values are one class: every one is a canonical 64-bit register,
+// and the ABI plan normalizes a narrow argument or return at the boundary,
+// so any of them may pass where any integer or pointer is expected.
 #[derive(Clone, Copy)]
 enum ValShape {
-    IntPtr(usize),
+    IntPtr,
     Float(Type),
 }
 
@@ -65,7 +69,7 @@ impl ValShape {
         } else if matches!(ty, Type::Void | Type::Agg { .. }) {
             Err(format!("non-scalar value type {ty}"))
         } else {
-            Ok(Self::IntPtr(ty.size()))
+            Ok(Self::IntPtr)
         }
     }
 
@@ -75,7 +79,7 @@ impl ValShape {
         }
         match self {
             Self::Float(ty) => target.is_float() && ty == target,
-            Self::IntPtr(bytes) => !target.is_float() && bytes <= target.size(),
+            Self::IntPtr => !target.is_float(),
         }
     }
 
@@ -181,10 +185,28 @@ fn verify_fn(
         if block.id.0 as usize != i {
             return Err(format!("block {} is stored at index {i}", block.id));
         }
+        if i == 0 && !block.params.is_empty() {
+            return Err("entry block bb0 takes parameters".into());
+        }
+        for param in &block.params {
+            if matches!(param.ty, Type::Void | Type::Agg { .. } | Type::F80) {
+                return Err(format!(
+                    "{} parameter {} has unsupported type {}",
+                    block.id, param.reg, param.ty
+                ));
+            }
+            if def_site
+                .insert(param.reg, DefSite { block: i, inst: None })
+                .is_some()
+            {
+                return Err(format!("register {} defined more than once", param.reg));
+            }
+            def_shape.insert(param.reg, ValShape::of_type(param.ty)?);
+        }
         for (k, inst) in block.insts.iter().enumerate() {
             if let Some(dst) = inst.dst()
                 && def_site
-                    .insert(dst, DefSite { block: i, inst: k })
+                    .insert(dst, DefSite { block: i, inst: Some(k) })
                     .is_some()
             {
                 return Err(format!("register {dst} defined more than once"));
@@ -209,10 +231,12 @@ fn verify_fn(
             if bb.0 == 0 {
                 return Err(format!("{} branches to entry block bb0", block.id));
             }
-            if !edge.args.is_empty() {
+            let takes = func.blocks[bb.0 as usize].params.len();
+            if edge.args.len() != takes {
                 return Err(format!(
-                    "{} passes arguments to {bb}, which takes no parameters",
-                    block.id
+                    "{} passes {} argument(s) to {bb}, which takes {takes}",
+                    block.id,
+                    edge.args.len()
                 ));
             }
         }
@@ -234,6 +258,14 @@ fn verify_fn(
         }
         for v in block.term.uses() {
             check_availability(v, i, None, &def_site, &reachable, &dom, &unreachable_dom)?;
+        }
+        // an edge argument is stored into its parameter: the same class rule
+        for edge in block.term.edges() {
+            let params = &func.blocks[edge.block.0 as usize].params;
+            for (k, (arg, param)) in edge.args.iter().zip(params).enumerate() {
+                let ctx = format!("{} argument {k} to {}", block.id, edge.block);
+                check_store_value(arg, param.ty, &def_shape, &ctx)?;
+            }
         }
         match (&block.term, decl.sig.ret) {
             (Terminator::Ret(None), Some(_)) if reachable[i] => {
@@ -279,7 +311,7 @@ fn verify_inst_contract(
             if matches!(ty, Type::Void | Type::Agg { .. }) || ty.is_float() {
                 return Err(format!("invalid integer operand type {ty}"));
             }
-            Ok(Some((*dst, ValShape::IntPtr(1))))
+            Ok(Some((*dst, ValShape::IntPtr)))
         }
         InstKind::FBin { dst, ty, .. } | InstKind::FNeg { dst, ty, .. } => {
             if !ty.is_float() {
@@ -291,15 +323,12 @@ fn verify_inst_contract(
             if !ty.is_float() {
                 return Err(format!("invalid float operand type {ty}"));
             }
-            Ok(Some((*dst, ValShape::IntPtr(1))))
+            Ok(Some((*dst, ValShape::IntPtr)))
         }
         InstKind::Convert { dst, kind, .. } => {
-            let shape = match (kind, kind.float_sides().1) {
-                (_, Some(t)) => ValShape::Float(t),
-                (CastKind::Sext8 | CastKind::Zext8, _) => ValShape::IntPtr(1),
-                (CastKind::Sext16 | CastKind::Zext16, _) => ValShape::IntPtr(2),
-                (CastKind::Sext32 | CastKind::Zext32, _) => ValShape::IntPtr(4),
-                _ => ValShape::IntPtr(8),
+            let shape = match kind.float_sides().1 {
+                Some(t) => ValShape::Float(t),
+                None => ValShape::IntPtr,
             };
             Ok(Some((*dst, shape)))
         }
@@ -333,18 +362,18 @@ fn verify_inst_contract(
             }
             Ok(None)
         }
-        InstKind::SlotAddr { dst, .. } => Ok(Some((*dst, ValShape::IntPtr(Type::Ptr.size())))),
+        InstKind::SlotAddr { dst, .. } => Ok(Some((*dst, ValShape::IntPtr))),
         InstKind::FuncAddr { dst, func } => {
             if decls.get(*func).is_none() {
                 return Err(format!("address of nonexistent declaration {func}"));
             }
-            Ok(Some((*dst, ValShape::IntPtr(Type::Ptr.size()))))
+            Ok(Some((*dst, ValShape::IntPtr)))
         }
         InstKind::GlobalAddr { dst, global } => {
             if globals.get(*global).is_none() {
                 return Err(format!("address of nonexistent global {global}"));
             }
-            Ok(Some((*dst, ValShape::IntPtr(Type::Ptr.size()))))
+            Ok(Some((*dst, ValShape::IntPtr)))
         }
         InstKind::LoadPtr { dst, ty, .. } => {
             if matches!(ty, Type::Void | Type::Agg { .. }) {
@@ -707,13 +736,14 @@ fn check_availability(
         return Err(format!("use of undefined register {n}"));
     };
     if def.block == use_block {
-        if let Some(use_idx) = use_inst {
-            if def.inst == use_idx {
+        // a parameter (`inst: None`) is defined before everything in its block
+        if let (Some(use_idx), Some(def_idx)) = (use_inst, def.inst) {
+            if def_idx == use_idx {
                 return Err(format!(
                     "register {n} used by its own definition in bb{use_block}"
                 ));
             }
-            if def.inst > use_idx {
+            if def_idx > use_idx {
                 return Err(format!(
                     "register {n} used before its definition in bb{use_block}"
                 ));
@@ -810,6 +840,7 @@ mod tests {
     #[test]
     fn accepts_well_formed() {
         let block = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
             term: Terminator::Ret(Some(reg(0))),
@@ -825,6 +856,7 @@ mod tests {
     #[test]
     fn rejects_dangling_branch_target() {
         let block = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![],
             term: Terminator::br(BlockId(7)),
@@ -929,6 +961,7 @@ mod tests {
     #[test]
     fn rejects_undefined_register_use() {
         let block = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![],
             term: Terminator::Ret(Some(reg(3))),
@@ -939,6 +972,7 @@ mod tests {
     #[test]
     fn rejects_double_definition() {
         let block = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![
                 ibin(0, Value::Const(1), Value::Const(2)),
@@ -966,7 +1000,12 @@ mod tests {
                 span: span(),
             },
         ];
-        let block = Block { id: BlockId(0), insts, term: Terminator::Ret(Some(reg(0))) };
+        let block = Block {
+            params: vec![],
+            id: BlockId(0),
+            insts,
+            term: Terminator::Ret(Some(reg(0))),
+        };
         assert!(verify(&func(vec![Type::I32], vec![block])).is_ok());
     }
 
@@ -976,13 +1015,19 @@ mod tests {
             kind: InstKind::Store { slot: SlotId(1), val: Value::Const(7), ty: Type::I32 },
             span: span(),
         };
-        let block = Block { id: BlockId(0), insts: vec![inst], term: Terminator::Ret(None) };
+        let block = Block {
+            params: vec![],
+            id: BlockId(0),
+            insts: vec![inst],
+            term: Terminator::Ret(None),
+        };
         assert!(verify(&func(vec![Type::I32], vec![block])).is_err());
     }
 
     #[test]
     fn rejects_use_before_def_in_same_block() {
         let block = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![
                 ibin(1, reg(0), Value::Const(1)),
@@ -996,6 +1041,7 @@ mod tests {
     #[test]
     fn rejects_self_referential_instruction() {
         let block = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![ibin(0, reg(0), Value::Const(1))],
             term: Terminator::Ret(Some(reg(0))),
@@ -1007,6 +1053,7 @@ mod tests {
     fn accepts_dominating_def_across_diamond() {
         let blocks = vec![
             Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
                 term: Terminator::CondBr {
@@ -1016,16 +1063,19 @@ mod tests {
                 },
             },
             Block {
+                params: vec![],
                 id: BlockId(1),
                 insts: vec![ibin(1, reg(0), Value::Const(3))],
                 term: Terminator::br(BlockId(3)),
             },
             Block {
+                params: vec![],
                 id: BlockId(2),
                 insts: vec![ibin(2, reg(0), Value::Const(4))],
                 term: Terminator::br(BlockId(3)),
             },
             Block {
+                params: vec![],
                 id: BlockId(3),
                 insts: vec![ibin(3, reg(0), Value::Const(5))],
                 term: Terminator::Ret(Some(reg(3))),
@@ -1038,6 +1088,7 @@ mod tests {
     fn rejects_use_across_sibling_branches() {
         let blocks = vec![
             Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![],
                 term: Terminator::CondBr {
@@ -1047,11 +1098,13 @@ mod tests {
                 },
             },
             Block {
+                params: vec![],
                 id: BlockId(1),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
                 term: Terminator::Ret(Some(reg(0))),
             },
             Block {
+                params: vec![],
                 id: BlockId(2),
                 insts: vec![ibin(1, reg(0), Value::Const(3))],
                 term: Terminator::Ret(Some(reg(1))),
@@ -1064,6 +1117,7 @@ mod tests {
     fn rejects_use_at_join_defined_only_on_one_branch() {
         let blocks = vec![
             Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![],
                 term: Terminator::CondBr {
@@ -1073,16 +1127,19 @@ mod tests {
                 },
             },
             Block {
+                params: vec![],
                 id: BlockId(1),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
                 term: Terminator::br(BlockId(3)),
             },
             Block {
+                params: vec![],
                 id: BlockId(2),
                 insts: vec![],
                 term: Terminator::br(BlockId(3)),
             },
             Block {
+                params: vec![],
                 id: BlockId(3),
                 insts: vec![],
                 term: Terminator::Ret(Some(reg(0))),
@@ -1095,11 +1152,13 @@ mod tests {
     fn rejects_use_in_loop_header_defined_in_body() {
         let blocks = vec![
             Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![],
                 term: Terminator::br(BlockId(1)),
             },
             Block {
+                params: vec![],
                 id: BlockId(1),
                 insts: vec![],
                 term: Terminator::CondBr {
@@ -1109,11 +1168,13 @@ mod tests {
                 },
             },
             Block {
+                params: vec![],
                 id: BlockId(2),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
                 term: Terminator::br(BlockId(1)),
             },
             Block {
+                params: vec![],
                 id: BlockId(3),
                 insts: vec![],
                 term: Terminator::Ret(Some(Value::Const(0))),
@@ -1127,6 +1188,7 @@ mod tests {
         // bb0 enters both bb1 and bb2, which mutually branch to each other.
         let blocks = vec![
             Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
                 term: Terminator::CondBr {
@@ -1136,6 +1198,7 @@ mod tests {
                 },
             },
             Block {
+                params: vec![],
                 id: BlockId(1),
                 insts: vec![ibin(1, reg(0), Value::Const(10))],
                 term: Terminator::CondBr {
@@ -1145,6 +1208,7 @@ mod tests {
                 },
             },
             Block {
+                params: vec![],
                 id: BlockId(2),
                 insts: vec![ibin(2, reg(0), Value::Const(20))],
                 term: Terminator::CondBr {
@@ -1154,6 +1218,7 @@ mod tests {
                 },
             },
             Block {
+                params: vec![],
                 id: BlockId(3),
                 insts: vec![],
                 term: Terminator::Ret(Some(reg(0))),
@@ -1167,6 +1232,7 @@ mod tests {
         // bb0 -> {bb1, bb2}, bb1 <-> bb2: %1 defined in bb1 is not available on bb0 -> bb2.
         let blocks = vec![
             Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![],
                 term: Terminator::CondBr {
@@ -1176,11 +1242,13 @@ mod tests {
                 },
             },
             Block {
+                params: vec![],
                 id: BlockId(1),
                 insts: vec![ibin(1, Value::Const(1), Value::Const(2))],
                 term: Terminator::br(BlockId(2)),
             },
             Block {
+                params: vec![],
                 id: BlockId(2),
                 insts: vec![ibin(2, reg(1), Value::Const(3))],
                 term: Terminator::CondBr {
@@ -1190,6 +1258,7 @@ mod tests {
                 },
             },
             Block {
+                params: vec![],
                 id: BlockId(3),
                 insts: vec![],
                 term: Terminator::Ret(Some(Value::Const(0))),
@@ -1202,11 +1271,13 @@ mod tests {
     fn rejects_reachable_use_of_def_in_unreachable_block() {
         let blocks = vec![
             Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![],
                 term: Terminator::Ret(Some(reg(0))),
             },
             Block {
+                params: vec![],
                 id: BlockId(1),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
                 term: Terminator::Ret(Some(reg(0))),
@@ -1219,11 +1290,13 @@ mod tests {
     fn rejects_use_before_def_inside_unreachable_block() {
         let blocks = vec![
             Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![],
                 term: Terminator::Ret(Some(Value::Const(0))),
             },
             Block {
+                params: vec![],
                 id: BlockId(1),
                 insts: vec![
                     ibin(1, reg(0), Value::Const(1)),
@@ -1239,11 +1312,13 @@ mod tests {
     fn accepts_unreachable_block_using_entry_def() {
         let blocks = vec![
             Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
                 term: Terminator::Ret(Some(reg(0))),
             },
             Block {
+                params: vec![],
                 id: BlockId(1),
                 insts: vec![ibin(1, reg(0), Value::Const(3))],
                 term: Terminator::Ret(Some(reg(1))),
@@ -1269,7 +1344,12 @@ mod tests {
         let f = Function {
             id,
             slots: vec![Type::I64.into()],
-            blocks: vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }],
+            blocks: vec![Block {
+                params: vec![],
+                id: BlockId(0),
+                insts: vec![],
+                term: Terminator::Ret(None),
+            }],
             span: span(),
         };
         assert!(verify(&Program { decls, globals: IdTable::new(), funcs: vec![f] }).is_err());
@@ -1284,6 +1364,7 @@ mod tests {
             span: span(),
         };
         let block = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![bad_load],
             term: Terminator::Ret(None),
@@ -1336,6 +1417,7 @@ mod tests {
                 id: f_id,
                 slots: vec![],
                 blocks: vec![Block {
+                    params: vec![],
                     id: BlockId(0),
                     insts: vec![Inst {
                         kind: InstKind::Call {
@@ -1364,6 +1446,7 @@ mod tests {
                 id: f_id,
                 slots: vec![],
                 blocks: vec![Block {
+                    params: vec![],
                     id: BlockId(0),
                     insts: vec![Inst {
                         kind: InstKind::Call {
@@ -1389,6 +1472,7 @@ mod tests {
                 id: f_id,
                 slots: vec![],
                 blocks: vec![Block {
+                    params: vec![],
                     id: BlockId(0),
                     insts: vec![Inst {
                         kind: InstKind::Call {
@@ -1406,7 +1490,7 @@ mod tests {
         };
         assert!(verify(&void_with_dst).is_err());
 
-        // Passing an un-narrowed i64 register to an i8 parameter.
+        // Passing an un-narrowed i64 register to an i8 parameter (accepted).
         let wide_to_narrow = Program {
             decls: decls.clone(),
             globals: IdTable::new(),
@@ -1414,6 +1498,7 @@ mod tests {
                 id: f_id,
                 slots: vec![Type::I64.into()],
                 blocks: vec![Block {
+                    params: vec![],
                     id: BlockId(0),
                     insts: vec![
                         Inst {
@@ -1440,7 +1525,9 @@ mod tests {
                 span: span(),
             }],
         };
-        assert!(verify(&wide_to_narrow).is_err());
+        // a 64-bit value passes to a narrow parameter: the ABI plan
+        // normalizes it at the call (one integer class)
+        assert!(verify(&wide_to_narrow).is_ok());
 
         // Passing a float constant to an integer parameter.
         let float_to_int = Program {
@@ -1450,6 +1537,7 @@ mod tests {
                 id: f_id,
                 slots: vec![],
                 blocks: vec![Block {
+                    params: vec![],
                     id: BlockId(0),
                     insts: vec![Inst {
                         kind: InstKind::Call {
@@ -1476,6 +1564,7 @@ mod tests {
                     id: f_id,
                     slots: vec![],
                     blocks: vec![Block {
+                        params: vec![],
                         id: BlockId(0),
                         insts: vec![],
                         term: Terminator::Ret(Some(Value::Const(0))),
@@ -1486,6 +1575,7 @@ mod tests {
                     id: f_id,
                     slots: vec![],
                     blocks: vec![Block {
+                        params: vec![],
                         id: BlockId(0),
                         insts: vec![],
                         term: Terminator::Ret(Some(Value::Const(1))),
@@ -1516,7 +1606,7 @@ mod tests {
     }
 
     fn blk(id: u32, insts: Vec<Inst>, term: Terminator) -> Block {
-        Block { id: BlockId(id), insts, term }
+        Block { params: vec![], id: BlockId(id), insts, term }
     }
 
     fn i32_ret() -> Option<AbiParam> {
@@ -1961,7 +2051,8 @@ mod tests {
                 Terminator::Ret(Some(reg(0))),
             )],
         );
-        expect_err(&wide_reg, "return value: register %0 does not match i32");
+        // integer widths are one class: the ABI plan normalizes the return
+        assert!(verify(&wide_reg).is_ok());
         let agg_ret = custom(
             vec![],
             AbiParam::wide(Type::Agg { size: 4, align: 4 }),
@@ -1999,10 +2090,87 @@ mod tests {
                 blk(1, vec![], Terminator::Ret(Some(Value::Const(0)))),
             ],
         );
-        expect_err(
-            &prog,
-            "bb0 passes arguments to bb1, which takes no parameters",
+        expect_err(&prog, "bb0 passes 1 argument(s) to bb1, which takes 0");
+    }
+
+    fn param(reg: u32, ty: Type) -> BlockParam {
+        BlockParam { reg: RegId(reg), ty }
+    }
+
+    fn call(block: u32, args: Vec<Value>) -> BlockCall {
+        BlockCall { block: BlockId(block), args }
+    }
+
+    // bb1(%1: i32) loops on itself, swapping nothing but carrying %1 + 1;
+    // a narrow parameter takes a 64-bit value (one integer class)
+    fn param_loop(args0: Vec<Value>, args1: Vec<Value>, params: Vec<BlockParam>) -> Program {
+        let mut header = blk(
+            1,
+            vec![ibin(2, reg(1), Value::Const(1))],
+            Terminator::CondBr {
+                cond: reg(2),
+                then_bb: call(1, args1),
+                else_bb: call(2, vec![]),
+            },
         );
+        header.params = params;
+        func(
+            vec![Type::I64],
+            vec![
+                blk(
+                    0,
+                    vec![load(0, 0, Type::I64)],
+                    Terminator::Br(call(1, args0)),
+                ),
+                header,
+                blk(2, vec![], Terminator::Ret(Some(reg(1)))),
+            ],
+        )
+    }
+
+    #[test]
+    fn accepts_block_parameters_carried_around_a_loop() {
+        let prog = param_loop(vec![reg(0)], vec![reg(2)], vec![param(1, Type::I32)]);
+        assert!(verify(&prog).is_ok(), "{:?}", verify(&prog));
+    }
+
+    #[test]
+    fn rejects_malformed_block_parameters() {
+        let i32p = || vec![param(1, Type::I32)];
+        let missing = param_loop(vec![], vec![reg(2)], i32p());
+        expect_err(&missing, "bb0 passes 0 argument(s) to bb1, which takes 1");
+        let float_arg = param_loop(vec![Value::FConst(1.0)], vec![reg(2)], i32p());
+        expect_err(
+            &float_arg,
+            "bb0 argument 0 to bb1: float constant stored as i32",
+        );
+        let float_param = param_loop(vec![reg(0)], vec![reg(2)], vec![param(1, Type::F64)]);
+        expect_err(
+            &float_param,
+            "bb0 argument 0 to bb1: register %0 does not match f64",
+        );
+        let f80 = param_loop(vec![reg(0)], vec![reg(2)], vec![param(1, Type::F80)]);
+        expect_err(&f80, "bb1 parameter %1 has unsupported type f80");
+        let redefined = param_loop(vec![reg(0)], vec![reg(2)], vec![param(2, Type::I32)]);
+        expect_err(&redefined, "register %2 defined more than once");
+        // bb2's own parameter %9 is fine in bb2 but not in bb1, which bb2
+        // does not dominate
+        let mut stray = param_loop(vec![reg(0)], vec![reg(2)], i32p());
+        stray.funcs[0].blocks[2].term = Terminator::Ret(Some(reg(9)));
+        stray.funcs[0].blocks[2].params = vec![param(9, Type::I32)];
+        stray.funcs[0].blocks[1].term = Terminator::CondBr {
+            cond: reg(2),
+            then_bb: call(1, vec![reg(2)]),
+            else_bb: call(2, vec![reg(1)]),
+        };
+        assert!(verify(&stray).is_ok(), "{:?}", verify(&stray));
+        stray.funcs[0].blocks[1]
+            .insts
+            .push(ibin(3, reg(9), Value::Const(0)));
+        expect_err(&stray, "register %9 used in bb1 is not available");
+        let mut entry = param_loop(vec![reg(0)], vec![reg(2)], i32p());
+        entry.funcs[0].blocks[0].params = vec![param(7, Type::I64)];
+        expect_err(&entry, "entry block bb0 takes parameters");
     }
 
     #[test]
@@ -2267,7 +2435,12 @@ mod tests {
 
     #[test]
     fn rejects_backend_assumed_slot_operand_and_symbol_violations() {
-        let empty_ret = vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }];
+        let empty_ret = vec![Block {
+            params: vec![],
+            id: BlockId(0),
+            insts: vec![],
+            term: Terminator::Ret(None),
+        }];
 
         // Invalid local slot types: void, zero-sized agg, zero align, non-power-of-two align.
         for bad_slot in [
@@ -2279,7 +2452,12 @@ mod tests {
             assert!(
                 verify(&func(
                     vec![bad_slot],
-                    vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }]
+                    vec![Block {
+                        params: vec![],
+                        id: BlockId(0),
+                        insts: vec![],
+                        term: Terminator::Ret(None)
+                    }]
                 ))
                 .is_err(),
                 "expected rejection for slot type {bad_slot}"
@@ -2288,6 +2466,7 @@ mod tests {
 
         // Load/store wider than its stack slot (would read/write adjacent frame memory).
         let wide_load = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
                 kind: InstKind::Load {
@@ -2303,6 +2482,7 @@ mod tests {
         assert!(verify(&func(vec![Type::I8], vec![wide_load])).is_err());
 
         let wide_store = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
                 kind: InstKind::Store { slot: SlotId(0), val: Value::Const(1), ty: Type::I32 },
@@ -2314,6 +2494,7 @@ mod tests {
 
         // Float types on integer-only instructions and float operands on integer/ptr/condbr ops.
         let float_ibin_ty = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
                 kind: InstKind::IBin {
@@ -2331,6 +2512,7 @@ mod tests {
         assert!(verify(&func(vec![], vec![float_ibin_ty])).is_err());
 
         let float_icmp_ty = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
                 kind: InstKind::ICmp {
@@ -2347,6 +2529,7 @@ mod tests {
         assert!(verify(&func(vec![], vec![float_icmp_ty])).is_err());
 
         let float_operand_ibin = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![ibin(0, Value::FConst(1.0), Value::Const(2))],
             term: Terminator::Ret(None),
@@ -2354,6 +2537,7 @@ mod tests {
         assert!(verify(&func(vec![], vec![float_operand_ibin])).is_err());
 
         let float_convert = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
                 kind: InstKind::Convert {
@@ -2368,6 +2552,7 @@ mod tests {
         assert!(verify(&func(vec![], vec![float_convert])).is_err());
 
         let float_addr = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
                 kind: InstKind::LoadPtr {
@@ -2383,6 +2568,7 @@ mod tests {
         assert!(verify(&func(vec![], vec![float_addr])).is_err());
 
         let float_store_to_int = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
                 kind: InstKind::Store { slot: SlotId(0), val: Value::FConst(1.0), ty: Type::I64 },
@@ -2394,6 +2580,7 @@ mod tests {
 
         let float_condbr = vec![
             Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![],
                 term: Terminator::CondBr {
@@ -2403,6 +2590,7 @@ mod tests {
                 },
             },
             Block {
+                params: vec![],
                 id: BlockId(1),
                 insts: vec![],
                 term: Terminator::Ret(Some(Value::Const(0))),
@@ -2411,18 +2599,24 @@ mod tests {
         assert!(verify(&func(vec![], float_condbr)).is_err());
 
         // Reachable `Ret(None)` in a non-void function.
-        let nonvoid_ret_none =
-            vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }];
+        let nonvoid_ret_none = vec![Block {
+            params: vec![],
+            id: BlockId(0),
+            insts: vec![],
+            term: Terminator::Ret(None),
+        }];
         assert!(verify(&func(vec![], nonvoid_ret_none)).is_err());
 
         // Entry block bb0 cannot have predecessors.
         let branch_to_entry = vec![
             Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![],
                 term: Terminator::br(BlockId(1)),
             },
             Block {
+                params: vec![],
                 id: BlockId(1),
                 insts: vec![],
                 term: Terminator::br(BlockId(0)),
@@ -2432,6 +2626,7 @@ mod tests {
 
         // Narrower Load/Store type that still disagrees with slot type.
         let narrow_load_of_i64 = Block {
+            params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
                 kind: InstKind::Load {
@@ -2449,16 +2644,19 @@ mod tests {
         // Use of a def from a disjoint unreachable block.
         let disjoint_unreachable = vec![
             Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![],
                 term: Terminator::Ret(Some(Value::Const(0))),
             },
             Block {
+                params: vec![],
                 id: BlockId(1),
                 insts: vec![ibin(0, Value::Const(1), Value::Const(2))],
                 term: Terminator::Ret(Some(reg(0))),
             },
             Block {
+                params: vec![],
                 id: BlockId(2),
                 insts: vec![ibin(1, reg(0), Value::Const(3))],
                 term: Terminator::Ret(Some(reg(1))),

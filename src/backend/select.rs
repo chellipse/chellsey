@@ -2828,7 +2828,12 @@ mod tests {
             },
             span: span(),
         });
-        let block = Block { id: BlockId(0), insts, term: Terminator::Ret(Some(value)) };
+        let block = Block {
+            params: vec![],
+            id: BlockId(0),
+            insts,
+            term: Terminator::Ret(Some(value)),
+        };
         let func = Function { id, slots: vec![], blocks: vec![block], span: span() };
         let mut prog = Program { decls, globals: IdTable::new(), funcs: vec![func] };
         let frame_size = |share, prog: &Program| {
@@ -2890,6 +2895,7 @@ mod tests {
             id: seven_id,
             slots: vec![Type::I32.into(); 7],
             blocks: vec![Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![],
                 term: Terminator::Ret(Some(Value::Const(0))),
@@ -2919,7 +2925,12 @@ mod tests {
         let caller = Function {
             id: caller_id,
             slots: vec![],
-            blocks: vec![Block { id: BlockId(0), insts: calls, term: Terminator::Ret(None) }],
+            blocks: vec![Block {
+                params: vec![],
+                id: BlockId(0),
+                insts: calls,
+                term: Terminator::Ret(None),
+            }],
             span: span(),
         };
         let prog = select_program(&Program {
@@ -2981,7 +2992,12 @@ mod tests {
         let func = Function {
             id: caller_id,
             slots: vec![],
-            blocks: vec![Block { id: BlockId(0), insts: vec![call], term: Terminator::Ret(None) }],
+            blocks: vec![Block {
+                params: vec![],
+                id: BlockId(0),
+                insts: vec![call],
+                term: Terminator::Ret(None),
+            }],
             span: span(),
         };
         let prog =
@@ -3013,13 +3029,19 @@ mod tests {
         let callee = Function {
             id: narrow_id,
             slots,
-            blocks: vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }],
+            blocks: vec![Block {
+                params: vec![],
+                id: BlockId(0),
+                insts: vec![],
+                term: Terminator::Ret(None),
+            }],
             span: span(),
         };
         let caller = Function {
             id: caller_id,
             slots: vec![],
             blocks: vec![Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![Inst {
                     kind: InstKind::Call {
@@ -3100,6 +3122,7 @@ mod tests {
             id: f_id,
             slots: vec![],
             blocks: vec![Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![call],
                 term: Terminator::Ret(Some(Value::Reg(RegId(0)))),
@@ -3181,6 +3204,7 @@ mod tests {
             id: caller,
             slots: vec![],
             blocks: vec![Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![
                     Inst {
@@ -3282,6 +3306,7 @@ mod tests {
             id: f_id,
             slots: vec![],
             blocks: vec![Block {
+                params: vec![],
                 id: BlockId(0),
                 insts: vec![Inst {
                     kind: InstKind::IBin {
@@ -3318,7 +3343,12 @@ mod tests {
                 Type::I64.into(),
                 Type::Agg { size: usize::MAX, align: 16 }.into(),
             ],
-            blocks: vec![Block { id: BlockId(0), insts: vec![], term: Terminator::Ret(None) }],
+            blocks: vec![Block {
+                params: vec![],
+                id: BlockId(0),
+                insts: vec![],
+                term: Terminator::Ret(None),
+            }],
             span: span(),
         };
         assert!(
@@ -3354,6 +3384,7 @@ mod tests {
                 id: f_id,
                 slots: vec![Type::F64.into()],
                 blocks: vec![Block {
+                    params: vec![],
                     id: BlockId(0),
                     insts: vec![Inst { kind: bad_inst, span: span() }],
                     term: Terminator::Ret(None),
@@ -3409,6 +3440,7 @@ mod tests {
                 id: f_id,
                 slots: vec![],
                 blocks: vec![Block {
+                    params: vec![],
                     id: BlockId(0),
                     insts: vec![
                         Inst {
@@ -3454,6 +3486,7 @@ mod tests {
                 id: f_id,
                 slots: vec![],
                 blocks: vec![Block {
+                    params: vec![],
                     id: BlockId(0),
                     insts: vec![Inst {
                         kind: InstKind::SlotAddr { dst: RegId(0), slot: SlotId(5) },
@@ -3473,6 +3506,7 @@ mod tests {
                 id: f_id,
                 slots: vec![],
                 blocks: vec![Block {
+                    params: vec![],
                     id: BlockId(0),
                     insts: vec![Inst {
                         kind: InstKind::Call {
@@ -3542,6 +3576,7 @@ mod tests {
                 id: f_id,
                 slots: vec![],
                 blocks: vec![Block {
+                    params: vec![],
                     id: BlockId(0),
                     insts: vec![
                         Inst {

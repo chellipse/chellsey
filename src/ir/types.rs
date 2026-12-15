@@ -439,9 +439,10 @@ impl Callee {
     }
 }
 
-/// One CFG edge: the successor block and the values it passes. No block
-/// takes parameters yet, so `args` is always empty (the verifier rejects
-/// anything else).
+/// One CFG edge: the successor block and the values it passes to that
+/// block's parameters, one per parameter in order. The edge assigns them
+/// all at once (a parallel copy): every argument is read before any
+/// parameter is written, so `br bb1(%b, %a)` into `bb1(%a, %b)` swaps.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockCall {
     pub block: BlockId,
@@ -575,9 +576,20 @@ impl Terminator {
     }
 }
 
+/// A block parameter: a register of scalar type `ty` (never `f80`, `void`
+/// or an aggregate) defined on entry to its block by the matching argument
+/// of whichever edge entered it. The SSA form's join; the entry block has
+/// none.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockParam {
+    pub reg: RegId,
+    pub ty: Type,
+}
+
 #[derive(Debug)]
 pub struct Block {
     pub id: BlockId,
+    pub params: Vec<BlockParam>,
     pub insts: Vec<Inst>,
     pub term: Terminator,
 }
@@ -679,7 +691,18 @@ fn fmt_block(
     globals: &IdTable<GlobalId, GlobalDecl>,
     block: &Block,
 ) -> fmt::Result {
-    writeln!(f, "{}:", block.id)?;
+    write!(f, "{}", block.id)?;
+    if !block.params.is_empty() {
+        f.write_str("(")?;
+        for (i, p) in block.params.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{}: {}", p.reg, p.ty)?;
+        }
+        f.write_str(")")?;
+    }
+    writeln!(f, ":")?;
     for inst in &block.insts {
         write!(f, "    ")?;
         fmt_inst(f, decls, globals, &inst.kind)?;

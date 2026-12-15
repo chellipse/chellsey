@@ -405,6 +405,9 @@ pub(crate) fn reg_bound(func: &Function) -> u32 {
         }
     };
     for block in &func.blocks {
+        for param in &block.params {
+            see(&Value::Reg(param.reg));
+        }
         for inst in &block.insts {
             if let Some(dst) = inst.dst() {
                 see(&Value::Reg(dst));
@@ -416,13 +419,22 @@ pub(crate) fn reg_bound(func: &Function) -> u32 {
     bound
 }
 
-/// Where a register is defined or used: an instruction of a block, or
-/// (`inst: None`) its terminator.
+/// Where in its block a register is defined or used.
+#[allow(dead_code)] // consumer: mem2reg (B3)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum At {
+    Param(usize),
+    Inst(usize),
+    Term,
+}
+
+/// Where a register is defined (a block parameter or an instruction) or
+/// used (an instruction or the terminator, edge arguments included).
 #[allow(dead_code)] // consumer: mem2reg (B3)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Site {
     pub block: usize,
-    pub inst: Option<usize>,
+    pub at: At,
 }
 
 /// Every register's definition and uses (one use per operand occurrence,
@@ -441,8 +453,11 @@ impl DefUse {
         let mut defs = vec![None; bound];
         let mut uses = vec![Vec::new(); bound];
         for (b, block) in func.blocks.iter().enumerate() {
+            for (k, param) in block.params.iter().enumerate() {
+                defs[param.reg.0 as usize] = Some(Site { block: b, at: At::Param(k) });
+            }
             for (i, inst) in block.insts.iter().enumerate() {
-                let site = Site { block: b, inst: Some(i) };
+                let site = Site { block: b, at: At::Inst(i) };
                 if let Some(dst) = inst.dst() {
                     defs[dst.0 as usize] = Some(site);
                 }
@@ -454,7 +469,7 @@ impl DefUse {
             }
             for v in block.term.uses() {
                 if let Value::Reg(r) = v {
-                    uses[r.0 as usize].push(Site { block: b, inst: None });
+                    uses[r.0 as usize].push(Site { block: b, at: At::Term });
                 }
             }
         }
@@ -559,13 +574,14 @@ pub(crate) fn remove_unreachable(func: &mut Function) -> bool {
 }
 
 /// Renumber registers densely from `%0`, in order of definition (block,
-/// then instruction order).
+/// then its parameters before its instructions).
 #[allow(dead_code)] // consumers: mem2reg (B3), before frame layout
 pub(crate) fn renumber_regs(func: &mut Function) {
     let mut new_id: Vec<Option<RegId>> = vec![None; reg_bound(func) as usize];
     let mut next = 0;
-    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
-        if let Some(dst) = inst.dst() {
+    for block in &func.blocks {
+        let params = block.params.iter().map(|p| p.reg);
+        for dst in params.chain(block.insts.iter().filter_map(Inst::dst)) {
             new_id[dst.0 as usize] = Some(RegId(next));
             next += 1;
         }
@@ -576,6 +592,9 @@ pub(crate) fn renumber_regs(func: &mut Function) {
         }
     };
     for block in &mut func.blocks {
+        for param in &mut block.params {
+            param.reg = new_id[param.reg.0 as usize].expect("renamed above");
+        }
         for inst in &mut block.insts {
             if let Some(dst) = inst.kind.dst_mut() {
                 *dst = new_id[dst.0 as usize].expect("renamed above");
@@ -651,7 +670,12 @@ pub(crate) fn split_critical_edges(
             }
             let id = BlockId((first_new + added.len()) as u32);
             let target = std::mem::replace(edge, BlockCall::new(id));
-            added.push(Block { id, insts: Vec::new(), term: Terminator::Br(target) });
+            added.push(Block {
+                params: vec![],
+                id,
+                insts: Vec::new(),
+                term: Terminator::Br(target),
+            });
         }
     }
     let count = added.len();
@@ -705,9 +729,12 @@ pub(crate) mod build {
         // a new block, `ret void` until given a terminator
         pub(crate) fn block(&mut self) -> BlockId {
             let id = BlockId(self.func.blocks.len() as u32);
-            self.func
-                .blocks
-                .push(Block { id, insts: Vec::new(), term: Terminator::Ret(None) });
+            self.func.blocks.push(Block {
+                params: vec![],
+                id,
+                insts: Vec::new(),
+                term: Terminator::Ret(None),
+            });
             id
         }
 
@@ -757,6 +784,17 @@ pub(crate) mod build {
 
         pub(crate) fn ret(&mut self, v: Option<Value>) -> &mut Self {
             self.term(Terminator::Ret(v))
+        }
+
+        // a parameter of the current block
+        pub(crate) fn param(&mut self, reg: u32, ty: Type) -> &mut Self {
+            let param = BlockParam { reg: RegId(reg), ty };
+            self.func.blocks[self.cur].params.push(param);
+            self
+        }
+
+        pub(crate) fn jump(&mut self, to: BlockId, args: Vec<Value>) -> &mut Self {
+            self.term(Terminator::Br(BlockCall { block: to, args }))
         }
 
         pub(crate) fn finish(self) -> Program {
@@ -864,10 +902,10 @@ mod tests {
         let func = &mut prog.funcs[0];
         assert_eq!(reg_bound(func), 3);
         let du = DefUse::new(func);
-        let at = |inst| Site { block: 0, inst };
-        assert_eq!(du.def(RegId(1)), Some(at(Some(1))));
-        assert_eq!(du.uses(RegId(0)), &[at(Some(1)), at(Some(1))]);
-        assert_eq!(du.uses(RegId(2)), &[at(None)]);
+        let at = |at| Site { block: 0, at };
+        assert_eq!(du.def(RegId(1)), Some(at(At::Inst(1))));
+        assert_eq!(du.uses(RegId(0)), &[at(At::Inst(1)), at(At::Inst(1))]);
+        assert_eq!(du.uses(RegId(2)), &[at(At::Term)]);
         assert_eq!(du.def(RegId(9)), None);
         assert!(du.uses(RegId(9)).is_empty());
 
@@ -880,6 +918,43 @@ mod tests {
         assert!(
             text.contains("%1 = add i64 7, 7\n    %2 = add i64 7, 3\n    ret %2"),
             "{text}"
+        );
+    }
+
+    // block parameters define registers: DefUse, reg_bound and renumbering
+    // see them, and edge arguments are terminator uses
+    #[test]
+    fn block_parameters_are_definitions() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let (head, exit) = (f.block(), f.block());
+        f.load(10, SlotId(0))
+            .jump(head, vec![r(10), Value::Const(0)]);
+        f.at(head)
+            .param(20, Type::I64)
+            .param(21, Type::I64)
+            .add(22, r(20), r(21))
+            .term(Terminator::CondBr {
+                cond: r(22),
+                then_bb: BlockCall { block: head, args: vec![r(21), r(22)] },
+                else_bb: BlockCall::new(exit),
+            });
+        f.at(exit).ret(Some(r(20)));
+        let mut prog = f.finish();
+        let func = &mut prog.funcs[0];
+        assert_eq!(reg_bound(func), 23);
+        let du = DefUse::new(func);
+        assert_eq!(du.def(RegId(21)), Some(Site { block: 1, at: At::Param(1) }));
+        let in_head = |at| Site { block: 1, at };
+        assert_eq!(
+            du.uses(RegId(21)),
+            &[in_head(At::Inst(0)), in_head(At::Term)]
+        );
+        renumber_regs(func);
+        assert_eq!(
+            prog.to_string(),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    br bb1(%0, 0)\n\
+             bb1(%1: i64, %2: i64):\n    %3 = add i64 %1, %2\n    condbr %3, bb1(%2, %3), bb2\n\
+             bb2:\n    ret %1\n}\n"
         );
     }
 
@@ -996,7 +1071,7 @@ mod tests {
                 } else {
                     Terminator::Ret(None)
                 };
-                Block { id: b(i as u32), insts: Vec::new(), term }
+                Block { params: vec![], id: b(i as u32), insts: Vec::new(), term }
             })
             .collect();
         let span = crate::diagnostic::Span { start: 0, end: 0, src: 0 };
@@ -1036,7 +1111,7 @@ mod tests {
             } else {
                 Terminator::br(bb(n))
             };
-            blocks.push(Block { id: a(i), insts: Vec::new(), term });
+            blocks.push(Block { params: vec![], id: a(i), insts: Vec::new(), term });
         }
         for i in 0..=n {
             let term = if i < n {
@@ -1044,7 +1119,7 @@ mod tests {
             } else {
                 Terminator::Ret(None)
             };
-            blocks.push(Block { id: bb(i), insts: Vec::new(), term });
+            blocks.push(Block { params: vec![], id: bb(i), insts: Vec::new(), term });
         }
         let mut func = chain(0);
         func.blocks = blocks;
@@ -1094,7 +1169,7 @@ mod tests {
                 ),
             };
             func.blocks
-                .push(Block { id: b(i as u32), insts: Vec::new(), term });
+                .push(Block { params: vec![], id: b(i as u32), insts: Vec::new(), term });
         }
         func
     }
