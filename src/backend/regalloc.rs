@@ -816,6 +816,16 @@ impl ScanOpts {
         }
     }
 
+    // Stress pool: three caller-saved GPRs, two XMMs, no callee-saved.
+    pub fn restricted3() -> Self {
+        Self {
+            gpr_pool: vec![Reg::R8, Reg::R9, Reg::R10],
+            xmm_pool: vec![Xmm::X2, Xmm::X3],
+            callee_pool: vec![],
+            shuffle_seed: None,
+        }
+    }
+
     // Stress pool: two caller-saved GPRs, one XMM, no callee-saved.
     pub fn restricted() -> Self {
         Self {

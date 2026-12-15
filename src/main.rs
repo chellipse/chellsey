@@ -65,6 +65,11 @@ struct Cli {
     // --virtual-cfg); off by default, objects unchanged.
     #[arg(long = "regalloc", hide = true)]
     regalloc: bool,
+    // Register-allocation stress mode (implies --regalloc): `restricted`
+    // (2 GPRs, 1 XMM), `restricted3` (3 GPRs, 2 XMMs), `spill-all`, or
+    // `shuffle:<seed>` for a permuted allocation order.
+    #[arg(long = "regalloc-stress", hide = true)]
+    regalloc_stress: Option<String>,
     // Comma-separated IR optimization passes, run in order (none by
     // default); a private flag until `-O` levels select them.
     #[arg(long = "passes", value_delimiter = ',', hide = true)]
@@ -619,6 +624,7 @@ fn run() {
                 !cli.no_share_spill_slots,
                 cli.virtual_cfg,
                 cli.regalloc,
+                cli.regalloc_stress.as_deref(),
                 &cli.passes,
             )
         };
@@ -759,6 +765,7 @@ fn compile(
     share_spills: bool,
     virtual_cfg: bool,
     regalloc: bool,
+    regalloc_stress: Option<&str>,
     passes: &[ir::Pass],
 ) -> anyhow::Result<()> {
     let dump = |stage: DumpStage| dumps.contains(&stage);
@@ -810,8 +817,25 @@ fn compile(
         println!("OPT:\n{ir}\n");
     }
 
-    let mode = if regalloc {
-        backend::select::CodegenMode::Regalloc(backend::regalloc::ScanOpts::default_pools())
+    let scan_opts = match regalloc_stress {
+        None => backend::regalloc::ScanOpts::default_pools(),
+        Some("restricted") => backend::regalloc::ScanOpts::restricted(),
+        Some("restricted3") => backend::regalloc::ScanOpts::restricted3(),
+        Some("spill-all") => backend::regalloc::ScanOpts::spill_all(),
+        Some(s) if s.starts_with("shuffle:") => backend::regalloc::ScanOpts {
+            shuffle_seed: Some(
+                s["shuffle:".len()..]
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid regalloc stress seed `{s}`"))?,
+            ),
+            ..backend::regalloc::ScanOpts::default_pools()
+        },
+        Some(other) => {
+            return Err(anyhow::anyhow!("unknown regalloc stress mode `{other}`"));
+        }
+    };
+    let mode = if regalloc || regalloc_stress.is_some() {
+        backend::select::CodegenMode::Regalloc(scan_opts)
     } else if virtual_cfg {
         backend::select::CodegenMode::VirtualCfg
     } else {
