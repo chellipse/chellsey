@@ -1046,9 +1046,22 @@ pub fn vintervals(vfunc: &VFunc) -> Vec<VInterval> {
 // overlap afterwards, per size class.
 pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
     let intervals = vintervals(vfunc);
-    // cheap coalescing hints: a parameter prefers its argument's register
+    // cheap coalescing hints: a parameter prefers its argument's register;
+    // a two-address result prefers its left operand's register
     let mut hints: HashMap<VReg, VReg> = HashMap::new();
     for block in &vfunc.blocks {
+        for inst in &block.insts {
+            let hint = match &inst.kind {
+                VInstKind::IBin { dst, lhs, .. } | VInstKind::FBin { dst, lhs, .. } => {
+                    Some((*dst, *lhs))
+                }
+                VInstKind::Convert { dst, val, .. } => Some((*dst, *val)),
+                _ => None,
+            };
+            if let Some((dst, VOperand::Reg(src))) = hint {
+                hints.entry(dst).or_insert(src);
+            }
+        }
         for edge in block.term.edge_refs() {
             let params = &vfunc.blocks[edge.block.0 as usize].params;
             for (arg, param) in edge.args.iter().zip(params) {
@@ -1851,7 +1864,8 @@ mod tests {
         let (l1, l2) = (a.locs[&vr(1)], a.locs[&vr(2)]);
         assert!(matches!(l1, AllocLoc::Gpr(_)), "{l1:?}");
         assert!(matches!(l2, AllocLoc::Gpr(_)), "{l2:?}");
-        assert_ne!(l1, l2, "def and use at one point overlap");
+        // the dst=lhs hint deliberately reuses the dying operand's register
+        assert_eq!(l1, l2, "two-address hint reuses the lhs register");
     }
 
     #[test]

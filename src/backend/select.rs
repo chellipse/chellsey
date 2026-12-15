@@ -3071,25 +3071,20 @@ impl VFuncSel<'_> {
     }
 
     // The 0/1 `rax` of an fcmp from the flags, NaN-aware (legacy template).
-    fn vfcmp_result(&self, pred: FPred, cc: Cc, code: &mut Vec<MInst>) {
-        code.push(MInst::SetCc { cc, dst: Reg::Rax });
+    fn vfcmp_result(&self, pred: FPred, cc: Cc, rt: Reg, code: &mut Vec<MInst>) {
+        code.push(MInst::SetCc { cc, dst: rt });
         match pred {
             FPred::OEq => {
                 code.push(MInst::SetCc { cc: Cc::Np, dst: Reg::Rcx });
-                code.push(MInst::Alu { op: AluOp::And, dst: Reg::Rax, src: Reg::Rcx });
+                code.push(MInst::Alu { op: AluOp::And, dst: rt, src: Reg::Rcx });
             }
             FPred::UNe => {
                 code.push(MInst::SetCc { cc: Cc::P, dst: Reg::Rcx });
-                code.push(MInst::Alu { op: AluOp::Or, dst: Reg::Rax, src: Reg::Rcx });
+                code.push(MInst::Alu { op: AluOp::Or, dst: rt, src: Reg::Rcx });
             }
             _ => {}
         }
-        code.push(MInst::Extend {
-            dst: Reg::Rax,
-            src: Reg::Rax,
-            width: NarrowWidth::B1,
-            ext: Extend::Zero,
-        });
+        code.push(MInst::Extend { dst: rt, src: rt, width: NarrowWidth::B1, ext: Extend::Zero });
     }
 
     // `rax` (a canonical `u64`) to a float in `xmm0` (legacy template).
@@ -3437,9 +3432,8 @@ impl VFuncSel<'_> {
                         rt
                     }
                     _ => {
-                        let src = self.load_rhs(rhs, rt, code)?;
-                        self.load_operand(lhs, rt, code)?;
-                        match op {
+                        use super::regalloc::AllocLoc;
+                        let emit_op = |code: &mut Vec<MInst>, src: Reg| match op {
                             IBinOp::Add => code.push(MInst::Alu { op: AluOp::Add, dst: rt, src }),
                             IBinOp::Sub => code.push(MInst::Alu { op: AluOp::Sub, dst: rt, src }),
                             IBinOp::Mul => code.push(MInst::IMul { dst: rt, src }),
@@ -3447,6 +3441,35 @@ impl VFuncSel<'_> {
                             IBinOp::Or => code.push(MInst::Alu { op: AluOp::Or, dst: rt, src }),
                             IBinOp::Xor => code.push(MInst::Alu { op: AluOp::Xor, dst: rt, src }),
                             _ => unreachable!("div/rem and shifts handled above"),
+                        };
+                        let commutative = matches!(
+                            op,
+                            IBinOp::Add | IBinOp::Mul | IBinOp::And | IBinOp::Or | IBinOp::Xor
+                        );
+                        let rhs_in_rt = matches!(rhs, VOperand::Reg(r)
+                            if matches!(self.loc_of(*r), AllocLoc::Gpr(g) if g == rt));
+                        if commutative && rhs_in_rt {
+                            // rt already holds the rhs; fold lhs in from the
+                            // other side (commutative ops only)
+                            let src = self.load_rhs(lhs, rt, code)?;
+                            emit_op(code, src);
+                        } else if let VOperand::Const(imm) = rhs
+                            && i32::try_from(*imm).is_ok()
+                            && *op != IBinOp::Mul
+                        {
+                            self.load_operand(lhs, rt, code)?;
+                            let aop = match op {
+                                IBinOp::Add => AluOp::Add,
+                                IBinOp::Sub => AluOp::Sub,
+                                IBinOp::And => AluOp::And,
+                                IBinOp::Or => AluOp::Or,
+                                _ => AluOp::Xor,
+                            };
+                            code.push(MInst::AluImm { op: aop, dst: rt, imm: *imm as i32 });
+                        } else {
+                            let src = self.load_rhs(rhs, rt, code)?;
+                            self.load_operand(lhs, rt, code)?;
+                            emit_op(code, src);
                         }
                         rt
                     }
@@ -3469,14 +3492,18 @@ impl VFuncSel<'_> {
                         code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src });
                     }
                 }
-                code.push(MInst::SetCc { cc: cc_of(*pred), dst: Reg::Rax });
+                let rt = match self.loc_of(*dst) {
+                    super::regalloc::AllocLoc::Gpr(r) => r,
+                    _ => Reg::Rax,
+                };
+                code.push(MInst::SetCc { cc: cc_of(*pred), dst: rt });
                 code.push(MInst::Extend {
-                    dst: Reg::Rax,
-                    src: Reg::Rax,
+                    dst: rt,
+                    src: rt,
                     width: NarrowWidth::B1,
                     ext: Extend::Zero,
                 });
-                self.store_result(*dst, Reg::Rax, code)
+                self.store_result(*dst, rt, code)
             }
             VInstKind::Convert { dst, kind, val }
                 if matches!(
@@ -3694,8 +3721,12 @@ impl VFuncSel<'_> {
                 self.fld_operand(a, Type::F80, code)?;
                 code.push(MInst::Fucomip);
                 code.push(MInst::FPop);
-                self.vfcmp_result(*pred, cc, code);
-                self.store_result(*dst, Reg::Rax, code)
+                let rt = match self.loc_of(*dst) {
+                    super::regalloc::AllocLoc::Gpr(r) => r,
+                    _ => Reg::Rax,
+                };
+                self.vfcmp_result(*pred, cc, rt, code);
+                self.store_result(*dst, rt, code)
             }
             VInstKind::FCmp { dst, pred, lhs, rhs, ty, .. } => {
                 let width = fwidth(*ty, span)?;
@@ -3708,8 +3739,12 @@ impl VFuncSel<'_> {
                     (Xmm::X0, rhs_x)
                 };
                 code.push(MInst::Ucomi { width, a, b });
-                self.vfcmp_result(*pred, cc, code);
-                self.store_result(*dst, Reg::Rax, code)
+                let rt = match self.loc_of(*dst) {
+                    super::regalloc::AllocLoc::Gpr(r) => r,
+                    _ => Reg::Rax,
+                };
+                self.vfcmp_result(*pred, cc, rt, code);
+                self.store_result(*dst, rt, code)
             }
             VInstKind::FNeg { dst, val, ty, .. } if *ty == Type::F80 => {
                 self.fld_operand(val, Type::F80, code)?;
@@ -4825,11 +4860,14 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, MInst::FrameEvent(FrameEvent::EstablishRbp)))
         );
-        // the addition expands through rax/rcx and stores to a spill home
-        assert!(mfunc.insts.iter().any(|i| matches!(
-            i,
-            MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx }
-        )));
+        // the addition expands through rax with an immediate and stores
+        // to a spill home
+        assert!(
+            mfunc
+                .insts
+                .iter()
+                .any(|i| matches!(i, MInst::AluImm { op: AluOp::Add, dst: Reg::Rax, imm: 1 }))
+        );
     }
 
     // Hand-built IR with block parameters (mem2reg is not on main yet):
