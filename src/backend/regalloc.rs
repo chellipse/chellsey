@@ -181,7 +181,7 @@ pub(super) fn pack_slots(intervals: Vec<LiveInterval>) -> (Vec<(RegId, usize)>, 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveLoc {
     Gpr(Reg),
-    Xmm(u8),
+    Xmm(Xmm),
     // A spill home identified by its frame offset (`rbp` displacement):
     // scalar and wide homes occupy disjoint offset ranges, so offsets
     // alone distinguish them.
@@ -760,8 +760,8 @@ impl fmt::Display for VFunc {
 // No splitting, no rematerialization, no coalescing beyond a cheap hint
 // (a block parameter prefers the register of an argument passed to it).
 // GPR and XMM classes allocate separately; x87 values always spill to
-// wide homes. Reserved scratch (never allocated): rax, rcx, rdx and
-// xmm0, xmm1 -- the stack-only templates drive spilled operands through
+// wide homes. Reserved scratch (never allocated): rax, rcx, rdx, rsi,
+// rdi and xmm0, xmm1 -- templates drive spilled/fixed operands through
 // them, and edge transfers break cycles through rax. An interval live
 // across a call may only take a callee-saved GPR (SysV: no XMM register
 // survives a call); Copy/VaArg clobbers are per-interval forbidden sets.
@@ -807,7 +807,9 @@ pub struct ScanOpts {
 impl ScanOpts {
     pub fn default_pools() -> Self {
         Self {
-            gpr_pool: vec![Reg::Rsi, Reg::Rdi, Reg::R8, Reg::R9, Reg::R10, Reg::R11],
+            // rsi/rdi stay unallocated: rep-movsb bundles (Copy, aggregate
+            // marshalling) drive them as machine-fixed registers
+            gpr_pool: vec![Reg::R8, Reg::R9, Reg::R10, Reg::R11],
             xmm_pool: vec![Xmm::X2, Xmm::X3, Xmm::X4, Xmm::X5, Xmm::X6, Xmm::X7],
             callee_pool: vec![Reg::Rbx, Reg::R12, Reg::R13, Reg::R14, Reg::R15],
             shuffle_seed: None,
@@ -847,6 +849,17 @@ impl Default for VBlockLiveness {
             live_in: HashSet::default(),
             live_out: HashSet::default(),
         }
+    }
+}
+
+fn param_vreg(param: &crate::ir::BlockParam) -> VReg {
+    VReg {
+        idx: param.reg.0,
+        class: match param.ty {
+            Type::F32 | Type::F64 => VClass::Xmm,
+            Type::F80 => VClass::X87,
+            _ => VClass::Gpr,
+        },
     }
 }
 
@@ -957,7 +970,7 @@ pub fn vintervals(vfunc: &VFunc) -> Vec<VInterval> {
             touch(reg, point, &mut spans);
         }
         for param in &block.params {
-            touch(param.reg.into(), point, &mut spans);
+            touch(param_vreg(param), point, &mut spans);
         }
         for inst in &block.insts {
             point += 1;
@@ -1030,7 +1043,7 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
             let params = &vfunc.blocks[edge.block.0 as usize].params;
             for (arg, param) in edge.args.iter().zip(params) {
                 if let VOperand::Reg(src) = arg {
-                    hints.entry(param.reg.into()).or_insert(*src);
+                    hints.entry(param_vreg(param)).or_insert(*src);
                 }
             }
         }
@@ -1063,13 +1076,9 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
             spill_wide.push(reg);
             continue;
         }
-        // candidate registers in preference order
+        // candidate registers in preference order; the hint (if any) is
+        // filtered through the same pool restrictions as every candidate
         let mut candidates: Vec<AllocLoc> = Vec::new();
-        if let Some(&src) = hints.get(&reg) {
-            if let Some(loc) = locs.get(&src) {
-                candidates.push(*loc);
-            }
-        }
         match reg.class {
             VClass::Gpr => {
                 let pools: &[&[Reg]] = if iv.cross_call {
@@ -1093,6 +1102,13 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
                 }
             }
             VClass::X87 => unreachable!(),
+        }
+        if let Some(&src) = hints.get(&reg) {
+            if let Some(loc) = locs.get(&src) {
+                if candidates.contains(loc) {
+                    candidates.insert(0, *loc);
+                }
+            }
         }
         let hint_src = hints.get(&reg);
         let chosen = candidates.into_iter().find(|cand| {
@@ -1584,6 +1600,46 @@ mod tests {
         let a2 = linear_scan(&f, &opts);
         assert_eq!(a1.locs.get(&vx(1)), a2.locs.get(&vx(1)));
         assert_eq!(a1.scalar_spills, a2.scalar_spills);
+    }
+
+    #[test]
+    fn scan_hint_does_not_override_call_crossing_restriction() {
+        // bb1's parameter %1 is hinted to %0's register (first pool reg),
+        // but %1 lives across the call in bb1: it must not land there.
+        let sig = crate::ir::Signature {
+            params: vec![crate::ir::AbiParam::i64()],
+            ret: Some(crate::ir::AbiParam::i64()),
+            variadic: false,
+        };
+        let f = vfn(vec![
+            VBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![ibin(vr(0), VOperand::Const(7))],
+                term: VTerm::Br(VEdge { block: BlockId(1), args: vec![VOperand::Reg(vr(0))] }),
+            },
+            VBlock {
+                id: BlockId(1),
+                params: vec![crate::ir::BlockParam { reg: RegId(1), ty: Type::I64 }],
+                insts: vec![
+                    vinst(VInstKind::Call {
+                        dst: Some(vr(2)),
+                        callee: VCalflee::Direct(FuncId::from_index(0), sig),
+                        args: vec![VOperand::Reg(vr(1))],
+                        varargs: vec![],
+                    }),
+                    ibin(vr(3), VOperand::Reg(vr(1))),
+                ],
+                term: VTerm::Ret(Some(VOperand::Reg(vr(3)))),
+            },
+        ]);
+        let a = linear_scan(&f, &ScanOpts::default_pools());
+        let hint_reg = a.locs[&vr(0)];
+        assert_ne!(
+            a.locs[&vr(1)],
+            hint_reg,
+            "hint bypassed the cross-call restriction"
+        );
     }
 
     #[test]

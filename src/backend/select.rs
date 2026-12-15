@@ -567,20 +567,7 @@ fn select_function<C: CallConv<Reg = Reg>>(
     {
         if let Some(vfunc) = select_vcfg(func) {
             let alloc = match mode {
-                CodegenMode::Regalloc(opts)
-                    if vfunc.blocks.iter().all(|b| {
-                        b.insts.iter().all(|i| {
-                            !matches!(
-                                i.kind,
-                                VInstKind::Call { .. }
-                                    | VInstKind::VaStart { .. }
-                                    | VInstKind::VaArg { .. }
-                            )
-                        }) && b.term.edge_refs().all(|e| e.args.is_empty())
-                    }) =>
-                {
-                    Some(super::regalloc::linear_scan(&vfunc, opts))
-                }
+                CodegenMode::Regalloc(opts) => Some(super::regalloc::linear_scan(&vfunc, opts)),
                 _ => None,
             };
             return select_function_vcfg(func, &vfunc, decl, decls, globals, abi, alloc);
@@ -3695,12 +3682,111 @@ impl VFuncSel<'_> {
                         width: slot.slot_width(),
                     });
                 }
-                for (i, reg, width) in call_plan.xmm_args() {
-                    self.load_xmm_operand(&args[i], width, reg, code)?;
-                }
-                for (i, reg, pass) in call_plan.reg_args() {
-                    self.load_operand(&args[i], reg, code)?;
-                    emit_pass_norm(reg, pass, code);
+                let mut indirect_target: Option<Reg> = None;
+                if self.alloc.is_some() {
+                    if let VCalflee::Indirect { .. } = callee {
+                        indirect_target = Some(Reg::R11);
+                    }
+                    // Register-resident arguments land by parallel moves
+                    // (a later argument's register may hold an earlier
+                    // argument's value); spilled/constant arguments load
+                    // afterwards from their homes/immediates.
+                    use super::regalloc::AllocLoc;
+                    let mut gpr_moves: Vec<(MoveLoc, MoveLoc)> = Vec::new();
+                    let mut xmm_moves: Vec<(MoveLoc, MoveLoc)> = Vec::new();
+                    let mut deferred_gp: Vec<(VOperand, Reg, ScalarPass)> = Vec::new();
+                    let mut deferred_xmm: Vec<(VOperand, Xmm, FloatWidth)> = Vec::new();
+                    for (i, reg, pass) in call_plan.reg_args() {
+                        match &args[i] {
+                            VOperand::Reg(src) => match self.loc_of(*src) {
+                                AllocLoc::Gpr(g) => {
+                                    if g != reg {
+                                        gpr_moves.push((MoveLoc::Gpr(reg), MoveLoc::Gpr(g)));
+                                    }
+                                }
+                                AllocLoc::Spill(slot) => gpr_moves.push((
+                                    MoveLoc::Gpr(reg),
+                                    MoveLoc::Spill(self.frame.spill(slot).disp()),
+                                )),
+                                AllocLoc::Xmm(_) => {
+                                    return Err(diag(
+                                        span,
+                                        "internal: XMM value passed as integer argument",
+                                    ));
+                                }
+                            },
+                            other => deferred_gp.push((*other, reg, pass)),
+                        }
+                    }
+                    for (i, reg, width) in call_plan.xmm_args() {
+                        match &args[i] {
+                            VOperand::Reg(src) => match self.loc_of(*src) {
+                                AllocLoc::Xmm(x) => {
+                                    if x != reg {
+                                        xmm_moves.push((MoveLoc::Xmm(reg), MoveLoc::Xmm(x)));
+                                    }
+                                }
+                                AllocLoc::Spill(slot) => xmm_moves.push((
+                                    MoveLoc::Xmm(reg),
+                                    MoveLoc::Spill(self.frame.spill(slot).disp()),
+                                )),
+                                AllocLoc::Gpr(_) => deferred_xmm.push((args[i], reg, width)),
+                            },
+                            other => deferred_xmm.push((*other, reg, width)),
+                        }
+                    }
+                    // an indirect target lands in r11 as one more resolved
+                    // move: its source register may be an argument register
+                    // the other moves are about to overwrite
+                    if let VCalflee::Indirect { ptr, .. } = callee {
+                        match ptr {
+                            VOperand::Reg(src) => match self.loc_of(*src) {
+                                AllocLoc::Gpr(g) => {
+                                    if g != Reg::R11 {
+                                        gpr_moves.push((MoveLoc::Gpr(Reg::R11), MoveLoc::Gpr(g)));
+                                    }
+                                }
+                                AllocLoc::Spill(slot) => gpr_moves.push((
+                                    MoveLoc::Gpr(Reg::R11),
+                                    MoveLoc::Spill(self.frame.spill(slot).disp()),
+                                )),
+                                AllocLoc::Xmm(_) => {
+                                    return Err(diag(
+                                        span,
+                                        "internal: XMM value used as indirect target",
+                                    ));
+                                }
+                            },
+                            constant => {
+                                let constant = *constant;
+                                deferred_gp.push((constant, Reg::R11, ScalarPass::Wide));
+                            }
+                        }
+                    }
+                    for (dst, src) in resolve_parallel_moves(&gpr_moves, MoveLoc::Gpr(Reg::Rax)) {
+                        self.exec_move_v(dst, src, code);
+                    }
+                    for (dst, src) in resolve_parallel_moves(&xmm_moves, MoveLoc::Gpr(Reg::Rax)) {
+                        self.exec_move_v(dst, src, code);
+                    }
+                    for (arg, reg, pass) in deferred_gp {
+                        self.load_operand(&arg, reg, code)?;
+                        emit_pass_norm(reg, pass, code);
+                    }
+                    for (arg, reg, width) in deferred_xmm {
+                        self.load_xmm_operand(&arg, width, reg, code)?;
+                    }
+                    for (_, reg, pass) in call_plan.reg_args() {
+                        emit_pass_norm(reg, pass, code);
+                    }
+                } else {
+                    for (i, reg, width) in call_plan.xmm_args() {
+                        self.load_xmm_operand(&args[i], width, reg, code)?;
+                    }
+                    for (i, reg, pass) in call_plan.reg_args() {
+                        self.load_operand(&args[i], reg, code)?;
+                        emit_pass_norm(reg, pass, code);
+                    }
                 }
                 for (i, k) in stage_at {
                     let ArgLoc::AggReg { lo, hi, .. } = call_plan.args()[i] else {
@@ -3728,8 +3814,14 @@ impl VFuncSel<'_> {
                         code.push(MInst::Call { callee: self.decls[*id].name.clone() });
                     }
                     VCalflee::Indirect { ptr, .. } => {
-                        let target = if sig.variadic { Reg::R11 } else { Reg::Rax };
-                        self.load_operand(ptr, target, code)?;
+                        let target = match indirect_target {
+                            Some(t) => t,
+                            None => {
+                                let t = if sig.variadic { Reg::R11 } else { Reg::Rax };
+                                self.load_operand(ptr, t, code)?;
+                                t
+                            }
+                        };
                         code.push(MInst::CallIndirect { target });
                     }
                 }
@@ -3890,76 +3982,141 @@ impl VFuncSel<'_> {
                 "internal: edge argument count does not match block parameters",
             ));
         }
-        let offset_of = |reg: RegId| -> Result<i32> {
-            let slot = self.homes.get(&reg).ok_or_else(|| {
-                diag(
-                    &self.func.span,
-                    "internal: virtual register has no spill home",
-                )
-            })?;
-            Ok(self.frame.spill(*slot).disp())
-        };
         let mut pending: Vec<(MoveLoc, MoveLoc)> = Vec::new();
         let mut consts: Vec<(&crate::ir::BlockParam, &VOperand)> = Vec::new();
         for (arg, param) in edge.args.iter().zip(params) {
             match arg {
-                VOperand::Reg(src) if offset_of(src.reg_id())? == offset_of(param.reg)? => {}
-                VOperand::Reg(src) => pending.push((
-                    MoveLoc::Spill(offset_of(param.reg)?),
-                    MoveLoc::Spill(offset_of(src.reg_id())?),
-                )),
+                VOperand::Reg(src) => {
+                    let dst =
+                        self.move_loc_of(VReg { idx: param.reg.0, class: class_of(param.ty) });
+                    let src = self.move_loc_of(*src);
+                    if dst != src {
+                        pending.push((dst, src));
+                    }
+                }
                 constant => consts.push((param, constant)),
             }
         }
-        let scratch = MoveLoc::Spill(
-            self.frame
-                .spill(
-                    self.edge_scratch
-                        .expect("a function passing edge values has a scratch"),
-                )
-                .disp(),
-        );
+        let scratch = match &self.alloc {
+            Some(_) => MoveLoc::Gpr(Reg::Rax),
+            None => MoveLoc::Spill(
+                self.frame
+                    .spill(
+                        self.edge_scratch
+                            .expect("a function passing edge values has a scratch"),
+                    )
+                    .disp(),
+            ),
+        };
         for (dst, src) in resolve_parallel_moves(&pending, scratch) {
-            let (MoveLoc::Spill(dst), MoveLoc::Spill(src)) = (dst, src) else {
-                unreachable!("edge moves are spill-to-spill")
-            };
-            code.push(MInst::Load {
-                dst: Reg::Rax,
-                addr: Mem::Frame(FrameOffset::new(src)),
-                mode: LoadMode::from_width(SPILL_WIDTH, Extend::Zero),
-            });
-            code.push(MInst::Store {
-                addr: Mem::Frame(FrameOffset::new(dst)),
-                src: Reg::Rax,
-                width: SPILL_WIDTH,
-            });
+            self.exec_move_v(dst, src, code);
         }
         for (param, value) in consts {
-            let dst = self.home(param.reg.into())?;
-            match value {
-                VOperand::Const(imm) => {
-                    code.push(MInst::MovImm { dst: Reg::Rax, imm: *imm });
-                    code.push(MInst::Store { addr: dst, src: Reg::Rax, width: SPILL_WIDTH });
+            use super::regalloc::AllocLoc;
+            let preg = VReg { idx: param.reg.0, class: class_of(param.ty) };
+            match (self.loc_of(preg), value) {
+                (AllocLoc::Gpr(r), VOperand::Const(imm)) => {
+                    code.push(MInst::MovImm { dst: r, imm: *imm });
                 }
-                VOperand::FConst(_) => {
+                (AllocLoc::Xmm(x), VOperand::FConst(_)) => {
                     let width = FloatWidth::from_type(param.ty).ok_or_else(|| {
                         diag(
                             &self.func.span,
                             "internal: float constant for non-float parameter",
                         )
                     })?;
+                    self.load_xmm_operand(value, width, x, code)?;
+                }
+                (AllocLoc::Spill(_), VOperand::Const(imm)) => {
+                    let dst = self.home(preg)?;
+                    code.push(MInst::MovImm { dst: Reg::Rax, imm: *imm });
+                    code.push(MInst::Store { addr: dst, src: Reg::Rax, width: SPILL_WIDTH });
+                }
+                (AllocLoc::Spill(_), VOperand::FConst(_)) => {
+                    let width = FloatWidth::from_type(param.ty).ok_or_else(|| {
+                        diag(
+                            &self.func.span,
+                            "internal: float constant for non-float parameter",
+                        )
+                    })?;
+                    let dst = self.home(preg)?;
                     self.load_xmm_operand(value, width, Xmm::X0, code)?;
                     code.push(MInst::FStore { addr: dst, src: Xmm::X0, width });
                 }
-                VOperand::F80Const(x) => {
+                (_, VOperand::F80Const(x)) => {
+                    let dst = self.home(preg)?;
                     let at = self.materialize_f80(*x, code)?;
                     code.push(MInst::Fld { addr: at, fmt: X87Mem::F80 });
                     code.push(MInst::Fstp { addr: dst, fmt: X87Mem::F80 });
                 }
-                VOperand::Reg(_) => unreachable!("register args are pending moves"),
+                _ => {
+                    return Err(diag(
+                        &self.func.span,
+                        "internal: constant kind does not match parameter class",
+                    ));
+                }
             }
         }
         Ok(())
+    }
+
+    fn move_loc_of(&self, reg: VReg) -> MoveLoc {
+        use super::regalloc::AllocLoc;
+        match self.loc_of(reg) {
+            AllocLoc::Gpr(r) => MoveLoc::Gpr(r),
+            AllocLoc::Xmm(x) => MoveLoc::Xmm(x),
+            AllocLoc::Spill(slot) => MoveLoc::Spill(self.frame.spill(slot).disp()),
+        }
+    }
+
+    // Execute one resolved parallel move between any two locations.
+    fn exec_move_v(&self, dst: MoveLoc, src: MoveLoc, code: &mut Vec<MInst>) {
+        match (dst, src) {
+            (MoveLoc::Gpr(d), MoveLoc::Gpr(s)) => {
+                if d != s {
+                    code.push(MInst::MovRR { dst: d, src: s });
+                }
+            }
+            (MoveLoc::Xmm(d), MoveLoc::Xmm(s)) => {
+                if d != s {
+                    code.push(MInst::FMov { dst: d, src: s, width: FloatWidth::F64 });
+                }
+            }
+            (MoveLoc::Gpr(d), MoveLoc::Xmm(s)) => code.push(MInst::MovqFromXmm { dst: d, src: s }),
+            (MoveLoc::Xmm(d), MoveLoc::Gpr(s)) => code.push(MInst::MovqToXmm { dst: d, src: s }),
+            (MoveLoc::Gpr(d), MoveLoc::Spill(off)) => code.push(MInst::Load {
+                dst: d,
+                addr: Mem::Frame(FrameOffset::new(off)),
+                mode: LoadMode::from_width(SPILL_WIDTH, Extend::Zero),
+            }),
+            (MoveLoc::Spill(off), MoveLoc::Gpr(s)) => code.push(MInst::Store {
+                addr: Mem::Frame(FrameOffset::new(off)),
+                src: s,
+                width: SPILL_WIDTH,
+            }),
+            (MoveLoc::Xmm(d), MoveLoc::Spill(off)) => code.push(MInst::FLoad {
+                dst: d,
+                addr: Mem::Frame(FrameOffset::new(off)),
+                width: FloatWidth::F64,
+            }),
+            (MoveLoc::Spill(off), MoveLoc::Xmm(s)) => code.push(MInst::FStore {
+                addr: Mem::Frame(FrameOffset::new(off)),
+                src: s,
+                width: FloatWidth::F64,
+            }),
+            (MoveLoc::Spill(d), MoveLoc::Spill(s)) => {
+                code.push(MInst::Load {
+                    dst: Reg::Rax,
+                    addr: Mem::Frame(FrameOffset::new(s)),
+                    mode: LoadMode::from_width(SPILL_WIDTH, Extend::Zero),
+                });
+                code.push(MInst::Store {
+                    addr: Mem::Frame(FrameOffset::new(d)),
+                    src: Reg::Rax,
+                    width: SPILL_WIDTH,
+                });
+            }
+        }
     }
 }
 
