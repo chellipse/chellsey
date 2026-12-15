@@ -759,6 +759,7 @@ pub struct EncodedFunc {
     pub weak: bool,
     pub bytes: Vec<u8>,
     pub relocs: Vec<Reloc>,
+    pub frame_events: Vec<(usize, FrameEvent)>,
 }
 
 #[derive(Debug, Clone)]
@@ -778,6 +779,7 @@ struct Encoder {
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, LabelId)>,
     relocs: Vec<Reloc>,
+    frame_events: Vec<(usize, FrameEvent)>,
 }
 
 impl Encoder {
@@ -790,6 +792,7 @@ impl Encoder {
             labels: Vec::new(),
             fixups: Vec::new(),
             relocs: Vec::new(),
+            frame_events: Vec::new(),
         }
     }
 
@@ -902,7 +905,7 @@ impl InstSink for Encoder {
 
     fn emit(&mut self, inst: &MInst) {
         match *inst {
-            MInst::FrameEvent(_) => {}
+            MInst::FrameEvent(event) => self.frame_events.push((self.out.len(), event)),
             MInst::PushRbp => self.b(0x55),
             MInst::MovRbpRsp => {
                 self.rex_w(RSP_CODE, RBP_CODE);
@@ -1292,6 +1295,7 @@ impl InstSink for Encoder {
             weak: self.weak,
             bytes: self.out,
             relocs: self.relocs,
+            frame_events: self.frame_events,
         }
     }
 }

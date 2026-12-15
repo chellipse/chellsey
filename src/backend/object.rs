@@ -8,10 +8,10 @@ use object::write::{
 };
 use object::{
     Architecture, BinaryFormat, Endianness, RelocationEncoding, RelocationFlags, RelocationKind,
-    SectionKind, SymbolFlags, SymbolKind, SymbolScope,
+    SectionFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope, elf,
 };
 
-use super::machine::{DataSection, EncodedProgram, RelocKind};
+use super::machine::{DataSection, EncodedFunc, EncodedProgram, FrameEvent, Reg, RelocKind};
 use crate::types::Linkage;
 
 fn symbol_scope(linkage: Linkage) -> SymbolScope {
@@ -56,6 +56,7 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
         sym_of.insert(&func.name, sym);
         func_bases.push(base);
     }
+    emit_eh_frame(&mut obj, text, &encoded.funcs, &func_bases)?;
 
     let mut data_sec: Option<SectionId> = None;
     let mut rodata_sec: Option<SectionId> = None;
@@ -219,4 +220,195 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
 
     obj.write()
         .map_err(|e| anyhow::anyhow!("object write failed: {e}"))
+}
+
+// DWARF register numbers differ from x86 encoding numbers for the legacy GPRs.
+fn dwarf_reg(reg: Reg) -> u8 {
+    match reg {
+        Reg::Rdx => 1,
+        Reg::Rcx => 2,
+        Reg::Rsi => 4,
+        Reg::Rdi => 5,
+        _ => reg.code(),
+    }
+}
+
+fn uleb(bytes: &mut Vec<u8>, mut value: u32) {
+    while value >= 128 {
+        bytes.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    bytes.push(value as u8);
+}
+
+fn advance_cfi(bytes: &mut Vec<u8>, delta: u32) {
+    match delta {
+        0 => {}
+        1..=63 => bytes.push(0x40 | delta as u8),
+        64..=255 => bytes.extend([0x02, delta as u8]),
+        256..=65535 => {
+            bytes.push(0x03);
+            bytes.extend((delta as u16).to_le_bytes());
+        }
+        _ => {
+            bytes.push(0x04);
+            bytes.extend(delta.to_le_bytes());
+        }
+    }
+}
+
+fn frame_cfi(bytes: &mut Vec<u8>, func: &EncodedFunc) -> anyhow::Result<()> {
+    let mut pc = 0;
+    for &(offset, event) in &func.frame_events {
+        advance_cfi(bytes, u32::try_from(offset - pc)?);
+        pc = offset;
+        match event {
+            // After push rbp the CFA is rsp+16 and old rbp is at CFA-16.
+            FrameEvent::PushRbp => bytes.extend([0x0e, 16, 0x86, 2]),
+            FrameEvent::EstablishRbp => bytes.extend([0x0d, 6]),
+            FrameEvent::Save(reg, slot) => {
+                let distance = 16i64 - i64::from(slot.disp());
+                debug_assert_eq!(distance % 8, 0);
+                bytes.push(0x80 | dwarf_reg(reg));
+                uleb(bytes, (distance / 8) as u32);
+            }
+            FrameEvent::BeginEpilogue => bytes.push(0x0a),
+            FrameEvent::Restore(reg) => bytes.push(0xc0 | dwarf_reg(reg)),
+            // leave restores rbp and switches back to the entry CFA.
+            FrameEvent::Leave => bytes.extend([0x0c, 7, 8, 0xc6]),
+            FrameEvent::EndEpilogue => bytes.push(0x0b),
+        }
+    }
+    Ok(())
+}
+
+fn finish_cfi_record(bytes: &mut Vec<u8>, start: usize) -> anyhow::Result<()> {
+    // Zero is DW_CFA_nop. Pad each CIE/FDE to the section alignment.
+    bytes.resize(bytes.len().next_multiple_of(8), 0);
+    let length = u32::try_from(bytes.len() - start - 4)?;
+    bytes[start..start + 4].copy_from_slice(&length.to_le_bytes());
+    Ok(())
+}
+
+fn emit_eh_frame(
+    obj: &mut Object<'_>,
+    text: SectionId,
+    funcs: &[EncodedFunc],
+    func_bases: &[u64],
+) -> anyhow::Result<()> {
+    if funcs.is_empty() {
+        return Ok(());
+    }
+    let mut bytes = vec![
+        0, 0, 0, 0, // length
+        0, 0, 0, 0, // CIE ID for .eh_frame
+        1, b'z', b'R', 0, // version and augmentation string
+        1, 0x78, 16, // code alignment 1, data alignment -8, return column rip
+        1, 0x1b, // augmentation length and DW_EH_PE_pcrel | DW_EH_PE_sdata4
+        0x0c, 7, 8, // entry CFA is rsp+8
+        0x90, 1, // return address at CFA-8
+    ];
+    finish_cfi_record(&mut bytes, 0)?;
+    let mut locations = Vec::with_capacity(funcs.len());
+    for (func, &base) in funcs.iter().zip(func_bases) {
+        let start = bytes.len();
+        bytes.extend([0; 4]);
+        // The CIE pointer measures backwards from its own field to the CIE start.
+        let cie_pointer = u32::try_from(bytes.len())?;
+        bytes.extend(cie_pointer.to_le_bytes());
+        locations.push((bytes.len() as u64, i64::try_from(base)?));
+        bytes.extend([0; 4]); // initial PC, filled by the relocation
+        bytes.extend(i32::try_from(func.bytes.len())?.to_le_bytes()); // PC range
+        bytes.push(0); // FDE augmentation length
+        frame_cfi(&mut bytes, func)?;
+        finish_cfi_record(&mut bytes, start)?;
+    }
+    let section = obj.add_section(
+        Vec::new(),
+        b".eh_frame".to_vec(),
+        SectionKind::Elf(elf::SHT_X86_64_UNWIND),
+    );
+    obj.section_mut(section).flags = SectionFlags::Elf { sh_flags: elf::SHF_ALLOC as u64 };
+    obj.set_section_data(section, bytes, 8);
+    let text_symbol = obj.section_symbol(text);
+    for (offset, addend) in locations {
+        // S + A - P points from the field itself to the function's first byte.
+        obj.add_relocation(
+            section,
+            Relocation {
+                offset,
+                symbol: text_symbol,
+                addend,
+                flags: RelocationFlags::Elf { r_type: elf::R_X86_64_PC32 },
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::machine::{
+        FrameOffset, FrameSize, LoadMode, MFunc, MInst, MProgram, Mem, ScalarWidth, encode_program,
+    };
+    use std::num::NonZeroI32;
+
+    #[test]
+    fn cfi_uses_real_instruction_offsets_and_keeps_rbp_cfa_after_realigning() {
+        let save = FrameOffset::new(-1024);
+        let encoded = encode_program(&MProgram {
+            funcs: vec![MFunc {
+                name: "realigned".into(),
+                linkage: Linkage::External,
+                weak: false,
+                insts: vec![
+                    MInst::PushRbp,
+                    MInst::FrameEvent(FrameEvent::PushRbp),
+                    MInst::MovRbpRsp,
+                    MInst::FrameEvent(FrameEvent::EstablishRbp),
+                    MInst::SubRsp(FrameSize::new(NonZeroI32::new(1024).unwrap())),
+                    MInst::AndRsp(-32),
+                    MInst::Store { addr: Mem::Frame(save), src: Reg::R12, width: ScalarWidth::B8 },
+                    MInst::FrameEvent(FrameEvent::Save(Reg::R12, save)),
+                    MInst::FrameEvent(FrameEvent::BeginEpilogue),
+                    MInst::Load { dst: Reg::R12, addr: Mem::Frame(save), mode: LoadMode::Qword },
+                    MInst::FrameEvent(FrameEvent::Restore(Reg::R12)),
+                    MInst::Leave,
+                    MInst::FrameEvent(FrameEvent::Leave),
+                    MInst::Ret,
+                    MInst::FrameEvent(FrameEvent::EndEpilogue),
+                ],
+            }],
+            data: vec![],
+            weak_undefined: vec![],
+        });
+        let func = &encoded.funcs[0];
+        let mut bytes = vec![];
+        frame_cfi(&mut bytes, func).unwrap();
+        assert_eq!(
+            bytes,
+            [
+                0x41, 0x0e, 16, 0x86, 2, // push rbp
+                0x43, 0x0d, 6, // mov rbp,rsp
+                // sub rsp and and rsp leave the rbp-based CFA in effect.
+                0x55, 0x8c, 0x82, 1, // save r12 at CFA-1040
+                0x0a, 0x47, 0xcc, // remember state and restore r12 after the load
+                0x41, 0x0c, 7, 8, 0xc6, // leave
+                0x41, 0x0b, // ret and restore the body state for subsequent code
+            ]
+        );
+    }
+
+    #[test]
+    fn cfi_advance_uses_the_smallest_opcode() {
+        let mut bytes = vec![];
+        for delta in [0, 63, 64, 255, 256, 65535, 65536] {
+            advance_cfi(&mut bytes, delta);
+        }
+        assert_eq!(
+            bytes,
+            [0x7f, 2, 64, 2, 255, 3, 0, 1, 3, 255, 255, 4, 0, 0, 1, 0,]
+        );
+    }
 }
