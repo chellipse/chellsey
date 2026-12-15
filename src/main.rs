@@ -55,6 +55,10 @@ struct Cli {
     dump: Vec<DumpStage>,
     #[arg(long, hide = true)]
     no_share_spill_slots: bool,
+    // Route integer-slice functions through the virtual-register CFG
+    // (stack-only assignment); off by default, objects unchanged.
+    #[arg(long = "virtual-cfg", hide = true)]
+    virtual_cfg: bool,
     // Language mode, spelled as gcc's `-std=` (gcc 15's default).
     #[arg(long = "std", value_name = "MODE", default_value = "gnu23")]
     // (repeated `-std` spellings are collapsed to the last by the scan,
@@ -597,6 +601,7 @@ fn run() {
                 &options,
                 &cli.dump,
                 !cli.no_share_spill_slots,
+                cli.virtual_cfg,
             )
         };
         if let Err(e) = result {
@@ -734,6 +739,7 @@ fn compile(
     options: &PPOptions,
     dumps: &[DumpStage],
     share_spills: bool,
+    virtual_cfg: bool,
 ) -> anyhow::Result<()> {
     let dump = |stage: DumpStage| dumps.contains(&stage);
 
@@ -771,7 +777,8 @@ fn compile(
 
     ir::verify(&ir).map_err(|e| anyhow::anyhow!("internal compiler error: invalid IR: {e}"))?;
 
-    let machine = backend::select::select_program_with(&ir, &backend::SysV64, share_spills)?;
+    let machine =
+        backend::select::select_program_cfg(&ir, &backend::SysV64, share_spills, virtual_cfg)?;
     if dump(DumpStage::Asm) {
         println!("ASM:\n{}\n", backend::render_asm(&machine));
     }

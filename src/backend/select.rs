@@ -441,11 +441,32 @@ pub fn select_program_with<C: CallConv<Reg = Reg>>(
     abi: &C,
     share_spills: bool,
 ) -> Result<MProgram> {
+    select_program_cfg(program, abi, share_spills, false)
+}
+
+// `use_vcfg` routes eligible integer-slice functions through the
+// virtual-CFG stack-only path; everything else keeps the legacy
+// selector. With `use_vcfg` false this is exactly `select_program_with`.
+pub fn select_program_cfg<C: CallConv<Reg = Reg>>(
+    program: &ir::Program,
+    abi: &C,
+    share_spills: bool,
+    use_vcfg: bool,
+) -> Result<MProgram> {
     let data = select_data(&program.decls, &program.globals);
     let funcs = program
         .funcs
         .iter()
-        .map(|f| select_function(f, &program.decls, &program.globals, abi, share_spills))
+        .map(|f| {
+            select_function(
+                f,
+                &program.decls,
+                &program.globals,
+                abi,
+                share_spills,
+                use_vcfg,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     // Undefined weak names: weak declarations with no definition here
     // (a defined weak symbol is in `funcs`/`data` instead).
@@ -524,6 +545,7 @@ fn select_function<C: CallConv<Reg = Reg>>(
     globals: &IdTable<GlobalId, GlobalDecl>,
     abi: &C,
     share_spills: bool,
+    use_vcfg: bool,
 ) -> Result<MFunc> {
     let decl = decls.get(func.id).ok_or_else(|| {
         diag(
@@ -531,6 +553,11 @@ fn select_function<C: CallConv<Reg = Reg>>(
             "internal: function references nonexistent declaration",
         )
     })?;
+    if use_vcfg && vcfg_eligible(func, decl) {
+        if let Some(vfunc) = select_vcfg(func) {
+            return select_function_vcfg(func, &vfunc, decl, decls, globals, abi);
+        }
+    }
     let plan = abi
         .classify(&decl.sig)
         .map_err(|e| diag(&func.span, &e.to_string()))?;
@@ -1907,12 +1934,10 @@ fn switch_key(value: i64, signed: bool) -> i128 {
 // (calls, floats, x87, copies, varargs, Switch -- R3c expands it in the
 // virtual CFG) keeps the legacy selector below, function by function.
 
-#[allow(dead_code)] // consumed by the emission path landing next
 fn vcfg_int_ty(ty: Type) -> bool {
     matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
 }
 
-#[allow(dead_code)]
 fn voperand(value: &Value) -> Option<VOperand> {
     match *value {
         Value::Const(c) => Some(VOperand::Const(c)),
@@ -1921,7 +1946,6 @@ fn voperand(value: &Value) -> Option<VOperand> {
     }
 }
 
-#[allow(dead_code)]
 fn vcfg_supported_inst(kind: &InstKind) -> bool {
     match kind {
         InstKind::IBin { ty, .. } | InstKind::ICmp { ty, .. } => vcfg_int_ty(*ty),
@@ -1947,7 +1971,6 @@ fn vcfg_supported_inst(kind: &InstKind) -> bool {
 // Whether the whole function stays inside the virtual integer slice:
 // scalar integer/pointer signature (no variadic, aggregates or floats),
 // supported instructions only, and Ret/Br/CondBr terminators only.
-#[allow(dead_code)]
 pub(super) fn vcfg_eligible(func: &ir::Function, decl: &FuncDecl) -> bool {
     if decl.sig.variadic
         || !decl.sig.params.iter().all(|param| vcfg_int_ty(param.ty()))
@@ -1972,7 +1995,6 @@ pub(super) fn vcfg_eligible(func: &ir::Function, decl: &FuncDecl) -> bool {
 // Lower one eligible function into the virtual CFG, mirroring the block
 // IR instruction for instruction. Returns `None` defensively if anything
 // unexpected survives the eligibility check (the caller then falls back).
-#[allow(dead_code)]
 pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
     let mut blocks = Vec::with_capacity(func.blocks.len());
     for block in &func.blocks {
@@ -2060,6 +2082,301 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
         blocks,
         span: func.span.clone(),
     })
+}
+
+// Stack-only assignment for the virtual CFG: every virtual register's
+// home is a (shared) spill slot planned over the block IR, and each
+// virtual instruction expands through the fixed scratch registers rax/rcx
+// (rdx for division), storing its result home. This produces the same
+// code shape as the legacy selector while travelling through the new
+// representation; homes and the frame layout are the legacy ones.
+struct VFuncSel<'a> {
+    func: &'a ir::Function,
+    vfunc: &'a VFunc,
+    decls: &'a IdTable<FuncId, FuncDecl>,
+    globals: &'a IdTable<GlobalId, GlobalDecl>,
+    frame: FrameLayout,
+    homes: HashMap<RegId, SpillSlot>,
+    plan: TransportPlan<Reg>,
+}
+
+fn select_function_vcfg<C: CallConv<Reg = Reg>>(
+    func: &ir::Function,
+    vfunc: &VFunc,
+    decl: &FuncDecl,
+    decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
+    abi: &C,
+) -> Result<MFunc> {
+    let plan = abi
+        .classify(&decl.sig)
+        .map_err(|e| diag(&func.span, &e.to_string()))?;
+    let (homes, spills) = plan_value_homes(func, !func.calls_returns_twice(decls), || {
+        diag(&func.span, "stack frame too large (over 2 GiB)")
+    })?;
+    let frame = FrameLayout::compute(
+        func,
+        decls,
+        &plan,
+        std::iter::empty::<&TransportPlan<Reg>>(),
+        &[],
+        spills,
+        RegSet::EMPTY,
+    )?;
+    let sel = VFuncSel { func, vfunc, decls, globals, frame, homes, plan };
+    Ok(MFunc {
+        name: decl.name.clone(),
+        linkage: decl.linkage,
+        weak: decl.weak,
+        insts: sel.select()?,
+    })
+}
+
+impl VFuncSel<'_> {
+    fn select(&self) -> Result<Vec<MInst>> {
+        let mut code = Vec::new();
+        self.frame.emit_prologue(&mut code);
+        // Parameter homing for the scalar slice: register arguments are
+        // stored to their slots first, then stack arguments load through
+        // rax (mirrors the legacy prologue order).
+        for (i, reg, pass) in self.plan.reg_args() {
+            let addr = self.local_mem(SlotId(i as u32))?;
+            code.push(MInst::Store { addr, src: reg, width: pass.width() });
+        }
+        for (i, slot, pass) in self.plan.stack_args() {
+            let addr = self.local_mem(SlotId(i as u32))?;
+            code.push(MInst::Load {
+                dst: Reg::Rax,
+                addr: Mem::Incoming(self.frame.incoming(slot)),
+                mode: LoadMode::from_width(slot.slot_width(), Extend::Zero),
+            });
+            code.push(MInst::Store { addr, src: Reg::Rax, width: pass.width() });
+        }
+        for block in &self.vfunc.blocks {
+            code.push(MInst::Label(LabelId::from(block.id)));
+            for inst in &block.insts {
+                self.inst(inst, &mut code)?;
+            }
+            self.term(&block.term, &mut code)?;
+        }
+        Ok(code)
+    }
+
+    fn home(&self, reg: VReg) -> Result<Mem> {
+        let slot = self.homes.get(&RegId::from(reg)).ok_or_else(|| {
+            diag(
+                &self.func.span,
+                "internal: virtual register has no spill home",
+            )
+        })?;
+        Ok(Mem::Frame(self.frame.spill(*slot)))
+    }
+
+    fn load_operand(&self, operand: &VOperand, reg: Reg, code: &mut Vec<MInst>) -> Result<()> {
+        match *operand {
+            VOperand::Const(imm) => code.push(MInst::MovImm { dst: reg, imm }),
+            VOperand::Reg(src) => code.push(MInst::Load {
+                dst: reg,
+                addr: self.home(src)?,
+                mode: LoadMode::from_width(SPILL_WIDTH, Extend::Zero),
+            }),
+        }
+        Ok(())
+    }
+
+    fn store_result(&self, dst: VReg, src: Reg, code: &mut Vec<MInst>) -> Result<()> {
+        code.push(MInst::Store { addr: self.home(dst)?, src, width: SPILL_WIDTH });
+        Ok(())
+    }
+
+    fn local_mem(&self, slot: SlotId) -> Result<Mem> {
+        self.frame
+            .try_local(slot)
+            .map(|loc| loc.mem())
+            .ok_or_else(|| diag(&self.func.span, "internal: stack slot out of bounds"))
+    }
+
+    fn inst(&self, inst: &VInst, code: &mut Vec<MInst>) -> Result<()> {
+        let span = &inst.span;
+        match &inst.kind {
+            VInstKind::IBin { dst, op, lhs, rhs, .. } => {
+                self.load_operand(lhs, Reg::Rax, code)?;
+                self.load_operand(rhs, Reg::Rcx, code)?;
+                let result = match op {
+                    IBinOp::Add => {
+                        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx });
+                        Reg::Rax
+                    }
+                    IBinOp::Sub => {
+                        code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
+                        Reg::Rax
+                    }
+                    IBinOp::Mul => {
+                        code.push(MInst::IMul { dst: Reg::Rax, src: Reg::Rcx });
+                        Reg::Rax
+                    }
+                    IBinOp::SDiv => {
+                        code.push(MInst::Cqo);
+                        code.push(MInst::Idiv { src: Reg::Rcx });
+                        Reg::Rax
+                    }
+                    IBinOp::SRem => {
+                        code.push(MInst::Cqo);
+                        code.push(MInst::Idiv { src: Reg::Rcx });
+                        Reg::Rdx
+                    }
+                    IBinOp::UDiv => {
+                        code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rdx, src: Reg::Rdx });
+                        code.push(MInst::Div { src: Reg::Rcx });
+                        Reg::Rax
+                    }
+                    IBinOp::URem => {
+                        code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rdx, src: Reg::Rdx });
+                        code.push(MInst::Div { src: Reg::Rcx });
+                        Reg::Rdx
+                    }
+                    IBinOp::And => {
+                        code.push(MInst::Alu { op: AluOp::And, dst: Reg::Rax, src: Reg::Rcx });
+                        Reg::Rax
+                    }
+                    IBinOp::Or => {
+                        code.push(MInst::Alu { op: AluOp::Or, dst: Reg::Rax, src: Reg::Rcx });
+                        Reg::Rax
+                    }
+                    IBinOp::Xor => {
+                        code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rax, src: Reg::Rcx });
+                        Reg::Rax
+                    }
+                    IBinOp::Shl => {
+                        code.push(MInst::Shift { op: ShiftOp::Shl, dst: Reg::Rax });
+                        Reg::Rax
+                    }
+                    IBinOp::AShr => {
+                        code.push(MInst::Shift { op: ShiftOp::Sar, dst: Reg::Rax });
+                        Reg::Rax
+                    }
+                    IBinOp::LShr => {
+                        code.push(MInst::Shift { op: ShiftOp::Shr, dst: Reg::Rax });
+                        Reg::Rax
+                    }
+                };
+                self.store_result(*dst, result, code)
+            }
+            VInstKind::ICmp { dst, pred, lhs, rhs, .. } => {
+                self.load_operand(lhs, Reg::Rax, code)?;
+                self.load_operand(rhs, Reg::Rcx, code)?;
+                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+                code.push(MInst::SetCc { cc: cc_of(*pred), dst: Reg::Rax });
+                code.push(MInst::Extend {
+                    dst: Reg::Rax,
+                    src: Reg::Rax,
+                    width: NarrowWidth::B1,
+                    ext: Extend::Zero,
+                });
+                self.store_result(*dst, Reg::Rax, code)
+            }
+            VInstKind::Convert { dst, kind, val } => {
+                self.load_operand(val, Reg::Rax, code)?;
+                let (width, ext) = extend_of(*kind);
+                code.push(MInst::Extend { dst: Reg::Rax, src: Reg::Rax, width, ext });
+                self.store_result(*dst, Reg::Rax, code)
+            }
+            VInstKind::Load { dst, slot, ty, signed } => {
+                let mode = mem_load_mode(*ty, *signed)
+                    .ok_or_else(|| diag(span, "unsupported scalar load type (TBD)"))?;
+                let addr = self.local_mem(*slot)?;
+                code.push(MInst::Load { dst: Reg::Rax, addr, mode });
+                self.store_result(*dst, Reg::Rax, code)
+            }
+            VInstKind::Store { slot, val, ty } => {
+                let width = mem_width(*ty)
+                    .ok_or_else(|| diag(span, "unsupported scalar store type (TBD)"))?;
+                let addr = self.local_mem(*slot)?;
+                self.load_operand(val, Reg::Rax, code)?;
+                code.push(MInst::Store { addr, src: Reg::Rax, width });
+                Ok(())
+            }
+            VInstKind::SlotAddr { dst, slot } => {
+                match self.frame.try_local(*slot) {
+                    Some(LocalLoc::Rbp(offset)) => {
+                        code.push(MInst::LeaFrame { dst: Reg::Rax, offset })
+                    }
+                    Some(LocalLoc::Rsp(offset)) => {
+                        code.push(MInst::LeaRsp { dst: Reg::Rax, offset })
+                    }
+                    None => {
+                        return Err(diag(span, "internal: stack slot out of bounds"));
+                    }
+                }
+                self.store_result(*dst, Reg::Rax, code)
+            }
+            VInstKind::FuncAddr { dst, func } => {
+                let sym = self.decls[*func].name.clone();
+                code.push(MInst::LoadGot { dst: Reg::Rax, sym });
+                self.store_result(*dst, Reg::Rax, code)
+            }
+            VInstKind::GlobalAddr { dst, global } => {
+                let g = self
+                    .globals
+                    .get(*global)
+                    .ok_or_else(|| diag(span, "internal: reference to nonexistent global"))?;
+                let sym = g.name.clone();
+                if g.thread_local {
+                    if g.init.is_some() {
+                        code.push(MInst::LoadThreadPtr { dst: Reg::Rax });
+                        code.push(MInst::AddTlsOffset { dst: Reg::Rax, sym });
+                    } else {
+                        code.push(MInst::LoadThreadPtr { dst: Reg::Rcx });
+                        code.push(MInst::LoadGotTls { dst: Reg::Rax, sym });
+                        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx });
+                    }
+                } else if g.init.is_some() {
+                    code.push(MInst::LeaSymbol { dst: Reg::Rax, sym });
+                } else {
+                    code.push(MInst::LoadGot { dst: Reg::Rax, sym });
+                }
+                self.store_result(*dst, Reg::Rax, code)
+            }
+            VInstKind::LoadPtr { dst, addr, ty, signed } => {
+                let mode = mem_load_mode(*ty, *signed)
+                    .ok_or_else(|| diag(span, "unsupported scalar load type (TBD)"))?;
+                self.load_operand(addr, Reg::Rcx, code)?;
+                code.push(MInst::Load { dst: Reg::Rax, addr: Mem::Indirect(Reg::Rcx), mode });
+                self.store_result(*dst, Reg::Rax, code)
+            }
+            VInstKind::StorePtr { addr, val, ty } => {
+                let width = mem_width(*ty)
+                    .ok_or_else(|| diag(span, "unsupported scalar store type (TBD)"))?;
+                self.load_operand(val, Reg::Rax, code)?;
+                self.load_operand(addr, Reg::Rcx, code)?;
+                code.push(MInst::Store { addr: Mem::Indirect(Reg::Rcx), src: Reg::Rax, width });
+                Ok(())
+            }
+            VInstKind::Trap => {
+                code.push(MInst::Ud2);
+                Ok(())
+            }
+        }
+    }
+
+    fn term(&self, term: &VTerm, code: &mut Vec<MInst>) -> Result<()> {
+        match term {
+            VTerm::Ret(v) => {
+                if let Some(v) = v {
+                    self.load_operand(v, Reg::Rax, code)?;
+                }
+                self.frame.emit_epilogue(code);
+            }
+            VTerm::Br(bb) => code.push(MInst::Jmp(LabelId::from(*bb))),
+            VTerm::CondBr { cond, then_bb, else_bb } => {
+                self.load_operand(cond, Reg::Rax, code)?;
+                code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
+                code.push(MInst::JmpCc { cc: Cc::Ne, target: LabelId::from(*then_bb) });
+                code.push(MInst::Jmp(LabelId::from(*else_bb)));
+            }
+        }
+        Ok(())
+    }
 }
 
 // Move one eightbyte of a register aggregate between its register and memory.
@@ -2304,6 +2621,42 @@ mod tests {
         };
         let (func, decl) = vcfg_test_func(sig, int_blocks());
         assert!(!vcfg_eligible(&func, &decl));
+    }
+
+    #[test]
+    fn vcfg_stack_only_emission_shapes_function() {
+        let sig = Signature {
+            params: vec![AbiParam::i64()],
+            ret: Some(AbiParam::i64()),
+            variadic: false,
+        };
+        let (func, decl) = vcfg_test_func(sig, int_blocks());
+        let vfunc = select_vcfg(&func).expect("eligible function selects");
+        let mut decls = IdTable::new();
+        let id = decls.push(decl.clone());
+        assert_eq!(id, func.id);
+        let globals = IdTable::new();
+        let mfunc = select_function_vcfg(&func, &vfunc, &decl, &decls, &globals, &SysV64).unwrap();
+        assert_eq!(mfunc.name, "f");
+        assert!(matches!(mfunc.insts[0], MInst::PushRbp));
+        assert!(
+            mfunc
+                .insts
+                .iter()
+                .any(|i| matches!(i, MInst::Label(LabelId(1))))
+        );
+        assert!(mfunc.insts.iter().any(|i| matches!(i, MInst::Ret)));
+        assert!(
+            mfunc
+                .insts
+                .iter()
+                .any(|i| matches!(i, MInst::FrameEvent(FrameEvent::EstablishRbp)))
+        );
+        // the addition expands through rax/rcx and stores to a spill home
+        assert!(mfunc.insts.iter().any(|i| matches!(
+            i,
+            MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx }
+        )));
     }
 
     #[test]
