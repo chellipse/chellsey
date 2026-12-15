@@ -1784,3 +1784,210 @@ int main(void) {
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
 }
+
+// Mixed-compiler ABI under the allocator (R6a-2): the same unit compiled
+// by chellsey with --regalloc (and each stress mode) against a GCC
+// driver, and by GCC against itself as reference.
+#[test]
+fn sysv_allocated_abi_matches_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+    let body = r#"
+struct II { long a, b; };
+struct DD { double x, y; };
+struct MD { long a; double x; };
+struct DM { double x; long a; };
+struct MEM { long a, b, c; };
+void qsort(void *, unsigned long, unsigned long, int (*)(const void *, const void *));
+long gcc_sink(long);
+int gcc_align_check(void);
+struct II gcc_ii(struct II s);
+struct DD gcc_dd(struct DD s);
+struct MD gcc_md(struct MD s);
+struct DM gcc_dm(struct DM s);
+struct MEM gcc_mem(struct MEM s);
+long double gcc_ld(long double x);
+long gcc_vsum(int n, ...);
+long gcc_allregs(long a, long b, long c, long d, long e, long f,
+                 double g, double h, double i, double jj, double k, double l, double m, double n2,
+                 long o, double p, long q);
+long PREFIX_allregs(long a, long b, long c, long d, long e, long f,
+                    double g, double h, double i, double jj, double k, double l, double m, double n2,
+                    long o, double p, long q) {
+    return a + 2*b + 3*c + 4*d + 5*e + 6*f + (long)(g + h + i + jj + k + l + m + n2) + o + (long)p + q;
+}
+struct II PREFIX_ii(struct II s) { s.a += s.b; s.b *= 3; return s; }
+struct DD PREFIX_dd(struct DD s) { s.x += s.y; s.y *= 2.5; return s; }
+struct MD PREFIX_md(struct MD s) { s.a += 7; s.x *= 1.5; return s; }
+struct DM PREFIX_dm(struct DM s) { s.x += 0.25; s.a *= 9; return s; }
+struct MEM PREFIX_mem(struct MEM s) { s.a += s.c; s.b *= 5; s.c -= 2; return s; }
+long double PREFIX_ld(long double x) { return x * 2.0L + 1.0L; }
+long PREFIX_pressure(long x) {
+    long a = x + 1, b = x + 2, c = x + 3, d = x + 4, e = x + 5, f = x + 6;
+    long r = gcc_sink(a);
+    return r + b*2 + c*3 + d*5 + e*7 + f*11;
+}
+int PREFIX_cmp(const void *pa, const void *pb) {
+    long a = *(const long *)pa, b = *(const long *)pb;
+    return (a > b) - (a < b);
+}
+long PREFIX_sort(long *a, long n) {
+    qsort(a, (unsigned long)n, sizeof(long), PREFIX_cmp);
+    return a[0] * 1000 + a[n - 1];
+}
+long PREFIX_align(long x) {
+    _Alignas(16) double v[2] = {(double)x, (double)x + 1.0};
+    return (long)(v[0] + v[1]) + gcc_align_check();
+}
+"#;
+    let unit = format!(
+        "{}\n{}",
+        body.replace("PREFIX_", "ch_"),
+        r#"
+long ch_vsum(int n, ...) {
+    __builtin_va_list ap; __builtin_va_start(ap, n);
+    long s = n;
+    for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, long);
+    __builtin_va_end(ap);
+    return s;
+}
+long call_gcc_everything(void) {
+    long t = 0;
+    t += gcc_allregs(1,2,3,4,5,6, 1,2,3,4,5,6,7,8, 9, 10.0, 11);
+    struct II ii = gcc_ii((struct II){3, 4}); t += ii.a + ii.b;
+    struct DD dd = gcc_dd((struct DD){1.5, 2.5}); t += (long)(dd.x + dd.y);
+    struct MD md = gcc_md((struct MD){5, 2.0}); t += md.a + (long)md.x;
+    struct MEM mm = gcc_mem((struct MEM){1, 2, 3}); t += mm.a + mm.b + mm.c;
+    t += (long)gcc_ld(2.5L);
+    t += gcc_vsum(4, 10L, 20L, 30L, 40L);
+    long keep_a = 111, keep_b = 222, keep_c = 333;
+    long r = gcc_sink(keep_a);
+    t += r + keep_b + keep_c;
+    return t;
+}
+"#
+    );
+    let driver = format!(
+        "{}\n{}",
+        body.replace("PREFIX_", "gcc_"),
+        r#"
+#include <stdio.h>
+long gcc_sink(long x) { return x * 3 + 1; }
+int gcc_align_check(void) {
+    _Alignas(16) double buf[2] = {0, 0};
+    __asm__ volatile("movaps %0, %%xmm0" :: "m"(buf));
+    return 7;
+}
+long gcc_vsum(int n, ...) {
+    __builtin_va_list ap; __builtin_va_start(ap, n);
+    long s = n;
+    for (int i = 0; i < n; i++) s += __builtin_va_arg(ap, long);
+    __builtin_va_end(ap);
+    return s;
+}
+static long canary(long (*fn)(long)) {
+    long ok;
+    __asm__ volatile(
+        "movabs $0x1122334455667788, %%rbx\n\t"
+        "movabs $0x2233445566778899, %%r12\n\t"
+        "movabs $0x33445566778899aa, %%r13\n\t"
+        "movabs $0x445566778899aabb, %%r14\n\t"
+        "movabs $0x5566778899aabbcc, %%r15\n\t"
+        "call *%1\n\t"
+        "movabs $0x1122334455667788, %%rax\n\t"
+        "cmp %%rax, %%rbx\n\t"
+        "jne 1f\n\t"
+        "movabs $0x2233445566778899, %%rax\n\t"
+        "cmp %%rax, %%r12\n\t"
+        "jne 1f\n\t"
+        "movabs $0x33445566778899aa, %%rax\n\t"
+        "cmp %%rax, %%r13\n\t"
+        "jne 1f\n\t"
+        "movabs $0x445566778899aabb, %%rax\n\t"
+        "cmp %%rax, %%r14\n\t"
+        "jne 1f\n\t"
+        "movabs $0x5566778899aabbcc, %%rax\n\t"
+        "cmp %%rax, %%r15\n\t"
+        "jne 1f\n\t"
+        "mov $1, %0\n\t"
+        "jmp 2f\n\t"
+        "1: mov $0, %0\n\t"
+        "2:\n\t"
+        : "=r"(ok)
+        : "m"(fn), "D"(21L)
+        : "rbx", "r12", "r13", "r14", "r15", "rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory", "cc");
+    return ok;
+}
+long call_gcc_everything(void);
+long ch_allregs(long, long, long, long, long, long, double, double, double, double, double, double, double, double, long, double, long);
+struct II ch_ii(struct II s);
+struct DD ch_dd(struct DD s);
+struct MD ch_md(struct MD s);
+struct DM ch_dm(struct DM s);
+struct MEM ch_mem(struct MEM s);
+long double ch_ld(long double x);
+long ch_vsum(int n, ...);
+long ch_pressure(long x);
+long ch_sort(long *a, long n);
+long ch_align(long x);
+int main(void) {
+    long fails = 0;
+    long v = ch_allregs(1,2,3,4,5,6, 1,2,3,4,5,6,7,8, 9, 10.0, 11);
+    if (v != 1+4+9+16+25+36 + 36 + 9 + 10 + 11) fails++;
+    struct II ii = ch_ii((struct II){3, 4}); if (ii.a != 7 || ii.b != 12) fails++;
+    struct DD dd = ch_dd((struct DD){1.5, 2.5}); if (dd.x != 4.0 || dd.y != 6.25) fails++;
+    struct MD md = ch_md((struct MD){5, 2.0}); if (md.a != 12 || md.x != 3.0) fails++;
+    struct DM dm = ch_dm((struct DM){0.75, 3}); if (dm.x != 1.0 || dm.a != 27) fails++;
+    struct MEM mm = ch_mem((struct MEM){1, 2, 3}); if (mm.a != 4 || mm.b != 10 || mm.c != 1) fails++;
+    if (ch_ld(2.5L) != 6.0L) fails++;
+    if (ch_vsum(4, 10L, 20L, 30L, 40L) != 104) fails++;
+    if (ch_pressure(21) != 67 + 46 + 72 + 125 + 182 + 297) fails++;
+    if (!canary(ch_pressure)) fails++;
+    long arr[5] = {5, 3, 9, 1, 7};
+    if (ch_sort(arr, 5) != 1009) fails++;
+    if (ch_align(10) != 21 + 7) fails++;
+    long t = call_gcc_everything();
+    printf("fails=%ld t=%ld canary=%d\n", fails, t, (int)canary(ch_pressure));
+    return fails != 0;
+}
+"#
+    );
+    let unit_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    fs::write(&unit_src, &unit).unwrap();
+    fs::write(&driver_src, &driver).unwrap();
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    let reference = scratch.0.join("reference");
+    run(Command::new(&cc)
+        .args(flags.split_whitespace())
+        .args(["-fuse-ld=mold", "-O2", "-std=gnu23", "-Wl,-z,noexecstack"])
+        .arg(&driver_src)
+        .arg(&unit_src)
+        .arg("-o")
+        .arg(&reference));
+    let expected = run(&mut Command::new(&reference));
+    for (mode, tag) in [
+        ("--regalloc", "ra"),
+        ("--regalloc-stress=restricted", "restricted"),
+        ("--regalloc-stress=spill-all", "spillall"),
+        ("--regalloc-stress=shuffle:7", "shuffle"),
+    ] {
+        let object = scratch.0.join(format!("unit_{tag}.o"));
+        let ours = scratch.0.join(format!("ours_{tag}"));
+        run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .arg(mode)
+            .arg(&unit_src)
+            .arg("-o")
+            .arg(&object));
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=gnu23", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(&object)
+            .arg("-o")
+            .arg(&ours));
+        let actual = run(&mut Command::new(&ours));
+        assert_eq!(actual.stdout, expected.stdout, "mode {mode}");
+        assert_eq!(actual.stderr, expected.stderr, "mode {mode}");
+    }
+}
