@@ -20,7 +20,7 @@ use super::machine::{
     NarrowWidth, OutgoingOffset, Reg, RegSet, ScalarWidth, ShiftOp, X87Mem, Xmm,
 };
 use super::regalloc::{
-    VClass, VFunc, VInst, VInstKind, VOperand, VReg, VTerm, live_intervals, pack_slots,
+    VCalflee, VClass, VFunc, VInst, VInstKind, VOperand, VReg, VTerm, live_intervals, pack_slots,
 };
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
@@ -558,7 +558,9 @@ fn select_function<C: CallConv<Reg = Reg>>(
             "internal: function references nonexistent declaration",
         )
     })?;
-    if use_vcfg && vcfg_eligible(func, decl) {
+    // A returns_twice callee keeps the whole function on the legacy
+    // selector (its second return must not share homes across the edge).
+    if use_vcfg && !func.calls_returns_twice(decls) && vcfg_eligible(func, decl) {
         if let Some(vfunc) = select_vcfg(func) {
             return select_function_vcfg(func, &vfunc, decl, decls, globals, abi);
         }
@@ -2096,7 +2098,15 @@ fn vcfg_supported_inst(kind: &InstKind) -> bool {
         | InstKind::GlobalAddr { .. }
         | InstKind::Copy { .. }
         | InstKind::Trap => true,
-        InstKind::Call { .. } | InstKind::VaStart { .. } | InstKind::VaArg { .. } => false,
+        InstKind::Call { callee, varargs, .. } => {
+            let sig = match callee {
+                Callee::Direct(_, sig) | Callee::Indirect { sig, .. } => sig.at_call(varargs),
+            };
+            !sig.variadic
+                && sig.params.iter().all(|param| vcfg_scalar_ty(param.ty()))
+                && sig.ret.is_none_or(|param| vcfg_scalar_ty(param.ty()))
+        }
+        InstKind::VaStart { .. } | InstKind::VaArg { .. } => false,
     }
 }
 
@@ -2232,8 +2242,22 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                 InstKind::Copy { dst, src, size } => {
                     VInstKind::Copy { dst: operand(dst)?, src: operand(src)?, size: *size }
                 }
+                InstKind::Call { dst, callee, args, varargs } => VInstKind::Call {
+                    dst: dst.map(|reg| vdst(reg, &classes)),
+                    callee: match callee {
+                        Callee::Direct(id, sig) => VCalflee::Direct(*id, sig.clone()),
+                        Callee::Indirect { ptr, sig } => {
+                            VCalflee::Indirect { ptr: operand(ptr)?, sig: sig.clone() }
+                        }
+                    },
+                    args: args
+                        .iter()
+                        .map(|arg| operand(arg))
+                        .collect::<Option<Vec<_>>>()?,
+                    varargs: varargs.clone(),
+                },
                 InstKind::Trap => VInstKind::Trap,
-                InstKind::Call { .. } | InstKind::VaStart { .. } | InstKind::VaArg { .. } => {
+                InstKind::VaStart { .. } | InstKind::VaArg { .. } => {
                     return None;
                 }
             };
@@ -2295,6 +2319,7 @@ struct VFuncSel<'a> {
     frame: FrameLayout,
     homes: HashMap<RegId, SpillSlot>,
     plan: TransportPlan<Reg>,
+    call_plans: HashMap<Signature, TransportPlan<Reg>>,
     // labels for branches inside one expansion, numbered past the blocks
     next_label: Cell<u32>,
 }
@@ -2313,11 +2338,31 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
     let (homes, spills) = plan_value_homes(func, !func.calls_returns_twice(decls), || {
         diag(&func.span, "stack frame too large (over 2 GiB)")
     })?;
+    let mut call_plans: HashMap<Signature, TransportPlan<Reg>> = HashMap::new();
+    for inst in vfunc.blocks.iter().flat_map(|b| &b.insts) {
+        if let VInstKind::Call { callee, varargs, .. } = &inst.kind {
+            let sig = callee
+                .sig(decls)
+                .ok_or_else(|| {
+                    diag(
+                        &inst.span,
+                        "internal: call references nonexistent declaration",
+                    )
+                })?
+                .at_call(varargs);
+            if !call_plans.contains_key(&sig) {
+                let call_plan = abi
+                    .classify(&sig)
+                    .map_err(|e| diag(&inst.span, &e.to_string()))?;
+                call_plans.insert(sig, call_plan);
+            }
+        }
+    }
     let frame = FrameLayout::compute(
         func,
         decls,
         &plan,
-        std::iter::empty::<&TransportPlan<Reg>>(),
+        call_plans.values(),
         &[],
         spills,
         RegSet::EMPTY,
@@ -2330,6 +2375,7 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         frame,
         homes,
         plan,
+        call_plans,
         next_label: Cell::new(func.blocks.len() as u32),
     };
     Ok(MFunc {
@@ -2952,6 +2998,65 @@ impl VFuncSel<'_> {
                 code.push(MInst::RepMovsb);
                 Ok(())
             }
+            VInstKind::Call { dst, callee, args, varargs } => {
+                let sig = callee
+                    .sig(self.decls)
+                    .expect("planned above")
+                    .at_call(varargs);
+                let call_plan = &self.call_plans[&sig];
+                if args.len() != call_plan.args().len() {
+                    return Err(diag(
+                        span,
+                        "internal: call argument count does not match ABI plan",
+                    ));
+                }
+                let params = &sig.params;
+                for (i, offset) in call_plan.x87_args() {
+                    self.fld_operand(&args[i], Type::F80, code)?;
+                    let addr = Mem::Outgoing(self.frame.outgoing_x87(offset));
+                    code.push(MInst::Fstp { addr, fmt: X87Mem::F80 });
+                }
+                for (i, slot, pass) in call_plan.stack_args() {
+                    self.load_bits_operand(&args[i], params[i].ty(), Reg::Rax, span, code)?;
+                    emit_pass_norm(Reg::Rax, pass, code);
+                    code.push(MInst::Store {
+                        addr: Mem::Outgoing(self.frame.outgoing(slot)),
+                        src: Reg::Rax,
+                        width: slot.slot_width(),
+                    });
+                }
+                for (i, reg, width) in call_plan.xmm_args() {
+                    self.load_xmm_operand(&args[i], width, reg, code)?;
+                }
+                for (i, reg, pass) in call_plan.reg_args() {
+                    self.load_operand(&args[i], reg, code)?;
+                    emit_pass_norm(reg, pass, code);
+                }
+                match callee {
+                    VCalflee::Direct(id, _) => {
+                        code.push(MInst::Call { callee: self.decls[*id].name.clone() });
+                    }
+                    VCalflee::Indirect { ptr, .. } => {
+                        self.load_operand(ptr, Reg::Rax, code)?;
+                        code.push(MInst::CallIndirect { target: Reg::Rax });
+                    }
+                }
+                match (*dst, call_plan.ret()) {
+                    (Some(dst), RetLoc::Reg { reg, pass }) => {
+                        emit_pass_norm(reg, pass, code);
+                        self.store_result(dst, reg, code)
+                    }
+                    (Some(dst), RetLoc::Xmm { reg, width }) => {
+                        self.store_xmm_result(dst, width, reg, code)
+                    }
+                    (Some(dst), RetLoc::X87) => self.fstp_result(dst, code),
+                    (None, RetLoc::Void) => Ok(()),
+                    _ => Err(diag(
+                        span,
+                        "internal: call result does not match ABI return plan",
+                    )),
+                }
+            }
             VInstKind::Trap => {
                 code.push(MInst::Ud2);
                 Ok(())
@@ -3335,13 +3440,26 @@ mod tests {
             vfunc.blocks[0].insts[1].dst().map(|d| d.class),
             Some(VClass::X87)
         );
-        // a call stays on the legacy selector (R6a)
+        // a scalar direct call is in the slice; a variadic callee is not (yet)
         let mut blocks = int_blocks();
         blocks[0].insts[1] = vinst(InstKind::Call {
             dst: None,
             callee: crate::ir::Callee::Direct(
                 <FuncId as crate::types::Id>::from_index(0),
                 int_sig(),
+            ),
+            args: vec![Value::Reg(RegId(0))],
+            varargs: vec![],
+        });
+        let (func, decl) = vcfg_test_func(int_sig(), blocks);
+        assert!(vcfg_eligible(&func, &decl));
+        assert!(select_vcfg(&func).is_some());
+        let mut blocks = int_blocks();
+        blocks[0].insts[1] = vinst(InstKind::Call {
+            dst: None,
+            callee: crate::ir::Callee::Direct(
+                <FuncId as crate::types::Id>::from_index(0),
+                Signature { variadic: true, ..int_sig() },
             ),
             args: vec![Value::Reg(RegId(0))],
             varargs: vec![],

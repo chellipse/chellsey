@@ -5,12 +5,13 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
+use super::abi::SysV64;
 use super::machine::{Reg, RegSet};
 use crate::diagnostic::Span;
 use crate::ir::analysis::Cfg;
 use crate::ir::{
-    BlockId, CastKind, F80, FBinOp, FPred, FpMode, FuncId, Function, GlobalId, IBinOp, IPred,
-    RegId, Slot, SlotId, Type, UbFlags, Value,
+    AbiParam, BlockId, CastKind, F80, FBinOp, FPred, FpMode, FuncDecl, FuncId, Function, GlobalId,
+    IBinOp, IPred, IdTable, RegId, Signature, Slot, SlotId, Type, UbFlags, Value,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,7 +320,29 @@ pub enum VInstKind {
         src: VOperand,
         size: usize,
     },
+    Call {
+        dst: Option<VReg>,
+        callee: VCalflee,
+        args: Vec<VOperand>,
+        varargs: Vec<AbiParam>,
+    },
     Trap,
+}
+
+// What a virtual call invokes, mirroring the block IR's `Callee`.
+#[derive(Debug)]
+pub enum VCalflee {
+    Direct(FuncId, Signature),
+    Indirect { ptr: VOperand, sig: Signature },
+}
+
+impl VCalflee {
+    pub fn sig(&self, decls: &IdTable<FuncId, FuncDecl>) -> Option<&Signature> {
+        match self {
+            Self::Direct(id, sig) => decls.get(*id).map(|_| sig),
+            Self::Indirect { sig, .. } => Some(sig),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -343,6 +366,7 @@ impl VInst {
             | VInstKind::FBin { dst, .. }
             | VInstKind::FCmp { dst, .. }
             | VInstKind::FNeg { dst, .. } => Some(*dst),
+            VInstKind::Call { dst, .. } => *dst,
             VInstKind::Store { .. }
             | VInstKind::StorePtr { .. }
             | VInstKind::Copy { .. }
@@ -352,24 +376,28 @@ impl VInst {
 
     // The operands this instruction reads, in operand order.
     pub fn uses(&self) -> impl Iterator<Item = &VOperand> {
-        let operands: [Option<&VOperand>; 2] = match &self.kind {
+        let (operands, rest): ([Option<&VOperand>; 2], &[VOperand]) = match &self.kind {
             VInstKind::IBin { lhs, rhs, .. }
             | VInstKind::ICmp { lhs, rhs, .. }
             | VInstKind::FBin { lhs, rhs, .. }
-            | VInstKind::FCmp { lhs, rhs, .. } => [Some(lhs), Some(rhs)],
-            VInstKind::StorePtr { addr, val, .. } => [Some(addr), Some(val)],
-            VInstKind::Copy { dst, src, .. } => [Some(dst), Some(src)],
+            | VInstKind::FCmp { lhs, rhs, .. } => ([Some(lhs), Some(rhs)], &[]),
+            VInstKind::StorePtr { addr, val, .. } => ([Some(addr), Some(val)], &[]),
+            VInstKind::Copy { dst, src, .. } => ([Some(dst), Some(src)], &[]),
+            VInstKind::Call { callee: VCalflee::Direct(..), args, .. } => ([None, None], args),
+            VInstKind::Call { callee: VCalflee::Indirect { ptr, .. }, args, .. } => {
+                ([Some(ptr), None], args)
+            }
             VInstKind::Convert { val, .. }
             | VInstKind::Store { val, .. }
             | VInstKind::FNeg { val, .. }
-            | VInstKind::LoadPtr { addr: val, .. } => [Some(val), None],
+            | VInstKind::LoadPtr { addr: val, .. } => ([Some(val), None], &[]),
             VInstKind::Load { .. }
             | VInstKind::SlotAddr { .. }
             | VInstKind::FuncAddr { .. }
             | VInstKind::GlobalAddr { .. }
-            | VInstKind::Trap => [None, None],
+            | VInstKind::Trap => ([None, None], &[]),
         };
-        operands.into_iter().flatten()
+        operands.into_iter().flatten().chain(rest)
     }
 
     // Physical GPRs this instruction's expansion may clobber, under the
@@ -378,6 +406,9 @@ impl VInst {
     // drive xmm0/xmm1, which `RegSet` (GPR only) does not describe.
     pub fn clobbers(&self) -> RegSet {
         match &self.kind {
+            // a call clobbers the whole SysV caller-saved GPR set (and, not
+            // representable here, every XMM register)
+            VInstKind::Call { .. } => SysV64::CALLER_SAVED_GPRS,
             // the copy bundle drives rsi/rdi/rcx (rep movsb)
             VInstKind::Copy { .. } => RegSet::from_regs(&[Reg::Rsi, Reg::Rdi, Reg::Rcx]),
             VInstKind::IBin { op, .. }
@@ -522,6 +553,23 @@ impl fmt::Display for VInstKind {
             }
             Self::FNeg { dst, val, ty, .. } => write!(f, "{dst} = fneg {ty} {val}"),
             Self::Copy { dst, src, size } => write!(f, "copy {size}, [{dst}], [{src}]"),
+            Self::Call { dst, callee, args, .. } => {
+                if let Some(dst) = dst {
+                    write!(f, "{dst} = ")?;
+                }
+                write!(f, "call ")?;
+                match callee {
+                    VCalflee::Direct(id, _) => write!(f, "@{id}(")?,
+                    VCalflee::Indirect { ptr, .. } => write!(f, "[{ptr}](")?,
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{arg}")?;
+                }
+                f.write_str(")")
+            }
             Self::Trap => f.write_str("trap"),
         }
     }
