@@ -61,6 +61,10 @@ struct Cli {
     // (stack-only assignment); off by default, objects unchanged.
     #[arg(long = "virtual-cfg", hide = true)]
     virtual_cfg: bool,
+    // Linear-scan register allocation over the virtual CFG (implies
+    // --virtual-cfg); off by default, objects unchanged.
+    #[arg(long = "regalloc", hide = true)]
+    regalloc: bool,
     // Comma-separated IR optimization passes, run in order (none by
     // default); a private flag until `-O` levels select them.
     #[arg(long = "passes", value_delimiter = ',', hide = true)]
@@ -614,6 +618,7 @@ fn run() {
                 &cli.dump,
                 !cli.no_share_spill_slots,
                 cli.virtual_cfg,
+                cli.regalloc,
                 &cli.passes,
             )
         };
@@ -753,6 +758,7 @@ fn compile(
     dumps: &[DumpStage],
     share_spills: bool,
     virtual_cfg: bool,
+    regalloc: bool,
     passes: &[ir::Pass],
 ) -> anyhow::Result<()> {
     let dump = |stage: DumpStage| dumps.contains(&stage);
@@ -804,8 +810,14 @@ fn compile(
         println!("OPT:\n{ir}\n");
     }
 
-    let machine =
-        backend::select::select_program_cfg(&ir, &backend::SysV64, share_spills, virtual_cfg)?;
+    let mode = if regalloc {
+        backend::select::CodegenMode::Regalloc(backend::regalloc::ScanOpts::default_pools())
+    } else if virtual_cfg {
+        backend::select::CodegenMode::VirtualCfg
+    } else {
+        backend::select::CodegenMode::Legacy
+    };
+    let machine = backend::select::select_program_cfg(&ir, &backend::SysV64, share_spills, &mode)?;
     if dump(DumpStage::Asm) {
         println!("ASM:\n{}\n", backend::render_asm(&machine));
     }

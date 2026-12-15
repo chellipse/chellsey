@@ -447,32 +447,32 @@ pub fn select_program_with<C: CallConv<Reg = Reg>>(
     abi: &C,
     share_spills: bool,
 ) -> Result<MProgram> {
-    select_program_cfg(program, abi, share_spills, false)
+    select_program_cfg(program, abi, share_spills, &CodegenMode::Legacy)
 }
 
-// `use_vcfg` routes eligible integer-slice functions through the
-// virtual-CFG stack-only path; everything else keeps the legacy
-// selector. With `use_vcfg` false this is exactly `select_program_with`.
+// How eligible functions are code-generated. `Regalloc` implies the
+// virtual CFG with linear-scan assignment finalized for this run.
+#[derive(Debug, Clone)]
+pub enum CodegenMode {
+    Legacy,
+    VirtualCfg,
+    Regalloc(super::regalloc::ScanOpts),
+}
+
+// The virtual modes route eligible functions through the virtual CFG;
+// everything else keeps the legacy selector. `Legacy` is exactly
+// `select_program_with`.
 pub fn select_program_cfg<C: CallConv<Reg = Reg>>(
     program: &ir::Program,
     abi: &C,
     share_spills: bool,
-    use_vcfg: bool,
+    mode: &CodegenMode,
 ) -> Result<MProgram> {
     let data = select_data(&program.decls, &program.globals);
     let funcs = program
         .funcs
         .iter()
-        .map(|f| {
-            select_function(
-                f,
-                &program.decls,
-                &program.globals,
-                abi,
-                share_spills,
-                use_vcfg,
-            )
-        })
+        .map(|f| select_function(f, &program.decls, &program.globals, abi, share_spills, mode))
         .collect::<Result<Vec<_>>>()?;
     // Undefined weak names: weak declarations with no definition here
     // (a defined weak symbol is in `funcs`/`data` instead).
@@ -551,7 +551,7 @@ fn select_function<C: CallConv<Reg = Reg>>(
     globals: &IdTable<GlobalId, GlobalDecl>,
     abi: &C,
     share_spills: bool,
-    use_vcfg: bool,
+    mode: &CodegenMode,
 ) -> Result<MFunc> {
     let decl = decls.get(func.id).ok_or_else(|| {
         diag(
@@ -561,9 +561,29 @@ fn select_function<C: CallConv<Reg = Reg>>(
     })?;
     // A returns_twice callee keeps the whole function on the legacy
     // selector (its second return must not share homes across the edge).
-    if use_vcfg && !func.calls_returns_twice(decls) && vcfg_eligible(func, decl) {
+    if !matches!(mode, CodegenMode::Legacy)
+        && !func.calls_returns_twice(decls)
+        && vcfg_eligible(func, decl)
+    {
         if let Some(vfunc) = select_vcfg(func) {
-            return select_function_vcfg(func, &vfunc, decl, decls, globals, abi);
+            let alloc = match mode {
+                CodegenMode::Regalloc(opts)
+                    if vfunc.blocks.iter().all(|b| {
+                        b.insts.iter().all(|i| {
+                            !matches!(
+                                i.kind,
+                                VInstKind::Call { .. }
+                                    | VInstKind::VaStart { .. }
+                                    | VInstKind::VaArg { .. }
+                            )
+                        }) && b.term.edge_refs().all(|e| e.args.is_empty())
+                    }) =>
+                {
+                    Some(super::regalloc::linear_scan(&vfunc, opts))
+                }
+                _ => None,
+            };
+            return select_function_vcfg(func, &vfunc, decl, decls, globals, abi, alloc);
         }
     }
     let plan = abi
@@ -2440,6 +2460,9 @@ struct VFuncSel<'a> {
     edge_scratch: Option<SpillSlot>,
     // edges with arguments branched to through a stub (see `term`)
     edge_stubs: RefCell<Vec<(LabelId, VEdge)>>,
+    // linear-scan assignment when allocated emission is on; `None` is the
+    // stack-only assignment (every value in its planned spill home)
+    alloc: Option<super::regalloc::Assignment>,
 }
 
 fn select_function_vcfg<C: CallConv<Reg = Reg>>(
@@ -2449,13 +2472,24 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
     decls: &IdTable<FuncId, FuncDecl>,
     globals: &IdTable<GlobalId, GlobalDecl>,
     abi: &C,
+    alloc: Option<super::regalloc::Assignment>,
 ) -> Result<MFunc> {
     let plan = abi
         .classify(&decl.sig)
         .map_err(|e| diag(&func.span, &e.to_string()))?;
-    let (homes, mut spills) = plan_value_homes(func, !func.calls_returns_twice(decls), || {
-        diag(&func.span, "stack frame too large (over 2 GiB)")
-    })?;
+    let (homes, mut spills, callee_saved) = match &alloc {
+        Some(a) => (
+            HashMap::new(),
+            SpillSlots { scalar: a.scalar_spills, wide: a.wide_spills },
+            a.callee_saved,
+        ),
+        None => {
+            let (homes, spills) = plan_value_homes(func, !func.calls_returns_twice(decls), || {
+                diag(&func.span, "stack frame too large (over 2 GiB)")
+            })?;
+            (homes, spills, RegSet::EMPTY)
+        }
+    };
     // one more eightbyte breaks cycles of edge copies, where edges pass values
     let passes_args = vfunc
         .blocks
@@ -2506,7 +2540,7 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         call_plans.values(),
         &agg_calls,
         spills,
-        RegSet::EMPTY,
+        callee_saved,
     )?;
     let sel = VFuncSel {
         func,
@@ -2520,6 +2554,7 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         next_label: Cell::new(func.blocks.len() as u32),
         edge_scratch,
         edge_stubs: RefCell::new(Vec::new()),
+        alloc,
     };
     Ok(MFunc {
         name: decl.name.clone(),
@@ -2614,24 +2649,87 @@ impl VFuncSel<'_> {
         LabelId(n)
     }
 
+    fn loc_of(&self, reg: VReg) -> super::regalloc::AllocLoc {
+        use super::regalloc::AllocLoc;
+        match &self.alloc {
+            Some(a) => a.locs[&reg],
+            None => AllocLoc::Spill(self.homes[&RegId::from(reg)]),
+        }
+    }
+
     fn home(&self, reg: VReg) -> Result<Mem> {
-        let slot = self.homes.get(&RegId::from(reg)).ok_or_else(|| {
-            diag(
+        match self.loc_of(reg) {
+            super::regalloc::AllocLoc::Spill(slot) => Ok(Mem::Frame(self.frame.spill(slot))),
+            _ => Err(diag(
                 &self.func.span,
-                "internal: virtual register has no spill home",
-            )
-        })?;
-        Ok(Mem::Frame(self.frame.spill(*slot)))
+                "internal: register value has no spill home",
+            )),
+        }
+    }
+
+    // Secure a GPR operand for a binary operation: its register directly
+    // when it lives in one other than `avoid`, else loaded into rcx.
+    fn load_rhs(&self, operand: &VOperand, avoid: Reg, code: &mut Vec<MInst>) -> Result<Reg> {
+        use super::regalloc::AllocLoc;
+        match operand {
+            VOperand::Reg(reg) => match self.loc_of(*reg) {
+                AllocLoc::Gpr(g) if g != avoid => Ok(g),
+                AllocLoc::Gpr(_) | AllocLoc::Spill(_) => {
+                    self.load_operand(operand, Reg::Rcx, code)?;
+                    Ok(Reg::Rcx)
+                }
+                AllocLoc::Xmm(_) => Err(diag(
+                    &self.func.span,
+                    "internal: XMM value used as a GPR operand",
+                )),
+            },
+            other => {
+                self.load_operand(other, Reg::Rcx, code)?;
+                Ok(Reg::Rcx)
+            }
+        }
+    }
+
+    fn load_rhs_xmm(
+        &self,
+        operand: &VOperand,
+        avoid: Xmm,
+        width: FloatWidth,
+        code: &mut Vec<MInst>,
+    ) -> Result<Xmm> {
+        use super::regalloc::AllocLoc;
+        match operand {
+            VOperand::Reg(reg) => match self.loc_of(*reg) {
+                AllocLoc::Xmm(x) if x != avoid => Ok(x),
+                _ => {
+                    self.load_xmm_operand(operand, width, Xmm::X1, code)?;
+                    Ok(Xmm::X1)
+                }
+            },
+            other => {
+                self.load_xmm_operand(other, width, Xmm::X1, code)?;
+                Ok(Xmm::X1)
+            }
+        }
     }
 
     fn load_operand(&self, operand: &VOperand, reg: Reg, code: &mut Vec<MInst>) -> Result<()> {
+        use super::regalloc::AllocLoc;
         match *operand {
             VOperand::Const(imm) => code.push(MInst::MovImm { dst: reg, imm }),
-            VOperand::Reg(src) => code.push(MInst::Load {
-                dst: reg,
-                addr: self.home(src)?,
-                mode: LoadMode::from_width(SPILL_WIDTH, Extend::Zero),
-            }),
+            VOperand::Reg(src) => match self.loc_of(src) {
+                AllocLoc::Gpr(g) => {
+                    if g != reg {
+                        code.push(MInst::MovRR { dst: reg, src: g });
+                    }
+                }
+                AllocLoc::Spill(_) => code.push(MInst::Load {
+                    dst: reg,
+                    addr: self.home(src)?,
+                    mode: LoadMode::from_width(SPILL_WIDTH, Extend::Zero),
+                }),
+                AllocLoc::Xmm(x) => code.push(MInst::MovqFromXmm { dst: reg, src: x }),
+            },
             VOperand::FConst(_) | VOperand::F80Const(_) => {
                 return Err(diag(
                     &self.func.span,
@@ -2643,7 +2741,7 @@ impl VFuncSel<'_> {
     }
 
     // A float operand's raw bits into a GPR (stores and FNeg): constants
-    // materialize their bit pattern, registers load their home.
+    // materialize their bit pattern, registers move/load their bits.
     fn load_bits_operand(
         &self,
         operand: &VOperand,
@@ -2673,9 +2771,19 @@ impl VFuncSel<'_> {
                 code.push(MInst::MovImm { dst: Reg::Rax, imm: width.bits(x) });
                 code.push(MInst::MovqToXmm { dst, src: Reg::Rax });
             }
-            VOperand::Reg(src) => {
-                code.push(MInst::FLoad { dst, addr: self.home(src)?, width });
-            }
+            VOperand::Reg(src) => match self.loc_of(src) {
+                super::regalloc::AllocLoc::Xmm(x) => {
+                    if x != dst {
+                        code.push(MInst::FMov { dst, src: x, width });
+                    }
+                }
+                super::regalloc::AllocLoc::Spill(_) => {
+                    code.push(MInst::FLoad { dst, addr: self.home(src)?, width });
+                }
+                super::regalloc::AllocLoc::Gpr(g) => {
+                    code.push(MInst::MovqToXmm { dst, src: g });
+                }
+            },
             VOperand::Const(_) | VOperand::F80Const(_) => {
                 return Err(diag(
                     &self.func.span,
@@ -2693,7 +2801,18 @@ impl VFuncSel<'_> {
         src: Xmm,
         code: &mut Vec<MInst>,
     ) -> Result<()> {
-        code.push(MInst::FStore { addr: self.home(dst)?, src, width });
+        use super::regalloc::AllocLoc;
+        match self.loc_of(dst) {
+            AllocLoc::Xmm(x) => {
+                if x != src {
+                    code.push(MInst::FMov { dst: x, src, width });
+                }
+            }
+            AllocLoc::Spill(_) => {
+                code.push(MInst::FStore { addr: self.home(dst)?, src, width });
+            }
+            AllocLoc::Gpr(g) => code.push(MInst::MovqFromXmm { dst: g, src }),
+        }
         Ok(())
     }
 
@@ -2720,10 +2839,25 @@ impl VFuncSel<'_> {
     fn fld_operand(&self, operand: &VOperand, ty: Type, code: &mut Vec<MInst>) -> Result<()> {
         let (addr, fmt) = match (*operand, ty) {
             (VOperand::Reg(src), Type::F80) => (self.home(src)?, X87Mem::F80),
-            (VOperand::Reg(src), _) => (
-                self.home(src)?,
-                X87Mem::from_float(fwidth(ty, &self.func.span)?),
-            ),
+            (VOperand::Reg(src), _) => {
+                use super::regalloc::AllocLoc;
+                let width = fwidth(ty, &self.func.span)?;
+                let fmt = X87Mem::from_float(width);
+                match self.loc_of(src) {
+                    AllocLoc::Spill(_) => (self.home(src)?, fmt),
+                    AllocLoc::Xmm(x) => {
+                        let tmp = self.x87_scratch(0)?;
+                        code.push(MInst::FStore { addr: tmp, src: x, width });
+                        (tmp, fmt)
+                    }
+                    AllocLoc::Gpr(g) => {
+                        let tmp = self.x87_scratch(0)?;
+                        code.push(MInst::MovqToXmm { dst: Xmm::X0, src: g });
+                        code.push(MInst::FStore { addr: tmp, src: Xmm::X0, width });
+                        (tmp, fmt)
+                    }
+                }
+            }
             (VOperand::FConst(x), _) => {
                 (self.materialize_f80(F80::from_f64(x), code)?, X87Mem::F80)
             }
@@ -2772,9 +2906,9 @@ impl VFuncSel<'_> {
         val: &VOperand,
         code: &mut Vec<MInst>,
     ) -> Result<()> {
-        let out = self.home(dst)?;
         match kind {
             CastKind::SIToF(_) | CastKind::UIToF(_) => {
+                let out = self.home(dst)?;
                 self.load_operand(val, Reg::Rax, code)?;
                 code.push(MInst::Store { addr: out, src: Reg::Rax, width: ScalarWidth::B8 });
                 code.push(MInst::Fld { addr: out, fmt: X87Mem::I64 });
@@ -2791,35 +2925,61 @@ impl VFuncSel<'_> {
             }
             CastKind::FToSI(_) => {
                 self.fld_operand(val, Type::F80, code)?;
-                self.fistp_trunc(out, code)?;
+                // fistp_trunc keeps its saved control word at scratch+0 and
+                // the chopped word at scratch+2: the result must not land
+                // on either, so it goes at scratch+8.
+                let tmp = self.x87_scratch(8)?;
+                self.fistp_trunc(tmp, code)?;
+                code.push(MInst::Load { dst: Reg::Rax, addr: tmp, mode: LoadMode::Qword });
+                self.store_result(dst, Reg::Rax, code)?;
             }
             CastKind::FToUI(_) => {
                 let (big, done) = (self.new_label(), self.new_label());
+                let tmp = self.x87_scratch(8)?;
                 self.fld_operand(val, Type::F80, code)?;
                 let two63 = self.materialize_f80(F80::round(false, 1, 63, false), code)?;
                 code.push(MInst::Fld { addr: two63, fmt: X87Mem::F80 });
                 code.push(MInst::Fucomip);
                 code.push(MInst::JmpCc { cc: Cc::Be, target: big });
-                self.fistp_trunc(out, code)?;
+                self.fistp_trunc(tmp, code)?;
+                code.push(MInst::Load { dst: Reg::Rax, addr: tmp, mode: LoadMode::Qword });
                 code.push(MInst::Jmp(done));
                 code.push(MInst::Label(big));
                 code.push(MInst::Fld { addr: two63, fmt: X87Mem::F80 });
                 code.push(MInst::FArithP { op: FAluOp::Sub });
-                self.fistp_trunc(out, code)?;
-                code.push(MInst::Load { dst: Reg::Rax, addr: out, mode: LoadMode::Qword });
+                self.fistp_trunc(tmp, code)?;
+                code.push(MInst::Load { dst: Reg::Rax, addr: tmp, mode: LoadMode::Qword });
                 code.push(MInst::MovImm { dst: Reg::Rcx, imm: i64::MIN });
                 code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rax, src: Reg::Rcx });
-                code.push(MInst::Store { addr: out, src: Reg::Rax, width: ScalarWidth::B8 });
                 code.push(MInst::Label(done));
+                self.store_result(dst, Reg::Rax, code)?;
             }
             CastKind::FExt(from, _) => {
                 self.fld_operand(val, from, code)?;
                 self.fstp_result(dst, code)?;
             }
             CastKind::FTrunc(_, to) => {
+                use super::regalloc::AllocLoc;
                 self.fld_operand(val, Type::F80, code)?;
-                let fmt = X87Mem::from_float(fwidth(to, &self.func.span)?);
-                code.push(MInst::Fstp { addr: out, fmt });
+                let width = fwidth(to, &self.func.span)?;
+                let fmt = X87Mem::from_float(width);
+                let tmp = self.x87_scratch(0)?;
+                code.push(MInst::Fstp { addr: tmp, fmt });
+                match self.loc_of(dst) {
+                    AllocLoc::Xmm(x) => code.push(MInst::FLoad { dst: x, addr: tmp, width }),
+                    AllocLoc::Spill(_) => {
+                        code.push(MInst::FLoad { dst: Xmm::X0, addr: tmp, width });
+                        self.store_xmm_result(dst, width, Xmm::X0, code)?;
+                    }
+                    AllocLoc::Gpr(_) => {
+                        code.push(MInst::Load {
+                            dst: Reg::Rax,
+                            addr: tmp,
+                            mode: LoadMode::from_width(width.scalar_width(), Extend::Zero),
+                        });
+                        self.store_result(dst, Reg::Rax, code)?;
+                    }
+                }
             }
             _ => unreachable!("integer conversions are selected in `convert`"),
         }
@@ -2884,7 +3044,18 @@ impl VFuncSel<'_> {
     }
 
     fn store_result(&self, dst: VReg, src: Reg, code: &mut Vec<MInst>) -> Result<()> {
-        code.push(MInst::Store { addr: self.home(dst)?, src, width: SPILL_WIDTH });
+        use super::regalloc::AllocLoc;
+        match self.loc_of(dst) {
+            AllocLoc::Gpr(g) => {
+                if g != src {
+                    code.push(MInst::MovRR { dst: g, src });
+                }
+            }
+            AllocLoc::Spill(_) => {
+                code.push(MInst::Store { addr: self.home(dst)?, src, width: SPILL_WIDTH });
+            }
+            AllocLoc::Xmm(x) => code.push(MInst::MovqToXmm { dst: x, src }),
+        }
         Ok(())
     }
 
@@ -3129,72 +3300,79 @@ impl VFuncSel<'_> {
         let span = &inst.span;
         match &inst.kind {
             VInstKind::IBin { dst, op, lhs, rhs, .. } => {
-                self.load_operand(lhs, Reg::Rax, code)?;
-                self.load_operand(rhs, Reg::Rcx, code)?;
+                use super::regalloc::AllocLoc;
+                // result register: the assigned GPR, else rax (spilled dst)
+                let rt = match self.loc_of(*dst) {
+                    AllocLoc::Gpr(r) => r,
+                    _ => Reg::Rax,
+                };
                 let result = match op {
-                    IBinOp::Add => {
-                        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx });
-                        Reg::Rax
+                    IBinOp::SDiv | IBinOp::SRem | IBinOp::UDiv | IBinOp::URem => {
+                        self.load_operand(lhs, Reg::Rax, code)?;
+                        let src = self.load_rhs(rhs, Reg::Rax, code)?;
+                        match op {
+                            IBinOp::SDiv => {
+                                code.push(MInst::Cqo);
+                                code.push(MInst::Idiv { src });
+                                Reg::Rax
+                            }
+                            IBinOp::SRem => {
+                                code.push(MInst::Cqo);
+                                code.push(MInst::Idiv { src });
+                                Reg::Rdx
+                            }
+                            IBinOp::UDiv => {
+                                code.push(MInst::Alu {
+                                    op: AluOp::Xor,
+                                    dst: Reg::Rdx,
+                                    src: Reg::Rdx,
+                                });
+                                code.push(MInst::Div { src });
+                                Reg::Rax
+                            }
+                            _ => {
+                                code.push(MInst::Alu {
+                                    op: AluOp::Xor,
+                                    dst: Reg::Rdx,
+                                    src: Reg::Rdx,
+                                });
+                                code.push(MInst::Div { src });
+                                Reg::Rdx
+                            }
+                        }
                     }
-                    IBinOp::Sub => {
-                        code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
-                        Reg::Rax
+                    IBinOp::Shl | IBinOp::AShr | IBinOp::LShr => {
+                        self.load_operand(rhs, Reg::Rcx, code)?;
+                        self.load_operand(lhs, rt, code)?;
+                        let sop = match op {
+                            IBinOp::Shl => ShiftOp::Shl,
+                            IBinOp::AShr => ShiftOp::Sar,
+                            _ => ShiftOp::Shr,
+                        };
+                        code.push(MInst::Shift { op: sop, dst: rt });
+                        rt
                     }
-                    IBinOp::Mul => {
-                        code.push(MInst::IMul { dst: Reg::Rax, src: Reg::Rcx });
-                        Reg::Rax
-                    }
-                    IBinOp::SDiv => {
-                        code.push(MInst::Cqo);
-                        code.push(MInst::Idiv { src: Reg::Rcx });
-                        Reg::Rax
-                    }
-                    IBinOp::SRem => {
-                        code.push(MInst::Cqo);
-                        code.push(MInst::Idiv { src: Reg::Rcx });
-                        Reg::Rdx
-                    }
-                    IBinOp::UDiv => {
-                        code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rdx, src: Reg::Rdx });
-                        code.push(MInst::Div { src: Reg::Rcx });
-                        Reg::Rax
-                    }
-                    IBinOp::URem => {
-                        code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rdx, src: Reg::Rdx });
-                        code.push(MInst::Div { src: Reg::Rcx });
-                        Reg::Rdx
-                    }
-                    IBinOp::And => {
-                        code.push(MInst::Alu { op: AluOp::And, dst: Reg::Rax, src: Reg::Rcx });
-                        Reg::Rax
-                    }
-                    IBinOp::Or => {
-                        code.push(MInst::Alu { op: AluOp::Or, dst: Reg::Rax, src: Reg::Rcx });
-                        Reg::Rax
-                    }
-                    IBinOp::Xor => {
-                        code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rax, src: Reg::Rcx });
-                        Reg::Rax
-                    }
-                    IBinOp::Shl => {
-                        code.push(MInst::Shift { op: ShiftOp::Shl, dst: Reg::Rax });
-                        Reg::Rax
-                    }
-                    IBinOp::AShr => {
-                        code.push(MInst::Shift { op: ShiftOp::Sar, dst: Reg::Rax });
-                        Reg::Rax
-                    }
-                    IBinOp::LShr => {
-                        code.push(MInst::Shift { op: ShiftOp::Shr, dst: Reg::Rax });
-                        Reg::Rax
+                    _ => {
+                        let src = self.load_rhs(rhs, rt, code)?;
+                        self.load_operand(lhs, rt, code)?;
+                        match op {
+                            IBinOp::Add => code.push(MInst::Alu { op: AluOp::Add, dst: rt, src }),
+                            IBinOp::Sub => code.push(MInst::Alu { op: AluOp::Sub, dst: rt, src }),
+                            IBinOp::Mul => code.push(MInst::IMul { dst: rt, src }),
+                            IBinOp::And => code.push(MInst::Alu { op: AluOp::And, dst: rt, src }),
+                            IBinOp::Or => code.push(MInst::Alu { op: AluOp::Or, dst: rt, src }),
+                            IBinOp::Xor => code.push(MInst::Alu { op: AluOp::Xor, dst: rt, src }),
+                            _ => unreachable!("div/rem and shifts handled above"),
+                        }
+                        rt
                     }
                 };
                 self.store_result(*dst, result, code)
             }
             VInstKind::ICmp { dst, pred, lhs, rhs, .. } => {
+                let src = self.load_rhs(rhs, Reg::Rax, code)?;
                 self.load_operand(lhs, Reg::Rax, code)?;
-                self.load_operand(rhs, Reg::Rcx, code)?;
-                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src });
                 code.push(MInst::SetCc { cc: cc_of(*pred), dst: Reg::Rax });
                 code.push(MInst::Extend {
                     dst: Reg::Rax,
@@ -3240,10 +3418,15 @@ impl VFuncSel<'_> {
                     self.store_xmm_result(*dst, tw, Xmm::X0, code)
                 }
                 int_kind => {
-                    self.load_operand(val, Reg::Rax, code)?;
+                    use super::regalloc::AllocLoc;
+                    let rt = match self.loc_of(*dst) {
+                        AllocLoc::Gpr(r) => r,
+                        _ => Reg::Rax,
+                    };
+                    self.load_operand(val, rt, code)?;
                     let (width, ext) = extend_of(int_kind);
-                    code.push(MInst::Extend { dst: Reg::Rax, src: Reg::Rax, width, ext });
-                    self.store_result(*dst, Reg::Rax, code)
+                    code.push(MInst::Extend { dst: rt, src: rt, width, ext });
+                    self.store_result(*dst, rt, code)
                 }
             },
             VInstKind::Load { dst, slot, ty, signed } if *ty == Type::F80 => {
@@ -3252,11 +3435,21 @@ impl VFuncSel<'_> {
                 self.fstp_result(*dst, code)
             }
             VInstKind::Load { dst, slot, ty, signed } => {
+                use super::regalloc::AllocLoc;
                 let mode = mem_load_mode(*ty, *signed)
                     .ok_or_else(|| diag(span, "unsupported scalar load type (TBD)"))?;
                 let addr = self.local_mem(*slot)?;
-                code.push(MInst::Load { dst: Reg::Rax, addr, mode });
-                self.store_result(*dst, Reg::Rax, code)
+                match self.loc_of(*dst) {
+                    AllocLoc::Gpr(g) => code.push(MInst::Load { dst: g, addr, mode }),
+                    AllocLoc::Xmm(x) => {
+                        code.push(MInst::FLoad { dst: x, addr, width: fwidth(*ty, span)? })
+                    }
+                    AllocLoc::Spill(_) => {
+                        code.push(MInst::Load { dst: Reg::Rax, addr, mode });
+                        self.store_result(*dst, Reg::Rax, code)?;
+                    }
+                }
+                Ok(())
             }
             VInstKind::Store { slot, val, ty } if *ty == Type::F80 => {
                 self.fld_operand(val, Type::F80, code)?;
@@ -3273,25 +3466,36 @@ impl VFuncSel<'_> {
                 Ok(())
             }
             VInstKind::SlotAddr { dst, slot } => {
+                use super::regalloc::AllocLoc;
+                let rt = match self.loc_of(*dst) {
+                    AllocLoc::Gpr(r) => r,
+                    _ => Reg::Rax,
+                };
                 match self.frame.try_local(*slot) {
-                    Some(LocalLoc::Rbp(offset)) => {
-                        code.push(MInst::LeaFrame { dst: Reg::Rax, offset })
-                    }
-                    Some(LocalLoc::Rsp(offset)) => {
-                        code.push(MInst::LeaRsp { dst: Reg::Rax, offset })
-                    }
+                    Some(LocalLoc::Rbp(offset)) => code.push(MInst::LeaFrame { dst: rt, offset }),
+                    Some(LocalLoc::Rsp(offset)) => code.push(MInst::LeaRsp { dst: rt, offset }),
                     None => {
                         return Err(diag(span, "internal: stack slot out of bounds"));
                     }
                 }
-                self.store_result(*dst, Reg::Rax, code)
+                self.store_result(*dst, rt, code)
             }
             VInstKind::FuncAddr { dst, func } => {
+                use super::regalloc::AllocLoc;
+                let rt = match self.loc_of(*dst) {
+                    AllocLoc::Gpr(r) => r,
+                    _ => Reg::Rax,
+                };
                 let sym = self.decls[*func].name.clone();
-                code.push(MInst::LoadGot { dst: Reg::Rax, sym });
-                self.store_result(*dst, Reg::Rax, code)
+                code.push(MInst::LoadGot { dst: rt, sym });
+                self.store_result(*dst, rt, code)
             }
             VInstKind::GlobalAddr { dst, global } => {
+                use super::regalloc::AllocLoc;
+                let rt = match self.loc_of(*dst) {
+                    AllocLoc::Gpr(r) => r,
+                    _ => Reg::Rax,
+                };
                 let g = self
                     .globals
                     .get(*global)
@@ -3299,19 +3503,19 @@ impl VFuncSel<'_> {
                 let sym = g.name.clone();
                 if g.thread_local {
                     if g.init.is_some() {
-                        code.push(MInst::LoadThreadPtr { dst: Reg::Rax });
-                        code.push(MInst::AddTlsOffset { dst: Reg::Rax, sym });
+                        code.push(MInst::LoadThreadPtr { dst: rt });
+                        code.push(MInst::AddTlsOffset { dst: rt, sym });
                     } else {
                         code.push(MInst::LoadThreadPtr { dst: Reg::Rcx });
-                        code.push(MInst::LoadGotTls { dst: Reg::Rax, sym });
-                        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx });
+                        code.push(MInst::LoadGotTls { dst: rt, sym });
+                        code.push(MInst::Alu { op: AluOp::Add, dst: rt, src: Reg::Rcx });
                     }
                 } else if g.init.is_some() {
-                    code.push(MInst::LeaSymbol { dst: Reg::Rax, sym });
+                    code.push(MInst::LeaSymbol { dst: rt, sym });
                 } else {
-                    code.push(MInst::LoadGot { dst: Reg::Rax, sym });
+                    code.push(MInst::LoadGot { dst: rt, sym });
                 }
-                self.store_result(*dst, Reg::Rax, code)
+                self.store_result(*dst, rt, code)
             }
             VInstKind::LoadPtr { dst, addr, ty, signed } if *ty == Type::F80 => {
                 self.load_operand(addr, Reg::Rcx, code)?;
@@ -3319,11 +3523,29 @@ impl VFuncSel<'_> {
                 self.fstp_result(*dst, code)
             }
             VInstKind::LoadPtr { dst, addr, ty, signed } => {
+                use super::regalloc::AllocLoc;
                 let mode = mem_load_mode(*ty, *signed)
                     .ok_or_else(|| diag(span, "unsupported scalar load type (TBD)"))?;
                 self.load_operand(addr, Reg::Rcx, code)?;
-                code.push(MInst::Load { dst: Reg::Rax, addr: Mem::Indirect(Reg::Rcx), mode });
-                self.store_result(*dst, Reg::Rax, code)
+                match self.loc_of(*dst) {
+                    AllocLoc::Gpr(g) => {
+                        code.push(MInst::Load { dst: g, addr: Mem::Indirect(Reg::Rcx), mode })
+                    }
+                    AllocLoc::Xmm(x) => code.push(MInst::FLoad {
+                        dst: x,
+                        addr: Mem::Indirect(Reg::Rcx),
+                        width: fwidth(*ty, span)?,
+                    }),
+                    AllocLoc::Spill(_) => {
+                        code.push(MInst::Load {
+                            dst: Reg::Rax,
+                            addr: Mem::Indirect(Reg::Rcx),
+                            mode,
+                        });
+                        self.store_result(*dst, Reg::Rax, code)?;
+                    }
+                }
+                Ok(())
             }
             VInstKind::StorePtr { addr, val, ty } if *ty == Type::F80 => {
                 self.fld_operand(val, Type::F80, code)?;
@@ -3352,17 +3574,22 @@ impl VFuncSel<'_> {
                 self.fstp_result(*dst, code)
             }
             VInstKind::FBin { dst, op, lhs, rhs, ty, .. } => {
+                use super::regalloc::AllocLoc;
                 let width = fwidth(*ty, span)?;
-                self.load_xmm_operand(lhs, width, Xmm::X0, code)?;
-                self.load_xmm_operand(rhs, width, Xmm::X1, code)?;
+                let dx = match self.loc_of(*dst) {
+                    AllocLoc::Xmm(x) => x,
+                    _ => Xmm::X0,
+                };
+                let src = self.load_rhs_xmm(rhs, dx, width, code)?;
+                self.load_xmm_operand(lhs, width, dx, code)?;
                 let op = match op {
                     FBinOp::Add => FAluOp::Add,
                     FBinOp::Sub => FAluOp::Sub,
                     FBinOp::Mul => FAluOp::Mul,
                     FBinOp::Div => FAluOp::Div,
                 };
-                code.push(MInst::FAlu { op, width, dst: Xmm::X0, src: Xmm::X1 });
-                self.store_xmm_result(*dst, width, Xmm::X0, code)
+                code.push(MInst::FAlu { op, width, dst: dx, src });
+                self.store_xmm_result(*dst, width, dx, code)
             }
             VInstKind::FCmp { dst, pred, lhs, rhs, ty, .. } if *ty == Type::F80 => {
                 let (swap, cc) = fcmp_flags(*pred);
@@ -3376,13 +3603,13 @@ impl VFuncSel<'_> {
             }
             VInstKind::FCmp { dst, pred, lhs, rhs, ty, .. } => {
                 let width = fwidth(*ty, span)?;
+                let rhs_x = self.load_rhs_xmm(rhs, Xmm::X0, width, code)?;
                 self.load_xmm_operand(lhs, width, Xmm::X0, code)?;
-                self.load_xmm_operand(rhs, width, Xmm::X1, code)?;
                 let (swap, cc) = fcmp_flags(*pred);
                 let (a, b) = if swap {
-                    (Xmm::X1, Xmm::X0)
+                    (rhs_x, Xmm::X0)
                 } else {
-                    (Xmm::X0, Xmm::X1)
+                    (Xmm::X0, rhs_x)
                 };
                 code.push(MInst::Ucomi { width, a, b });
                 self.vfcmp_result(*pred, cc, code);
@@ -3404,8 +3631,17 @@ impl VFuncSel<'_> {
                 self.store_result(*dst, Reg::Rax, code)
             }
             VInstKind::Copy { dst, src, size } => {
-                self.load_operand(src, Reg::Rsi, code)?;
-                self.load_operand(dst, Reg::Rdi, code)?;
+                if self.alloc.is_some() {
+                    // stage the source through rax first: loading it into
+                    // rsi could clobber the destination address held in rsi
+                    // (and symmetrically for rdi)
+                    self.load_operand(src, Reg::Rax, code)?;
+                    self.load_operand(dst, Reg::Rdi, code)?;
+                    code.push(MInst::MovRR { dst: Reg::Rsi, src: Reg::Rax });
+                } else {
+                    self.load_operand(src, Reg::Rsi, code)?;
+                    self.load_operand(dst, Reg::Rdi, code)?;
+                }
                 code.push(MInst::MovImm { dst: Reg::Rcx, imm: *size as i64 });
                 code.push(MInst::RepMovsb);
                 Ok(())
@@ -4148,7 +4384,8 @@ mod tests {
         let id = decls.push(decl.clone());
         assert_eq!(id, func.id);
         let globals = IdTable::new();
-        let mfunc = select_function_vcfg(&func, &vfunc, &decl, &decls, &globals, &SysV64).unwrap();
+        let mfunc =
+            select_function_vcfg(&func, &vfunc, &decl, &decls, &globals, &SysV64, None).unwrap();
         assert_eq!(mfunc.name, "f");
         assert!(matches!(mfunc.insts[0], MInst::PushRbp));
         assert!(
@@ -4268,7 +4505,8 @@ mod tests {
             span: span(),
         };
         let prog = Program { decls, globals: IdTable::new(), funcs: vec![func] };
-        let machine = select_program_cfg(&prog, &SysV64, true, true).expect("vcfg selection");
+        let machine = select_program_cfg(&prog, &SysV64, true, &CodegenMode::VirtualCfg)
+            .expect("vcfg selection");
         let encoded = crate::backend::encode(&machine);
         let obj = crate::backend::emit_object(&encoded).expect("object emission");
         let dir = std::env::temp_dir().join(format!("chellsey_vcfg_params_{}", std::process::id()));
