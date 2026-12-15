@@ -766,7 +766,7 @@ impl fmt::Display for VFunc {
 // across a call may only take a callee-saved GPR (SysV: no XMM register
 // survives a call); Copy/VaArg clobbers are per-interval forbidden sets.
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct VInterval {
     pub reg: VReg,
     pub first: usize,
@@ -775,6 +775,8 @@ pub struct VInterval {
     cross_call: bool,
     // GPRs this interval must avoid (Copy/VaArg clobbers inside its span)
     forbid: RegSet,
+    // XMMs it must avoid (precolored argument registers, see vintervals)
+    forbid_xmm: Vec<Xmm>,
 }
 
 // Where a virtual register lives after assignment.
@@ -804,6 +806,10 @@ pub struct ScanOpts {
     pub shuffle_seed: Option<u64>,
     // address folds planned before scanning (empty when not folding)
     pub folds: FoldPlan,
+    // Register-passed parameter slots whose incoming register must stay
+    // untouched until their last load (the load then moves directly
+    // from the argument register): (slot, argument location)
+    pub precolored: Vec<(SlotId, AllocLoc)>,
 }
 
 impl ScanOpts {
@@ -816,6 +822,7 @@ impl ScanOpts {
             callee_pool: vec![Reg::Rbx, Reg::R12, Reg::R13, Reg::R14, Reg::R15],
             shuffle_seed: None,
             folds: FoldPlan::empty(),
+            precolored: vec![],
         }
     }
 
@@ -827,6 +834,7 @@ impl ScanOpts {
             callee_pool: vec![],
             shuffle_seed: None,
             folds: FoldPlan::empty(),
+            precolored: vec![],
         }
     }
 
@@ -838,6 +846,7 @@ impl ScanOpts {
             callee_pool: vec![],
             shuffle_seed: None,
             folds: FoldPlan::empty(),
+            precolored: vec![],
         }
     }
 
@@ -848,6 +857,7 @@ impl ScanOpts {
             callee_pool: vec![],
             shuffle_seed: None,
             folds: FoldPlan::empty(),
+            precolored: vec![],
         }
     }
 }
@@ -960,6 +970,14 @@ impl FoldPlan {
 }
 
 pub fn vintervals(vfunc: &VFunc, folds: &FoldPlan) -> Vec<VInterval> {
+    vintervals_pc(vfunc, folds, &[])
+}
+
+fn vintervals_pc(
+    vfunc: &VFunc,
+    folds: &FoldPlan,
+    precolored: &[(SlotId, AllocLoc)],
+) -> Vec<VInterval> {
     let successors: Vec<Vec<_>> = vfunc
         .blocks
         .iter()
@@ -1022,6 +1040,11 @@ pub fn vintervals(vfunc: &VFunc, folds: &FoldPlan) -> Vec<VInterval> {
         entry.1 = entry.1.max(point);
     };
     let mut clobbers_at: Vec<(usize, RegSet, bool)> = Vec::new();
+    // precolored param slots: last load point + load destinations per slot
+    let mut pc_loads: HashMap<u32, (usize, Vec<VReg>)> = precolored
+        .iter()
+        .map(|&(slot, _)| (slot.0, (0, Vec::new())))
+        .collect();
     let mut reachable = vec![false; n];
     let mut point = 0usize;
     for b in order {
@@ -1037,6 +1060,12 @@ pub fn vintervals(vfunc: &VFunc, folds: &FoldPlan) -> Vec<VInterval> {
             point += 1;
             for reg in vregs(inst.uses()).chain(inst.dst()) {
                 touch(reg, point, &mut spans);
+            }
+            if let VInstKind::Load { dst, slot, .. } = &inst.kind
+                && let Some(entry) = pc_loads.get_mut(&slot.0)
+            {
+                entry.0 = point;
+                entry.1.push(*dst);
             }
             // folded base/index operands are read at the consumer point,
             // which is later than their last unfolder use may be
@@ -1091,9 +1120,28 @@ pub fn vintervals(vfunc: &VFunc, folds: &FoldPlan) -> Vec<VInterval> {
                     }
                 }
             }
-            VInterval { reg, first, last, cross_call, forbid }
+            VInterval { reg, first, last, cross_call, forbid, forbid_xmm: Vec::new() }
         })
         .collect();
+    // Precolored argument registers stay untouched until their slot's
+    // last load: forbid them to every interval except the slot's own
+    // load destinations. (Numbering points alone cannot express this:
+    // in a loop, a definition numbered after the load still executes
+    // before the next iteration's load.)
+    for &(slot, loc) in precolored {
+        let Some(&(_last_load, ref dsts)) = pc_loads.get(&slot.0) else {
+            continue;
+        };
+        for iv in intervals.iter_mut() {
+            if !dsts.contains(&iv.reg) {
+                match loc {
+                    AllocLoc::Gpr(arg_reg) => iv.forbid = iv.forbid.union(arg_reg),
+                    AllocLoc::Xmm(x) => iv.forbid_xmm.push(x),
+                    AllocLoc::Spill(_) => {}
+                }
+            }
+        }
+    }
     intervals.sort_unstable_by_key(|iv| (iv.first, iv.reg.idx));
     intervals
 }
@@ -1103,7 +1151,7 @@ pub fn vintervals(vfunc: &VFunc, folds: &FoldPlan) -> Vec<VInterval> {
 // overlap-check formulation tolerates. Spilled intervals are packed by
 // overlap afterwards, per size class.
 pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
-    let intervals = vintervals(vfunc, &opts.folds);
+    let intervals = vintervals_pc(vfunc, &opts.folds, &opts.precolored);
     // cheap coalescing hints: a parameter prefers its argument's register;
     // a two-address result prefers its left operand's register
     let mut hints: HashMap<VReg, VReg> = HashMap::new();
@@ -1178,7 +1226,9 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
             VClass::Xmm => {
                 if !iv.cross_call {
                     for &x in &opts.xmm_pool {
-                        candidates.push(AllocLoc::Xmm(x));
+                        if !iv.forbid_xmm.contains(&x) {
+                            candidates.push(AllocLoc::Xmm(x));
+                        }
                     }
                 }
             }

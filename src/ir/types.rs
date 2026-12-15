@@ -29,7 +29,7 @@ pub struct BlockId(pub u32);
 
 /// A local's stack slot in the memory form (MIR-STR-4): an index into its
 /// function's slot table. `mem2reg` later promotes unescaped slots to SSA.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlotId(pub u32);
 
 #[derive(Debug, Clone, Copy)]

@@ -584,6 +584,12 @@ fn select_function<C: CallConv<Reg = Reg>>(
                 CodegenMode::Regalloc(opts) if !returns_twice => {
                     let mut opts = opts.clone();
                     opts.folds = folds.clone();
+                    if let Ok(plan) = abi.classify(&decl.sig) {
+                        opts.precolored = precolored_slots(&vfunc, &plan)
+                            .into_iter()
+                            .map(|(slot, loc, _)| (slot, loc))
+                            .collect();
+                    }
                     Some(super::regalloc::linear_scan(&vfunc, &opts))
                 }
                 _ => None,
@@ -2713,10 +2719,75 @@ struct VFuncSel<'a> {
     // linear-scan assignment when allocated emission is on; `None` is the
     // stack-only assignment (every value in its planned spill home)
     alloc: Option<super::regalloc::Assignment>,
+    // precolored parameter slots (allocated mode): loads of these slots
+    // move straight from the incoming argument register
+    precolored: HashMap<SlotId, (super::regalloc::AllocLoc, ScalarPass)>,
     // I7c: folded address computations keyed by (block, inst) index
     folded_loads: HashMap<(usize, usize), FoldedAddr>,
     lea_folds: HashMap<(usize, usize), FoldedAddr>,
     skip_insts: std::collections::HashSet<(usize, usize)>,
+}
+
+// Register-passed parameter slots that are never stored to or have their
+// address taken: their incoming argument register can serve loads of the
+// slot directly (I7d), so the scan precolors it until the last load.
+fn precolored_slots(
+    vfunc: &VFunc,
+    plan: &TransportPlan<Reg>,
+) -> Vec<(SlotId, super::regalloc::AllocLoc, ScalarPass)> {
+    use super::regalloc::AllocLoc;
+    let mut dead: std::collections::HashSet<SlotId> = std::collections::HashSet::new();
+    for inst in vfunc.blocks.iter().flat_map(|b| &b.insts) {
+        match &inst.kind {
+            VInstKind::Store { slot, .. } | VInstKind::SlotAddr { slot, .. } => {
+                dead.insert(*slot);
+            }
+            _ => {}
+        }
+    }
+    // Calls/copies/vararg bundles clobber argument registers wholesale;
+    // rcx/rdx/xmm0/xmm1 are template scratch. Neither may hold a
+    // precolored value across such an instruction.
+    // the prologue's aggregate stack copy drives rsi/rdi before any load
+    if plan
+        .args()
+        .iter()
+        .any(|loc| matches!(loc, ArgLoc::AggStack { .. }))
+    {
+        return Vec::new();
+    }
+    let has_clobbering_inst = vfunc.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+        matches!(
+            inst.kind,
+            VInstKind::Call { .. }
+                | VInstKind::Copy { .. }
+                | VInstKind::VaStart { .. }
+                | VInstKind::VaArg { .. }
+        )
+    });
+    if has_clobbering_inst {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, reg, pass) in plan.reg_args() {
+        if matches!(reg, Reg::Rcx | Reg::Rdx) {
+            continue;
+        }
+        let slot = SlotId(i as u32);
+        if !dead.contains(&slot) {
+            out.push((slot, AllocLoc::Gpr(reg), pass));
+        }
+    }
+    for (i, reg, _) in plan.xmm_args() {
+        if matches!(reg, Xmm::X0 | Xmm::X1) {
+            continue;
+        }
+        let slot = SlotId(i as u32);
+        if !dead.contains(&slot) {
+            out.push((slot, AllocLoc::Xmm(reg), ScalarPass::Wide));
+        }
+    }
+    out
 }
 
 fn select_function_vcfg<C: CallConv<Reg = Reg>>(
@@ -2817,6 +2888,14 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         folds
     };
     let FoldPlan { loads: folded_loads, leas: lea_folds, skip: skip_insts } = folds;
+    let precolored: HashMap<SlotId, (super::regalloc::AllocLoc, ScalarPass)> = if alloc.is_some() {
+        precolored_slots(vfunc, &plan)
+            .into_iter()
+            .map(|(s, l, p)| (s, (l, p)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let sel = VFuncSel {
         func,
         vfunc,
@@ -2830,6 +2909,7 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         edge_scratch,
         edge_stubs: RefCell::new(Vec::new()),
         alloc,
+        precolored,
         folded_loads,
         lea_folds,
         skip_insts,
@@ -2850,10 +2930,16 @@ impl VFuncSel<'_> {
         // stored to their slots first, then stack arguments load through
         // rax (mirrors the legacy prologue order).
         for (i, reg, pass) in self.plan.reg_args() {
+            if self.precolored.contains_key(&SlotId(i as u32)) {
+                continue; // loads move straight from the argument register
+            }
             let addr = self.local_mem(SlotId(i as u32))?;
             code.push(MInst::Store { addr, src: reg, width: pass.width() });
         }
         for (i, reg, width) in self.plan.xmm_args() {
+            if self.precolored.contains_key(&SlotId(i as u32)) {
+                continue;
+            }
             let addr = self.local_mem(SlotId(i as u32))?;
             code.push(MInst::FStore { addr, src: reg, width });
         }
@@ -3849,6 +3935,50 @@ impl VFuncSel<'_> {
                 use super::regalloc::AllocLoc;
                 let mode = mem_load_mode(*ty, *signed)
                     .ok_or_else(|| diag(span, "unsupported scalar load type (TBD)"))?;
+                if let Some(&(ploc, _pass)) = self.precolored.get(slot) {
+                    // the slot was never homed: move from the argument register,
+                    // canonicalizing exactly as a homing load would (narrow
+                    // arguments arrive with garbage above their low bits)
+                    let extend = |reg: Reg, code: &mut Vec<MInst>| {
+                        if let LoadMode::Narrow { width, ext } = mode {
+                            code.push(MInst::Extend { dst: reg, src: reg, width, ext });
+                        }
+                    };
+                    match (self.loc_of(*dst), ploc) {
+                        (AllocLoc::Gpr(g), AllocLoc::Gpr(a)) => {
+                            if g != a {
+                                code.push(MInst::MovRR { dst: g, src: a });
+                            }
+                            extend(g, code);
+                        }
+                        (AllocLoc::Spill(_), AllocLoc::Gpr(a)) => {
+                            code.push(MInst::MovRR { dst: Reg::Rax, src: a });
+                            extend(Reg::Rax, code);
+                            code.push(MInst::Store {
+                                addr: self.home(*dst)?,
+                                src: Reg::Rax,
+                                width: SPILL_WIDTH,
+                            });
+                        }
+                        (AllocLoc::Xmm(x), AllocLoc::Xmm(a)) => {
+                            if x != a {
+                                code.push(MInst::FMov {
+                                    dst: x,
+                                    src: a,
+                                    width: fwidth(*ty, span)?,
+                                });
+                            }
+                        }
+                        (AllocLoc::Spill(_), AllocLoc::Xmm(a)) => {
+                            let width = fwidth(*ty, span)?;
+                            code.push(MInst::FStore { addr: self.home(*dst)?, src: a, width });
+                        }
+                        _ => {
+                            return Err(diag(span, "internal: precolored load class mismatch"));
+                        }
+                    }
+                    return Ok(());
+                }
                 let addr = self.local_mem(*slot)?;
                 match self.loc_of(*dst) {
                     AllocLoc::Gpr(g) => code.push(MInst::Load { dst: g, addr, mode }),
