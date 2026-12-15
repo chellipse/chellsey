@@ -5686,7 +5686,12 @@ mod tests {
 
     fn run_ir_cfg(name: &str, prog: &Program, driver: &str, virtual_cfg: bool) -> String {
         crate::ir::verify(prog).expect("valid IR");
-        let machine = select_program_cfg(prog, &SysV64, true, virtual_cfg).expect("selects");
+        let mode = if virtual_cfg {
+            CodegenMode::VirtualCfg
+        } else {
+            CodegenMode::Legacy
+        };
+        let machine = select_program_cfg(prog, &SysV64, true, &mode).expect("selects");
         let elf = crate::backend::emit_object(&crate::backend::encode(&machine)).unwrap();
         let dir = std::env::temp_dir().join(format!("chellsey-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
