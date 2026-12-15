@@ -2623,6 +2623,7 @@ mod tests {
         vec![
             Block {
                 id: BlockId(0),
+                params: vec![],
                 insts: vec![
                     vinst(InstKind::Load {
                         dst: RegId(0),
@@ -2643,11 +2644,13 @@ mod tests {
             },
             Block {
                 id: BlockId(1),
+                params: vec![],
                 insts: vec![],
                 term: Terminator::Ret(Some(Value::Reg(RegId(1)))),
             },
             Block {
                 id: BlockId(2),
+                params: vec![],
                 insts: vec![],
                 term: Terminator::Ret(Some(Value::Const(0))),
             },
