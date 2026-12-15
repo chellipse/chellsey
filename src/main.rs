@@ -225,9 +225,10 @@ fn f_flag_ignored(rest: &str) -> bool {
     EXACT.contains(&rest) || PREFIX.iter().any(|p| rest.starts_with(p))
 }
 
-// Driver flags accepted and ignored for now: optimisation levels, debug
-// info, warnings, and dependency-file generation (no `.d` files are
-// written). `-Wl,...` never reaches here; it is a link flag.
+// Driver flags accepted and ignored for now: debug info, warnings,
+// and dependency-file generation (no `.d` files are written).
+// `-Wl,...` never reaches here; it is a link flag. Optimisation levels
+// are handled in the scan (see there), not here.
 fn driver_flag_ignored(arg: &str) -> bool {
     if matches!(
         arg,
@@ -237,15 +238,6 @@ fn driver_flag_ignored(arg: &str) -> bool {
     }
     if matches!(arg, "-MD" | "-MMD" | "-MP" | "-MM") {
         return true;
-    }
-    if arg == "-O" {
-        return true;
-    }
-    if let Some(rest) = arg.strip_prefix("-O") {
-        return !rest.is_empty()
-            && rest
-                .chars()
-                .all(|c| c.is_ascii_digit() || matches!(c, 's' | 'g' | 'z'));
     }
     if arg == "-g" {
         return true;
@@ -281,6 +273,10 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
     let mut after_dashdash = false;
     let mut x_c = false;
     let mut positionals = 0usize;
+    // `-O<level>`: the last one wins; any nonzero level (or bare `-O`,
+    // gcc's `-O1`) selects the default pass pipeline at the end of the
+    // scan unless `--passes` was given explicitly.
+    let mut opt_passes = false;
     while let Some(arg) = iter.next() {
         let text = arg.to_str().map(|s| s.to_owned());
         let s = text.as_deref().unwrap_or("");
@@ -397,6 +393,16 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         if (s.starts_with("-MF") || s.starts_with("-MT") || s.starts_with("-MQ")) && s.len() > 3 {
             continue;
         }
+        if s == "-O"
+            || (s.len() > 2
+                && s.starts_with("-O")
+                && s[2..]
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, 's' | 'g' | 'z')))
+        {
+            opt_passes = s == "-O" || !s[2..].chars().all(|c| c == '0');
+            continue;
+        }
         if driver_flag_ignored(s) {
             continue;
         }
@@ -476,6 +482,13 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
             continue;
         }
         scan.args.push(arg);
+    }
+    let explicit_passes = scan.args.iter().any(|a| {
+        let t = a.to_string_lossy();
+        t == "--passes" || t.starts_with("--passes=")
+    });
+    if opt_passes && !explicit_passes {
+        scan.args.push("--passes=default".into());
     }
     scan
 }

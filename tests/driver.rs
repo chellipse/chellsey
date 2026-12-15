@@ -120,6 +120,55 @@ int f(volatile int p, int q) {
     assert!(!dump.contains("$3"), "{dump}");
 }
 
+// `-O0` (and no `-O`) runs no passes; every other level runs the
+// default pipeline; an explicit `--passes=` wins over `-O` in either
+// order, and among `-O` flags the last wins. Promotion of `x` (slot $3)
+// by mem2reg is the observable.
+#[test]
+fn optimization_levels_select_the_default_passes() {
+    let scratch = Scratch::new("opt-levels");
+    scratch.write(
+        "opt.c",
+        r#"
+int f(volatile int p, int q) {
+    volatile int v = 1;
+    int x = q;
+    x += p;
+    x += p;
+    v = x;
+    return v + v + x;
+}
+"#,
+    );
+    let promoted = |args: &[&str]| {
+        let out = chellsey(
+            &scratch.0,
+            &args
+                .iter()
+                .copied()
+                .chain(["--dump=opt", "-c", "opt.c"])
+                .collect::<Vec<_>>(),
+        );
+        let dump = String::from_utf8(out.stdout).unwrap();
+        !dump.contains("$3")
+    };
+    assert!(!promoted(&[]), "no -O: no passes");
+    assert!(!promoted(&["-O0"]), "-O0: no passes");
+    for flag in ["-O", "-O1", "-O2", "-O3", "-Os", "-Og", "-Oz"] {
+        assert!(promoted(&[flag]), "{flag}: default passes");
+    }
+    assert!(
+        !promoted(&["-O2", "--passes=dce"]),
+        "explicit --passes wins"
+    );
+    assert!(
+        !promoted(&["--passes=dce", "-O2"]),
+        "explicit --passes wins in any order"
+    );
+    assert!(!promoted(&["-O2", "-O0"]), "last -O wins");
+    assert!(promoted(&["-O0", "-O2"]), "last -O wins");
+}
+
 #[test]
 fn dumps_returns_twice_for_attributes_and_resolved_symbols() {
     let scratch = Scratch::new("returns-twice");
