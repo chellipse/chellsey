@@ -23,6 +23,8 @@ enum DumpStage {
     Ast,
     Hir,
     Ir,
+    // the IR after the `--passes`
+    Opt,
     Asm,
 }
 
@@ -59,6 +61,10 @@ struct Cli {
     // (stack-only assignment); off by default, objects unchanged.
     #[arg(long = "virtual-cfg", hide = true)]
     virtual_cfg: bool,
+    // Comma-separated IR optimization passes, run in order (none by
+    // default); a private flag until `-O` levels select them.
+    #[arg(long = "passes", value_delimiter = ',', hide = true)]
+    passes: Vec<ir::Pass>,
     // Language mode, spelled as gcc's `-std=` (gcc 15's default).
     #[arg(long = "std", value_name = "MODE", default_value = "gnu23")]
     // (repeated `-std` spellings are collapsed to the last by the scan,
@@ -390,7 +396,13 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         // `--name value` spellings: pass the value through untouched.
         if matches!(
             s,
-            "--std" | "--iquote" | "--isystem" | "--idirafter" | "--forced-include" | "--dump"
+            "--std"
+                | "--iquote"
+                | "--isystem"
+                | "--idirafter"
+                | "--forced-include"
+                | "--dump"
+                | "--passes"
         ) {
             if s == "--std" {
                 remove_std_args(&mut scan.args);
@@ -602,6 +614,7 @@ fn run() {
                 &cli.dump,
                 !cli.no_share_spill_slots,
                 cli.virtual_cfg,
+                &cli.passes,
             )
         };
         if let Err(e) = result {
@@ -740,6 +753,7 @@ fn compile(
     dumps: &[DumpStage],
     share_spills: bool,
     virtual_cfg: bool,
+    passes: &[ir::Pass],
 ) -> anyhow::Result<()> {
     let dump = |stage: DumpStage| dumps.contains(&stage);
 
@@ -770,12 +784,25 @@ fn compile(
     // Malformed HIR/IR is a compiler bug, not a user error — surface it loudly.
     hir::verify(&hir).map_err(|e| anyhow::anyhow!("internal compiler error: invalid HIR: {e}"))?;
 
-    let ir = ir::lower(&hir);
+    let mut ir = ir::lower(&hir);
     if dump(DumpStage::Ir) {
         println!("IR:\n{ir}\n");
     }
 
     ir::verify(&ir).map_err(|e| anyhow::anyhow!("internal compiler error: invalid IR: {e}"))?;
+
+    // No pass runs unless asked for; each one's output verifies (after
+    // every pass in debug builds, here once more in all builds).
+    if !passes.is_empty() {
+        ir::optimize(&mut ir, passes)
+            .map_err(|e| anyhow::anyhow!("internal compiler error: {e}"))?;
+        ir::verify(&ir).map_err(|e| {
+            anyhow::anyhow!("internal compiler error: invalid IR after the passes: {e}")
+        })?;
+    }
+    if dump(DumpStage::Opt) {
+        println!("OPT:\n{ir}\n");
+    }
 
     let machine =
         backend::select::select_program_cfg(&ir, &backend::SysV64, share_spills, virtual_cfg)?;
