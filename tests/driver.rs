@@ -88,6 +88,38 @@ int f(volatile int p, volatile int *q, int *volatile r, int a[volatile 1]) {
     }
 }
 
+// mem2reg promotes plain locals and parameters but never a volatile object:
+// every read and write of `p` and `v` survives in the optimized IR.
+#[test]
+fn mem2reg_keeps_every_volatile_access() {
+    let scratch = Scratch::new("mem2reg-volatile");
+    scratch.write(
+        "vol.c",
+        r#"
+int f(volatile int p, int q) {
+    volatile int v = 1;
+    int x = q;
+    x += p;
+    x += p;
+    v = x;
+    return v + v + x;
+}
+"#,
+    );
+    let out = chellsey(
+        &scratch.0,
+        &["--passes=mem2reg", "--dump=opt", "-c", "vol.c"],
+    );
+    let dump = String::from_utf8(out.stdout).unwrap();
+    let count = |needle: &str| dump.matches(needle).count();
+    assert_eq!(count("= load sext i32 $0"), 2, "{dump}");
+    assert_eq!(count(", $2\n"), 2, "{dump}");
+    assert_eq!(count("= load sext i32 $2"), 2, "{dump}");
+    // `q` is read once, through its entry load; `x` left the slot table
+    assert_eq!(count("= load sext i32 $1"), 1, "{dump}");
+    assert!(!dump.contains("$3"), "{dump}");
+}
+
 #[test]
 fn dumps_returns_twice_for_attributes_and_resolved_symbols() {
     let scratch = Scratch::new("returns-twice");

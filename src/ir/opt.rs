@@ -400,3 +400,154 @@ fn mem2reg(func: &mut Function, params: usize) {
     subst.apply(func);
     compact_slots(func, params);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::analysis::build::{Builder, r};
+
+    fn mem2reg_text(mut prog: Program) -> String {
+        optimize(&mut prog, &[Pass::Mem2Reg]).expect("verifies");
+        prog.to_string()
+    }
+
+    // x is stored on one arm only: the join takes 5 or the uninitialized
+    // zero; the parameter slot is read through one entry load, and the
+    // promoted local leaves the slot table.
+    #[test]
+    fn joins_take_block_parameters_and_uninitialized_reads_zero() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let x = f.slot(Type::I64);
+        let (set, skip, join) = (f.block(), f.block(), f.block());
+        f.load(0, SlotId(0)).cond_br(r(0), set, skip);
+        f.at(set).store(x, Value::Const(5)).br(join);
+        f.at(skip).br(join);
+        f.at(join).load(1, x).ret(Some(r(1)));
+        assert_eq!(
+            mem2reg_text(f.finish()),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %3 = load i64 $0\n    \
+             condbr %3, bb1, bb2\nbb1:\n    br bb3(5)\nbb2:\n    br bb3(0)\n\
+             bb3(%2: i64):\n    ret %2\n}\n"
+        );
+    }
+
+    // An unsigned char counter: the loop header joins it, and each stored
+    // value that is not already what `load zext i8` yields (the constant
+    // 300, an unconverted add) becomes that explicit conversion.
+    #[test]
+    fn narrow_stores_record_the_canonical_value() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let c = f.slot(Type::I8);
+        let (head, exit) = (f.block(), f.block());
+        let load = |dst| InstKind::Load { dst: RegId(dst), slot: c, ty: Type::I8, signed: false };
+        f.store(c, Value::Const(300)).br(head);
+        f.at(head)
+            .inst(load(0))
+            .add(1, r(0), Value::Const(1))
+            .store(c, r(1));
+        f.cond_br(r(1), head, exit);
+        f.at(exit).inst(load(3)).ret(Some(r(3)));
+        assert_eq!(
+            mem2reg_text(f.finish()),
+            // (%5, the unread parameter's binding, is never inserted)
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %6 = zext8 300\n    br bb1(%6)\n\
+             bb1(%4: i8):\n    %1 = add i64 %4, 1\n    %7 = zext8 %1\n    \
+             condbr %1, bb1(%7), bb2\nbb2:\n    ret %7\n}\n"
+        );
+    }
+
+    // Slots that stay in memory: one whose address escapes, a volatile
+    // one, one loaded both sign- and zero-extended, and an f80.
+    #[test]
+    fn escaped_volatile_mixed_and_f80_slots_stay() {
+        let mut f = Builder::new(&[], Some(AbiParam::i64()));
+        let slots: Vec<SlotId> = [Type::I64, Type::I64, Type::I8, Type::F80]
+            .into_iter()
+            .map(|ty| f.slot(ty))
+            .collect();
+        let (escaped, volatile, mixed, long_double) = (slots[0], slots[1], slots[2], slots[3]);
+        f.inst(InstKind::SlotAddr { dst: RegId(0), slot: escaped });
+        f.store(volatile, Value::Const(1)).load(1, volatile);
+        f.store(mixed, Value::Const(-1)).load(2, mixed);
+        f.inst(InstKind::Load { dst: RegId(3), slot: mixed, ty: Type::I8, signed: false });
+        f.store(long_double, Value::F80Const(F80::from_int(false, 1)));
+        f.load(4, long_double).ret(Some(r(1)));
+        let mut prog = f.finish();
+        prog.funcs[0].slots[volatile.0 as usize].volatile = true;
+        let before = prog.to_string();
+        assert_eq!(mem2reg_text(prog), before);
+    }
+
+    // A function calling a returns_twice function keeps every slot.
+    #[test]
+    fn returns_twice_callers_are_untouched() {
+        let mut f = Builder::new(&[], Some(AbiParam::i64()));
+        let x = f.slot(Type::I64);
+        let sig = Signature { params: vec![], ret: Some(AbiParam::i64()), variadic: false };
+        f.store(x, Value::Const(7));
+        f.inst(InstKind::Call {
+            dst: Some(RegId(0)),
+            callee: Callee::Direct(crate::types::Id::from_index(1), sig.clone()),
+            args: vec![],
+            varargs: vec![],
+        });
+        f.load(1, x).ret(Some(r(1)));
+        let mut prog = f.finish();
+        prog.decls.push(FuncDecl {
+            name: "setjmp".into(),
+            sig,
+            linkage: Linkage::External,
+            weak: false,
+            returns_twice: true,
+        });
+        let before = prog.to_string();
+        assert_eq!(mem2reg_text(prog), before);
+    }
+
+    // C4's lattice is exact: `have` covers `want` iff extending any value
+    // `have` produces by `want` changes nothing (checked on boundary values,
+    // which refute every pair that does not hold).
+    #[test]
+    fn extension_lattice_is_exact_range_containment() {
+        use CastKind::*;
+        let kinds = [Sext8, Sext16, Sext32, Zext8, Zext16, Zext32];
+        let samples = [
+            0i64,
+            1,
+            -1,
+            127,
+            128,
+            -128,
+            -129,
+            255,
+            256,
+            32767,
+            32768,
+            -32768,
+            -32769,
+            65535,
+            65536,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            -0x8000_0000,
+            -0x8000_0001,
+            0xFFFF_FFFF,
+            0x1_0000_0000,
+            i64::MAX,
+            i64::MIN,
+        ];
+        for have in kinds {
+            for want in kinds {
+                let holds = samples
+                    .iter()
+                    .all(|&x| want.apply(have.apply(x)) == have.apply(x));
+                assert_eq!(
+                    covers(Known::Ext(have), want),
+                    holds,
+                    "{have} covers {want}"
+                );
+            }
+            assert!(covers(Known::Bool01, have));
+        }
+    }
+}
