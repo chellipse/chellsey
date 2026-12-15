@@ -1,9 +1,16 @@
-//! CFG liveness and closed, whole-value intervals for the backend.
+//! CFG liveness and closed, whole-value intervals for the backend, plus
+//! the virtual-register machine CFG that selection targets.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::fmt;
 
-use crate::ir::{Function, RegId, Value};
+use super::machine::{Reg, RegSet};
+use crate::diagnostic::Span;
+use crate::ir::{
+    BlockId, CastKind, FuncId, Function, GlobalId, IBinOp, IPred, RegId, Slot, SlotId, Type,
+    UbFlags, Value,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveInterval {
@@ -183,6 +190,321 @@ pub(super) fn pack_slots(intervals: Vec<LiveInterval>) -> (Vec<(RegId, usize)>, 
     (homes, count)
 }
 
+// ----- virtual-register machine CFG (R3a) --------------------------------
+//
+// Machine instructions over virtual registers, with explicit def/use
+// operands and successor edges per block. Selection (select.rs) builds
+// these from the block IR; a later pass assigns homes (stack-only today:
+// every virtual register lives in a spill slot and instructions expand
+// through fixed scratch registers) and lowers to the physical `MInst`
+// stream. `MInst` itself stays physical-only.
+
+// A virtual register identity. Numbering follows the source IR register
+// it was selected from, so homes planned over the block IR apply as-is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VReg(pub u32);
+
+impl From<RegId> for VReg {
+    fn from(reg: RegId) -> Self {
+        Self(reg.0)
+    }
+}
+
+impl From<VReg> for RegId {
+    fn from(reg: VReg) -> Self {
+        RegId(reg.0)
+    }
+}
+
+// An operand read by a virtual instruction: a constant or a virtual
+// register (whose home the assignment pass owns).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VOperand {
+    Const(i64),
+    Reg(VReg),
+}
+
+impl VOperand {
+    pub fn reg(&self) -> Option<VReg> {
+        match self {
+            Self::Const(_) => None,
+            Self::Reg(reg) => Some(*reg),
+        }
+    }
+}
+
+impl From<&Value> for VOperand {
+    // Only integer operands reach the virtual slice; float constants have
+    // no virtual form and selection rejects the function before this.
+    fn from(value: &Value) -> Self {
+        match *value {
+            Value::Const(c) => Self::Const(c),
+            Value::Reg(reg) => Self::Reg(VReg::from(reg)),
+            Value::FConst(_) | Value::F80Const(_) => Self::Const(0),
+        }
+    }
+}
+
+impl From<Value> for VOperand {
+    fn from(value: Value) -> Self {
+        Self::from(&value)
+    }
+}
+
+// One virtual machine instruction. Variants mirror the integer slice of
+// the block IR; anything outside the slice keeps the legacy selector.
+#[derive(Debug)]
+pub enum VInstKind {
+    IBin {
+        dst: VReg,
+        op: IBinOp,
+        lhs: VOperand,
+        rhs: VOperand,
+        ty: Type,
+        flags: UbFlags,
+    },
+    ICmp {
+        dst: VReg,
+        pred: IPred,
+        lhs: VOperand,
+        rhs: VOperand,
+        ty: Type,
+    },
+    Convert {
+        dst: VReg,
+        kind: CastKind,
+        val: VOperand,
+    },
+    Load {
+        dst: VReg,
+        slot: SlotId,
+        ty: Type,
+        signed: bool,
+    },
+    Store {
+        slot: SlotId,
+        val: VOperand,
+        ty: Type,
+    },
+    SlotAddr {
+        dst: VReg,
+        slot: SlotId,
+    },
+    FuncAddr {
+        dst: VReg,
+        func: FuncId,
+    },
+    GlobalAddr {
+        dst: VReg,
+        global: GlobalId,
+    },
+    LoadPtr {
+        dst: VReg,
+        addr: VOperand,
+        ty: Type,
+        signed: bool,
+    },
+    StorePtr {
+        addr: VOperand,
+        val: VOperand,
+        ty: Type,
+    },
+    Trap,
+}
+
+#[derive(Debug)]
+pub struct VInst {
+    pub kind: VInstKind,
+    pub span: Span,
+}
+
+impl VInst {
+    // The virtual register this instruction defines, if any.
+    pub fn dst(&self) -> Option<VReg> {
+        match &self.kind {
+            VInstKind::IBin { dst, .. }
+            | VInstKind::ICmp { dst, .. }
+            | VInstKind::Convert { dst, .. }
+            | VInstKind::Load { dst, .. }
+            | VInstKind::SlotAddr { dst, .. }
+            | VInstKind::FuncAddr { dst, .. }
+            | VInstKind::GlobalAddr { dst, .. }
+            | VInstKind::LoadPtr { dst, .. } => Some(*dst),
+            VInstKind::Store { .. } | VInstKind::StorePtr { .. } | VInstKind::Trap => None,
+        }
+    }
+
+    // The operands this instruction reads, in operand order.
+    pub fn uses(&self) -> impl Iterator<Item = &VOperand> {
+        let operands: [Option<&VOperand>; 2] = match &self.kind {
+            VInstKind::IBin { lhs, rhs, .. } | VInstKind::ICmp { lhs, rhs, .. } => {
+                [Some(lhs), Some(rhs)]
+            }
+            VInstKind::StorePtr { addr, val, .. } => [Some(addr), Some(val)],
+            VInstKind::Convert { val, .. }
+            | VInstKind::Store { val, .. }
+            | VInstKind::LoadPtr { addr: val, .. } => [Some(val), None],
+            VInstKind::Load { .. }
+            | VInstKind::SlotAddr { .. }
+            | VInstKind::FuncAddr { .. }
+            | VInstKind::GlobalAddr { .. }
+            | VInstKind::Trap => [None, None],
+        };
+        operands.into_iter().flatten()
+    }
+
+    // Physical registers this instruction's expansion may clobber, under
+    // the stack-only assignment: rax/rcx carry the operands (and the
+    // result in rax, rdx for division/remainder).
+    pub fn clobbers(&self) -> RegSet {
+        match &self.kind {
+            VInstKind::IBin { op, .. }
+                if matches!(
+                    op,
+                    IBinOp::SDiv | IBinOp::UDiv | IBinOp::SRem | IBinOp::URem
+                ) =>
+            {
+                RegSet::from_regs(&[Reg::Rax, Reg::Rcx, Reg::Rdx])
+            }
+            _ => RegSet::from_regs(&[Reg::Rax, Reg::Rcx]),
+        }
+    }
+}
+
+// A virtual block's exit. Successors are reached only through `edges`;
+// Switch joins in R3c, once expansion into compare trees lands here.
+#[derive(Debug)]
+pub enum VTerm {
+    Ret(Option<VOperand>),
+    Br(BlockId),
+    CondBr { cond: VOperand, then_bb: BlockId, else_bb: BlockId },
+}
+
+impl VTerm {
+    // The successor blocks, in successor order.
+    pub fn edges(&self) -> impl Iterator<Item = BlockId> {
+        let edges: [Option<BlockId>; 2] = match self {
+            Self::Ret(_) => [None, None],
+            Self::Br(bb) => [Some(*bb), None],
+            Self::CondBr { then_bb, else_bb, .. } => [Some(*then_bb), Some(*else_bb)],
+        };
+        edges.into_iter().flatten()
+    }
+
+    // The values the terminator reads.
+    pub fn uses(&self) -> impl Iterator<Item = &VOperand> {
+        let own = match self {
+            Self::Ret(v) => v.as_ref(),
+            Self::Br(_) => None,
+            Self::CondBr { cond, .. } => Some(cond),
+        };
+        own.into_iter()
+    }
+}
+
+// One virtual block: straight-line virtual instructions ending in `term`.
+// Block ids match the source function's, so labels need no renaming.
+#[derive(Debug)]
+pub struct VBlock {
+    pub id: BlockId,
+    pub insts: Vec<VInst>,
+    pub term: VTerm,
+}
+
+// A whole virtual function: the source function's locals (frame objects,
+// addressed by `SlotId`) plus its blocks in source order.
+#[derive(Debug)]
+pub struct VFunc {
+    pub id: FuncId,
+    pub locals: Vec<Slot>,
+    pub blocks: Vec<VBlock>,
+    pub span: Span,
+}
+
+impl fmt::Display for VReg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "%{}", self.0)
+    }
+}
+
+impl fmt::Display for VOperand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Const(c) => write!(f, "{c}"),
+            Self::Reg(reg) => write!(f, "{reg}"),
+        }
+    }
+}
+
+impl fmt::Display for VInstKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IBin { dst, op, lhs, rhs, ty, .. } => write!(f, "{dst} = {op} {ty} {lhs}, {rhs}"),
+            Self::ICmp { dst, pred, lhs, rhs, ty } => {
+                write!(f, "{dst} = icmp {pred} {ty} {lhs}, {rhs}")
+            }
+            Self::Convert { dst, kind, val } => write!(f, "{dst} = {kind} {val}"),
+            Self::Load { dst, slot, ty, signed } => {
+                let ext = if ty.size() == 8 || ty.is_float() {
+                    ""
+                } else if *signed {
+                    "sext "
+                } else {
+                    "zext "
+                };
+                write!(f, "{dst} = load {ext}{ty} ${}", slot.0)
+            }
+            Self::Store { slot, val, ty } => write!(f, "store {ty} {val}, ${}", slot.0),
+            Self::SlotAddr { dst, slot } => write!(f, "{dst} = addr ${}", slot.0),
+            Self::FuncAddr { dst, func } => write!(f, "{dst} = addr {func}"),
+            Self::GlobalAddr { dst, global } => write!(f, "{dst} = addr {global}"),
+            Self::LoadPtr { dst, addr, ty, signed } => {
+                let ext = if ty.size() == 8 || ty.is_float() {
+                    ""
+                } else if *signed {
+                    "sext "
+                } else {
+                    "zext "
+                };
+                write!(f, "{dst} = load {ext}{ty} [{addr}]")
+            }
+            Self::StorePtr { addr, val, ty } => write!(f, "store {ty} {val}, [{addr}]"),
+            Self::Trap => f.write_str("trap"),
+        }
+    }
+}
+
+impl fmt::Display for VTerm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ret(None) => f.write_str("ret void"),
+            Self::Ret(Some(v)) => write!(f, "ret {v}"),
+            Self::Br(bb) => write!(f, "br {bb}"),
+            Self::CondBr { cond, then_bb, else_bb } => {
+                write!(f, "condbr {cond}, {then_bb}, {else_bb}")
+            }
+        }
+    }
+}
+
+impl fmt::Display for VFunc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "vfn {} {{", self.id)?;
+        for (i, slot) in self.locals.iter().enumerate() {
+            let qualifier = if slot.volatile { "volatile " } else { "" };
+            writeln!(f, "    ${i}: {qualifier}{}", slot.ty)?;
+        }
+        for block in &self.blocks {
+            writeln!(f, "{}:", block.id)?;
+            for inst in &block.insts {
+                writeln!(f, "    {}", inst.kind)?;
+            }
+            writeln!(f, "    {}", block.term)?;
+        }
+        write!(f, "}}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +626,95 @@ mod tests {
                 range(0, 1, 2)
             ]
         );
+    }
+
+    fn vinst(kind: VInstKind) -> VInst {
+        VInst { kind, span: Span { start: 0, end: 0, src: 0 } }
+    }
+
+    #[test]
+    fn vcfg_walks_and_prints() {
+        let func = VFunc {
+            id: FuncId::from_index(0),
+            locals: vec![Slot { ty: Type::I64, volatile: false }],
+            blocks: vec![
+                VBlock {
+                    id: BlockId(0),
+                    insts: vec![
+                        vinst(VInstKind::IBin {
+                            dst: VReg(1),
+                            op: IBinOp::Add,
+                            lhs: VOperand::Const(1),
+                            rhs: VOperand::Reg(VReg(0)),
+                            ty: Type::I64,
+                            flags: UbFlags::default(),
+                        }),
+                        vinst(VInstKind::LoadPtr {
+                            dst: VReg(2),
+                            addr: VOperand::Reg(VReg(1)),
+                            ty: Type::I32,
+                            signed: true,
+                        }),
+                    ],
+                    term: VTerm::CondBr {
+                        cond: VOperand::Reg(VReg(2)),
+                        then_bb: BlockId(1),
+                        else_bb: BlockId(2),
+                    },
+                },
+                VBlock {
+                    id: BlockId(1),
+                    insts: vec![vinst(VInstKind::Trap)],
+                    term: VTerm::Ret(None),
+                },
+                VBlock {
+                    id: BlockId(2),
+                    insts: vec![],
+                    term: VTerm::Ret(Some(VOperand::Reg(VReg(2)))),
+                },
+            ],
+            span: Span { start: 0, end: 0, src: 0 },
+        };
+        let add = &func.blocks[0].insts[0];
+        assert_eq!(add.dst(), Some(VReg(1)));
+        assert_eq!(
+            add.uses().copied().collect::<Vec<_>>(),
+            vec![VOperand::Const(1), VOperand::Reg(VReg(0))]
+        );
+        assert!(add.clobbers().contains(Reg::Rax));
+        assert!(add.clobbers().contains(Reg::Rcx));
+        assert!(!add.clobbers().contains(Reg::Rdx));
+        let div = vinst(VInstKind::IBin {
+            dst: VReg(3),
+            op: IBinOp::SDiv,
+            lhs: VOperand::Reg(VReg(1)),
+            rhs: VOperand::Reg(VReg(2)),
+            ty: Type::I64,
+            flags: UbFlags::default(),
+        });
+        assert!(div.clobbers().contains(Reg::Rdx));
+        let load = &func.blocks[0].insts[1];
+        assert_eq!(load.dst(), Some(VReg(2)));
+        assert_eq!(
+            load.uses().copied().collect::<Vec<_>>(),
+            vec![VOperand::Reg(VReg(1))]
+        );
+        assert_eq!(func.blocks[1].insts[0].dst(), None);
+        assert_eq!(
+            func.blocks[0].term.edges().collect::<Vec<_>>(),
+            vec![BlockId(1), BlockId(2)]
+        );
+        assert_eq!(
+            func.blocks[0].term.uses().copied().collect::<Vec<_>>(),
+            vec![VOperand::Reg(VReg(2))]
+        );
+        assert_eq!(func.blocks[1].term.edges().count(), 0);
+        let text = func.to_string();
+        assert!(text.contains("%1 = add i64 1, %0"), "{text}");
+        assert!(text.contains("%2 = load sext i32 [%1]"), "{text}");
+        assert!(text.contains("condbr %2, bb1, bb2"), "{text}");
+        assert!(text.contains("trap"), "{text}");
+        assert!(text.contains("ret %2"), "{text}");
     }
 
     #[test]
