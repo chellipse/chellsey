@@ -771,6 +771,8 @@ pub struct VInterval {
     pub reg: VReg,
     pub first: usize,
     pub last: usize,
+    // numbering points of uses (for spill-choice next-use distances)
+    pub uses: Vec<usize>,
     // live strictly across a call instruction point
     cross_call: bool,
     // GPRs this interval must avoid (Copy/VaArg clobbers inside its span)
@@ -1040,6 +1042,10 @@ fn vintervals_pc(
         entry.1 = entry.1.max(point);
     };
     let mut clobbers_at: Vec<(usize, RegSet, bool)> = Vec::new();
+    let mut use_points: HashMap<VReg, Vec<usize>> = HashMap::new();
+    let touch_use = |reg: VReg, point: usize, m: &mut HashMap<VReg, Vec<usize>>| {
+        m.entry(reg).or_default().push(point);
+    };
     // precolored param slots: last load point + load destinations per slot
     let mut pc_loads: HashMap<u32, (usize, Vec<VReg>)> = precolored
         .iter()
@@ -1061,6 +1067,9 @@ fn vintervals_pc(
             for reg in vregs(inst.uses()).chain(inst.dst()) {
                 touch(reg, point, &mut spans);
             }
+            for reg in vregs(inst.uses()) {
+                touch_use(reg, point, &mut use_points);
+            }
             if let VInstKind::Load { dst, slot, .. } = &inst.kind
                 && let Some(entry) = pc_loads.get_mut(&slot.0)
             {
@@ -1072,6 +1081,7 @@ fn vintervals_pc(
             for op in folds.operands_at((b, ii)) {
                 if let Some(reg) = op.reg() {
                     touch(reg, point, &mut spans);
+                    touch_use(reg, point, &mut use_points);
                 }
             }
             match &inst.kind {
@@ -1086,6 +1096,9 @@ fn vintervals_pc(
             }
         }
         point += 1;
+        for reg in vregs(block.term.uses()) {
+            touch_use(reg, point, &mut use_points);
+        }
         for reg in vregs(block.term.uses()).chain(states[b].live_out.iter().copied()) {
             touch(reg, point, &mut spans);
         }
@@ -1120,7 +1133,15 @@ fn vintervals_pc(
                     }
                 }
             }
-            VInterval { reg, first, last, cross_call, forbid, forbid_xmm: Vec::new() }
+            VInterval {
+                reg,
+                first,
+                last,
+                uses: use_points.remove(&reg).unwrap_or_default(),
+                cross_call,
+                forbid,
+                forbid_xmm: Vec::new(),
+            }
         })
         .collect();
     // Precolored argument registers stay untouched until their slot's
@@ -1194,10 +1215,9 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
     }
     let overlaps = |a: &VInterval, b: &VInterval| a.first <= b.last && b.first <= a.last;
     let mut locs: HashMap<VReg, AllocLoc> = HashMap::new();
-    let mut placed: Vec<(VReg, AllocLoc, usize, usize)> = Vec::new();
+    let mut placed: Vec<(VReg, AllocLoc, usize, usize, usize)> = Vec::new();
     let mut spill_scalar: Vec<VReg> = Vec::new();
     let mut spill_wide: Vec<VReg> = Vec::new();
-    let mut callee_saved = RegSet::EMPTY;
     for &idx in &order {
         let iv = &intervals[idx];
         let reg = iv.reg;
@@ -1242,23 +1262,64 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
             }
         }
         let hint_src = hints.get(&reg);
-        let chosen = candidates.into_iter().find(|cand| {
-            placed.iter().all(|&(other, loc, ofirst, olast)| {
+        let mut chosen = candidates.iter().copied().find(|cand| {
+            placed.iter().all(|&(other, loc, ofirst, olast, _)| {
                 loc != *cand
                     || !(iv.first <= olast && ofirst <= iv.last)
                     || (hint_src == Some(&other) && olast == iv.first)
             })
         });
-        match chosen {
-            Some(loc @ AllocLoc::Gpr(r)) => {
-                if opts.callee_pool.contains(&r) {
-                    callee_saved = callee_saved.union(r);
+        if chosen.is_none() {
+            // Evict the overlapping placed interval whose next use is
+            // farthest away when the current interval needs it sooner:
+            // cold intervals (e.g. locals threaded through a huge
+            // switch, used only at distant state transitions) spill
+            // instead of forcing short hot ones to spill.
+            let next_use = |vi: &VInterval| {
+                vi.uses
+                    .iter()
+                    .copied()
+                    .find(|&u| u > iv.first)
+                    .unwrap_or(vi.last)
+            };
+            let cur_next = next_use(iv);
+            let victim = placed
+                .iter()
+                .enumerate()
+                .filter(|&(_, e)| {
+                    let (_, loc, ofirst, olast, oidx) = *e;
+                    candidates.contains(&loc)
+                        && iv.first <= olast
+                        && ofirst <= iv.last
+                        && next_use(&intervals[oidx]) > cur_next
+                })
+                .max_by_key(|&(_, e)| next_use(&intervals[e.4]))
+                .map(|(i, _)| i);
+            if let Some(vi) = victim {
+                // every placed interval at that location overlapping the
+                // current one must go (several short ones may share the
+                // location at disjoint numbering ranges)
+                let vloc = placed[vi].1;
+                let mut i = placed.len();
+                while i > 0 {
+                    i -= 1;
+                    let (preg, ploc, ofirst, olast, _) = placed[i];
+                    if ploc == vloc && iv.first <= olast && ofirst <= iv.last {
+                        placed.remove(i);
+                        locs.remove(&preg);
+                        spill_scalar.push(preg);
+                    }
                 }
-                placed.push((reg, loc, iv.first, iv.last));
+                chosen = Some(vloc);
+            }
+        }
+        match chosen {
+            Some(loc @ AllocLoc::Gpr(_)) => {
+                placed.push((reg, loc, iv.first, iv.last, idx));
                 locs.insert(reg, loc);
             }
             Some(loc @ AllocLoc::Xmm(_)) => {
-                placed.push((reg, loc, iv.first, iv.last));
+                placed.push((reg, loc, iv.first, iv.last, idx));
                 locs.insert(reg, loc);
             }
             _ => spill_scalar.push(reg),
@@ -1299,6 +1360,16 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
     }
     for (reg, slot) in wide_slots {
         locs.insert(reg, AllocLoc::Spill(SpillSlot::Wide(slot)));
+    }
+    // callee-saved set from the final assignment (evictions may have
+    // removed the only interval that justified a save)
+    let mut callee_saved = RegSet::EMPTY;
+    for loc in locs.values() {
+        if let AllocLoc::Gpr(r) = loc {
+            if opts.callee_pool.contains(r) {
+                callee_saved = callee_saved.union(*r);
+            }
+        }
     }
     Assignment { locs, scalar_spills, wide_spills, callee_saved }
 }
