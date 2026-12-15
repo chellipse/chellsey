@@ -1890,137 +1890,221 @@ impl<'a> FuncSel<'a> {
                 code.push(MInst::Jmp(LabelId::from(else_bb.block)));
             }
             Terminator::Switch { scrut, signed, cases, default, .. } => {
-                if cases.len() <= 3 {
-                    self.switch_linear(scrut, cases, self.edge_label(default), code)?;
-                } else {
-                    // Balanced binary search over the cases sorted under
-                    // the discriminant's order; ranges are interval nodes.
-                    // Every path out of the search jumps (it never falls
-                    // through), leaving the miss label to the default edge.
-                    let mut sorted: Vec<&(i64, i64, BlockCall)> = cases.iter().collect();
-                    sorted.sort_by_key(|(lo, _, _)| switch_key(*lo, *signed));
-                    let miss = self.new_label();
-                    self.switch_search(scrut, *signed, &sorted, miss, code)?;
-                    code.push(MInst::Label(miss));
-                    code.push(MInst::Jmp(self.edge_label(default)));
-                }
+                emit_switch(
+                    cases,
+                    default,
+                    *signed,
+                    |code| self.load_val(scrut, Reg::Rax, code),
+                    || self.new_label(),
+                    |edge| self.edge_label(edge),
+                    code,
+                )?;
             }
         }
         Ok(())
-    }
-
-    // The linear compare chain (small switches): each case in order, then
-    // the default. The discriminant and every case constant are canonical
-    // 64-bit values in the promoted type, so full-width compares are exact
-    // for narrow signed/unsigned and 64-bit discriminants alike (wide
-    // bit-field discriminants arrive already truncated and extended by
-    // sema); a range is `(scrut - lo) mod 2^64 <= hi - lo`, sound in
-    // wrapping arithmetic for any interval that fits the type.
-    fn switch_linear(
-        &self,
-        scrut: &Value,
-        cases: &[(i64, i64, BlockCall)],
-        default: LabelId,
-        code: &mut Vec<MInst>,
-    ) -> Result<()> {
-        for case in cases {
-            self.switch_case_test(scrut, case, code)?;
-        }
-        code.push(MInst::Jmp(default));
-        Ok(())
-    }
-
-    // One case test against a fresh load of the discriminant: jump to the
-    // case edge on a hit, fall through on a miss.
-    fn switch_case_test(
-        &self,
-        scrut: &Value,
-        case: &(i64, i64, BlockCall),
-        code: &mut Vec<MInst>,
-    ) -> Result<()> {
-        let (lo, hi, edge) = case;
-        self.load_val(scrut, Reg::Rax, code)?;
-        self.load_val(&Value::Const(*lo), Reg::Rcx, code)?;
-        if lo == hi {
-            code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-            code.push(MInst::JmpCc { cc: Cc::E, target: self.edge_label(edge) });
-        } else {
-            code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
-            let span = (*hi as u64).wrapping_sub(*lo as u64) as i64;
-            self.load_val(&Value::Const(span), Reg::Rcx, code)?;
-            code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-            code.push(MInst::JmpCc { cc: Cc::Be, target: self.edge_label(edge) });
-        }
-        Ok(())
-    }
-
-    // One case test that never falls through: a miss jumps to `miss`
-    // (the search-tree leaf form of `switch_case_test`).
-    fn switch_test(
-        &self,
-        scrut: &Value,
-        case: &(i64, i64, BlockCall),
-        miss: LabelId,
-        code: &mut Vec<MInst>,
-    ) -> Result<()> {
-        self.switch_case_test(scrut, case, code)?;
-        code.push(MInst::Jmp(miss));
-        Ok(())
-    }
-
-    // Balanced binary search over `entries` (sorted, non-overlapping).
-    // The median entry splits the range: below its `lo` goes left (emitted
-    // after the right subtree, which never falls through) and at/above
-    // goes right, with the median's own hit tested on the way. Depth is
-    // logarithmic, so recursion is bounded by the tree height.
-    fn switch_search(
-        &self,
-        scrut: &Value,
-        signed: bool,
-        entries: &[&(i64, i64, BlockCall)],
-        miss: LabelId,
-        code: &mut Vec<MInst>,
-    ) -> Result<()> {
-        match entries {
-            [] => {
-                code.push(MInst::Jmp(miss));
-                Ok(())
-            }
-            [only] => self.switch_test(scrut, only, miss, code),
-            _ => {
-                let mid = entries.len() / 2;
-                let &(lo, hi, ref edge) = entries[mid];
-                let left = self.new_label();
-                self.load_val(scrut, Reg::Rax, code)?;
-                self.load_val(&Value::Const(lo), Reg::Rcx, code)?;
-                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-                code.push(MInst::JmpCc { cc: if signed { Cc::L } else { Cc::B }, target: left });
-                if lo == hi {
-                    // flags still hold scrut vs lo: equal hits, above goes right
-                    code.push(MInst::JmpCc { cc: Cc::E, target: self.edge_label(edge) });
-                } else {
-                    // scrut >= lo, rax still holds it and rcx still holds lo:
-                    // in range hits, above the range falls through right
-                    code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
-                    let span = (hi as u64).wrapping_sub(lo as u64) as i64;
-                    self.load_val(&Value::Const(span), Reg::Rcx, code)?;
-                    code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-                    code.push(MInst::JmpCc { cc: Cc::Be, target: self.edge_label(edge) });
-                }
-                self.switch_search(scrut, signed, &entries[mid + 1..], miss, code)?;
-                code.push(MInst::Label(left));
-                self.switch_search(scrut, signed, &entries[..mid], miss, code)
-            }
-        }
     }
 }
 
-// The order `signed` selects over case values, as a wide sort key.
+type SwitchCase<E> = (i64, i64, E);
+
+enum SwitchPlan<'a, E> {
+    Linear(Vec<&'a SwitchCase<E>>),
+    Pivot { case: &'a SwitchCase<E>, left: Box<Self>, right: Box<Self> },
+    Split { boundary: i64, left: Box<Self>, right: Box<Self> },
+    Table { cases: &'a [&'a SwitchCase<E>], len: usize },
+}
+
+const LINEAR_SWITCH_CASES: usize = 3;
+const MIN_TABLE_CASES: usize = 5;
+const MAX_TABLE_ENTRIES: i128 = 4096;
+const MAX_CLUSTER_GAP: i128 = 8;
+
+// Wide keys make even the full signed or unsigned 64-bit domain safe to count.
 fn switch_key(value: i64, signed: bool) -> i128 {
     if signed {
         value as i128
     } else {
         (value as u64) as i128
+    }
+}
+
+fn binary_switch<'a, E>(cases: &[&'a SwitchCase<E>]) -> SwitchPlan<'a, E> {
+    if cases.len() <= 1 {
+        return SwitchPlan::Linear(cases.to_vec());
+    }
+    let middle = cases.len() / 2;
+    SwitchPlan::Pivot {
+        case: cases[middle],
+        left: Box::new(binary_switch(&cases[..middle])),
+        right: Box::new(binary_switch(&cases[middle + 1..])),
+    }
+}
+
+// Cases are sorted in the discriminant's order for switches larger than the
+// linear cutoff. A cluster covers at least five arms and 40% of its span.
+// Limit the span and break at wide holes so sparse outliers cost comparisons.
+fn plan_switch<'a, E>(
+    cases: &'a [&SwitchCase<E>],
+    signed: bool,
+    tables: bool,
+) -> SwitchPlan<'a, E> {
+    if cases.len() <= LINEAR_SWITCH_CASES {
+        return SwitchPlan::Linear(cases.to_vec());
+    }
+    if !tables {
+        return binary_switch(cases);
+    }
+    let key = |value| switch_key(value, signed);
+    let mut clusters = Vec::new();
+    let mut start = 0;
+    while start < cases.len() {
+        let min = key(cases[start].0);
+        let mut end = start;
+        let mut covered = 0;
+        let mut best = None;
+        while let Some(&&(lo, hi, _)) = cases.get(end) {
+            let len = key(hi) - min + 1;
+            if len > MAX_TABLE_ENTRIES
+                || (end > start && key(lo) - key(cases[end - 1].1) - 1 > MAX_CLUSTER_GAP)
+            {
+                break;
+            }
+            end += 1;
+            covered += key(hi) - key(lo) + 1;
+            if end - start >= MIN_TABLE_CASES && covered * 5 >= len * 2 {
+                best = Some((end, len as usize));
+            }
+        }
+        if let Some((end, len)) = best {
+            clusters.push((start, end, len));
+            start = end;
+        } else {
+            start += 1;
+        }
+    }
+    clustered_switch(cases, 0, &clusters)
+}
+
+fn clustered_switch<'a, E>(
+    cases: &'a [&SwitchCase<E>],
+    offset: usize,
+    clusters: &[(usize, usize, usize)],
+) -> SwitchPlan<'a, E> {
+    if clusters.is_empty() {
+        return binary_switch(cases);
+    }
+    let mid = clusters.len() / 2;
+    let (start, end, len) = clusters[mid];
+    let (start, end) = (start - offset, end - offset);
+    let mut plan = SwitchPlan::Table { cases: &cases[start..end], len };
+    if end < cases.len() {
+        plan = SwitchPlan::Split {
+            boundary: cases[end].0,
+            left: Box::new(plan),
+            right: Box::new(clustered_switch(
+                &cases[end..],
+                offset + end,
+                &clusters[mid + 1..],
+            )),
+        };
+    }
+    if start > 0 {
+        plan = SwitchPlan::Split {
+            boundary: cases[start].0,
+            left: Box::new(clustered_switch(&cases[..start], offset, &clusters[..mid])),
+            right: Box::new(plan),
+        };
+    }
+    plan
+}
+
+// Share the strategy and fixed-register templates across the two selectors.
+fn emit_switch<E>(
+    cases: &[SwitchCase<E>],
+    default: &E,
+    signed: bool,
+    load: impl Fn(&mut Vec<MInst>) -> Result<()>,
+    label: impl Fn() -> LabelId,
+    edge: impl Fn(&E) -> LabelId,
+    code: &mut Vec<MInst>,
+) -> Result<()> {
+    let mut ordered: Vec<_> = cases.iter().collect();
+    let search = ordered.len() > LINEAR_SWITCH_CASES;
+    if search {
+        ordered.sort_by_key(|c| switch_key(c.0, signed));
+    }
+    let plan = plan_switch(&ordered, signed, false);
+    let miss = if search { label() } else { edge(default) };
+    let cc = if signed { Cc::L } else { Cc::B };
+    emit_switch_plan(&plan, cc, &load, &label, &edge, miss, code)?;
+    if search {
+        code.push(MInst::Label(miss));
+        code.push(MInst::Jmp(edge(default)));
+    }
+    Ok(())
+}
+
+fn emit_switch_plan<E>(
+    plan: &SwitchPlan<'_, E>,
+    below: Cc,
+    load: &impl Fn(&mut Vec<MInst>) -> Result<()>,
+    label: &impl Fn() -> LabelId,
+    edge: &impl Fn(&E) -> LabelId,
+    miss: LabelId,
+    code: &mut Vec<MInst>,
+) -> Result<()> {
+    let compare = |value, code: &mut Vec<MInst>| {
+        load(code)?;
+        code.push(MInst::MovImm { dst: Reg::Rcx, imm: value });
+        code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+        Ok(())
+    };
+    let hit = |lo: i64, hi: i64, target, code: &mut Vec<MInst>| {
+        let cc = if lo == hi {
+            Cc::E
+        } else {
+            // (scrut - lo) mod 2^64 <= hi - lo, compared as unsigned.
+            code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
+            code.push(MInst::MovImm { dst: Reg::Rcx, imm: hi.wrapping_sub(lo) });
+            code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+            Cc::Be
+        };
+        code.push(MInst::JmpCc { cc, target: edge(target) });
+    };
+    let branch = |boundary, case_hi, left, right, code: &mut Vec<MInst>| {
+        let left_label = label();
+        compare(boundary, code)?;
+        code.push(MInst::JmpCc { cc: below, target: left_label });
+        if let Some((hi, target)) = case_hi {
+            hit(boundary, hi, target, code);
+        }
+        emit_switch_plan(right, below, load, label, edge, miss, code)?;
+        code.push(MInst::Label(left_label));
+        emit_switch_plan(left, below, load, label, edge, miss, code)
+    };
+    match plan {
+        SwitchPlan::Linear(cases) => {
+            for &&(lo, hi, ref target) in cases {
+                load(code)?;
+                code.push(MInst::MovImm { dst: Reg::Rcx, imm: lo });
+                if lo == hi {
+                    code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+                }
+                hit(lo, hi, target, code);
+            }
+            code.push(MInst::Jmp(miss));
+            Ok(())
+        }
+        SwitchPlan::Pivot { case: (lo, hi, target), left, right } => {
+            branch(*lo, Some((*hi, target)), left, right, code)
+        }
+        SwitchPlan::Split { boundary, left, right } => branch(*boundary, None, left, right, code),
+        SwitchPlan::Table { cases, len } => {
+            unreachable!(
+                "jump-table emission disabled ({} cases, {len} entries)",
+                cases.len()
+            )
+        }
     }
 }
 
@@ -3485,19 +3569,15 @@ impl VFuncSel<'_> {
                 code.push(MInst::Jmp(LabelId::from(else_bb.block)));
             }
             VTerm::Switch { scrut, signed, cases, default } => {
-                if cases.len() <= 3 {
-                    self.vswitch_linear(scrut, cases, self.edge_label_v(default), code)?;
-                } else {
-                    // Same balanced tree as the legacy selector (S2/R3c):
-                    // sorted under the discriminant's order, median pivots,
-                    // every search path jumps, miss lands on the default.
-                    let mut sorted: Vec<&(i64, i64, VEdge)> = cases.iter().collect();
-                    sorted.sort_by_key(|(lo, _, _)| switch_key(*lo, *signed));
-                    let miss = self.new_label();
-                    self.vswitch_search(scrut, *signed, &sorted, miss, code)?;
-                    code.push(MInst::Label(miss));
-                    code.push(MInst::Jmp(self.edge_label_v(default)));
-                }
+                emit_switch(
+                    cases,
+                    default,
+                    *signed,
+                    |code| self.load_operand(scrut, Reg::Rax, code),
+                    || self.new_label(),
+                    |edge| self.edge_label_v(edge),
+                    code,
+                )?;
             }
         }
         // the copies of edges branched to through stubs, each on its own
@@ -3606,94 +3686,6 @@ impl VFuncSel<'_> {
             }
         }
         Ok(())
-    }
-
-    fn vswitch_linear(
-        &self,
-        scrut: &VOperand,
-        cases: &[(i64, i64, VEdge)],
-        default: LabelId,
-        code: &mut Vec<MInst>,
-    ) -> Result<()> {
-        for case in cases {
-            self.vswitch_case_test(scrut, case, code)?;
-        }
-        code.push(MInst::Jmp(default));
-        Ok(())
-    }
-
-    fn vswitch_case_test(
-        &self,
-        scrut: &VOperand,
-        case: &(i64, i64, VEdge),
-        code: &mut Vec<MInst>,
-    ) -> Result<()> {
-        let (lo, hi, target) = case;
-        let target = self.edge_label_v(target);
-        self.load_operand(scrut, Reg::Rax, code)?;
-        self.load_operand(&VOperand::Const(*lo), Reg::Rcx, code)?;
-        if lo == hi {
-            code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-            code.push(MInst::JmpCc { cc: Cc::E, target });
-        } else {
-            code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
-            let span = (*hi as u64).wrapping_sub(*lo as u64) as i64;
-            self.load_operand(&VOperand::Const(span), Reg::Rcx, code)?;
-            code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-            code.push(MInst::JmpCc { cc: Cc::Be, target });
-        }
-        Ok(())
-    }
-
-    fn vswitch_test(
-        &self,
-        scrut: &VOperand,
-        case: &(i64, i64, VEdge),
-        miss: LabelId,
-        code: &mut Vec<MInst>,
-    ) -> Result<()> {
-        self.vswitch_case_test(scrut, case, code)?;
-        code.push(MInst::Jmp(miss));
-        Ok(())
-    }
-
-    fn vswitch_search(
-        &self,
-        scrut: &VOperand,
-        signed: bool,
-        entries: &[&(i64, i64, VEdge)],
-        miss: LabelId,
-        code: &mut Vec<MInst>,
-    ) -> Result<()> {
-        match entries {
-            [] => {
-                code.push(MInst::Jmp(miss));
-                Ok(())
-            }
-            [only] => self.vswitch_test(scrut, only, miss, code),
-            _ => {
-                let mid = entries.len() / 2;
-                let &(lo, hi, ref target) = entries[mid];
-                let target = self.edge_label_v(target);
-                let left = self.new_label();
-                self.load_operand(scrut, Reg::Rax, code)?;
-                self.load_operand(&VOperand::Const(lo), Reg::Rcx, code)?;
-                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-                code.push(MInst::JmpCc { cc: if signed { Cc::L } else { Cc::B }, target: left });
-                if lo == hi {
-                    code.push(MInst::JmpCc { cc: Cc::E, target });
-                } else {
-                    code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
-                    let span = (hi as u64).wrapping_sub(lo as u64) as i64;
-                    self.load_operand(&VOperand::Const(span), Reg::Rcx, code)?;
-                    code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-                    code.push(MInst::JmpCc { cc: Cc::Be, target });
-                }
-                self.vswitch_search(scrut, signed, &entries[mid + 1..], miss, code)?;
-                code.push(MInst::Label(left));
-                self.vswitch_search(scrut, signed, &entries[..mid], miss, code)
-            }
-        }
     }
 }
 
@@ -3818,6 +3810,81 @@ mod tests {
         AbiParam, Block, BlockId, FuncId, Function, Inst, InstKind, Linkage, NarrowInt, Program,
         RegId, Signature, SlotId, Type, UbFlags, Value,
     };
+
+    fn switch_tables(cases: &[(i64, i64)], signed: bool) -> Vec<(i64, usize)> {
+        fn entries(plan: &SwitchPlan<'_, ()>, tables: &mut Vec<(i64, usize)>) {
+            match plan {
+                SwitchPlan::Linear(_) => {}
+                SwitchPlan::Pivot { left, right, .. } | SwitchPlan::Split { left, right, .. } => {
+                    entries(left, tables);
+                    entries(right, tables);
+                }
+                SwitchPlan::Table { cases, len } => tables.push((cases[0].0, *len)),
+            }
+        }
+        let cases: Vec<_> = cases.iter().map(|&(lo, hi)| (lo, hi, ())).collect();
+        let mut sorted: Vec<_> = cases.iter().collect();
+        sorted.sort_by_key(|c| switch_key(c.0, signed));
+        let mut tables = Vec::new();
+        entries(&plan_switch(&sorted, signed, true), &mut tables);
+        tables
+    }
+
+    #[test]
+    fn switch_clusters_use_arm_count_and_covered_density() {
+        assert!(switch_tables(&[(0, 4), (5, 5), (6, 6), (7, 11)], true).is_empty());
+        assert!(switch_tables(&[(0, 0), (3, 3), (6, 6), (9, 9), (12, 12)], true).is_empty());
+        assert_eq!(
+            switch_tables(&[(0, 0), (2, 3), (6, 6), (9, 9), (12, 14)], true),
+            [(0, 15)]
+        );
+        let exact_density = [(0, 1), (5, 6), (10, 11), (15, 16), (23, 24)];
+        assert_eq!(switch_tables(&exact_density, true), [(0, 25)]);
+    }
+
+    #[test]
+    fn switch_clusters_split_sparse_outliers() {
+        let cases = [
+            (800, 800),
+            (-1000, -930),
+            (-3, -3),
+            (-2, -2),
+            (-1, 0),
+            (2, 2),
+            (4, 4),
+            (100, 100),
+            (101, 101),
+            (103, 103),
+            (105, 107),
+            (108, 108),
+        ];
+        assert_eq!(switch_tables(&cases, true), [(-3, 8), (100, 9)]);
+    }
+
+    #[test]
+    fn switch_clusters_respect_signedness_and_widen_span() {
+        let cases = [(-3, -3), (-2, -2), (-1, -1), (0, 0), (1, 1)];
+        assert_eq!(switch_tables(&cases, true), [(-3, 5)]);
+        assert!(switch_tables(&cases, false).is_empty());
+        let cases = [
+            (i64::MAX - 2, i64::MAX - 2),
+            (i64::MAX - 1, i64::MAX - 1),
+            (i64::MAX, i64::MAX),
+            (i64::MIN, i64::MIN),
+            (i64::MIN + 1, i64::MIN + 1),
+        ];
+        assert!(switch_tables(&cases, true).is_empty());
+        assert_eq!(switch_tables(&cases, false), [(i64::MAX - 2, 5)]);
+        assert!(switch_tables(&[(i64::MIN, i64::MAX)], true).is_empty());
+        let cases = [
+            (i64::MIN, i64::MAX - 4),
+            (i64::MAX - 3, i64::MAX - 3),
+            (i64::MAX - 2, i64::MAX - 2),
+            (i64::MAX - 1, i64::MAX - 1),
+            (i64::MAX, i64::MAX),
+        ];
+        assert!(switch_tables(&cases, true).is_empty());
+    }
 
     fn span() -> Span {
         Span { start: 0, end: 0, src: 0 }
