@@ -28,6 +28,10 @@ prints only non-passing files (failures and unexpected tbd/ passes).
 Exit status is 0 iff every file passed (and no tbd/ file unexpectedly
 passed); tbd/ failures count exactly as they did before this reporting.
 
+`--self-diff=FLAGS` compares two chellsey builds of each runnable file, one
+plain and one with FLAGS. It skips diagnostic files and fails on any
+difference in exit status, stdout or stderr.
+
 `--matrix` swaps pass/fail for exploration: every selected file goes through
 `run.py --matrix`, under each -std= mode with gcc, clang and us. A unit (a
 program, or one diagnostic case) gets a verdict per compiler per mode —
@@ -48,6 +52,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -87,9 +92,12 @@ else:
 # Extra flags for our compiler only (`--cflags`), forwarded to run.py;
 # set from main() before workers start.
 CFLAGS_STR = ""
+SELF_DIFF_FLAGS = None
 
 
 def runner_args() -> list[str]:
+    if SELF_DIFF_FLAGS is not None:
+        return [f"--self-diff={SELF_DIFF_FLAGS}"]
     return [f"--cflags={CFLAGS_STR}"] if CFLAGS_STR else []
 
 
@@ -349,10 +357,15 @@ def main() -> int:
         "--fail-on-alone", action="store_true",
         help="with --matrix: exit 1 if any non-tbd unit disagrees with both gcc and clang",
     )
-    ap.add_argument(
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument(
         "--matrix", action="store_true",
         help="instead of testing, compare gcc, clang and us under every -std= mode; "
         f"writes {REPORT.relative_to(ROOT)}",
+    )
+    mode.add_argument(
+        "--self-diff", metavar="FLAGS",
+        help="compare plain and flagged chellsey builds of each runnable test",
     )
     ap.add_argument(
         "--cflags",
@@ -362,8 +375,11 @@ def main() -> int:
         "honoured by single-file, diagnostic and matrix modes",
     )
     args = ap.parse_args()
-    global CFLAGS_STR
+    global CFLAGS_STR, SELF_DIFF_FLAGS
     CFLAGS_STR = args.cflags
+    SELF_DIFF_FLAGS = args.self_diff
+    if args.self_diff is not None and (args.cflags or not args.self_diff.strip()):
+        ap.error("--self-diff requires flags and excludes --cflags")
 
     files = sorted(TESTS.rglob("*.c"))
     if not files:
@@ -394,7 +410,7 @@ def main() -> int:
     def is_tbd(rel: Path) -> bool:
         return bool(rel.parts) and rel.parts[0] == "tbd"
 
-    passed, failed = 0, 0
+    passed, failed, skipped = 0, 0, 0
     expected_failures = 0
     unexpected_passes: list[Path] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
@@ -404,6 +420,9 @@ def main() -> int:
         # parallel invocations share no fixed filenames (see run.py).
         for fut in [pool.submit(run_one, f) for f in files]:
             rel, code = fut.result()
+            if args.self_diff is not None and code == 9:
+                skipped += 1
+                continue
             if code == 0:
                 passed += 1
                 if is_tbd(rel):
@@ -419,9 +438,17 @@ def main() -> int:
                 if is_tbd(rel):
                     expected_failures += 1
                 reason = REASONS.get(code, f"run.py exit {code}")
+                if args.self_diff is not None and code in (3, 5):
+                    reason = {3: "plain or flagged build failed", 5: "plain and flagged builds differ"}[code]
                 print(f"{RED}FAIL{OFF} {rel}  {DIM}{reason}{OFF}")
 
     print()
+    if args.self_diff is not None:
+        print(f"self-diff: {passed} passed, {failed} failed, {skipped} diagnostic files skipped")
+        if failed:
+            command = shlex.join(["./run.py", *runner_args(), "<file>"])
+            print(f"{DIM}(run {command} for the full diff of a failure){OFF}")
+        return int(failed != 0 or bool(unexpected_passes))
     if failed:
         print(f"{passed} passed, {RED}{failed} failed{OFF} of {len(files)}")
     else:

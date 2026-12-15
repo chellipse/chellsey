@@ -32,6 +32,10 @@ gcc, clang (REFCLANG / REFCLANG_FLAGS, set up like gcc) and our compiler —
 see `matrix()` — and passes judgement on none of them; it exits 0 unless
 misused.
 
+`run.py --self-diff=<flags> <file.c>` compares a plain build and a build
+with the supplied flags, skipping diagnostic files. Only chellsey compiles
+the source, and both binaries use the ordinary run timeout.
+
 Exit codes are distinct per failure stage so callers can tell what broke:
   0  OK (match)
   1  usage error
@@ -44,6 +48,7 @@ Exit codes are distinct per failure stage so callers can tell what broke:
      reference (built at -O2 with them, run with only our sanitizer options)
   8  the -O0 and the -O2 sanitized references behave differently without a
      sanitizer report — undefined or unstable behavior, not a usable reference
+  9  diagnostic file skipped by --self-diff
 """
 
 import difflib
@@ -126,12 +131,15 @@ def stage(fail_code: int, desc: str, cmd: list[str]):
     ok(desc)
 
 
-def execute(path: Path, env=None):
+def execute(path: Path, env=None, *, limit_memory=False):
     """Run a compiled binary silently; return (status, stdout, stderr).
     `status` is an exit code, or a descriptive string for signals/timeouts."""
+    cmd = [str(path)]
+    if limit_memory:
+        cmd = ["sh", "-c", 'ulimit -v 4194304 && exec "$1"', "run-binary", str(path)]
     try:
         p = subprocess.run(
-            [str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TIMEOUT, env=env
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TIMEOUT, env=env
         )
         st = p.returncode if p.returncode >= 0 else f"signal {-p.returncode}"
         return st, p.stdout, p.stderr
@@ -139,9 +147,9 @@ def execute(path: Path, env=None):
         return f"timeout after {TIMEOUT}s", e.stdout or b"", e.stderr or b""
 
 
-def run_binary(name: str, path: Path, env=None):
+def run_binary(name: str, path: Path, env=None, *, limit_memory=False):
     """Run a compiled binary; report and return (status, stdout, stderr)."""
-    st, out, err = execute(path, env)
+    st, out, err = execute(path, env, limit_memory=limit_memory)
     print(f"  {name}: exit={st}")
     if out:
         print(f"  {name} stdout:")
@@ -152,17 +160,47 @@ def run_binary(name: str, path: Path, env=None):
     return st, out, err
 
 
-def show_diff(label: str, ref: bytes, ours: bytes):
+def show_diff(label: str, ref: bytes, ours: bytes, ref_name: str, our_name: str):
     bad(f"{label} differs:")
     lines = difflib.unified_diff(
         ref.decode(errors="replace").splitlines(),
         ours.decode(errors="replace").splitlines(),
-        fromfile=f"ref {label}",
-        tofile=f"{CRATE_NAME} {label}",
+        fromfile=f"{ref_name} {label}",
+        tofile=f"{our_name} {label}",
         lineterm="",
     )
     for line in lines:
         print("  " + line)
+
+
+def compare_runs(ref, ours, ref_name="ref", our_name=CRATE_NAME) -> int:
+    hdr("compare behaviour")
+    match = True
+    if ref[0] != ours[0]:
+        bad(f"exit status: {ref_name}={ref[0]} {our_name}={ours[0]}")
+        match = False
+    for label, left, right in zip(("stdout", "stderr"), ref[1:], ours[1:]):
+        if left != right:
+            show_diff(label, left, right, ref_name, our_name)
+            match = False
+    if not match:
+        return 5
+    ok("behaviour matches (exit status, stdout, stderr)")
+    return 0
+
+
+def self_diff(src: Path, std: list[str], compiler: list[str], flags: list[str]) -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        plain, flagged = Path(tmp) / "plain", Path(tmp) / "flagged"
+        for name, extra, binary in (("plain", [], plain), ("flagged", flags, flagged)):
+            stage(3, f"{name} build", [*compiler, *extra, *std, str(src), "-o", str(binary)])
+            if not binary.is_file():
+                bad(f"{name} build succeeded but produced no executable")
+                return 3
+        hdr("run both binaries")
+        baseline = run_binary("plain", plain, limit_memory=True)
+        result = run_binary("flagged", flagged, limit_memory=True)
+    return compare_runs(baseline, result, "plain", "flagged")
 
 
 def screen_env() -> dict[str, str]:
@@ -482,6 +520,7 @@ def main() -> int:
     # `--cflags=<flags>` (or `--cflags <flags>`): extra flags for our
     # compiler only, applied in single, diagnostic and matrix modes alike.
     cflags = ""
+    self_flags = None
     rest = []
     i = 0
     while i < len(args):
@@ -490,12 +529,21 @@ def main() -> int:
         elif args[i] == "--cflags" and i + 1 < len(args):
             i += 1
             cflags = args[i]
+        elif args[i].startswith("--self-diff="):
+            self_flags = args[i][len("--self-diff="):]
+        elif args[i] == "--self-diff" and i + 1 < len(args):
+            i += 1
+            self_flags = args[i]
         else:
             rest.append(args[i])
         i += 1
     args = rest
     if len(args) != 1:
-        print(f"usage: {sys.argv[0]} [--matrix] [--cflags=<flags>] <file.c>", file=sys.stderr)
+        print(f"usage: {sys.argv[0]} [--matrix] [--cflags=<flags> | --self-diff=<flags>] <file.c>",
+              file=sys.stderr)
+        return 1
+    if self_flags is not None and (as_matrix or cflags or not self_flags.strip()):
+        print("--self-diff requires flags and excludes --matrix and --cflags", file=sys.stderr)
         return 1
     if as_matrix and "REFCLANG" not in os.environ:
         print("--matrix needs REFCLANG/REFCLANG_FLAGS: re-enter `nix develop`", file=sys.stderr)
@@ -505,8 +553,6 @@ def main() -> int:
         print(f"no such file: {src}", file=sys.stderr)
         return 1
 
-    refcc = os.environ["REFCC"]
-    refcc_flags = shlex.split(os.environ["REFCC_FLAGS"])
     # The suite hands workers a prebuilt binary via CC_BIN so parallel runs don't
     # each race `cargo run` on the shared build lock; standalone use falls back to
     # building on demand with cargo.
@@ -518,7 +564,20 @@ def main() -> int:
     except ValueError as e:
         print(f"{src}: {e}", file=sys.stderr)
         return 1
-    our_prefix = ([cc] if cc else ["cargo", "run", "--quiet", "--"]) + shlex.split(cflags)
+    compiler = [cc] if cc else ["cargo", "run", "--quiet", "--"]
+    if self_flags is not None:
+        try:
+            flags = shlex.split(self_flags)
+        except ValueError as e:
+            print(f"--self-diff: {e}", file=sys.stderr)
+            return 1
+        if cases is not None:
+            return 9
+        return self_diff(src, std_flags(text), compiler, flags)
+
+    refcc = os.environ["REFCC"]
+    refcc_flags = shlex.split(os.environ["REFCC_FLAGS"])
+    our_prefix = compiler + shlex.split(cflags)
     our_cmd = our_prefix
     if as_matrix:
         json.dump(matrix(src, cases, our_cmd), sys.stdout)
@@ -578,22 +637,7 @@ def main() -> int:
         return 8
     ok("no sanitizer findings; -O0 and -O2 references agree")
 
-    hdr("compare behaviour")
-    match = True
-    if ref_st != our_st:
-        bad(f"exit status: ref={ref_st} {CRATE_NAME}={our_st}")
-        match = False
-    if ref_out != our_out:
-        show_diff("stdout", ref_out, our_out)
-        match = False
-    if ref_err != our_err:
-        show_diff("stderr", ref_err, our_err)
-        match = False
-
-    if not match:
-        return 5
-    ok("behaviour matches (exit status, stdout, stderr)")
-    return 0
+    return compare_runs((ref_st, ref_out, ref_err), (our_st, our_out, our_err))
 
 
 if __name__ == "__main__":
