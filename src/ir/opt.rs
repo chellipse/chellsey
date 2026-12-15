@@ -9,7 +9,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use super::analysis::{
-    At, Cfg, DefUse, Dominators, Subst, compact_slots, iterated_frontier, reg_bound,
+    At, Cfg, DefUse, Dominators, Site, Subst, compact_slots, iterated_frontier, reg_bound,
     remove_unreachable,
 };
 use super::types::*;
@@ -21,12 +21,14 @@ pub enum Pass {
     Mem2Reg,
     Sccp,
     Simplify,
+    Dce,
 }
 
-const PASSES: [(Pass, &str); 3] = [
+const PASSES: [(Pass, &str); 4] = [
     (Pass::Mem2Reg, "mem2reg"),
     (Pass::Sccp, "sccp"),
     (Pass::Simplify, "simplify"),
+    (Pass::Dce, "dce"),
 ];
 
 impl FromStr for Pass {
@@ -70,6 +72,7 @@ pub fn optimize(prog: &mut Program, passes: &[Pass]) -> Result<(), String> {
                 Pass::Mem2Reg => mem2reg(func, decls[func.id].sig.params.len()),
                 Pass::Sccp => sccp(func),
                 Pass::Simplify => simplify(func),
+                Pass::Dce => dce(func),
             }
         }
         if cfg!(debug_assertions) {
@@ -942,6 +945,107 @@ fn simplify_round(func: &mut Function) -> bool {
     changed
 }
 
+// ----- dce ------------------------------------------------------------------
+
+// Whether an unused instruction may go: anything pure, a division whose
+// constant divisor cannot trap, and a read of a non-volatile slot. Pointer
+// loads stay (per-access volatile is not carried yet, contract C5), as do
+// every write, call and trap.
+fn removable(kind: &InstKind, slots: &[Slot]) -> bool {
+    match kind.effect() {
+        Effect::Pure => true,
+        Effect::MayTrap => match kind {
+            InstKind::IBin { op, rhs: Value::Const(c), .. } => {
+                *c != 0 && !(matches!(op, IBinOp::SDiv | IBinOp::SRem) && *c == -1)
+            }
+            _ => false,
+        },
+        Effect::Read => {
+            matches!(kind, InstKind::Load { slot, .. } if !slots[slot.0 as usize].volatile)
+        }
+        Effect::Write | Effect::Opaque => false,
+    }
+}
+
+/// Dead-code elimination by marking: what is live is what an effect, a
+/// terminator's own operand (a returned value, a condition, a
+/// discriminant) or a live value needs, a live parameter needing the
+/// matching argument of each incoming edge. Unmarked removable
+/// instructions go, and so do dead parameters with their arguments.
+fn dce(func: &mut Function) {
+    let du = DefUse::new(func);
+    let mut live = vec![false; reg_bound(func) as usize];
+    let mut work: Vec<RegId> = Vec::new();
+    let mark = |v: &Value, live: &mut Vec<bool>, work: &mut Vec<RegId>| {
+        if let Value::Reg(r) = v
+            && !std::mem::replace(&mut live[r.0 as usize], true)
+        {
+            work.push(*r);
+        }
+    };
+    let mut incoming: Vec<Vec<(usize, usize)>> = vec![Vec::new(); func.blocks.len()];
+    for (b, block) in func.blocks.iter().enumerate() {
+        for (e, edge) in block.term.edges().enumerate() {
+            incoming[edge.block.0 as usize].push((b, e));
+        }
+        for inst in &block.insts {
+            if !removable(&inst.kind, &func.slots) {
+                inst.kind.uses().for_each(|v| mark(v, &mut live, &mut work));
+            }
+        }
+        let own = match &block.term {
+            Terminator::Ret(v) => v.as_ref(),
+            Terminator::Br(_) => None,
+            Terminator::CondBr { cond, .. } => Some(cond),
+            Terminator::Switch { scrut, .. } => Some(scrut),
+        };
+        own.into_iter().for_each(|v| mark(v, &mut live, &mut work));
+    }
+    while let Some(r) = work.pop() {
+        match du.def(r) {
+            Some(Site { block, at: At::Inst(i) }) => {
+                let inst = &func.blocks[block].insts[i];
+                inst.kind.uses().for_each(|v| mark(v, &mut live, &mut work));
+            }
+            Some(Site { block, at: At::Param(k) }) => {
+                for &(src, e) in &incoming[block] {
+                    let edge = func.blocks[src].term.edges().nth(e).expect("incoming edge");
+                    mark(&edge.args[k], &mut live, &mut work);
+                }
+            }
+            _ => {}
+        }
+    }
+    let is_live = |r: RegId| live[r.0 as usize];
+    let slots = func.slots.clone();
+    for block in &mut func.blocks {
+        block
+            .insts
+            .retain(|inst| !removable(&inst.kind, &slots) || inst.dst().is_some_and(is_live));
+    }
+    let dead: Vec<Vec<usize>> = func
+        .blocks
+        .iter()
+        .map(|b| {
+            (0..b.params.len())
+                .filter(|&k| !is_live(b.params[k].reg))
+                .collect()
+        })
+        .collect();
+    for block in &mut func.blocks {
+        for edge in block.term.edges_mut() {
+            for &k in dead[edge.block.0 as usize].iter().rev() {
+                edge.args.remove(k);
+            }
+        }
+    }
+    for (block, dead) in func.blocks.iter_mut().zip(&dead) {
+        for &k in dead.iter().rev() {
+            block.params.remove(k);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1314,6 +1418,50 @@ mod tests {
             "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    br bb1(1)\n\
              bb1(%2: i64):\n    %3 = add i64 %2, 1\n    condbr %3, bb1(%3), bb2\n\
              bb2:\n    ret %0\n}\n"
+        );
+    }
+
+    // Unused pure values, divisions that cannot trap, slot reads and a dead
+    // loop-carried parameter go; every effect stays: the call, the store,
+    // the volatile and pointer loads, and the divisions that may trap.
+    #[test]
+    fn dead_code_goes_and_effects_stay() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let (x, v) = (f.slot(Type::I64), f.slot(Type::I64));
+        let (head, exit) = (f.block(), f.block());
+        f.load(0, SlotId(0)).load(1, x).load(2, v);
+        f.inst(InstKind::LoadPtr { dst: RegId(3), addr: r(0), ty: Type::I64, signed: true });
+        f.inst(ibin(IBinOp::Add, 4, r(0), Value::Const(9)));
+        f.inst(ibin(IBinOp::SDiv, 5, r(0), Value::Const(3)));
+        f.inst(ibin(IBinOp::SDiv, 6, r(0), Value::Const(-1)));
+        f.inst(ibin(IBinOp::UDiv, 7, r(0), r(0)));
+        f.store(x, r(0));
+        let sig = Signature { params: vec![], ret: Some(AbiParam::i64()), variadic: false };
+        f.inst(InstKind::Call {
+            dst: Some(RegId(8)),
+            callee: Callee::Indirect { ptr: r(0), sig },
+            args: vec![],
+            varargs: vec![],
+        });
+        f.jump(head, vec![Value::Const(0)]);
+        f.at(head)
+            .param(9, Type::I64)
+            .inst(ibin(IBinOp::Add, 10, r(9), Value::Const(1)));
+        f.term(Terminator::CondBr {
+            cond: r(0),
+            then_bb: BlockCall { block: head, args: vec![r(10)] },
+            else_bb: BlockCall::new(exit),
+        });
+        f.at(exit).ret(Some(Value::Const(0)));
+        let mut prog = f.finish();
+        prog.funcs[0].slots[v.0 as usize].volatile = true;
+        assert_eq!(
+            passes_text(prog, &[Pass::Dce]),
+            "fn @f(i64) -> i64 {\n    $0: i64\n    $1: i64\n    $2: volatile i64\nbb0:\n    \
+             %0 = load i64 $0\n    %2 = load i64 $2\n    %3 = load i64 [%0]\n    \
+             %6 = sdiv i64 %0, -1\n    %7 = udiv i64 %0, %0\n    store i64 %0, $1\n    \
+             %8 = call i64 [%0]()\n    br bb1\nbb1:\n    condbr %0, bb1, bb2\nbb2:\n    \
+             ret 0\n}\n"
         );
     }
 }
