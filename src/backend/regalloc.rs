@@ -208,24 +208,6 @@ impl VOperand {
     }
 }
 
-impl From<&Value> for VOperand {
-    // Only integer operands reach the virtual slice; float constants have
-    // no virtual form and selection rejects the function before this.
-    fn from(value: &Value) -> Self {
-        match *value {
-            Value::Const(c) => Self::Const(c),
-            Value::Reg(reg) => Self::Reg(VReg::from(reg)),
-            Value::FConst(_) | Value::F80Const(_) => Self::Const(0),
-        }
-    }
-}
-
-impl From<Value> for VOperand {
-    fn from(value: Value) -> Self {
-        Self::from(&value)
-    }
-}
-
 // One virtual machine instruction. Variants mirror the integer slice of
 // the block IR; anything outside the slice keeps the legacy selector.
 #[derive(Debug)]
