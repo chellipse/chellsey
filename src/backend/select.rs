@@ -2098,14 +2098,9 @@ fn vcfg_supported_inst(kind: &InstKind) -> bool {
         | InstKind::GlobalAddr { .. }
         | InstKind::Copy { .. }
         | InstKind::Trap => true,
-        InstKind::Call { callee, varargs, .. } => {
-            let sig = match callee {
-                Callee::Direct(_, sig) | Callee::Indirect { sig, .. } => sig.at_call(varargs),
-            };
-            !sig.variadic
-                && sig.params.iter().all(|param| vcfg_scalar_ty(param.ty()))
-                && sig.ret.is_none_or(|param| vcfg_scalar_ty(param.ty()))
-        }
+        // Scalar and aggregate callees alike: marshalling goes through the
+        // same TransportPlan (stage/outgoing) whatever the argument kinds.
+        InstKind::Call { .. } => true,
         InstKind::VaStart { .. } | InstKind::VaArg { .. } => false,
     }
 }
@@ -2358,12 +2353,21 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
             }
         }
     }
+    let mut agg_calls: Vec<(RegId, usize)> = Vec::new();
+    for inst in vfunc.blocks.iter().flat_map(|b| &b.insts) {
+        if let VInstKind::Call { dst: Some(dst), callee, .. } = &inst.kind
+            && let Some(ret) = callee.sig(decls).and_then(|sig| sig.ret)
+            && ret.ty().is_agg()
+        {
+            agg_calls.push((RegId::from(*dst), ret.ty().size()));
+        }
+    }
     let frame = FrameLayout::compute(
         func,
         decls,
         &plan,
         call_plans.values(),
-        &[],
+        &agg_calls,
         spills,
         RegSet::EMPTY,
     )?;
@@ -3010,6 +3014,28 @@ impl VFuncSel<'_> {
                         "internal: call argument count does not match ABI plan",
                     ));
                 }
+                // Aggregates first (legacy order): stack ones copied whole
+                // into the outgoing area, register ones into the stage.
+                let mut staged = 0;
+                let mut stage_at = Vec::new();
+                for (i, loc) in call_plan.args().iter().enumerate() {
+                    let (dst, size) = match *loc {
+                        ArgLoc::AggStack { offset, size } => {
+                            (Mem::Outgoing(OutgoingOffset::new(offset as i32)), size)
+                        }
+                        ArgLoc::AggReg { hi, size, .. } => {
+                            stage_at.push((i, staged));
+                            let dst = Mem::Frame(self.frame.stage(staged));
+                            staged += 1 + usize::from(hi.is_some());
+                            (dst, size)
+                        }
+                        _ => continue,
+                    };
+                    self.load_operand(&args[i], Reg::Rsi, code)?;
+                    code.push(MInst::Lea { dst: Reg::Rdi, addr: dst });
+                    code.push(MInst::MovImm { dst: Reg::Rcx, imm: size as i64 });
+                    code.push(MInst::RepMovsb);
+                }
                 let params = &sig.params;
                 for (i, offset) in call_plan.x87_args() {
                     self.fld_operand(&args[i], Type::F80, code)?;
@@ -3032,13 +3058,35 @@ impl VFuncSel<'_> {
                     self.load_operand(&args[i], reg, code)?;
                     emit_pass_norm(reg, pass, code);
                 }
+                for (i, k) in stage_at {
+                    let ArgLoc::AggReg { lo, hi, .. } = call_plan.args()[i] else {
+                        unreachable!("staged only register aggregates");
+                    };
+                    for (j, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
+                        load_eightbyte(part, Mem::Frame(self.frame.stage(k + j)), code);
+                    }
+                }
+                let ret_buf = dst.and_then(|d| {
+                    let reg = RegId::from(d);
+                    self.frame.ret_bufs.get(&reg).copied()
+                });
+                if let (RetLoc::AggMemory { ptr, .. }, Some(buf)) = (call_plan.ret(), ret_buf) {
+                    code.push(MInst::LeaFrame { dst: ptr, offset: buf });
+                }
+                // psABI: a variadic callee gets the vector-register count in
+                // %al, loaded last (the indirect target then goes to r11).
+                if sig.variadic {
+                    let used = call_plan.regs_used().1 as i64;
+                    code.push(MInst::MovImm { dst: Reg::Rax, imm: used });
+                }
                 match callee {
                     VCalflee::Direct(id, _) => {
                         code.push(MInst::Call { callee: self.decls[*id].name.clone() });
                     }
                     VCalflee::Indirect { ptr, .. } => {
-                        self.load_operand(ptr, Reg::Rax, code)?;
-                        code.push(MInst::CallIndirect { target: Reg::Rax });
+                        let target = if sig.variadic { Reg::R11 } else { Reg::Rax };
+                        self.load_operand(ptr, target, code)?;
+                        code.push(MInst::CallIndirect { target });
                     }
                 }
                 match (*dst, call_plan.ret()) {
@@ -3050,6 +3098,25 @@ impl VFuncSel<'_> {
                         self.store_xmm_result(dst, width, reg, code)
                     }
                     (Some(dst), RetLoc::X87) => self.fstp_result(dst, code),
+                    (Some(dst), RetLoc::AggReg { lo, hi, .. }) if ret_buf.is_some() => {
+                        let buf = ret_buf.unwrap();
+                        for (j, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
+                            let addr = Mem::Frame(FrameOffset::new(buf.disp() + 8 * j as i32));
+                            store_eightbyte(part, addr, code);
+                        }
+                        code.push(MInst::LeaFrame { dst: Reg::Rax, offset: buf });
+                        self.store_result(dst, Reg::Rax, code)
+                    }
+                    (Some(dst), RetLoc::AggMemory { .. }) if ret_buf.is_some() => {
+                        code.push(MInst::LeaFrame { dst: Reg::Rax, offset: ret_buf.unwrap() });
+                        self.store_result(dst, Reg::Rax, code)
+                    }
+                    (Some(dst), RetLoc::AggX87 { .. }) if ret_buf.is_some() => {
+                        let buf = ret_buf.unwrap();
+                        code.push(MInst::Fstp { addr: Mem::Frame(buf), fmt: X87Mem::F80 });
+                        code.push(MInst::LeaFrame { dst: Reg::Rax, offset: buf });
+                        self.store_result(dst, Reg::Rax, code)
+                    }
                     (None, RetLoc::Void) => Ok(()),
                     _ => Err(diag(
                         span,
@@ -3440,7 +3507,7 @@ mod tests {
             vfunc.blocks[0].insts[1].dst().map(|d| d.class),
             Some(VClass::X87)
         );
-        // a scalar direct call is in the slice; a variadic callee is not (yet)
+        // a scalar direct call is in the slice, variadic callee included
         let mut blocks = int_blocks();
         blocks[0].insts[1] = vinst(InstKind::Call {
             dst: None,
@@ -3465,8 +3532,8 @@ mod tests {
             varargs: vec![],
         });
         let (func, decl) = vcfg_test_func(int_sig(), blocks);
-        assert!(!vcfg_eligible(&func, &decl));
-        assert!(select_vcfg(&func).is_none());
+        assert!(vcfg_eligible(&func, &decl));
+        assert!(select_vcfg(&func).is_some());
         // a switch terminator stays abstract in the virtual CFG (R3c)
         let mut blocks = int_blocks();
         blocks[0].term = Terminator::Switch {
