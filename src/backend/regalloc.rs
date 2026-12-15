@@ -7,6 +7,7 @@ use std::fmt;
 
 use super::machine::{Reg, RegSet};
 use crate::diagnostic::Span;
+use crate::ir::analysis::Cfg;
 use crate::ir::{
     BlockId, CastKind, FuncId, Function, GlobalId, IBinOp, IPred, RegId, Slot, SlotId, Type,
     UbFlags, Value,
@@ -17,31 +18,6 @@ pub struct LiveInterval {
     pub reg: RegId,
     pub first: usize,
     pub last: usize,
-}
-
-/// Visit the entry's reachable subgraph in reverse postorder. An explicit
-/// DFS stack avoids recursion on long switch chains.
-pub fn reverse_postorder(successors: &[Vec<usize>]) -> Vec<usize> {
-    if successors.is_empty() {
-        return Vec::new();
-    }
-    let mut postorder = Vec::new();
-    let mut seen = vec![false; successors.len()];
-    let mut stack = vec![(0, successors[0].iter())];
-    seen[0] = true;
-    while let Some((block, edges)) = stack.last_mut() {
-        if let Some(&next) = edges.next() {
-            if !seen[next] {
-                seen[next] = true;
-                stack.push((next, successors[next].iter()));
-            }
-        } else {
-            postorder.push(*block);
-            stack.pop();
-        }
-    }
-    postorder.reverse();
-    postorder
 }
 
 #[derive(Default)]
@@ -65,23 +41,12 @@ fn registers<'a>(values: impl Iterator<Item = &'a Value>) -> impl Iterator<Item 
 /// emitted code can retain distinct homes without affecting reachable
 /// dataflow.
 pub fn live_intervals(func: &Function) -> Vec<LiveInterval> {
-    let successors: Vec<Vec<_>> = func
-        .blocks
-        .iter()
-        .map(|block| {
-            block
-                .term
-                .edges()
-                .map(|edge| edge.block.0 as usize)
-                .collect()
-        })
-        .collect();
-    let order = reverse_postorder(&successors);
+    let cfg = Cfg::new(func);
+    let (successors, order) = (&cfg.succs, &cfg.rpo);
     let n = func.blocks.len();
-    let mut preds = vec![Vec::new(); n];
     let mut states: Vec<BlockLiveness> = (0..n).map(|_| BlockLiveness::default()).collect();
     let mut queued = vec![false; n];
-    for &b in &order {
+    for &b in order {
         let block = &func.blocks[b];
         let state = &mut states[b];
         for inst in &block.insts {
@@ -93,9 +58,6 @@ pub fn live_intervals(func: &Function) -> Vec<LiveInterval> {
         state
             .live_in
             .extend(registers(block.term.uses()).filter(|reg| !state.defs.contains(reg)));
-        for &succ in &successors[b] {
-            preds[succ].push(b);
-        }
         queued[b] = true;
     }
 
@@ -113,7 +75,8 @@ pub fn live_intervals(func: &Function) -> Vec<LiveInterval> {
         state.live_in.extend(out.difference(&state.defs).copied());
         state.live_out = out;
         if state.live_in.len() != old_len {
-            for &pred in &preds[b] {
+            // only reachable predecessors take part in the dataflow
+            for &pred in cfg.preds[b].iter().filter(|&&p| cfg.reachable(p)) {
                 if !queued[pred] {
                     worklist.push_back(pred);
                     queued[pred] = true;
@@ -130,10 +93,8 @@ pub fn live_intervals(func: &Function) -> Vec<LiveInterval> {
         range.first = range.first.min(point);
         range.last = range.last.max(point);
     };
-    let mut reachable = vec![false; n];
     let mut point = 0;
-    for b in order {
-        reachable[b] = true;
+    for &b in order {
         let block = &func.blocks[b];
         for &reg in &states[b].live_in {
             touch(reg, point);
@@ -151,7 +112,7 @@ pub fn live_intervals(func: &Function) -> Vec<LiveInterval> {
         point += 1;
     }
     for (b, block) in func.blocks.iter().enumerate() {
-        if !reachable[b] {
+        if !cfg.reachable(b) {
             for reg in block.insts.iter().filter_map(|inst| inst.dst()) {
                 touch(reg, 0);
                 touch(reg, usize::MAX);
