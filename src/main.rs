@@ -57,21 +57,25 @@ struct Cli {
     dump: Vec<DumpStage>,
     #[arg(long, hide = true)]
     no_share_spill_slots: bool,
-    // Route integer-slice functions through the virtual-register CFG
-    // (stack-only assignment); off by default, objects unchanged.
+    // Stack-only virtual-CFG codegen (bisect mode; the default is the
+    // allocator via --regalloc).
     #[arg(long = "virtual-cfg", hide = true)]
     virtual_cfg: bool,
-    // Linear-scan register allocation over the virtual CFG (implies
-    // --virtual-cfg); off by default, objects unchanged.
+    // Linear-scan register allocation over the virtual CFG; this is the
+    // default codegen, the flag is kept for symmetry with the bisect modes.
     #[arg(long = "regalloc", hide = true)]
     regalloc: bool,
+    // The legacy selector (pre-virtual-CFG codegen); kept as a bisect
+    // mode until the legacy selector is deleted.
+    #[arg(long = "legacy-codegen", hide = true)]
+    legacy_codegen: bool,
     // Register-allocation stress mode (implies --regalloc): `restricted`
     // (2 GPRs, 1 XMM), `restricted3` (3 GPRs, 2 XMMs), `spill-all`, or
     // `shuffle:<seed>` for a permuted allocation order.
     #[arg(long = "regalloc-stress", hide = true)]
     regalloc_stress: Option<String>,
-    // Fail compilation if any function falls back to the legacy selector
-    // (implies --virtual-cfg); proves the virtual path covers everything.
+    // Fail compilation if any function falls back to the legacy selector;
+    // proves the virtual path covers everything.
     #[arg(long = "require-virtual-cfg", hide = true)]
     require_virtual_cfg: bool,
     // Comma-separated IR optimization passes, run in order (none by
@@ -626,6 +630,7 @@ fn run() {
                 &options,
                 &cli.dump,
                 !cli.no_share_spill_slots,
+                cli.legacy_codegen,
                 cli.virtual_cfg,
                 cli.regalloc,
                 cli.regalloc_stress.as_deref(),
@@ -768,6 +773,7 @@ fn compile(
     options: &PPOptions,
     dumps: &[DumpStage],
     share_spills: bool,
+    legacy_codegen: bool,
     virtual_cfg: bool,
     regalloc: bool,
     regalloc_stress: Option<&str>,
@@ -840,12 +846,18 @@ fn compile(
             return Err(anyhow::anyhow!("unknown regalloc stress mode `{other}`"));
         }
     };
-    let mode = if regalloc || regalloc_stress.is_some() {
+    // Default codegen is the allocator (the approved -O0 meaning:
+    // allocator on, passes off, source locals still in memory).
+    // --virtual-cfg keeps the stack-only virtual path as a bisect mode;
+    // --legacy-codegen selects the old selector until it is deleted.
+    let mode = if legacy_codegen {
+        backend::select::CodegenMode::Legacy
+    } else if regalloc || regalloc_stress.is_some() {
         backend::select::CodegenMode::Regalloc(scan_opts)
     } else if virtual_cfg || require_virtual_cfg {
         backend::select::CodegenMode::VirtualCfg
     } else {
-        backend::select::CodegenMode::Legacy
+        backend::select::CodegenMode::Regalloc(scan_opts)
     };
     let machine = backend::select::select_program_cfg(
         &ir,
