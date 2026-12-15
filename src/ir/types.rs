@@ -492,6 +492,20 @@ impl Terminator {
         }
     }
 
+    /// The edge (in `edges` order) a switch takes for a discriminant
+    /// value: the case whose range holds it under the switch's signed or
+    /// unsigned order, else the default. `None` for other terminators.
+    pub fn switch_edge(&self, value: i64) -> Option<usize> {
+        let Terminator::Switch { signed, cases, .. } = self else {
+            return None;
+        };
+        let key = |v: i64| if *signed { v as i128 } else { v as u64 as i128 };
+        let hit = cases
+            .iter()
+            .position(|&(lo, hi, _)| key(lo) <= key(value) && key(value) <= key(hi));
+        Some(hit.unwrap_or(cases.len()))
+    }
+
     // The edges leaving the block, in successor order (a switch's cases in
     // order, then its default): the one enumeration of a block's successors.
     pub fn edges(&self) -> impl Iterator<Item = &BlockCall> {

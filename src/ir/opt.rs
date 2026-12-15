@@ -9,14 +9,17 @@ use std::fmt;
 use std::str::FromStr;
 
 use super::analysis::{
-    Cfg, Dominators, Subst, compact_slots, iterated_frontier, reg_bound, remove_unreachable,
+    At, Cfg, DefUse, Dominators, Subst, compact_slots, iterated_frontier, reg_bound,
+    remove_unreachable,
 };
 use super::types::*;
+use crate::types::{Scalar, eval_fneg};
 
 /// One optimization pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pass {
     Mem2Reg,
+    Sccp,
 }
 
 impl FromStr for Pass {
@@ -25,7 +28,8 @@ impl FromStr for Pass {
     fn from_str(s: &str) -> Result<Self, String> {
         match s {
             "mem2reg" => Ok(Pass::Mem2Reg),
-            _ => Err(format!("unknown pass `{s}` (expected mem2reg)")),
+            "sccp" => Ok(Pass::Sccp),
+            _ => Err(format!("unknown pass `{s}` (expected mem2reg or sccp)")),
         }
     }
 }
@@ -34,6 +38,7 @@ impl fmt::Display for Pass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Pass::Mem2Reg => "mem2reg",
+            Pass::Sccp => "sccp",
         })
     }
 }
@@ -49,6 +54,7 @@ pub fn optimize(prog: &mut Program, passes: &[Pass]) -> Result<(), String> {
             }
             match pass {
                 Pass::Mem2Reg => mem2reg(func, decls[func.id].sig.params.len()),
+                Pass::Sccp => sccp(func),
             }
         }
         if cfg!(debug_assertions) {
@@ -401,6 +407,263 @@ fn mem2reg(func: &mut Function, params: usize) {
     compact_slots(func, params);
 }
 
+// ----- sccp -----------------------------------------------------------------
+
+// What sparse conditional constant propagation knows of a register: not
+// yet reached (`Top`), one constant, or not a constant (`Bottom`).
+#[derive(Clone, Copy)]
+enum Lat {
+    Top,
+    Const(Scalar),
+    Bottom,
+}
+
+// The same constant: floats by their bits (so -0.0 is not 0.0)
+fn same(a: Scalar, b: Scalar) -> bool {
+    match (a, b) {
+        (Scalar::Int(a), Scalar::Int(b)) => a == b,
+        (Scalar::Float(a), Scalar::Float(b)) => a.to_bits() == b.to_bits(),
+        _ => false,
+    }
+}
+
+fn meet(a: Lat, b: Lat) -> Lat {
+    match (a, b) {
+        (Lat::Top, x) | (x, Lat::Top) => x,
+        (Lat::Const(x), Lat::Const(y)) if same(x, y) => a,
+        _ => Lat::Bottom,
+    }
+}
+
+fn lat_of(v: &Value, lat: &[Lat]) -> Lat {
+    match *v {
+        Value::Const(c) => Lat::Const(Scalar::Int(c)),
+        Value::FConst(x) => Lat::Const(Scalar::Float(x)),
+        Value::F80Const(_) => Lat::Bottom,
+        Value::Reg(r) => lat[r.0 as usize],
+    }
+}
+
+// An operation's result from its operands' lattice values, through the one
+// evaluator (`eval`, src/types.rs): an operation `eval` refuses (a trap, a
+// NaN, f80) is no constant, whatever its operands.
+fn transfer(kind: &InstKind, lat: &[Lat]) -> Lat {
+    let operands: Vec<Lat> = kind.uses().map(|v| lat_of(v, lat)).collect();
+    if operands.iter().any(|l| matches!(l, Lat::Bottom)) {
+        return Lat::Bottom;
+    }
+    if operands.iter().any(|l| matches!(l, Lat::Top)) {
+        return Lat::Top;
+    }
+    let c: Vec<Scalar> = operands
+        .iter()
+        .map(|l| match l {
+            Lat::Const(c) => *c,
+            _ => unreachable!("both other cases returned"),
+        })
+        .collect();
+    let folded = match (kind, c.as_slice()) {
+        (InstKind::IBin { op, .. }, &[Scalar::Int(a), Scalar::Int(b)]) => {
+            op.eval(a, b).map(Scalar::Int)
+        }
+        (InstKind::ICmp { pred, .. }, &[Scalar::Int(a), Scalar::Int(b)]) => {
+            Some(Scalar::Int(i64::from(pred.eval(a, b))))
+        }
+        (InstKind::FBin { op, ty, .. }, &[Scalar::Float(a), Scalar::Float(b)]) => {
+            op.eval(*ty, a, b).map(Scalar::Float)
+        }
+        (InstKind::FCmp { pred, ty, .. }, &[Scalar::Float(a), Scalar::Float(b)])
+            if *ty != Type::F80 =>
+        {
+            Some(Scalar::Int(i64::from(pred.eval(a, b))))
+        }
+        (InstKind::FNeg { ty, .. }, &[Scalar::Float(x)]) if *ty != Type::F80 => {
+            eval_fneg(x).map(Scalar::Float)
+        }
+        (InstKind::Convert { kind, .. }, &[v]) => kind.eval(v),
+        _ => None,
+    };
+    folded.map_or(Lat::Bottom, Lat::Const)
+}
+
+/// Sparse conditional constant propagation (Wegman and Zadeck): registers
+/// and block parameters start unreached and lower to a constant or to
+/// "not constant", following only edges that can execute, so a branch on a
+/// constant leaves its other side unexecuted. Afterwards constant
+/// registers become immediates (their instructions and parameters go),
+/// branches and switches on constants become plain branches, and blocks
+/// that never execute are removed.
+fn sccp(func: &mut Function) {
+    let du = DefUse::new(func);
+    let mut state = Sccp {
+        lat: vec![Lat::Top; reg_bound(func) as usize],
+        executable: vec![false; func.blocks.len()],
+        blocks: Vec::new(),
+        regs: Vec::new(),
+    };
+    state.reach(0);
+    loop {
+        if let Some(b) = state.blocks.pop() {
+            for inst in &func.blocks[b].insts {
+                state.evaluate(inst);
+            }
+            state.branch(func, b);
+        } else if let Some(r) = state.regs.pop() {
+            // a value lowered: look again at its uses in executable blocks
+            for &site in du.uses(r) {
+                if !state.executable[site.block] {
+                    continue;
+                }
+                match site.at {
+                    At::Inst(i) => state.evaluate(&func.blocks[site.block].insts[i]),
+                    _ => state.branch(func, site.block),
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    rewrite_constants(func, &state.lat, &state.executable);
+}
+
+// The propagation state: the lattice per register, which blocks can
+// execute, and the work lists of newly executable blocks and newly
+// lowered registers.
+struct Sccp {
+    lat: Vec<Lat>,
+    executable: Vec<bool>,
+    blocks: Vec<usize>,
+    regs: Vec<RegId>,
+}
+
+impl Sccp {
+    fn reach(&mut self, b: usize) {
+        if !self.executable[b] {
+            self.executable[b] = true;
+            self.blocks.push(b);
+        }
+    }
+
+    // meet `to` into `r`'s value, queueing `r` if that changed it
+    fn lower(&mut self, r: RegId, to: Lat) {
+        let old = self.lat[r.0 as usize];
+        let new = meet(old, to);
+        let unchanged = match (old, new) {
+            (Lat::Top, Lat::Top) | (Lat::Bottom, Lat::Bottom) => true,
+            (Lat::Const(a), Lat::Const(b)) => same(a, b),
+            _ => false,
+        };
+        if !unchanged {
+            self.lat[r.0 as usize] = new;
+            self.regs.push(r);
+        }
+    }
+
+    fn evaluate(&mut self, inst: &Inst) {
+        if let Some(dst) = inst.dst() {
+            let value = transfer(&inst.kind, &self.lat);
+            self.lower(dst, value);
+        }
+    }
+
+    // follow the edges of `b`'s terminator its operand lets execute: each
+    // target can execute and its parameters meet the edge's arguments
+    fn branch(&mut self, func: &Function, b: usize) {
+        let term = &func.blocks[b].term;
+        let edges: Vec<usize> = match term {
+            Terminator::Ret(_) => Vec::new(),
+            Terminator::Br(_) => vec![0],
+            Terminator::CondBr { cond, .. } => match lat_of(cond, &self.lat) {
+                Lat::Top => Vec::new(),
+                Lat::Const(Scalar::Int(c)) => vec![usize::from(c == 0)],
+                _ => vec![0, 1],
+            },
+            Terminator::Switch { scrut, .. } => match lat_of(scrut, &self.lat) {
+                Lat::Top => Vec::new(),
+                Lat::Const(Scalar::Int(v)) => term.switch_edge(v).into_iter().collect(),
+                _ => (0..term.edges().count()).collect(),
+            },
+        };
+        for e in edges {
+            let edge = term.edges().nth(e).expect("an edge of the terminator");
+            let t = edge.block.0 as usize;
+            self.reach(t);
+            for (arg, param) in edge.args.iter().zip(&func.blocks[t].params) {
+                let value = lat_of(arg, &self.lat);
+                self.lower(param.reg, value);
+            }
+        }
+    }
+}
+
+// Replace every constant register by its value, drop the instructions and
+// parameters that defined them, turn branches on constants into plain
+// branches, and remove the blocks that never execute.
+fn rewrite_constants(func: &mut Function, lat: &[Lat], executable: &[bool]) {
+    let constant = |r: RegId| match lat.get(r.0 as usize) {
+        Some(Lat::Const(Scalar::Int(c))) => Some(Value::Const(*c)),
+        Some(Lat::Const(Scalar::Float(x))) => Some(Value::FConst(*x)),
+        _ => None,
+    };
+    let mut subst = Subst::default();
+    for (b, block) in func.blocks.iter_mut().enumerate() {
+        if !executable[b] {
+            continue;
+        }
+        block
+            .insts
+            .retain(|inst| match inst.dst().and_then(constant) {
+                Some(v) => {
+                    subst.replace(inst.dst().expect("checked"), v);
+                    false
+                }
+                None => true,
+            });
+        let fold = match &block.term {
+            Terminator::CondBr { cond, .. } => match lat_of(cond, lat) {
+                Lat::Const(Scalar::Int(c)) => Some(usize::from(c == 0)),
+                _ => None,
+            },
+            Terminator::Switch { scrut, .. } => match lat_of(scrut, lat) {
+                Lat::Const(Scalar::Int(v)) => block.term.switch_edge(v),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(e) = fold {
+            let edge = block.term.edges().nth(e).expect("taken edge").clone();
+            block.term = Terminator::Br(edge);
+        }
+    }
+    // constant parameters: drop each with its argument on every edge in
+    let dropped: Vec<Vec<usize>> = func
+        .blocks
+        .iter()
+        .map(|block| {
+            let consts = block.params.iter().enumerate();
+            consts
+                .filter(|(_, p)| constant(p.reg).is_some())
+                .map(|(k, _)| k)
+                .collect()
+        })
+        .collect();
+    for block in &mut func.blocks {
+        for edge in block.term.edges_mut() {
+            for &k in dropped[edge.block.0 as usize].iter().rev() {
+                edge.args.remove(k);
+            }
+        }
+    }
+    for (block, dropped) in func.blocks.iter_mut().zip(&dropped) {
+        for &k in dropped.iter().rev() {
+            let param = block.params.remove(k);
+            subst.replace(param.reg, constant(param.reg).expect("constant"));
+        }
+    }
+    subst.apply(func);
+    remove_unreachable(func);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,5 +812,134 @@ mod tests {
             }
             assert!(covers(Known::Bool01, have));
         }
+    }
+
+    fn sccp_text(mut prog: Program) -> String {
+        optimize(&mut prog, &[Pass::Sccp]).expect("verifies");
+        prog.to_string()
+    }
+
+    fn ibin(op: IBinOp, dst: u32, lhs: Value, rhs: Value) -> InstKind {
+        let (ty, flags) = (Type::I64, UbFlags::default());
+        InstKind::IBin { dst: RegId(dst), op, lhs, rhs, ty, flags }
+    }
+
+    fn icmp(pred: IPred, dst: u32, lhs: Value, rhs: Value) -> InstKind {
+        InstKind::ICmp { dst: RegId(dst), pred, lhs, rhs, ty: Type::I64 }
+    }
+
+    // 2 + 3 > 4 decides the branch: the other arm never executes, so its
+    // argument 7 never reaches the join, whose parameter is 5 and whose
+    // add folds to 6; the dead arm is removed.
+    #[test]
+    fn constant_branches_fold_and_their_dead_side_goes() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let (yes, no, join) = (f.block(), f.block(), f.block());
+        f.add(0, Value::Const(2), Value::Const(3));
+        f.inst(icmp(IPred::SGt, 1, r(0), Value::Const(4)));
+        f.cond_br(r(1), yes, no);
+        f.at(yes).jump(join, vec![r(0)]);
+        f.at(no).jump(join, vec![Value::Const(7)]);
+        f.at(join)
+            .param(2, Type::I64)
+            .add(3, r(2), Value::Const(1))
+            .ret(Some(r(3)));
+        assert_eq!(
+            sccp_text(f.finish()),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    br bb1\nbb1:\n    br bb2\n\
+             bb2:\n    ret 6\n}\n"
+        );
+    }
+
+    // Around a loop: the step stays 5 on both incoming edges and folds
+    // away; the counter meets 0 and a non-constant and stays.
+    #[test]
+    fn loop_parameters_fold_only_when_every_edge_agrees() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let (head, exit) = (f.block(), f.block());
+        f.load(0, SlotId(0))
+            .jump(head, vec![Value::Const(0), Value::Const(5)]);
+        f.at(head).param(1, Type::I64).param(2, Type::I64);
+        f.inst(ibin(IBinOp::Add, 3, r(1), r(2)));
+        f.inst(icmp(IPred::SLt, 4, r(3), r(0)));
+        f.term(Terminator::CondBr {
+            cond: r(4),
+            then_bb: BlockCall { block: head, args: vec![r(3), r(2)] },
+            else_bb: BlockCall::new(exit),
+        });
+        f.at(exit).ret(Some(r(2)));
+        assert_eq!(
+            sccp_text(f.finish()),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    br bb1(0)\n\
+             bb1(%1: i64):\n    %3 = add i64 %1, 5\n    %4 = icmp slt i64 %3, %0\n    \
+             condbr %4, bb1(%3), bb2\nbb2:\n    ret 5\n}\n"
+        );
+    }
+
+    // Nothing folds whose result `eval` refuses (a trap, a NaN, an
+    // out-of-range conversion), and 0.0 and -0.0 are different constants.
+    #[test]
+    fn traps_nans_and_signed_zeros_stay() {
+        let f64p = AbiParam::wide(Type::F64).unwrap();
+        let mut f = Builder::new(&[AbiParam::i64()], Some(f64p));
+        let join = f.block();
+        let mode = FpMode::Strict;
+        f.load(0, SlotId(0));
+        f.inst(ibin(IBinOp::SDiv, 1, Value::Const(1), Value::Const(0)));
+        f.inst(ibin(
+            IBinOp::SRem,
+            2,
+            Value::Const(i64::MIN),
+            Value::Const(-1),
+        ));
+        let (zero, ty) = (Value::FConst(0.0), Type::F64);
+        f.inst(InstKind::FBin { dst: RegId(3), op: FBinOp::Div, lhs: zero, rhs: zero, ty, mode });
+        let (kind, val) = (CastKind::FToSI(Type::F64), Value::FConst(1e30));
+        f.inst(InstKind::Convert { dst: RegId(4), kind, val });
+        f.term(Terminator::CondBr {
+            cond: r(0),
+            then_bb: BlockCall { block: join, args: vec![Value::FConst(0.0)] },
+            else_bb: BlockCall { block: join, args: vec![Value::FConst(-0.0)] },
+        });
+        f.at(join).param(5, Type::F64).ret(Some(r(5)));
+        let text = sccp_text(f.finish());
+        for kept in [
+            "%1 = sdiv i64 1, 0",
+            "%2 = srem i64 -9223372036854775808, -1",
+            "%3 = fdiv f64 0.0, 0.0",
+            "%4 = fptosi f64 1e30",
+            "condbr %0, bb1(0.0), bb1(-0.0)",
+            "bb1(%5: f64):\n    ret %5",
+        ] {
+            assert!(text.contains(kept), "{kept} in {text}");
+        }
+    }
+
+    // A switch on a constant becomes a branch along the matching case's
+    // edge, its argument with it; the other targets go.
+    #[test]
+    fn constant_switches_fold_to_their_case() {
+        let mut f = Builder::new(&[], Some(AbiParam::i64()));
+        let (one, two) = (f.block(), f.block());
+        f.add(0, Value::Const(3), Value::Const(4));
+        f.term(Terminator::Switch {
+            scrut: r(0),
+            ty: Type::I64,
+            signed: true,
+            cases: vec![
+                (1, 1, BlockCall { block: one, args: vec![Value::Const(10)] }),
+                (5, 9, BlockCall { block: two, args: vec![Value::Const(20)] }),
+            ],
+            default: BlockCall { block: one, args: vec![Value::Const(30)] },
+        });
+        f.at(one).param(1, Type::I64).ret(Some(r(1)));
+        f.at(two)
+            .param(2, Type::I64)
+            .add(3, r(2), r(0))
+            .ret(Some(r(3)));
+        assert_eq!(
+            sccp_text(f.finish()),
+            "fn @f() -> i64 {\nbb0:\n    br bb1\nbb1:\n    ret 27\n}\n"
+        );
     }
 }
