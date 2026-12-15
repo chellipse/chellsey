@@ -2026,7 +2026,7 @@ fn switch_key(value: i64, signed: bool) -> i128 {
 // The block IR's integer slice lowers one-to-one into the virtual CFG:
 // integer arithmetic/compare/convert, slot and pointer loads/stores,
 // address materialization, branches, switches and integer returns.
-// Anything else (calls, floats, x87, copies, varargs) keeps the legacy
+// Anything else (calls, x87, varargs) keeps the legacy
 // selector below, function by function.
 
 fn vcfg_int_ty(ty: Type) -> bool {
@@ -2094,11 +2094,9 @@ fn vcfg_supported_inst(kind: &InstKind) -> bool {
         InstKind::SlotAddr { .. }
         | InstKind::FuncAddr { .. }
         | InstKind::GlobalAddr { .. }
+        | InstKind::Copy { .. }
         | InstKind::Trap => true,
-        InstKind::Copy { .. }
-        | InstKind::Call { .. }
-        | InstKind::VaStart { .. }
-        | InstKind::VaArg { .. } => false,
+        InstKind::Call { .. } | InstKind::VaStart { .. } | InstKind::VaArg { .. } => false,
     }
 }
 
@@ -2223,11 +2221,13 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                     ty: *ty,
                     mode: *mode,
                 },
+                InstKind::Copy { dst, src, size } => {
+                    VInstKind::Copy { dst: operand(dst)?, src: operand(src)?, size: *size }
+                }
                 InstKind::Trap => VInstKind::Trap,
-                InstKind::Copy { .. }
-                | InstKind::Call { .. }
-                | InstKind::VaStart { .. }
-                | InstKind::VaArg { .. } => return None,
+                InstKind::Call { .. } | InstKind::VaStart { .. } | InstKind::VaArg { .. } => {
+                    return None;
+                }
             };
             insts.push(VInst { kind, span: inst.span.clone() });
         }
@@ -2739,6 +2739,13 @@ impl VFuncSel<'_> {
                 code.push(MInst::MovImm { dst: Reg::Rcx, imm: mask });
                 code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rax, src: Reg::Rcx });
                 self.store_result(*dst, Reg::Rax, code)
+            }
+            VInstKind::Copy { dst, src, size } => {
+                self.load_operand(src, Reg::Rsi, code)?;
+                self.load_operand(dst, Reg::Rdi, code)?;
+                code.push(MInst::MovImm { dst: Reg::Rcx, imm: *size as i64 });
+                code.push(MInst::RepMovsb);
+                Ok(())
             }
             VInstKind::Trap => {
                 code.push(MInst::Ud2);

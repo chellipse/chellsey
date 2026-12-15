@@ -310,6 +310,13 @@ pub enum VInstKind {
         ty: Type,
         mode: FpMode,
     },
+    // Aggregate copy bundle: moves `size` bytes between the two address
+    // operands in memory; reads/writes no home directly.
+    Copy {
+        dst: VOperand,
+        src: VOperand,
+        size: usize,
+    },
     Trap,
 }
 
@@ -334,7 +341,10 @@ impl VInst {
             | VInstKind::FBin { dst, .. }
             | VInstKind::FCmp { dst, .. }
             | VInstKind::FNeg { dst, .. } => Some(*dst),
-            VInstKind::Store { .. } | VInstKind::StorePtr { .. } | VInstKind::Trap => None,
+            VInstKind::Store { .. }
+            | VInstKind::StorePtr { .. }
+            | VInstKind::Copy { .. }
+            | VInstKind::Trap => None,
         }
     }
 
@@ -346,6 +356,7 @@ impl VInst {
             | VInstKind::FBin { lhs, rhs, .. }
             | VInstKind::FCmp { lhs, rhs, .. } => [Some(lhs), Some(rhs)],
             VInstKind::StorePtr { addr, val, .. } => [Some(addr), Some(val)],
+            VInstKind::Copy { dst, src, .. } => [Some(dst), Some(src)],
             VInstKind::Convert { val, .. }
             | VInstKind::Store { val, .. }
             | VInstKind::FNeg { val, .. }
@@ -365,6 +376,8 @@ impl VInst {
     // drive xmm0/xmm1, which `RegSet` (GPR only) does not describe.
     pub fn clobbers(&self) -> RegSet {
         match &self.kind {
+            // the copy bundle drives rsi/rdi/rcx (rep movsb)
+            VInstKind::Copy { .. } => RegSet::from_regs(&[Reg::Rsi, Reg::Rdi, Reg::Rcx]),
             VInstKind::IBin { op, .. }
                 if matches!(
                     op,
@@ -505,6 +518,7 @@ impl fmt::Display for VInstKind {
                 write!(f, "{dst} = fcmp {pred} {ty} {lhs}, {rhs}")
             }
             Self::FNeg { dst, val, ty, .. } => write!(f, "{dst} = fneg {ty} {val}"),
+            Self::Copy { dst, src, size } => write!(f, "copy {size}, [{dst}], [{src}]"),
             Self::Trap => f.write_str("trap"),
         }
     }
