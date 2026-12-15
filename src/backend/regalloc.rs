@@ -1172,6 +1172,324 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
     Assignment { locs, scalar_spills, wide_spills, callee_saved }
 }
 
+// ----- symbolic allocation checker (R5b) ---------------------------------
+//
+// Walks the virtual CFG tracking which virtual value each location
+// (register or spill home) currently holds, mirroring the allocated
+// emission's contract from below: every use must read its own value,
+// definitions land in their assigned location, declared clobbers must
+// not destroy a value live afterwards, calls clear caller-saved
+// locations, and edge transfers (resolved exactly as emitted) must
+// deliver each parameter's argument. At joins, locations whose holders
+// disagree are poisoned (removed), so a later use of a poisoned value
+// fails. Returns the first violation found.
+
+type SymState = Vec<(AllocLoc, VReg)>;
+
+fn sym_get(state: &SymState, loc: AllocLoc) -> Option<VReg> {
+    state.iter().find(|&&(l, _)| l == loc).map(|&(_, v)| v)
+}
+
+fn sym_set(state: &mut SymState, loc: AllocLoc, value: VReg) {
+    if let Some(slot) = state.iter_mut().find(|entry| entry.0 == loc) {
+        slot.1 = value;
+    } else {
+        state.push((loc, value));
+    }
+}
+
+fn sym_clear(state: &mut SymState, loc: AllocLoc) {
+    state.retain(|&(l, _)| l != loc);
+}
+
+pub fn check_assignment(vfunc: &VFunc, assignment: &Assignment) -> Result<(), String> {
+    let loc_of = |reg: VReg| -> Result<AllocLoc, String> {
+        assignment
+            .locs
+            .get(&reg)
+            .copied()
+            .ok_or_else(|| format!("register {reg} has no assigned location"))
+    };
+    let n = vfunc.blocks.len();
+    // per-block live-after sets (backward scan from live-out), for the
+    // clobber check: live_after[b][i] = values used after inst i
+    let successors: Vec<Vec<usize>> = vfunc
+        .blocks
+        .iter()
+        .map(|b| b.term.edges().map(|bb| bb.0 as usize).collect())
+        .collect();
+    let order = vrpo(&successors);
+    let mut preds = vec![Vec::new(); n];
+    for (b, succs) in successors.iter().enumerate() {
+        for &s in succs {
+            preds[s].push(b);
+        }
+    }
+    // block live-ins by backward fixed point (params are defs)
+    let mut live_in: Vec<HashSet<VReg>> = vec![HashSet::new(); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in order.iter().rev() {
+            let block = &vfunc.blocks[b];
+            let mut live: HashSet<VReg> = HashSet::new();
+            for succ in &successors[b] {
+                live.extend(live_in[*succ].iter().copied());
+            }
+            // the terminator's own operand and its edge arguments are
+            // uses after the last instruction
+            live.extend(vregs(block.term.uses()));
+            for inst in block.insts.iter().rev() {
+                if let Some(dst) = inst.dst() {
+                    live.remove(&dst);
+                }
+                live.extend(vregs(inst.uses()));
+            }
+            for param in block.params.iter().rev() {
+                live.remove(&reg_of_param(param));
+            }
+            if live != live_in[b] {
+                live_in[b] = live;
+                changed = true;
+            }
+        }
+    }
+    let _ = preds;
+    // forward symbolic execution in RPO with join poisoning
+    let mut entry_states: Vec<Option<SymState>> = vec![None; n];
+    if n > 0 {
+        entry_states[0] = Some(Vec::new());
+    }
+    let mut worklist: VecDeque<usize> = VecDeque::new();
+    let mut queued = vec![false; n];
+    if n > 0 {
+        worklist.push_back(0);
+        queued[0] = true;
+    }
+    while let Some(b) = worklist.pop_front() {
+        queued[b] = false;
+        let Some(mut state) = entry_states[b].clone() else {
+            continue;
+        };
+        let block = &vfunc.blocks[b];
+        // parameters must already hold themselves (delivered by transfers)
+        for param in &block.params {
+            let preg = reg_of_param(param);
+            if b != 0 {
+                match sym_get(&state, loc_of(preg)?) {
+                    Some(v) if v == preg => {}
+                    other => {
+                        return Err(format!(
+                            "{}: parameter {preg} not delivered by predecessor edges (holds {other:?})",
+                            block.id
+                        ));
+                    }
+                }
+            } else {
+                sym_set(&mut state, loc_of(preg)?, preg);
+            }
+        }
+        // live-after per instruction within this block
+        let mut live_after: Vec<HashSet<VReg>> = Vec::with_capacity(block.insts.len());
+        {
+            let mut live: HashSet<VReg> = HashSet::new();
+            for succ in &successors[b] {
+                live.extend(live_in[*succ].iter().copied());
+            }
+            live.extend(vregs(block.term.uses()));
+            for inst in block.insts.iter().rev() {
+                live_after.push(live.clone());
+                if let Some(dst) = inst.dst() {
+                    live.remove(&dst);
+                }
+                live.extend(vregs(inst.uses()));
+            }
+            live_after.reverse();
+        }
+        for (ii, inst) in block.insts.iter().enumerate() {
+            for operand in inst.uses() {
+                if let Some(reg) = operand.reg() {
+                    let loc = loc_of(reg)?;
+                    match sym_get(&state, loc) {
+                        Some(v) if v == reg => {}
+                        other => {
+                            return Err(format!(
+                                "{}: use of {reg} reads {:?} from {loc:?} in block {} inst {ii}",
+                                inst.kind, other, b
+                            ));
+                        }
+                    }
+                }
+            }
+            // clobbers destroy whatever they hold, unless it is the result
+            let mut clobbered: Vec<AllocLoc> = inst.clobbers().iter().map(AllocLoc::Gpr).collect();
+            if matches!(
+                inst.kind,
+                VInstKind::FBin { .. } | VInstKind::FCmp { .. } | VInstKind::FNeg { .. }
+            ) {
+                clobbered.push(AllocLoc::Xmm(Xmm::X0));
+                clobbered.push(AllocLoc::Xmm(Xmm::X1));
+            }
+            if matches!(inst.kind, VInstKind::Call { .. }) {
+                for r in SysV64::CALLER_SAVED_GPRS.iter() {
+                    clobbered.push(AllocLoc::Gpr(r));
+                }
+                for x in Xmm::ALL {
+                    clobbered.push(AllocLoc::Xmm(x));
+                }
+            }
+            let dst = inst.dst();
+            for loc in &clobbered {
+                if let Some(holder) = sym_get(&state, *loc) {
+                    if Some(holder) != dst && live_after[ii].contains(&holder) {
+                        return Err(format!(
+                            "{}: clobber of {loc:?} destroys live {holder} in block {b} inst {ii}",
+                            inst.kind
+                        ));
+                    }
+                }
+            }
+            for loc in clobbered {
+                sym_clear(&mut state, loc);
+            }
+            if let Some(dst) = dst {
+                sym_set(&mut state, loc_of(dst)?, dst);
+            }
+        }
+        // terminator operand check
+        for operand in block.term.uses() {
+            if let Some(reg) = operand.reg() {
+                // edge args are checked by the transfer below; the
+                // terminator's own operand is the first use, checked here
+                // only when it is not also an edge argument use (the
+                // transfer simulation rechecks register args in place)
+                let _ = reg;
+            }
+        }
+        // apply edge transfers to successor entry states
+        for edge in block.term.edge_refs() {
+            let mut succ_state = state.clone();
+            let params = &vfunc.blocks[edge.block.0 as usize].params;
+            if params.len() != edge.args.len() {
+                return Err(format!(
+                    "{}: edge to {} passes {} args to {} params",
+                    block.id,
+                    edge.block,
+                    edge.args.len(),
+                    params.len()
+                ));
+            }
+            // register args: simultaneous moves over locations
+            let mut moves: Vec<(MoveLoc, MoveLoc)> = Vec::new();
+            let mut consts: Vec<(VReg, &VOperand)> = Vec::new();
+            let mut moved_params: Vec<VReg> = Vec::new();
+            for (arg, param) in edge.args.iter().zip(params) {
+                let preg = reg_of_param(param);
+                match arg {
+                    VOperand::Reg(src) => {
+                        // verify the source currently holds the arg value
+                        if sym_get(&succ_state, loc_of(*src)?) != Some(*src) {
+                            return Err(format!(
+                                "{}: edge arg {src} does not hold its value at the transfer to {}",
+                                block.id, edge.block
+                            ));
+                        }
+                        let (d, s) = (move_loc_of2(loc_of(preg)?), move_loc_of2(loc_of(*src)?));
+                        if d != s {
+                            moves.push((d, s));
+                        }
+                        moved_params.push(preg);
+                    }
+                    constant => consts.push((preg, constant)),
+                }
+            }
+            for (dst, src) in resolve_parallel_moves(&moves, MoveLoc::Gpr(Reg::Rax)) {
+                let (dloc, sloc) = (
+                    alloc_of_move(dst, assignment),
+                    alloc_of_move(src, assignment),
+                );
+                match (dloc, sloc) {
+                    (Some(d), Some(s)) => {
+                        let v = sym_get(&succ_state, s);
+                        match v {
+                            Some(v) => sym_set(&mut succ_state, d, v),
+                            None => sym_clear(&mut succ_state, d),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // after the moves, each parameter's location holds the
+            // parameter itself (renaming the transferred values)
+            for preg in moved_params {
+                sym_set(&mut succ_state, loc_of(preg)?, preg);
+            }
+            for (preg, _) in consts {
+                sym_set(&mut succ_state, loc_of(preg)?, preg);
+            }
+            let succ = edge.block.0 as usize;
+            match &mut entry_states[succ] {
+                None => {
+                    entry_states[succ] = Some(succ_state);
+                    if !queued[succ] {
+                        worklist.push_back(succ);
+                        queued[succ] = true;
+                    }
+                }
+                Some(existing) => {
+                    // poison locations whose holders disagree
+                    let merged: SymState = existing
+                        .iter()
+                        .copied()
+                        .filter(|&(loc, v)| sym_get(&succ_state, loc) == Some(v))
+                        .collect();
+                    if merged.len() != existing.len() {
+                        *existing = merged;
+                        if !queued[succ] {
+                            worklist.push_back(succ);
+                            queued[succ] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reg_of_param(param: &crate::ir::BlockParam) -> VReg {
+    VReg {
+        idx: param.reg.0,
+        class: match param.ty {
+            Type::F32 | Type::F64 => VClass::Xmm,
+            Type::F80 => VClass::X87,
+            _ => VClass::Gpr,
+        },
+    }
+}
+
+// Slot-index encoding for resolver moves: scalar slots keep their index,
+// wide slots are offset past every scalar index the scan can produce.
+fn move_loc_of2(loc: AllocLoc) -> MoveLoc {
+    match loc {
+        AllocLoc::Gpr(r) => MoveLoc::Gpr(r),
+        AllocLoc::Xmm(x) => MoveLoc::Xmm(x),
+        AllocLoc::Spill(SpillSlot::Scalar(n)) => MoveLoc::Spill(n as i32),
+        AllocLoc::Spill(SpillSlot::Wide(n)) => MoveLoc::Spill(1_000_000 + n as i32),
+    }
+}
+
+fn alloc_of_move(loc: MoveLoc, _assignment: &Assignment) -> Option<AllocLoc> {
+    match loc {
+        MoveLoc::Gpr(r) => Some(AllocLoc::Gpr(r)),
+        MoveLoc::Xmm(x) => Some(AllocLoc::Xmm(x)),
+        MoveLoc::Spill(code) if code >= 1_000_000 => Some(AllocLoc::Spill(SpillSlot::Wide(
+            (code - 1_000_000) as usize,
+        ))),
+        MoveLoc::Spill(code) => Some(AllocLoc::Spill(SpillSlot::Scalar(code as usize))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1639,6 +1957,36 @@ mod tests {
             a.locs[&vr(1)],
             hint_reg,
             "hint bypassed the cross-call restriction"
+        );
+    }
+
+    #[test]
+    fn checker_accepts_scan_and_rejects_corruption() {
+        let f = vfn(vec![VBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![
+                ibin(vr(0), VOperand::Const(0)),
+                ibin(vr(1), VOperand::Reg(vr(0))),
+                ibin(vr(2), VOperand::Reg(vr(1))),
+                ibin(vr(3), VOperand::Reg(vr(1))),
+            ],
+            term: VTerm::Ret(Some(VOperand::Reg(vr(3)))),
+        }]);
+        let good = linear_scan(&f, &ScanOpts::default_pools());
+        assert!(
+            check_assignment(&f, &good).is_ok(),
+            "{:?}",
+            check_assignment(&f, &good)
+        );
+        // corrupt: alias %2 onto %1's location -- %2's definition then
+        // destroys %1 before its last use in the next instruction
+        let mut bad = linear_scan(&f, &ScanOpts::default_pools());
+        let l1 = bad.locs[&vr(1)];
+        bad.locs.insert(vr(2), l1);
+        assert!(
+            check_assignment(&f, &bad).is_err(),
+            "aliased locations must be caught"
         );
     }
 

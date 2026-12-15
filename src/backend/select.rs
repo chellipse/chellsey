@@ -54,7 +54,7 @@ impl LocalLoc {
 }
 
 /// A spill home named by its index within a size/alignment class.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpillSlot {
     Scalar(usize),
     Wide(usize),
@@ -2464,6 +2464,16 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
     let plan = abi
         .classify(&decl.sig)
         .map_err(|e| diag(&func.span, &e.to_string()))?;
+    if cfg!(debug_assertions) {
+        if let Some(a) = &alloc {
+            super::regalloc::check_assignment(vfunc, a).map_err(|e| {
+                diag(
+                    &func.span,
+                    &format!("internal: allocation check failed: {e}"),
+                )
+            })?;
+        }
+    }
     let (homes, mut spills, callee_saved) = match &alloc {
         Some(a) => (
             HashMap::new(),
@@ -3997,17 +4007,17 @@ impl VFuncSel<'_> {
                 constant => consts.push((param, constant)),
             }
         }
-        let scratch = match &self.alloc {
-            Some(_) => MoveLoc::Gpr(Reg::Rax),
-            None => MoveLoc::Spill(
-                self.frame
-                    .spill(
-                        self.edge_scratch
-                            .expect("a function passing edge values has a scratch"),
-                    )
-                    .disp(),
-            ),
-        };
+        // The scratch location must survive every other move: spill-to-
+        // spill copies bounce through rax, so rax cannot be the scratch
+        // (it would lose a saved cycle value) -- the reserved slot can.
+        let scratch = MoveLoc::Spill(
+            self.frame
+                .spill(
+                    self.edge_scratch
+                        .expect("a function passing edge values has a scratch"),
+                )
+                .disp(),
+        );
         for (dst, src) in resolve_parallel_moves(&pending, scratch) {
             self.exec_move_v(dst, src, code);
         }
