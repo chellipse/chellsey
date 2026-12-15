@@ -447,7 +447,7 @@ pub fn select_program_with<C: CallConv<Reg = Reg>>(
     abi: &C,
     share_spills: bool,
 ) -> Result<MProgram> {
-    select_program_cfg(program, abi, share_spills, &CodegenMode::Legacy)
+    select_program_cfg(program, abi, share_spills, &CodegenMode::Legacy, false)
 }
 
 // How eligible functions are code-generated. `Regalloc` implies the
@@ -467,12 +467,23 @@ pub fn select_program_cfg<C: CallConv<Reg = Reg>>(
     abi: &C,
     share_spills: bool,
     mode: &CodegenMode,
+    strict: bool,
 ) -> Result<MProgram> {
     let data = select_data(&program.decls, &program.globals);
     let funcs = program
         .funcs
         .iter()
-        .map(|f| select_function(f, &program.decls, &program.globals, abi, share_spills, mode))
+        .map(|f| {
+            select_function(
+                f,
+                &program.decls,
+                &program.globals,
+                abi,
+                share_spills,
+                mode,
+                strict,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     // Undefined weak names: weak declarations with no definition here
     // (a defined weak symbol is in `funcs`/`data` instead).
@@ -552,6 +563,7 @@ fn select_function<C: CallConv<Reg = Reg>>(
     abi: &C,
     share_spills: bool,
     mode: &CodegenMode,
+    strict: bool,
 ) -> Result<MFunc> {
     let decl = decls.get(func.id).ok_or_else(|| {
         diag(
@@ -559,19 +571,30 @@ fn select_function<C: CallConv<Reg = Reg>>(
             "internal: function references nonexistent declaration",
         )
     })?;
-    // A returns_twice callee keeps the whole function on the legacy
-    // selector (its second return must not share homes across the edge).
-    if !matches!(mode, CodegenMode::Legacy)
-        && !func.calls_returns_twice(decls)
-        && vcfg_eligible(func, decl)
-    {
+    // Virtual modes route eligible functions through the virtual CFG.
+    // A returns_twice caller goes stack-only (no allocation, no slot
+    // sharing -- see plan_value_homes) so its second return cannot read a
+    // home another value overwrote across the setjmp edge.
+    if !matches!(mode, CodegenMode::Legacy) && vcfg_eligible(func, decl) {
         if let Some(vfunc) = select_vcfg(func) {
+            let returns_twice = func.calls_returns_twice(decls);
             let alloc = match mode {
-                CodegenMode::Regalloc(opts) => Some(super::regalloc::linear_scan(&vfunc, opts)),
+                CodegenMode::Regalloc(opts) if !returns_twice => {
+                    Some(super::regalloc::linear_scan(&vfunc, opts))
+                }
                 _ => None,
             };
             return select_function_vcfg(func, &vfunc, decl, decls, globals, abi, alloc);
         }
+    }
+    if strict && !matches!(mode, CodegenMode::Legacy) {
+        return Err(diag(
+            &func.span,
+            &format!(
+                "function `{}` fell back to the legacy selector (not eligible for the virtual CFG)",
+                decl.name
+            ),
+        ));
     }
     let plan = abi
         .classify(&decl.sig)
@@ -4672,7 +4695,7 @@ mod tests {
             span: span(),
         };
         let prog = Program { decls, globals: IdTable::new(), funcs: vec![func] };
-        let machine = select_program_cfg(&prog, &SysV64, true, &CodegenMode::VirtualCfg)
+        let machine = select_program_cfg(&prog, &SysV64, true, &CodegenMode::VirtualCfg, false)
             .expect("vcfg selection");
         let encoded = crate::backend::encode(&machine);
         let obj = crate::backend::emit_object(&encoded).expect("object emission");
@@ -5687,11 +5710,11 @@ mod tests {
     fn run_ir_cfg(name: &str, prog: &Program, driver: &str, virtual_cfg: bool) -> String {
         crate::ir::verify(prog).expect("valid IR");
         let mode = if virtual_cfg {
-            CodegenMode::VirtualCfg
+            &CodegenMode::VirtualCfg
         } else {
-            CodegenMode::Legacy
+            &CodegenMode::Legacy
         };
-        let machine = select_program_cfg(prog, &SysV64, true, &mode).expect("selects");
+        let machine = select_program_cfg(prog, &SysV64, true, mode, false).expect("selects");
         let elf = crate::backend::emit_object(&crate::backend::encode(&machine)).unwrap();
         let dir = std::env::temp_dir().join(format!("chellsey-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

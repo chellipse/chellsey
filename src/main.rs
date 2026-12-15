@@ -70,6 +70,10 @@ struct Cli {
     // `shuffle:<seed>` for a permuted allocation order.
     #[arg(long = "regalloc-stress", hide = true)]
     regalloc_stress: Option<String>,
+    // Fail compilation if any function falls back to the legacy selector
+    // (implies --virtual-cfg); proves the virtual path covers everything.
+    #[arg(long = "require-virtual-cfg", hide = true)]
+    require_virtual_cfg: bool,
     // Comma-separated IR optimization passes, run in order (none by
     // default); a private flag until `-O` levels select them.
     #[arg(long = "passes", value_delimiter = ',', hide = true)]
@@ -625,6 +629,7 @@ fn run() {
                 cli.virtual_cfg,
                 cli.regalloc,
                 cli.regalloc_stress.as_deref(),
+                cli.require_virtual_cfg,
                 &cli.passes,
             )
         };
@@ -766,6 +771,7 @@ fn compile(
     virtual_cfg: bool,
     regalloc: bool,
     regalloc_stress: Option<&str>,
+    require_virtual_cfg: bool,
     passes: &[ir::Pass],
 ) -> anyhow::Result<()> {
     let dump = |stage: DumpStage| dumps.contains(&stage);
@@ -836,12 +842,18 @@ fn compile(
     };
     let mode = if regalloc || regalloc_stress.is_some() {
         backend::select::CodegenMode::Regalloc(scan_opts)
-    } else if virtual_cfg {
+    } else if virtual_cfg || require_virtual_cfg {
         backend::select::CodegenMode::VirtualCfg
     } else {
         backend::select::CodegenMode::Legacy
     };
-    let machine = backend::select::select_program_cfg(&ir, &backend::SysV64, share_spills, &mode)?;
+    let machine = backend::select::select_program_cfg(
+        &ir,
+        &backend::SysV64,
+        share_spills,
+        &mode,
+        require_virtual_cfg,
+    )?;
     if dump(DumpStage::Asm) {
         println!("ASM:\n{}\n", backend::render_asm(&machine));
     }
