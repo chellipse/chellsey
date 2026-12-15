@@ -328,24 +328,47 @@ impl VInst {
     }
 }
 
-// A virtual block's exit. Successors are reached only through `edges`;
-// Switch joins in R3c, once expansion into compare trees lands here.
+// A virtual block's exit. Successors are reached only through `edges`.
+// A switch stays abstract here (inclusive ranges, `hi == lo` for a plain
+// case, non-overlapping under the signed/unsigned order `signed`
+// selects); emission expands it into a compare tree before assignment
+// homes are consulted, mirroring the legacy selector's S2 strategy.
 #[derive(Debug)]
 pub enum VTerm {
     Ret(Option<VOperand>),
     Br(BlockId),
-    CondBr { cond: VOperand, then_bb: BlockId, else_bb: BlockId },
+    CondBr {
+        cond: VOperand,
+        then_bb: BlockId,
+        else_bb: BlockId,
+    },
+    Switch {
+        scrut: VOperand,
+        signed: bool,
+        cases: Vec<(i64, i64, BlockId)>,
+        default: BlockId,
+    },
 }
 
 impl VTerm {
-    // The successor blocks, in successor order.
+    // The successor blocks, in successor order (a switch's cases in
+    // order, then its default). Allocation-free.
     pub fn edges(&self) -> impl Iterator<Item = BlockId> {
-        let edges: [Option<BlockId>; 2] = match self {
-            Self::Ret(_) => [None, None],
-            Self::Br(bb) => [Some(*bb), None],
-            Self::CondBr { then_bb, else_bb, .. } => [Some(*then_bb), Some(*else_bb)],
+        let (fixed, cases, default): (
+            [Option<BlockId>; 2],
+            &[(i64, i64, BlockId)],
+            Option<BlockId>,
+        ) = match self {
+            Self::Ret(_) => ([None, None], &[], None),
+            Self::Br(bb) => ([Some(*bb), None], &[], None),
+            Self::CondBr { then_bb, else_bb, .. } => ([Some(*then_bb), Some(*else_bb)], &[], None),
+            Self::Switch { cases, default, .. } => ([None, None], cases, Some(*default)),
         };
-        edges.into_iter().flatten()
+        fixed
+            .into_iter()
+            .flatten()
+            .chain(cases.iter().map(|case| case.2))
+            .chain(default)
     }
 
     // The values the terminator reads.
@@ -353,7 +376,7 @@ impl VTerm {
         let own = match self {
             Self::Ret(v) => v.as_ref(),
             Self::Br(_) => None,
-            Self::CondBr { cond, .. } => Some(cond),
+            Self::CondBr { cond, .. } | Self::Switch { scrut: cond, .. } => Some(cond),
         };
         own.into_iter()
     }
@@ -439,6 +462,18 @@ impl fmt::Display for VTerm {
             Self::Br(bb) => write!(f, "br {bb}"),
             Self::CondBr { cond, then_bb, else_bb } => {
                 write!(f, "condbr {cond}, {then_bb}, {else_bb}")
+            }
+            Self::Switch { scrut, signed, cases, default } => {
+                let sign = if *signed { "s" } else { "u" };
+                write!(f, "switch {sign} {scrut}, default {default}")?;
+                for (lo, hi, target) in cases {
+                    if lo == hi {
+                        write!(f, ", {lo} -> {target}")?;
+                    } else {
+                        write!(f, ", {lo}..{hi} -> {target}")?;
+                    }
+                }
+                Ok(())
             }
         }
     }

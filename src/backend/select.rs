@@ -22,9 +22,9 @@ use super::machine::{
 use super::regalloc::{VFunc, VInst, VInstKind, VOperand, VReg, VTerm, live_intervals, pack_slots};
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
-    self, AbiParam, BlockCall, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId, GlobalDecl,
-    GlobalId, GlobalInit, IBinOp, IPred, IdTable, InstKind, RegId, Signature, Signedness, SlotId,
-    Terminator, Type, Value,
+    self, AbiParam, BlockCall, BlockId, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId,
+    GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdTable, InstKind, RegId, Signature,
+    Signedness, SlotId, Terminator, Type, Value,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -2023,9 +2023,9 @@ fn switch_key(value: i64, signed: bool) -> i128 {
 //
 // The block IR's integer slice lowers one-to-one into the virtual CFG:
 // integer arithmetic/compare/convert, slot and pointer loads/stores,
-// address materialization, branches and integer returns. Anything else
-// (calls, floats, x87, copies, varargs, Switch -- R3c expands it in the
-// virtual CFG) keeps the legacy selector below, function by function.
+// address materialization, branches, switches and integer returns.
+// Anything else (calls, floats, x87, copies, varargs) keeps the legacy
+// selector below, function by function.
 
 fn vcfg_int_ty(ty: Type) -> bool {
     matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
@@ -2063,7 +2063,7 @@ fn vcfg_supported_inst(kind: &InstKind) -> bool {
 
 // Whether the whole function stays inside the virtual integer slice:
 // scalar integer/pointer signature (no variadic, aggregates or floats),
-// supported instructions only, and Ret/Br/CondBr terminators only.
+// supported instructions only, and Ret/Br/CondBr/Switch terminators only.
 pub(super) fn vcfg_eligible(func: &ir::Function, decl: &FuncDecl) -> bool {
     if decl.sig.variadic
         || !decl.sig.params.iter().all(|param| vcfg_int_ty(param.ty()))
@@ -2078,7 +2078,10 @@ pub(super) fn vcfg_eligible(func: &ir::Function, decl: &FuncDecl) -> bool {
         });
         let term_ok = matches!(
             &block.term,
-            Terminator::Ret(_) | Terminator::Br(_) | Terminator::CondBr { .. }
+            Terminator::Ret(_)
+                | Terminator::Br(_)
+                | Terminator::CondBr { .. }
+                | Terminator::Switch { .. }
         ) && block.term.uses().all(|value| voperand(value).is_some())
             && block.term.edges().all(|edge| edge.args.is_empty());
         insts_ok && term_ok
@@ -2163,6 +2166,19 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                     else_bb: else_bb.block,
                 }
             }
+            Terminator::Switch { scrut, signed, cases, default, .. }
+                if cases.iter().all(|case| case.2.args.is_empty()) && default.args.is_empty() =>
+            {
+                VTerm::Switch {
+                    scrut: voperand(scrut)?,
+                    signed: *signed,
+                    cases: cases
+                        .iter()
+                        .map(|(lo, hi, edge)| (*lo, *hi, edge.block))
+                        .collect(),
+                    default: default.block,
+                }
+            }
             Terminator::Br(_) | Terminator::CondBr { .. } | Terminator::Switch { .. } => {
                 return None;
             }
@@ -2191,6 +2207,8 @@ struct VFuncSel<'a> {
     frame: FrameLayout,
     homes: HashMap<RegId, SpillSlot>,
     plan: TransportPlan<Reg>,
+    // labels for branches inside one expansion, numbered past the blocks
+    next_label: Cell<u32>,
 }
 
 fn select_function_vcfg<C: CallConv<Reg = Reg>>(
@@ -2216,7 +2234,16 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         spills,
         RegSet::EMPTY,
     )?;
-    let sel = VFuncSel { func, vfunc, decls, globals, frame, homes, plan };
+    let sel = VFuncSel {
+        func,
+        vfunc,
+        decls,
+        globals,
+        frame,
+        homes,
+        plan,
+        next_label: Cell::new(func.blocks.len() as u32),
+    };
     Ok(MFunc {
         name: decl.name.clone(),
         linkage: decl.linkage,
@@ -2253,6 +2280,12 @@ impl VFuncSel<'_> {
             self.term(&block.term, &mut code)?;
         }
         Ok(code)
+    }
+
+    fn new_label(&self) -> LabelId {
+        let n = self.next_label.get();
+        self.next_label.set(n + 1);
+        LabelId(n)
     }
 
     fn home(&self, reg: VReg) -> Result<Mem> {
@@ -2467,8 +2500,109 @@ impl VFuncSel<'_> {
                 code.push(MInst::JmpCc { cc: Cc::Ne, target: LabelId::from(*then_bb) });
                 code.push(MInst::Jmp(LabelId::from(*else_bb)));
             }
+            VTerm::Switch { scrut, signed, cases, default } => {
+                if cases.len() <= 3 {
+                    self.vswitch_linear(scrut, cases, LabelId::from(*default), code)?;
+                } else {
+                    // Same balanced tree as the legacy selector (S2/R3c):
+                    // sorted under the discriminant's order, median pivots,
+                    // every search path jumps, miss lands on the default.
+                    let mut sorted: Vec<&(i64, i64, BlockId)> = cases.iter().collect();
+                    sorted.sort_by_key(|(lo, _, _)| switch_key(*lo, *signed));
+                    let miss = self.new_label();
+                    self.vswitch_search(scrut, *signed, &sorted, miss, code)?;
+                    code.push(MInst::Label(miss));
+                    code.push(MInst::Jmp(LabelId::from(*default)));
+                }
+            }
         }
         Ok(())
+    }
+
+    fn vswitch_linear(
+        &self,
+        scrut: &VOperand,
+        cases: &[(i64, i64, BlockId)],
+        default: LabelId,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        for case in cases {
+            self.vswitch_case_test(scrut, case, code)?;
+        }
+        code.push(MInst::Jmp(default));
+        Ok(())
+    }
+
+    fn vswitch_case_test(
+        &self,
+        scrut: &VOperand,
+        case: &(i64, i64, BlockId),
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        let (lo, hi, target) = case;
+        self.load_operand(scrut, Reg::Rax, code)?;
+        self.load_operand(&VOperand::Const(*lo), Reg::Rcx, code)?;
+        if lo == hi {
+            code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+            code.push(MInst::JmpCc { cc: Cc::E, target: LabelId::from(*target) });
+        } else {
+            code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
+            let span = (*hi as u64).wrapping_sub(*lo as u64) as i64;
+            self.load_operand(&VOperand::Const(span), Reg::Rcx, code)?;
+            code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+            code.push(MInst::JmpCc { cc: Cc::Be, target: LabelId::from(*target) });
+        }
+        Ok(())
+    }
+
+    fn vswitch_test(
+        &self,
+        scrut: &VOperand,
+        case: &(i64, i64, BlockId),
+        miss: LabelId,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        self.vswitch_case_test(scrut, case, code)?;
+        code.push(MInst::Jmp(miss));
+        Ok(())
+    }
+
+    fn vswitch_search(
+        &self,
+        scrut: &VOperand,
+        signed: bool,
+        entries: &[&(i64, i64, BlockId)],
+        miss: LabelId,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        match entries {
+            [] => {
+                code.push(MInst::Jmp(miss));
+                Ok(())
+            }
+            [only] => self.vswitch_test(scrut, only, miss, code),
+            _ => {
+                let mid = entries.len() / 2;
+                let &(lo, hi, target) = entries[mid];
+                let left = self.new_label();
+                self.load_operand(scrut, Reg::Rax, code)?;
+                self.load_operand(&VOperand::Const(lo), Reg::Rcx, code)?;
+                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+                code.push(MInst::JmpCc { cc: if signed { Cc::L } else { Cc::B }, target: left });
+                if lo == hi {
+                    code.push(MInst::JmpCc { cc: Cc::E, target: LabelId::from(target) });
+                } else {
+                    code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
+                    let span = (hi as u64).wrapping_sub(lo as u64) as i64;
+                    self.load_operand(&VOperand::Const(span), Reg::Rcx, code)?;
+                    code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+                    code.push(MInst::JmpCc { cc: Cc::Be, target: LabelId::from(target) });
+                }
+                self.vswitch_search(scrut, signed, &entries[mid + 1..], miss, code)?;
+                code.push(MInst::Label(left));
+                self.vswitch_search(scrut, signed, &entries[..mid], miss, code)
+            }
+        }
     }
 }
 
@@ -2693,7 +2827,7 @@ mod tests {
         let (func, decl) = vcfg_test_func(int_sig(), blocks);
         assert!(!vcfg_eligible(&func, &decl));
         assert!(select_vcfg(&func).is_none());
-        // a switch terminator (R3c expands it in the virtual CFG)
+        // a switch terminator stays abstract in the virtual CFG (R3c)
         let mut blocks = int_blocks();
         blocks[0].term = Terminator::Switch {
             scrut: Value::Reg(RegId(0)),
@@ -2703,8 +2837,16 @@ mod tests {
             default: crate::ir::BlockCall::new(BlockId(2)),
         };
         let (func, decl) = vcfg_test_func(int_sig(), blocks);
-        assert!(!vcfg_eligible(&func, &decl));
-        assert!(select_vcfg(&func).is_none());
+        assert!(vcfg_eligible(&func, &decl));
+        let vfunc = select_vcfg(&func).expect("switch selects");
+        assert!(matches!(
+            &vfunc.blocks[0].term,
+            VTerm::Switch { signed: true, .. }
+        ));
+        assert_eq!(
+            vfunc.blocks[0].term.edges().collect::<Vec<_>>(),
+            vec![BlockId(1), BlockId(2)]
+        );
         // a variadic signature
         let sig = Signature { variadic: true, ..int_sig() };
         let (func, decl) = vcfg_test_func(sig, int_blocks());
