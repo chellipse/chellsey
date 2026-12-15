@@ -1,0 +1,12 @@
+chellsey cJSON bench(2 TU)	rc=0	wall=0.15s	GNUtime_elapsed=0.14s	peakRSS=14.1MiB
+gcc-O0 cJSON bench(2 TU)	rc=0	wall=0.19s	GNUtime_elapsed=0.19s	peakRSS=45.4MiB
+gcc-O2 cJSON bench(2 TU)	rc=0	wall=0.49s	GNUtime_elapsed=0.48s	peakRSS=55.7MiB
+chellsey bzip2(8 TU)	rc=0	wall=0.43s	GNUtime_elapsed=0.42s	peakRSS=23.8MiB
+gcc-O0 bzip2(8 TU)	rc=0	wall=0.52s	GNUtime_elapsed=0.51s	peakRSS=46.8MiB
+gcc-O2 bzip2(8 TU)	rc=0	wall=2.17s	GNUtime_elapsed=2.17s	peakRSS=81.8MiB
+chellsey zlib-minigzip(16 TU)	rc=0	wall=0.73s	GNUtime_elapsed=0.73s	peakRSS=42.9MiB
+gcc-O0 zlib-minigzip(16 TU)	rc=0	wall=0.84s	GNUtime_elapsed=0.84s	peakRSS=43.4MiB
+gcc-O2 zlib-minigzip(16 TU)	rc=0	wall=2.09s	GNUtime_elapsed=2.08s	peakRSS=55.9MiB
+chellsey lua(33 TU)	rc=0	wall=1.81s	GNUtime_elapsed=1.80s	peakRSS=83.7MiB
+gcc-O0 lua(33 TU)	rc=0	wall=2.00s	GNUtime_elapsed=1.99s	peakRSS=60.0MiB
+gcc-O2 lua(33 TU)	rc=0	wall=5.56s	GNUtime_elapsed=5.55s	peakRSS=81.2MiB

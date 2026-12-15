@@ -1,0 +1,741 @@
+== builds (sequential) ==
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdio.h:28,
+                 from .probe/bzip2/bzip2.c:50:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdlib.h:26,
+                 from .probe/bzip2/bzlib_private.h:25,
+                 from .probe/bzip2/blocksort.c:22:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdlib.h:26,
+                 from .probe/bzip2/bzlib_private.h:25,
+                 from .probe/bzip2/huffman.c:22:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdlib.h:26,
+                 from .probe/bzip2/bzlib_private.h:25,
+                 from .probe/bzip2/crctable.c:22:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdlib.h:26,
+                 from .probe/bzip2/bzlib_private.h:25,
+                 from .probe/bzip2/randtable.c:22:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdlib.h:26,
+                 from .probe/bzip2/bzlib_private.h:25,
+                 from .probe/bzip2/compress.c:29:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdlib.h:26,
+                 from .probe/bzip2/bzlib_private.h:25,
+                 from .probe/bzip2/decompress.c:22:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdlib.h:26,
+                 from .probe/bzip2/bzlib_private.h:25,
+                 from .probe/bzip2/bzlib.c:31:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/zlib/zconf.h:420,
+                 from .probe/zlib/zlib.h:34,
+                 from .probe/zlib/test/minigzip.c:18:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/zlib/zconf.h:420,
+                 from .probe/zlib/zlib.h:34,
+                 from .probe/zlib/zutil.h:22,
+                 from .probe/zlib/adler32.c:8:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/zlib/zconf.h:420,
+                 from .probe/zlib/zlib.h:34,
+                 from .probe/zlib/zutil.h:22,
+                 from .probe/zlib/crc32.c:30:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/zlib/zconf.h:420,
+                 from .probe/zlib/zlib.h:34,
+                 from .probe/zlib/zutil.h:22,
+                 from .probe/zlib/deflate.h:16,
+                 from .probe/zlib/deflate.c:52:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/zlib/zconf.h:420,
+                 from .probe/zlib/zlib.h:34,
+                 from .probe/zlib/zutil.h:22,
+                 from .probe/zlib/infback.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/zlib/zconf.h:420,
+                 from .probe/zlib/zlib.h:34,
+                 from .probe/zlib/zutil.h:22,
+                 from .probe/zlib/inffast.c:6:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/zlib/zconf.h:420,
+                 from .probe/zlib/zlib.h:34,
+                 from .probe/zlib/zutil.h:22,
+                 from .probe/zlib/inflate.c:83:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/zlib/zconf.h:420,
+                 from .probe/zlib/zlib.h:34,
+                 from .probe/zlib/zutil.h:22,
+                 from .probe/zlib/inftrees.c:6:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/zlib/zconf.h:420,
+                 from .probe/zlib/zlib.h:34,
+                 from .probe/zlib/zutil.h:22,
+                 from .probe/zlib/deflate.h:16,
+                 from .probe/zlib/trees.c:37:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/zlib/zconf.h:420,
+                 from .probe/zlib/zlib.h:34,
+                 from .probe/zlib/uncompr.c:9:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/zlib/zconf.h:420,
+                 from .probe/zlib/zlib.h:34,
+                 from .probe/zlib/zutil.h:22,
+                 from .probe/zlib/zutil.c:8:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdio.h:28,
+                 from .probe/zlib/gzguts.h:20,
+                 from .probe/zlib/gzclose.c:6:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdio.h:28,
+                 from .probe/zlib/gzguts.h:20,
+                 from .probe/zlib/gzlib.c:6:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdio.h:28,
+                 from .probe/zlib/gzguts.h:20,
+                 from .probe/zlib/gzread.c:6:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdio.h:28,
+                 from .probe/zlib/gzguts.h:20,
+                 from .probe/zlib/gzwrite.c:6:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/zlib/zconf.h:420,
+                 from .probe/zlib/zlib.h:34,
+                 from .probe/zlib/compress.c:9:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/lua/src/lapi.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/errno.h:25,
+                 from .probe/lua/src/lauxlib.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/ctype.h:25,
+                 from .probe/lua/src/lbaselib.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/lua/src/lcode.c:14:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdlib.h:26,
+                 from .probe/lua/src/lcorolib.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/lua/src/luaconf.h:11,
+                 from .probe/lua/src/lua.h:16,
+                 from .probe/lua/src/lctype.h:10,
+                 from .probe/lua/src/lctype.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdio.h:28,
+                 from .probe/lua/src/ldblib.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/string.h:26,
+                 from .probe/lua/src/ldebug.c:15:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/setjmp.h:25,
+                 from .probe/lua/src/ldo.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/lua/src/ldump.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/lua/src/luaconf.h:11,
+                 from .probe/lua/src/lua.h:16,
+                 from .probe/lua/src/lfunc.c:15:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdio.h:28,
+                 from .probe/lua/src/lgc.c:12:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/lua/src/luaconf.h:11,
+                 from .probe/lua/src/lua.h:16,
+                 from .probe/lua/src/linit.c:32:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/ctype.h:25,
+                 from .probe/lua/src/liolib.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/locale.h:25,
+                 from .probe/lua/src/llex.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/lua/src/lmathlib.c:14:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/lua/src/luaconf.h:11,
+                 from .probe/lua/src/lua.h:16,
+                 from .probe/lua/src/lmem.c:15:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdio.h:28,
+                 from .probe/lua/src/loadlib.c:17:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/locale.h:25,
+                 from .probe/lua/src/lobject.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/lua/src/llimits.h:11,
+                 from .probe/lua/src/lopcodes.h:10,
+                 from .probe/lua/src/lopcodes.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/errno.h:25,
+                 from .probe/lua/src/loslib.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/lua/src/lparser.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/string.h:26,
+                 from .probe/lua/src/lstate.c:14:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/string.h:26,
+                 from .probe/lua/src/lstring.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/ctype.h:25,
+                 from .probe/lua/src/lstrlib.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/math.h:27,
+                 from .probe/lua/src/ltable.c:26:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/lua/src/ltablib.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/string.h:26,
+                 from .probe/lua/src/ltm.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdio.h:28,
+                 from .probe/lua/src/lua.c:12:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/lua/src/lundump.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/assert.h:35,
+                 from .probe/lua/src/lutf8lib.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/limits.h:26,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:210,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/syslimits.h:9,
+                 from /nix/store/qxaq7jz61a6zkr2mq49i0zvqip2m2jj8-gcc-15.2.0/lib/gcc/x86_64-unknown-linux-gnu/15.2.0/include/limits.h:34,
+                 from .probe/lua/src/lvm.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/string.h:26,
+                 from .probe/lua/src/lzio.c:13:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/stdio.h:28,
+                 from .probe/bench/cjson_bench.c:2:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/string.h:26,
+                 from .probe/cJSON/cJSON.c:40:
+/nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/features.h:435:4: warning: #warning _FORTIFY_SOURCE requires compiling with optimization (-O) [-Wcpp]
+  435 | #  warning _FORTIFY_SOURCE requires compiling with optimization (-O)
+      |    ^~~~~~~
+.probe/bzip2/bzip2.c: In function ‘applySavedFileAttrToOutputFile’:
+.probe/bzip2/bzip2.c:1073:11: warning: ignoring return value of ‘fchown’ declared with attribute ‘warn_unused_result’ [-Wunused-result]
+ 1073 |    (void) fchown ( fd, fileMetaInfo.st_uid, fileMetaInfo.st_gid );
+      |           ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+.probe/bzip2/bzip2.c: In function ‘applySavedFileAttrToOutputFile’:
+.probe/bzip2/bzip2.c:1073:11: warning: ignoring return value of ‘fchown’ declared with attribute ‘warn_unused_result’ [-Wunused-result]
+ 1073 |    (void) fchown ( fd, fileMetaInfo.st_uid, fileMetaInfo.st_gid );
+      |           ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+== correctness spot-checks ==
+bzip2_ch roundtrip OK
+minigzip_ch roundtrip OK
+bzip2_gccO0 roundtrip OK
+minigzip_gccO0 roundtrip OK
+bzip2_gccO1 roundtrip OK
+minigzip_gccO1 roundtrip OK
+bzip2_gccO2 roundtrip OK
+minigzip_gccO2 roundtrip OK
+== runtime (medians of 5, sequential) ==
+TIME bzip2-ch-compress1+decompress median=8.822s runs=[8.822, 8.765, 8.772, 8.945, 8.867]
+TIME minigzip-ch-gz+gunzip median=3.416s runs=[3.488, 3.437, 3.41, 3.416, 3.411]
+TIME cjson-ch median=3.832s runs=[3.823, 3.832, 3.807, 4.235, 4.314]
+TIME lua-ch-fib median=3.191s runs=[3.191, 3.178, 3.175, 3.199, 3.23]
+TIME lua-ch-numeric median=5.568s runs=[5.564, 5.568, 5.562, 5.654, 5.575]
+TIME lua-ch-churn median=3.255s runs=[3.255, 3.266, 3.342, 2.745, 2.799]
+TIME lua-ch-sort median=2.796s runs=[2.713, 2.791, 2.796, 3.21, 3.117]
+TIME bzip2-gccO0-compress1+decompress median=3.194s runs=[3.343, 3.194, 3.285, 3.19, 2.96]
+TIME minigzip-gccO0-gz+gunzip median=1.213s runs=[1.201, 1.464, 1.289, 1.202, 1.213]
+TIME cjson-gccO0 median=1.787s runs=[2.102, 2.611, 1.782, 1.776, 1.787]
+TIME lua-gccO0-fib median=0.679s runs=[0.688, 0.673, 0.684, 0.677, 0.679]
+TIME lua-gccO0-numeric median=1.590s runs=[1.57, 1.59, 1.574, 1.595, 1.6]
+TIME lua-gccO0-churn median=0.919s runs=[0.922, 0.919, 0.922, 0.908, 0.917]
+TIME lua-gccO0-sort median=0.841s runs=[0.871, 0.841, 0.836, 0.842, 0.841]
+TIME bzip2-gccO1-compress1+decompress median=1.491s runs=[1.559, 1.491, 1.52, 1.488, 1.49]
+TIME minigzip-gccO1-gz+gunzip median=0.746s runs=[0.743, 0.746, 0.755, 0.744, 0.749]
+TIME cjson-gccO1 median=1.847s runs=[1.933, 1.839, 1.93, 1.682, 1.847]
+TIME lua-gccO1-fib median=0.143s runs=[0.169, 0.143, 0.14, 0.146, 0.141]
+TIME lua-gccO1-numeric median=0.358s runs=[0.358, 0.39, 0.388, 0.357, 0.358]
+TIME lua-gccO1-churn median=0.471s runs=[0.471, 0.479, 0.469, 0.464, 0.475]
+TIME lua-gccO1-sort median=0.319s runs=[0.325, 0.317, 0.318, 0.319, 0.325]
+TIME bzip2-gccO2-compress1+decompress median=1.499s runs=[1.495, 1.51, 1.502, 1.499, 1.49]
+TIME minigzip-gccO2-gz+gunzip median=0.719s runs=[0.725, 0.716, 0.765, 0.713, 0.719]
+TIME cjson-gccO2 median=1.856s runs=[1.856, 1.688, 1.608, 1.957, 1.857]
+TIME lua-gccO2-fib median=0.139s runs=[0.153, 0.138, 0.134, 0.139, 0.145]
+TIME lua-gccO2-numeric median=0.311s runs=[0.312, 0.307, 0.313, 0.305, 0.311]
+TIME lua-gccO2-churn median=0.448s runs=[0.449, 0.455, 0.448, 0.444, 0.445]
+TIME lua-gccO2-sort median=0.275s runs=[0.279, 0.276, 0.275, 0.275, 0.273]
+TIME lua-gccO2_jt-all median=0.297s runs=[0.297, 0.297, 0.298, 0.292, 0.292]
+TIME lua-gccO2_jt-fib median=0.137s runs=[0.137, 0.141, 0.137, 0.138, 0.136]
+TIME lua-gccO2_jt-numeric median=0.294s runs=[0.308, 0.298, 0.291, 0.293, 0.294]
+TIME lua-gccO2_jt-churn median=0.441s runs=[0.43, 0.433, 0.441, 0.449, 0.446]
+TIME lua-gccO2_jt-sort median=0.276s runs=[0.274, 0.276, 0.279, 0.283, 0.276]
+== code size / frames / hot-fn analysis ==
+=== .text bytes (size -A) ===
+bzip2_ch	546343
+bzip2_gccO0	106531
+bzip2_gccO1	64023
+bzip2_gccO2	72757
+minigzip_ch	557547
+minigzip_gccO0	87822
+minigzip_gccO1	57210
+minigzip_gccO2	62946
+lua_ch	1335038
+lua_gccO0	267206
+lua_gccO1	168325
+lua_gccO2	205155
+cjson_ch	114647
+cjson_gccO0	22147
+cjson_gccO1	13965
+cjson_gccO2	15729
+lua_gccO2_jt	203891
+total .text (sum of 4 main programs, excl jt): 3697391
+
+=== frames bzip2: chellsey vs gccO0 (top15 chellsey) ===
+[bzip2_ch] nfuncs=202 max=45616 hist={'>8k': 7, '1k-8k': 27, '257-1k': 17, '65-256': 55, '1-64': 52, '0': 44}
+    45616 BZ2_decompress
+    37072 sendMTFValues
+    11520 uncompressStream
+    11264 mainSort
+    11088 testStream
+     8960 BZ2_hbMakeCodeLengths
+     8848 unRLE_obuf_to_output_SMALL
+     6704 unRLE_obuf_to_output_FAST
+     6672 mainQSort3
+     6272 compressStream
+     6176 fallbackSort
+     5888 bzopen_or_bzdopen
+     4720 mainGtU
+     4640 main
+     4288 fallbackQSort3
+[bzip2_gccO0] nfuncs=156 max=4096 hist={'1k-8k': 8, '257-1k': 3, '65-256': 14, '1-64': 49, '0': 82}
+     4096 uncompressStream
+     4096 testStream
+     4096 compressStream
+     4096 bzopen_or_bzdopen
+     4096 BZ2_hbMakeCodeLengths
+     3456 mainSort
+     2144 fallbackSort
+     1408 mainQSort3
+      944 fallbackQSort3
+      384 BZ2_decompress
+      336 generateMTFValues
+      224 uncompress
+      224 sendMTFValues
+      208 compress
+      192 testf
+
+=== frames minigzip: chellsey vs gccO0 (top15 chellsey) ===
+[minigzip_ch] nfuncs=292 max=21648 hist={'>8k': 5, '1k-8k': 40, '257-1k': 56, '65-256': 87, '1-64': 66, '0': 38}
+    21648 inflate
+    16624 gz_uncompress
+    16624 gz_compress
+    12192 inflateBack
+    11152 deflate
+     6800 send_tree
+     5760 deflate_slow
+     5616 compress_block
+     5488 deflate_stored
+     4752 inflate_fast
+     4656 crc32_z
+     4624 deflate_fast
+     3968 inflate_table
+     3616 deflate_rle
+     3600 adler32_z
+[minigzip_gccO0] nfuncs=196 max=4096 hist={'1k-8k': 4, '65-256': 11, '1-64': 108, '0': 73}
+     4096 gz_uncompress
+     4096 gz_compress
+     1104 file_uncompress
+     1072 file_compress
+      240 gzprintf
+      224 inflate_table
+      224 crc32_z
+      192 uncompress2
+      192 compress2
+      112 inflate
+       96 gen_codes
+       88 _tr_flush_block
+       80 main
+       80 deflate
+       72 send_all_trees
+
+=== frames lua: chellsey vs gccO0 (top15 chellsey) ===
+[lua_ch] nfuncs=1278 max=81504 hist={'>8k': 2, '1k-8k': 76, '257-1k': 419, '65-256': 526, '1-64': 156, '0': 99}
+    81504 luaV_execute
+     9232 luaL_loadfilex
+     3792 llex
+     3664 str_pack
+     3120 str_format
+     2656 str_gsub
+     2384 luaV_concat
+     2208 luaV_finishOp
+     2176 luaV_equalobj
+     2096 read_string
+     2016 luaL_traceback
+     2000 setpath
+     1936 os_date
+     1920 luaO_rawarith
+     1824 lua_gc
+[lua_gccO0] nfuncs=1188 max=4096 hist={'1k-8k': 23, '257-1k': 9, '65-256': 97, '1-64': 837, '0': 222}
+     4096 luaL_loadfilex
+     3072 luaV_execute
+     1728 str_gsub
+     1264 luaL_traceback
+     1216 str_pack
+     1216 str_format
+     1216 os_date
+     1152 str_rep
+     1152 searchpath
+     1136 setpath
+     1120 tconcat
+     1120 str_upper
+     1120 str_reverse
+     1120 str_lower
+     1120 str_char
+[lua_gccO2_jt] luaV_execute frame=[120]
+
+=== frames cjson: chellsey vs gccO0 (top15 chellsey) ===
+[cjson_ch] nfuncs=150 max=1968 hist={'1k-8k': 10, '257-1k': 30, '65-256': 47, '1-64': 27, '0': 36}
+     1968 parse_object
+     1920 parse_value
+     1504 parse_string
+     1376 parse_array
+     1328 print_object
+     1232 cJSON_Compare
+     1136 print_number
+     1040 print_string_ptr
+     1040 parse_number
+     1040 cJSON_ParseWithLengthOpts
+      960 utf16_literal_to_utf8
+      960 ensure
+      896 print
+      896 cJSON_Duplicate
+      656 parse_hex4
+[cjson_gccO0] nfuncs=144 max=112 hist={'65-256': 6, '1-64': 80, '0': 58}
+      112 print_number
+      112 cJSON_PrintPreallocated
+       96 cJSON_PrintBuffered
+       80 parse_string
+       80 main
+       72 utf16_literal_to_utf8
+       64 print_string_ptr
+       64 print_object
+       64 cJSON_Compare
+       64 add_item_to_object
+       48 print_array
+       48 parse_object
+       48 parse_array
+       48 get_object_item
+       48 cJSON_ParseWithOpts
+
+=== hot function memop stats ===
+[bzip2_ch]
+  fallbackSort: insns=2045 stack_mem_ops=1229 (60.1%) cmp_imm=0 setcc=33 jmp_indirect=0 call_indirect=0
+  mainSort: insns=3670 stack_mem_ops=2343 (63.8%) cmp_imm=0 setcc=45 jmp_indirect=0 call_indirect=0
+[bzip2_gccO1]
+  mainSort: insns=1058 stack_mem_ops=191 (18.1%) cmp_imm=28 setcc=0 jmp_indirect=0 call_indirect=0
+  fallbackSort: insns=723 stack_mem_ops=64 (8.9%) cmp_imm=15 setcc=0 jmp_indirect=0 call_indirect=0
+[minigzip_ch]
+  longest_match: insns=1144 stack_mem_ops=703 (61.5%) cmp_imm=0 setcc=33 jmp_indirect=0 call_indirect=0
+  deflate_fast: insns=2194 stack_mem_ops=1337 (60.9%) cmp_imm=0 setcc=25 jmp_indirect=0 call_indirect=0
+  deflate_slow: insns=2787 stack_mem_ops=1675 (60.1%) cmp_imm=0 setcc=37 jmp_indirect=0 call_indirect=0
+[minigzip_gccO1]
+  longest_match: insns=156 stack_mem_ops=16 (10.3%) cmp_imm=0 setcc=0 jmp_indirect=0 call_indirect=0
+  deflate_slow: insns=351 stack_mem_ops=2 (0.6%) cmp_imm=16 setcc=2 jmp_indirect=0 call_indirect=0
+  deflate_fast: insns=267 stack_mem_ops=0 (0.0%) cmp_imm=10 setcc=2 jmp_indirect=0 call_indirect=0
+[lua_ch]
+  luaV_execute: insns=36890 stack_mem_ops=22240 (60.3%) cmp_imm=0 setcc=373 jmp_indirect=0 call_indirect=0
+[lua_gccO1]
+  luaV_execute: insns=3731 stack_mem_ops=508 (13.6%) cmp_imm=156 setcc=40 jmp_indirect=1 call_indirect=0
+[lua_gccO2]
+  luaV_execute: insns=4301 stack_mem_ops=373 (8.7%) cmp_imm=189 setcc=37 jmp_indirect=1 call_indirect=0
+[lua_gccO2_jt]
+  luaV_execute: insns=3829 stack_mem_ops=292 (7.6%) cmp_imm=165 setcc=31 jmp_indirect=8 call_indirect=0
+[cjson_ch]
+  cJSON_ParseWithLengthOpts: insns=524 stack_mem_ops=286 (54.6%) cmp_imm=0 setcc=13 jmp_indirect=0 call_indirect=0
+[cjson_gccO1]
+  cJSON_ParseWithLengthOpts: insns=111 stack_mem_ops=24 (21.6%) cmp_imm=4 setcc=0 jmp_indirect=0 call_indirect=0
+== compile time + RSS ==
+chellsey cJSON(1 TU)	rc=1	wall=0.13s	GNUtime_elapsed=0.12s	peakRSS=14.0MiB
+  err: /nix/store/s2946bl9ciwzhafd66jhansrmxq9xhqm-binutils-2.46/bin/ld.bfd: /nix/store/57iz36553175g3178pvxjij8z5rcsd4n-glibc-2.42-61/lib/Scrt1.o: in function `_start':
+(.text+0x1b): undefined reference to `main'
+/nix/store/s2946bl9ciwzhafd66jhansrmxq9xhqm-binutils-2.46/bin/ld.bfd: /tmp/nix-shell.yb0eOS/c
+gcc-O0 cJSON(1 TU)	rc=1	wall=0.17s	GNUtime_elapsed=0.16s	peakRSS=45.4MiB
+  err: In file included from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/bits/libc-header-start.h:33,
+                 from /nix/store/15h9askp4k1lx44d9871wid23j2a8ijp-glibc-2.42-61-dev/include/string.h:26,
+                 from .probe/cJSON/cJSON.c:40:
+/nix/store/15h9askp4k1lx44d
+gcc-O2 cJSON(1 TU)	rc=1	wall=0.44s	GNUtime_elapsed=0.44s	peakRSS=55.6MiB
+  err: /nix/store/s2946bl9ciwzhafd66jhansrmxq9xhqm-binutils-2.46/bin/ld.bfd: /nix/store/57iz36553175g3178pvxjij8z5rcsd4n-glibc-2.42-61/lib/Scrt1.o: in function `_start':
+(.text+0x1b): undefined reference to `main'
+collect2: error: ld returned 1 exit status
+Command exited with non-zero status 1
+0.44 56928
+
+chellsey bzip2(8 TU)	rc=0	wall=0.42s	GNUtime_elapsed=0.42s	peakRSS=25.4MiB
+gcc-O0 bzip2(8 TU)	rc=0	wall=0.50s	GNUtime_elapsed=0.50s	peakRSS=46.9MiB
+gcc-O2 bzip2(8 TU)	rc=0	wall=2.16s	GNUtime_elapsed=2.15s	peakRSS=81.7MiB
+chellsey zlib-minigzip(16 TU)	rc=0	wall=0.71s	GNUtime_elapsed=0.71s	peakRSS=42.6MiB
+gcc-O0 zlib-minigzip(16 TU)	rc=0	wall=0.75s	GNUtime_elapsed=0.74s	peakRSS=43.2MiB
+gcc-O2 zlib-minigzip(16 TU)	rc=0	wall=2.05s	GNUtime_elapsed=2.05s	peakRSS=55.6MiB
+chellsey lua(33 TU)	rc=0	wall=1.78s	GNUtime_elapsed=1.78s	peakRSS=83.8MiB
+gcc-O0 lua(33 TU)	rc=0	wall=1.90s	GNUtime_elapsed=1.90s	peakRSS=60.0MiB
+gcc-O2 lua(33 TU)	rc=0	wall=5.43s	GNUtime_elapsed=5.43s	peakRSS=80.9MiB
+DONE
