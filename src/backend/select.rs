@@ -25,9 +25,9 @@ use super::regalloc::{
 };
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
-    self, AbiParam, BlockCall, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId, GlobalDecl,
-    GlobalId, GlobalInit, IBinOp, IPred, IdTable, InstKind, RegId, Signature, Signedness, SlotId,
-    Terminator, Type, Value,
+    self, AbiParam, BlockCall, BlockId, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId,
+    GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdTable, InstKind, RegId, Signature,
+    Signedness, SlotId, Terminator, Type, Value,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -2449,6 +2449,30 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
     })
 }
 
+// A compare fused into its block's CondBr (I7a): the compare is the
+// block's last instruction and feeds only the branch.
+enum FusedCmp {
+    Int { pred: IPred, lhs: VOperand, rhs: VOperand },
+    Float { pred: FPred, lhs: VOperand, rhs: VOperand, ty: Type },
+}
+
+fn inv_cc(cc: Cc) -> Cc {
+    match cc {
+        Cc::E => Cc::Ne,
+        Cc::Ne => Cc::E,
+        Cc::L => Cc::Ge,
+        Cc::Ge => Cc::L,
+        Cc::Le => Cc::G,
+        Cc::G => Cc::Le,
+        Cc::B => Cc::Ae,
+        Cc::Ae => Cc::B,
+        Cc::Be => Cc::A,
+        Cc::A => Cc::Be,
+        Cc::P => Cc::Np,
+        Cc::Np => Cc::P,
+    }
+}
+
 // Stack-only assignment for the virtual CFG: every virtual register's
 // home is a (shared) spill slot planned over the block IR, and each
 // virtual instruction expands through the fixed scratch registers rax/rcx
@@ -2653,12 +2677,52 @@ impl VFuncSel<'_> {
                 code.push(MInst::RepMovsb);
             }
         }
+        // Compare-and-branch fusion (I7a): a compare defined by the last
+        // inst of a CondBr block, whose result feeds only that branch
+        // (not the edges' arguments), emits cmp+jcc directly.
+        let mut fused: HashMap<BlockId, FusedCmp> = HashMap::new();
         for block in &self.vfunc.blocks {
+            let VTerm::CondBr { cond, then_bb, else_bb } = &block.term else {
+                continue;
+            };
+            let (VOperand::Reg(cr), Some(last)) = (cond, block.insts.last()) else {
+                continue;
+            };
+            if last.dst() != Some(*cr) {
+                continue;
+            }
+            if then_bb
+                .args
+                .iter()
+                .chain(&else_bb.args)
+                .any(|a| a.reg() == Some(*cr))
+            {
+                continue;
+            }
+            let entry = match &last.kind {
+                VInstKind::ICmp { pred, lhs, rhs, .. } => {
+                    FusedCmp::Int { pred: *pred, lhs: *lhs, rhs: *rhs }
+                }
+                VInstKind::FCmp { pred, lhs, rhs, ty, .. }
+                    if matches!(ty, Type::F32 | Type::F64) =>
+                {
+                    FusedCmp::Float { pred: *pred, lhs: *lhs, rhs: *rhs, ty: *ty }
+                }
+                _ => continue,
+            };
+            fused.insert(block.id, entry);
+        }
+        for (bi, block) in self.vfunc.blocks.iter().enumerate() {
             code.push(MInst::Label(LabelId::from(block.id)));
-            for inst in &block.insts {
+            let next = self.vfunc.blocks.get(bi + 1).map(|b| b.id);
+            let fused_here = fused.get(&block.id);
+            for (ii, inst) in block.insts.iter().enumerate() {
+                if fused_here.is_some() && ii + 1 == block.insts.len() {
+                    continue; // fused into the terminator's branch
+                }
                 self.inst(inst, &mut code)?;
             }
-            self.term(&block.term, &mut code)?;
+            self.term(&block.term, next, fused_here, &mut code)?;
         }
         Ok(code)
     }
@@ -3390,9 +3454,21 @@ impl VFuncSel<'_> {
                 self.store_result(*dst, result, code)
             }
             VInstKind::ICmp { dst, pred, lhs, rhs, .. } => {
-                let src = self.load_rhs(rhs, Reg::Rax, code)?;
-                self.load_operand(lhs, Reg::Rax, code)?;
-                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src });
+                match rhs {
+                    VOperand::Const(imm) if i32::try_from(*imm).is_ok() => {
+                        self.load_operand(lhs, Reg::Rax, code)?;
+                        code.push(MInst::AluImm {
+                            op: AluOp::Cmp,
+                            dst: Reg::Rax,
+                            imm: *imm as i32,
+                        });
+                    }
+                    _ => {
+                        let src = self.load_rhs(rhs, Reg::Rax, code)?;
+                        self.load_operand(lhs, Reg::Rax, code)?;
+                        code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src });
+                    }
+                }
                 code.push(MInst::SetCc { cc: cc_of(*pred), dst: Reg::Rax });
                 code.push(MInst::Extend {
                     dst: Reg::Rax,
@@ -3902,7 +3978,123 @@ impl VFuncSel<'_> {
         }
     }
 
-    fn term(&self, term: &VTerm, code: &mut Vec<MInst>) -> Result<()> {
+    // Fused integer compare-branch: cmp then one conditional jump to the
+    // then-edge (or its inverse to the else-edge when then falls through).
+    fn fused_int_branch(
+        &self,
+        pred: IPred,
+        lhs: &VOperand,
+        rhs: &VOperand,
+        then_bb: &VEdge,
+        else_bb: &VEdge,
+        then_next: bool,
+        else_next: bool,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        match rhs {
+            VOperand::Const(0) => {
+                self.load_operand(lhs, Reg::Rax, code)?;
+                code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
+            }
+            VOperand::Const(imm) if i32::try_from(*imm).is_ok() => {
+                self.load_operand(lhs, Reg::Rax, code)?;
+                code.push(MInst::AluImm { op: AluOp::Cmp, dst: Reg::Rax, imm: *imm as i32 });
+            }
+            _ => {
+                let src = self.load_rhs(rhs, Reg::Rax, code)?;
+                self.load_operand(lhs, Reg::Rax, code)?;
+                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src });
+            }
+        }
+        let cc = cc_of(pred);
+        if then_next {
+            code.push(MInst::JmpCc { cc: inv_cc(cc), target: self.edge_label_v(else_bb) });
+        } else {
+            code.push(MInst::JmpCc { cc, target: self.edge_label_v(then_bb) });
+            self.edge_moves_v(else_bb, code)?;
+            if !else_next {
+                code.push(MInst::Jmp(LabelId::from(else_bb.block)));
+            }
+        }
+        Ok(())
+    }
+
+    // Fused float compare-branch, preserving the setcc path's semantics
+    // exactly: ordered predicates are one cc on the (possibly swapped)
+    // ucomi flags; OEq also requires ordered (not PF), UNe is its dual.
+    fn fused_float_branch(
+        &self,
+        pred: FPred,
+        lhs: &VOperand,
+        rhs: &VOperand,
+        ty: Type,
+        then_bb: &VEdge,
+        else_bb: &VEdge,
+        then_next: bool,
+        else_next: bool,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        let width = fwidth(ty, &self.func.span)?;
+        let rhs_x = self.load_rhs_xmm(rhs, Xmm::X0, width, code)?;
+        self.load_xmm_operand(lhs, width, Xmm::X0, code)?;
+        let (swap, cc) = fcmp_flags(pred);
+        let (a, b) = if swap {
+            (rhs_x, Xmm::X0)
+        } else {
+            (Xmm::X0, rhs_x)
+        };
+        code.push(MInst::Ucomi { width, a, b });
+        match pred {
+            FPred::OEq => {
+                // true iff ordered-equal (ZF set, PF clear)
+                if then_next {
+                    code.push(MInst::JmpCc { cc: Cc::Ne, target: self.edge_label_v(else_bb) });
+                    code.push(MInst::JmpCc { cc: Cc::P, target: self.edge_label_v(else_bb) });
+                } else {
+                    code.push(MInst::JmpCc { cc: Cc::P, target: self.edge_label_v(else_bb) });
+                    code.push(MInst::JmpCc { cc: Cc::E, target: self.edge_label_v(then_bb) });
+                    self.edge_moves_v(else_bb, code)?;
+                    if !else_next {
+                        code.push(MInst::Jmp(LabelId::from(else_bb.block)));
+                    }
+                }
+            }
+            FPred::UNe => {
+                // true iff unordered or not-equal (the dual of OEq)
+                if then_next {
+                    code.push(MInst::JmpCc { cc: Cc::P, target: self.edge_label_v(then_bb) });
+                    code.push(MInst::JmpCc { cc: Cc::E, target: self.edge_label_v(else_bb) });
+                } else {
+                    code.push(MInst::JmpCc { cc: Cc::P, target: self.edge_label_v(then_bb) });
+                    code.push(MInst::JmpCc { cc: Cc::Ne, target: self.edge_label_v(then_bb) });
+                    self.edge_moves_v(else_bb, code)?;
+                    if !else_next {
+                        code.push(MInst::Jmp(LabelId::from(else_bb.block)));
+                    }
+                }
+            }
+            _ => {
+                if then_next {
+                    code.push(MInst::JmpCc { cc: inv_cc(cc), target: self.edge_label_v(else_bb) });
+                } else {
+                    code.push(MInst::JmpCc { cc, target: self.edge_label_v(then_bb) });
+                    self.edge_moves_v(else_bb, code)?;
+                    if !else_next {
+                        code.push(MInst::Jmp(LabelId::from(else_bb.block)));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn term(
+        &self,
+        term: &VTerm,
+        next: Option<BlockId>,
+        fused: Option<&FusedCmp>,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
         match term {
             VTerm::Ret(v) => {
                 if let Some(v) = v {
@@ -3958,14 +4150,56 @@ impl VFuncSel<'_> {
             }
             VTerm::Br(edge) => {
                 self.edge_moves_v(edge, code)?;
-                code.push(MInst::Jmp(LabelId::from(edge.block)));
+                if Some(edge.block) != next {
+                    code.push(MInst::Jmp(LabelId::from(edge.block)));
+                }
             }
             VTerm::CondBr { cond, then_bb, else_bb } => {
-                self.load_operand(cond, Reg::Rax, code)?;
-                code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
-                code.push(MInst::JmpCc { cc: Cc::Ne, target: self.edge_label_v(then_bb) });
-                self.edge_moves_v(else_bb, code)?;
-                code.push(MInst::Jmp(LabelId::from(else_bb.block)));
+                let distinct = then_bb.block != else_bb.block;
+                // Fallthrough is only sound when no stub will be emitted
+                // between this terminator and the next block: a stubbed
+                // edge (one carrying arguments) sits in between, so the
+                // fallthrough path must not be taken across it. The else
+                // edge's transfers run inline after the jump, so falling
+                // through to it is fine with arguments; the then edge
+                // transfers would be skipped entirely, so then-fallthrough
+                // requires empty then-args.
+                let then_next = distinct
+                    && Some(then_bb.block) == next
+                    && then_bb.args.is_empty()
+                    && else_bb.args.is_empty();
+                let else_next = distinct && Some(else_bb.block) == next && then_bb.args.is_empty();
+                match fused {
+                    Some(FusedCmp::Int { pred, lhs, rhs }) => {
+                        self.fused_int_branch(
+                            *pred, lhs, rhs, then_bb, else_bb, then_next, else_next, code,
+                        )?;
+                    }
+                    Some(FusedCmp::Float { pred, lhs, rhs, ty }) => {
+                        self.fused_float_branch(
+                            *pred, lhs, rhs, *ty, then_bb, else_bb, then_next, else_next, code,
+                        )?;
+                    }
+                    None => {
+                        self.load_operand(cond, Reg::Rax, code)?;
+                        code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
+                        if then_next {
+                            code.push(MInst::JmpCc {
+                                cc: Cc::E,
+                                target: self.edge_label_v(else_bb),
+                            });
+                        } else {
+                            code.push(MInst::JmpCc {
+                                cc: Cc::Ne,
+                                target: self.edge_label_v(then_bb),
+                            });
+                            self.edge_moves_v(else_bb, code)?;
+                            if !else_next {
+                                code.push(MInst::Jmp(LabelId::from(else_bb.block)));
+                            }
+                        }
+                    }
+                }
             }
             VTerm::Switch { scrut, signed, cases, default } => {
                 emit_switch(
