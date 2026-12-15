@@ -3,7 +3,7 @@
 //!
 //! Operand types restrict each opcode to legal x86-64 forms: allocatable
 //! registers exclude `rsp`/`rbp` so ordinary instructions cannot clobber frame
-//! state and plain `[reg]` operands never hit ModRM SIB/RIP escapes; scalar
+//! state. Address operands handle ModRM and SIB escapes explicitly. Scalar
 //! widths and load extensions are closed enums rather than raw byte counts.
 
 use std::fmt;
@@ -390,14 +390,49 @@ impl From<BlockId> for LabelId {
     }
 }
 
-/// Legal memory operand: a local frame slot, incoming stack parameter,
-/// outgoing stack argument, or plain register-indirect pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddrBase {
+    Reg(Reg),
+    Rbp,
+    Rsp,
+}
+
+impl AddrBase {
+    fn code(self) -> u8 {
+        match self {
+            Self::Reg(reg) => reg.code(),
+            Self::Rbp => RBP_CODE,
+            Self::Rsp => RSP_CODE,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Reg(reg) => reg.name64(),
+            Self::Rbp => "rbp",
+            Self::Rsp => "rsp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Scale {
+    One = 0,
+    Two = 1,
+    Four = 2,
+    Eight = 3,
+}
+
+/// Legal memory operand. An indexed operand uses a value GPR for its index
+/// so rsp cannot collide with the SIB encoding for an absent index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mem {
     Frame(FrameOffset),
     Incoming(IncomingOffset),
     Outgoing(OutgoingOffset),
     Indirect(Reg),
+    Indexed { base: AddrBase, index: Reg, scale: Scale, disp: i32 },
 }
 
 impl Mem {
@@ -406,6 +441,7 @@ impl Mem {
             Self::Frame(_) | Self::Incoming(_) => RBP_CODE,
             Self::Outgoing(_) => RSP_CODE,
             Self::Indirect(reg) => reg.code(),
+            Self::Indexed { base, .. } => base.code(),
         }
     }
 }
@@ -417,6 +453,15 @@ impl fmt::Display for Mem {
             Self::Incoming(off) => write!(f, "[rbp+{}]", off.disp()),
             Self::Outgoing(off) => write!(f, "[rsp+{}]", off.disp()),
             Self::Indirect(reg) => write!(f, "[{}]", reg.name64()),
+            Self::Indexed { base, index, scale, disp } => {
+                write!(
+                    f,
+                    "[{}+{}*{}{disp:+}]",
+                    base.name(),
+                    index.name64(),
+                    1u8 << *scale as u8
+                )
+            }
         }
     }
 }
@@ -433,6 +478,17 @@ pub enum AluOp {
 }
 
 impl AluOp {
+    fn imm_extension(self) -> u8 {
+        match self {
+            Self::Add => 0,
+            Self::Or => 1,
+            Self::And => 4,
+            Self::Sub => 5,
+            Self::Xor => 6,
+            Self::Cmp => 7,
+        }
+    }
+
     fn encoding(self) -> (u8, &'static str) {
         match self {
             AluOp::Add => (0x01, "add"),
@@ -531,6 +587,7 @@ pub enum MInst {
     LoadGotTls { dst: Reg, sym: String },
     LeaRsp { dst: Reg, offset: OutgoingOffset },
     Alu { op: AluOp, dst: Reg, src: Reg },
+    AluImm { op: AluOp, dst: Reg, imm: i32 },
     IMul { dst: Reg, src: Reg },
     Cqo,
     Idiv { src: Reg },
@@ -540,8 +597,11 @@ pub enum MInst {
     Extend { dst: Reg, src: Reg, width: NarrowWidth, ext: Extend },
     Label(LabelId),
     Jmp(LabelId),
+    JmpIndirect { target: Reg },
+    JmpMem { addr: Mem },
     JmpCc { cc: Cc, target: LabelId },
     Test { a: Reg, b: Reg },
+    TestImm { reg: Reg, imm: i32 },
     Call { callee: String },
     // `movss`/`movsd` between an xmm register and memory
     FLoad { dst: Xmm, addr: Mem, width: FloatWidth },
@@ -742,7 +802,19 @@ impl Encoder {
     }
 
     fn rex(&mut self, wide: bool, reg: u8, rm: u8, force: bool) {
-        let rex = 0x40 | ((wide as u8) << 3) | ((reg >> 3) << 2) | (rm >> 3);
+        self.rex_bits(wide, reg, 0, rm, force);
+    }
+
+    fn rex_mem(&mut self, wide: bool, reg: u8, addr: Mem, force: bool) {
+        let index = match addr {
+            Mem::Indexed { index, .. } => index.code(),
+            _ => 0,
+        };
+        self.rex_bits(wide, reg, index, addr.base_code(), force);
+    }
+
+    fn rex_bits(&mut self, wide: bool, reg: u8, index: u8, rm: u8, force: bool) {
+        let rex = 0x40 | ((wide as u8) << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (rm >> 3);
         if rex != 0x40 || force {
             self.b(rex);
         }
@@ -783,18 +855,38 @@ impl Encoder {
         }
     }
 
+    fn mem_indexed(&mut self, reg: u8, base: u8, index: Reg, scale: Scale, disp: i32) {
+        let mode = if disp == 0 && base & 7 != 5 {
+            0
+        } else if i8::try_from(disp).is_ok() {
+            1
+        } else {
+            2
+        };
+        self.modrm(mode, reg, 4);
+        self.b((scale as u8) << 6 | ((index.code() & 7) << 3) | (base & 7));
+        match mode {
+            1 => self.b(disp as u8),
+            2 => self.le32(disp),
+            _ => {}
+        }
+    }
+
     fn mem(&mut self, reg: u8, addr: Mem) {
         match addr {
             Mem::Frame(off) => self.mem_rbp(reg, off.disp()),
             Mem::Incoming(off) => self.mem_rbp(reg, off.disp()),
             Mem::Outgoing(off) => self.mem_rsp(reg, off.disp()),
             Mem::Indirect(base) => self.mem_indirect(reg, base.code()),
+            Mem::Indexed { base, index, scale, disp } => {
+                self.mem_indexed(reg, base.code(), index, scale, disp)
+            }
         }
     }
 
     // an x87 memory form: `opcode /ext`, REX only for an extended base
     fn x87_mem(&mut self, opcode: u8, ext: u8, addr: Mem) {
-        self.rex(false, 0, addr.base_code(), false);
+        self.rex_mem(false, 0, addr, false);
         self.b(opcode);
         self.mem(ext, addr);
     }
@@ -878,7 +970,7 @@ impl InstSink for Encoder {
                     mode,
                     LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Zero }
                 );
-                self.rex(wide, dst.code(), addr.base_code(), false);
+                self.rex_mem(wide, dst.code(), addr, false);
                 match mode {
                     LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Zero }
                     | LoadMode::Qword => self.b(0x8B),
@@ -895,10 +987,10 @@ impl InstSink for Encoder {
                 }
                 // Addressing `sil`/`dil` requires an explicit REX prefix even
                 // when no REX.W/R/B bits are set.
-                self.rex(
+                self.rex_mem(
                     width == ScalarWidth::B8,
                     src.code(),
-                    addr.base_code(),
+                    addr,
                     width == ScalarWidth::B1 && src.code() >= 4,
                 );
                 self.b(if width == ScalarWidth::B1 { 0x88 } else { 0x89 });
@@ -910,7 +1002,7 @@ impl InstSink for Encoder {
                 self.mem_rbp(dst.code(), offset.disp());
             }
             MInst::Lea { dst, addr } => {
-                self.rex_w(dst.code(), addr.base_code());
+                self.rex_mem(true, dst.code(), addr, false);
                 self.b(0x8D);
                 self.mem(dst.code(), addr);
             }
@@ -984,6 +1076,23 @@ impl InstSink for Encoder {
                 self.b(op.encoding().0);
                 self.modrm(0b11, src.code(), dst.code());
             }
+            MInst::AluImm { op, dst, imm } => {
+                let ext = op.imm_extension();
+                self.rex_w(0, dst.code());
+                if let Ok(short) = i8::try_from(imm) {
+                    self.b(0x83);
+                    self.modrm(3, ext, dst.code());
+                    self.b(short as u8);
+                } else {
+                    if dst == Reg::Rax {
+                        self.b(0x05 + 8 * ext);
+                    } else {
+                        self.b(0x81);
+                        self.modrm(3, ext, dst.code());
+                    }
+                    self.le32(imm);
+                }
+            }
             MInst::IMul { dst, src } => {
                 self.rex_w(dst.code(), src.code());
                 self.b(0x0F);
@@ -1045,6 +1154,16 @@ impl InstSink for Encoder {
                 self.fixups.push((self.out.len(), target));
                 self.le32(0);
             }
+            MInst::JmpIndirect { target } => {
+                self.rex(false, 0, target.code(), false);
+                self.b(0xff);
+                self.modrm(3, 4, target.code());
+            }
+            MInst::JmpMem { addr } => {
+                self.rex_mem(false, 0, addr, false);
+                self.b(0xff);
+                self.mem(4, addr);
+            }
             MInst::JmpCc { cc, target } => {
                 self.b(0x0F);
                 self.b(0x80 + cc.encoding().0);
@@ -1055,6 +1174,16 @@ impl InstSink for Encoder {
                 self.rex_w(b.code(), a.code());
                 self.b(0x85);
                 self.modrm(0b11, b.code(), a.code());
+            }
+            MInst::TestImm { reg, imm } => {
+                self.rex_w(0, reg.code());
+                if reg == Reg::Rax {
+                    self.b(0xa9);
+                } else {
+                    self.b(0xf7);
+                    self.modrm(3, 0, reg.code());
+                }
+                self.le32(imm);
             }
             MInst::Call { ref callee } => {
                 self.b(0xE8);
@@ -1070,13 +1199,13 @@ impl InstSink for Encoder {
             // SSE forms: the mandatory prefix precedes REX, then `0F op`.
             MInst::FLoad { dst, addr, width } => {
                 self.b(sse_prefix(width).0);
-                self.rex(false, dst.code(), addr.base_code(), false);
+                self.rex_mem(false, dst.code(), addr, false);
                 self.out.extend_from_slice(&[0x0F, 0x10]);
                 self.mem(dst.code(), addr);
             }
             MInst::FStore { addr, src, width } => {
                 self.b(sse_prefix(width).0);
-                self.rex(false, src.code(), addr.base_code(), false);
+                self.rex_mem(false, src.code(), addr, false);
                 self.out.extend_from_slice(&[0x0F, 0x11]);
                 self.mem(src.code(), addr);
             }
@@ -1310,6 +1439,9 @@ impl InstSink for AsmRenderer {
                     src.name64()
                 );
             }
+            MInst::AluImm { op, dst, imm } => {
+                let _ = write!(self.out, "{} {}, {imm}", op.encoding().1, dst.name64());
+            }
             MInst::IMul { dst, src } => {
                 let _ = write!(self.out, "imul {}, {}", dst.name64(), src.name64());
             }
@@ -1350,11 +1482,20 @@ impl InstSink for AsmRenderer {
             MInst::Jmp(LabelId(n)) => {
                 let _ = write!(self.out, "jmp bb{n}");
             }
+            MInst::JmpIndirect { target } => {
+                let _ = write!(self.out, "jmp {}", target.name64());
+            }
+            MInst::JmpMem { addr } => {
+                let _ = write!(self.out, "jmp qword ptr {addr}");
+            }
             MInst::JmpCc { cc, target: LabelId(n) } => {
                 let _ = write!(self.out, "j{} bb{n}", cc.encoding().1);
             }
             MInst::Test { a, b } => {
                 let _ = write!(self.out, "test {}, {}", a.name64(), b.name64());
+            }
+            MInst::TestImm { reg, imm } => {
+                let _ = write!(self.out, "test {}, {imm}", reg.name64());
             }
             MInst::Call { callee } => {
                 let _ = write!(self.out, "call {callee}");
@@ -1455,6 +1596,302 @@ mod tests {
         let mut renderer = AsmRenderer::new("golden");
         renderer.emit(&inst);
         assert_eq!(renderer.finish().lines().last().unwrap().trim(), asm);
+    }
+
+    fn assert_golden(inst: MInst, hex: &str, asm: &str) {
+        let bytes: Vec<_> = hex
+            .split_whitespace()
+            .map(|byte| u8::from_str_radix(byte, 16).unwrap())
+            .collect();
+        check_encoding(inst, &bytes, asm);
+    }
+
+    #[test]
+    fn indexed_and_immediate_encodings_match_gnu_as() {
+        use Reg::*;
+        let sign32 = LoadMode::from_width(ScalarWidth::B4, Extend::Sign);
+        // GNU as --64 byte fixtures. Each row uses the same GPR as index and destination.
+        for (base, rows) in [
+            (
+                AddrBase::Rsp,
+                [
+                    "48 63 04 84",
+                    "48 63 0c 8c",
+                    "48 63 14 94",
+                    "48 63 1c 9c",
+                    "48 63 34 b4",
+                    "48 63 3c bc",
+                    "4e 63 04 84",
+                    "4e 63 0c 8c",
+                    "4e 63 14 94",
+                    "4e 63 1c 9c",
+                    "4e 63 24 a4",
+                    "4e 63 2c ac",
+                    "4e 63 34 b4",
+                    "4e 63 3c bc",
+                ],
+            ),
+            (
+                AddrBase::Rbp,
+                [
+                    "48 63 44 85 00",
+                    "48 63 4c 8d 00",
+                    "48 63 54 95 00",
+                    "48 63 5c 9d 00",
+                    "48 63 74 b5 00",
+                    "48 63 7c bd 00",
+                    "4e 63 44 85 00",
+                    "4e 63 4c 8d 00",
+                    "4e 63 54 95 00",
+                    "4e 63 5c 9d 00",
+                    "4e 63 64 a5 00",
+                    "4e 63 6c ad 00",
+                    "4e 63 74 b5 00",
+                    "4e 63 7c bd 00",
+                ],
+            ),
+            (
+                AddrBase::Reg(R12),
+                [
+                    "49 63 04 84",
+                    "49 63 0c 8c",
+                    "49 63 14 94",
+                    "49 63 1c 9c",
+                    "49 63 34 b4",
+                    "49 63 3c bc",
+                    "4f 63 04 84",
+                    "4f 63 0c 8c",
+                    "4f 63 14 94",
+                    "4f 63 1c 9c",
+                    "4f 63 24 a4",
+                    "4f 63 2c ac",
+                    "4f 63 34 b4",
+                    "4f 63 3c bc",
+                ],
+            ),
+            (
+                AddrBase::Reg(R13),
+                [
+                    "49 63 44 85 00",
+                    "49 63 4c 8d 00",
+                    "49 63 54 95 00",
+                    "49 63 5c 9d 00",
+                    "49 63 74 b5 00",
+                    "49 63 7c bd 00",
+                    "4f 63 44 85 00",
+                    "4f 63 4c 8d 00",
+                    "4f 63 54 95 00",
+                    "4f 63 5c 9d 00",
+                    "4f 63 64 a5 00",
+                    "4f 63 6c ad 00",
+                    "4f 63 74 b5 00",
+                    "4f 63 7c bd 00",
+                ],
+            ),
+        ] {
+            for (reg, hex) in Reg::ALL.into_iter().zip(rows) {
+                let addr = Mem::Indexed { base, index: reg, scale: Scale::Four, disp: 0 };
+                assert_golden(
+                    MInst::Load { dst: reg, addr, mode: sign32 },
+                    hex,
+                    &format!("movsxd {}, dword ptr {addr}", reg.name64()),
+                );
+            }
+        }
+        let jumps = [
+            "ff e0", "ff e1", "ff e2", "ff e3", "ff e6", "ff e7", "41 ff e0", "41 ff e1",
+            "41 ff e2", "41 ff e3", "41 ff e4", "41 ff e5", "41 ff e6", "41 ff e7",
+        ];
+        let memory_jumps = [
+            "42 ff 24 a0",
+            "42 ff 24 a1",
+            "42 ff 24 a2",
+            "42 ff 24 a3",
+            "42 ff 24 a6",
+            "42 ff 24 a7",
+            "43 ff 24 a0",
+            "43 ff 24 a1",
+            "43 ff 24 a2",
+            "43 ff 24 a3",
+            "43 ff 24 a4",
+            "43 ff 64 a5 00",
+            "43 ff 24 a6",
+            "43 ff 24 a7",
+        ];
+        for ((reg, jump), memory_jump) in Reg::ALL.into_iter().zip(jumps).zip(memory_jumps) {
+            assert_golden(
+                MInst::JmpIndirect { target: reg },
+                jump,
+                &format!("jmp {}", reg.name64()),
+            );
+            let addr = Mem::Indexed {
+                base: AddrBase::Reg(reg),
+                index: R12,
+                scale: Scale::Four,
+                disp: 0,
+            };
+            assert_golden(
+                MInst::JmpMem { addr },
+                memory_jump,
+                &format!("jmp qword ptr {addr}"),
+            );
+        }
+        for (scale, disp, hex, asm) in [
+            (Scale::One, 0, "4f 8d 14 3e", "lea r10, [r14+r15*1+0]"),
+            (
+                Scale::Two,
+                -128,
+                "4f 8d 54 7e 80",
+                "lea r10, [r14+r15*2-128]",
+            ),
+            (
+                Scale::Four,
+                127,
+                "4f 8d 54 be 7f",
+                "lea r10, [r14+r15*4+127]",
+            ),
+            (
+                Scale::Eight,
+                128,
+                "4f 8d 94 fe 80 00 00 00",
+                "lea r10, [r14+r15*8+128]",
+            ),
+            (
+                Scale::Eight,
+                -129,
+                "4f 8d 94 fe 7f ff ff ff",
+                "lea r10, [r14+r15*8-129]",
+            ),
+        ] {
+            let addr = Mem::Indexed { base: AddrBase::Reg(R14), index: R15, scale, disp };
+            assert_golden(MInst::Lea { dst: R10, addr }, hex, asm);
+        }
+        for (op, mnemonic, accumulator, short, long) in [
+            (
+                AluOp::Add,
+                "add",
+                "48 05 80 00 00 00",
+                "49 83 c7 80",
+                "49 81 c7 7f ff ff ff",
+            ),
+            (
+                AluOp::Sub,
+                "sub",
+                "48 2d 80 00 00 00",
+                "49 83 ef 80",
+                "49 81 ef 7f ff ff ff",
+            ),
+            (
+                AluOp::And,
+                "and",
+                "48 25 80 00 00 00",
+                "49 83 e7 80",
+                "49 81 e7 7f ff ff ff",
+            ),
+            (
+                AluOp::Or,
+                "or",
+                "48 0d 80 00 00 00",
+                "49 83 cf 80",
+                "49 81 cf 7f ff ff ff",
+            ),
+            (
+                AluOp::Xor,
+                "xor",
+                "48 35 80 00 00 00",
+                "49 83 f7 80",
+                "49 81 f7 7f ff ff ff",
+            ),
+            (
+                AluOp::Cmp,
+                "cmp",
+                "48 3d 80 00 00 00",
+                "49 83 ff 80",
+                "49 81 ff 7f ff ff ff",
+            ),
+        ] {
+            for (dst, imm, hex) in [
+                (Rax, 128, accumulator),
+                (R15, -128, short),
+                (R15, -129, long),
+            ] {
+                assert_golden(
+                    MInst::AluImm { op, dst, imm },
+                    hex,
+                    &format!("{mnemonic} {}, {imm}", dst.name64()),
+                );
+            }
+        }
+        assert_golden(
+            MInst::TestImm { reg: Rax, imm: -1 },
+            "48 a9 ff ff ff ff",
+            "test rax, -1",
+        );
+        assert_golden(
+            MInst::TestImm { reg: R15, imm: 127 },
+            "49 f7 c7 7f 00 00 00",
+            "test r15, 127",
+        );
+        assert_golden(
+            MInst::TestImm { reg: R15, imm: -2147483648 },
+            "49 f7 c7 00 00 00 80",
+            "test r15, -2147483648",
+        );
+        assert_golden(
+            MInst::Store {
+                addr: Mem::Indexed {
+                    base: AddrBase::Reg(Rax),
+                    index: R12,
+                    scale: Scale::Two,
+                    disp: 0,
+                },
+                src: Rdi,
+                width: ScalarWidth::B1,
+            },
+            "42 88 3c 60",
+            "mov byte ptr [rax+r12*2+0], dil",
+        );
+        assert_golden(
+            MInst::FLoad {
+                dst: Xmm::X0,
+                addr: Mem::Indexed {
+                    base: AddrBase::Reg(Rax),
+                    index: R12,
+                    scale: Scale::Two,
+                    disp: 0,
+                },
+                width: FloatWidth::F64,
+            },
+            "f2 42 0f 10 04 60",
+            "movsd xmm0, qword ptr [rax+r12*2+0]",
+        );
+        assert_golden(
+            MInst::FStore {
+                addr: Mem::Indexed {
+                    base: AddrBase::Reg(Rax),
+                    index: R12,
+                    scale: Scale::Two,
+                    disp: 0,
+                },
+                src: Xmm::X7,
+                width: FloatWidth::F32,
+            },
+            "f3 42 0f 11 3c 60",
+            "movss dword ptr [rax+r12*2+0], xmm7",
+        );
+        assert_golden(
+            MInst::Fld {
+                addr: Mem::Indexed {
+                    base: AddrBase::Reg(Rax),
+                    index: R12,
+                    scale: Scale::Two,
+                    disp: 0,
+                },
+                fmt: X87Mem::F80,
+            },
+            "42 db 2c 60",
+            "fld tbyte ptr [rax+r12*2+0]",
+        );
     }
 
     #[test]
