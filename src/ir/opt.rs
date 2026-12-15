@@ -15,20 +15,38 @@ use super::analysis::{
 use super::types::*;
 use crate::types::{Scalar, eval_fneg};
 
-/// One optimization pass.
+/// One optimization pass, or `Default`: the default pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pass {
     Mem2Reg,
     Sccp,
     Simplify,
     Dce,
+    CfgSimplify,
+    Default,
 }
 
-const PASSES: [(Pass, &str); 4] = [
+const PASSES: [(Pass, &str); 6] = [
     (Pass::Mem2Reg, "mem2reg"),
     (Pass::Sccp, "sccp"),
     (Pass::Simplify, "simplify"),
     (Pass::Dce, "dce"),
+    (Pass::CfgSimplify, "cfg-simplify"),
+    (Pass::Default, "default"),
+];
+
+/// What `--passes=default` runs: promotion, constant propagation, local
+/// simplification and dead code, then the CFG cleanup, after which the
+/// merged blocks give simplify and dce one more round. Not yet selected by
+/// any `-O` level.
+pub const DEFAULT_PIPELINE: [Pass; 7] = [
+    Pass::Mem2Reg,
+    Pass::Sccp,
+    Pass::Simplify,
+    Pass::Dce,
+    Pass::CfgSimplify,
+    Pass::Simplify,
+    Pass::Dce,
 ];
 
 impl FromStr for Pass {
@@ -62,7 +80,11 @@ impl fmt::Display for Pass {
 /// Run `passes` in order over every function. An `Err` is an internal
 /// compiler error: the IR a pass produced does not verify.
 pub fn optimize(prog: &mut Program, passes: &[Pass]) -> Result<(), String> {
-    for &pass in passes {
+    let passes = passes.iter().flat_map(|&pass| match pass {
+        Pass::Default => DEFAULT_PIPELINE.to_vec(),
+        _ => vec![pass],
+    });
+    for pass in passes {
         let Program { decls, funcs, .. } = &mut *prog;
         for func in funcs.iter_mut() {
             if func.calls_returns_twice(decls) {
@@ -73,6 +95,8 @@ pub fn optimize(prog: &mut Program, passes: &[Pass]) -> Result<(), String> {
                 Pass::Sccp => sccp(func),
                 Pass::Simplify => simplify(func),
                 Pass::Dce => dce(func),
+                Pass::CfgSimplify => cfg_simplify(func),
+                Pass::Default => unreachable!("expanded above"),
             }
         }
         if cfg!(debug_assertions) {
@@ -1057,6 +1081,150 @@ fn dce(func: &mut Function) {
     }
 }
 
+// ----- cfg-simplify ---------------------------------------------------------
+
+/// CFG cleanup, repeated (a bounded number of times) until nothing
+/// changes: a branch or switch on a constant, or whose edges are all the
+/// same, becomes a plain branch; an empty block that only forwards to
+/// another is bypassed, its predecessors branching straight to the target
+/// with the arguments substituted (when its parameters serve nothing but
+/// that forwarding); a block entered from exactly one predecessor that
+/// branches to it unconditionally is merged into that predecessor; and
+/// unreachable blocks are removed.
+fn cfg_simplify(func: &mut Function) {
+    remove_unreachable(func);
+    for _ in 0..16 {
+        let mut changed = fold_branches(func);
+        changed |= thread_empty_blocks(func);
+        changed |= merge_straight_lines(func);
+        changed |= remove_unreachable(func);
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn same_edge(a: &BlockCall, b: &BlockCall) -> bool {
+    a.block == b.block
+        && a.args.len() == b.args.len()
+        && a.args.iter().zip(&b.args).all(|(x, y)| same_value(x, y))
+}
+
+fn fold_branches(func: &mut Function) -> bool {
+    let mut changed = false;
+    for block in &mut func.blocks {
+        let taken = match &block.term {
+            Terminator::CondBr { cond: Value::Const(c), .. } => Some(usize::from(*c == 0)),
+            Terminator::Switch { scrut: Value::Const(v), .. } => block.term.switch_edge(*v),
+            Terminator::CondBr { .. } | Terminator::Switch { .. } => {
+                let mut edges = block.term.edges();
+                let first = edges.next().expect("a branch has edges");
+                edges.all(|e| same_edge(first, e)).then_some(0)
+            }
+            _ => None,
+        };
+        if let Some(e) = taken {
+            let edge = block.term.edges().nth(e).expect("taken edge").clone();
+            block.term = Terminator::Br(edge);
+            changed = true;
+        }
+    }
+    changed
+}
+
+// Bypass empty forwarding blocks: `p -> e(args)`, `e(params): br t(fwd)`
+// becomes `p -> t(fwd[params := args])`. Only when e's parameters are
+// used nowhere but e's own terminator, so no block e dominated loses them.
+fn thread_empty_blocks(func: &mut Function) -> bool {
+    let du = DefUse::new(func);
+    // each bypassable block's forwarding edge and parameters
+    let forward: Vec<Option<(BlockCall, Vec<BlockParam>)>> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(e, block)| {
+            let Terminator::Br(fwd) = &block.term else {
+                return None;
+            };
+            let only_forwarded = block.params.iter().all(|p| {
+                let uses = du.uses(p.reg);
+                uses.iter()
+                    .all(|site| site.block == e && site.at == At::Term)
+            });
+            (e != 0 && block.insts.is_empty() && fwd.block.0 as usize != e && only_forwarded)
+                .then(|| (fwd.clone(), block.params.clone()))
+        })
+        .collect();
+    let mut changed = false;
+    for block in &mut func.blocks {
+        for edge in block.term.edges_mut() {
+            // follow a chain of empty blocks, a bounded number of hops (a
+            // cycle of them is an infinite loop and stays one)
+            for _ in 0..64 {
+                let Some((fwd, params)) = &forward[edge.block.0 as usize] else {
+                    break;
+                };
+                let args = fwd
+                    .args
+                    .iter()
+                    .map(
+                        |v| match params.iter().position(|q| *v == Value::Reg(q.reg)) {
+                            Some(i) => edge.args[i],
+                            None => *v,
+                        },
+                    )
+                    .collect();
+                *edge = BlockCall { block: fwd.block, args };
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+// Merge `c` into its only predecessor `b` when `b` ends in `br c(args)`:
+// c's parameters become the arguments, its instructions and terminator
+// move to the end of `b`, and `c` is left unreachable.
+fn merge_straight_lines(func: &mut Function) -> bool {
+    let mut incoming = vec![0usize; func.blocks.len()];
+    for edge in func.blocks.iter().flat_map(|b| b.term.edges()) {
+        incoming[edge.block.0 as usize] += 1;
+    }
+    let mut subst = Subst::default();
+    let mut changed = false;
+    for b in 0..func.blocks.len() {
+        loop {
+            let Terminator::Br(edge) = &func.blocks[b].term else {
+                break;
+            };
+            let c = edge.block.0 as usize;
+            if c == b || c == 0 || incoming[c] != 1 {
+                break;
+            }
+            let args = edge.args.clone();
+            let merged = std::mem::replace(
+                &mut func.blocks[c],
+                Block {
+                    id: BlockId(c as u32),
+                    params: Vec::new(),
+                    insts: Vec::new(),
+                    term: Terminator::Ret(None),
+                },
+            );
+            incoming[c] = 0;
+            for (param, arg) in merged.params.iter().zip(args) {
+                subst.replace(param.reg, arg);
+            }
+            let block = &mut func.blocks[b];
+            block.insts.extend(merged.insts);
+            block.term = merged.term;
+            changed = true;
+        }
+    }
+    subst.apply(func);
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1473,6 +1641,102 @@ mod tests {
              %6 = sdiv i64 %0, -1\n    %7 = udiv i64 %0, %0\n    store i64 %0, $1\n    \
              %8 = call i64 [%0]()\n    br bb1\nbb1:\n    condbr %0, bb1, bb2\nbb2:\n    \
              ret 0\n}\n"
+        );
+    }
+
+    // A condbr whose arms are the same edge becomes a branch, and the chain
+    // of straight-line blocks after it merges into one.
+    #[test]
+    fn same_target_branches_fold_and_straight_lines_merge() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let (a, b, c) = (f.block(), f.block(), f.block());
+        f.load(0, SlotId(0)).cond_br(r(0), a, a);
+        f.at(a).add(1, r(0), Value::Const(1)).br(b);
+        f.at(b).br(c);
+        f.at(c).ret(Some(r(1)));
+        assert_eq!(
+            passes_text(f.finish(), &[Pass::CfgSimplify]),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    \
+             %1 = add i64 %0, 1\n    ret %1\n}\n"
+        );
+    }
+
+    // Both arms enter an empty block that only forwards: they branch past
+    // it, its parameter replaced by each arm's argument.
+    #[test]
+    fn empty_forwarding_blocks_are_bypassed() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let (fwd, join) = (f.block(), f.block());
+        f.load(0, SlotId(0)).term(Terminator::CondBr {
+            cond: r(0),
+            then_bb: BlockCall { block: fwd, args: vec![Value::Const(5)] },
+            else_bb: BlockCall { block: fwd, args: vec![Value::Const(6)] },
+        });
+        f.at(fwd)
+            .param(1, Type::I64)
+            .jump(join, vec![r(1), Value::Const(9)]);
+        f.at(join).param(2, Type::I64).param(3, Type::I64);
+        f.add(4, r(2), r(3)).ret(Some(r(4)));
+        assert_eq!(
+            passes_text(f.finish(), &[Pass::CfgSimplify]),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    \
+             condbr %0, bb1(5, 9), bb1(6, 9)\nbb1(%2: i64, %3: i64):\n    \
+             %4 = add i64 %2, %3\n    ret %4\n}\n"
+        );
+    }
+
+    // An empty block whose parameter is used past it (in the block it
+    // dominates) is not bypassed; that block merges into it instead.
+    #[test]
+    fn forwarding_blocks_whose_parameters_escape_stay() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let (fwd, after) = (f.block(), f.block());
+        f.load(0, SlotId(0)).term(Terminator::CondBr {
+            cond: r(0),
+            then_bb: BlockCall { block: fwd, args: vec![Value::Const(1)] },
+            else_bb: BlockCall { block: fwd, args: vec![Value::Const(2)] },
+        });
+        f.at(fwd).param(1, Type::I64).br(after);
+        f.at(after).ret(Some(r(1)));
+        assert_eq!(
+            passes_text(f.finish(), &[Pass::CfgSimplify]),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    \
+             condbr %0, bb1(1), bb1(2)\nbb1(%1: i64):\n    ret %1\n}\n"
+        );
+    }
+
+    // The default pipeline end to end on a summing loop: the locals become
+    // parameters of the loop header, the dead exit test's arm and the empty
+    // blocks the elaborator left go, and the slots for the locals with them.
+    #[test]
+    fn default_pipeline_on_a_summing_loop() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let (sum, i) = (f.slot(Type::I64), f.slot(Type::I64));
+        let (head, body, step, exit) = (f.block(), f.block(), f.block(), f.block());
+        f.store(sum, Value::Const(0))
+            .store(i, Value::Const(0))
+            .br(head);
+        f.at(head).load(0, i).load(1, SlotId(0));
+        f.inst(icmp(IPred::SLt, 2, r(0), r(1)))
+            .cond_br(r(2), body, exit);
+        f.at(body)
+            .load(3, sum)
+            .load(4, i)
+            .add(5, r(3), r(4))
+            .store(sum, r(5))
+            .br(step);
+        f.at(step)
+            .load(6, i)
+            .add(7, r(6), Value::Const(1))
+            .store(i, r(7))
+            .br(head);
+        f.at(exit).load(8, sum).ret(Some(r(8)));
+        assert_eq!(
+            passes_text(f.finish(), &[Pass::Default]),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %11 = load i64 $0\n    \
+             br bb1(0, 0)\nbb1(%9: i64, %10: i64):\n    %2 = icmp slt i64 %10, %11\n    \
+             condbr %2, bb2, bb3\nbb2:\n    %5 = add i64 %9, %10\n    %7 = add i64 %10, 1\n    \
+             br bb1(%5, %7)\nbb3:\n    ret %9\n}\n"
         );
     }
 }
