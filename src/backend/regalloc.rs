@@ -9,8 +9,8 @@ use super::machine::{Reg, RegSet};
 use crate::diagnostic::Span;
 use crate::ir::analysis::Cfg;
 use crate::ir::{
-    BlockId, CastKind, FBinOp, FPred, FpMode, FuncId, Function, GlobalId, IBinOp, IPred, RegId,
-    Slot, SlotId, Type, UbFlags, Value,
+    BlockId, CastKind, F80, FBinOp, FPred, FpMode, FuncId, Function, GlobalId, IBinOp, IPred,
+    RegId, Slot, SlotId, Type, UbFlags, Value,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +180,7 @@ pub(super) fn pack_slots(intervals: Vec<LiveInterval>) -> (Vec<(RegId, usize)>, 
 pub enum VClass {
     Gpr,
     Xmm,
+    X87,
 }
 
 // A virtual register identity: the source IR register number (so homes
@@ -218,13 +219,14 @@ impl From<VReg> for RegId {
 pub enum VOperand {
     Const(i64),
     FConst(f64),
+    F80Const(F80),
     Reg(VReg),
 }
 
 impl VOperand {
     pub fn reg(&self) -> Option<VReg> {
         match self {
-            Self::Const(_) | Self::FConst(_) => None,
+            Self::Const(_) | Self::FConst(_) | Self::F80Const(_) => None,
             Self::Reg(reg) => Some(*reg),
         }
     }
@@ -475,6 +477,7 @@ impl fmt::Display for VOperand {
         match self {
             Self::Const(c) => write!(f, "{c}"),
             Self::FConst(x) => write!(f, "{x:?}"),
+            Self::F80Const(x) => write!(f, "{x}"),
             Self::Reg(reg) => write!(f, "{reg}"),
         }
     }
