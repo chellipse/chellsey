@@ -326,6 +326,14 @@ pub enum VInstKind {
         args: Vec<VOperand>,
         varargs: Vec<AbiParam>,
     },
+    VaStart {
+        ap: VOperand,
+    },
+    VaArg {
+        dst: VReg,
+        ap: VOperand,
+        param: AbiParam,
+    },
     Trap,
 }
 
@@ -367,9 +375,11 @@ impl VInst {
             | VInstKind::FCmp { dst, .. }
             | VInstKind::FNeg { dst, .. } => Some(*dst),
             VInstKind::Call { dst, .. } => *dst,
+            VInstKind::VaArg { dst, .. } => Some(*dst),
             VInstKind::Store { .. }
             | VInstKind::StorePtr { .. }
             | VInstKind::Copy { .. }
+            | VInstKind::VaStart { .. }
             | VInstKind::Trap => None,
         }
     }
@@ -390,6 +400,8 @@ impl VInst {
             VInstKind::Convert { val, .. }
             | VInstKind::Store { val, .. }
             | VInstKind::FNeg { val, .. }
+            | VInstKind::VaStart { ap: val }
+            | VInstKind::VaArg { ap: val, .. }
             | VInstKind::LoadPtr { addr: val, .. } => ([Some(val), None], &[]),
             VInstKind::Load { .. }
             | VInstKind::SlotAddr { .. }
@@ -409,6 +421,11 @@ impl VInst {
             // a call clobbers the whole SysV caller-saved GPR set (and, not
             // representable here, every XMM register)
             VInstKind::Call { .. } => SysV64::CALLER_SAVED_GPRS,
+            // va_arg walks the tag with rax/rcx/rdx/rsi/rdi/r8
+            VInstKind::VaArg { .. } => {
+                RegSet::from_regs(&[Reg::Rax, Reg::Rcx, Reg::Rdx, Reg::Rsi, Reg::Rdi, Reg::R8])
+            }
+            VInstKind::VaStart { .. } => RegSet::from_regs(&[Reg::Rax, Reg::Rcx, Reg::Rdx]),
             // the copy bundle drives rsi/rdi/rcx (rep movsb)
             VInstKind::Copy { .. } => RegSet::from_regs(&[Reg::Rsi, Reg::Rdi, Reg::Rcx]),
             VInstKind::IBin { op, .. }
@@ -570,6 +587,8 @@ impl fmt::Display for VInstKind {
                 }
                 f.write_str(")")
             }
+            Self::VaStart { ap } => write!(f, "va_start [{ap}]"),
+            Self::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
             Self::Trap => f.write_str("trap"),
         }
     }
