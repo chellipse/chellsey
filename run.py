@@ -479,8 +479,23 @@ def main() -> int:
     as_matrix = args[:1] == ["--matrix"]
     if as_matrix:
         args = args[1:]
+    # `--cflags=<flags>` (or `--cflags <flags>`): extra flags for our
+    # compiler only, applied in single, diagnostic and matrix modes alike.
+    cflags = ""
+    rest = []
+    i = 0
+    while i < len(args):
+        if args[i].startswith("--cflags="):
+            cflags = args[i][len("--cflags="):]
+        elif args[i] == "--cflags" and i + 1 < len(args):
+            i += 1
+            cflags = args[i]
+        else:
+            rest.append(args[i])
+        i += 1
+    args = rest
     if len(args) != 1:
-        print(f"usage: {sys.argv[0]} [--matrix] <file.c>", file=sys.stderr)
+        print(f"usage: {sys.argv[0]} [--matrix] [--cflags=<flags>] <file.c>", file=sys.stderr)
         return 1
     if as_matrix and "REFCLANG" not in os.environ:
         print("--matrix needs REFCLANG/REFCLANG_FLAGS: re-enter `nix develop`", file=sys.stderr)
@@ -503,7 +518,8 @@ def main() -> int:
     except ValueError as e:
         print(f"{src}: {e}", file=sys.stderr)
         return 1
-    our_cmd = [cc] if cc else ["cargo", "run", "--quiet", "--"]
+    our_prefix = ([cc] if cc else ["cargo", "run", "--quiet", "--"]) + shlex.split(cflags)
+    our_cmd = our_prefix
     if as_matrix:
         json.dump(matrix(src, cases, our_cmd), sys.stdout)
         return 0
@@ -532,10 +548,7 @@ def main() -> int:
             "-fsanitize=undefined,address", "-fno-sanitize-recover=all",
             str(src), "-o", str(screen_bin),
         ])
-        our_compile = (
-            [cc, *std, str(src), "-o", str(obj)] if cc
-            else ["cargo", "run", "--quiet", "--", *std, str(src), "-o", str(obj)]
-        )
+        our_compile = [*our_prefix, *std, str(src), "-o", str(obj)]
         stage(3, f"{CRATE_NAME} compile", our_compile)
         # The temp dir is empty, so a compiler that exits 0 without writing the
         # object can't slip through by linking something else — make it explicit.

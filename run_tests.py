@@ -84,10 +84,19 @@ else:
     GREEN = RED = DIM = OFF = ""
 
 
+# Extra flags for our compiler only (`--cflags`), forwarded to run.py;
+# set from main() before workers start.
+CFLAGS_STR = ""
+
+
+def runner_args() -> list[str]:
+    return [f"--cflags={CFLAGS_STR}"] if CFLAGS_STR else []
+
+
 def run_one(f: Path) -> tuple[Path, int]:
     """Test one file through run.py; return (path-relative-to-TESTS, exit code)."""
     code = subprocess.run(
-        [sys.executable, str(RUNNER), str(f)],
+        [sys.executable, str(RUNNER), *runner_args(), str(f)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     ).returncode
@@ -107,7 +116,9 @@ def run_matrix_one(f: Path) -> dict:
     """One file's matrix record from `run.py --matrix`, paths made relative."""
     rel = f.relative_to(TESTS).as_posix()
     p = subprocess.run(
-        [sys.executable, str(RUNNER), "--matrix", str(f)], capture_output=True, text=True
+        [sys.executable, str(RUNNER), "--matrix", *runner_args(), str(f)],
+        capture_output=True,
+        text=True,
     )
     try:
         record = json.loads(p.stdout) if p.returncode == 0 else None
@@ -343,7 +354,16 @@ def main() -> int:
         help="instead of testing, compare gcc, clang and us under every -std= mode; "
         f"writes {REPORT.relative_to(ROOT)}",
     )
+    ap.add_argument(
+        "--cflags",
+        default="",
+        metavar="FLAGS",
+        help="extra flags passed to our compiler only (e.g. --cflags=--virtual-cfg); "
+        "honoured by single-file, diagnostic and matrix modes",
+    )
     args = ap.parse_args()
+    global CFLAGS_STR
+    CFLAGS_STR = args.cflags
 
     files = sorted(TESTS.rglob("*.c"))
     if not files:
