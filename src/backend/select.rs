@@ -19,7 +19,9 @@ use super::machine::{
     FrameOffset, FrameSize, IncomingOffset, LabelId, LoadMode, MFunc, MInst, MProgram, Mem,
     NarrowWidth, OutgoingOffset, Reg, RegSet, ScalarWidth, ShiftOp, X87Mem, Xmm,
 };
-use super::regalloc::{VFunc, VInst, VInstKind, VOperand, VReg, VTerm, live_intervals, pack_slots};
+use super::regalloc::{
+    VClass, VFunc, VInst, VInstKind, VOperand, VReg, VTerm, live_intervals, pack_slots,
+};
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
     self, AbiParam, BlockCall, BlockId, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId,
@@ -2031,50 +2033,97 @@ fn vcfg_int_ty(ty: Type) -> bool {
     matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
 }
 
-fn voperand(value: &Value) -> Option<VOperand> {
+// A scalar type the virtual slice carries: integer/pointer, or f32/f64
+// (f80 stays with the legacy selector until the x87 bundles batch).
+fn vcfg_scalar_ty(ty: Type) -> bool {
+    vcfg_int_ty(ty) || matches!(ty, Type::F32 | Type::F64)
+}
+
+// Register classes by defining instruction result type: floats are XMM,
+// everything else (including 0/1 comparisons) is a GPR.
+fn vclasses(func: &ir::Function) -> HashMap<RegId, VClass> {
+    let mut classes = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
+        if let (Some(dst), Some(ty)) = (inst.dst(), inst.kind.dst_type()) {
+            let class = if matches!(ty, Type::F32 | Type::F64) {
+                VClass::Xmm
+            } else {
+                VClass::Gpr
+            };
+            classes.insert(dst, class);
+        }
+    }
+    classes
+}
+
+fn voperand(value: &Value, classes: &HashMap<RegId, VClass>) -> Option<VOperand> {
     match *value {
         Value::Const(c) => Some(VOperand::Const(c)),
-        Value::Reg(reg) => Some(VOperand::Reg(VReg::from(reg))),
-        Value::FConst(_) | Value::F80Const(_) => None,
+        Value::FConst(x) => Some(VOperand::FConst(x)),
+        Value::Reg(reg) => Some(VOperand::Reg(VReg {
+            idx: reg.0,
+            class: classes.get(&reg).copied().unwrap_or(VClass::Gpr),
+        })),
+        Value::F80Const(_) => None,
+    }
+}
+
+fn vdst(reg: RegId, classes: &HashMap<RegId, VClass>) -> VReg {
+    VReg {
+        idx: reg.0,
+        class: classes.get(&reg).copied().unwrap_or(VClass::Gpr),
     }
 }
 
 fn vcfg_supported_inst(kind: &InstKind) -> bool {
     match kind {
         InstKind::IBin { ty, .. } | InstKind::ICmp { ty, .. } => vcfg_int_ty(*ty),
-        InstKind::Convert { kind, .. } => kind.float_sides() == (None, None),
+        InstKind::Convert { kind, .. } => {
+            let (from, to) = kind.float_sides();
+            [from, to]
+                .iter()
+                .all(|side| side.is_none_or(|ty| vcfg_scalar_ty(ty)))
+        }
         InstKind::Load { ty, .. }
         | InstKind::Store { ty, .. }
         | InstKind::LoadPtr { ty, .. }
-        | InstKind::StorePtr { ty, .. } => vcfg_int_ty(*ty),
+        | InstKind::StorePtr { ty, .. } => vcfg_scalar_ty(*ty),
+        InstKind::FBin { ty, .. } | InstKind::FCmp { ty, .. } | InstKind::FNeg { ty, .. } => {
+            matches!(*ty, Type::F32 | Type::F64)
+        }
         InstKind::SlotAddr { .. }
         | InstKind::FuncAddr { .. }
         | InstKind::GlobalAddr { .. }
         | InstKind::Trap => true,
-        InstKind::FBin { .. }
-        | InstKind::FCmp { .. }
-        | InstKind::FNeg { .. }
-        | InstKind::Copy { .. }
+        InstKind::Copy { .. }
         | InstKind::Call { .. }
         | InstKind::VaStart { .. }
         | InstKind::VaArg { .. } => false,
     }
 }
 
-// Whether the whole function stays inside the virtual integer slice:
-// scalar integer/pointer signature (no variadic, aggregates or floats),
+// Whether the whole function stays inside the virtual slice: scalar
+// signature (no variadic or aggregates; f80 waits for the x87 bundles),
 // supported instructions only, and Ret/Br/CondBr/Switch terminators only.
 pub(super) fn vcfg_eligible(func: &ir::Function, decl: &FuncDecl) -> bool {
     if decl.sig.variadic
-        || !decl.sig.params.iter().all(|param| vcfg_int_ty(param.ty()))
-        || !decl.sig.ret.is_none_or(|param| vcfg_int_ty(param.ty()))
+        || !decl
+            .sig
+            .params
+            .iter()
+            .all(|param| vcfg_scalar_ty(param.ty()))
+        || !decl.sig.ret.is_none_or(|param| vcfg_scalar_ty(param.ty()))
     {
         return false;
     }
+    let classes = vclasses(func);
     func.blocks.iter().all(|block| {
         let insts_ok = block.insts.iter().all(|inst| {
             vcfg_supported_inst(&inst.kind)
-                && inst.kind.uses().all(|value| voperand(value).is_some())
+                && inst
+                    .kind
+                    .uses()
+                    .all(|value| voperand(value, &classes).is_some())
         });
         let term_ok = matches!(
             &block.term,
@@ -2082,7 +2131,10 @@ pub(super) fn vcfg_eligible(func: &ir::Function, decl: &FuncDecl) -> bool {
                 | Terminator::Br(_)
                 | Terminator::CondBr { .. }
                 | Terminator::Switch { .. }
-        ) && block.term.uses().all(|value| voperand(value).is_some())
+        ) && block
+            .term
+            .uses()
+            .all(|value| voperand(value, &classes).is_some())
             && block.term.edges().all(|edge| edge.args.is_empty());
         insts_ok && term_ok
     })
@@ -2092,14 +2144,18 @@ pub(super) fn vcfg_eligible(func: &ir::Function, decl: &FuncDecl) -> bool {
 // IR instruction for instruction. Returns `None` defensively if anything
 // unexpected survives the eligibility check (the caller then falls back).
 pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
+    let classes = vclasses(func);
     let mut blocks = Vec::with_capacity(func.blocks.len());
     for block in &func.blocks {
         let mut insts = Vec::with_capacity(block.insts.len());
         for inst in &block.insts {
-            let operand = |value: &Value| voperand(value);
+            if !vcfg_supported_inst(&inst.kind) {
+                return None;
+            }
+            let operand = |value: &Value| voperand(value, &classes);
             let kind = match &inst.kind {
                 InstKind::IBin { dst, op, lhs, rhs, ty, flags } => VInstKind::IBin {
-                    dst: VReg::from(*dst),
+                    dst: vdst(*dst, &classes),
                     op: *op,
                     lhs: operand(lhs)?,
                     rhs: operand(rhs)?,
@@ -2107,32 +2163,37 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                     flags: *flags,
                 },
                 InstKind::ICmp { dst, pred, lhs, rhs, ty } => VInstKind::ICmp {
-                    dst: VReg::from(*dst),
+                    dst: vdst(*dst, &classes),
                     pred: *pred,
                     lhs: operand(lhs)?,
                     rhs: operand(rhs)?,
                     ty: *ty,
                 },
-                InstKind::Convert { dst, kind, val } => {
-                    VInstKind::Convert { dst: VReg::from(*dst), kind: *kind, val: operand(val)? }
-                }
-                InstKind::Load { dst, slot, ty, signed } => {
-                    VInstKind::Load { dst: VReg::from(*dst), slot: *slot, ty: *ty, signed: *signed }
-                }
+                InstKind::Convert { dst, kind, val } => VInstKind::Convert {
+                    dst: vdst(*dst, &classes),
+                    kind: *kind,
+                    val: operand(val)?,
+                },
+                InstKind::Load { dst, slot, ty, signed } => VInstKind::Load {
+                    dst: vdst(*dst, &classes),
+                    slot: *slot,
+                    ty: *ty,
+                    signed: *signed,
+                },
                 InstKind::Store { slot, val, ty } => {
                     VInstKind::Store { slot: *slot, val: operand(val)?, ty: *ty }
                 }
                 InstKind::SlotAddr { dst, slot } => {
-                    VInstKind::SlotAddr { dst: VReg::from(*dst), slot: *slot }
+                    VInstKind::SlotAddr { dst: vdst(*dst, &classes), slot: *slot }
                 }
                 InstKind::FuncAddr { dst, func: callee } => {
-                    VInstKind::FuncAddr { dst: VReg::from(*dst), func: *callee }
+                    VInstKind::FuncAddr { dst: vdst(*dst, &classes), func: *callee }
                 }
                 InstKind::GlobalAddr { dst, global } => {
-                    VInstKind::GlobalAddr { dst: VReg::from(*dst), global: *global }
+                    VInstKind::GlobalAddr { dst: vdst(*dst, &classes), global: *global }
                 }
                 InstKind::LoadPtr { dst, addr, ty, signed } => VInstKind::LoadPtr {
-                    dst: VReg::from(*dst),
+                    dst: vdst(*dst, &classes),
                     addr: operand(addr)?,
                     ty: *ty,
                     signed: *signed,
@@ -2140,11 +2201,30 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                 InstKind::StorePtr { addr, val, ty } => {
                     VInstKind::StorePtr { addr: operand(addr)?, val: operand(val)?, ty: *ty }
                 }
+                InstKind::FBin { dst, op, lhs, rhs, ty, mode } => VInstKind::FBin {
+                    dst: vdst(*dst, &classes),
+                    op: *op,
+                    lhs: operand(lhs)?,
+                    rhs: operand(rhs)?,
+                    ty: *ty,
+                    mode: *mode,
+                },
+                InstKind::FCmp { dst, pred, lhs, rhs, ty, mode } => VInstKind::FCmp {
+                    dst: vdst(*dst, &classes),
+                    pred: *pred,
+                    lhs: operand(lhs)?,
+                    rhs: operand(rhs)?,
+                    ty: *ty,
+                    mode: *mode,
+                },
+                InstKind::FNeg { dst, val, ty, mode } => VInstKind::FNeg {
+                    dst: vdst(*dst, &classes),
+                    val: operand(val)?,
+                    ty: *ty,
+                    mode: *mode,
+                },
                 InstKind::Trap => VInstKind::Trap,
-                InstKind::FBin { .. }
-                | InstKind::FCmp { .. }
-                | InstKind::FNeg { .. }
-                | InstKind::Copy { .. }
+                InstKind::Copy { .. }
                 | InstKind::Call { .. }
                 | InstKind::VaStart { .. }
                 | InstKind::VaArg { .. } => return None,
@@ -2154,14 +2234,14 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
         let term = match &block.term {
             Terminator::Ret(v) => VTerm::Ret(match v {
                 None => None,
-                Some(value) => Some(voperand(value)?),
+                Some(value) => Some(voperand(value, &classes)?),
             }),
             Terminator::Br(edge) if edge.args.is_empty() => VTerm::Br(edge.block),
             Terminator::CondBr { cond, then_bb, else_bb }
                 if then_bb.args.is_empty() && else_bb.args.is_empty() =>
             {
                 VTerm::CondBr {
-                    cond: voperand(cond)?,
+                    cond: voperand(cond, &classes)?,
                     then_bb: then_bb.block,
                     else_bb: else_bb.block,
                 }
@@ -2170,7 +2250,7 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                 if cases.iter().all(|case| case.2.args.is_empty()) && default.args.is_empty() =>
             {
                 VTerm::Switch {
-                    scrut: voperand(scrut)?,
+                    scrut: voperand(scrut, &classes)?,
                     signed: *signed,
                     cases: cases
                         .iter()
@@ -2263,6 +2343,10 @@ impl VFuncSel<'_> {
             let addr = self.local_mem(SlotId(i as u32))?;
             code.push(MInst::Store { addr, src: reg, width: pass.width() });
         }
+        for (i, reg, width) in self.plan.xmm_args() {
+            let addr = self.local_mem(SlotId(i as u32))?;
+            code.push(MInst::FStore { addr, src: reg, width });
+        }
         for (i, slot, pass) in self.plan.stack_args() {
             let addr = self.local_mem(SlotId(i as u32))?;
             code.push(MInst::Load {
@@ -2306,8 +2390,104 @@ impl VFuncSel<'_> {
                 addr: self.home(src)?,
                 mode: LoadMode::from_width(SPILL_WIDTH, Extend::Zero),
             }),
+            VOperand::FConst(_) => {
+                return Err(diag(
+                    &self.func.span,
+                    "internal: float constant used as a GPR operand",
+                ));
+            }
         }
         Ok(())
+    }
+
+    // A float operand's raw bits into a GPR (stores and FNeg): constants
+    // materialize their bit pattern, registers load their home.
+    fn load_bits_operand(
+        &self,
+        operand: &VOperand,
+        ty: Type,
+        reg: Reg,
+        span: &Span,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        match *operand {
+            VOperand::FConst(x) => {
+                code.push(MInst::MovImm { dst: reg, imm: fwidth(ty, span)?.bits(x) });
+                Ok(())
+            }
+            _ => self.load_operand(operand, reg, code),
+        }
+    }
+
+    fn load_xmm_operand(
+        &self,
+        operand: &VOperand,
+        width: FloatWidth,
+        dst: Xmm,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        match *operand {
+            VOperand::FConst(x) => {
+                code.push(MInst::MovImm { dst: Reg::Rax, imm: width.bits(x) });
+                code.push(MInst::MovqToXmm { dst, src: Reg::Rax });
+            }
+            VOperand::Reg(src) => {
+                code.push(MInst::FLoad { dst, addr: self.home(src)?, width });
+            }
+            VOperand::Const(_) => {
+                return Err(diag(
+                    &self.func.span,
+                    "internal: integer constant used as a float operand",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn store_xmm_result(
+        &self,
+        dst: VReg,
+        width: FloatWidth,
+        src: Xmm,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        code.push(MInst::FStore { addr: self.home(dst)?, src, width });
+        Ok(())
+    }
+
+    // `rax` (a canonical `u64`) to a float in `xmm0` (legacy template).
+    fn vu64_to_float(&self, width: FloatWidth, code: &mut Vec<MInst>) {
+        let (big, done) = (self.new_label(), self.new_label());
+        code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
+        code.push(MInst::JmpCc { cc: Cc::L, target: big });
+        code.push(MInst::CvtIntToF { width, dst: Xmm::X0, src: Reg::Rax });
+        code.push(MInst::Jmp(done));
+        code.push(MInst::Label(big));
+        code.push(MInst::MovImm { dst: Reg::Rdx, imm: 1 });
+        code.push(MInst::Alu { op: AluOp::And, dst: Reg::Rdx, src: Reg::Rax });
+        code.push(MInst::MovImm { dst: Reg::Rcx, imm: 1 });
+        code.push(MInst::Shift { op: ShiftOp::Shr, dst: Reg::Rax });
+        code.push(MInst::Alu { op: AluOp::Or, dst: Reg::Rax, src: Reg::Rdx });
+        code.push(MInst::CvtIntToF { width, dst: Xmm::X0, src: Reg::Rax });
+        code.push(MInst::FAlu { op: FAluOp::Add, width, dst: Xmm::X0, src: Xmm::X0 });
+        code.push(MInst::Label(done));
+    }
+
+    // `xmm0` to a `u64` in `rax` (legacy template).
+    fn vfloat_to_u64(&self, width: FloatWidth, code: &mut Vec<MInst>) {
+        let (big, done) = (self.new_label(), self.new_label());
+        code.push(MInst::MovImm { dst: Reg::Rax, imm: width.bits(9223372036854775808.0) });
+        code.push(MInst::MovqToXmm { dst: Xmm::X1, src: Reg::Rax });
+        code.push(MInst::Ucomi { width, a: Xmm::X0, b: Xmm::X1 });
+        code.push(MInst::JmpCc { cc: Cc::Ae, target: big });
+        code.push(MInst::CvtFToInt { width, dst: Reg::Rax, src: Xmm::X0 });
+        code.push(MInst::Jmp(done));
+        code.push(MInst::Label(big));
+        code.push(MInst::FAlu { op: FAluOp::Sub, width, dst: Xmm::X0, src: Xmm::X1 });
+        code.push(MInst::CvtFToInt { width, dst: Reg::Rax, src: Xmm::X0 });
+        code.push(MInst::MovImm { dst: Reg::Rcx, imm: i64::MIN });
+        code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rax, src: Reg::Rcx });
+        code.push(MInst::Label(done));
     }
 
     fn store_result(&self, dst: VReg, src: Reg, code: &mut Vec<MInst>) -> Result<()> {
@@ -2401,12 +2581,40 @@ impl VFuncSel<'_> {
                 });
                 self.store_result(*dst, Reg::Rax, code)
             }
-            VInstKind::Convert { dst, kind, val } => {
-                self.load_operand(val, Reg::Rax, code)?;
-                let (width, ext) = extend_of(*kind);
-                code.push(MInst::Extend { dst: Reg::Rax, src: Reg::Rax, width, ext });
-                self.store_result(*dst, Reg::Rax, code)
-            }
+            VInstKind::Convert { dst, kind, val } => match *kind {
+                CastKind::SIToF(t) | CastKind::UIToF(t) => {
+                    let width = fwidth(t, span)?;
+                    self.load_operand(val, Reg::Rax, code)?;
+                    if matches!(kind, CastKind::UIToF(_)) {
+                        self.vu64_to_float(width, code);
+                    } else {
+                        code.push(MInst::CvtIntToF { width, dst: Xmm::X0, src: Reg::Rax });
+                    }
+                    self.store_xmm_result(*dst, width, Xmm::X0, code)
+                }
+                CastKind::FToSI(t) | CastKind::FToUI(t) => {
+                    let width = fwidth(t, span)?;
+                    self.load_xmm_operand(val, width, Xmm::X0, code)?;
+                    if matches!(kind, CastKind::FToUI(_)) {
+                        self.vfloat_to_u64(width, code);
+                    } else {
+                        code.push(MInst::CvtFToInt { width, dst: Reg::Rax, src: Xmm::X0 });
+                    }
+                    self.store_result(*dst, Reg::Rax, code)
+                }
+                CastKind::FExt(from, to) | CastKind::FTrunc(from, to) => {
+                    let (fw, tw) = (fwidth(from, span)?, fwidth(to, span)?);
+                    self.load_xmm_operand(val, fw, Xmm::X0, code)?;
+                    code.push(MInst::CvtFToF { to: tw, dst: Xmm::X0, src: Xmm::X0 });
+                    self.store_xmm_result(*dst, tw, Xmm::X0, code)
+                }
+                int_kind => {
+                    self.load_operand(val, Reg::Rax, code)?;
+                    let (width, ext) = extend_of(int_kind);
+                    code.push(MInst::Extend { dst: Reg::Rax, src: Reg::Rax, width, ext });
+                    self.store_result(*dst, Reg::Rax, code)
+                }
+            },
             VInstKind::Load { dst, slot, ty, signed } => {
                 let mode = mem_load_mode(*ty, *signed)
                     .ok_or_else(|| diag(span, "unsupported scalar load type (TBD)"))?;
@@ -2418,7 +2626,7 @@ impl VFuncSel<'_> {
                 let width = mem_width(*ty)
                     .ok_or_else(|| diag(span, "unsupported scalar store type (TBD)"))?;
                 let addr = self.local_mem(*slot)?;
-                self.load_operand(val, Reg::Rax, code)?;
+                self.load_bits_operand(val, *ty, Reg::Rax, span, code)?;
                 code.push(MInst::Store { addr, src: Reg::Rax, width });
                 Ok(())
             }
@@ -2473,10 +2681,64 @@ impl VFuncSel<'_> {
             VInstKind::StorePtr { addr, val, ty } => {
                 let width = mem_width(*ty)
                     .ok_or_else(|| diag(span, "unsupported scalar store type (TBD)"))?;
-                self.load_operand(val, Reg::Rax, code)?;
+                self.load_bits_operand(val, *ty, Reg::Rax, span, code)?;
                 self.load_operand(addr, Reg::Rcx, code)?;
                 code.push(MInst::Store { addr: Mem::Indirect(Reg::Rcx), src: Reg::Rax, width });
                 Ok(())
+            }
+            VInstKind::FBin { dst, op, lhs, rhs, ty, .. } => {
+                let width = fwidth(*ty, span)?;
+                self.load_xmm_operand(lhs, width, Xmm::X0, code)?;
+                self.load_xmm_operand(rhs, width, Xmm::X1, code)?;
+                let op = match op {
+                    FBinOp::Add => FAluOp::Add,
+                    FBinOp::Sub => FAluOp::Sub,
+                    FBinOp::Mul => FAluOp::Mul,
+                    FBinOp::Div => FAluOp::Div,
+                };
+                code.push(MInst::FAlu { op, width, dst: Xmm::X0, src: Xmm::X1 });
+                self.store_xmm_result(*dst, width, Xmm::X0, code)
+            }
+            VInstKind::FCmp { dst, pred, lhs, rhs, ty, .. } => {
+                let width = fwidth(*ty, span)?;
+                self.load_xmm_operand(lhs, width, Xmm::X0, code)?;
+                self.load_xmm_operand(rhs, width, Xmm::X1, code)?;
+                let (swap, cc) = fcmp_flags(*pred);
+                let (a, b) = if swap {
+                    (Xmm::X1, Xmm::X0)
+                } else {
+                    (Xmm::X0, Xmm::X1)
+                };
+                code.push(MInst::Ucomi { width, a, b });
+                code.push(MInst::SetCc { cc, dst: Reg::Rax });
+                match pred {
+                    FPred::OEq => {
+                        code.push(MInst::SetCc { cc: Cc::Np, dst: Reg::Rcx });
+                        code.push(MInst::Alu { op: AluOp::And, dst: Reg::Rax, src: Reg::Rcx });
+                    }
+                    FPred::UNe => {
+                        code.push(MInst::SetCc { cc: Cc::P, dst: Reg::Rcx });
+                        code.push(MInst::Alu { op: AluOp::Or, dst: Reg::Rax, src: Reg::Rcx });
+                    }
+                    _ => {}
+                }
+                code.push(MInst::Extend {
+                    dst: Reg::Rax,
+                    src: Reg::Rax,
+                    width: NarrowWidth::B1,
+                    ext: Extend::Zero,
+                });
+                self.store_result(*dst, Reg::Rax, code)
+            }
+            VInstKind::FNeg { dst, val, ty, .. } => {
+                let mask = match fwidth(*ty, span)? {
+                    FloatWidth::F32 => 0x8000_0000,
+                    FloatWidth::F64 => i64::MIN,
+                };
+                self.load_bits_operand(val, *ty, Reg::Rax, span, code)?;
+                code.push(MInst::MovImm { dst: Reg::Rcx, imm: mask });
+                code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rax, src: Reg::Rcx });
+                self.store_result(*dst, Reg::Rax, code)
             }
             VInstKind::Trap => {
                 code.push(MInst::Ud2);
@@ -2489,7 +2751,18 @@ impl VFuncSel<'_> {
         match term {
             VTerm::Ret(v) => {
                 if let Some(v) = v {
-                    self.load_operand(v, Reg::Rax, code)?;
+                    match self.plan.ret() {
+                        RetLoc::Xmm { width, .. } => {
+                            self.load_xmm_operand(v, width, Xmm::X0, code)?;
+                        }
+                        RetLoc::Void => {
+                            return Err(diag(
+                                &self.func.span,
+                                "internal: value returned from a void function",
+                            ));
+                        }
+                        _ => self.load_operand(v, Reg::Rax, code)?,
+                    }
                 }
                 self.frame.emit_epilogue(code);
             }
@@ -2802,7 +3075,7 @@ mod tests {
         assert!(vcfg_eligible(&func, &decl));
         let vfunc = select_vcfg(&func).expect("eligible function selects");
         assert_eq!(vfunc.blocks.len(), 3);
-        assert_eq!(vfunc.blocks[0].insts[1].dst(), Some(VReg(1)));
+        assert_eq!(vfunc.blocks[0].insts[1].dst(), Some(VReg::gpr(RegId(1))));
         assert!(matches!(&vfunc.blocks[0].term, VTerm::CondBr { .. }));
         assert!(vfunc.to_string().contains("%1 = add i64 %0, 1"));
     }
@@ -2814,7 +3087,7 @@ mod tests {
             ret: Some(AbiParam::i64()),
             variadic: false,
         };
-        // a floating-point instruction
+        // an f64 instruction is in the slice; an f80 one is not (yet)
         let mut blocks = int_blocks();
         blocks[0].insts[1] = vinst(InstKind::FBin {
             dst: RegId(1),
@@ -2822,6 +3095,22 @@ mod tests {
             lhs: Value::Reg(RegId(0)),
             rhs: Value::FConst(1.0),
             ty: Type::F64,
+            mode: crate::ir::FpMode::Strict,
+        });
+        let (func, decl) = vcfg_test_func(int_sig(), blocks);
+        assert!(vcfg_eligible(&func, &decl));
+        let vfunc = select_vcfg(&func).expect("f64 selects");
+        assert_eq!(
+            vfunc.blocks[0].insts[1].dst().map(|d| d.class),
+            Some(VClass::Xmm)
+        );
+        let mut blocks = int_blocks();
+        blocks[0].insts[1] = vinst(InstKind::FBin {
+            dst: RegId(1),
+            op: crate::ir::FBinOp::Add,
+            lhs: Value::Reg(RegId(0)),
+            rhs: Value::FConst(1.0),
+            ty: Type::F80,
             mode: crate::ir::FpMode::Strict,
         });
         let (func, decl) = vcfg_test_func(int_sig(), blocks);
@@ -2851,9 +3140,16 @@ mod tests {
         let sig = Signature { variadic: true, ..int_sig() };
         let (func, decl) = vcfg_test_func(sig, int_blocks());
         assert!(!vcfg_eligible(&func, &decl));
-        // a floating-point parameter
+        // an f64 parameter is in the slice; an f80 parameter is not (yet)
         let sig = Signature {
             params: vec![AbiParam::wide(Type::F64).unwrap()],
+            ret: Some(AbiParam::i64()),
+            variadic: false,
+        };
+        let (func, decl) = vcfg_test_func(sig, int_blocks());
+        assert!(vcfg_eligible(&func, &decl));
+        let sig = Signature {
+            params: vec![AbiParam::wide(Type::F80).unwrap()],
             ret: Some(AbiParam::i64()),
             variadic: false,
         };

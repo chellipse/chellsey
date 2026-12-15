@@ -9,8 +9,8 @@ use super::machine::{Reg, RegSet};
 use crate::diagnostic::Span;
 use crate::ir::analysis::Cfg;
 use crate::ir::{
-    BlockId, CastKind, FuncId, Function, GlobalId, IBinOp, IPred, RegId, Slot, SlotId, Type,
-    UbFlags, Value,
+    BlockId, CastKind, FBinOp, FPred, FpMode, FuncId, Function, GlobalId, IBinOp, IPred, RegId,
+    Slot, SlotId, Type, UbFlags, Value,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,35 +174,57 @@ pub(super) fn pack_slots(intervals: Vec<LiveInterval>) -> (Vec<(RegId, usize)>, 
 // through fixed scratch registers) and lowers to the physical `MInst`
 // stream. `MInst` itself stays physical-only.
 
-// A virtual register identity. Numbering follows the source IR register
-// it was selected from, so homes planned over the block IR apply as-is.
+// The register class of a virtual register: general-purpose or XMM.
+// The class is part of the identity, never a side table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VReg(pub u32);
+pub enum VClass {
+    Gpr,
+    Xmm,
+}
+
+// A virtual register identity: the source IR register number (so homes
+// planned over the block IR apply as-is) paired with its class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VReg {
+    pub idx: u32,
+    pub class: VClass,
+}
+
+impl VReg {
+    pub fn gpr(reg: RegId) -> Self {
+        Self { idx: reg.0, class: VClass::Gpr }
+    }
+
+    pub fn reg_id(&self) -> RegId {
+        RegId(self.idx)
+    }
+}
 
 impl From<RegId> for VReg {
     fn from(reg: RegId) -> Self {
-        Self(reg.0)
+        Self::gpr(reg)
     }
 }
 
 impl From<VReg> for RegId {
     fn from(reg: VReg) -> Self {
-        RegId(reg.0)
+        reg.reg_id()
     }
 }
 
-// An operand read by a virtual instruction: a constant or a virtual
-// register (whose home the assignment pass owns).
+// An operand read by a virtual instruction: an integer constant, a
+// float constant, or a virtual register (whose home assignment owns).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VOperand {
     Const(i64),
+    FConst(f64),
     Reg(VReg),
 }
 
 impl VOperand {
     pub fn reg(&self) -> Option<VReg> {
         match self {
-            Self::Const(_) => None,
+            Self::Const(_) | Self::FConst(_) => None,
             Self::Reg(reg) => Some(*reg),
         }
     }
@@ -266,6 +288,28 @@ pub enum VInstKind {
         val: VOperand,
         ty: Type,
     },
+    FBin {
+        dst: VReg,
+        op: FBinOp,
+        lhs: VOperand,
+        rhs: VOperand,
+        ty: Type,
+        mode: FpMode,
+    },
+    FCmp {
+        dst: VReg,
+        pred: FPred,
+        lhs: VOperand,
+        rhs: VOperand,
+        ty: Type,
+        mode: FpMode,
+    },
+    FNeg {
+        dst: VReg,
+        val: VOperand,
+        ty: Type,
+        mode: FpMode,
+    },
     Trap,
 }
 
@@ -286,7 +330,10 @@ impl VInst {
             | VInstKind::SlotAddr { dst, .. }
             | VInstKind::FuncAddr { dst, .. }
             | VInstKind::GlobalAddr { dst, .. }
-            | VInstKind::LoadPtr { dst, .. } => Some(*dst),
+            | VInstKind::LoadPtr { dst, .. }
+            | VInstKind::FBin { dst, .. }
+            | VInstKind::FCmp { dst, .. }
+            | VInstKind::FNeg { dst, .. } => Some(*dst),
             VInstKind::Store { .. } | VInstKind::StorePtr { .. } | VInstKind::Trap => None,
         }
     }
@@ -294,12 +341,14 @@ impl VInst {
     // The operands this instruction reads, in operand order.
     pub fn uses(&self) -> impl Iterator<Item = &VOperand> {
         let operands: [Option<&VOperand>; 2] = match &self.kind {
-            VInstKind::IBin { lhs, rhs, .. } | VInstKind::ICmp { lhs, rhs, .. } => {
-                [Some(lhs), Some(rhs)]
-            }
+            VInstKind::IBin { lhs, rhs, .. }
+            | VInstKind::ICmp { lhs, rhs, .. }
+            | VInstKind::FBin { lhs, rhs, .. }
+            | VInstKind::FCmp { lhs, rhs, .. } => [Some(lhs), Some(rhs)],
             VInstKind::StorePtr { addr, val, .. } => [Some(addr), Some(val)],
             VInstKind::Convert { val, .. }
             | VInstKind::Store { val, .. }
+            | VInstKind::FNeg { val, .. }
             | VInstKind::LoadPtr { addr: val, .. } => [Some(val), None],
             VInstKind::Load { .. }
             | VInstKind::SlotAddr { .. }
@@ -310,9 +359,10 @@ impl VInst {
         operands.into_iter().flatten()
     }
 
-    // Physical registers this instruction's expansion may clobber, under
-    // the stack-only assignment: rax/rcx carry the operands (and the
-    // result in rax, rdx for division/remainder).
+    // Physical GPRs this instruction's expansion may clobber, under the
+    // stack-only assignment: rax/rcx carry the operands (and the result
+    // in rax, rdx for division/remainder). Float instructions additionally
+    // drive xmm0/xmm1, which `RegSet` (GPR only) does not describe.
     pub fn clobbers(&self) -> RegSet {
         match &self.kind {
             VInstKind::IBin { op, .. }
@@ -403,7 +453,7 @@ pub struct VFunc {
 
 impl fmt::Display for VReg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "%{}", self.0)
+        write!(f, "%{}", self.idx)
     }
 }
 
@@ -411,6 +461,7 @@ impl fmt::Display for VOperand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Const(c) => write!(f, "{c}"),
+            Self::FConst(x) => write!(f, "{x:?}"),
             Self::Reg(reg) => write!(f, "{reg}"),
         }
     }
@@ -449,6 +500,11 @@ impl fmt::Display for VInstKind {
                 write!(f, "{dst} = load {ext}{ty} [{addr}]")
             }
             Self::StorePtr { addr, val, ty } => write!(f, "store {ty} {val}, [{addr}]"),
+            Self::FBin { dst, op, lhs, rhs, ty, .. } => write!(f, "{dst} = {op} {ty} {lhs}, {rhs}"),
+            Self::FCmp { dst, pred, lhs, rhs, ty, .. } => {
+                write!(f, "{dst} = fcmp {pred} {ty} {lhs}, {rhs}")
+            }
+            Self::FNeg { dst, val, ty, .. } => write!(f, "{dst} = fneg {ty} {val}"),
             Self::Trap => f.write_str("trap"),
         }
     }
@@ -648,6 +704,10 @@ mod tests {
         );
     }
 
+    fn vr(n: u32) -> VReg {
+        VReg::gpr(RegId(n))
+    }
+
     fn vinst(kind: VInstKind) -> VInst {
         VInst { kind, span: Span { start: 0, end: 0, src: 0 } }
     }
@@ -662,22 +722,22 @@ mod tests {
                     id: BlockId(0),
                     insts: vec![
                         vinst(VInstKind::IBin {
-                            dst: VReg(1),
+                            dst: vr(1),
                             op: IBinOp::Add,
                             lhs: VOperand::Const(1),
-                            rhs: VOperand::Reg(VReg(0)),
+                            rhs: VOperand::Reg(vr(0)),
                             ty: Type::I64,
                             flags: UbFlags::default(),
                         }),
                         vinst(VInstKind::LoadPtr {
-                            dst: VReg(2),
-                            addr: VOperand::Reg(VReg(1)),
+                            dst: vr(2),
+                            addr: VOperand::Reg(vr(1)),
                             ty: Type::I32,
                             signed: true,
                         }),
                     ],
                     term: VTerm::CondBr {
-                        cond: VOperand::Reg(VReg(2)),
+                        cond: VOperand::Reg(vr(2)),
                         then_bb: BlockId(1),
                         else_bb: BlockId(2),
                     },
@@ -690,34 +750,34 @@ mod tests {
                 VBlock {
                     id: BlockId(2),
                     insts: vec![],
-                    term: VTerm::Ret(Some(VOperand::Reg(VReg(2)))),
+                    term: VTerm::Ret(Some(VOperand::Reg(vr(2)))),
                 },
             ],
             span: Span { start: 0, end: 0, src: 0 },
         };
         let add = &func.blocks[0].insts[0];
-        assert_eq!(add.dst(), Some(VReg(1)));
+        assert_eq!(add.dst(), Some(vr(1)));
         assert_eq!(
             add.uses().copied().collect::<Vec<_>>(),
-            vec![VOperand::Const(1), VOperand::Reg(VReg(0))]
+            vec![VOperand::Const(1), VOperand::Reg(vr(0))]
         );
         assert!(add.clobbers().contains(Reg::Rax));
         assert!(add.clobbers().contains(Reg::Rcx));
         assert!(!add.clobbers().contains(Reg::Rdx));
         let div = vinst(VInstKind::IBin {
-            dst: VReg(3),
+            dst: vr(3),
             op: IBinOp::SDiv,
-            lhs: VOperand::Reg(VReg(1)),
-            rhs: VOperand::Reg(VReg(2)),
+            lhs: VOperand::Reg(vr(1)),
+            rhs: VOperand::Reg(vr(2)),
             ty: Type::I64,
             flags: UbFlags::default(),
         });
         assert!(div.clobbers().contains(Reg::Rdx));
         let load = &func.blocks[0].insts[1];
-        assert_eq!(load.dst(), Some(VReg(2)));
+        assert_eq!(load.dst(), Some(vr(2)));
         assert_eq!(
             load.uses().copied().collect::<Vec<_>>(),
-            vec![VOperand::Reg(VReg(1))]
+            vec![VOperand::Reg(vr(1))]
         );
         assert_eq!(func.blocks[1].insts[0].dst(), None);
         assert_eq!(
@@ -726,7 +786,7 @@ mod tests {
         );
         assert_eq!(
             func.blocks[0].term.uses().copied().collect::<Vec<_>>(),
-            vec![VOperand::Reg(VReg(2))]
+            vec![VOperand::Reg(vr(2))]
         );
         assert_eq!(func.blocks[1].term.edges().count(), 0);
         let text = func.to_string();
