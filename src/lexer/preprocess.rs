@@ -3490,4 +3490,303 @@ STR(a  +  "b\n") L"s\x41" '\'' u8"x" éx x+++++y
             );
         });
     }
+
+    #[test]
+    fn include_guard_optimisation_skips_and_reincludes() {
+        with_temp_dir("mi-guard", |dir| {
+            // Standard `#ifndef` guard with leading/trailing comments and a
+            // nested `#if ... #else ... #endif` (must still qualify).
+            let guarded = dir.join("guarded.h");
+            fs::write(
+                &guarded,
+                "/* leading comment */\n\n\
+                 #ifndef GUARD_H\n\
+                 #define GUARD_H\n\
+                 #if 0\n\
+                 int dead;\n\
+                 #else\n\
+                 int a;\n\
+                 #endif\n\
+                 #endif /* GUARD_H */\n\
+                 // trailing comment\n",
+            )
+            .unwrap();
+
+            // `#if !defined(X)` and `#if !defined X` forms.
+            let notdef_paren = dir.join("notdef_paren.h");
+            fs::write(
+                &notdef_paren,
+                "#if !defined(ND_PAREN)\n#define ND_PAREN\nint b;\n#endif\n",
+            )
+            .unwrap();
+            let notdef_bare = dir.join("notdef_bare.h");
+            fs::write(
+                &notdef_bare,
+                "#if !defined ND_BARE\n#define ND_BARE\nint c;\n#endif\n",
+            )
+            .unwrap();
+
+            // Guard without internal `#define`: still recognized and skipped
+            // only while the macro is defined.
+            let ext_guard = dir.join("ext_guard.h");
+            fs::write(&ext_guard, "#ifndef EXT_G\nint e;\n#endif\n").unwrap();
+
+            let main = dir.join("main.c");
+            fs::write(
+                &main,
+                "#include \"guarded.h\"\n\
+                 #include \"guarded.h\"\n\
+                 #undef GUARD_H\n\
+                 #include \"guarded.h\"\n\
+                 #include \"guarded.h\"\n\
+                 #include \"notdef_paren.h\"\n\
+                 #include \"notdef_paren.h\"\n\
+                 #include \"notdef_bare.h\"\n\
+                 #include \"notdef_bare.h\"\n\
+                 #include \"ext_guard.h\"\n\
+                 #include \"ext_guard.h\"\n\
+                 #define EXT_G\n\
+                 #include \"ext_guard.h\"\n\
+                 #undef EXT_G\n\
+                 #include \"ext_guard.h\"\n",
+            )
+            .unwrap();
+
+            let sm = SourceManager::new();
+            let mut pp = Preprocessor::new(&sm, LangMode::default());
+            let src = pp.load_root(&main).unwrap();
+            let mut out = Vec::new();
+            pp.run_file(src, 0, &mut out).unwrap();
+
+            assert_eq!(
+                texts(&out),
+                [
+                    "int", "a", ";", "int", "a", ";", "int", "b", ";", "int", "c", ";", "int", "e",
+                    ";", "int", "e", ";", "int", "e", ";",
+                ]
+            );
+
+            let id_of = |p: &Path| pp.loaded[&fs::canonicalize(p).unwrap()];
+            assert_eq!(
+                pp.include_guards.get(&id_of(&guarded)).map(String::as_str),
+                Some("GUARD_H")
+            );
+            assert_eq!(
+                pp.include_guards
+                    .get(&id_of(&notdef_paren))
+                    .map(String::as_str),
+                Some("ND_PAREN")
+            );
+            assert_eq!(
+                pp.include_guards
+                    .get(&id_of(&notdef_bare))
+                    .map(String::as_str),
+                Some("ND_BARE")
+            );
+            assert_eq!(
+                pp.include_guards
+                    .get(&id_of(&ext_guard))
+                    .map(String::as_str),
+                Some("EXT_G")
+            );
+        });
+    }
+
+    #[test]
+    fn include_guard_disqualified_cases_and_unguarded_reuse() {
+        with_temp_dir("mi-disqual", |dir| {
+            // Tokens after the final `#endif` must disqualify the guard.
+            let after_toks = dir.join("after_toks.h");
+            fs::write(
+                &after_toks,
+                "#ifndef AFTER_H\n#define AFTER_H\nint once_a;\n#endif\nint always_a;\n",
+            )
+            .unwrap();
+
+            // Directive after the final `#endif` must disqualify the guard.
+            let after_dir = dir.join("after_dir.h");
+            fs::write(
+                &after_dir,
+                "#ifndef AFTER_D\n#define AFTER_D\nint once_d;\n#endif\n#define SEEN_D 1\n",
+            )
+            .unwrap();
+
+            // `#else` on the outer conditional must disqualify the guard.
+            let outer_else = dir.join("outer_else.h");
+            fs::write(
+                &outer_else,
+                "#ifndef ELSE_H\n#define ELSE_H\nint first_e;\n#else\nint second_e;\n#endif\n",
+            )
+            .unwrap();
+
+            // `#elif` on the outer conditional must disqualify the guard.
+            let outer_elif = dir.join("outer_elif.h");
+            fs::write(
+                &outer_elif,
+                "#ifndef ELIF_H\n#define ELIF_H\nint first_el;\n#elif 1\nint second_el;\n#endif\n",
+            )
+            .unwrap();
+
+            // Tokens before `#ifndef` must disqualify the guard.
+            let before_toks = dir.join("before_toks.h");
+            fs::write(
+                &before_toks,
+                "int pre;\n#ifndef BEFORE_H\n#define BEFORE_H\nint body;\n#endif\n",
+            )
+            .unwrap();
+
+            // Completely unguarded header included twice (reuses token cache).
+            let unguarded = dir.join("unguarded.h");
+            fs::write(&unguarded, "int dup;\n").unwrap();
+
+            let main = dir.join("main.c");
+            fs::write(
+                &main,
+                "#include \"after_toks.h\"\n\
+                 #include \"after_toks.h\"\n\
+                 #include \"after_dir.h\"\n\
+                 #undef SEEN_D\n\
+                 #include \"after_dir.h\"\n\
+                 SEEN_D\n\
+                 #include \"outer_else.h\"\n\
+                 #include \"outer_else.h\"\n\
+                 #include \"outer_elif.h\"\n\
+                 #include \"outer_elif.h\"\n\
+                 #include \"before_toks.h\"\n\
+                 #include \"before_toks.h\"\n\
+                 #include \"unguarded.h\"\n\
+                 #include \"unguarded.h\"\n",
+            )
+            .unwrap();
+
+            let sm = SourceManager::new();
+            let mut pp = Preprocessor::new(&sm, LangMode::default());
+            let src = pp.load_root(&main).unwrap();
+            let mut out = Vec::new();
+            pp.run_file(src, 0, &mut out).unwrap();
+
+            assert_eq!(
+                texts(&out),
+                [
+                    "int",
+                    "once_a",
+                    ";",
+                    "int",
+                    "always_a",
+                    ";",
+                    "int",
+                    "always_a",
+                    ";",
+                    "int",
+                    "once_d",
+                    ";",
+                    "1",
+                    "int",
+                    "first_e",
+                    ";",
+                    "int",
+                    "second_e",
+                    ";",
+                    "int",
+                    "first_el",
+                    ";",
+                    "int",
+                    "second_el",
+                    ";",
+                    "int",
+                    "pre",
+                    ";",
+                    "int",
+                    "body",
+                    ";",
+                    "int",
+                    "pre",
+                    ";",
+                    "int",
+                    "dup",
+                    ";",
+                    "int",
+                    "dup",
+                    ";",
+                ]
+            );
+
+            for p in [
+                &after_toks,
+                &after_dir,
+                &outer_else,
+                &outer_elif,
+                &before_toks,
+                &unguarded,
+            ] {
+                let id = pp.loaded[&fs::canonicalize(p).unwrap()];
+                assert!(
+                    !pp.include_guards.contains_key(&id),
+                    "{} should not have an include guard",
+                    p.display()
+                );
+                assert!(
+                    pp.tokenized.contains_key(&id),
+                    "{} should be cached in tokenized map",
+                    p.display()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn file_and_line_unchanged_with_cached_and_guarded_headers() {
+        with_temp_dir("mi-file-line", |dir| {
+            let guarded = dir.join("g.h");
+            fs::write(
+                &guarded,
+                "#ifndef G_H\n#define G_H\n__LINE__ __FILE__\n#endif\n",
+            )
+            .unwrap();
+
+            let unguarded = dir.join("u.h");
+            fs::write(&unguarded, "__LINE__ __FILE__\n").unwrap();
+
+            let main = dir.join("main.c");
+            fs::write(
+                &main,
+                "__LINE__ __FILE__\n\
+                 #include \"g.h\"\n\
+                 __LINE__ __FILE__\n\
+                 #include \"g.h\"\n\
+                 __LINE__ __FILE__\n\
+                 #include \"u.h\"\n\
+                 #include \"u.h\"\n\
+                 __LINE__ __FILE__\n",
+            )
+            .unwrap();
+
+            let sm = SourceManager::new();
+            let (toks, _) = Preprocessor::new(&sm, LangMode::default())
+                .process(&main)
+                .unwrap();
+            let m_lit = quote_file_name(&main);
+            let g_lit = quote_file_name(&fs::canonicalize(&guarded).unwrap());
+            let u_lit = quote_file_name(&fs::canonicalize(&unguarded).unwrap());
+            assert_eq!(
+                texts(&toks),
+                [
+                    "1",
+                    m_lit.as_str(),
+                    "3",
+                    g_lit.as_str(),
+                    "3",
+                    m_lit.as_str(),
+                    "5",
+                    m_lit.as_str(),
+                    "1",
+                    u_lit.as_str(),
+                    "1",
+                    u_lit.as_str(),
+                    "8",
+                    m_lit.as_str(),
+                ]
+            );
+        });
+    }
 }
