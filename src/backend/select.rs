@@ -1724,6 +1724,7 @@ impl VFuncSel<'_> {
             }
             self.term(&block.term, next, fused_here, &mut code)?;
         }
+        peephole_jumps(&mut code);
         Ok(code)
     }
 
@@ -3961,6 +3962,43 @@ fn i32_ext_facts(
         }
     }
     (sext32, zext32, keep64)
+}
+
+// Invert `jcc L1; jmp L2; L1:` into `jncc L2; L1:` (leaving parity-guarded
+// two-jump float branches untouched for NaN correctness) and drop jumps to
+// an immediately following label.
+fn peephole_jumps(code: &mut Vec<MInst>) {
+    let label_follows = |slice: &[MInst], target: LabelId| {
+        slice
+            .iter()
+            .take_while(|inst| matches!(inst, MInst::Label(_)))
+            .any(|inst| matches!(inst, MInst::Label(l) if *l == target))
+    };
+    let mut out = Vec::with_capacity(code.len());
+    let mut i = 0;
+    while i < code.len() {
+        if let MInst::JmpCc { cc, target: l1 } = code[i]
+            && !matches!(cc, Cc::P | Cc::Np)
+            && !matches!(out.last(), Some(MInst::JmpCc { cc: Cc::P | Cc::Np, .. }))
+            && let Some(&MInst::Jmp(l2)) = code.get(i + 1)
+            && label_follows(&code[i + 2..], l1)
+        {
+            if !label_follows(&code[i + 2..], l2) {
+                out.push(MInst::JmpCc { cc: inv_cc(cc), target: l2 });
+            }
+            i += 2;
+            continue;
+        }
+        if let MInst::Jmp(target) | MInst::JmpCc { target, .. } = code[i]
+            && label_follows(&code[i + 1..], target)
+        {
+            i += 1;
+            continue;
+        }
+        out.push(code[i].clone());
+        i += 1;
+    }
+    *code = out;
 }
 
 const SMALL_COPY_LIMIT: usize = 64;
@@ -6544,5 +6582,154 @@ int main(void) {
 "#;
         assert_eq!(run_ir_cfg("lea-add-ra", &prog, driver, false), "ok\n");
         assert_eq!(run_ir_cfg("lea-add-vcfg", &prog, driver, true), "ok\n");
+    }
+
+    #[test]
+    fn peephole_jumps_inverts_and_preserves_float_nan() {
+        use crate::ir::analysis::build::{Builder, r};
+
+        // Direct peephole cases: jump-over-jump, jump-to-next, and float jp+jcc untouched.
+        let mut seq = vec![
+            MInst::JmpCc { cc: Cc::L, target: LabelId(1) },
+            MInst::Jmp(LabelId(2)),
+            MInst::Label(LabelId(1)),
+            MInst::Jmp(LabelId(3)),
+            MInst::Label(LabelId(4)),
+            MInst::Label(LabelId(3)),
+            MInst::JmpCc { cc: Cc::P, target: LabelId(5) },
+            MInst::JmpCc { cc: Cc::E, target: LabelId(6) },
+            MInst::Jmp(LabelId(5)),
+            MInst::Label(LabelId(6)),
+        ];
+        peephole_jumps(&mut seq);
+        assert_eq!(
+            seq,
+            vec![
+                MInst::JmpCc { cc: Cc::Ge, target: LabelId(2) },
+                MInst::Label(LabelId(1)),
+                MInst::Label(LabelId(4)),
+                MInst::Label(LabelId(3)),
+                MInst::JmpCc { cc: Cc::P, target: LabelId(5) },
+                MInst::JmpCc { cc: Cc::E, target: LabelId(6) },
+                MInst::Jmp(LabelId(5)),
+                MInst::Label(LabelId(6)),
+            ]
+        );
+
+        // End-to-end: an edge-stubbed CondBr produces `jcc stub; jmp else; stub:`
+        // before peephole and must invert cleanly; float OEq/UNe/OLt/OGt must
+        // stay exact with NaN.
+        let i64p = AbiParam::i64();
+        let f64p = AbiParam::wide(Type::F64).unwrap();
+        let edge = |block, args| BlockCall { block, args };
+
+        let mut int_br = Builder::new(&[i64p, i64p], Some(i64p));
+        let (join, other) = (int_br.block(), int_br.block());
+        int_br
+            .load(0, SlotId(0))
+            .load(1, SlotId(1))
+            .inst(InstKind::ICmp {
+                dst: RegId(2),
+                pred: IPred::SLt,
+                lhs: r(0),
+                rhs: r(1),
+                ty: Type::I64,
+            })
+            .term(Terminator::CondBr {
+                cond: r(2),
+                then_bb: edge(join, vec![Value::Const(10)]),
+                else_bb: BlockCall::new(other),
+            });
+        int_br.at(other).jump(join, vec![Value::Const(20)]);
+        int_br.at(join).param(3, Type::I64).ret(Some(r(3)));
+        let int_br = int_br.finish();
+
+        // Confirm no `jcc L; jmp M; L:` survives in int_br.
+        let ra = CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::default_pools());
+        let int_m = select_program_cfg(&int_br, &SysV64, &ra).expect("selects");
+        for win in int_m.funcs[0].insts.windows(3) {
+            if let [
+                MInst::JmpCc { target: l1, .. },
+                MInst::Jmp(_),
+                MInst::Label(l2),
+            ] = win
+            {
+                assert_ne!(
+                    l1, l2,
+                    "jump-over-jump survived: {:?}",
+                    int_m.funcs[0].insts
+                );
+            }
+        }
+
+        let make_fcmp_br = |pred: FPred| {
+            let mut f = Builder::new(&[f64p, f64p], Some(i64p));
+            let (join, other) = (f.block(), f.block());
+            f.load(0, SlotId(0))
+                .load(1, SlotId(1))
+                .inst(InstKind::FCmp {
+                    dst: RegId(2),
+                    pred,
+                    lhs: r(0),
+                    rhs: r(1),
+                    ty: Type::F64,
+                    mode: crate::types::FpMode::Strict,
+                })
+                .term(Terminator::CondBr {
+                    cond: r(2),
+                    then_bb: edge(join, vec![Value::Const(1)]),
+                    else_bb: BlockCall::new(other),
+                });
+            f.at(other).jump(join, vec![Value::Const(0)]);
+            f.at(join).param(3, Type::I64).ret(Some(r(3)));
+            f.finish()
+        };
+
+        let prog = module(vec![
+            ("int_br", int_br),
+            ("f_oeq", make_fcmp_br(FPred::OEq)),
+            ("f_une", make_fcmp_br(FPred::UNe)),
+            ("f_olt", make_fcmp_br(FPred::OLt)),
+            ("f_ole", make_fcmp_br(FPred::OLe)),
+            ("f_ogt", make_fcmp_br(FPred::OGt)),
+            ("f_oge", make_fcmp_br(FPred::OGe)),
+        ]);
+        let driver = r#"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern int64_t int_br(int64_t, int64_t);
+extern int64_t f_oeq(double, double), f_une(double, double);
+extern int64_t f_olt(double, double), f_ole(double, double);
+extern int64_t f_ogt(double, double), f_oge(double, double);
+
+int main(void) {
+    if (int_br(-5, 3) != 10 || int_br(3, 3) != 20 || int_br(5, 3) != 20) exit(1);
+    double vals[] = { -1.0, -0.0, 0.0, 1.0, NAN };
+    for (int i = 0; i < 5; i++) {
+        for (int j = 0; j < 5; j++) {
+            double a = vals[i], b = vals[j];
+            if (f_oeq(a, b) != (a == b)) exit(2);
+            if (f_une(a, b) != (a != b)) exit(3);
+            if (f_olt(a, b) != (a < b)) exit(4);
+            if (f_ole(a, b) != (a <= b)) exit(5);
+            if (f_ogt(a, b) != (a > b)) exit(6);
+            if (f_oge(a, b) != (a >= b)) exit(7);
+        }
+    }
+    puts("ok");
+    return 0;
+}
+"#;
+        assert_eq!(
+            run_ir_cfg("peephole-jumps-ra", &prog, driver, false),
+            "ok\n"
+        );
+        assert_eq!(
+            run_ir_cfg("peephole-jumps-vcfg", &prog, driver, true),
+            "ok\n"
+        );
     }
 }
