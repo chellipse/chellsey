@@ -2397,6 +2397,22 @@ impl VFuncSel<'_> {
         }
     }
 
+    // Where a result is computed: the destination's own register, else
+    // rax / xmm0 ahead of the store to its spill home.
+    fn result_reg(&self, dst: VReg) -> Reg {
+        match self.loc_of(dst) {
+            super::regalloc::AllocLoc::Gpr(r) => r,
+            _ => Reg::Rax,
+        }
+    }
+
+    fn result_xmm(&self, dst: VReg) -> Xmm {
+        match self.loc_of(dst) {
+            super::regalloc::AllocLoc::Xmm(x) => x,
+            _ => Xmm::X0,
+        }
+    }
+
     // The memory operand of a pointer load/store: its folded address, else
     // `[ptr]` through the pointer's register (staged in rcx when it has none).
     fn ptr_mem(&self, addr: &VOperand, key: (usize, usize), code: &mut Vec<MInst>) -> Result<Mem> {
@@ -2596,41 +2612,44 @@ impl VFuncSel<'_> {
                 self.vconvert_x87(*dst, *kind, val, code)
             }
             VInstKind::Convert { dst, kind, val } => match *kind {
-                CastKind::SIToF(t) | CastKind::UIToF(t) => {
+                CastKind::UIToF(t) => {
                     let width = fwidth(t, span)?;
                     self.load_operand(val, Reg::Rax, code)?;
-                    if matches!(kind, CastKind::UIToF(_)) {
-                        self.vu64_to_float(width, code);
-                    } else {
-                        code.push(MInst::CvtIntToF { width, dst: Xmm::X0, src: Reg::Rax });
-                    }
+                    self.vu64_to_float(width, code);
                     self.store_xmm_result(*dst, width, Xmm::X0, code)
                 }
-                CastKind::FToSI(t) | CastKind::FToUI(t) => {
+                CastKind::SIToF(t) => {
+                    let width = fwidth(t, span)?;
+                    let src = self.operand_reg(val, Reg::Rax, code)?;
+                    let dx = self.result_xmm(*dst);
+                    code.push(MInst::CvtIntToF { width, dst: dx, src });
+                    self.store_xmm_result(*dst, width, dx, code)
+                }
+                CastKind::FToUI(t) => {
                     let width = fwidth(t, span)?;
                     self.load_xmm_operand(val, width, Xmm::X0, code)?;
-                    if matches!(kind, CastKind::FToUI(_)) {
-                        self.vfloat_to_u64(width, code);
-                    } else {
-                        code.push(MInst::CvtFToInt { width, dst: Reg::Rax, src: Xmm::X0 });
-                    }
+                    self.vfloat_to_u64(width, code);
                     self.store_result(*dst, Reg::Rax, code)
+                }
+                CastKind::FToSI(t) => {
+                    let width = fwidth(t, span)?;
+                    let src = self.operand_xmm(val, width, Xmm::X0, code)?;
+                    let rt = self.result_reg(*dst);
+                    code.push(MInst::CvtFToInt { width, dst: rt, src });
+                    self.store_result(*dst, rt, code)
                 }
                 CastKind::FExt(from, to) | CastKind::FTrunc(from, to) => {
                     let (fw, tw) = (fwidth(from, span)?, fwidth(to, span)?);
-                    self.load_xmm_operand(val, fw, Xmm::X0, code)?;
-                    code.push(MInst::CvtFToF { to: tw, dst: Xmm::X0, src: Xmm::X0 });
-                    self.store_xmm_result(*dst, tw, Xmm::X0, code)
+                    let src = self.operand_xmm(val, fw, Xmm::X0, code)?;
+                    let dx = self.result_xmm(*dst);
+                    code.push(MInst::CvtFToF { to: tw, dst: dx, src });
+                    self.store_xmm_result(*dst, tw, dx, code)
                 }
                 int_kind => {
-                    use super::regalloc::AllocLoc;
-                    let rt = match self.loc_of(*dst) {
-                        AllocLoc::Gpr(r) => r,
-                        _ => Reg::Rax,
-                    };
-                    self.load_operand(val, rt, code)?;
+                    let rt = self.result_reg(*dst);
+                    let src = self.operand_reg(val, rt, code)?;
                     let (width, ext) = extend_of(int_kind);
-                    code.push(MInst::Extend { dst: rt, src: rt, width, ext });
+                    code.push(MInst::Extend { dst: rt, src, width, ext });
                     self.store_result(*dst, rt, code)
                 }
             },
