@@ -1217,8 +1217,9 @@ fn plan_folds(
         local_at: &dyn Fn(SlotId, i32) -> Option<FoldedAddr>,
         bi: usize,
         reg: VReg,
+        allow_multi_dst: bool,
     ) -> Option<(FoldedAddr, Vec<(usize, usize)>)> {
-        if uses.get(&reg).copied().unwrap_or(0) != 1 {
+        if !allow_multi_dst && uses.get(&reg).copied().unwrap_or(0) != 1 {
             return None;
         }
         let ii = *defs.get(&(bi, reg))?;
@@ -1322,7 +1323,8 @@ fn plan_folds(
                 _ => None,
             };
             if let Some(VOperand::Reg(r)) = addr_op
-                && let Some((fold, consumed)) = try_addr(vfunc, &defs, &uses, &local_at, bi, *r)
+                && let Some((fold, consumed)) =
+                    try_addr(vfunc, &defs, &uses, &local_at, bi, *r, false)
                 && load_fold_ok(bi, ii, &fold, &consumed)
             {
                 loads.insert((bi, ii), fold);
@@ -1337,10 +1339,13 @@ fn plan_folds(
             let VInstKind::IBin { dst, .. } = &inst.kind else {
                 continue;
             };
-            if !single_use(*dst) {
-                continue;
-            }
-            if let Some((fold, consumed)) = try_addr(vfunc, &defs, &uses, &local_at, bi, *dst) {
+            let multi_dst = !single_use(*dst);
+            if let Some((fold, consumed)) =
+                try_addr(vfunc, &defs, &uses, &local_at, bi, *dst, multi_dst)
+            {
+                if multi_dst && !matches!(fold, FoldedAddr::Indexed { .. }) {
+                    continue;
+                }
                 // the index operand is read at the lea, later than its
                 // unfolder last use (the mul): reject if its home was
                 // reused in between (stack-only slot sharing)
@@ -2704,13 +2709,111 @@ impl VFuncSel<'_> {
                                 i32::try_from(v).ok()
                             }
                         };
+                        let emit_lea = |code: &mut Vec<MInst>, addr: Mem| {
+                            if is_i32 {
+                                code.push(MInst::Lea32 { dst: rt, addr });
+                            } else {
+                                code.push(MInst::Lea { dst: rt, addr });
+                            }
+                        };
+                        let gpr_of = |op: &VOperand| match op {
+                            VOperand::Reg(r) => match self.loc_of(*r) {
+                                AllocLoc::Gpr(g) => Some(g),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
                         let commutative = matches!(
                             op,
                             IBinOp::Add | IBinOp::Mul | IBinOp::And | IBinOp::Or | IBinOp::Xor
                         );
-                        let rhs_in_rt = matches!(rhs, VOperand::Reg(r)
-                            if matches!(self.loc_of(*r), AllocLoc::Gpr(g) if g == rt));
-                        if commutative && rhs_in_rt {
+                        let lhs_gpr = gpr_of(lhs);
+                        let rhs_gpr = gpr_of(rhs);
+                        let rhs_in_rt = rhs_gpr == Some(rt);
+                        let lhs_in_rt = lhs_gpr == Some(rt);
+                        if *op == IBinOp::Mul
+                            && let Some((other, c)) = match (lhs, rhs) {
+                                (other, VOperand::Const(c)) | (VOperand::Const(c), other)
+                                    if matches!(c, 2 | 3 | 4 | 5 | 8 | 9) =>
+                                {
+                                    Some((other, *c))
+                                }
+                                _ => None,
+                            }
+                        {
+                            if let Some(scale) = match c {
+                                2 => Some(Scale::One),
+                                3 => Some(Scale::Two),
+                                5 => Some(Scale::Four),
+                                9 => Some(Scale::Eight),
+                                _ => None,
+                            } {
+                                let src = self.operand_reg(other, rt, code)?;
+                                emit_lea(
+                                    code,
+                                    Mem::Indexed {
+                                        base: AddrBase::Reg(src),
+                                        index: src,
+                                        scale,
+                                        disp: 0,
+                                    },
+                                );
+                            } else {
+                                let amount = if c == 4 { 2 } else { 3 };
+                                self.load_operand(other, rt, code)?;
+                                if is_i32 {
+                                    code.push(MInst::ShiftImm32 {
+                                        op: ShiftOp::Shl,
+                                        dst: rt,
+                                        amount,
+                                    });
+                                } else {
+                                    code.push(MInst::ShiftImm {
+                                        op: ShiftOp::Shl,
+                                        dst: rt,
+                                        amount,
+                                    });
+                                }
+                            }
+                        } else if *op == IBinOp::Add
+                            && !lhs_in_rt
+                            && !rhs_in_rt
+                            && let Some((base, disp)) = match (lhs, rhs) {
+                                (_, VOperand::Const(c)) => lhs_gpr.zip(imm32_fits(*c)),
+                                (VOperand::Const(c), _) => rhs_gpr.zip(imm32_fits(*c)),
+                                _ => None,
+                            }
+                        {
+                            emit_lea(code, Mem::BaseDisp { base, disp });
+                        } else if *op == IBinOp::Sub
+                            && !lhs_in_rt
+                            && let (Some(base), VOperand::Const(c)) = (lhs_gpr, rhs)
+                            && let Some(disp) = c.checked_neg().and_then(|n| i32::try_from(n).ok())
+                        {
+                            emit_lea(code, Mem::BaseDisp { base, disp });
+                        } else if *op == IBinOp::Add
+                            && !lhs_in_rt
+                            && !rhs_in_rt
+                            && (lhs_gpr.is_some() || rhs_gpr.is_some())
+                            && !matches!(lhs, VOperand::Const(_))
+                            && !matches!(rhs, VOperand::Const(_))
+                        {
+                            let (base, index) = match (lhs_gpr, rhs_gpr) {
+                                (Some(a), Some(b)) => (a, b),
+                                (Some(a), None) => (a, self.load_rhs(rhs, rt, code)?),
+                                (None, Some(b)) => (b, self.load_rhs(lhs, rt, code)?),
+                                (None, None) => unreachable!(),
+                            };
+                            emit_lea(
+                                code,
+                                Mem::Indexed {
+                                    base: AddrBase::Reg(base),
+                                    index,
+                                    scale: Scale::One,
+                                    disp: 0,
+                                },
+                            );
+                        } else if commutative && rhs_in_rt {
                             // rt already holds the rhs; fold lhs in from the
                             // other side (commutative ops only)
                             let src = self.load_rhs(lhs, rt, code)?;
@@ -6286,5 +6389,160 @@ int main(void) {
 "#;
         assert_eq!(run_ir_cfg("i32-ops-ra", &prog, driver, false), "ok\n");
         assert_eq!(run_ir_cfg("i32-ops-vcfg", &prog, driver, true), "ok\n");
+    }
+
+    #[test]
+    fn lea_three_address_add_and_scales() {
+        use crate::ir::analysis::build::{Builder, r};
+
+        let i64p = AbiParam::i64();
+        let ibin_ty = |dst, op, lhs, rhs, ty| InstKind::IBin {
+            dst: RegId(dst),
+            op,
+            lhs,
+            rhs,
+            ty,
+            flags: UbFlags::default(),
+        };
+
+        // Keep `a` and `b` live past the add/sub so `dst` lands in a different
+        // register and uses three-address `lea`.
+        let mut add_rr = Builder::new(&[i64p, i64p], Some(i64p));
+        add_rr
+            .load(0, SlotId(0))
+            .load(1, SlotId(1))
+            .inst(ibin_ty(2, IBinOp::Add, r(0), r(1), Type::I64))
+            .inst(ibin_ty(3, IBinOp::Add, r(0), Value::Const(17), Type::I64))
+            .inst(ibin_ty(4, IBinOp::Sub, r(1), Value::Const(9), Type::I64))
+            .inst(ibin_ty(5, IBinOp::Xor, r(2), r(3), Type::I64))
+            .inst(ibin_ty(6, IBinOp::Xor, r(5), r(4), Type::I64))
+            .inst(ibin_ty(7, IBinOp::Xor, r(6), r(0), Type::I64))
+            .inst(ibin_ty(8, IBinOp::Xor, r(7), r(1), Type::I64))
+            .ret(Some(r(8)));
+        let add_rr = add_rr.finish();
+
+        // Multi-use `a + b*4` folds into `lea` too.
+        let mut add_scaled = Builder::new(&[i64p, i64p], Some(i64p));
+        add_scaled
+            .load(0, SlotId(0))
+            .load(1, SlotId(1))
+            .inst(ibin_ty(2, IBinOp::Mul, r(1), Value::Const(4), Type::I64))
+            .inst(ibin_ty(3, IBinOp::Add, r(0), r(2), Type::I64))
+            .inst(ibin_ty(4, IBinOp::Add, r(3), r(3), Type::I64))
+            .ret(Some(r(4)));
+        let add_scaled = add_scaled.finish();
+
+        // Small constant multiplies use `lea` (2,3,5,9) and `shl` (4,8).
+        let mut scales = Builder::new(&[i64p], Some(i64p));
+        scales.load(0, SlotId(0));
+        let mut acc = r(0);
+        for (k, &c) in [2i64, 3, 4, 5, 8, 9].iter().enumerate() {
+            let m = 10 + 2 * k as u32;
+            let s = m + 1;
+            scales
+                .inst(ibin_ty(m, IBinOp::Mul, r(0), Value::Const(c), Type::I64))
+                .inst(ibin_ty(s, IBinOp::Add, acc, r(m), Type::I64));
+            acc = r(s);
+        }
+        scales.ret(Some(acc));
+        let scales = scales.finish();
+
+        // Same for 32-bit unsigned adds/scales (must zero-extend cleanly).
+        let mut add32 = Builder::new(&[i64p, i64p], Some(i64p));
+        add32
+            .load(0, SlotId(0))
+            .load(1, SlotId(1))
+            .inst(ibin_ty(2, IBinOp::Add, r(0), r(1), Type::I32))
+            .inst(InstKind::Convert { dst: RegId(3), kind: CastKind::Zext32, val: r(2) })
+            .inst(ibin_ty(4, IBinOp::Add, r(0), Value::Const(5), Type::I32))
+            .inst(InstKind::Convert { dst: RegId(5), kind: CastKind::Zext32, val: r(4) })
+            .inst(ibin_ty(6, IBinOp::Mul, r(1), Value::Const(9), Type::I32))
+            .inst(InstKind::Convert { dst: RegId(7), kind: CastKind::Zext32, val: r(6) })
+            .inst(ibin_ty(8, IBinOp::Xor, r(3), r(5), Type::I64))
+            .inst(ibin_ty(9, IBinOp::Xor, r(8), r(7), Type::I64))
+            .inst(ibin_ty(10, IBinOp::Xor, r(9), r(0), Type::I64))
+            .inst(ibin_ty(11, IBinOp::Xor, r(10), r(1), Type::I64))
+            .ret(Some(r(11)));
+        let add32 = add32.finish();
+
+        let ra = CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::default_pools());
+        let add_rr_m = select_program_cfg(&add_rr, &SysV64, &ra).expect("selects");
+        assert!(
+            add_rr_m.funcs[0].insts.iter().any(|i| matches!(
+                i,
+                MInst::Lea { addr: Mem::Indexed { scale: Scale::One, disp: 0, .. }, .. }
+            )),
+            "expected three-address indexed lea: {:?}",
+            add_rr_m.funcs[0].insts
+        );
+        assert!(
+            add_rr_m.funcs[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, MInst::Lea { addr: Mem::BaseDisp { disp: 17, .. }, .. }))
+        );
+        assert!(
+            add_rr_m.funcs[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, MInst::Lea { addr: Mem::BaseDisp { disp: -9, .. }, .. }))
+        );
+        let scales_m = select_program_cfg(&scales, &SysV64, &ra).expect("selects");
+        assert!(
+            !scales_m.funcs[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, MInst::IMulImm { .. } | MInst::IMul { .. })),
+            "small constant muls should avoid imul: {:?}",
+            scales_m.funcs[0].insts
+        );
+        let add_scaled_m = select_program_cfg(&add_scaled, &SysV64, &ra).expect("selects");
+        assert!(add_scaled_m.funcs[0].insts.iter().any(|i| matches!(
+            i,
+            MInst::Lea { addr: Mem::Indexed { scale: Scale::Four, disp: 0, .. }, .. }
+        )));
+
+        let prog = module(vec![
+            ("add_rr", add_rr),
+            ("add_scaled", add_scaled),
+            ("scales", scales),
+            ("add32", add32),
+        ]);
+        let driver = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern uint64_t add_rr(uint64_t, uint64_t);
+extern uint64_t add_scaled(uint64_t, uint64_t);
+extern uint64_t scales(uint64_t);
+extern uint64_t add32(uint64_t, uint64_t);
+
+int main(void) {
+    const uint64_t vals[] = {
+        0ULL, 1ULL, 0x7FFFFFFFULL, 0x80000000ULL, 0xFFFFFFFFULL,
+        0xFFFFFFFF80000001ULL, 0x123456789ABCDEF0ULL,
+    };
+    for (size_t i = 0; i < sizeof vals / sizeof vals[0]; i++) {
+        uint64_t a = vals[i];
+        if (scales(a) != a + a*2 + a*3 + a*4 + a*5 + a*8 + a*9) exit(1);
+        for (size_t j = 0; j < sizeof vals / sizeof vals[0]; j++) {
+            uint64_t b = vals[j];
+            uint64_t w1 = (a + b) ^ (a + 17) ^ (b - 9) ^ a ^ b;
+            if (add_rr(a, b) != w1) exit(2);
+            if (add_scaled(a, b) != (a + b * 4) * 2) exit(3);
+            uint64_t w32 = (uint64_t)(uint32_t)(a + b)
+                         ^ (uint64_t)(uint32_t)(a + 5)
+                         ^ (uint64_t)(uint32_t)(b * 9)
+                         ^ a ^ b;
+            if (add32(a, b) != w32) exit(4);
+        }
+    }
+    puts("ok");
+    return 0;
+}
+"#;
+        assert_eq!(run_ir_cfg("lea-add-ra", &prog, driver, false), "ok\n");
+        assert_eq!(run_ir_cfg("lea-add-vcfg", &prog, driver, true), "ok\n");
     }
 }
