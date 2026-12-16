@@ -1154,14 +1154,18 @@ fn dce(func: &mut Function) {
 /// same, becomes a plain branch; an empty block that only forwards to
 /// another is bypassed, its predecessors branching straight to the target
 /// with the arguments substituted (when its parameters serve nothing but
-/// that forwarding); a block entered from exactly one predecessor that
-/// branches to it unconditionally is merged into that predecessor; and
-/// unreachable blocks are removed.
+/// that forwarding); likewise an empty block that only branches on a
+/// parameter is bypassed by edges passing a constant for it and taken
+/// over by predecessors that branch to it unconditionally; a block
+/// entered from exactly one predecessor that branches to it
+/// unconditionally is merged into that predecessor; and unreachable
+/// blocks are removed.
 fn cfg_simplify(func: &mut Function) {
     remove_unreachable(func);
     for _ in 0..16 {
         let mut changed = fold_branches(func);
         changed |= thread_empty_blocks(func);
+        changed |= thread_tests(func);
         changed |= merge_straight_lines(func);
         changed |= remove_unreachable(func);
         if !changed {
@@ -1198,26 +1202,47 @@ fn fold_branches(func: &mut Function) -> bool {
     changed
 }
 
+// Whether block `e` can be bypassed: not the entry, no instructions, and
+// its parameters used nowhere but its own terminator, so no block e
+// dominated loses them.
+fn bypassable(func: &Function, du: &DefUse, e: usize) -> bool {
+    let block = &func.blocks[e];
+    let only_forwarded = block.params.iter().all(|p| {
+        let uses = du.uses(p.reg);
+        uses.iter()
+            .all(|site| site.block == e && site.at == At::Term)
+    });
+    e != 0 && block.insts.is_empty() && only_forwarded
+}
+
+// `fwd`, an edge out of a block with parameters `params`, as taken from an
+// edge into that block passing `args`.
+fn forwarded(fwd: &BlockCall, params: &[BlockParam], args: &[Value]) -> BlockCall {
+    let args = fwd
+        .args
+        .iter()
+        .map(
+            |v| match params.iter().position(|q| *v == Value::Reg(q.reg)) {
+                Some(i) => args[i],
+                None => *v,
+            },
+        )
+        .collect();
+    BlockCall { block: fwd.block, args }
+}
+
 // Bypass empty forwarding blocks: `p -> e(args)`, `e(params): br t(fwd)`
-// becomes `p -> t(fwd[params := args])`. Only when e's parameters are
-// used nowhere but e's own terminator, so no block e dominated loses them.
+// becomes `p -> t(fwd[params := args])`.
 fn thread_empty_blocks(func: &mut Function) -> bool {
     let du = DefUse::new(func);
     // each bypassable block's forwarding edge and parameters
-    let forward: Vec<Option<(BlockCall, Vec<BlockParam>)>> = func
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(e, block)| {
+    let forward: Vec<Option<(BlockCall, Vec<BlockParam>)>> = (0..func.blocks.len())
+        .map(|e| {
+            let block = &func.blocks[e];
             let Terminator::Br(fwd) = &block.term else {
                 return None;
             };
-            let only_forwarded = block.params.iter().all(|p| {
-                let uses = du.uses(p.reg);
-                uses.iter()
-                    .all(|site| site.block == e && site.at == At::Term)
-            });
-            (e != 0 && block.insts.is_empty() && fwd.block.0 as usize != e && only_forwarded)
+            (fwd.block.0 as usize != e && bypassable(func, &du, e))
                 .then(|| (fwd.clone(), block.params.clone()))
         })
         .collect();
@@ -1230,17 +1255,72 @@ fn thread_empty_blocks(func: &mut Function) -> bool {
                 let Some((fwd, params)) = &forward[edge.block.0 as usize] else {
                     break;
                 };
-                let args = fwd
-                    .args
-                    .iter()
-                    .map(
-                        |v| match params.iter().position(|q| *v == Value::Reg(q.reg)) {
-                            Some(i) => edge.args[i],
-                            None => *v,
-                        },
-                    )
-                    .collect();
-                *edge = BlockCall { block: fwd.block, args };
+                *edge = forwarded(fwd, params, &edge.args);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+// An empty block that only branches on one of its parameters.
+struct Test {
+    cond: usize,
+    then_bb: BlockCall,
+    else_bb: BlockCall,
+    params: Vec<BlockParam>,
+}
+
+// Jump threading through empty blocks that only test a parameter,
+// `e(params): condbr %p, t(..), f(..)` (bypassable as above), where an
+// `||` or `&&` joins its 0/1 operands. An edge passing a constant for %p
+// goes straight to the side it selects, a bounded number of hops; a
+// predecessor ending in `br e(args)` takes the branch over, on the value
+// it passes for %p.
+fn thread_tests(func: &mut Function) -> bool {
+    let du = DefUse::new(func);
+    let tests: Vec<Option<Test>> = (0..func.blocks.len())
+        .map(|e| {
+            let block = &func.blocks[e];
+            let Terminator::CondBr { cond: Value::Reg(c), then_bb, else_bb } = &block.term else {
+                return None;
+            };
+            let cond = block.params.iter().position(|p| p.reg == *c)?;
+            bypassable(func, &du, e).then(|| Test {
+                cond,
+                then_bb: then_bb.clone(),
+                else_bb: else_bb.clone(),
+                params: block.params.clone(),
+            })
+        })
+        .collect();
+    let mut changed = false;
+    for block in &mut func.blocks {
+        if let Terminator::Br(edge) = &block.term
+            && let Some(test) = &tests[edge.block.0 as usize]
+            && !matches!(edge.args[test.cond], Value::Const(_))
+        {
+            block.term = Terminator::CondBr {
+                cond: edge.args[test.cond],
+                then_bb: forwarded(&test.then_bb, &test.params, &edge.args),
+                else_bb: forwarded(&test.else_bb, &test.params, &edge.args),
+            };
+            changed = true;
+        }
+        for edge in block.term.edges_mut() {
+            for _ in 0..64 {
+                let Some(test) = &tests[edge.block.0 as usize] else {
+                    break;
+                };
+                let Value::Const(c) = edge.args[test.cond] else {
+                    break;
+                };
+                let taken = if c != 0 { &test.then_bb } else { &test.else_bb };
+                let next = forwarded(taken, &test.params, &edge.args);
+                if same_edge(&next, edge) {
+                    break; // a block re-entering itself: an infinite loop
+                }
+                *edge = next;
                 changed = true;
             }
         }
@@ -1834,6 +1914,64 @@ mod tests {
             passes_text(f.finish(), &[Pass::CfgSimplify]),
             "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    \
              condbr %0, bb1(1), bb1(2)\nbb1(%1: i64):\n    ret %1\n}\n"
+        );
+    }
+
+    // `a != 0 || b < 5` joined into a parameter that a block only tests:
+    // the arm passing 1 goes straight to the taken side, and the arm
+    // passing the compare branches on it itself, each forwarding its
+    // second argument; the join goes.
+    #[test]
+    fn branches_thread_through_blocks_that_only_test_a_parameter() {
+        let mut f = Builder::new(&[AbiParam::i64(), AbiParam::i64()], Some(AbiParam::i64()));
+        let (rhs, join, yes, no) = (f.block(), f.block(), f.block(), f.block());
+        f.load(0, SlotId(0)).load(1, SlotId(1));
+        f.inst(icmp(IPred::Ne, 2, r(0), Value::Const(0)));
+        f.term(Terminator::CondBr {
+            cond: r(2),
+            then_bb: BlockCall { block: join, args: vec![Value::Const(1), Value::Const(7)] },
+            else_bb: BlockCall::new(rhs),
+        });
+        f.at(rhs).inst(icmp(IPred::SLt, 3, r(1), Value::Const(5)));
+        f.jump(join, vec![r(3), Value::Const(8)]);
+        f.at(join).param(4, Type::I32).param(5, Type::I64);
+        f.term(Terminator::CondBr {
+            cond: r(4),
+            then_bb: BlockCall { block: yes, args: vec![r(5)] },
+            else_bb: BlockCall::new(no),
+        });
+        f.at(yes).param(6, Type::I64).ret(Some(r(6)));
+        f.at(no).ret(Some(Value::Const(0)));
+        assert_eq!(
+            passes_text(f.finish(), &[Pass::CfgSimplify]),
+            "fn @f(i64, i64) -> i64 {\n    $0: i64\n    $1: i64\nbb0:\n    \
+             %0 = load i64 $0\n    %1 = load i64 $1\n    %2 = icmp ne i64 %0, 0\n    \
+             condbr %2, bb2(7), bb1\nbb1:\n    %3 = icmp slt i64 %1, 5\n    \
+             condbr %3, bb2(8), bb3\nbb2(%6: i64):\n    ret %6\nbb3:\n    ret 0\n}\n"
+        );
+    }
+
+    // A testing block re-entering itself with 1 (an infinite loop) keeps
+    // that edge, though its unconditional predecessor takes it over; one
+    // whose parameter is used past it keeps the constant it is passed.
+    #[test]
+    fn testing_blocks_that_loop_or_escape_stay() {
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let (spin, test, exit, other) = (f.block(), f.block(), f.block(), f.block());
+        f.load(0, SlotId(0)).jump(spin, vec![r(0)]);
+        f.at(spin).param(1, Type::I64).term(Terminator::CondBr {
+            cond: r(1),
+            then_bb: BlockCall { block: spin, args: vec![Value::Const(1)] },
+            else_bb: BlockCall { block: test, args: vec![Value::Const(0)] },
+        });
+        f.at(test).param(2, Type::I64).cond_br(r(2), exit, other);
+        f.at(exit).ret(Some(r(2)));
+        f.at(other).ret(Some(Value::Const(5)));
+        assert_eq!(
+            passes_text(f.finish(), &[Pass::CfgSimplify]),
+            "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    \
+             condbr %0, bb1(1), bb2(0)\nbb1(%1: i64):\n    condbr %1, bb1(1), bb2(0)\n\
+             bb2(%2: i64):\n    condbr %2, bb3, bb4\nbb3:\n    ret %2\nbb4:\n    ret 5\n}\n"
         );
     }
 
