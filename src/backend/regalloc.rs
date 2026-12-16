@@ -1253,6 +1253,115 @@ fn interferes(a: &VInterval, b: &VInterval, b_is_hint: bool) -> bool {
     false
 }
 
+// Whether two sorted lists of closed segments share a point.
+fn segs_meet(a: &[(usize, usize)], b: &[(usize, usize)]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let ((s1, e1), (s2, e2)) = (a[i], b[j]);
+        if s1 <= e2 && s2 <= e1 {
+            return true;
+        }
+        if e1 < e2 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    false
+}
+
+// The union of two disjoint sorted segment lists, still sorted.
+fn merge_segs(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        let next = if j == b.len() || (i < a.len() && a[i].0 < b[j].0) {
+            i += 1;
+            a[i - 1]
+        } else {
+            j += 1;
+            b[j - 1]
+        };
+        match out.last_mut() {
+            Some(last) if last.1.saturating_add(1) >= next.0 => last.1 = last.1.max(next.1),
+            _ => out.push(next),
+        }
+    }
+    out
+}
+
+// Spill slots for the intervals `spilled`. Values an edge copies between
+// (a block parameter and an argument passed to it) first join one group
+// when their live segments are disjoint, hottest edges first, so the copy
+// between them becomes slot-to-same-slot and disappears. Groups then take,
+// in start order, the lowest slot none of whose occupants' live segments
+// they meet. Returns each value's slot and the slot count.
+fn pack_spill_slots(
+    intervals: &[VInterval],
+    spilled: Vec<usize>,
+    edge_pairs: &[(f64, usize, usize)],
+) -> (HashMap<VReg, usize>, usize) {
+    // group per spilled interval: members and the union of their segments
+    let mut group_of: HashMap<usize, usize> = HashMap::new();
+    let mut groups: Vec<(Vec<usize>, Vec<(usize, usize)>)> = Vec::new();
+    for &i in &spilled {
+        group_of.insert(i, groups.len());
+        groups.push((vec![i], intervals[i].segs.clone()));
+    }
+    let mut pairs: Vec<&(f64, usize, usize)> = edge_pairs.iter().collect();
+    pairs.sort_by(|x, y| y.0.total_cmp(&x.0));
+    for &&(_, p, a) in &pairs {
+        let (Some(&gp), Some(&ga)) = (group_of.get(&p), group_of.get(&a)) else {
+            continue;
+        };
+        if gp == ga || segs_meet(&groups[gp].1, &groups[ga].1) {
+            continue;
+        }
+        // fold the smaller group into the larger
+        let (into, from) = if groups[gp].0.len() >= groups[ga].0.len() {
+            (gp, ga)
+        } else {
+            (ga, gp)
+        };
+        let (members, segs) = std::mem::take(&mut groups[from]);
+        for &m in &members {
+            group_of.insert(m, into);
+        }
+        groups[into].1 = merge_segs(&groups[into].1, &segs);
+        groups[into].0.extend(members);
+    }
+    let mut order: Vec<usize> = (0..groups.len())
+        .filter(|&g| !groups[g].0.is_empty())
+        .collect();
+    order.sort_unstable_by_key(|&g| (groups[g].1[0].0, intervals[groups[g].0[0]].reg.idx));
+    // each slot's occupant groups; in start order those that ended before
+    // the current group starts leave the list
+    let mut slots: Vec<Vec<usize>> = Vec::new();
+    let mut homes: HashMap<VReg, usize> = HashMap::new();
+    for g in order {
+        let segs = &groups[g].1;
+        let first = segs[0].0;
+        let ends = |o: usize| groups[o].1[groups[o].1.len() - 1].1;
+        let mut chosen = None;
+        for (s, occupants) in slots.iter_mut().enumerate() {
+            occupants.retain(|&o| ends(o) >= first);
+            if occupants.iter().all(|&o| !segs_meet(&groups[o].1, segs)) {
+                chosen = Some(s);
+                break;
+            }
+        }
+        let s = chosen.unwrap_or_else(|| {
+            slots.push(Vec::new());
+            slots.len() - 1
+        });
+        slots[s].push(g);
+        for &m in &groups[g].0 {
+            homes.insert(intervals[m].reg, s);
+        }
+    }
+    (homes, slots.len())
+}
+
 // Whole-interval linear scan over live ranges with holes: two values
 // share a register when their live segments are disjoint, even if their
 // spans overlap. Default order is by interval start; with a shuffle seed
@@ -1409,48 +1518,29 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
             None => spill_scalar.push(idx),
         }
     }
-    // Pack spilled intervals by span overlap, per size class: in start
-    // order, a slot frees once its holder's span has ended (as
-    // pack_slots). A block parameter takes its hinted argument's slot when
-    // that is free, so the edge copy between them disappears.
-    let pack = |mut spilled: Vec<usize>| -> (HashMap<VReg, usize>, usize) {
-        spilled.sort_unstable_by_key(|&i| (intervals[i].first, intervals[i].reg.idx));
-        let mut active: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
-        // a stack of freed slots; `is_free` drops entries taken out of turn
-        let (mut free, mut is_free) = (Vec::new(), Vec::new());
-        let mut homes: HashMap<VReg, usize> = HashMap::new();
-        for i in spilled {
-            let iv = &intervals[i];
-            while let Some(&Reverse((last, slot))) = active.peek() {
-                if last >= iv.first {
-                    break;
+    // every (parameter, argument) pair an edge copies, with the frequency
+    // of the block the copy runs in
+    let index: HashMap<VReg, usize> = intervals
+        .iter()
+        .enumerate()
+        .map(|(i, iv)| (iv.reg, i))
+        .collect();
+    let mut edge_pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (b, block) in vfunc.blocks.iter().enumerate() {
+        let f = depth_freq(opts.loop_depth.get(b).copied().unwrap_or(0));
+        for edge in block.term.edge_refs() {
+            let params = &vfunc.blocks[edge.block.0 as usize].params;
+            for (arg, param) in edge.args.iter().zip(params) {
+                if let (Some(src), Some(&p)) = (arg.reg(), index.get(&param_vreg(param)))
+                    && let Some(&a) = index.get(&src)
+                {
+                    edge_pairs.push((f, p, a));
                 }
-                active.pop();
-                free.push(slot);
-                is_free[slot] = true;
             }
-            let hinted = hints
-                .get(&iv.reg)
-                .and_then(|src| homes.get(src).copied())
-                .filter(|&s| is_free[s]);
-            let slot = hinted.unwrap_or_else(|| {
-                while let Some(s) = free.pop() {
-                    if is_free[s] {
-                        return s;
-                    }
-                }
-                is_free.push(false);
-                is_free.len() - 1
-            });
-            is_free[slot] = false;
-            homes.insert(iv.reg, slot);
-            active.push(Reverse((iv.last, slot)));
         }
-        let count = is_free.len();
-        (homes, count)
-    };
-    let (scalar_slots, scalar_spills) = pack(spill_scalar);
-    let (wide_slots, wide_spills) = pack(spill_wide);
+    }
+    let (scalar_slots, scalar_spills) = pack_spill_slots(&intervals, spill_scalar, &edge_pairs);
+    let (wide_slots, wide_spills) = pack_spill_slots(&intervals, spill_wide, &edge_pairs);
     for (reg, slot) in scalar_slots {
         locs.insert(reg, AllocLoc::Spill(SpillSlot::Scalar(slot)));
     }
@@ -2382,6 +2472,47 @@ mod tests {
             }
             other => panic!("unexpected locs {other:?}"),
         }
+        check_assignment(&f, &a, &FoldPlan::empty(), &[]).unwrap();
+    }
+
+    #[test]
+    fn spilled_edge_arguments_share_their_parameter_slot() {
+        // bb1's parameter v1 receives v0 on entry and v3 around the loop;
+        // with everything spilled all three share one slot (v1 is dead by
+        // the time v3 is defined), so neither edge copies anything
+        let r = |n| VOperand::Reg(vr(n));
+        let f = vfn(vec![
+            VBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![ibin(vr(0), VOperand::Const(1))],
+                term: VTerm::Br(VEdge { block: BlockId(1), args: vec![r(0)] }),
+            },
+            VBlock {
+                id: BlockId(1),
+                params: vec![crate::ir::BlockParam { reg: RegId(1), ty: Type::I64 }],
+                insts: vec![ibin(vr(2), r(1)), ibin(vr(3), r(2))],
+                term: VTerm::CondBr {
+                    cond: r(3),
+                    then_bb: VEdge { block: BlockId(1), args: vec![r(3)] },
+                    else_bb: VEdge { block: BlockId(2), args: vec![] },
+                },
+            },
+            VBlock {
+                id: BlockId(2),
+                params: vec![],
+                insts: vec![],
+                term: VTerm::Ret(Some(VOperand::Const(0))),
+            },
+        ]);
+        let opts = ScanOpts { loop_depth: vec![0, 1, 0], ..ScanOpts::spill_all() };
+        let a = linear_scan(&f, &opts);
+        let l1 = a.locs[&vr(1)];
+        assert!(matches!(l1, AllocLoc::Spill(_)), "{l1:?}");
+        assert_eq!(a.locs[&vr(0)], l1);
+        assert_eq!(a.locs[&vr(3)], l1);
+        // v2 is live where v1 dies and v3 is defined: its own slot
+        assert_ne!(a.locs[&vr(2)], l1);
         check_assignment(&f, &a, &FoldPlan::empty(), &[]).unwrap();
     }
 
