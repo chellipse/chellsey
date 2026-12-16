@@ -1,8 +1,9 @@
 //! Redundant load elimination and store-to-load forwarding (`load-elim`).
-//! A load from an address that an earlier load or store in the same block
-//! already accessed, at the same type, takes that access's value instead of
-//! reading memory again. The pass skips it when an instruction in between
-//! may write those bytes.
+//! A load from an address that an earlier load or store already accessed,
+//! at the same type, takes that access's value instead of reading memory
+//! again. The earlier access is in the same block or in a dominating one.
+//! The pass skips the load when an instruction in between (on any path
+//! from the dominator) may write those bytes.
 //!
 //! An address is a base plus a constant byte offset. The base is a stack
 //! slot, a global, a constant, or the register left after peeling off
@@ -20,7 +21,7 @@
 //! access to a volatile slot), never forwards a value from one, and counts
 //! one as a write of the bytes it touches.
 
-use super::analysis::{Cfg, Subst, reg_bound};
+use super::analysis::{Cfg, Dominators, Subst, reg_bound};
 use super::opt::{Known, covers, known_facts, load_ext, note};
 use super::types::*;
 
@@ -66,6 +67,10 @@ struct Fact {
 
 // The most facts a program point keeps; past it the oldest go first.
 const MAX_FACTS: usize = 64;
+
+// The most blocks a block's entry walk visits before it gives up and
+// starts from no facts, bounding the pass on huge loops.
+const MAX_REGION: usize = 1000;
 
 // Whether a byte range starting `a.off` and one starting `b.off` from the
 // same base overlap, on 64-bit wrapping addresses.
@@ -299,32 +304,119 @@ impl LoadElim {
         Self::push(facts, Fact { at, ty, val });
     }
 
-    // Apply one instruction to the facts; whether it is now dead.
-    fn step(&mut self, inst: &mut Inst, facts: &mut Vec<Fact>) -> bool {
-        let rewrite = match inst.kind {
-            InstKind::SlotAddr { dst, slot } => {
-                self.set_addr(dst, Addr { base: Base::Slot(slot), off: 0 });
-                return false;
-            }
+    // Record the address an instruction computes, if it is base plus
+    // constant.
+    fn define_addr(&mut self, kind: &InstKind) {
+        let (dst, addr) = match *kind {
+            InstKind::SlotAddr { dst, slot } => (dst, Addr { base: Base::Slot(slot), off: 0 }),
             InstKind::GlobalAddr { dst, global } => {
-                self.set_addr(dst, Addr { base: Base::Global(global), off: 0 });
-                return false;
+                (dst, Addr { base: Base::Global(global), off: 0 })
             }
             InstKind::IBin { dst, op, lhs, rhs, ty: Type::I64 | Type::Ptr, .. } => {
-                let addr = match (op, lhs, rhs) {
-                    (IBinOp::Add, v, Value::Const(c)) | (IBinOp::Add, Value::Const(c), v) => {
-                        let a = self.addr(v);
-                        Addr { off: a.off.wrapping_add(c), ..a }
-                    }
-                    (IBinOp::Sub, v, Value::Const(c)) => {
-                        let a = self.addr(v);
-                        Addr { off: a.off.wrapping_sub(c), ..a }
-                    }
-                    _ => return false,
+                let (v, c) = match (op, lhs, rhs) {
+                    (IBinOp::Add, v, Value::Const(c)) | (IBinOp::Add, Value::Const(c), v) => (v, c),
+                    (IBinOp::Sub, v, Value::Const(c)) => (v, c.wrapping_neg()),
+                    _ => return,
                 };
-                self.set_addr(dst, addr);
-                return false;
+                let a = self.addr(v);
+                (dst, Addr { off: a.off.wrapping_add(c), ..a })
             }
+            _ => return,
+        };
+        let i = dst.0 as usize;
+        if i >= self.addrs.len() {
+            self.addrs.resize(i + 1, None);
+        }
+        self.addrs[i] = Some(addr);
+    }
+
+    // What a block may write: its stores and copies, its volatile reads,
+    // and whether it calls (or otherwise writes all a call may reach).
+    fn summary(&mut self, insts: &[Inst]) -> Summary {
+        let mut summary = Summary { writes: Vec::new(), clobbers: false };
+        for inst in insts {
+            self.define_addr(&inst.kind);
+            let write = match inst.kind {
+                InstKind::Load { slot, ty, .. } if self.volatile_slots[slot.0 as usize] => {
+                    self.slot_access(slot, ty)
+                }
+                InstKind::LoadPtr { addr, ty, volatile, .. } => {
+                    let at = self.access(addr, ty.size());
+                    if !volatile && !self.volatile_obj(at.obj) {
+                        continue;
+                    }
+                    at
+                }
+                InstKind::Store { slot, ty, .. } => self.slot_access(slot, ty),
+                InstKind::StorePtr { addr, ty, .. } => self.access(addr, ty.size()),
+                InstKind::Copy { dst, size, .. } => self.access(dst, size),
+                InstKind::Call { .. }
+                | InstKind::VaStart { .. }
+                | InstKind::VaArg { .. }
+                | InstKind::Trap => {
+                    summary.clobbers = true;
+                    continue;
+                }
+                InstKind::Load { .. }
+                | InstKind::IBin { .. }
+                | InstKind::ICmp { .. }
+                | InstKind::FBin { .. }
+                | InstKind::FCmp { .. }
+                | InstKind::FNeg { .. }
+                | InstKind::Convert { .. }
+                | InstKind::SlotAddr { .. }
+                | InstKind::GlobalAddr { .. }
+                | InstKind::FuncAddr { .. } => continue,
+            };
+            summary.writes.push(write);
+        }
+        summary
+    }
+
+    fn apply(&self, summary: &Summary, facts: &mut Vec<Fact>) {
+        if summary.clobbers {
+            facts.retain(|f| self.prov.private(f.at.obj));
+        }
+        for &write in &summary.writes {
+            self.kill(facts, write);
+        }
+    }
+
+    // The facts that hold on entry to `b`: those at the end of its
+    // immediate dominator `d` that nothing on a path from there to `b` may
+    // overwrite. Those paths run through the blocks that reach `b` without
+    // passing through `d` again (`b` itself among them when it sits in a
+    // loop below `d`), all of them dominated by `d`, so the registers the
+    // facts name keep their values along the way.
+    fn entry(&self, from: &[Fact], (b, d): (usize, usize), cx: &mut Region) -> Vec<Fact> {
+        let mut facts = from.to_vec();
+        let mut stack = cx.cfg.preds[b].clone();
+        let mut visited = 0;
+        while let Some(p) = stack.pop() {
+            if facts.is_empty() {
+                break;
+            }
+            if p == d || cx.mark[p] == b {
+                continue;
+            }
+            cx.mark[p] = b;
+            let Some(summary) = &cx.summaries[p] else {
+                continue; // unreachable
+            };
+            visited += 1;
+            if visited > MAX_REGION {
+                return Vec::new();
+            }
+            self.apply(summary, &mut facts);
+            stack.extend(&cx.cfg.preds[p]);
+        }
+        facts
+    }
+
+    // Apply one instruction to the facts; whether it is now dead.
+    fn step(&mut self, inst: &mut Inst, facts: &mut Vec<Fact>) -> bool {
+        self.define_addr(&inst.kind);
+        let rewrite = match inst.kind {
             InstKind::Load { dst, slot, ty, signed } => {
                 let at = self.slot_access(slot, ty);
                 (dst, self.load(facts, dst, at, (ty, signed), false))
@@ -361,6 +453,8 @@ impl LoadElim {
             | InstKind::FCmp { .. }
             | InstKind::FNeg { .. }
             | InstKind::Convert { .. }
+            | InstKind::SlotAddr { .. }
+            | InstKind::GlobalAddr { .. }
             | InstKind::FuncAddr { .. } => return false,
         };
         match rewrite {
@@ -378,14 +472,20 @@ impl LoadElim {
             }
         }
     }
+}
 
-    fn set_addr(&mut self, dst: RegId, addr: Addr) {
-        let i = dst.0 as usize;
-        if i >= self.addrs.len() {
-            self.addrs.resize(i + 1, None);
-        }
-        self.addrs[i] = Some(addr);
-    }
+// What a block may write (`LoadElim::summary`).
+struct Summary {
+    writes: Vec<Access>,
+    clobbers: bool,
+}
+
+// The CFG walk behind `LoadElim::entry`: each block's summary, and which
+// block's walk last visited each block.
+struct Region<'a> {
+    cfg: &'a Cfg,
+    summaries: Vec<Option<Summary>>,
+    mark: Vec<usize>,
 }
 
 // Each register's type: its block parameter's, or its defining instruction's.
@@ -404,11 +504,13 @@ fn reg_types(func: &Function, bound: usize) -> Vec<Option<Type>> {
     types
 }
 
-/// Forward loaded and stored values to the later loads of each block that
-/// read the same bytes at the same type. Returns how many loads it removed
-/// or turned into an extension of the earlier value.
+/// Forward loaded and stored values to the later loads that read the same
+/// bytes at the same type, within a block and from a block's dominators.
+/// Returns how many loads it removed or turned into an extension of the
+/// earlier value.
 pub(super) fn load_elim(func: &mut Function) -> usize {
     let cfg = Cfg::new(func);
+    let doms = Dominators::new(&cfg);
     let bound = reg_bound(func) as usize;
     let mut pass = LoadElim {
         prov: Provenance::new(func, &cfg, bound),
@@ -419,8 +521,22 @@ pub(super) fn load_elim(func: &mut Function) -> usize {
         subst: Subst::default(),
         removed: 0,
     };
+    // Summaries describe the IR as it stands, before any rewrite.
+    let n = func.blocks.len();
+    let mut summaries: Vec<Option<Summary>> = (0..n).map(|_| None).collect();
     for &b in &cfg.rpo {
-        let mut facts = Vec::new();
+        summaries[b] = Some(pass.summary(&func.blocks[b].insts));
+    }
+    pass.addrs.fill(None);
+    let mut region = Region { cfg: &cfg, summaries, mark: vec![usize::MAX; n] };
+    // A preorder of the dominator tree reaches each block after its
+    // immediate dominator, whose final facts it starts from.
+    let mut out: Vec<Vec<Fact>> = vec![Vec::new(); n];
+    for &b in doms.preorder() {
+        let mut facts = match doms.idom(b) {
+            Some(d) => pass.entry(&out[d], (b, d), &mut region),
+            None => Vec::new(),
+        };
         let block = &mut func.blocks[b];
         let mut dead = vec![false; block.insts.len()];
         for (i, inst) in block.insts.iter_mut().enumerate() {
@@ -431,6 +547,9 @@ pub(super) fn load_elim(func: &mut Function) -> usize {
             i += 1;
             !dead[i - 1]
         });
+        if !doms.children(b).is_empty() {
+            out[b] = facts;
+        }
     }
     pass.subst.apply(func);
     pass.removed
@@ -680,5 +799,76 @@ mod tests {
         let mut prog = f.finish();
         prog.funcs[0].slots[v.0 as usize].volatile = true;
         assert_eq!(run(prog).0, 0);
+    }
+
+    // `bb0` loads `[%0 + 8]` and branches to `then` and `els`, which meet
+    // at `join`; each of the three loads it again. `then` stores at a
+    // disjoint offset, `els` runs `clobber` after its load. How many loads
+    // the pass removes.
+    fn diamond(clobber: &dyn Fn(&mut Builder)) -> usize {
+        let mut f = func();
+        let (then, els, join) = (f.block(), f.block(), f.block());
+        add(&mut f, 2, r(0), 8);
+        ld(&mut f, 3, r(2), Type::I64);
+        f.cond_br(r(3), then, els);
+        f.at(then);
+        add(&mut f, 4, r(0), 16);
+        st(&mut f, r(4), Value::Const(1), Type::I64);
+        ld(&mut f, 5, r(2), Type::I64);
+        f.br(join).at(els);
+        ld(&mut f, 6, r(2), Type::I64);
+        clobber(&mut f);
+        f.br(join).at(join);
+        add(&mut f, 7, r(0), 8);
+        ld(&mut f, 8, r(7), Type::I64);
+        f.ret(Some(r(8)));
+        run(f.finish()).0
+    }
+
+    // Facts flow from a block to the blocks it dominates, a join included,
+    // unless some path from the dominator to the join may write the bytes;
+    // the other arm's own load still takes the dominating value.
+    #[test]
+    fn dominating_facts_reach_joins_no_path_overwrites() {
+        assert_eq!(diamond(&|_| {}), 3);
+        assert_eq!(diamond(&|f| st(f, r(1), Value::Const(1), Type::I64)), 2);
+        assert_eq!(diamond(&|f| call(f, 9, r(0), r(1))), 2);
+    }
+
+    // `bb0` loads `[%0]`; the loop header loads it again each iteration and
+    // the body runs `body` before the back edge. How many loads go.
+    fn loop_reload(body: &dyn Fn(&mut Builder)) -> usize {
+        let mut f = func();
+        let (head, latch, exit) = (f.block(), f.block(), f.block());
+        ld(&mut f, 2, r(0), Type::I64);
+        f.br(head).at(head);
+        ld(&mut f, 3, r(0), Type::I64);
+        f.cond_br(r(3), latch, exit).at(latch);
+        body(&mut f);
+        f.br(head).at(exit).ret(Some(r(3)));
+        run(f.finish()).0
+    }
+
+    // A loop header takes its dominator's value only when nothing in the
+    // loop may write the bytes on the way back to it.
+    #[test]
+    fn loop_headers_need_a_loop_that_leaves_the_bytes_alone() {
+        assert_eq!(loop_reload(&|_| {}), 1);
+        assert_eq!(
+            loop_reload(&|f| {
+                add(f, 9, r(0), 8);
+                st(f, r(9), Value::Const(1), Type::I64);
+            }),
+            1
+        );
+        assert_eq!(
+            loop_reload(&|f| {
+                add(f, 9, r(0), 4);
+                st(f, r(9), Value::Const(1), Type::I32);
+            }),
+            0
+        );
+        assert_eq!(loop_reload(&|f| st(f, r(1), Value::Const(1), Type::I64)), 0);
+        assert_eq!(loop_reload(&|f| call(f, 9, r(0), r(1))), 0);
     }
 }
