@@ -1655,8 +1655,7 @@ impl VFuncSel<'_> {
                         return Err(diag(&self.func.span, "internal: stack slot out of bounds"));
                     }
                 }
-                code.push(MInst::MovImm { dst: Reg::Rcx, imm: size as i64 });
-                code.push(MInst::RepMovsb);
+                emit_block_copy(size as usize, &mut code);
             }
         }
         // Compare-and-branch fusion (I7a): a compare defined by the last
@@ -2929,8 +2928,7 @@ impl VFuncSel<'_> {
                     self.load_operand(src, Reg::Rsi, code)?;
                     self.load_operand(dst, Reg::Rdi, code)?;
                 }
-                code.push(MInst::MovImm { dst: Reg::Rcx, imm: *size as i64 });
-                code.push(MInst::RepMovsb);
+                emit_block_copy(*size, code);
                 Ok(())
             }
             VInstKind::Call { dst, callee, args, varargs } => {
@@ -2964,8 +2962,7 @@ impl VFuncSel<'_> {
                     };
                     self.load_operand(&args[i], Reg::Rsi, code)?;
                     code.push(MInst::Lea { dst: Reg::Rdi, addr: dst });
-                    code.push(MInst::MovImm { dst: Reg::Rcx, imm: size as i64 });
-                    code.push(MInst::RepMovsb);
+                    emit_block_copy(size as usize, code);
                 }
                 let params = &sig.params;
                 for (i, offset) in call_plan.x87_args() {
@@ -3323,8 +3320,7 @@ impl VFuncSel<'_> {
                                 dst: Reg::Rdi,
                                 offset: self.frame.stage(0),
                             });
-                            code.push(MInst::MovImm { dst: Reg::Rcx, imm: size as i64 });
-                            code.push(MInst::RepMovsb);
+                            emit_block_copy(size as usize, code);
                             for (j, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
                                 load_eightbyte(part, Mem::Frame(self.frame.stage(j)), code);
                             }
@@ -3338,8 +3334,7 @@ impl VFuncSel<'_> {
                                 addr: save,
                                 mode: LoadMode::Qword,
                             });
-                            code.push(MInst::MovImm { dst: Reg::Rcx, imm: size as i64 });
-                            code.push(MInst::RepMovsb);
+                            emit_block_copy(size as usize, code);
                             code.push(MInst::Load { dst: ret, addr: save, mode: LoadMode::Qword });
                         }
                         RetLoc::Void => {
@@ -3593,6 +3588,45 @@ impl VFuncSel<'_> {
                 });
             }
         }
+    }
+}
+
+const SMALL_COPY_LIMIT: usize = 64;
+
+// Copy `size` bytes from `[rsi]` to `[rdi]`, clobbering `rcx` (and `rsi`/`rdi`
+// when falling back to `rep movsb`). Small copies use forward 8/4/2/1-byte
+// loads and stores through `rcx` to avoid `rep movsb`'s startup penalty.
+fn emit_block_copy(size: usize, code: &mut Vec<MInst>) {
+    if size <= SMALL_COPY_LIMIT {
+        let mut offset = 0usize;
+        let mut rem = size;
+        for (chunk, width) in [
+            (8, ScalarWidth::B8),
+            (4, ScalarWidth::B4),
+            (2, ScalarWidth::B2),
+            (1, ScalarWidth::B1),
+        ] {
+            while rem >= chunk {
+                let addr = |base| {
+                    if offset == 0 {
+                        Mem::Indirect(base)
+                    } else {
+                        Mem::BaseDisp { base, disp: offset as i32 }
+                    }
+                };
+                code.push(MInst::Load {
+                    dst: Reg::Rcx,
+                    addr: addr(Reg::Rsi),
+                    mode: LoadMode::from_width(width, Extend::Zero),
+                });
+                code.push(MInst::Store { addr: addr(Reg::Rdi), src: Reg::Rcx, width });
+                offset += chunk;
+                rem -= chunk;
+            }
+        }
+    } else {
+        code.push(MInst::MovImm { dst: Reg::Rcx, imm: size as i64 });
+        code.push(MInst::RepMovsb);
     }
 }
 
