@@ -793,6 +793,16 @@ impl PlaceTy {
         }
     }
 
+    // whether an access through a place of this type is a volatile access
+    // (6.7.4p8): its lvalue type, or an array's element type, is volatile
+    fn volatile(&self) -> bool {
+        match self {
+            Self::Scalar(ty) | Self::Record(ty) => is_volatile_object(ty),
+            Self::Array { elem, .. } => is_volatile_object(elem),
+            Self::Func(_) | Self::Void => false,
+        }
+    }
+
     fn into_ctype(self) -> CType {
         match self {
             Self::Scalar(s) | Self::Record(s) => s,
@@ -4790,6 +4800,8 @@ impl Sema {
         if !allow_func && matches!(target.ty, PlaceTy::Func(_)) {
             return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}")));
         }
+        let mut target = target;
+        target.place.set_volatile(target.ty.volatile());
         Ok(target)
     }
 
@@ -7872,7 +7884,8 @@ fn resolve_cast_target(ty: CType, span: &Span) -> Result<CastTarget> {
 /// lvalue type's top-level qualifiers (6.3.2.1p2), while a pointee's
 /// qualifiers (`const int *`) survive in the resulting pointer type.
 fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
-    let CheckedPlace { place, ty, span, prelude, register, .. } = target;
+    let CheckedPlace { mut place, ty, span, prelude, register, .. } = target;
+    place.set_volatile(ty.volatile());
     match ty {
         PlaceTy::Void => Ok(CheckedOptVal::Void(CheckedVoid {
             expr: wrap_void(
@@ -9210,6 +9223,40 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         let unit = Parser::new(tokens).parse().unwrap();
         Sema::new(LangMode::default()).analyze(unit)
+    }
+
+    // The memory accesses of the source's IR, one per line, in order.
+    fn ir_accesses(source: &str) -> Vec<String> {
+        let ir = crate::ir::lower(&crate::hir::build(&analyze(source).unwrap()));
+        ir.to_string()
+            .lines()
+            .filter(|l| l.contains("load") || l.contains("store"))
+            .map(|l| l.trim().to_owned())
+            .collect()
+    }
+
+    // Each access carries its lvalue's volatility (6.7.4p8): through a
+    // pointer to volatile, a volatile record's members and bit-fields, a
+    // volatile global, and the initializer of a volatile aggregate local;
+    // the pointer objects themselves and plain accesses stay unmarked.
+    #[test]
+    fn accesses_carry_their_lvalue_volatility() {
+        let source = "struct S { int a; int b : 3; }; volatile int g; int h;\n\
+             int f(volatile int *p, volatile struct S *s, int *q) {\n\
+               int x = *p; s->a = 1; s->b = 2; *q = 5; g++; h = 1;\n\
+               volatile struct S t = { 1, 2 };\n\
+               return x + t.a; }";
+        let volatile: Vec<bool> = ir_accesses(source)
+            .iter()
+            .filter(|l| l.contains('['))
+            .map(|l| l.contains("volatile"))
+            .collect();
+        // *p; s->a =; s->b = (unit load, store); *q =; g++ (load, store);
+        // h =; t's zero fill, `a` and `b` (unit load, store); t.a
+        let want = [
+            true, true, true, true, false, true, true, false, true, true, true, true, true,
+        ];
+        assert_eq!(volatile, want, "{:#?}", ir_accesses(source));
     }
 
     #[test]

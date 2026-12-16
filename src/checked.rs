@@ -1098,9 +1098,12 @@ pub enum StmtKind {
 /// A checked lvalue designating storage (N3220 6.3.2.1): a storage-bearing
 /// object or a pointer dereference. Never produces a value directly; reads,
 /// array decay, and address-taking are explicit `ValExprKind` nodes.
+/// `volatile` is the access's own qualification (its lvalue type's, 6.7.4p8),
+/// which every load and store through the place carries.
 #[derive(Debug)]
 pub struct Place {
     kind: PlaceKind,
+    volatile: bool,
 }
 
 #[derive(Debug)]
@@ -1119,22 +1122,32 @@ pub enum PlaceKind {
 }
 
 impl Place {
+    fn new(kind: PlaceKind) -> Self {
+        Self { kind, volatile: false }
+    }
+
     pub(crate) fn local(obj: ObjId) -> Self {
-        Self { kind: PlaceKind::Local(obj) }
+        Self::new(PlaceKind::Local(obj))
     }
 
     pub(crate) fn static_(id: GlobalId) -> Self {
-        Self { kind: PlaceKind::Static(id) }
+        Self::new(PlaceKind::Static(id))
     }
 
     pub(crate) fn member(base: Place, offset: u64) -> Self {
-        Self { kind: PlaceKind::Member { base: Box::new(base), offset } }
+        Self::new(PlaceKind::Member { base: Box::new(base), offset })
     }
 
     pub(crate) fn bit_field(base: Place, offset: u64, bits: BitField) -> Self {
-        Self {
-            kind: PlaceKind::BitField { base: Box::new(base), offset, bits },
-        }
+        Self::new(PlaceKind::BitField { base: Box::new(base), offset, bits })
+    }
+
+    pub(crate) fn set_volatile(&mut self, volatile: bool) {
+        self.volatile = volatile;
+    }
+
+    pub fn volatile(&self) -> bool {
+        self.volatile
     }
 
     pub fn bits(&self) -> Option<BitField> {
@@ -1145,7 +1158,7 @@ impl Place {
     }
 
     pub(crate) fn agg(expr: AggExpr) -> Self {
-        Self { kind: PlaceKind::Agg(Box::new(expr)) }
+        Self::new(PlaceKind::Agg(Box::new(expr)))
     }
 
     pub(crate) fn deref(ptr: ValExpr) -> Self {
@@ -1154,7 +1167,7 @@ impl Place {
             ScalarTy::Ptr,
             "Place::deref requires a pointer operand"
         );
-        Self { kind: PlaceKind::Deref(Box::new(ptr)) }
+        Self::new(PlaceKind::Deref(Box::new(ptr)))
     }
 
     pub(crate) fn into_deref_ptr(self) -> ValExpr {

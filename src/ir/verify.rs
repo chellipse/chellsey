@@ -472,7 +472,7 @@ fn verify_inst_operands(
         InstKind::LoadPtr { addr, .. } => {
             check_int_ptr_value(addr, def_shape, "pointer load address")
         }
-        InstKind::StorePtr { addr, val, ty } => {
+        InstKind::StorePtr { addr, val, ty, .. } => {
             check_int_ptr_value(addr, def_shape, "pointer store address")?;
             check_store_value(val, *ty, def_shape, "pointer store value")
         }
@@ -1360,6 +1360,7 @@ mod tests {
                 addr: Value::Const(0),
                 ty: Type::Void,
                 signed: false,
+                volatile: false,
             },
             span: span(),
         };
@@ -1839,6 +1840,7 @@ mod tests {
                     addr: Value::Const(0),
                     ty: Type::Agg { size: 4, align: 4 },
                     signed: false,
+                    volatile: false,
                 })],
                 Terminator::Ret(None),
             )],
@@ -1855,6 +1857,7 @@ mod tests {
                     addr: Value::Const(0),
                     val: Value::Const(1),
                     ty: Type::Void,
+                    volatile: false,
                 })],
                 Terminator::Ret(None),
             )],
@@ -2560,6 +2563,7 @@ mod tests {
                     addr: Value::FConst(1.0),
                     ty: Type::I32,
                     signed: true,
+                    volatile: false,
                 },
                 span: span(),
             }],

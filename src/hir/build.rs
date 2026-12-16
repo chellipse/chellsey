@@ -499,10 +499,11 @@ impl<'a> FnGen<'a> {
         items: &mut Vec<Item>,
         addr: Value,
         bits: BitField,
+        volatile: bool,
         span: &Span,
     ) -> Value {
         let dst = self.new_temp();
-        let kind = InstKind::LoadPtr { dst, addr, ty: bits.unit, signed: false, volatile: false };
+        let kind = InstKind::LoadPtr { dst, addr, ty: bits.unit, signed: false, volatile };
         self.emit(items, kind, span);
         Value::Temp(dst)
     }
@@ -514,9 +515,10 @@ impl<'a> FnGen<'a> {
         items: &mut Vec<Item>,
         addr: Value,
         bits: BitField,
+        volatile: bool,
         span: &Span,
     ) -> Value {
-        let unit = self.load_unit(items, addr, bits, span);
+        let unit = self.load_unit(items, addr, bits, volatile, span);
         let top = 64 - bits.shift - bits.width;
         let high = if top == 0 {
             unit
@@ -543,6 +545,7 @@ impl<'a> FnGen<'a> {
         addr: Value,
         val: Value,
         bits: BitField,
+        volatile: bool,
         span: &Span,
     ) -> Value {
         let unit_bits = bits.unit.size() as u32 * 8;
@@ -551,14 +554,14 @@ impl<'a> FnGen<'a> {
         } else {
             let mask = bits.mask();
             let keep = !(mask << bits.shift) as i64;
-            let unit = self.load_unit(items, addr, bits, span);
+            let unit = self.load_unit(items, addr, bits, volatile, span);
             let cleared = self.ibin64(items, IBinOp::And, unit, Value::Const(keep), span);
             let field = self.ibin64(items, IBinOp::And, val, Value::Const(mask as i64), span);
             let shift = Value::Const(i64::from(bits.shift));
             let placed = self.ibin64(items, IBinOp::Shl, field, shift, span);
             self.ibin64(items, IBinOp::Or, cleared, placed, span)
         };
-        let kind = InstKind::StorePtr { addr, val: merged, ty: bits.unit, volatile: false };
+        let kind = InstKind::StorePtr { addr, val: merged, ty: bits.unit, volatile };
         self.emit(items, kind, span);
         self.extend_bits(items, val, bits, span)
     }
@@ -568,16 +571,18 @@ impl<'a> FnGen<'a> {
         items: &mut Vec<Item>,
         place: &HirPlace,
         ty: ScalarTy,
+        volatile: bool,
         span: &Span,
     ) -> Value {
         match place {
+            // a volatile local's slot is volatile itself
             HirPlace::Slot(local)
                 if !matches!(self.locals[local.0 as usize].ty, Type::Agg { .. }) =>
             {
                 Value::Temp(self.load(items, *local, ty, span))
             }
             HirPlace::Bits(addr, bits) => {
-                let v = self.read_bits(items, *addr, *bits, span);
+                let v = self.read_bits(items, *addr, *bits, volatile, span);
                 let wide = ScalarTy::Int(IntTy::LongLong);
                 self.apply_conv(items, v, wide, ty.wrap(), span)
             }
@@ -591,7 +596,7 @@ impl<'a> FnGen<'a> {
                         addr,
                         ty: ty.machine_ty(),
                         signed: ty.is_signed(),
-                        volatile: false,
+                        volatile,
                     },
                     span,
                 );
@@ -608,6 +613,7 @@ impl<'a> FnGen<'a> {
         place: &HirPlace,
         val: Value,
         ty: Type,
+        volatile: bool,
         span: &Span,
     ) -> Value {
         match place {
@@ -617,7 +623,7 @@ impl<'a> FnGen<'a> {
                 self.store(items, *local, val, ty, span)
             }
             HirPlace::Bits(addr, bits) => {
-                let stored = self.write_bits(items, *addr, val, *bits, span);
+                let stored = self.write_bits(items, *addr, val, *bits, volatile, span);
                 // back to the declared type's width (its value is unchanged)
                 let kind = match (ty, bits.signed) {
                     (Type::I8, true) => CastKind::Sext8,
@@ -633,11 +639,7 @@ impl<'a> FnGen<'a> {
             }
             _ => {
                 let addr = self.place_addr(items, place, span);
-                self.emit(
-                    items,
-                    InstKind::StorePtr { addr, val, ty, volatile: false },
-                    span,
-                );
+                self.emit(items, InstKind::StorePtr { addr, val, ty, volatile }, span);
             }
         }
         val
@@ -944,7 +946,8 @@ impl<'a> FnGen<'a> {
                 LocalKind::Scalar { ty, init: Some(init) } => {
                     let val = self.val(items, init);
                     let slot = HirPlace::Slot(local);
-                    self.write_place(items, &slot, val, ty.machine_ty(), &decl.span);
+                    let volatile = decl.volatile;
+                    self.write_place(items, &slot, val, ty.machine_ty(), volatile, &decl.span);
                 }
                 LocalKind::Array { layout, init: Some(init) }
                 | LocalKind::Record { layout, init: Some(init) } => {
@@ -969,6 +972,7 @@ impl<'a> FnGen<'a> {
         if init.zero_fill() {
             self.zero_fill(items, local, size, span);
         }
+        let volatile = self.locals[local.0 as usize].volatile;
         for (offset, value) in init.stores() {
             match value {
                 InitValue::Scalar(value) => {
@@ -976,17 +980,13 @@ impl<'a> FnGen<'a> {
                     let offset = Value::Const(*offset as i64);
                     let addr = self.local_offset_addr(items, local, offset, span);
                     let ty = value.ty().machine_ty();
-                    self.emit(
-                        items,
-                        InstKind::StorePtr { addr, val, ty, volatile: false },
-                        span,
-                    );
+                    self.emit(items, InstKind::StorePtr { addr, val, ty, volatile }, span);
                 }
                 InitValue::Bits(value, bits) => {
                     let val = self.val(items, value);
                     let offset = Value::Const(*offset as i64);
                     let addr = self.local_offset_addr(items, local, offset, span);
-                    self.write_bits(items, addr, val, *bits, span);
+                    self.write_bits(items, addr, val, *bits, volatile, span);
                 }
                 // a structure or union value, copied whole
                 InitValue::Agg(value) => {
@@ -1003,6 +1003,7 @@ impl<'a> FnGen<'a> {
     /// for a large object a loop of 8-byte stores rather than straight-line code.
     fn zero_fill(&mut self, items: &mut Vec<Item>, local: LocalId, size: u64, span: &Span) {
         const UNROLL_LIMIT: u64 = 64;
+        let volatile = self.locals[local.0 as usize].volatile;
         let mut done = 0;
         if size > UNROLL_LIMIT {
             // `$i = 0; loop { if !(i < words) break; [&local + i] = 0; $i = i + 8 }`
@@ -1018,8 +1019,7 @@ impl<'a> FnGen<'a> {
             self.emit(&mut body, cmp, span);
             self.break_unless(&mut body, Value::Temp(more), loop_id, span);
             let addr = self.local_offset_addr(&mut body, local, i, span);
-            let store =
-                InstKind::StorePtr { addr, val: Value::Const(0), ty: Type::I64, volatile: false };
+            let store = InstKind::StorePtr { addr, val: Value::Const(0), ty: Type::I64, volatile };
             self.emit(&mut body, store, span);
             let next = self.new_temp();
             let step = InstKind::IBin {
@@ -1049,11 +1049,8 @@ impl<'a> FnGen<'a> {
             .find(|(width, _)| done + width <= size)
             .expect("a 1-byte store always fits");
             let addr = self.local_offset_addr(items, local, Value::Const(done as i64), span);
-            self.emit(
-                items,
-                InstKind::StorePtr { addr, val: Value::Const(0), ty, volatile: false },
-                span,
-            );
+            let store = InstKind::StorePtr { addr, val: Value::Const(0), ty, volatile };
+            self.emit(items, store, span);
             done += width;
         }
     }
@@ -1433,7 +1430,7 @@ impl<'a> FnGen<'a> {
             }
             ValExprKind::Load(place) => {
                 let p = self.place(items, place, span);
-                self.read_place(items, &p, ty, span)
+                self.read_place(items, &p, ty, place.volatile(), span)
             }
             ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => {
                 let p = self.place(items, place, span);
@@ -1555,7 +1552,7 @@ impl<'a> FnGen<'a> {
             ValExprKind::Assign { lhs, rhs } => {
                 let place = self.place(items, lhs, span);
                 let v = self.val(items, rhs);
-                self.write_place(items, &place, v, ty.machine_ty(), span)
+                self.write_place(items, &place, v, ty.machine_ty(), lhs.volatile(), span)
             }
             ValExprKind::Update { lhs, op, yield_val } => {
                 self.lower_update(items, lhs, op, *yield_val, ty, span)
@@ -1654,7 +1651,7 @@ impl<'a> FnGen<'a> {
             UpdateOp::PtrStep { index, .. } => self.val(items, index),
         };
         let place = self.place(items, lhs, span);
-        let cur = self.read_place(items, &place, ty, span);
+        let cur = self.read_place(items, &place, ty, lhs.volatile(), span);
         let next = match op {
             UpdateOp::Int { op, comp_ty, .. } => {
                 let comp_scalar = ScalarTy::Int(*comp_ty);
@@ -1671,7 +1668,7 @@ impl<'a> FnGen<'a> {
                 self.convert(items, res, *comp_ty, ty, span)
             }
         };
-        let stored = self.write_place(items, &place, next, ty.machine_ty(), span);
+        let stored = self.write_place(items, &place, next, ty.machine_ty(), lhs.volatile(), span);
         match yield_val {
             UpdateYield::Old => cur,
             UpdateYield::New => stored,

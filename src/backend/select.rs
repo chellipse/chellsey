@@ -1018,13 +1018,13 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                 InstKind::GlobalAddr { dst, global } => {
                     VInstKind::GlobalAddr { dst: vdst(*dst, &classes), global: *global }
                 }
-                InstKind::LoadPtr { dst, addr, ty, signed } => VInstKind::LoadPtr {
+                InstKind::LoadPtr { dst, addr, ty, signed, .. } => VInstKind::LoadPtr {
                     dst: vdst(*dst, &classes),
                     addr: operand(addr)?,
                     ty: *ty,
                     signed: *signed,
                 },
-                InstKind::StorePtr { addr, val, ty } => {
+                InstKind::StorePtr { addr, val, ty, .. } => {
                     VInstKind::StorePtr { addr: operand(addr)?, val: operand(val)?, ty: *ty }
                 }
                 InstKind::FBin { dst, op, lhs, rhs, ty, mode } => VInstKind::FBin {

@@ -1911,7 +1911,8 @@ mod tests {
         let (x, v) = (f.slot(Type::I64), f.slot(Type::I64));
         let (head, exit) = (f.block(), f.block());
         f.load(0, SlotId(0)).load(1, x).load(2, v);
-        f.inst(InstKind::LoadPtr { dst: RegId(3), addr: r(0), ty: Type::I64, signed: true });
+        let (ty, volatile) = (Type::I64, false);
+        f.inst(InstKind::LoadPtr { dst: RegId(3), addr: r(0), ty, signed: true, volatile });
         f.inst(ibin(IBinOp::Add, 4, r(0), Value::Const(9)));
         f.inst(ibin(IBinOp::SDiv, 5, r(0), Value::Const(3)));
         f.inst(ibin(IBinOp::SDiv, 6, r(0), Value::Const(-1)));

@@ -372,19 +372,22 @@ pub enum InstKind {
         dst: RegId,
         global: GlobalId,
     },
-    // `%dst = load [sext|zext] <ty> [addr]` — a pointer read, with the same
-    // access-width and canonical-extension semantics as `Load`.
+    // `%dst = load [volatile] [sext|zext] <ty> [addr]` — a pointer read, with
+    // the same access-width and canonical-extension semantics as `Load`. A
+    // volatile access is never removed, merged or reordered against another.
     LoadPtr {
         dst: RegId,
         addr: Value,
         ty: Type,
         signed: bool,
+        volatile: bool,
     },
-    // `store <ty> val, [addr]` — a write through a pointer value.
+    // `store [volatile] <ty> val, [addr]` — a write through a pointer value.
     StorePtr {
         addr: Value,
         val: Value,
         ty: Type,
+        volatile: bool,
     },
     // `copy size, [dst], [src]` — move `size` bytes between identical or
     // disjoint memory (an aggregate copy).
@@ -795,7 +798,8 @@ fn fmt_inst(
             Some(g) => write!(f, "{dst} = addr @{}", g.name),
             None => write!(f, "{dst} = addr {global}"),
         },
-        InstKind::LoadPtr { dst, addr, ty, signed } => {
+        InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
+            let v = if *volatile { "volatile " } else { "" };
             let ext = if ty.size() == 8 || ty.is_float() {
                 ""
             } else if *signed {
@@ -803,9 +807,12 @@ fn fmt_inst(
             } else {
                 "zext "
             };
-            write!(f, "{dst} = load {ext}{ty} [{addr}]")
+            write!(f, "{dst} = load {v}{ext}{ty} [{addr}]")
         }
-        InstKind::StorePtr { addr, val, ty } => write!(f, "store {ty} {val}, [{addr}]"),
+        InstKind::StorePtr { addr, val, ty, volatile } => {
+            let v = if *volatile { "volatile " } else { "" };
+            write!(f, "store {v}{ty} {val}, [{addr}]")
+        }
         InstKind::Copy { dst, src, size } => write!(f, "copy {size}, [{dst}], [{src}]"),
         InstKind::VaStart { ap } => write!(f, "va_start [{ap}]"),
         InstKind::Trap => write!(f, "trap"),
@@ -980,7 +987,8 @@ mod tests {
 
     #[test]
     fn instruction_uses_in_operand_order() {
-        let store = InstKind::StorePtr { addr: reg(1), val: reg(2), ty: Type::I32 };
+        let store =
+            InstKind::StorePtr { addr: reg(1), val: reg(2), ty: Type::I32, volatile: false };
         assert_eq!(store.uses().collect::<Vec<_>>(), vec![&reg(1), &reg(2)]);
         assert_eq!(store.dst_type(), None);
         assert_eq!(store.effect(), Effect::Write);

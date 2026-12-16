@@ -385,12 +385,19 @@ impl Elab {
             hir::InstKind::AddrGlobal { dst, global } => {
                 InstKind::GlobalAddr { dst: RegId(dst.0), global: *global }
             }
-            hir::InstKind::LoadPtr { dst, addr, ty, signed, .. } => {
-                InstKind::LoadPtr { dst: RegId(dst.0), addr: value(addr), ty: *ty, signed: *signed }
-            }
-            hir::InstKind::StorePtr { addr, val, ty, .. } => {
-                InstKind::StorePtr { addr: value(addr), val: value(val), ty: *ty }
-            }
+            hir::InstKind::LoadPtr { dst, addr, ty, signed, volatile } => InstKind::LoadPtr {
+                dst: RegId(dst.0),
+                addr: value(addr),
+                ty: *ty,
+                signed: *signed,
+                volatile: *volatile,
+            },
+            hir::InstKind::StorePtr { addr, val, ty, volatile } => InstKind::StorePtr {
+                addr: value(addr),
+                val: value(val),
+                ty: *ty,
+                volatile: *volatile,
+            },
             hir::InstKind::Copy { dst, src, size, .. } => {
                 InstKind::Copy { dst: value(dst), src: value(src), size: *size }
             }
