@@ -12,6 +12,7 @@ use super::analysis::{
     At, Cfg, DefUse, Dominators, Site, Subst, compact_slots, iterated_frontier, reg_bound,
     remove_unreachable,
 };
+use super::load_elim::load_elim;
 use super::types::*;
 use crate::types::{Scalar, eval_fneg};
 
@@ -23,28 +24,31 @@ pub enum Pass {
     Simplify,
     Dce,
     CfgSimplify,
+    LoadElim,
     Default,
 }
 
-const PASSES: [(Pass, &str); 6] = [
+const PASSES: [(Pass, &str); 7] = [
     (Pass::Mem2Reg, "mem2reg"),
     (Pass::Sccp, "sccp"),
     (Pass::Simplify, "simplify"),
     (Pass::Dce, "dce"),
     (Pass::CfgSimplify, "cfg-simplify"),
+    (Pass::LoadElim, "load-elim"),
     (Pass::Default, "default"),
 ];
 
 /// What `--passes=default` runs: promotion, constant propagation, local
-/// simplification and dead code, then the CFG cleanup, after which the
-/// merged blocks give simplify and dce one more round. Not yet selected by
-/// any `-O` level.
-pub const DEFAULT_PIPELINE: [Pass; 7] = [
+/// simplification and dead code, then the CFG cleanup and redundant load
+/// elimination, after which the merged blocks and forwarded values give
+/// simplify and dce one more round.
+pub const DEFAULT_PIPELINE: [Pass; 8] = [
     Pass::Mem2Reg,
     Pass::Sccp,
     Pass::Simplify,
     Pass::Dce,
     Pass::CfgSimplify,
+    Pass::LoadElim,
     Pass::Simplify,
     Pass::Dce,
 ];
@@ -96,6 +100,9 @@ pub fn optimize(prog: &mut Program, passes: &[Pass]) -> Result<(), String> {
                 Pass::Simplify => simplify(func),
                 Pass::Dce => dce(func),
                 Pass::CfgSimplify => cfg_simplify(func),
+                Pass::LoadElim => {
+                    load_elim(func);
+                }
                 Pass::Default => unreachable!("expanded above"),
             }
         }
@@ -111,7 +118,7 @@ pub fn optimize(prog: &mut Program, passes: &[Pass]) -> Result<(), String> {
 // What a register's value is known to be canonical as: 0/1 (a comparison),
 // or the result of one integer extension.
 #[derive(Clone, Copy)]
-enum Known {
+pub(super) enum Known {
     Bool01,
     Ext(CastKind),
 }
@@ -130,7 +137,7 @@ fn ext_parts(kind: CastKind) -> Option<(bool, u32)> {
 }
 
 // The extension a load of `ty` performs, `None` at full width or a float.
-fn load_ext(ty: Type, signed: bool) -> Option<CastKind> {
+pub(super) fn load_ext(ty: Type, signed: bool) -> Option<CastKind> {
     Some(match (ty, signed) {
         (Type::I8, true) => CastKind::Sext8,
         (Type::I8, false) => CastKind::Zext8,
@@ -146,7 +153,7 @@ fn load_ext(ty: Type, signed: bool) -> Option<CastKind> {
 // by `want` gives (contract C4's exact lattice, by value-range
 // containment): a sign extension never counts as a zero extension, and a
 // zero extension counts as a sign extension only from a narrower width.
-fn covers(have: Known, want: CastKind) -> bool {
+pub(super) fn covers(have: Known, want: CastKind) -> bool {
     let Some((want_signed, want_bits)) = ext_parts(want) else {
         return false;
     };
@@ -162,7 +169,7 @@ fn covers(have: Known, want: CastKind) -> bool {
 }
 
 // The facts instructions establish by themselves, per register.
-fn known_facts(func: &Function, bound: usize) -> Vec<Option<Known>> {
+pub(super) fn known_facts(func: &Function, bound: usize) -> Vec<Option<Known>> {
     let mut known = vec![None; bound];
     for inst in func.blocks.iter().flat_map(|b| &b.insts) {
         let fact = match &inst.kind {
@@ -181,7 +188,7 @@ fn known_facts(func: &Function, bound: usize) -> Vec<Option<Known>> {
 }
 
 // Record a fact about a register the pass created (numbered past the table).
-fn note(known: &mut Vec<Option<Known>>, reg: RegId, fact: Option<Known>) {
+pub(super) fn note(known: &mut Vec<Option<Known>>, reg: RegId, fact: Option<Known>) {
     let i = reg.0 as usize;
     if i >= known.len() {
         known.resize(i + 1, None);

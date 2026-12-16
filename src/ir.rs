@@ -1,4 +1,5 @@
 pub(crate) mod analysis;
+mod load_elim;
 mod lower;
 mod opt;
 mod types;
