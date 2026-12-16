@@ -759,6 +759,9 @@ impl fmt::Display for VFunc {
 //
 // No splitting, no rematerialization, no coalescing beyond a cheap hint
 // (a block parameter prefers the register of an argument passed to it).
+// A value keeps one location for its whole life, but its live range has
+// holes: values whose live segments are disjoint share a register, and
+// only a call inside a live segment counts as crossing it.
 // GPR and XMM classes allocate separately; x87 values always spill to
 // wide homes. Reserved scratch (never allocated): rax, rcx, rdx, rsi,
 // rdi and xmm0, xmm1 -- templates drive spilled/fixed operands through
@@ -771,6 +774,9 @@ pub struct VInterval {
     pub reg: VReg,
     pub first: usize,
     pub last: usize,
+    // closed live segments in numbering order, disjoint and separated by
+    // at least one point where the value is dead (lifetime holes)
+    pub segs: Vec<(usize, usize)>,
     // spill weight: uses and defs scaled by 10^loop depth, over the
     // square root of the span (cold, long-lived values spill first)
     pub weight: f64,
@@ -1048,14 +1054,33 @@ fn vintervals_pc(
             }
         }
     }
-    // numbering pass, recording clobber points for the span constraints
-    let mut spans: HashMap<VReg, (usize, usize)> = HashMap::new();
-    let touch = |reg: VReg, point: usize, spans: &mut HashMap<VReg, (usize, usize)>| {
-        let entry = spans.entry(reg).or_insert((point, point));
-        entry.0 = entry.0.min(point);
-        entry.1 = entry.1.max(point);
+    // Numbering: a block occupies its entry point (parameters and live-in
+    // values), one point per instruction, then its terminator point
+    // (terminator operands, edge arguments, live-out values).
+    let mut reachable = vec![false; n];
+    let mut entry_point = vec![0usize; n];
+    let mut point = 0usize;
+    for &b in &order {
+        reachable[b] = true;
+        entry_point[b] = point;
+        point += vfunc.blocks[b].insts.len() + 2;
+    }
+    // Live segments per value from a backward walk of each block,
+    // starting from its live-out set. A use and a def at one point
+    // overlap (selection may write a result before reading every
+    // operand); a dead def still occupies its point. Blocks go in
+    // numbering order, so each value's segments arrive sorted.
+    let mut segs: HashMap<VReg, Vec<(usize, usize)>> = HashMap::new();
+    let mut add_seg = |reg: VReg, s: usize, e: usize| {
+        let list = segs.entry(reg).or_default();
+        match list.last_mut() {
+            // no point lies between a terminator and the next entry
+            Some(last) if last.1 + 1 >= s => last.1 = last.1.max(e),
+            _ => list.push((s, e)),
+        }
     };
-    let mut clobbers_at: Vec<(usize, RegSet, bool)> = Vec::new();
+    let mut call_points: Vec<usize> = Vec::new();
+    let mut clobbers_at: Vec<(usize, RegSet)> = Vec::new();
     // precolored param slots: last load point + load destinations per slot
     let mut pc_loads: HashMap<u32, (usize, Vec<VReg>)> = precolored
         .iter()
@@ -1063,99 +1088,116 @@ fn vintervals_pc(
         .collect();
     // frequency-weighted use/def counts (the spill weight's numerator)
     let mut freq: HashMap<VReg, f64> = HashMap::new();
-    let mut reachable = vec![false; n];
-    let mut point = 0usize;
-    for b in order {
-        reachable[b] = true;
+    let mut open: HashMap<VReg, usize> = HashMap::new();
+    for &b in &order {
         let block = &vfunc.blocks[b];
+        let p0 = entry_point[b];
+        let pt = p0 + block.insts.len() + 1;
         let f = depth_freq(loop_depth.get(b).copied().unwrap_or(0));
         let mut count = |reg: VReg| *freq.entry(reg).or_insert(0.0) += f;
-        for &reg in &states[b].live_in {
-            touch(reg, point, &mut spans);
-        }
-        for param in &block.params {
-            touch(param_vreg(param), point, &mut spans);
-            count(param_vreg(param));
-        }
         for (ii, inst) in block.insts.iter().enumerate() {
-            point += 1;
+            let p = p0 + 1 + ii;
             for reg in vregs(inst.uses()).chain(inst.dst()) {
-                touch(reg, point, &mut spans);
                 count(reg);
+            }
+            for op in folds.operands_at((b, ii)) {
+                if let Some(reg) = op.reg() {
+                    count(reg);
+                }
             }
             if let VInstKind::Load { dst, slot, .. } = &inst.kind
                 && let Some(entry) = pc_loads.get_mut(&slot.0)
             {
-                entry.0 = point;
+                entry.0 = p;
                 entry.1.push(*dst);
             }
-            // folded base/index operands are read at the consumer point,
-            // which is later than their last unfolder use may be
-            for op in folds.operands_at((b, ii)) {
-                if let Some(reg) = op.reg() {
-                    touch(reg, point, &mut spans);
-                    count(reg);
-                }
-            }
             match &inst.kind {
-                VInstKind::Call { .. } => clobbers_at.push((point, RegSet::EMPTY, true)),
+                VInstKind::Call { .. } => call_points.push(p),
                 VInstKind::Copy { .. } => {
-                    clobbers_at.push((point, RegSet::from_regs(&[Reg::Rsi, Reg::Rdi]), false))
+                    clobbers_at.push((p, RegSet::from_regs(&[Reg::Rsi, Reg::Rdi])))
                 }
                 VInstKind::VaArg { .. } | VInstKind::VaStart { .. } => {
-                    clobbers_at.push((point, inst.clobbers(), false))
+                    clobbers_at.push((p, inst.clobbers()))
                 }
                 _ => {}
             }
         }
-        point += 1;
+        for param in &block.params {
+            count(param_vreg(param));
+        }
         for reg in vregs(block.term.uses()) {
             count(reg);
         }
-        for reg in vregs(block.term.uses()).chain(states[b].live_out.iter().copied()) {
-            touch(reg, point, &mut spans);
+        open.clear();
+        for &reg in &states[b].live_out {
+            open.insert(reg, pt);
         }
-        point += 1;
+        for reg in vregs(block.term.uses()) {
+            open.entry(reg).or_insert(pt);
+        }
+        for (ii, inst) in block.insts.iter().enumerate().rev() {
+            let p = p0 + 1 + ii;
+            if let Some(dst) = inst.dst() {
+                let e = open.remove(&dst).unwrap_or(p);
+                add_seg(dst, p, e);
+            }
+            // folded base/index operands are read at the consumer point,
+            // which is later than their last unfolded use may be
+            for reg in vregs(inst.uses()).chain(folds.operands_at((b, ii)).filter_map(|o| o.reg()))
+            {
+                open.entry(reg).or_insert(p);
+            }
+        }
+        for param in &block.params {
+            let reg = param_vreg(param);
+            let e = open.remove(&reg).unwrap_or(p0);
+            add_seg(reg, p0, e);
+        }
+        for (&reg, &e) in &open {
+            add_seg(reg, p0, e);
+        }
     }
+    // Unreachable definitions span the whole numbering so their emitted
+    // code keeps distinct homes without affecting reachable dataflow.
     for (b, block) in vfunc.blocks.iter().enumerate() {
         if !reachable[b] {
-            let param_regs = block.params.iter().map(|p| VReg {
-                idx: p.reg.0,
-                class: match p.ty {
-                    Type::F32 | Type::F64 => VClass::Xmm,
-                    Type::F80 => VClass::X87,
-                    _ => VClass::Gpr,
-                },
-            });
-            for reg in param_regs.chain(block.insts.iter().filter_map(|i| i.dst())) {
-                touch(reg, 0, &mut spans);
-                touch(reg, usize::MAX, &mut spans);
+            let params = block.params.iter().map(param_vreg);
+            for reg in params.chain(block.insts.iter().filter_map(|i| i.dst())) {
+                segs.insert(reg, vec![(0, usize::MAX)]);
             }
         }
     }
-    let mut intervals: Vec<VInterval> = spans
+    let mut intervals: Vec<VInterval> = segs
         .into_iter()
-        .map(|(reg, (first, last))| {
-            let mut cross_call = false;
+        .map(|(reg, segs)| {
+            // live strictly across a clobber point: inside one segment
+            // (both point lists are in numbering order)
+            let cross_call = segs.iter().any(|&(s, e)| {
+                let i = call_points.partition_point(|&p| p <= s);
+                call_points.get(i).is_some_and(|&p| p < e)
+            });
             let mut forbid = RegSet::EMPTY;
-            for &(p, regs, is_call) in &clobbers_at {
-                if first < p && p < last {
-                    cross_call |= is_call;
+            for &(s, e) in &segs {
+                let i = clobbers_at.partition_point(|&(p, _)| p <= s);
+                for &(_, regs) in clobbers_at[i..].iter().take_while(|&&(p, _)| p < e) {
                     for r in regs.iter() {
                         forbid = forbid.union(r);
                     }
                 }
             }
-            // Normalizing by the square root of the span (plus a constant
-            // so very short intervals do not dominate outright) measured
-            // best: by the full length favours short temporaries too much,
-            // unnormalized costs pin long-lived values that block others.
-            let len = (last - first) as f64 + 26.0;
+            // Normalizing by the square root of the live length (plus a
+            // constant so very short intervals do not dominate outright)
+            // measured best: by the full length favours short temporaries
+            // too much, unnormalized costs pin long-lived values that
+            // block others.
+            let live: usize = segs.iter().map(|&(s, e)| e - s).sum();
+            let len = live as f64 + 26.0;
             let weight = freq.get(&reg).copied().unwrap_or(0.0) / len.sqrt();
             VInterval {
                 reg,
-                first,
-                last,
+                first: segs[0].0,
+                last: segs[segs.len() - 1].1,
+                segs,
                 weight,
                 cross_call,
                 forbid,
@@ -1186,10 +1228,35 @@ fn vintervals_pc(
     intervals
 }
 
-// Whole-interval linear scan. Default order is by interval start; with a
-// shuffle seed the allocation order is permuted (splitmix64), which the
-// overlap-check formulation tolerates. Spilled intervals are packed by
-// overlap afterwards, per size class.
+// Whether `a` and `b` are live at a common point. Their live segments
+// meet only where `b` (the operand `a` is hinted to) ends exactly at
+// `a`'s definition: a two-address result reusing its dying operand's
+// register.
+fn interferes(a: &VInterval, b: &VInterval, b_is_hint: bool) -> bool {
+    if a.last < b.first || b.last < a.first {
+        return false;
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < a.segs.len() && j < b.segs.len() {
+        let ((s1, e1), (s2, e2)) = (a.segs[i], b.segs[j]);
+        if s1 <= e2 && s2 <= e1 && !(b_is_hint && e2 == s1 && s1 == a.first) {
+            return true;
+        }
+        if e1 < e2 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    false
+}
+
+// Whole-interval linear scan over live ranges with holes: two values
+// share a register when their live segments are disjoint, even if their
+// spans overlap. Default order is by interval start; with a shuffle seed
+// the allocation order is permuted (splitmix64), which the
+// interference-check formulation tolerates. Spilled intervals are packed
+// by span overlap afterwards, per size class.
 pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
     let intervals = vintervals_pc(vfunc, &opts.folds, &opts.precolored, &opts.loop_depth);
     // cheap coalescing hints: a parameter prefers its argument's register;
@@ -1281,15 +1348,15 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
             }
         }
         let hint_src = hints.get(&reg);
+        let conflicts =
+            |other: VReg, oidx: usize| interferes(iv, &intervals[oidx], hint_src == Some(&other));
         let mut chosen = candidates.iter().copied().find(|cand| {
-            placed.iter().all(|&(other, loc, ofirst, olast, _)| {
-                loc != *cand
-                    || !(iv.first <= olast && ofirst <= iv.last)
-                    || (hint_src == Some(&other) && olast == iv.first)
-            })
+            placed
+                .iter()
+                .all(|&(other, loc, _, _, oidx)| loc != *cand || !conflicts(other, oidx))
         });
         if chosen.is_none() {
-            // Evict from the candidate location whose overlapping
+            // Evict from the candidate location whose interfering
             // intervals have the least total spill weight, when that is
             // below the current interval's own: cold values (rarely used,
             // long-lived, outside loops) spill instead of hot ones.
@@ -1297,9 +1364,7 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
             for &cand in &candidates {
                 let cost: f64 = placed
                     .iter()
-                    .filter(|&&(_, loc, ofirst, olast, _)| {
-                        loc == cand && iv.first <= olast && ofirst <= iv.last
-                    })
+                    .filter(|&&(other, loc, _, _, oidx)| loc == cand && conflicts(other, oidx))
                     .map(|&(_, _, _, _, oidx)| intervals[oidx].weight)
                     .sum();
                 if cost < iv.weight && victim.is_none_or(|(_, best)| cost < best) {
@@ -1307,14 +1372,14 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
                 }
             }
             if let Some((vloc, _)) = victim {
-                // every placed interval at that location overlapping the
-                // current one must go (several short ones may share the
-                // location at disjoint numbering ranges)
+                // every placed interval at that location interfering with
+                // the current one must go (several short ones may share
+                // the location at disjoint numbering ranges)
                 let mut i = placed.len();
                 while i > 0 {
                     i -= 1;
-                    let (preg, ploc, ofirst, olast, _) = placed[i];
-                    if ploc == vloc && iv.first <= olast && ofirst <= iv.last {
+                    let (preg, ploc, _, _, oidx) = placed[i];
+                    if ploc == vloc && conflicts(preg, oidx) {
                         placed.remove(i);
                         locs.remove(&preg);
                         spill_scalar.push(preg);
@@ -1678,7 +1743,20 @@ pub fn check_assignment(
                 sym_clear(&mut state, loc);
             }
             if let Some(dst) = dst {
-                sym_set(&mut state, loc_of(dst)?, dst);
+                // a result may only take over a location whose holder is
+                // dead afterwards (live ranges with holes share registers
+                // exactly at such points)
+                let loc = loc_of(dst)?;
+                if let Some(holder) = sym_get(&state, loc)
+                    && holder != dst
+                    && live_after[ii].contains(&holder)
+                {
+                    return Err(format!(
+                        "{}: definition of {dst} in {loc:?} overwrites live {holder} in block {b} inst {ii}",
+                        inst.kind
+                    ));
+                }
+                sym_set(&mut state, loc, dst);
             }
         }
         // terminator operand check
@@ -2227,6 +2305,85 @@ mod tests {
             assert!(matches!(a.locs[&vr(n)], AllocLoc::Gpr(_)), "{:?}", a.locs);
         }
         check_assignment(&f, &a, &FoldPlan::empty(), &[]).unwrap();
+    }
+
+    #[test]
+    fn lifetime_holes_share_registers_and_skip_calls_outside_the_live_range() {
+        // RPO numbers b2 between b0 and b1, so v0 (defined in b0, read in
+        // b1) spans b2's call without being live there
+        let r = |n| VOperand::Reg(vr(n));
+        let sig = crate::ir::Signature {
+            params: vec![crate::ir::AbiParam::i64()],
+            ret: Some(crate::ir::AbiParam::i64()),
+            variadic: false,
+        };
+        let call = vinst(VInstKind::Call {
+            dst: Some(vr(4)),
+            callee: VCalflee::Direct(FuncId::from_index(0), sig),
+            args: vec![r(3)],
+            varargs: vec![],
+        });
+        let f = vfn(vec![
+            VBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![ibin(vr(0), VOperand::Const(1))],
+                term: VTerm::CondBr {
+                    cond: r(0),
+                    then_bb: VEdge { block: BlockId(1), args: vec![] },
+                    else_bb: VEdge { block: BlockId(2), args: vec![] },
+                },
+            },
+            VBlock {
+                id: BlockId(1),
+                params: vec![],
+                insts: vec![ibin(vr(1), r(0))],
+                term: VTerm::Ret(Some(r(1))),
+            },
+            VBlock {
+                id: BlockId(2),
+                params: vec![],
+                insts: vec![ibin(vr(2), VOperand::Const(5)), ibin(vr(3), r(2)), call],
+                term: VTerm::Ret(Some(r(4))),
+            },
+        ]);
+        let ivs = vintervals(&f, &FoldPlan::empty());
+        let iv = |n| ivs.iter().find(|iv| iv.reg == vr(n)).unwrap();
+        assert_eq!(iv(0).segs.len(), 2, "{:?}", iv(0).segs);
+        assert!(!iv(0).cross_call, "v0 is dead across the call");
+        assert!(iv(2).first < iv(0).last && !interferes(iv(2), iv(0), false));
+        let a = linear_scan(&f, &ScanOpts::default_pools());
+        let caller_saved = ScanOpts::default_pools().gpr_pool;
+        match (a.locs[&vr(0)], a.locs[&vr(2)]) {
+            (AllocLoc::Gpr(r0), AllocLoc::Gpr(r2)) => {
+                assert!(caller_saved.contains(&r0), "{r0:?}");
+                assert_eq!(r0, r2, "disjoint live ranges share a register");
+            }
+            other => panic!("unexpected locs {other:?}"),
+        }
+        check_assignment(&f, &a, &FoldPlan::empty(), &[]).unwrap();
+    }
+
+    #[test]
+    fn checker_rejects_a_definition_over_a_live_value() {
+        let r = |n| VOperand::Reg(vr(n));
+        let f = vfn(vec![VBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![
+                ibin(vr(0), VOperand::Const(1)),
+                ibin(vr(1), VOperand::Const(2)),
+                ibin(vr(2), r(0)),
+            ],
+            term: VTerm::Ret(Some(r(1))),
+        }]);
+        let mut a = linear_scan(&f, &ScanOpts::default_pools());
+        check_assignment(&f, &a, &FoldPlan::empty(), &[]).unwrap();
+        // v1 defined into v0's register while v0 is still to be read
+        let l0 = a.locs[&vr(0)];
+        a.locs.insert(vr(1), l0);
+        let err = check_assignment(&f, &a, &FoldPlan::empty(), &[]).unwrap_err();
+        assert!(err.contains("overwrites live"), "{err}");
     }
 
     #[test]
