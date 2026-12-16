@@ -1646,24 +1646,23 @@ impl VFuncSel<'_> {
         }
         // Compare-and-branch fusion (I7a): a compare defined by the last
         // inst of a CondBr block, whose result feeds only that branch
-        // (not the edges' arguments), emits cmp+jcc directly.
+        // (no edge argument, no other block), emits cmp+jcc directly.
+        let mut uses: HashMap<VReg, usize> = HashMap::new();
+        for block in &self.vfunc.blocks {
+            let ops = block.insts.iter().flat_map(|i| i.uses());
+            for r in ops.chain(block.term.uses()).filter_map(|op| op.reg()) {
+                *uses.entry(r).or_insert(0) += 1;
+            }
+        }
         let mut fused: HashMap<BlockId, FusedCmp> = HashMap::new();
         for block in &self.vfunc.blocks {
-            let VTerm::CondBr { cond, then_bb, else_bb } = &block.term else {
+            let VTerm::CondBr { cond, .. } = &block.term else {
                 continue;
             };
             let (VOperand::Reg(cr), Some(last)) = (cond, block.insts.last()) else {
                 continue;
             };
-            if last.dst() != Some(*cr) {
-                continue;
-            }
-            if then_bb
-                .args
-                .iter()
-                .chain(&else_bb.args)
-                .any(|a| a.reg() == Some(*cr))
-            {
+            if last.dst() != Some(*cr) || uses.get(cr) != Some(&1) {
                 continue;
             }
             let entry = match &last.kind {
@@ -5236,6 +5235,40 @@ mod tests {
             assert_eq!(
                 run_ir_cfg("edge-args", &prog, driver, virtual_cfg),
                 "12345 23154 31245 12354 | 100 107 2.5 -1.5 | 11 21 32 10 9 1 | 51 4 0 | 11 21 32 10 9 1 82\n"
+            );
+        }
+    }
+
+    // A compare that ends its block and feeds the branch is fused only
+    // when the branch is its sole use: here the successors read it too.
+    #[test]
+    fn branch_compare_used_elsewhere_is_not_fused() {
+        use crate::ir::analysis::build::{Builder, r};
+        let mut f = Builder::new(&[AbiParam::i64(), AbiParam::i64()], Some(AbiParam::i64()));
+        let (then, other) = (f.block(), f.block());
+        let lt = InstKind::ICmp {
+            dst: RegId(2),
+            pred: IPred::SLt,
+            lhs: r(0),
+            rhs: r(1),
+            ty: Type::I64,
+        };
+        f.load(0, SlotId(0)).load(1, SlotId(1)).inst(lt);
+        f.cond_br(r(2), then, other);
+        f.at(then)
+            .inst(ibin(IBinOp::Add, 3, r(2), Value::Const(10)));
+        f.ret(Some(r(3)));
+        f.at(other).ret(Some(r(2)));
+        let prog = module(vec![("k", f.finish())]);
+        let driver = r#"
+            #include <stdio.h>
+            long k(long, long);
+            int main(void) { printf("%ld %ld\n", k(1, 2), k(2, 1)); return 0; }
+        "#;
+        for virtual_cfg in [false, true] {
+            assert_eq!(
+                run_ir_cfg("fuse-used", &prog, driver, virtual_cfg),
+                "11 0\n"
             );
         }
     }
