@@ -771,8 +771,9 @@ pub struct VInterval {
     pub reg: VReg,
     pub first: usize,
     pub last: usize,
-    // numbering points of uses (for spill-choice next-use distances)
-    pub uses: Vec<usize>,
+    // spill weight: uses and defs scaled by 10^loop depth, over the
+    // square root of the span (cold, long-lived values spill first)
+    pub weight: f64,
     // live strictly across a call instruction point
     cross_call: bool,
     // GPRs this interval must avoid (Copy/VaArg clobbers inside its span)
@@ -812,6 +813,9 @@ pub struct ScanOpts {
     // untouched until their last load (the load then moves directly
     // from the argument register): (slot, argument location)
     pub precolored: Vec<(SlotId, AllocLoc)>,
+    // natural-loop nesting depth per block (index = block); missing
+    // blocks count as depth 0
+    pub loop_depth: Vec<u32>,
 }
 
 impl ScanOpts {
@@ -825,6 +829,7 @@ impl ScanOpts {
             shuffle_seed: None,
             folds: FoldPlan::empty(),
             precolored: vec![],
+            loop_depth: vec![],
         }
     }
 
@@ -837,6 +842,7 @@ impl ScanOpts {
             shuffle_seed: None,
             folds: FoldPlan::empty(),
             precolored: vec![],
+            loop_depth: vec![],
         }
     }
 
@@ -849,6 +855,7 @@ impl ScanOpts {
             shuffle_seed: None,
             folds: FoldPlan::empty(),
             precolored: vec![],
+            loop_depth: vec![],
         }
     }
 
@@ -860,6 +867,7 @@ impl ScanOpts {
             shuffle_seed: None,
             folds: FoldPlan::empty(),
             precolored: vec![],
+            loop_depth: vec![],
         }
     }
 }
@@ -972,13 +980,19 @@ impl FoldPlan {
 }
 
 pub fn vintervals(vfunc: &VFunc, folds: &FoldPlan) -> Vec<VInterval> {
-    vintervals_pc(vfunc, folds, &[])
+    vintervals_pc(vfunc, folds, &[], &[])
+}
+
+// Execution-frequency estimate of a block at loop depth `depth`.
+fn depth_freq(depth: u32) -> f64 {
+    10f64.powi(depth.min(6) as i32)
 }
 
 fn vintervals_pc(
     vfunc: &VFunc,
     folds: &FoldPlan,
     precolored: &[(SlotId, AllocLoc)],
+    loop_depth: &[u32],
 ) -> Vec<VInterval> {
     let successors: Vec<Vec<_>> = vfunc
         .blocks
@@ -1042,33 +1056,32 @@ fn vintervals_pc(
         entry.1 = entry.1.max(point);
     };
     let mut clobbers_at: Vec<(usize, RegSet, bool)> = Vec::new();
-    let mut use_points: HashMap<VReg, Vec<usize>> = HashMap::new();
-    let touch_use = |reg: VReg, point: usize, m: &mut HashMap<VReg, Vec<usize>>| {
-        m.entry(reg).or_default().push(point);
-    };
     // precolored param slots: last load point + load destinations per slot
     let mut pc_loads: HashMap<u32, (usize, Vec<VReg>)> = precolored
         .iter()
         .map(|&(slot, _)| (slot.0, (0, Vec::new())))
         .collect();
+    // frequency-weighted use/def counts (the spill weight's numerator)
+    let mut freq: HashMap<VReg, f64> = HashMap::new();
     let mut reachable = vec![false; n];
     let mut point = 0usize;
     for b in order {
         reachable[b] = true;
         let block = &vfunc.blocks[b];
+        let f = depth_freq(loop_depth.get(b).copied().unwrap_or(0));
+        let mut count = |reg: VReg| *freq.entry(reg).or_insert(0.0) += f;
         for &reg in &states[b].live_in {
             touch(reg, point, &mut spans);
         }
         for param in &block.params {
             touch(param_vreg(param), point, &mut spans);
+            count(param_vreg(param));
         }
         for (ii, inst) in block.insts.iter().enumerate() {
             point += 1;
             for reg in vregs(inst.uses()).chain(inst.dst()) {
                 touch(reg, point, &mut spans);
-            }
-            for reg in vregs(inst.uses()) {
-                touch_use(reg, point, &mut use_points);
+                count(reg);
             }
             if let VInstKind::Load { dst, slot, .. } = &inst.kind
                 && let Some(entry) = pc_loads.get_mut(&slot.0)
@@ -1081,7 +1094,7 @@ fn vintervals_pc(
             for op in folds.operands_at((b, ii)) {
                 if let Some(reg) = op.reg() {
                     touch(reg, point, &mut spans);
-                    touch_use(reg, point, &mut use_points);
+                    count(reg);
                 }
             }
             match &inst.kind {
@@ -1097,7 +1110,7 @@ fn vintervals_pc(
         }
         point += 1;
         for reg in vregs(block.term.uses()) {
-            touch_use(reg, point, &mut use_points);
+            count(reg);
         }
         for reg in vregs(block.term.uses()).chain(states[b].live_out.iter().copied()) {
             touch(reg, point, &mut spans);
@@ -1133,11 +1146,17 @@ fn vintervals_pc(
                     }
                 }
             }
+            // Normalizing by the square root of the span (plus a constant
+            // so very short intervals do not dominate outright) measured
+            // best: by the full length favours short temporaries too much,
+            // unnormalized costs pin long-lived values that block others.
+            let len = (last - first) as f64 + 26.0;
+            let weight = freq.get(&reg).copied().unwrap_or(0.0) / len.sqrt();
             VInterval {
                 reg,
                 first,
                 last,
-                uses: use_points.remove(&reg).unwrap_or_default(),
+                weight,
                 cross_call,
                 forbid,
                 forbid_xmm: Vec::new(),
@@ -1172,7 +1191,7 @@ fn vintervals_pc(
 // overlap-check formulation tolerates. Spilled intervals are packed by
 // overlap afterwards, per size class.
 pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
-    let intervals = vintervals_pc(vfunc, &opts.folds, &opts.precolored);
+    let intervals = vintervals_pc(vfunc, &opts.folds, &opts.precolored, &opts.loop_depth);
     // cheap coalescing hints: a parameter prefers its argument's register;
     // a two-address result prefers its left operand's register
     let mut hints: HashMap<VReg, VReg> = HashMap::new();
@@ -1270,36 +1289,27 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
             })
         });
         if chosen.is_none() {
-            // Evict the overlapping placed interval whose next use is
-            // farthest away when the current interval needs it sooner:
-            // cold intervals (e.g. locals threaded through a huge
-            // switch, used only at distant state transitions) spill
-            // instead of forcing short hot ones to spill.
-            let next_use = |vi: &VInterval| {
-                vi.uses
+            // Evict from the candidate location whose overlapping
+            // intervals have the least total spill weight, when that is
+            // below the current interval's own: cold values (rarely used,
+            // long-lived, outside loops) spill instead of hot ones.
+            let mut victim: Option<(AllocLoc, f64)> = None;
+            for &cand in &candidates {
+                let cost: f64 = placed
                     .iter()
-                    .copied()
-                    .find(|&u| u > iv.first)
-                    .unwrap_or(vi.last)
-            };
-            let cur_next = next_use(iv);
-            let victim = placed
-                .iter()
-                .enumerate()
-                .filter(|&(_, e)| {
-                    let (_, loc, ofirst, olast, oidx) = *e;
-                    candidates.contains(&loc)
-                        && iv.first <= olast
-                        && ofirst <= iv.last
-                        && next_use(&intervals[oidx]) > cur_next
-                })
-                .max_by_key(|&(_, e)| next_use(&intervals[e.4]))
-                .map(|(i, _)| i);
-            if let Some(vi) = victim {
+                    .filter(|&&(_, loc, ofirst, olast, _)| {
+                        loc == cand && iv.first <= olast && ofirst <= iv.last
+                    })
+                    .map(|&(_, _, _, _, oidx)| intervals[oidx].weight)
+                    .sum();
+                if cost < iv.weight && victim.is_none_or(|(_, best)| cost < best) {
+                    victim = Some((cand, cost));
+                }
+            }
+            if let Some((vloc, _)) = victim {
                 // every placed interval at that location overlapping the
                 // current one must go (several short ones may share the
                 // location at disjoint numbering ranges)
-                let vloc = placed[vi].1;
                 let mut i = placed.len();
                 while i > 0 {
                     i -= 1;
@@ -2170,6 +2180,53 @@ mod tests {
         assert!(matches!(l2, AllocLoc::Gpr(_)), "{l2:?}");
         // the dst=lhs hint deliberately reuses the dying operand's register
         assert_eq!(l1, l2, "two-address hint reuses the lhs register");
+    }
+
+    #[test]
+    fn loop_depth_weights_spill_the_cold_value_not_the_loop_temporary() {
+        // v0 is defined before a loop and read three times after it; the
+        // loop body's temporaries need a register while v0 and the loop
+        // invariant v1 occupy the only two; one of v0/v1 must spill
+        let r = |n| VOperand::Reg(vr(n));
+        let f = vfn(vec![
+            VBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![
+                    ibin(vr(0), VOperand::Const(1)),
+                    ibin(vr(1), VOperand::Const(2)),
+                ],
+                term: VTerm::Br(VEdge { block: BlockId(1), args: vec![] }),
+            },
+            VBlock {
+                id: BlockId(1),
+                params: vec![],
+                insts: vec![ibin(vr(2), r(1)), ibin(vr(3), r(2))],
+                term: VTerm::CondBr {
+                    cond: r(3),
+                    then_bb: VEdge { block: BlockId(1), args: vec![] },
+                    else_bb: VEdge { block: BlockId(2), args: vec![] },
+                },
+            },
+            VBlock {
+                id: BlockId(2),
+                params: vec![],
+                insts: vec![ibin(vr(5), r(0)), ibin(vr(6), r(0)), ibin(vr(7), r(0))],
+                term: VTerm::Ret(Some(r(7))),
+            },
+        ]);
+        // without depths v0's four touches outweigh v1's two
+        let flat = linear_scan(&f, &ScanOpts::restricted());
+        let flat_ok = matches!(flat.locs[&vr(1)], AllocLoc::Spill(_))
+            && matches!(flat.locs[&vr(0)], AllocLoc::Gpr(_));
+        assert!(flat_ok, "{:?}", flat.locs);
+        let opts = ScanOpts { loop_depth: vec![0, 1, 0], ..ScanOpts::restricted() };
+        let a = linear_scan(&f, &opts);
+        assert!(matches!(a.locs[&vr(0)], AllocLoc::Spill(_)), "{:?}", a.locs);
+        for n in [1, 2, 3] {
+            assert!(matches!(a.locs[&vr(n)], AllocLoc::Gpr(_)), "{:?}", a.locs);
+        }
+        check_assignment(&f, &a, &FoldPlan::empty(), &[]).unwrap();
     }
 
     #[test]

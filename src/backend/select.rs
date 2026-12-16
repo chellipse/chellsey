@@ -566,6 +566,9 @@ fn select_function<C: CallConv<Reg = Reg>>(
                 CodegenMode::Regalloc(opts) if !returns_twice => {
                     let mut opts = opts.clone();
                     opts.folds = folds.clone();
+                    let cfg = crate::ir::analysis::Cfg::new(func);
+                    let doms = crate::ir::analysis::Dominators::new(&cfg);
+                    opts.loop_depth = crate::ir::analysis::loop_depth(&cfg, &doms);
                     if let Ok(plan) = abi.classify(&decl.sig) {
                         opts.precolored = precolored_slots(&vfunc, &plan)
                             .into_iter()
