@@ -572,6 +572,10 @@ impl CondStack {
         Self(Vec::new())
     }
 
+    fn depth(&self) -> usize {
+        self.0.len()
+    }
+
     fn is_active(&self) -> bool {
         self.0.last().is_none_or(|c| c.branch.active())
     }
@@ -654,6 +658,106 @@ impl CondStack {
     }
 }
 
+// Extract the single guard macro name from an opening `#ifndef X`,
+// `#if !defined X`, or `#if !defined(X)` directive.
+fn guard_macro_name<'t>(dir: &Directive<'t>) -> Option<&'t str> {
+    match dir {
+        Directive::Conditional {
+            kind: Conditional::If(Condition::NotDefined),
+            rest: [PPToken { kind: PPKind::Ident, text, .. }],
+            ..
+        } => Some(text.as_str()),
+        Directive::Conditional { kind: Conditional::If(Condition::Expression), rest, .. } => {
+            match rest {
+                [bang, def, ident]
+                    if bang.is_punct(Punct::Bang)
+                        && def.kind == PPKind::Ident
+                        && def.text == "defined"
+                        && ident.kind == PPKind::Ident
+                        && ident.text != "defined" =>
+                {
+                    Some(ident.text.as_str())
+                }
+                [bang, def, lp, ident, rp]
+                    if bang.is_punct(Punct::Bang)
+                        && def.kind == PPKind::Ident
+                        && def.text == "defined"
+                        && lp.is_punct(Punct::LParen)
+                        && ident.kind == PPKind::Ident
+                        && ident.text != "defined"
+                        && rp.is_punct(Punct::RParen) =>
+                {
+                    Some(ident.text.as_str())
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+// Per-file state machine for the multiple-include optimisation: checks whether
+// the entire file (ignoring whitespace and comments, already stripped in phase
+// 3) is enclosed by a single `#ifndef X ... #endif` (or `#if !defined(X)`) with
+// no `#else`/`#elif` on that outermost conditional and no lines outside it.
+enum GuardState {
+    Start,
+    Open { guard: String },
+    Closed { guard: String },
+    Disqualified,
+}
+
+impl GuardState {
+    fn on_text(&mut self, cond_depth: usize) {
+        if cond_depth == 0 {
+            *self = Self::Disqualified;
+        }
+    }
+
+    fn on_directive(&mut self, cond_depth: usize, dir: &Directive<'_>) {
+        match self {
+            Self::Disqualified => {}
+            Self::Closed { .. } => {
+                *self = Self::Disqualified;
+            }
+            Self::Start => {
+                *self = match guard_macro_name(dir) {
+                    Some(guard) => Self::Open { guard: guard.to_owned() },
+                    None => Self::Disqualified,
+                };
+            }
+            Self::Open { guard } => {
+                if cond_depth == 1 {
+                    match dir {
+                        Directive::Conditional {
+                            kind: Conditional::Elif(_) | Conditional::Else,
+                            ..
+                        } => {
+                            *self = Self::Disqualified;
+                        }
+                        Directive::Conditional { kind: Conditional::Endif, rest, .. } => {
+                            if rest.is_empty() {
+                                let guard = std::mem::take(guard);
+                                *self = Self::Closed { guard };
+                            } else {
+                                *self = Self::Disqualified;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Option<String> {
+        match self {
+            Self::Closed { guard } => Some(guard),
+            _ => None,
+        }
+    }
+}
+
 // Per-file presumed line and file name for `#line`, `__LINE__`, and `__FILE__`
 // (N3220 6.10.6, 6.10.10.1). Physical locations stay owned by `SourceManager`.
 #[derive(Clone)]
@@ -721,6 +825,9 @@ pub struct Preprocessor<'a> {
     // Canonical paths of files that contained `#pragma once` (gcc
     // extension): later inclusions of the same file are skipped.
     once_files: HashSet<PathBuf>,
+    // Multiple-include optimisation: maps a file's SourceId to the macro name
+    // guarding its entire content (`#ifndef X ... #endif` or `#if !defined(X)`).
+    include_guards: HashMap<SourceId, String>,
     // `-E` only: what the printer needs besides the tokens, keyed by the
     // output index it precedes. `None` on the compile path.
     events: Option<Vec<(usize, PrintEvent<'a>)>>,
@@ -818,6 +925,7 @@ impl<'a> Preprocessor<'a> {
             loaded: HashMap::new(),
             tokenized: HashMap::new(),
             once_files: HashSet::new(),
+            include_guards: HashMap::new(),
             events: None,
             // The standard directories for `<...>` names: the built-in
             // freestanding headers, then the cwd, then the system tier.
@@ -954,6 +1062,9 @@ impl<'a> Preprocessor<'a> {
                 continue;
             }
             let src = self.load_file(&path)?;
+            if self.is_skipped_by_guard(src) {
+                continue;
+            }
             match found {
                 Some(found) => self.found_in.insert(src, found),
                 None => self.found_in.remove(&src),
@@ -993,6 +1104,12 @@ impl<'a> Preprocessor<'a> {
         Ok(id)
     }
 
+    fn is_skipped_by_guard(&self, src: SourceId) -> bool {
+        self.include_guards
+            .get(&src)
+            .is_some_and(|guard| directive::is_defined(&self.macros, guard))
+    }
+
     fn tokenize_source(&mut self, src: SourceId) -> Result<Rc<TokenizedSource>> {
         if let Some(cached) = self.tokenized.get(&src) {
             return Ok(Rc::clone(cached));
@@ -1012,6 +1129,7 @@ impl<'a> Preprocessor<'a> {
         let tokenized = self.tokenize_source(src)?;
         let mut presumed = PresumedLocation::for_source(self.sm, src, self.mode);
         let mut conds = CondStack::new();
+        let mut guard_state = GuardState::Start;
         let mut lines = LineCursor::new(&tokenized);
         self.mark(out.len(), &presumed, 1, if depth == 0 { "" } else { " 1" });
 
@@ -1019,6 +1137,7 @@ impl<'a> Preprocessor<'a> {
             match line {
                 Line::Directive { tokens, eol_phys } => {
                     let dir = Directive::parse(tokens, eol_phys, self.mode);
+                    guard_state.on_directive(conds.depth(), &dir);
                     // gcc honours `#pragma once` even in a skipped group, and
                     // consumes it rather than printing it under `-E`.
                     let once = matches!(&dir, Directive::Pragma { rest: [t, ..], .. }
@@ -1085,6 +1204,7 @@ impl<'a> Preprocessor<'a> {
                     }
                 }
                 Line::Text(tokens) => {
+                    guard_state.on_text(conds.depth());
                     if conds.is_active() {
                         let mut text = directive::TextExpansion::new(tokens, &mut lines, &presumed);
                         while let Some(op) = text.run(&self.macros, out)? {
@@ -1095,7 +1215,11 @@ impl<'a> Preprocessor<'a> {
             }
         }
 
-        conds.finish()
+        conds.finish()?;
+        if let Some(guard) = guard_state.finish() {
+            self.include_guards.entry(src).or_insert(guard);
+        }
+        Ok(())
     }
 
     fn branch_value(
@@ -1438,6 +1562,9 @@ impl<'a> Preprocessor<'a> {
         let src = self
             .load_file(&path)
             .map_err(|e| anchor.err(format!("cannot include {header}: {e}")))?;
+        if self.is_skipped_by_guard(src) {
+            return Ok(false);
+        }
         match found {
             Some(found) => self.found_in.insert(src, found),
             None => self.found_in.remove(&src),
