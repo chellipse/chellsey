@@ -932,6 +932,22 @@ impl IPred {
             IPred::UGe => ua >= ub,
         }
     }
+
+    /// The predicate true exactly when this one is false.
+    pub fn negated(self) -> IPred {
+        match self {
+            IPred::Eq => IPred::Ne,
+            IPred::Ne => IPred::Eq,
+            IPred::SLt => IPred::SGe,
+            IPred::SGe => IPred::SLt,
+            IPred::SLe => IPred::SGt,
+            IPred::SGt => IPred::SLe,
+            IPred::ULt => IPred::UGe,
+            IPred::UGe => IPred::ULt,
+            IPred::ULe => IPred::UGt,
+            IPred::UGt => IPred::ULe,
+        }
+    }
 }
 
 impl FBinOp {

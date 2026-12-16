@@ -725,18 +725,23 @@ fn ext_bit(kind: CastKind) -> u8 {
     EXTS.iter().position(|&k| k == kind).map_or(0, |i| 1 << i)
 }
 
+// The set's seventh member, past the extensions: the value is 0 or 1.
+const BOOL: u8 = 1 << 6;
+
 // What a value of known form `fact` is canonical for, by C4's lattice.
 fn fact_set(fact: Known) -> u8 {
+    let bool = if let Known::Bool01 = fact { BOOL } else { 0 };
     EXTS.iter()
         .filter(|&&k| covers(fact, k))
-        .fold(0, |set, &k| set | ext_bit(k))
+        .fold(bool, |set, &k| set | ext_bit(k))
 }
 
 // What the constant `c` is canonical for.
 fn const_set(c: i64) -> u8 {
+    let bool = if c == 0 || c == 1 { BOOL } else { 0 };
     EXTS.iter()
         .filter(|&&k| k.apply(c) == c)
-        .fold(0, |set, &k| set | ext_bit(k))
+        .fold(bool, |set, &k| set | ext_bit(k))
 }
 
 // The same operand: floats by their bits.
@@ -747,11 +752,11 @@ fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
-// Per register, the extensions it is canonical for. Instructions state it
-// directly; a block parameter holds what every incoming argument holds,
-// found optimistically (all, then narrowed to a fixpoint) so a value carried
-// around a loop keeps its form. Needs every block reachable: a parameter
-// with no incoming edge would keep "all".
+// Per register, the extensions it is canonical for, and whether it is 0/1
+// (`BOOL`). Instructions state it directly; a block parameter holds what
+// every incoming argument holds, found optimistically (all, then narrowed
+// to a fixpoint) so a value carried around a loop keeps its form. Needs
+// every block reachable: a parameter with no incoming edge would keep "all".
 fn canonical_sets(func: &Function) -> Vec<u8> {
     let mut sets = vec![0u8; reg_bound(func) as usize];
     for block in &func.blocks {
@@ -827,15 +832,56 @@ fn scalar_value(s: Scalar) -> Value {
     }
 }
 
+// A compare's predicate and operands, as `simplify` finds them per register.
+#[derive(Clone, Copy)]
+enum Cmp {
+    Int(IPred, Value, Value, Type),
+    Float(FPred, Value, Value, Type, FpMode),
+}
+
+impl Cmp {
+    fn of(kind: &InstKind) -> Option<Cmp> {
+        match *kind {
+            InstKind::ICmp { pred, lhs, rhs, ty, .. } => Some(Cmp::Int(pred, lhs, rhs, ty)),
+            InstKind::FCmp { pred, lhs, rhs, ty, mode, .. } => {
+                Some(Cmp::Float(pred, lhs, rhs, ty, mode))
+            }
+            _ => None,
+        }
+    }
+
+    // The compare true exactly when this one is false, for every input:
+    // any integer predicate's complement, but among the floats only `oeq`
+    // and `une` (NaN included); `olt` and kin have no unordered
+    // counterpart to become.
+    fn negated(self, dst: RegId) -> Option<InstKind> {
+        Some(match self {
+            Cmp::Int(pred, lhs, rhs, ty) => {
+                InstKind::ICmp { dst, pred: pred.negated(), lhs, rhs, ty }
+            }
+            Cmp::Float(pred, lhs, rhs, ty, mode) => {
+                let pred = match pred {
+                    FPred::OEq => FPred::UNe,
+                    FPred::UNe => FPred::OEq,
+                    _ => return None,
+                };
+                InstKind::FCmp { dst, pred, lhs, rhs, ty, mode }
+            }
+        })
+    }
+}
+
 // One instruction's exact simplification, if any: constants fold through
 // `eval`; integer identities hold for every 64-bit operand (no float
 // identity does, given -0.0 and NaN); an extension of a value already
 // canonical for it is that value; an extension of a wider-or-equal one
-// reads the inner operand directly, since only the low bits matter.
+// reads the inner operand directly, since only the low bits matter; and a
+// 0/1 value tested against 0 or 1 is that value, or its compare negated.
 fn simplify_inst(
     kind: &InstKind,
     sets: &[u8],
     converts: &[Option<(CastKind, Value)>],
+    cmps: &[Option<Cmp>],
 ) -> Option<Simpler> {
     if kind.uses().all(|v| !matches!(v, Value::Reg(_)))
         && let Lat::Const(c) = transfer(kind, &[])
@@ -878,6 +924,21 @@ fn simplify_inst(
         {
             Some(Simpler::Value(Value::Const(i64::from(pred.eval(0, 0)))))
         }
+        &InstKind::ICmp { dst, pred: pred @ (IPred::Eq | IPred::Ne), lhs, rhs, .. } => {
+            let (b, c) = match (lhs, rhs) {
+                (Value::Reg(b), Value::Const(c)) | (Value::Const(c), Value::Reg(b)) => (b, c),
+                _ => return None,
+            };
+            if sets[b.0 as usize] & BOOL == 0 || !(c == 0 || c == 1) {
+                return None;
+            }
+            // true exactly when b is: b itself, else its negation
+            if (pred == IPred::Ne) == (c == 0) {
+                keep(&Value::Reg(b))
+            } else {
+                cmps[b.0 as usize]?.negated(dst).map(Simpler::Inst)
+            }
+        }
         InstKind::Convert { kind, val: Value::Reg(r), dst } if ext_bit(*kind) != 0 => {
             if sets[r.0 as usize] & ext_bit(*kind) != 0 {
                 return keep(&Value::Reg(*r));
@@ -893,8 +954,10 @@ fn simplify_inst(
 
 /// Exact local simplifications, repeated until nothing changes: constant
 /// folding, integer identities, extension elision by the known-extension
-/// lattice (C4), and block parameters whose every incoming argument is
-/// one value (or the parameter itself), which become that value.
+/// lattice (C4), re-tests of 0/1 values (`icmp ne %cmp, 0` is `%cmp`,
+/// `icmp eq %cmp, 0` its negation), and block parameters whose every
+/// incoming argument is one value (or the parameter itself), which become
+/// that value.
 fn simplify(func: &mut Function) {
     remove_unreachable(func);
     while simplify_round(func) {}
@@ -903,29 +966,32 @@ fn simplify(func: &mut Function) {
 fn simplify_round(func: &mut Function) -> bool {
     let sets = canonical_sets(func);
     let mut converts: Vec<Option<(CastKind, Value)>> = vec![None; sets.len()];
+    let mut cmps: Vec<Option<Cmp>> = vec![None; sets.len()];
     for inst in func.blocks.iter().flat_map(|b| &b.insts) {
         if let InstKind::Convert { dst, kind, val } = inst.kind {
             converts[dst.0 as usize] = Some((kind, val));
         }
+        if let Some(dst) = inst.dst() {
+            cmps[dst.0 as usize] = Cmp::of(&inst.kind);
+        }
     }
+    let simpler = |kind: &InstKind| simplify_inst(kind, &sets, &converts, &cmps);
     let mut subst = Subst::default();
     let mut changed = false;
     for block in &mut func.blocks {
-        block
-            .insts
-            .retain_mut(|inst| match simplify_inst(&inst.kind, &sets, &converts) {
-                Some(Simpler::Value(v)) => {
-                    subst.replace(inst.dst().expect("a simplified value has a register"), v);
-                    changed = true;
-                    false
-                }
-                Some(Simpler::Inst(kind)) => {
-                    inst.kind = kind;
-                    changed = true;
-                    true
-                }
-                None => true,
-            });
+        block.insts.retain_mut(|inst| match simpler(&inst.kind) {
+            Some(Simpler::Value(v)) => {
+                subst.replace(inst.dst().expect("a simplified value has a register"), v);
+                changed = true;
+                false
+            }
+            Some(Simpler::Inst(kind)) => {
+                inst.kind = kind;
+                changed = true;
+                true
+            }
+            None => true,
+        });
     }
     // a parameter all of whose incoming arguments are one value `v` (or the
     // parameter itself) is `v`; for a reachable block, `v` dominates it
@@ -1574,6 +1640,72 @@ mod tests {
              %1 = zext8 %0\n    %2 = sext8 %0\n    br bb1(%1)\nbb1(%3: i8):\n    \
              %5 = add i64 %3, 1\n    %6 = zext8 %5\n    %7 = zext32 %2\n    \
              condbr %7, bb1(%6), bb2\nbb2:\n    ret %3\n}\n"
+        );
+    }
+
+    // A compare re-tested against 0 or 1 (either side) is itself or its
+    // negation; so is a parameter every edge gives 0, 1 or a compare,
+    // though with no compare to negate its `eq 0` stays. A float `olt`
+    // has no exact negation (NaN), `oeq` has `une`; a non-0/1 value's
+    // test stays.
+    #[test]
+    fn re_tested_booleans_are_their_compare_or_its_negation() {
+        let f64p = AbiParam::wide(Type::F64).unwrap();
+        let mut f = Builder::new(&[AbiParam::i64(), AbiParam::i64(), f64p, f64p], None);
+        let join = f.block();
+        let (zero, one) = (Value::Const(0), Value::Const(1));
+        let fcmp = |dst, pred| InstKind::FCmp {
+            dst: RegId(dst),
+            pred,
+            lhs: r(2),
+            rhs: r(3),
+            ty: Type::F64,
+            mode: FpMode::Strict,
+        };
+        for k in 0..4 {
+            f.load(k, SlotId(k));
+        }
+        f.inst(icmp(IPred::SLt, 4, r(0), r(1)))
+            .inst(icmp(IPred::Ne, 5, r(4), zero))
+            .inst(icmp(IPred::Eq, 6, r(4), zero))
+            .inst(icmp(IPred::Eq, 7, one, r(4)))
+            .inst(icmp(IPred::Ne, 8, r(4), one))
+            .inst(fcmp(9, FPred::OLt))
+            .inst(icmp(IPred::Eq, 10, r(9), zero))
+            .inst(fcmp(11, FPred::OEq))
+            .inst(icmp(IPred::Eq, 12, r(11), zero))
+            .inst(icmp(IPred::Ne, 13, r(0), zero));
+        let args = vec![r(5), r(6), r(7), r(8), r(10), r(12), r(13)];
+        f.term(Terminator::CondBr {
+            cond: r(0),
+            then_bb: BlockCall { block: join, args: [vec![one], args.clone()].concat() },
+            else_bb: BlockCall { block: join, args: [vec![r(4)], args].concat() },
+        });
+        f.at(join);
+        for k in 20..28 {
+            f.param(k, Type::I32);
+        }
+        f.inst(icmp(IPred::Ne, 28, r(20), zero))
+            .inst(icmp(IPred::Eq, 29, r(20), zero));
+        let mut sum = r(28);
+        for (k, v) in (21..28).chain([29]).enumerate() {
+            f.inst(ibin(IBinOp::Add, 30 + k as u32, sum, r(v)));
+            sum = r(30 + k as u32);
+        }
+        f.store(SlotId(0), sum).ret(None);
+        assert_eq!(
+            passes_text(f.finish(), &[Pass::Simplify]),
+            "fn @f(i64, i64, f64, f64) -> void {\n    $0: i64\n    $1: i64\n    $2: f64\n    \
+             $3: f64\nbb0:\n    %0 = load i64 $0\n    %1 = load i64 $1\n    \
+             %2 = load f64 $2\n    %3 = load f64 $3\n    %4 = icmp slt i64 %0, %1\n    \
+             %6 = icmp sge i64 %0, %1\n    %8 = icmp sge i64 %0, %1\n    \
+             %9 = fcmp olt f64 %2, %3\n    %10 = icmp eq i64 %9, 0\n    \
+             %11 = fcmp oeq f64 %2, %3\n    %12 = fcmp une f64 %2, %3\n    \
+             %13 = icmp ne i64 %0, 0\n    condbr %0, bb1(1), bb1(%4)\nbb1(%20: i32):\n    \
+             %29 = icmp eq i64 %20, 0\n    %30 = add i64 %20, %4\n    %31 = add i64 %30, %6\n    \
+             %32 = add i64 %31, %4\n    %33 = add i64 %32, %8\n    %34 = add i64 %33, %10\n    \
+             %35 = add i64 %34, %12\n    %36 = add i64 %35, %13\n    %37 = add i64 %36, %29\n    \
+             store i64 %37, $0\n    ret void\n}\n"
         );
     }
 
