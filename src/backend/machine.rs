@@ -509,7 +509,7 @@ impl AluOp {
     }
 }
 
-/// Variable-count shifts (`OP r/m64, cl`, opcode `D3 /ext`).
+/// Shifts by `cl` (`D3 /ext`) or by a constant (`C1 /ext ib`, `D1 /ext` for 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShiftOp {
     Shl,
@@ -579,6 +579,9 @@ pub enum MInst {
     FMov { dst: Xmm, src: Xmm, width: FloatWidth },
     Load { dst: Reg, addr: Mem, mode: LoadMode },
     Store { addr: Mem, src: Reg, width: ScalarWidth },
+    // `mov <width> ptr addr, imm`: the low bytes of `imm`; a qword
+    // store sign-extends it
+    StoreImm { addr: Mem, imm: i32, width: ScalarWidth },
     LeaFrame { dst: Reg, offset: FrameOffset },
     // `mov dst, [rip + sym@GOTPCREL]`: a symbol's address through the GOT,
     // valid for defined and undefined symbols alike (the linker relaxes it
@@ -599,10 +602,14 @@ pub enum MInst {
     Alu { op: AluOp, dst: Reg, src: Reg },
     AluImm { op: AluOp, dst: Reg, imm: i32 },
     IMul { dst: Reg, src: Reg },
+    // `imul dst, src, imm`: three-operand multiply by a sign-extended imm32
+    IMulImm { dst: Reg, src: Reg, imm: i32 },
     Cqo,
     Idiv { src: Reg },
     Div { src: Reg },
     Shift { op: ShiftOp, dst: Reg },
+    // `OP r64, imm8`: a constant count, 0..=63
+    ShiftImm { op: ShiftOp, dst: Reg, amount: u8 },
     SetCc { cc: Cc, dst: Reg },
     Extend { dst: Reg, src: Reg, width: NarrowWidth, ext: Extend },
     Label(LabelId),
@@ -1011,6 +1018,19 @@ impl InstSink for Encoder {
                 self.b(if width == ScalarWidth::B1 { 0x88 } else { 0x89 });
                 self.mem(src.code(), addr);
             }
+            MInst::StoreImm { addr, imm, width } => {
+                if width == ScalarWidth::B2 {
+                    self.b(0x66);
+                }
+                self.rex_mem(width == ScalarWidth::B8, 0, addr, false);
+                self.b(if width == ScalarWidth::B1 { 0xC6 } else { 0xC7 });
+                self.mem(0, addr);
+                match width {
+                    ScalarWidth::B1 => self.b(imm as u8),
+                    ScalarWidth::B2 => self.out.extend_from_slice(&(imm as u16).to_le_bytes()),
+                    ScalarWidth::B4 | ScalarWidth::B8 => self.le32(imm),
+                }
+            }
             MInst::LeaFrame { dst, offset } => {
                 self.rex_w(dst.code(), RBP_CODE);
                 self.b(0x8D);
@@ -1121,6 +1141,18 @@ impl InstSink for Encoder {
                 self.b(0xAF);
                 self.modrm(0b11, dst.code(), src.code());
             }
+            MInst::IMulImm { dst, src, imm } => {
+                self.rex_w(dst.code(), src.code());
+                if let Ok(short) = i8::try_from(imm) {
+                    self.b(0x6B);
+                    self.modrm(0b11, dst.code(), src.code());
+                    self.b(short as u8);
+                } else {
+                    self.b(0x69);
+                    self.modrm(0b11, dst.code(), src.code());
+                    self.le32(imm);
+                }
+            }
             MInst::Cqo => {
                 self.b(0x48);
                 self.b(0x99);
@@ -1139,6 +1171,15 @@ impl InstSink for Encoder {
                 self.rex_w(0, dst.code());
                 self.b(0xD3);
                 self.modrm(0b11, op.encoding().0, dst.code());
+            }
+            MInst::ShiftImm { op, dst, amount } => {
+                debug_assert!(amount < 64, "shift count {amount} out of range");
+                self.rex_w(0, dst.code());
+                self.b(if amount == 1 { 0xD1 } else { 0xC1 });
+                self.modrm(0b11, op.encoding().0, dst.code());
+                if amount != 1 {
+                    self.b(amount);
+                }
             }
             MInst::SetCc { cc, dst } => {
                 self.rex(false, 0, dst.code(), dst.code() >= 4);
@@ -1441,6 +1482,15 @@ impl InstSink for AsmRenderer {
                 };
                 let _ = write!(self.out, "mov {size_name} ptr {addr}, {reg}");
             }
+            &MInst::StoreImm { addr, imm, width } => {
+                let (size_name, imm) = match width {
+                    ScalarWidth::B1 => ("byte", i32::from(imm as i8)),
+                    ScalarWidth::B2 => ("word", i32::from(imm as i16)),
+                    ScalarWidth::B4 => ("dword", imm),
+                    ScalarWidth::B8 => ("qword", imm),
+                };
+                let _ = write!(self.out, "mov {size_name} ptr {addr}, {imm}");
+            }
             MInst::LeaFrame { dst, offset } => {
                 let _ = write!(self.out, "lea {}, [rbp{:+}]", dst.name64(), offset.disp());
             }
@@ -1497,6 +1547,9 @@ impl InstSink for AsmRenderer {
             MInst::IMul { dst, src } => {
                 let _ = write!(self.out, "imul {}, {}", dst.name64(), src.name64());
             }
+            MInst::IMulImm { dst, src, imm } => {
+                let _ = write!(self.out, "imul {}, {}, {imm}", dst.name64(), src.name64());
+            }
             MInst::Cqo => self.out.push_str("cqo"),
             MInst::Idiv { src } => {
                 let _ = write!(self.out, "idiv {}", src.name64());
@@ -1506,6 +1559,9 @@ impl InstSink for AsmRenderer {
             }
             MInst::Shift { op, dst } => {
                 let _ = write!(self.out, "{} {}, cl", op.encoding().1, dst.name64());
+            }
+            MInst::ShiftImm { op, dst, amount } => {
+                let _ = write!(self.out, "{} {}, {amount}", op.encoding().1, dst.name64());
             }
             MInst::SetCc { cc, dst } => {
                 let _ = write!(self.out, "set{} {}", cc.encoding().1, dst.name8());
@@ -1890,6 +1946,40 @@ mod tests {
             "test r15, -2147483648",
         );
         assert_golden(
+            MInst::ShiftImm { op: ShiftOp::Shl, dst: R12, amount: 1 },
+            "49 d1 e4",
+            "shl r12, 1",
+        );
+        assert_golden(
+            MInst::ShiftImm { op: ShiftOp::Sar, dst: Rax, amount: 63 },
+            "48 c1 f8 3f",
+            "sar rax, 63",
+        );
+        assert_golden(
+            MInst::IMulImm { dst: R8, src: Rbx, imm: -2 },
+            "4c 6b c3 fe",
+            "imul r8, rbx, -2",
+        );
+        assert_golden(
+            MInst::IMulImm { dst: Rax, src: R13, imm: 100000 },
+            "49 69 c5 a0 86 01 00",
+            "imul rax, r13, 100000",
+        );
+        assert_golden(
+            MInst::StoreImm { addr: Mem::Indirect(R12), imm: -5, width: ScalarWidth::B8 },
+            "49 c7 04 24 fb ff ff ff",
+            "mov qword ptr [r12], -5",
+        );
+        assert_golden(
+            MInst::StoreImm {
+                addr: Mem::Frame(FrameOffset::new(-2)),
+                imm: -2,
+                width: ScalarWidth::B2,
+            },
+            "66 c7 45 fe fe ff",
+            "mov word ptr [rbp-2], -2",
+        );
+        assert_golden(
             MInst::Store {
                 addr: Mem::Indexed {
                     base: AddrBase::Reg(Rax),
@@ -2091,6 +2181,9 @@ mod tests {
             MInst::Idiv { src: Reg::Rcx },
             MInst::Div { src: Reg::Rcx },
             MInst::Shift { op: ShiftOp::Shl, dst: Reg::Rax },
+            MInst::ShiftImm { op: ShiftOp::Sar, dst: Reg::R12, amount: 3 },
+            MInst::IMulImm { dst: Reg::R8, src: Reg::Rbx, imm: 1000 },
+            MInst::StoreImm { addr: Mem::Indirect(Reg::R13), imm: -1, width: ScalarWidth::B1 },
             MInst::SetCc { cc: Cc::E, dst: Reg::Rax },
             MInst::SetCc { cc: Cc::Ne, dst: Reg::R8 },
             MInst::Extend {
@@ -2136,6 +2229,9 @@ mod tests {
         assert!(asm.contains("mov rdx, qword ptr [rip + helper@GOTPCREL]\n"));
         assert!(asm.contains("call r9\n"));
         assert!(asm.contains("jne .LBB0_1\n"));
+        assert!(asm.contains("sar r12, 3\n"));
+        assert!(asm.contains("imul r8, rbx, 1000\n"));
+        assert!(asm.contains("mov byte ptr [r13], -1\n"));
 
         let encoded = encode_program(&prog);
         assert_eq!(encoded.funcs.len(), 1);
@@ -2305,6 +2401,9 @@ mod tests {
             insts.push(MInst::Div { src: r });
             for &op in &all_shifts {
                 insts.push(MInst::Shift { op, dst: r });
+                for amount in [0, 1, 2, 31, 63] {
+                    insts.push(MInst::ShiftImm { op, dst: r, amount });
+                }
             }
             for &cc in &all_ccs {
                 insts.push(MInst::SetCc { cc, dst: r });
@@ -2329,6 +2428,10 @@ mod tests {
             Mem::Indirect(Reg::Rdi),
             Mem::Indirect(Reg::R8),
             Mem::Indirect(Reg::R9),
+            Mem::Indirect(Reg::Rbx),
+            Mem::Indirect(Reg::R12),
+            Mem::Indirect(Reg::R13),
+            Mem::Indirect(Reg::R15),
         ];
         for &r in &all_regs {
             for &addr in &sample_mems {
@@ -2340,12 +2443,22 @@ mod tests {
                 }
             }
         }
+        for &addr in &sample_mems {
+            for &width in &all_widths {
+                for imm in [0, -1, 127, 128, -129, 0x1234_5678, i32::MIN] {
+                    insts.push(MInst::StoreImm { addr, imm, width });
+                }
+            }
+        }
         for &dst in &all_regs {
             for &src in &all_regs {
                 for &op in &all_alu {
                     insts.push(MInst::Alu { op, dst, src });
                 }
                 insts.push(MInst::IMul { dst, src });
+                for imm in [-128, 127, 128, i32::MIN] {
+                    insts.push(MInst::IMulImm { dst, src, imm });
+                }
                 insts.push(MInst::Test { a: dst, b: src });
                 for &(width, ext) in &all_extends {
                     insts.push(MInst::Extend { dst, src, width, ext });

@@ -2422,9 +2422,10 @@ impl VFuncSel<'_> {
         }
     }
 
-    // Store a scalar from its own register (GPR, or XMM for a float),
-    // staging its bits through rax only when it is spilled or constant.
-    // `addr` runs after any staging and must leave rax alone.
+    // Store a scalar from its own register (GPR, or XMM for a float), or a
+    // constant as an immediate when its stored bytes fit one; otherwise
+    // its bits stage through rax. `addr` runs after any staging and must
+    // leave rax alone.
     fn store_value(
         &self,
         val: &VOperand,
@@ -2435,6 +2436,21 @@ impl VFuncSel<'_> {
         addr: impl FnOnce(&mut Vec<MInst>) -> Result<Mem>,
     ) -> Result<()> {
         use super::regalloc::AllocLoc;
+        let bits = match *val {
+            VOperand::Const(c) => Some(c),
+            VOperand::FConst(x) => Some(fwidth(ty, span)?.bits(x)),
+            _ => None,
+        };
+        // narrower stores keep only the low bytes; a qword sign-extends imm32
+        let imm = bits.and_then(|b| match width {
+            ScalarWidth::B8 => i32::try_from(b).ok(),
+            _ => Some(b as i32),
+        });
+        if let Some(imm) = imm {
+            let addr = addr(code)?;
+            code.push(MInst::StoreImm { addr, imm, width });
+            return Ok(());
+        }
         match (val.reg().map(|r| self.loc_of(r)), FloatWidth::from_type(ty)) {
             (Some(AllocLoc::Xmm(src)), Some(fw)) => {
                 let addr = addr(code)?;
@@ -2533,14 +2549,23 @@ impl VFuncSel<'_> {
                         }
                     }
                     IBinOp::Shl | IBinOp::AShr | IBinOp::LShr => {
-                        self.load_operand(rhs, Reg::Rcx, code)?;
-                        self.load_operand(lhs, rt, code)?;
                         let sop = match op {
                             IBinOp::Shl => ShiftOp::Shl,
                             IBinOp::AShr => ShiftOp::Sar,
                             _ => ShiftOp::Shr,
                         };
-                        code.push(MInst::Shift { op: sop, dst: rt });
+                        if let VOperand::Const(count) = rhs {
+                            // the count `shl r, cl` would take, masked alike
+                            let amount = (*count & 63) as u8;
+                            self.load_operand(lhs, rt, code)?;
+                            if amount != 0 {
+                                code.push(MInst::ShiftImm { op: sop, dst: rt, amount });
+                            }
+                        } else {
+                            self.load_operand(rhs, Reg::Rcx, code)?;
+                            self.load_operand(lhs, rt, code)?;
+                            code.push(MInst::Shift { op: sop, dst: rt });
+                        }
                         rt
                     }
                     _ => {
@@ -2566,8 +2591,14 @@ impl VFuncSel<'_> {
                             let src = self.load_rhs(lhs, rt, code)?;
                             emit_op(code, src);
                         } else if let VOperand::Const(imm) = rhs
+                            && let Ok(imm) = i32::try_from(*imm)
+                            && *op == IBinOp::Mul
+                        {
+                            // three-operand form: lhs is read in place
+                            let src = self.operand_reg(lhs, rt, code)?;
+                            code.push(MInst::IMulImm { dst: rt, src, imm });
+                        } else if let VOperand::Const(imm) = rhs
                             && i32::try_from(*imm).is_ok()
-                            && *op != IBinOp::Mul
                         {
                             self.load_operand(lhs, rt, code)?;
                             let aop = match op {
@@ -3470,8 +3501,12 @@ impl VFuncSel<'_> {
                 }
                 (AllocLoc::Spill(_), VOperand::Const(imm)) => {
                     let dst = self.home(preg)?;
-                    code.push(MInst::MovImm { dst: Reg::Rax, imm: *imm });
-                    code.push(MInst::Store { addr: dst, src: Reg::Rax, width: SPILL_WIDTH });
+                    if let Ok(imm) = i32::try_from(*imm) {
+                        code.push(MInst::StoreImm { addr: dst, imm, width: SPILL_WIDTH });
+                    } else {
+                        code.push(MInst::MovImm { dst: Reg::Rax, imm: *imm });
+                        code.push(MInst::Store { addr: dst, src: Reg::Rax, width: SPILL_WIDTH });
+                    }
                 }
                 (AllocLoc::Spill(_), VOperand::FConst(_)) => {
                     let width = FloatWidth::from_type(param.ty).ok_or_else(|| {
