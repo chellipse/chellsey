@@ -2344,7 +2344,9 @@ impl VFuncSel<'_> {
         }
     }
 
-    fn addr_reg(&self, operand: &VOperand, scratch: Reg, code: &mut Vec<MInst>) -> Result<Reg> {
+    // A GPR operand read in place: its assigned register when it lives in
+    // one, else loaded into `scratch`.
+    fn operand_reg(&self, operand: &VOperand, scratch: Reg, code: &mut Vec<MInst>) -> Result<Reg> {
         use super::regalloc::AllocLoc;
         match operand {
             VOperand::Reg(reg) => match self.loc_of(*reg) {
@@ -2361,6 +2363,46 @@ impl VFuncSel<'_> {
         }
     }
 
+    // The memory operand of a pointer load/store: its folded address, else
+    // `[ptr]` through the pointer's register (staged in rcx when it has none).
+    fn ptr_mem(&self, addr: &VOperand, key: (usize, usize), code: &mut Vec<MInst>) -> Result<Mem> {
+        match self.folded_loads.get(&key) {
+            Some(fa) => self.resolve_folded(fa, code),
+            None => Ok(Mem::Indirect(self.operand_reg(addr, Reg::Rcx, code)?)),
+        }
+    }
+
+    // Store a scalar from its own register (GPR, or XMM for a float),
+    // staging its bits through rax only when it is spilled or constant.
+    // `addr` runs after any staging and must leave rax alone.
+    fn store_value(
+        &self,
+        val: &VOperand,
+        ty: Type,
+        width: ScalarWidth,
+        span: &Span,
+        code: &mut Vec<MInst>,
+        addr: impl FnOnce(&mut Vec<MInst>) -> Result<Mem>,
+    ) -> Result<()> {
+        use super::regalloc::AllocLoc;
+        match (val.reg().map(|r| self.loc_of(r)), FloatWidth::from_type(ty)) {
+            (Some(AllocLoc::Xmm(src)), Some(fw)) => {
+                let addr = addr(code)?;
+                code.push(MInst::FStore { addr, src, width: fw });
+            }
+            (Some(AllocLoc::Gpr(src)), _) => {
+                let addr = addr(code)?;
+                code.push(MInst::Store { addr, src, width });
+            }
+            _ => {
+                self.load_bits_operand(val, ty, Reg::Rax, span, code)?;
+                let addr = addr(code)?;
+                code.push(MInst::Store { addr, src: Reg::Rax, width });
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_folded(&self, fa: &FoldedAddr, code: &mut Vec<MInst>) -> Result<Mem> {
         match fa {
             FoldedAddr::Slot { slot, disp } => match self.frame.try_local(*slot) {
@@ -2374,12 +2416,12 @@ impl VFuncSel<'_> {
                 _ => self.local_mem_at(*slot, *disp),
             },
             FoldedAddr::BaseDisp { base, disp } => {
-                let b = self.addr_reg(base, Reg::Rcx, code)?;
+                let b = self.operand_reg(base, Reg::Rcx, code)?;
                 Ok(Mem::BaseDisp { base: b, disp: *disp })
             }
             FoldedAddr::Indexed { base, index, scale } => {
-                let b = self.addr_reg(base, Reg::Rcx, code)?;
-                let i = self.addr_reg(index, Reg::Rdx, code)?;
+                let b = self.operand_reg(base, Reg::Rcx, code)?;
+                let i = self.operand_reg(index, Reg::Rdx, code)?;
                 Ok(Mem::Indexed { base: AddrBase::Reg(b), index: i, scale: *scale, disp: 0 })
             }
         }
@@ -2648,9 +2690,7 @@ impl VFuncSel<'_> {
                 let width = mem_width(*ty)
                     .ok_or_else(|| diag(span, "unsupported scalar store type (TBD)"))?;
                 let addr = self.local_mem(*slot)?;
-                self.load_bits_operand(val, *ty, Reg::Rax, span, code)?;
-                code.push(MInst::Store { addr, src: Reg::Rax, width });
-                Ok(())
+                self.store_value(val, *ty, width, span, code, |_| Ok(addr))
             }
             VInstKind::SlotAddr { dst, slot } => {
                 use super::regalloc::AllocLoc;
@@ -2705,13 +2745,7 @@ impl VFuncSel<'_> {
                 self.store_result(*dst, rt, code)
             }
             VInstKind::LoadPtr { dst, addr, ty, signed } if *ty == Type::F80 => {
-                let mem = match self.folded_loads.get(&(bi, ii)) {
-                    Some(fa) => self.resolve_folded(fa, code)?,
-                    None => {
-                        self.load_operand(addr, Reg::Rcx, code)?;
-                        Mem::Indirect(Reg::Rcx)
-                    }
-                };
+                let mem = self.ptr_mem(addr, (bi, ii), code)?;
                 code.push(MInst::Fld { addr: mem, fmt: X87Mem::F80 });
                 self.fstp_result(*dst, code)
             }
@@ -2719,13 +2753,7 @@ impl VFuncSel<'_> {
                 use super::regalloc::AllocLoc;
                 let mode = mem_load_mode(*ty, *signed)
                     .ok_or_else(|| diag(span, "unsupported scalar load type (TBD)"))?;
-                let mem = match self.folded_loads.get(&(bi, ii)) {
-                    Some(fa) => self.resolve_folded(fa, code)?,
-                    None => {
-                        self.load_operand(addr, Reg::Rcx, code)?;
-                        Mem::Indirect(Reg::Rcx)
-                    }
-                };
+                let mem = self.ptr_mem(addr, (bi, ii), code)?;
                 match self.loc_of(*dst) {
                     AllocLoc::Gpr(g) => code.push(MInst::Load { dst: g, addr: mem, mode }),
                     AllocLoc::Xmm(x) => {
@@ -2740,29 +2768,16 @@ impl VFuncSel<'_> {
             }
             VInstKind::StorePtr { addr, val, ty } if *ty == Type::F80 => {
                 self.fld_operand(val, Type::F80, code)?;
-                let mem = match self.folded_loads.get(&(bi, ii)) {
-                    Some(fa) => self.resolve_folded(fa, code)?,
-                    None => {
-                        self.load_operand(addr, Reg::Rcx, code)?;
-                        Mem::Indirect(Reg::Rcx)
-                    }
-                };
+                let mem = self.ptr_mem(addr, (bi, ii), code)?;
                 code.push(MInst::Fstp { addr: mem, fmt: X87Mem::F80 });
                 Ok(())
             }
             VInstKind::StorePtr { addr, val, ty } => {
                 let width = mem_width(*ty)
                     .ok_or_else(|| diag(span, "unsupported scalar store type (TBD)"))?;
-                self.load_bits_operand(val, *ty, Reg::Rax, span, code)?;
-                let mem = match self.folded_loads.get(&(bi, ii)) {
-                    Some(fa) => self.resolve_folded(fa, code)?,
-                    None => {
-                        self.load_operand(addr, Reg::Rcx, code)?;
-                        Mem::Indirect(Reg::Rcx)
-                    }
-                };
-                code.push(MInst::Store { addr: mem, src: Reg::Rax, width });
-                Ok(())
+                self.store_value(val, *ty, width, span, code, |code| {
+                    self.ptr_mem(addr, (bi, ii), code)
+                })
             }
             VInstKind::FBin { dst, op, lhs, rhs, ty, .. } if *ty == Type::F80 => {
                 self.fld_operand(lhs, Type::F80, code)?;
