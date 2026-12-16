@@ -17,6 +17,10 @@ strum_macros = "0.28.0"
 [dev-dependencies]
 insta = "1.48.0"
 
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
 # fuzz/fuzz.py's build: release speed, but debug assertions and overflow
 # checks still turn silent corruption into panics the fuzzer can catch. A
 # profile (not RUSTFLAGS) gets its own target/fuzz/, so it never invalidates
