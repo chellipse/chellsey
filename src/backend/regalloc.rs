@@ -1236,7 +1236,9 @@ fn interferes(a: &VInterval, b: &VInterval, b_is_hint: bool) -> bool {
     if a.last < b.first || b.last < a.first {
         return false;
     }
-    let (mut i, mut j) = (0, 0);
+    // skip the segments that end before the other interval starts
+    let mut i = a.segs.partition_point(|&(_, e)| e < b.first);
+    let mut j = b.segs.partition_point(|&(_, e)| e < a.first);
     while i < a.segs.len() && j < b.segs.len() {
         let ((s1, e1), (s2, e2)) = (a.segs[i], b.segs[j]);
         if s1 <= e2 && s2 <= e1 && !(b_is_hint && e2 == s1 && s1 == a.first) {
@@ -1299,16 +1301,25 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
             order.swap(i, j);
         }
     }
-    let overlaps = |a: &VInterval, b: &VInterval| a.first <= b.last && b.first <= a.last;
+    // The intervals placed in each register (GPR code, or 16 + XMM code).
+    // In start order, an interval ending before the current one starts
+    // can never interfere again and leaves its register's list, so each
+    // check only walks the values around the current point.
+    let slot_of = |loc: AllocLoc| match loc {
+        AllocLoc::Gpr(r) => r.code() as usize,
+        AllocLoc::Xmm(x) => 16 + x.code() as usize,
+        AllocLoc::Spill(_) => unreachable!("spill homes are not scan candidates"),
+    };
+    let mut occ: Vec<Vec<usize>> = vec![Vec::new(); 16 + Xmm::ALL.len()];
+    let in_start_order = opts.shuffle_seed.is_none();
     let mut locs: HashMap<VReg, AllocLoc> = HashMap::new();
-    let mut placed: Vec<(VReg, AllocLoc, usize, usize, usize)> = Vec::new();
-    let mut spill_scalar: Vec<VReg> = Vec::new();
-    let mut spill_wide: Vec<VReg> = Vec::new();
+    let mut spill_scalar: Vec<usize> = Vec::new();
+    let mut spill_wide: Vec<usize> = Vec::new();
     for &idx in &order {
         let iv = &intervals[idx];
         let reg = iv.reg;
         if reg.class == VClass::X87 {
-            spill_wide.push(reg);
+            spill_wide.push(idx);
             continue;
         }
         // candidate registers in preference order; the hint (if any) is
@@ -1349,12 +1360,16 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
         }
         let hint_src = hints.get(&reg);
         let conflicts =
-            |other: VReg, oidx: usize| interferes(iv, &intervals[oidx], hint_src == Some(&other));
-        let mut chosen = candidates.iter().copied().find(|cand| {
-            placed
-                .iter()
-                .all(|&(other, loc, _, _, oidx)| loc != *cand || !conflicts(other, oidx))
-        });
+            |oidx: usize| interferes(iv, &intervals[oidx], hint_src == Some(&intervals[oidx].reg));
+        if in_start_order {
+            for &cand in &candidates {
+                occ[slot_of(cand)].retain(|&j| intervals[j].last >= iv.first);
+            }
+        }
+        let mut chosen = candidates
+            .iter()
+            .copied()
+            .find(|&cand| !occ[slot_of(cand)].iter().any(|&j| conflicts(j)));
         if chosen.is_none() {
             // Evict from the candidate location whose interfering
             // intervals have the least total spill weight, when that is
@@ -1362,10 +1377,10 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
             // long-lived, outside loops) spill instead of hot ones.
             let mut victim: Option<(AllocLoc, f64)> = None;
             for &cand in &candidates {
-                let cost: f64 = placed
+                let cost: f64 = occ[slot_of(cand)]
                     .iter()
-                    .filter(|&&(other, loc, _, _, oidx)| loc == cand && conflicts(other, oidx))
-                    .map(|&(_, _, _, _, oidx)| intervals[oidx].weight)
+                    .filter(|&&j| conflicts(j))
+                    .map(|&j| intervals[j].weight)
                     .sum();
                 if cost < iv.weight && victim.is_none_or(|(_, best)| cost < best) {
                     victim = Some((cand, cost));
@@ -1375,59 +1390,65 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
                 // every placed interval at that location interfering with
                 // the current one must go (several short ones may share
                 // the location at disjoint numbering ranges)
-                let mut i = placed.len();
-                while i > 0 {
-                    i -= 1;
-                    let (preg, ploc, _, _, oidx) = placed[i];
-                    if ploc == vloc && conflicts(preg, oidx) {
-                        placed.remove(i);
-                        locs.remove(&preg);
-                        spill_scalar.push(preg);
-                    }
+                let list = &mut occ[slot_of(vloc)];
+                let (gone, kept): (Vec<usize>, Vec<usize>) =
+                    list.iter().partition(|&&j| conflicts(j));
+                *list = kept;
+                for j in gone {
+                    locs.remove(&intervals[j].reg);
+                    spill_scalar.push(j);
                 }
                 chosen = Some(vloc);
             }
         }
         match chosen {
-            Some(loc @ AllocLoc::Gpr(_)) => {
-                placed.push((reg, loc, iv.first, iv.last, idx));
+            Some(loc) => {
+                occ[slot_of(loc)].push(idx);
                 locs.insert(reg, loc);
             }
-            Some(loc @ AllocLoc::Xmm(_)) => {
-                placed.push((reg, loc, iv.first, iv.last, idx));
-                locs.insert(reg, loc);
-            }
-            _ => spill_scalar.push(reg),
+            None => spill_scalar.push(idx),
         }
     }
-    // pack spilled intervals by overlap, per size class (expire by last)
-    let pack = |mut regs: Vec<VReg>| -> (HashMap<VReg, usize>, usize) {
-        regs.sort_by_key(|r| {
-            let iv = intervals.iter().find(|iv| iv.reg == *r).unwrap();
-            (iv.first, iv.reg.idx)
-        });
-        let mut active: Vec<(usize, usize)> = Vec::new(); // (last, slot)
-        let mut out = HashMap::new();
-        let mut count = 0usize;
-        for reg in regs {
-            let iv = intervals.iter().find(|iv| iv.reg == reg).unwrap();
-            let expired: Vec<usize> = active
-                .iter()
-                .filter(|&&(last, _)| last < iv.first)
-                .map(|&(_, slot)| slot)
-                .collect();
-            active.retain(|&(last, _)| last >= iv.first);
-            let slot = expired.first().copied().unwrap_or_else(|| {
-                let s = count;
-                count += 1;
-                s
+    // Pack spilled intervals by span overlap, per size class: in start
+    // order, a slot frees once its holder's span has ended (as
+    // pack_slots). A block parameter takes its hinted argument's slot when
+    // that is free, so the edge copy between them disappears.
+    let pack = |mut spilled: Vec<usize>| -> (HashMap<VReg, usize>, usize) {
+        spilled.sort_unstable_by_key(|&i| (intervals[i].first, intervals[i].reg.idx));
+        let mut active: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
+        // a stack of freed slots; `is_free` drops entries taken out of turn
+        let (mut free, mut is_free) = (Vec::new(), Vec::new());
+        let mut homes: HashMap<VReg, usize> = HashMap::new();
+        for i in spilled {
+            let iv = &intervals[i];
+            while let Some(&Reverse((last, slot))) = active.peek() {
+                if last >= iv.first {
+                    break;
+                }
+                active.pop();
+                free.push(slot);
+                is_free[slot] = true;
+            }
+            let hinted = hints
+                .get(&iv.reg)
+                .and_then(|src| homes.get(src).copied())
+                .filter(|&s| is_free[s]);
+            let slot = hinted.unwrap_or_else(|| {
+                while let Some(s) = free.pop() {
+                    if is_free[s] {
+                        return s;
+                    }
+                }
+                is_free.push(false);
+                is_free.len() - 1
             });
-            active.push((iv.last, slot));
-            out.insert(reg, slot);
+            is_free[slot] = false;
+            homes.insert(iv.reg, slot);
+            active.push(Reverse((iv.last, slot)));
         }
-        (out, count)
+        let count = is_free.len();
+        (homes, count)
     };
-    let _ = overlaps;
     let (scalar_slots, scalar_spills) = pack(spill_scalar);
     let (wide_slots, wide_spills) = pack(spill_wide);
     for (reg, slot) in scalar_slots {
