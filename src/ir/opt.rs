@@ -1165,6 +1165,7 @@ fn cfg_simplify(func: &mut Function) {
     for _ in 0..16 {
         let mut changed = fold_branches(func);
         changed |= thread_empty_blocks(func);
+        changed |= localize_test_params(func);
         changed |= thread_tests(func);
         changed |= merge_straight_lines(func);
         changed |= remove_unreachable(func);
@@ -1261,6 +1262,95 @@ fn thread_empty_blocks(func: &mut Function) -> bool {
         }
     }
     changed
+}
+
+// Make testing blocks bypassable whose parameters are used past them, as
+// `*++p == *++q && ...` leaves its pointers: `e(..%p..): condbr %c, s, t`
+// where every use of %p outside e's terminator lies in the region of a
+// successor `s` that e alone enters. Such an `s` gains a parameter that
+// e's edge passes %p to, and the uses in its region read that instead.
+// Only when every edge into e will then be threaded (it passes a
+// constant for %c, or ends an unconditional branch), so e goes and no
+// copy is added.
+fn localize_test_params(func: &mut Function) -> bool {
+    let cfg = Cfg::new(func);
+    let doms = Dominators::new(&cfg);
+    let du = DefUse::new(func);
+    let mut incoming: Vec<Vec<(bool, &BlockCall)>> = vec![Vec::new(); func.blocks.len()];
+    for block in &func.blocks {
+        let br = matches!(block.term, Terminator::Br(_));
+        for edge in block.term.edges() {
+            incoming[edge.block.0 as usize].push((br, edge));
+        }
+    }
+    // per testing block, (successor edge, parameter, its uses to rename)
+    let mut plans: Vec<(usize, Vec<(usize, BlockParam, Vec<Site>)>)> = Vec::new();
+    for (e, block) in func.blocks.iter().enumerate() {
+        let Terminator::CondBr { cond: Value::Reg(c), .. } = &block.term else {
+            continue;
+        };
+        let Some(k) = block.params.iter().position(|p| p.reg == *c) else {
+            continue;
+        };
+        let threaded =
+            |&(br, edge): &(bool, &BlockCall)| br || matches!(edge.args[k], Value::Const(_));
+        if e == 0 || !block.insts.is_empty() || !incoming[e].iter().all(threaded) {
+            continue;
+        }
+        let succs: Vec<(usize, usize)> = block
+            .term
+            .edges()
+            .enumerate()
+            .map(|(i, edge)| (i, edge.block.0 as usize))
+            .filter(|&(_, s)| s != e && incoming[s].len() == 1)
+            .collect();
+        let mut plan = Vec::new();
+        let localizable = block.params.iter().all(|p| {
+            let mut by_succ: Vec<Vec<Site>> = vec![Vec::new(); succs.len()];
+            for site in du.uses(p.reg) {
+                if site.block == e && site.at == At::Term {
+                    continue;
+                }
+                let side = |&(_, s): &(usize, usize)| doms.dominates(s, site.block);
+                let Some(i) = succs.iter().position(side) else {
+                    return false;
+                };
+                by_succ[i].push(*site);
+            }
+            for (&(edge, _), sites) in succs.iter().zip(by_succ) {
+                if !sites.is_empty() {
+                    plan.push((edge, *p, sites));
+                }
+            }
+            true
+        });
+        if localizable && !plan.is_empty() {
+            plans.push((e, plan));
+        }
+    }
+    let mut next = reg_bound(func);
+    for (e, plan) in &plans {
+        for (edge, param, sites) in plan {
+            let fresh = RegId(next);
+            next += 1;
+            let edge = func.blocks[*e].term.edges_mut().nth(*edge).expect("edge");
+            edge.args.push(Value::Reg(param.reg));
+            let s = edge.block.0 as usize;
+            let ty = param.ty;
+            func.blocks[s].params.push(BlockParam { reg: fresh, ty });
+            for site in sites {
+                let block = &mut func.blocks[site.block];
+                let uses: Vec<&mut Value> = match site.at {
+                    At::Inst(i) => block.insts[i].kind.uses_mut().collect(),
+                    _ => block.term.uses_mut().collect(),
+                };
+                for v in uses.into_iter().filter(|v| **v == Value::Reg(param.reg)) {
+                    *v = Value::Reg(fresh);
+                }
+            }
+        }
+    }
+    !plans.is_empty()
 }
 
 // An empty block that only branches on one of its parameters.
@@ -1953,25 +2043,68 @@ mod tests {
 
     // A testing block re-entering itself with 1 (an infinite loop) keeps
     // that edge, though its unconditional predecessor takes it over; one
-    // whose parameter is used past it keeps the constant it is passed.
+    // whose parameter is used in a join past it keeps the constant it is
+    // passed.
     #[test]
     fn testing_blocks_that_loop_or_escape_stay() {
         let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
-        let (spin, test, exit, other) = (f.block(), f.block(), f.block(), f.block());
+        let (spin, test, arm, join) = (f.block(), f.block(), f.block(), f.block());
         f.load(0, SlotId(0)).jump(spin, vec![r(0)]);
         f.at(spin).param(1, Type::I64).term(Terminator::CondBr {
             cond: r(1),
             then_bb: BlockCall { block: spin, args: vec![Value::Const(1)] },
             else_bb: BlockCall { block: test, args: vec![Value::Const(0)] },
         });
-        f.at(test).param(2, Type::I64).cond_br(r(2), exit, other);
-        f.at(exit).ret(Some(r(2)));
-        f.at(other).ret(Some(Value::Const(5)));
+        f.at(test).param(2, Type::I64).term(Terminator::CondBr {
+            cond: r(2),
+            then_bb: BlockCall::new(arm),
+            else_bb: BlockCall { block: join, args: vec![Value::Const(5)] },
+        });
+        f.at(arm)
+            .add(3, r(2), Value::Const(1))
+            .jump(join, vec![r(3)]);
+        f.at(join)
+            .param(4, Type::I64)
+            .add(5, r(4), r(2))
+            .ret(Some(r(5)));
         assert_eq!(
             passes_text(f.finish(), &[Pass::CfgSimplify]),
             "fn @f(i64) -> i64 {\n    $0: i64\nbb0:\n    %0 = load i64 $0\n    \
              condbr %0, bb1(1), bb2(0)\nbb1(%1: i64):\n    condbr %1, bb1(1), bb2(0)\n\
-             bb2(%2: i64):\n    condbr %2, bb3, bb4\nbb3:\n    ret %2\nbb4:\n    ret 5\n}\n"
+             bb2(%2: i64):\n    condbr %2, bb3, bb4(5)\nbb3:\n    %3 = add i64 %2, 1\n    \
+             br bb4(%3)\nbb4(%4: i64):\n    %5 = add i64 %4, %2\n    ret %5\n}\n"
+        );
+    }
+
+    // `p == q && p + 1 < 10` joining p (or p + 1) with the result, used on
+    // both sides of the test: each side, entered from the join alone,
+    // takes p as a parameter of its own, and the join is threaded away.
+    #[test]
+    fn testing_blocks_hand_their_parameters_to_single_entry_sides() {
+        let mut f = Builder::new(&[AbiParam::i64(), AbiParam::i64()], Some(AbiParam::i64()));
+        let (rhs, join, yes, no) = (f.block(), f.block(), f.block(), f.block());
+        f.load(0, SlotId(0)).load(1, SlotId(1));
+        f.inst(icmp(IPred::Eq, 2, r(0), r(1)));
+        f.term(Terminator::CondBr {
+            cond: r(2),
+            then_bb: BlockCall::new(rhs),
+            else_bb: BlockCall { block: join, args: vec![r(0), Value::Const(0)] },
+        });
+        f.at(rhs).add(3, r(0), Value::Const(1));
+        f.inst(icmp(IPred::SLt, 4, r(3), Value::Const(10)));
+        f.jump(join, vec![r(3), r(4)]);
+        f.at(join).param(5, Type::I64).param(6, Type::I32);
+        f.cond_br(r(6), yes, no);
+        f.at(yes).add(7, r(5), Value::Const(100)).ret(Some(r(7)));
+        f.at(no).ret(Some(r(5)));
+        assert_eq!(
+            passes_text(f.finish(), &[Pass::CfgSimplify]),
+            "fn @f(i64, i64) -> i64 {\n    $0: i64\n    $1: i64\nbb0:\n    \
+             %0 = load i64 $0\n    %1 = load i64 $1\n    %2 = icmp eq i64 %0, %1\n    \
+             condbr %2, bb1, bb3(%0)\nbb1:\n    %3 = add i64 %0, 1\n    \
+             %4 = icmp slt i64 %3, 10\n    condbr %4, bb2(%3), bb3(%3)\n\
+             bb2(%8: i64):\n    %7 = add i64 %8, 100\n    ret %7\nbb3(%9: i64):\n    \
+             ret %9\n}\n"
         );
     }
 
