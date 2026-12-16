@@ -5731,4 +5731,93 @@ mod tests {
             assert_eq!(*g, format!("{w:x}"), "{name} {}", calls[k]);
         }
     }
+
+    #[test]
+    fn small_block_copies_inline_and_preserve_neighbors() {
+        use crate::ir::analysis::build::{Builder, r};
+
+        const SIZES: &[usize] = &[
+            1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 63, 64, 65,
+        ];
+        let mut funcs = Vec::new();
+        for &size in SIZES {
+            let mut f = Builder::new(&[AbiParam::ptr(), AbiParam::ptr()], None);
+            f.load(0, SlotId(0))
+                .load(1, SlotId(1))
+                .inst(InstKind::Copy { dst: r(0), src: r(1), size })
+                .ret(None);
+            let prog = f.finish();
+            for mode in [
+                CodegenMode::VirtualCfg,
+                CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::default_pools()),
+            ] {
+                let machine = select_program_cfg(&prog, &SysV64, &mode).expect("selects");
+                let has_rep = machine.funcs[0]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i, MInst::RepMovsb));
+                assert_eq!(
+                    has_rep,
+                    size > SMALL_COPY_LIMIT,
+                    "size {size} under {mode:?}"
+                );
+            }
+            funcs.push((format!("copy_{size}"), prog));
+        }
+
+        let mut decls = String::from("#include <stdio.h>\n#include <stdlib.h>\n");
+        let mut calls = String::new();
+        for &size in SIZES {
+            decls.push_str(&format!(
+                "extern void copy_{size}(void *dst, const void *src);\n"
+            ));
+            calls.push_str(&format!("    check({size}, copy_{size});\n"));
+        }
+        let driver = format!(
+            "{decls}
+static void check(size_t n, void (*fn)(void *, const void *)) {{
+    unsigned char src[128], dst[128];
+    for (size_t off = 0; off < 4; off++) {{
+        size_t s0 = 16 + off;
+        size_t d0 = 16 + ((off * 3) & 3);
+        for (size_t i = 0; i < sizeof src; i++) {{
+            src[i] = (unsigned char)((i * 37 + n * 13 + off + 1) & 0xFF);
+            dst[i] = (unsigned char)((0xA0 ^ i ^ n) & 0xFF);
+        }}
+        fn(dst + d0, src + s0);
+        for (size_t i = 0; i < sizeof dst; i++) {{
+            unsigned char want = (i >= d0 && i < d0 + n)
+                ? src[s0 + (i - d0)]
+                : (unsigned char)((0xA0 ^ i ^ n) & 0xFF);
+            if (dst[i] != want) {{
+                fprintf(stderr, \"copy_%zu off=%zu mismatch at %zu: got %u want %u\\n\",
+                        n, off, i, dst[i], want);
+                exit(1);
+            }}
+        }}
+        /* exact self-overlap */
+        fn(dst + d0, dst + d0);
+        for (size_t i = 0; i < sizeof dst; i++) {{
+            unsigned char want = (i >= d0 && i < d0 + n)
+                ? src[s0 + (i - d0)]
+                : (unsigned char)((0xA0 ^ i ^ n) & 0xFF);
+            if (dst[i] != want) {{
+                fprintf(stderr, \"copy_%zu self-overlap mismatch at %zu\\n\", n, i);
+                exit(2);
+            }}
+        }}
+    }}
+}}
+int main(void) {{
+{calls}    puts(\"ok\");
+    return 0;
+}}
+"
+        );
+        let names: Vec<String> = funcs.iter().map(|(n, _)| n.clone()).collect();
+        let progs = funcs.into_iter().map(|(_, p)| p);
+        let prog = module(names.iter().map(String::as_str).zip(progs).collect());
+        assert_eq!(run_ir_cfg("copy-sizes-ra", &prog, &driver, false), "ok\n");
+        assert_eq!(run_ir_cfg("copy-sizes-vcfg", &prog, &driver, true), "ok\n");
+    }
 }
