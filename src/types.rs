@@ -4,8 +4,9 @@
 //! re-declares them; everything *stage-shaped* stays in its stage's module.
 //! The frontend stages also share the language mode, which stops at sema.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::hash::Hash;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::{Index, IndexMut};
 use std::str::FromStr;
@@ -1582,6 +1583,77 @@ impl FromStr for LangMode {
     }
 }
 
+/// Fast non-cryptographic hasher (FxHash) for internal compiler tables whose
+/// iteration order never reaches output.
+#[derive(Default)]
+pub struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_to_hash(&mut self, i: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while let Some((&chunk, rest)) = bytes.split_first_chunk::<8>() {
+            self.add_to_hash(u64::from_ne_bytes(chunk));
+            bytes = rest;
+        }
+        if let Some((&chunk, rest)) = bytes.split_first_chunk::<4>() {
+            self.add_to_hash(u64::from(u32::from_ne_bytes(chunk)));
+            bytes = rest;
+        }
+        if let Some((&chunk, rest)) = bytes.split_first_chunk::<2>() {
+            self.add_to_hash(u64::from(u16::from_ne_bytes(chunk)));
+            bytes = rest;
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_to_hash(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+pub type FxBuildHasher = BuildHasherDefault<FxHasher>;
+pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub type FxHashSet<K> = HashSet<K, FxBuildHasher>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1737,5 +1809,21 @@ mod tests {
             decl.to_string(),
             "decl @ext(signed i8, unsigned i16, ptr) -> unsigned i32"
         );
+    }
+
+    #[test]
+    fn fx_hash_map_and_set_basic_operations() {
+        let mut map: FxHashMap<String, u32> = FxHashMap::default();
+        for i in 0..32u32 {
+            assert_eq!(map.insert(format!("ident_{i}"), i), None);
+        }
+        for i in 0..32u32 {
+            assert_eq!(map.get(&format!("ident_{i}")), Some(&i));
+        }
+        let mut set: FxHashSet<u32> = FxHashSet::default();
+        assert!(set.insert(1));
+        assert!(!set.insert(1));
+        assert!(set.contains(&1));
+        assert!(!set.contains(&2));
     }
 }

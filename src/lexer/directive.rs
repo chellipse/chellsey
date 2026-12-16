@@ -1,10 +1,8 @@
-use std::collections::HashMap;
-
 use anyhow::Result;
 
 use super::{HideSet, PPKind, PPToken, Punct, VA_ARGS, VA_OPT, dfa};
 use crate::diagnostic::Span;
-use crate::types::{LangMode, Std};
+use crate::types::{FxHashMap, LangMode, Std};
 
 const DEFINED: &str = "defined";
 const MAX_MACRO_DEPTH: usize = 256;
@@ -28,7 +26,7 @@ pub fn is_defined(macros: &Macros, name: &str) -> bool {
 
 /// The macro table, keyed by macro name. Threaded through preprocessing so
 /// definitions from an included file apply to its includer.
-pub type Macros = HashMap<String, MacroDef>;
+pub type Macros = FxHashMap<String, MacroDef>;
 
 /// Presumed line and file provider for `__LINE__` and `__FILE__` expansion
 /// (N3220 6.10.10.2).

@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use anyhow::anyhow;
@@ -7,6 +6,7 @@ use anyhow::anyhow;
 use super::types::*;
 use crate::diagnostic::{Error, Span};
 use crate::lexer::{CharEnc, FloatSuf, Kw, Punct, StrEnc, Token, TokenKind, TokenStream};
+use crate::types::FxHashMap;
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -28,7 +28,7 @@ pub struct Parser {
     // (`false`). The innermost binding wins, so an ordinary `T` shadows a
     // typedef `T` and vice versa; `false` is recorded explicitly because an
     // absent name and a shadowed name must both read as "not a type".
-    scopes: Vec<HashMap<String, bool>>,
+    scopes: Vec<FxHashMap<String, bool>>,
     // the next `RecordSpec::id`
     next_record: u32,
     // the next `EnumSpec::id`
@@ -49,7 +49,7 @@ impl Parser {
             cursor: 0,
             depth: 0,
             // the predeclared `__builtin_va_list` typedef (see sema)
-            scopes: vec![HashMap::from([
+            scopes: vec![FxHashMap::from_iter([
                 (VA_LIST.to_owned(), true),
                 (NULLPTR_T.to_owned(), true),
             ])],
@@ -120,7 +120,7 @@ impl Parser {
     }
 
     fn push_scope(&mut self) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(FxHashMap::default());
     }
 
     fn pop_scope(&mut self) {

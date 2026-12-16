@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use anyhow::anyhow;
@@ -20,9 +20,9 @@ use crate::checked::{
 };
 use crate::diagnostic::{Error, Span};
 use crate::types::{
-    BitField, DataReloc, DeclId, F80, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred,
-    Id, IdTable, LabelId, LangMode, Linkage, LoopId, ObjId, RelocTarget, Std, StrEnc, SwitchId,
-    Type,
+    BitField, DataReloc, DeclId, F80, FBinOp, FPred, FuncId, FxHashMap, FxHashSet, GlobalId,
+    GlobalInit, IBinOp, IPred, Id, IdTable, LabelId, LangMode, Linkage, LoopId, ObjId, RelocTarget,
+    Std, StrEnc, SwitchId, Type,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -184,14 +184,14 @@ impl QFuncTy {
 // scope 0 is file scope and persists across the translation unit; prototype,
 // function-body, block, and `for`-clause scopes nest above it (6.2.1).
 struct OrdinaryScopes {
-    scopes: Vec<HashMap<String, ScopeEntry>>,
+    scopes: Vec<FxHashMap<String, ScopeEntry>>,
 }
 
 impl Default for OrdinaryScopes {
     fn default() -> Self {
         // gcc's predeclared `__builtin_va_list`: SysV's `__va_list_tag[1]`
         let va_list = CType::Array(Box::new(CType::VaListTag), Some(1));
-        let builtins = HashMap::from([
+        let builtins = FxHashMap::from_iter([
             (VA_LIST.to_owned(), ScopeEntry::Typedef(va_list)),
             (NULLPTR_T.to_owned(), ScopeEntry::Typedef(CType::Nullptr)),
         ]);
@@ -201,7 +201,7 @@ impl Default for OrdinaryScopes {
 
 impl OrdinaryScopes {
     fn push(&mut self) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(FxHashMap::default());
     }
 
     fn pop(&mut self) {
@@ -269,12 +269,12 @@ struct EvalEnum {
 // Lexical scopes of the tag name space, pushed and popped with the
 // ordinary scopes (6.2.1p4): scope 0 is file scope.
 struct TagScopes {
-    scopes: Vec<HashMap<String, TagEntry>>,
+    scopes: Vec<FxHashMap<String, TagEntry>>,
 }
 
 impl Default for TagScopes {
     fn default() -> Self {
-        Self { scopes: vec![HashMap::new()] }
+        Self { scopes: vec![FxHashMap::default()] }
     }
 }
 
@@ -885,7 +885,7 @@ pub struct Sema {
     // External-linkage function entities across the translation unit
     // (N3220 6.2.2p5, 6.2.7p2): every declaration of a name denotes one
     // `FuncId`, even across disjoint block scopes.
-    extern_funcs: HashMap<String, FuncId>,
+    extern_funcs: FxHashMap<String, FuncId>,
     // Enclosing loops and switches for the statement being checked, innermost
     // last; resolves `break`, `continue`, `case`, and `default`.
     cf: Vec<CfEntry>,
@@ -893,44 +893,44 @@ pub struct Sema {
     next_switch: usize,
     // Label name space for the current function (6.2.1p3, 6.2.3), gathered
     // before the body walk so forward `goto`s resolve.
-    labels: HashMap<String, LabelId>,
+    labels: FxHashMap<String, LabelId>,
     // Statement-expression nesting paths for labels and gotos in the current
     // function, used to reject jumping INTO a GNU statement expression.
-    label_se_paths: HashMap<String, Vec<u32>>,
+    label_se_paths: FxHashMap<String, Vec<u32>>,
     pending_gotos: Vec<(String, Vec<u32>, Span)>,
     se_stack: Vec<u32>,
     next_se: u32,
     current_func: Option<(FuncId, Option<CType>)>,
     // Qualified object and prototype-parameter types (6.7.4), kept beside
     // the erased types in `info` so the checked program never carries them.
-    qual_objs: HashMap<ObjId, CType>,
-    qual_decls: HashMap<DeclId, CType>,
+    qual_objs: FxHashMap<ObjId, CType>,
+    qual_decls: FxHashMap<DeclId, CType>,
     // The qualified composite type of each known function entity (6.2.7p4).
-    qual_funcs: HashMap<FuncId, QFuncTy>,
+    qual_funcs: FxHashMap<FuncId, QFuncTy>,
     // Objects and prototype parameters declared `register` (6.7.2): the
     // fact is per declaration, so a definition's own `register` parameters
     // are recorded here when promoted to objects (6.9.2p6).
-    register_objs: HashSet<ObjId>,
-    register_decls: HashSet<DeclId>,
+    register_objs: FxHashSet<ObjId>,
+    register_decls: FxHashSet<DeclId>,
     tags: TagScopes,
     // each struct/union specifier's type, by `RecordSpec::id`: the
     // declarators of one declaration share (and define) it once
-    record_specs: HashMap<u32, RecordRef>,
+    record_specs: FxHashMap<u32, RecordRef>,
     // records whose definitions are being checked, innermost last
     defining: Vec<RecordRef>,
     // each enumeration specifier's type, by `EnumSpec::id`
-    enum_specs: HashMap<u32, EnumRef>,
+    enum_specs: FxHashMap<u32, EnumRef>,
     // enumerations whose definitions are being checked, innermost last
     defining_enums: Vec<EnumRef>,
     // Object entities with linkage (N3220 6.2.2), internal or external, by
     // name: as for `extern_funcs`, every declaration of the name with
     // linkage denotes the one `GlobalId`, even from disjoint block scopes.
-    linked_objs: HashMap<String, GlobalId>,
+    linked_objs: FxHashMap<String, GlobalId>,
     // The qualified composite type of each linked object entity (6.2.7p2).
-    qual_statics: HashMap<GlobalId, CType>,
+    qual_statics: FxHashMap<GlobalId, CType>,
     // The largest `_Alignas` alignment requested for a static-storage
     // object across its declarations, applied to its layout (6.7.5)
-    static_aligns: HashMap<GlobalId, u64>,
+    static_aligns: FxHashMap<GlobalId, u64>,
     // Entities with a tentative definition (6.9.2p2) and, so far, no
     // definition: each becomes a zero-initialized definition at the end of
     // the translation unit.
@@ -938,10 +938,10 @@ pub struct Sema {
     // Identical string literals in one translation unit denote one
     // object (6.4.5p7 leaves sharing unspecified; gcc merges them, and
     // the static-initializer folder's pointer differences rely on it).
-    string_literals: HashMap<(StrEnc, Vec<u8>), GlobalId>,
+    string_literals: FxHashMap<(StrEnc, Vec<u8>), GlobalId>,
     // `__func__` and friends (6.4.2.2): one read-only object per
     // (function, spelling), created only on an evaluated use
-    func_name_strs: HashMap<(FuncId, &'static str), GlobalId>,
+    func_name_strs: FxHashMap<(FuncId, &'static str), GlobalId>,
     // Statics whose symbol chellsey invents (block-scope statics without an
     // asm label, and string literals): (entity, name stem). Their final
     // symbols are chosen at the end of the translation unit, skipping
@@ -951,7 +951,7 @@ pub struct Sema {
     // Symbols claimed by block-scope statics through an asm label, mapped
     // to the declared name. Those entities are in neither `linked_objs`
     // nor `extern_funcs`, so later declarations check here for a conflict.
-    block_asm_symbols: HashMap<String, String>,
+    block_asm_symbols: FxHashMap<String, String>,
     // the body being checked belongs to a variadic function (`va_start`)
     variadic_body: bool,
     // checking a static-storage initializer's stores: a compound literal
@@ -1134,8 +1134,9 @@ impl Sema {
     // the interleaved declaration checks could not all see in time — is a
     // clean error here rather than an invalid-HIR internal error later.
     fn assign_deferred_symbols(&mut self) -> Result<()> {
-        let deferred: HashSet<GlobalId> = self.deferred_symbols.iter().map(|(id, _)| *id).collect();
-        let mut taken: HashSet<String> = HashSet::new();
+        let deferred: FxHashSet<GlobalId> =
+            self.deferred_symbols.iter().map(|(id, _)| *id).collect();
+        let mut taken: FxHashSet<String> = FxHashSet::default();
         for func in self.info.funcs().values() {
             taken.insert(func.name().to_owned());
         }
@@ -1155,7 +1156,7 @@ impl Sema {
                 n += 1;
             }
         }
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
         for func in self.info.funcs().values() {
             if !seen.insert(func.name()) {
                 return Err(func.span().clone().into_error(anyhow!(
@@ -1177,7 +1178,7 @@ impl Sema {
 
     fn in_scope<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.scopes.push();
-        self.tags.scopes.push(HashMap::new());
+        self.tags.scopes.push(FxHashMap::default());
         let res = f(self);
         self.tags.scopes.pop();
         self.scopes.pop();
@@ -2048,7 +2049,7 @@ impl Sema {
         bind: bool,
     ) -> Result<Vec<EvalEnum>> {
         let mut evaluated = Vec::with_capacity(list.len());
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: FxHashSet<String> = FxHashSet::default();
         let mut prev: Option<i128> = None;
         for en in list {
             let Enumerator { name, value, attrs, span } = en;
@@ -2141,7 +2142,7 @@ impl Sema {
         let mut flexible: Option<Span> = None;
         // resolved `alignas` values by specifier-run group, so the run
         // shared by one declaration's declarators resolves only once
-        let mut align_cache: HashMap<u32, Option<(u64, Span)>> = HashMap::new();
+        let mut align_cache: FxHashMap<u32, Option<(u64, Span)>> = FxHashMap::default();
         for decl in decls {
             let (ty, name, bits, attrs, aligns, align_group, span) = match decl {
                 MemberDecl::StaticAssert { expr, message, span } => {
