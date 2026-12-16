@@ -8,6 +8,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -714,6 +715,9 @@ pub struct Preprocessor<'a> {
     // (`None` records that the macro was undefined when pushed).
     macro_stacks: HashMap<String, Vec<Option<directive::MacroDef>>>,
     loaded: HashMap<PathBuf, SourceId>,
+    // Phase-3 tokenization cache keyed by SourceId: headers included multiple
+    // times are tokenized once and shared via `Rc` without cloning tokens.
+    tokenized: HashMap<SourceId, Rc<TokenizedSource>>,
     // Canonical paths of files that contained `#pragma once` (gcc
     // extension): later inclusions of the same file are skipped.
     once_files: HashSet<PathBuf>,
@@ -812,6 +816,7 @@ impl<'a> Preprocessor<'a> {
             macros,
             macro_stacks: HashMap::new(),
             loaded: HashMap::new(),
+            tokenized: HashMap::new(),
             once_files: HashSet::new(),
             events: None,
             // The standard directories for `<...>` names: the built-in
@@ -988,13 +993,23 @@ impl<'a> Preprocessor<'a> {
         Ok(id)
     }
 
+    fn tokenize_source(&mut self, src: SourceId) -> Result<Rc<TokenizedSource>> {
+        if let Some(cached) = self.tokenized.get(&src) {
+            return Ok(Rc::clone(cached));
+        }
+        let tokenized = Rc::new(
+            LogicalSource::from_physical(src, self.sm.chars(src), self.mode.trigraphs())
+                .tokenize(self.mode)?,
+        );
+        self.tokenized.insert(src, Rc::clone(&tokenized));
+        Ok(tokenized)
+    }
+
     /// Translation phase 4: walk a file's logical lines, executing directives
     /// under per-file conditional state and expanding live text lines into
     /// `out`.
     fn run_file(&mut self, src: SourceId, depth: usize, out: &mut Vec<PPToken>) -> Result<()> {
-        let tokenized =
-            LogicalSource::from_physical(src, self.sm.chars(src), self.mode.trigraphs())
-                .tokenize(self.mode)?;
+        let tokenized = self.tokenize_source(src)?;
         let mut presumed = PresumedLocation::for_source(self.sm, src, self.mode);
         let mut conds = CondStack::new();
         let mut lines = LineCursor::new(&tokenized);
