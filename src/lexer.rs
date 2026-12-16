@@ -239,7 +239,7 @@ fn lex_pp_token_with(
     mut skip: Option<&mut LiteralSkip>,
 ) -> Option<(usize, PPKind)> {
     let mut best: Option<(usize, PPKind)> = None;
-    let mut consider = |res: std::result::Result<usize, String>, kind: PPKind| {
+    let mut consider = |res: std::result::Result<usize, dfa::DfaError>, kind: PPKind| {
         if let Ok(len) = res
             && best.is_none_or(|(best_len, _)| len > best_len)
         {

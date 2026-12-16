@@ -1,11 +1,31 @@
 use std::borrow::Borrow;
 
-use anyhow::Result;
+use strum_macros::IntoStaticStr;
 
 use super::*;
 
-pub fn dfa_header_name<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
-    #[derive(Debug)]
+// Why a scanner matched nothing. The lexer tries every scanner at every
+// token and expects most to fail, so this is a plain value: nothing is
+// formatted or allocated unless the error is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DfaError {
+    Stuck { state: &'static str, last: Option<usize> },
+    Rejected(&'static str),
+}
+
+impl std::fmt::Display for DfaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stuck { state, last } => write!(f, "{state}:{last:?}"),
+            Self::Rejected(why) => f.write_str(why),
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, DfaError>;
+
+pub fn dfa_header_name<T: Borrow<char>>(s: &[T]) -> Result<usize> {
+    #[derive(Debug, IntoStaticStr)]
     enum St {
         Ent,
         HCont,
@@ -38,11 +58,12 @@ pub fn dfa_header_name<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
         last = Some(i);
     }
 
-    result.map(|x| x + 1).ok_or(format!("{st:?}:{last:?}"))
+    let state = (&st).into();
+    result.map(|x| x + 1).ok_or(DfaError::Stuck { state, last })
 }
 
-pub fn dfa_pp_number<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
-    #[derive(Debug)]
+pub fn dfa_pp_number<T: Borrow<char>>(s: &[T]) -> Result<usize> {
+    #[derive(Debug, IntoStaticStr)]
     enum St {
         Ent,
         Period,
@@ -93,7 +114,8 @@ pub fn dfa_pp_number<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
         i += step;
     }
 
-    result.map(|x| x + 1).ok_or(format!("{st:?}:{last:?}"))
+    let state = (&st).into();
+    result.map(|x| x + 1).ok_or(DfaError::Stuck { state, last })
 }
 
 pub(crate) enum LitScan {
@@ -190,15 +212,17 @@ pub(crate) fn scan_character_constant<T: Borrow<char>>(s: &[T]) -> LitScan {
 }
 
 #[cfg(test)]
-pub fn dfa_character_constant<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
+pub fn dfa_character_constant<T: Borrow<char>>(s: &[T]) -> Result<usize> {
     match scan_character_constant(s) {
         LitScan::Matched(len) => Ok(len),
-        LitScan::Unterminated(_) | LitScan::Invalid => Err("invalid character constant".into()),
+        LitScan::Unterminated(_) | LitScan::Invalid => {
+            Err(DfaError::Rejected("invalid character constant"))
+        }
     }
 }
 
-pub fn dfa_ucn<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
-    #[derive(Debug)]
+pub fn dfa_ucn<T: Borrow<char>>(s: &[T]) -> Result<usize> {
+    #[derive(Debug, IntoStaticStr)]
     enum St {
         Ent,
         Esc,
@@ -247,15 +271,16 @@ pub fn dfa_ucn<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
         last = Some(i);
     }
 
-    result.map(|x| x + 1).ok_or(format!("{st:?}:{last:?}"))
+    let state = (&st).into();
+    result.map(|x| x + 1).ok_or(DfaError::Stuck { state, last })
 }
 
-pub fn dfa_other<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
+pub fn dfa_other<T: Borrow<char>>(s: &[T]) -> Result<usize> {
     match s.get(0).map(|x| x.borrow()) {
         // vertical-tab and form-feed
-        Some(' ' | '\t' | '\n' | '\x0B' | '\x0C') => Err("Invalid".to_string()),
+        Some(' ' | '\t' | '\n' | '\x0B' | '\x0C') => Err(DfaError::Rejected("Invalid")),
         Some(_) => Ok(1),
-        None => Err("EOF".to_string()),
+        None => Err(DfaError::Rejected("EOF")),
     }
 }
 
@@ -367,7 +392,7 @@ pub(crate) fn normalize_ident(slice: &[char]) -> String {
     out
 }
 
-pub fn dfa_identifier<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
+pub fn dfa_identifier<T: Borrow<char>>(s: &[T]) -> Result<usize> {
     let mut i = 0;
     while i < s.len() {
         let (ch, step, from_ucn) = if let Some((ch, len)) = decode_ucn(&s[i..]) {
@@ -392,7 +417,7 @@ pub fn dfa_identifier<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
     if i > 0 {
         Ok(i)
     } else {
-        Err("not an identifier".to_string())
+        Err(DfaError::Rejected("not an identifier"))
     }
 }
 
@@ -481,15 +506,17 @@ pub(crate) fn scan_string_literal<T: Borrow<char>>(s: &[T]) -> LitScan {
 }
 
 #[cfg(test)]
-pub fn dfa_string_literal<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
+pub fn dfa_string_literal<T: Borrow<char>>(s: &[T]) -> Result<usize> {
     match scan_string_literal(s) {
         LitScan::Matched(len) => Ok(len),
-        LitScan::Unterminated(_) | LitScan::Invalid => Err("invalid string literal".into()),
+        LitScan::Unterminated(_) | LitScan::Invalid => {
+            Err(DfaError::Rejected("invalid string literal"))
+        }
     }
 }
 
-pub fn dfa_punctuator<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
-    #[derive(Debug)]
+pub fn dfa_punctuator<T: Borrow<char>>(s: &[T]) -> Result<usize> {
+    #[derive(Debug, IntoStaticStr)]
     enum St {
         Ent,
         Plus,
@@ -569,11 +596,12 @@ pub fn dfa_punctuator<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
         last = Some(i)
     }
 
-    result.map(|x| x + 1).ok_or(format!("{st:?}:{last:?}"))
+    let state = (&st).into();
+    result.map(|x| x + 1).ok_or(DfaError::Stuck { state, last })
 }
 
-pub fn dfa_comment<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
-    #[derive(Debug)]
+pub fn dfa_comment<T: Borrow<char>>(s: &[T]) -> Result<usize> {
+    #[derive(Debug, IntoStaticStr)]
     enum St {
         Ent,
         Slash,
@@ -608,16 +636,15 @@ pub fn dfa_comment<T: Borrow<char>>(s: &[T]) -> Result<usize, String> {
         last = Some(i);
     }
 
-    result.map(|x| x + 1).ok_or(format!("{st:?}:{last:?}"))
+    let state = (&st).into();
+    result.map(|x| x + 1).ok_or(DfaError::Stuck { state, last })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn assert_eq_wrapper<T: Fn(&[char]) -> Result<usize, String>>(
-        func: T,
-    ) -> impl Fn(&str, Option<&str>) {
+    fn assert_eq_wrapper<T: Fn(&[char]) -> Result<usize>>(func: T) -> impl Fn(&str, Option<&str>) {
         move |input: &str, expected: Option<&str>| {
             let input_chars = input.chars().collect::<Vec<_>>();
 
