@@ -600,16 +600,28 @@ pub enum MInst {
     LoadGotTls { dst: Reg, sym: String },
     LeaRsp { dst: Reg, offset: OutgoingOffset },
     Alu { op: AluOp, dst: Reg, src: Reg },
+    Alu32 { op: AluOp, dst: Reg, src: Reg },
     AluImm { op: AluOp, dst: Reg, imm: i32 },
+    AluImm32 { op: AluOp, dst: Reg, imm: i32 },
     IMul { dst: Reg, src: Reg },
+    IMul32 { dst: Reg, src: Reg },
     // `imul dst, src, imm`: three-operand multiply by a sign-extended imm32
     IMulImm { dst: Reg, src: Reg, imm: i32 },
+    IMulImm32 { dst: Reg, src: Reg, imm: i32 },
+    Neg { dst: Reg },
+    Neg32 { dst: Reg },
     Cqo,
+    Cdq,
     Idiv { src: Reg },
+    Idiv32 { src: Reg },
     Div { src: Reg },
+    Div32 { src: Reg },
     Shift { op: ShiftOp, dst: Reg },
+    Shift32 { op: ShiftOp, dst: Reg },
     // `OP r64, imm8`: a constant count, 0..=63
     ShiftImm { op: ShiftOp, dst: Reg, amount: u8 },
+    // `OP r32, imm8`: a constant count, 0..=31
+    ShiftImm32 { op: ShiftOp, dst: Reg, amount: u8 },
     SetCc { cc: Cc, dst: Reg },
     Extend { dst: Reg, src: Reg, width: NarrowWidth, ext: Extend },
     Label(LabelId),
@@ -641,6 +653,8 @@ pub enum MInst {
     Ud2,
     // `lea dst, addr` for any memory operand
     Lea { dst: Reg, addr: Mem },
+    // 32-bit `lea dst32, addr`, zero-extending into the upper 32 bits
+    Lea32 { dst: Reg, addr: Mem },
     // `call target`: through a function pointer held in a register
     CallIndirect { target: Reg },
     // x87 (`long double`): push a memory operand / store it and pop
@@ -1041,6 +1055,11 @@ impl InstSink for Encoder {
                 self.b(0x8D);
                 self.mem(dst.code(), addr);
             }
+            MInst::Lea32 { dst, addr } => {
+                self.rex_mem(false, dst.code(), addr, false);
+                self.b(0x8D);
+                self.mem(dst.code(), addr);
+            }
             MInst::LoadGot { dst, ref sym } => {
                 // ModRM mod=00 rm=101 is `[rip + disp32]`
                 self.rex_w(dst.code(), 0);
@@ -1118,9 +1137,31 @@ impl InstSink for Encoder {
                 self.b(op.encoding().0);
                 self.modrm(0b11, src.code(), dst.code());
             }
+            MInst::Alu32 { op, dst, src } => {
+                self.rex(false, src.code(), dst.code(), false);
+                self.b(op.encoding().0);
+                self.modrm(0b11, src.code(), dst.code());
+            }
             MInst::AluImm { op, dst, imm } => {
                 let ext = op.imm_extension();
                 self.rex_w(0, dst.code());
+                if let Ok(short) = i8::try_from(imm) {
+                    self.b(0x83);
+                    self.modrm(3, ext, dst.code());
+                    self.b(short as u8);
+                } else {
+                    if dst == Reg::Rax {
+                        self.b(0x05 + 8 * ext);
+                    } else {
+                        self.b(0x81);
+                        self.modrm(3, ext, dst.code());
+                    }
+                    self.le32(imm);
+                }
+            }
+            MInst::AluImm32 { op, dst, imm } => {
+                let ext = op.imm_extension();
+                self.rex(false, 0, dst.code(), false);
                 if let Ok(short) = i8::try_from(imm) {
                     self.b(0x83);
                     self.modrm(3, ext, dst.code());
@@ -1141,6 +1182,12 @@ impl InstSink for Encoder {
                 self.b(0xAF);
                 self.modrm(0b11, dst.code(), src.code());
             }
+            MInst::IMul32 { dst, src } => {
+                self.rex(false, dst.code(), src.code(), false);
+                self.b(0x0F);
+                self.b(0xAF);
+                self.modrm(0b11, dst.code(), src.code());
+            }
             MInst::IMulImm { dst, src, imm } => {
                 self.rex_w(dst.code(), src.code());
                 if let Ok(short) = i8::try_from(imm) {
@@ -1153,12 +1200,42 @@ impl InstSink for Encoder {
                     self.le32(imm);
                 }
             }
+            MInst::IMulImm32 { dst, src, imm } => {
+                self.rex(false, dst.code(), src.code(), false);
+                if let Ok(short) = i8::try_from(imm) {
+                    self.b(0x6B);
+                    self.modrm(0b11, dst.code(), src.code());
+                    self.b(short as u8);
+                } else {
+                    self.b(0x69);
+                    self.modrm(0b11, dst.code(), src.code());
+                    self.le32(imm);
+                }
+            }
+            MInst::Neg { dst } => {
+                self.rex_w(0, dst.code());
+                self.b(0xF7);
+                self.modrm(0b11, 3, dst.code());
+            }
+            MInst::Neg32 { dst } => {
+                self.rex(false, 0, dst.code(), false);
+                self.b(0xF7);
+                self.modrm(0b11, 3, dst.code());
+            }
             MInst::Cqo => {
                 self.b(0x48);
                 self.b(0x99);
             }
+            MInst::Cdq => {
+                self.b(0x99);
+            }
             MInst::Idiv { src } => {
                 self.rex_w(0, src.code());
+                self.b(0xF7);
+                self.modrm(0b11, 7, src.code());
+            }
+            MInst::Idiv32 { src } => {
+                self.rex(false, 0, src.code(), false);
                 self.b(0xF7);
                 self.modrm(0b11, 7, src.code());
             }
@@ -1167,14 +1244,33 @@ impl InstSink for Encoder {
                 self.b(0xF7);
                 self.modrm(0b11, 6, src.code());
             }
+            MInst::Div32 { src } => {
+                self.rex(false, 0, src.code(), false);
+                self.b(0xF7);
+                self.modrm(0b11, 6, src.code());
+            }
             MInst::Shift { op, dst } => {
                 self.rex_w(0, dst.code());
+                self.b(0xD3);
+                self.modrm(0b11, op.encoding().0, dst.code());
+            }
+            MInst::Shift32 { op, dst } => {
+                self.rex(false, 0, dst.code(), false);
                 self.b(0xD3);
                 self.modrm(0b11, op.encoding().0, dst.code());
             }
             MInst::ShiftImm { op, dst, amount } => {
                 debug_assert!(amount < 64, "shift count {amount} out of range");
                 self.rex_w(0, dst.code());
+                self.b(if amount == 1 { 0xD1 } else { 0xC1 });
+                self.modrm(0b11, op.encoding().0, dst.code());
+                if amount != 1 {
+                    self.b(amount);
+                }
+            }
+            MInst::ShiftImm32 { op, dst, amount } => {
+                debug_assert!(amount < 32, "shift count {amount} out of range");
+                self.rex(false, 0, dst.code(), false);
                 self.b(if amount == 1 { 0xD1 } else { 0xC1 });
                 self.modrm(0b11, op.encoding().0, dst.code());
                 if amount != 1 {
@@ -1497,6 +1593,9 @@ impl InstSink for AsmRenderer {
             MInst::Lea { dst, addr } => {
                 let _ = write!(self.out, "lea {}, {addr}", dst.name64());
             }
+            MInst::Lea32 { dst, addr } => {
+                let _ = write!(self.out, "lea {}, {addr}", dst.name32());
+            }
             MInst::LoadGot { dst, sym } => {
                 let _ = write!(
                     self.out,
@@ -1541,27 +1640,64 @@ impl InstSink for AsmRenderer {
                     src.name64()
                 );
             }
+            MInst::Alu32 { op, dst, src } => {
+                let _ = write!(
+                    self.out,
+                    "{} {}, {}",
+                    op.encoding().1,
+                    dst.name32(),
+                    src.name32()
+                );
+            }
             MInst::AluImm { op, dst, imm } => {
                 let _ = write!(self.out, "{} {}, {imm}", op.encoding().1, dst.name64());
+            }
+            MInst::AluImm32 { op, dst, imm } => {
+                let _ = write!(self.out, "{} {}, {imm}", op.encoding().1, dst.name32());
             }
             MInst::IMul { dst, src } => {
                 let _ = write!(self.out, "imul {}, {}", dst.name64(), src.name64());
             }
+            MInst::IMul32 { dst, src } => {
+                let _ = write!(self.out, "imul {}, {}", dst.name32(), src.name32());
+            }
             MInst::IMulImm { dst, src, imm } => {
                 let _ = write!(self.out, "imul {}, {}, {imm}", dst.name64(), src.name64());
             }
+            MInst::IMulImm32 { dst, src, imm } => {
+                let _ = write!(self.out, "imul {}, {}, {imm}", dst.name32(), src.name32());
+            }
+            MInst::Neg { dst } => {
+                let _ = write!(self.out, "neg {}", dst.name64());
+            }
+            MInst::Neg32 { dst } => {
+                let _ = write!(self.out, "neg {}", dst.name32());
+            }
             MInst::Cqo => self.out.push_str("cqo"),
+            MInst::Cdq => self.out.push_str("cdq"),
             MInst::Idiv { src } => {
                 let _ = write!(self.out, "idiv {}", src.name64());
+            }
+            MInst::Idiv32 { src } => {
+                let _ = write!(self.out, "idiv {}", src.name32());
             }
             MInst::Div { src } => {
                 let _ = write!(self.out, "div {}", src.name64());
             }
+            MInst::Div32 { src } => {
+                let _ = write!(self.out, "div {}", src.name32());
+            }
             MInst::Shift { op, dst } => {
                 let _ = write!(self.out, "{} {}, cl", op.encoding().1, dst.name64());
             }
+            MInst::Shift32 { op, dst } => {
+                let _ = write!(self.out, "{} {}, cl", op.encoding().1, dst.name32());
+            }
             MInst::ShiftImm { op, dst, amount } => {
                 let _ = write!(self.out, "{} {}, {amount}", op.encoding().1, dst.name64());
+            }
+            MInst::ShiftImm32 { op, dst, amount } => {
+                let _ = write!(self.out, "{} {}, {amount}", op.encoding().1, dst.name32());
             }
             MInst::SetCc { cc, dst } => {
                 let _ = write!(self.out, "set{} {}", cc.encoding().1, dst.name8());
@@ -2398,11 +2534,24 @@ mod tests {
             }
             insts.push(MInst::LeaSymbol { dst: r, sym: "local_sym".into() });
             insts.push(MInst::Idiv { src: r });
+            insts.push(MInst::Idiv32 { src: r });
             insts.push(MInst::Div { src: r });
+            insts.push(MInst::Div32 { src: r });
+            insts.push(MInst::Neg { dst: r });
+            insts.push(MInst::Neg32 { dst: r });
             for &op in &all_shifts {
                 insts.push(MInst::Shift { op, dst: r });
+                insts.push(MInst::Shift32 { op, dst: r });
                 for amount in [0, 1, 2, 31, 63] {
                     insts.push(MInst::ShiftImm { op, dst: r, amount });
+                }
+                for amount in [0, 1, 2, 31] {
+                    insts.push(MInst::ShiftImm32 { op, dst: r, amount });
+                }
+            }
+            for &op in &all_alu {
+                for imm in [-128, 127, 128, -16777216, i32::MIN] {
+                    insts.push(MInst::AluImm32 { op, dst: r, imm });
                 }
             }
             for &cc in &all_ccs {
@@ -2454,10 +2603,13 @@ mod tests {
             for &src in &all_regs {
                 for &op in &all_alu {
                     insts.push(MInst::Alu { op, dst, src });
+                    insts.push(MInst::Alu32 { op, dst, src });
                 }
                 insts.push(MInst::IMul { dst, src });
+                insts.push(MInst::IMul32 { dst, src });
                 for imm in [-128, 127, 128, i32::MIN] {
                     insts.push(MInst::IMulImm { dst, src, imm });
+                    insts.push(MInst::IMulImm32 { dst, src, imm });
                 }
                 insts.push(MInst::Test { a: dst, b: src });
                 for &(width, ext) in &all_extends {
@@ -2466,6 +2618,7 @@ mod tests {
             }
         }
         insts.push(MInst::Cqo);
+        insts.push(MInst::Cdq);
         for &width in &[FloatWidth::F32, FloatWidth::F64] {
             for &x in &Xmm::ALL {
                 for &addr in &sample_mems {
@@ -2514,6 +2667,10 @@ mod tests {
         insts.push(MInst::RepMovsb);
         insts.push(MInst::Lea { dst: Reg::Rsi, addr: Mem::Incoming(IncomingOffset::new(24)) });
         insts.push(MInst::Lea { dst: Reg::Rdi, addr: Mem::Outgoing(OutgoingOffset::new(8)) });
+        for &addr in &sample_mems {
+            insts.push(MInst::Lea32 { dst: Reg::Rax, addr });
+            insts.push(MInst::Lea32 { dst: Reg::R12, addr });
+        }
         for &dst in &all_regs {
             insts.push(MInst::LoadGot { dst, sym: "ext_fn".into() });
             insts.push(MInst::CallIndirect { target: dst });

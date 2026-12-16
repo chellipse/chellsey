@@ -1387,6 +1387,11 @@ struct VFuncSel<'a> {
     folded_loads: HashMap<(usize, usize), FoldedAddr>,
     lea_folds: HashMap<(usize, usize), FoldedAddr>,
     skip_insts: std::collections::HashSet<(usize, usize)>,
+    // A5: VRegs guaranteed 32-bit sign-/zero-extended after selection, and
+    // i32 IBin sites that stay 64-bit to preserve a known-sext32 result.
+    known_sext32: std::collections::HashSet<VReg>,
+    known_zext32: std::collections::HashSet<VReg>,
+    keep64_sext_ibin: std::collections::HashSet<(usize, usize)>,
 }
 
 // Register-passed parameter slots that are never stored to or have their
@@ -1561,6 +1566,7 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
     } else {
         HashMap::new()
     };
+    let (known_sext32, known_zext32, keep64_sext_ibin) = i32_ext_facts(vfunc, &lea_folds);
     let sel = VFuncSel {
         func,
         vfunc,
@@ -1578,6 +1584,9 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         folded_loads,
         lea_folds,
         skip_insts,
+        known_sext32,
+        known_zext32,
+        keep64_sext_ibin,
     };
     Ok(MFunc {
         name: decl.name.clone(),
@@ -1711,6 +1720,22 @@ impl VFuncSel<'_> {
             self.term(&block.term, next, fused_here, &mut code)?;
         }
         Ok(code)
+    }
+
+    fn is_zext32(&self, op: &VOperand) -> bool {
+        match op {
+            VOperand::Const(c) => u32::try_from(*c).is_ok(),
+            VOperand::Reg(r) => self.known_zext32.contains(r),
+            _ => false,
+        }
+    }
+
+    fn is_sext32(&self, op: &VOperand) -> bool {
+        match op {
+            VOperand::Const(c) => i32::try_from(*c).is_ok(),
+            VOperand::Reg(r) => self.known_sext32.contains(r),
+            _ => false,
+        }
     }
 
     fn new_label(&self) -> LabelId {
@@ -2498,39 +2523,72 @@ impl VFuncSel<'_> {
     fn inst(&self, inst: &VInst, bi: usize, ii: usize, code: &mut Vec<MInst>) -> Result<()> {
         let span = &inst.span;
         match &inst.kind {
-            VInstKind::IBin { dst, op, lhs, rhs, .. } if self.lea_folds.contains_key(&(bi, ii)) => {
+            VInstKind::IBin { dst, ty, .. } if self.lea_folds.contains_key(&(bi, ii)) => {
                 use super::regalloc::AllocLoc;
                 let rt = match self.loc_of(*dst) {
                     AllocLoc::Gpr(r) => r,
                     _ => Reg::Rax,
                 };
                 let mem = self.resolve_folded(&self.lea_folds[&(bi, ii)], code)?;
-                code.push(MInst::Lea { dst: rt, addr: mem });
+                if *ty == Type::I32 {
+                    code.push(MInst::Lea32 { dst: rt, addr: mem });
+                } else {
+                    code.push(MInst::Lea { dst: rt, addr: mem });
+                }
                 self.store_result(*dst, rt, code)
             }
-            VInstKind::IBin { dst, op, lhs, rhs, .. } => {
+            VInstKind::IBin { dst, op, lhs, rhs, ty, .. } => {
                 use super::regalloc::AllocLoc;
                 // result register: the assigned GPR, else rax (spilled dst)
                 let rt = match self.loc_of(*dst) {
                     AllocLoc::Gpr(r) => r,
                     _ => Reg::Rax,
                 };
+                let is_i32 = *ty == Type::I32 && !self.keep64_sext_ibin.contains(&(bi, ii));
                 let result = match op {
                     IBinOp::SDiv | IBinOp::SRem | IBinOp::UDiv | IBinOp::URem => {
                         self.load_operand(lhs, Reg::Rax, code)?;
                         let src = self.load_rhs(rhs, Reg::Rax, code)?;
-                        match op {
-                            IBinOp::SDiv => {
+                        match (op, is_i32) {
+                            (IBinOp::SDiv, true) => {
+                                code.push(MInst::Cdq);
+                                code.push(MInst::Idiv32 { src });
+                                Reg::Rax
+                            }
+                            (IBinOp::SRem, true) => {
+                                code.push(MInst::Cdq);
+                                code.push(MInst::Idiv32 { src });
+                                Reg::Rdx
+                            }
+                            (IBinOp::UDiv, true) => {
+                                code.push(MInst::Alu32 {
+                                    op: AluOp::Xor,
+                                    dst: Reg::Rdx,
+                                    src: Reg::Rdx,
+                                });
+                                code.push(MInst::Div32 { src });
+                                Reg::Rax
+                            }
+                            (_, true) => {
+                                code.push(MInst::Alu32 {
+                                    op: AluOp::Xor,
+                                    dst: Reg::Rdx,
+                                    src: Reg::Rdx,
+                                });
+                                code.push(MInst::Div32 { src });
+                                Reg::Rdx
+                            }
+                            (IBinOp::SDiv, false) => {
                                 code.push(MInst::Cqo);
                                 code.push(MInst::Idiv { src });
                                 Reg::Rax
                             }
-                            IBinOp::SRem => {
+                            (IBinOp::SRem, false) => {
                                 code.push(MInst::Cqo);
                                 code.push(MInst::Idiv { src });
                                 Reg::Rdx
                             }
-                            IBinOp::UDiv => {
+                            (IBinOp::UDiv, false) => {
                                 code.push(MInst::Alu {
                                     op: AluOp::Xor,
                                     dst: Reg::Rdx,
@@ -2539,7 +2597,7 @@ impl VFuncSel<'_> {
                                 code.push(MInst::Div { src });
                                 Reg::Rax
                             }
-                            _ => {
+                            (_, false) => {
                                 code.push(MInst::Alu {
                                     op: AluOp::Xor,
                                     dst: Reg::Rdx,
@@ -2557,29 +2615,94 @@ impl VFuncSel<'_> {
                             _ => ShiftOp::Shr,
                         };
                         if let VOperand::Const(count) = rhs {
-                            // the count `shl r, cl` would take, masked alike
-                            let amount = (*count & 63) as u8;
-                            self.load_operand(lhs, rt, code)?;
-                            if amount != 0 {
-                                code.push(MInst::ShiftImm { op: sop, dst: rt, amount });
+                            if is_i32 {
+                                let amount = (*count & 31) as u8;
+                                self.load_operand(lhs, rt, code)?;
+                                if amount != 0 {
+                                    code.push(MInst::ShiftImm32 { op: sop, dst: rt, amount });
+                                } else if !self.is_zext32(lhs) {
+                                    code.push(MInst::Extend {
+                                        dst: rt,
+                                        src: rt,
+                                        width: NarrowWidth::B4,
+                                        ext: Extend::Zero,
+                                    });
+                                }
+                            } else {
+                                // the count `shl r, cl` would take, masked alike
+                                let amount = (*count & 63) as u8;
+                                self.load_operand(lhs, rt, code)?;
+                                if amount != 0 {
+                                    code.push(MInst::ShiftImm { op: sop, dst: rt, amount });
+                                }
                             }
                         } else {
                             self.load_operand(rhs, Reg::Rcx, code)?;
                             self.load_operand(lhs, rt, code)?;
-                            code.push(MInst::Shift { op: sop, dst: rt });
+                            if is_i32 {
+                                code.push(MInst::Shift32 { op: sop, dst: rt });
+                            } else {
+                                code.push(MInst::Shift { op: sop, dst: rt });
+                            }
+                        }
+                        rt
+                    }
+                    IBinOp::Sub if matches!(lhs, VOperand::Const(0)) => {
+                        self.load_operand(rhs, rt, code)?;
+                        if is_i32 {
+                            code.push(MInst::Neg32 { dst: rt });
+                        } else {
+                            code.push(MInst::Neg { dst: rt });
                         }
                         rt
                     }
                     _ => {
                         use super::regalloc::AllocLoc;
-                        let emit_op = |code: &mut Vec<MInst>, src: Reg| match op {
-                            IBinOp::Add => code.push(MInst::Alu { op: AluOp::Add, dst: rt, src }),
-                            IBinOp::Sub => code.push(MInst::Alu { op: AluOp::Sub, dst: rt, src }),
-                            IBinOp::Mul => code.push(MInst::IMul { dst: rt, src }),
-                            IBinOp::And => code.push(MInst::Alu { op: AluOp::And, dst: rt, src }),
-                            IBinOp::Or => code.push(MInst::Alu { op: AluOp::Or, dst: rt, src }),
-                            IBinOp::Xor => code.push(MInst::Alu { op: AluOp::Xor, dst: rt, src }),
+                        let emit_op = |code: &mut Vec<MInst>, src: Reg| match (op, is_i32) {
+                            (IBinOp::Add, true) => {
+                                code.push(MInst::Alu32 { op: AluOp::Add, dst: rt, src })
+                            }
+                            (IBinOp::Sub, true) => {
+                                code.push(MInst::Alu32 { op: AluOp::Sub, dst: rt, src })
+                            }
+                            (IBinOp::Mul, true) => code.push(MInst::IMul32 { dst: rt, src }),
+                            (IBinOp::And, true) => {
+                                code.push(MInst::Alu32 { op: AluOp::And, dst: rt, src })
+                            }
+                            (IBinOp::Or, true) => {
+                                code.push(MInst::Alu32 { op: AluOp::Or, dst: rt, src })
+                            }
+                            (IBinOp::Xor, true) => {
+                                code.push(MInst::Alu32 { op: AluOp::Xor, dst: rt, src })
+                            }
+                            (IBinOp::Add, false) => {
+                                code.push(MInst::Alu { op: AluOp::Add, dst: rt, src })
+                            }
+                            (IBinOp::Sub, false) => {
+                                code.push(MInst::Alu { op: AluOp::Sub, dst: rt, src })
+                            }
+                            (IBinOp::Mul, false) => code.push(MInst::IMul { dst: rt, src }),
+                            (IBinOp::And, false) => {
+                                code.push(MInst::Alu { op: AluOp::And, dst: rt, src })
+                            }
+                            (IBinOp::Or, false) => {
+                                code.push(MInst::Alu { op: AluOp::Or, dst: rt, src })
+                            }
+                            (IBinOp::Xor, false) => {
+                                code.push(MInst::Alu { op: AluOp::Xor, dst: rt, src })
+                            }
                             _ => unreachable!("div/rem and shifts handled above"),
+                        };
+                        let imm32_fits = |v: i64| -> Option<i32> {
+                            if is_i32 {
+                                if i32::try_from(v).is_ok() || u32::try_from(v).is_ok() {
+                                    Some(v as i32)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                i32::try_from(v).ok()
+                            }
                         };
                         let commutative = matches!(
                             op,
@@ -2593,14 +2716,18 @@ impl VFuncSel<'_> {
                             let src = self.load_rhs(lhs, rt, code)?;
                             emit_op(code, src);
                         } else if let VOperand::Const(imm) = rhs
-                            && let Ok(imm) = i32::try_from(*imm)
+                            && let Some(imm) = imm32_fits(*imm)
                             && *op == IBinOp::Mul
                         {
                             // three-operand form: lhs is read in place
                             let src = self.operand_reg(lhs, rt, code)?;
-                            code.push(MInst::IMulImm { dst: rt, src, imm });
+                            if is_i32 {
+                                code.push(MInst::IMulImm32 { dst: rt, src, imm });
+                            } else {
+                                code.push(MInst::IMulImm { dst: rt, src, imm });
+                            }
                         } else if let VOperand::Const(imm) = rhs
-                            && i32::try_from(*imm).is_ok()
+                            && let Some(imm) = imm32_fits(*imm)
                         {
                             self.load_operand(lhs, rt, code)?;
                             let aop = match op {
@@ -2610,7 +2737,11 @@ impl VFuncSel<'_> {
                                 IBinOp::Or => AluOp::Or,
                                 _ => AluOp::Xor,
                             };
-                            code.push(MInst::AluImm { op: aop, dst: rt, imm: *imm as i32 });
+                            if is_i32 {
+                                code.push(MInst::AluImm32 { op: aop, dst: rt, imm });
+                            } else {
+                                code.push(MInst::AluImm { op: aop, dst: rt, imm });
+                            }
                         } else {
                             let src = self.load_rhs(rhs, rt, code)?;
                             self.load_operand(lhs, rt, code)?;
@@ -2679,11 +2810,39 @@ impl VFuncSel<'_> {
                     self.store_xmm_result(*dst, tw, dx, code)
                 }
                 int_kind => {
+                    let redundant = match int_kind {
+                        CastKind::Zext32 => self.is_zext32(val),
+                        CastKind::Sext32 => self.is_sext32(val),
+                        _ => false,
+                    };
                     let rt = self.result_reg(*dst);
                     let src = self.operand_reg(val, rt, code)?;
-                    let (width, ext) = extend_of(int_kind);
-                    code.push(MInst::Extend { dst: rt, src, width, ext });
-                    self.store_result(*dst, rt, code)
+                    if redundant {
+                        match self.loc_of(*dst) {
+                            super::regalloc::AllocLoc::Spill(_) => {
+                                self.store_result(*dst, src, code)
+                            }
+                            _ => {
+                                if rt != src {
+                                    if int_kind == CastKind::Zext32 {
+                                        code.push(MInst::Extend {
+                                            dst: rt,
+                                            src,
+                                            width: NarrowWidth::B4,
+                                            ext: Extend::Zero,
+                                        });
+                                    } else {
+                                        code.push(MInst::MovRR { dst: rt, src });
+                                    }
+                                }
+                                Ok(())
+                            }
+                        }
+                    } else {
+                        let (width, ext) = extend_of(int_kind);
+                        code.push(MInst::Extend { dst: rt, src, width, ext });
+                        self.store_result(*dst, rt, code)
+                    }
                 }
             },
             VInstKind::Load { dst, slot, ty, signed } if *ty == Type::F80 => {
@@ -3592,6 +3751,113 @@ impl VFuncSel<'_> {
             }
         }
     }
+}
+
+// Analyze which `VReg`s are guaranteed 32-bit sign-extended (`sext32`) or
+// zero-extended (`zext32`) after 32-bit instruction selection, plus which
+// `Type::I32` `IBin`s stay 64-bit so a known-`sext32` result needs no
+// trailing `movsxd`.
+fn i32_ext_facts(
+    vfunc: &VFunc,
+    lea_folds: &HashMap<(usize, usize), FoldedAddr>,
+) -> (
+    std::collections::HashSet<VReg>,
+    std::collections::HashSet<VReg>,
+    std::collections::HashSet<(usize, usize)>,
+) {
+    use std::collections::HashSet;
+    let mut sext32: HashSet<VReg> = HashSet::new();
+    let mut keep64: HashSet<(usize, usize)> = HashSet::new();
+    let op_sext32 = |op: &VOperand, s: &HashSet<VReg>| match op {
+        VOperand::Const(c) => i32::try_from(*c).is_ok(),
+        VOperand::Reg(r) => s.contains(r),
+        _ => false,
+    };
+    let is_nonneg_i32 =
+        |op: &VOperand| matches!(op, VOperand::Const(c) if (0..=i32::MAX as i64).contains(c));
+    loop {
+        let mut changed = false;
+        for (bi, block) in vfunc.blocks.iter().enumerate() {
+            for (ii, inst) in block.insts.iter().enumerate() {
+                match &inst.kind {
+                    VInstKind::Load { dst, ty, signed, .. }
+                    | VInstKind::LoadPtr { dst, ty, signed, .. }
+                        if matches!(ty, Type::I8 | Type::I16) || (*ty == Type::I32 && *signed) =>
+                    {
+                        changed |= sext32.insert(*dst);
+                    }
+                    VInstKind::ICmp { dst, .. } | VInstKind::FCmp { dst, .. } => {
+                        changed |= sext32.insert(*dst);
+                    }
+                    VInstKind::Convert {
+                        dst,
+                        kind:
+                            CastKind::Sext8
+                            | CastKind::Sext16
+                            | CastKind::Sext32
+                            | CastKind::Zext8
+                            | CastKind::Zext16,
+                        ..
+                    } => {
+                        changed |= sext32.insert(*dst);
+                    }
+                    VInstKind::IBin { dst, op, lhs, rhs, ty: Type::I32, .. }
+                        if !lea_folds.contains_key(&(bi, ii)) =>
+                    {
+                        if *op == IBinOp::And && (is_nonneg_i32(lhs) || is_nonneg_i32(rhs)) {
+                            changed |= sext32.insert(*dst);
+                        } else if matches!(op, IBinOp::And | IBinOp::Or | IBinOp::Xor)
+                            && op_sext32(lhs, &sext32)
+                            && op_sext32(rhs, &sext32)
+                        {
+                            keep64.insert((bi, ii));
+                            changed |= sext32.insert(*dst);
+                        } else if *op == IBinOp::AShr
+                            && op_sext32(lhs, &sext32)
+                            && matches!(rhs, VOperand::Const(c) if (0..32).contains(c))
+                        {
+                            keep64.insert((bi, ii));
+                            changed |= sext32.insert(*dst);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut zext32: HashSet<VReg> = HashSet::new();
+    for (bi, block) in vfunc.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            match &inst.kind {
+                VInstKind::Load { dst, ty, signed: false, .. }
+                | VInstKind::LoadPtr { dst, ty, signed: false, .. }
+                    if matches!(ty, Type::I8 | Type::I16 | Type::I32) =>
+                {
+                    zext32.insert(*dst);
+                }
+                VInstKind::ICmp { dst, .. } | VInstKind::FCmp { dst, .. } => {
+                    zext32.insert(*dst);
+                }
+                VInstKind::Convert {
+                    dst,
+                    kind: CastKind::Zext8 | CastKind::Zext16 | CastKind::Zext32,
+                    ..
+                } => {
+                    zext32.insert(*dst);
+                }
+                VInstKind::IBin { dst, ty: Type::I32, .. }
+                    if lea_folds.contains_key(&(bi, ii)) || !keep64.contains(&(bi, ii)) =>
+                {
+                    zext32.insert(*dst);
+                }
+                _ => {}
+            }
+        }
+    }
+    (sext32, zext32, keep64)
 }
 
 const SMALL_COPY_LIMIT: usize = 64;
@@ -5822,5 +6088,203 @@ int main(void) {{
         let prog = module(names.iter().map(String::as_str).zip(progs).collect());
         assert_eq!(run_ir_cfg("copy-sizes-ra", &prog, &driver, false), "ok\n");
         assert_eq!(run_ir_cfg("copy-sizes-vcfg", &prog, &driver, true), "ok\n");
+    }
+
+    #[test]
+    fn i32_ops_zero_and_sign_extend_correctly() {
+        use crate::ir::analysis::build::{Builder, r};
+
+        let i64p = AbiParam::i64();
+        let make_i32_bin = |op: IBinOp, cast: CastKind| {
+            let mut f = Builder::new(&[i64p, i64p], Some(i64p));
+            f.load(0, SlotId(0))
+                .load(1, SlotId(1))
+                .inst(InstKind::IBin {
+                    dst: RegId(2),
+                    op,
+                    lhs: r(0),
+                    rhs: r(1),
+                    ty: Type::I32,
+                    flags: UbFlags::default(),
+                })
+                .inst(InstKind::Convert { dst: RegId(3), kind: cast, val: r(2) })
+                .ret(Some(r(3)));
+            f.finish()
+        };
+        let make_i32_neg = |cast: CastKind| {
+            let mut f = Builder::new(&[i64p], Some(i64p));
+            f.load(0, SlotId(0))
+                .inst(InstKind::IBin {
+                    dst: RegId(1),
+                    op: IBinOp::Sub,
+                    lhs: Value::Const(0),
+                    rhs: r(0),
+                    ty: Type::I32,
+                    flags: UbFlags::default(),
+                })
+                .inst(InstKind::Convert { dst: RegId(2), kind: cast, val: r(1) })
+                .ret(Some(r(2)));
+            f.finish()
+        };
+        let make_i32_mask_hi = || {
+            let mut f = Builder::new(&[i64p], Some(i64p));
+            f.load(0, SlotId(0))
+                .inst(InstKind::IBin {
+                    dst: RegId(1),
+                    op: IBinOp::And,
+                    lhs: r(0),
+                    rhs: Value::Const(0xFF00_0000),
+                    ty: Type::I32,
+                    flags: UbFlags::default(),
+                })
+                .inst(InstKind::Convert { dst: RegId(2), kind: CastKind::Zext32, val: r(1) })
+                .ret(Some(r(2)));
+            f.finish()
+        };
+        let make_i32_ashr_const = || {
+            let mut f = Builder::new(&[i64p], Some(i64p));
+            f.load(0, SlotId(0))
+                .inst(InstKind::Convert { dst: RegId(1), kind: CastKind::Sext32, val: r(0) })
+                .inst(InstKind::IBin {
+                    dst: RegId(2),
+                    op: IBinOp::AShr,
+                    lhs: r(1),
+                    rhs: Value::Const(3),
+                    ty: Type::I32,
+                    flags: UbFlags::default(),
+                })
+                .inst(InstKind::Convert { dst: RegId(3), kind: CastKind::Sext32, val: r(2) })
+                .ret(Some(r(3)));
+            f.finish()
+        };
+
+        // Verify 32-bit add + zext32 drops redundant `mov r32, r32` under regalloc,
+        // while 32-bit add + sext32 keeps `movsxd`.
+        let uadd = make_i32_bin(IBinOp::Add, CastKind::Zext32);
+        let sadd = make_i32_bin(IBinOp::Add, CastKind::Sext32);
+        let ra_mode = CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::default_pools());
+        let uadd_m = select_program_cfg(&uadd, &SysV64, &ra_mode).expect("selects");
+        assert!(
+            uadd_m.funcs[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, MInst::Alu32 { op: AluOp::Add, .. }))
+        );
+        assert!(
+            !uadd_m.funcs[0].insts.iter().any(|i| matches!(
+                i,
+                MInst::Extend { dst, src, width: NarrowWidth::B4, ext: Extend::Zero } if dst == src
+            )),
+            "redundant self-zext32 should be elided: {:?}",
+            uadd_m.funcs[0].insts
+        );
+        let sadd_m = select_program_cfg(&sadd, &SysV64, &ra_mode).expect("selects");
+        assert!(sadd_m.funcs[0].insts.iter().any(|i| matches!(
+            i,
+            MInst::Extend { width: NarrowWidth::B4, ext: Extend::Sign, .. }
+        )));
+
+        let prog = module(vec![
+            ("uadd", uadd),
+            ("sadd", sadd),
+            ("usub", make_i32_bin(IBinOp::Sub, CastKind::Zext32)),
+            ("ssub", make_i32_bin(IBinOp::Sub, CastKind::Sext32)),
+            ("umul", make_i32_bin(IBinOp::Mul, CastKind::Zext32)),
+            ("smul", make_i32_bin(IBinOp::Mul, CastKind::Sext32)),
+            ("uand", make_i32_bin(IBinOp::And, CastKind::Zext32)),
+            ("sand", make_i32_bin(IBinOp::And, CastKind::Sext32)),
+            ("uor", make_i32_bin(IBinOp::Or, CastKind::Zext32)),
+            ("sor", make_i32_bin(IBinOp::Or, CastKind::Sext32)),
+            ("uxor", make_i32_bin(IBinOp::Xor, CastKind::Zext32)),
+            ("sxor", make_i32_bin(IBinOp::Xor, CastKind::Sext32)),
+            ("ushl", make_i32_bin(IBinOp::Shl, CastKind::Zext32)),
+            ("sshl", make_i32_bin(IBinOp::Shl, CastKind::Sext32)),
+            ("ulshr", make_i32_bin(IBinOp::LShr, CastKind::Zext32)),
+            ("sashr", make_i32_bin(IBinOp::AShr, CastKind::Sext32)),
+            ("udiv", make_i32_bin(IBinOp::UDiv, CastKind::Zext32)),
+            ("urem", make_i32_bin(IBinOp::URem, CastKind::Zext32)),
+            ("sdiv", make_i32_bin(IBinOp::SDiv, CastKind::Sext32)),
+            ("srem", make_i32_bin(IBinOp::SRem, CastKind::Sext32)),
+            ("uneg", make_i32_neg(CastKind::Zext32)),
+            ("sneg", make_i32_neg(CastKind::Sext32)),
+            ("mask_hi", make_i32_mask_hi()),
+            ("ashr3", make_i32_ashr_const()),
+        ]);
+
+        let driver = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern uint64_t uadd(uint64_t, uint64_t), usub(uint64_t, uint64_t), umul(uint64_t, uint64_t);
+extern uint64_t uand(uint64_t, uint64_t), uor(uint64_t, uint64_t), uxor(uint64_t, uint64_t);
+extern uint64_t ushl(uint64_t, uint64_t), ulshr(uint64_t, uint64_t);
+extern uint64_t udiv(uint64_t, uint64_t), urem(uint64_t, uint64_t), uneg(uint64_t);
+extern int64_t sadd(int64_t, int64_t), ssub(int64_t, int64_t), smul(int64_t, int64_t);
+extern int64_t sand(int64_t, int64_t), sor(int64_t, int64_t), sxor(int64_t, int64_t);
+extern int64_t sshl(int64_t, int64_t), sashr(int64_t, int64_t);
+extern int64_t sdiv(int64_t, int64_t), srem(int64_t, int64_t), sneg(int64_t);
+extern uint64_t mask_hi(uint64_t);
+extern int64_t ashr3(int64_t);
+
+#define CHECK_U(got, want) do { \
+    uint64_t g = (got), w = (want); \
+    if (g != w) { fprintf(stderr, "%s line %d: got 0x%lx want 0x%lx\n", #got, __LINE__, g, w); exit(1); } \
+} while (0)
+#define CHECK_S(got, want) do { \
+    int64_t g = (got), w = (want); \
+    if (g != w) { fprintf(stderr, "%s line %d: got %ld want %ld\n", #got, __LINE__, g, w); exit(1); } \
+} while (0)
+
+int main(void) {
+    /* Values with bit 31 set, negative values, and dirty upper 32 bits. */
+    const uint64_t vals[] = {
+        0ULL, 1ULL, 0x7FFFFFFFULL, 0x80000000ULL, 0xFFFFFFFFULL,
+        0xFFFFFFFF80000001ULL, 0xDEADBEEF87654321ULL, 0x123456789ABCDEF0ULL,
+    };
+    for (size_t i = 0; i < sizeof vals / sizeof vals[0]; i++) {
+        uint32_t au = (uint32_t)vals[i];
+        int32_t as = (int32_t)au;
+        CHECK_U(uneg(vals[i]), (uint64_t)(uint32_t)(-au));
+        CHECK_S(sneg((int64_t)vals[i]), (int64_t)(int32_t)(0u - au));
+        CHECK_U(mask_hi(vals[i]), (uint64_t)(au & 0xFF000000u));
+        CHECK_S(ashr3((int64_t)vals[i]), (int64_t)(as >> 3));
+        for (size_t j = 0; j < sizeof vals / sizeof vals[0]; j++) {
+            uint32_t bu = (uint32_t)vals[j];
+            int32_t bs = (int32_t)bu;
+            CHECK_U(uadd(vals[i], vals[j]), (uint64_t)(uint32_t)(au + bu));
+            CHECK_S(sadd((int64_t)vals[i], (int64_t)vals[j]), (int64_t)(int32_t)(au + bu));
+            CHECK_U(usub(vals[i], vals[j]), (uint64_t)(uint32_t)(au - bu));
+            CHECK_S(ssub((int64_t)vals[i], (int64_t)vals[j]), (int64_t)(int32_t)(au - bu));
+            CHECK_U(umul(vals[i], vals[j]), (uint64_t)(uint32_t)(au * bu));
+            CHECK_S(smul((int64_t)vals[i], (int64_t)vals[j]), (int64_t)(int32_t)(au * bu));
+            CHECK_U(uand(vals[i], vals[j]), (uint64_t)(au & bu));
+            CHECK_S(sand((int64_t)vals[i], (int64_t)vals[j]), (int64_t)(as & bs));
+            CHECK_U(uor(vals[i], vals[j]), (uint64_t)(au | bu));
+            CHECK_S(sor((int64_t)vals[i], (int64_t)vals[j]), (int64_t)(as | bs));
+            CHECK_U(uxor(vals[i], vals[j]), (uint64_t)(au ^ bu));
+            CHECK_S(sxor((int64_t)vals[i], (int64_t)vals[j]), (int64_t)(as ^ bs));
+            if (bu != 0) {
+                CHECK_U(udiv(vals[i], vals[j]), (uint64_t)(au / bu));
+                CHECK_U(urem(vals[i], vals[j]), (uint64_t)(au % bu));
+                if (!(as == INT32_MIN && bs == -1)) {
+                    CHECK_S(sdiv((int64_t)vals[i], (int64_t)vals[j]), (int64_t)(as / bs));
+                    CHECK_S(srem((int64_t)vals[i], (int64_t)vals[j]), (int64_t)(as % bs));
+                }
+            }
+        }
+        for (uint64_t sh = 0; sh < 32; sh++) {
+            CHECK_U(ushl(vals[i], sh), (uint64_t)(uint32_t)(au << sh));
+            CHECK_S(sshl((int64_t)vals[i], (int64_t)sh), (int64_t)(int32_t)(au << sh));
+            CHECK_U(ulshr(vals[i], sh), (uint64_t)(au >> sh));
+            CHECK_S(sashr((int64_t)vals[i], (int64_t)sh), (int64_t)(as >> sh));
+        }
+    }
+    puts("ok");
+    return 0;
+}
+"#;
+        assert_eq!(run_ir_cfg("i32-ops-ra", &prog, driver, false), "ok\n");
+        assert_eq!(run_ir_cfg("i32-ops-vcfg", &prog, driver, true), "ok\n");
     }
 }
