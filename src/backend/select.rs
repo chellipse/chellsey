@@ -699,7 +699,8 @@ fn emit_switch<E>(
     cases: &[SwitchCase<E>],
     default: &E,
     signed: bool,
-    load: impl Fn(&mut Vec<MInst>) -> Result<()>,
+    // yields the register holding the scrutinee (rax when staged there)
+    load: impl Fn(&mut Vec<MInst>) -> Result<Reg>,
     label: impl Fn() -> LabelId,
     edge: impl Fn(&E) -> LabelId,
     code: &mut Vec<MInst>,
@@ -727,36 +728,47 @@ fn emit_switch<E>(
 fn emit_switch_plan<E>(
     plan: &SwitchPlan<'_, E>,
     below: Cc,
-    load: &impl Fn(&mut Vec<MInst>) -> Result<()>,
+    load: &impl Fn(&mut Vec<MInst>) -> Result<Reg>,
     label: &impl Fn() -> LabelId,
     edge: &impl Fn(&E) -> LabelId,
     miss: LabelId,
     code: &mut Vec<MInst>,
 ) -> Result<()> {
-    let compare = |value, code: &mut Vec<MInst>| {
-        load(code)?;
-        code.push(MInst::MovImm { dst: Reg::Rcx, imm: value });
-        code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-        Ok(())
+    // `op reg, value`, through rcx when the value is no sign-extended imm32
+    let alu_imm = |op, reg, value: i64, code: &mut Vec<MInst>| match i32::try_from(value) {
+        Ok(imm) => code.push(MInst::AluImm { op, dst: reg, imm }),
+        Err(_) => {
+            code.push(MInst::MovImm { dst: Reg::Rcx, imm: value });
+            code.push(MInst::Alu { op, dst: reg, src: Reg::Rcx });
+        }
     };
-    let hit = |lo: i64, hi: i64, target, code: &mut Vec<MInst>| {
+    let compare = |value, code: &mut Vec<MInst>| -> Result<Reg> {
+        let scrut = load(code)?;
+        alu_imm(AluOp::Cmp, scrut, value, code);
+        Ok(scrut)
+    };
+    // jump to `target` when the scrutinee in `scrut` is within `lo..=hi`;
+    // a single value reuses the flags of the preceding `compare(lo)`
+    let hit = |scrut: Reg, lo: i64, hi: i64, target, code: &mut Vec<MInst>| {
         let cc = if lo == hi {
             Cc::E
         } else {
             // (scrut - lo) mod 2^64 <= hi - lo, compared as unsigned.
-            code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
-            code.push(MInst::MovImm { dst: Reg::Rcx, imm: hi.wrapping_sub(lo) });
-            code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
+            if scrut != Reg::Rax {
+                code.push(MInst::MovRR { dst: Reg::Rax, src: scrut });
+            }
+            alu_imm(AluOp::Sub, Reg::Rax, lo, code);
+            alu_imm(AluOp::Cmp, Reg::Rax, hi.wrapping_sub(lo), code);
             Cc::Be
         };
         code.push(MInst::JmpCc { cc, target: edge(target) });
     };
     let branch = |boundary, case_hi, left, right, code: &mut Vec<MInst>| {
         let left_label = label();
-        compare(boundary, code)?;
+        let scrut = compare(boundary, code)?;
         code.push(MInst::JmpCc { cc: below, target: left_label });
         if let Some((hi, target)) = case_hi {
-            hit(boundary, hi, target, code);
+            hit(scrut, boundary, hi, target, code);
         }
         emit_switch_plan(right, below, load, label, edge, miss, code)?;
         code.push(MInst::Label(left_label));
@@ -765,12 +777,12 @@ fn emit_switch_plan<E>(
     match plan {
         SwitchPlan::Linear(cases) => {
             for &&(lo, hi, ref target) in *cases {
-                load(code)?;
-                code.push(MInst::MovImm { dst: Reg::Rcx, imm: lo });
-                if lo == hi {
-                    code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rcx });
-                }
-                hit(lo, hi, target, code);
+                let scrut = if lo == hi {
+                    compare(lo, code)?
+                } else {
+                    load(code)?
+                };
+                hit(scrut, lo, hi, target, code);
             }
             code.push(MInst::Jmp(miss));
             Ok(())
@@ -788,14 +800,17 @@ fn emit_switch_plan<E>(
 fn emit_switch_table<E>(
     cases: &[&SwitchCase<E>],
     len: usize,
-    load: &impl Fn(&mut Vec<MInst>) -> Result<()>,
+    load: &impl Fn(&mut Vec<MInst>) -> Result<Reg>,
     label: LabelId,
     edge: &impl Fn(&E) -> LabelId,
     miss: LabelId,
     code: &mut Vec<MInst>,
 ) -> Result<()> {
     let min = cases[0].0;
-    load(code)?;
+    let scrut = load(code)?;
+    if scrut != Reg::Rax {
+        code.push(MInst::MovRR { dst: Reg::Rax, src: scrut });
+    }
     if let Ok(imm) = i32::try_from(min) {
         if imm != 0 {
             code.push(MInst::AluImm { op: AluOp::Sub, dst: Reg::Rax, imm });
@@ -2363,6 +2378,25 @@ impl VFuncSel<'_> {
         }
     }
 
+    // An XMM operand read in place: its assigned register when it lives in
+    // one, else loaded into `scratch`.
+    fn operand_xmm(
+        &self,
+        operand: &VOperand,
+        width: FloatWidth,
+        scratch: Xmm,
+        code: &mut Vec<MInst>,
+    ) -> Result<Xmm> {
+        use super::regalloc::AllocLoc;
+        match operand.reg().map(|r| self.loc_of(r)) {
+            Some(AllocLoc::Xmm(x)) => Ok(x),
+            _ => {
+                self.load_xmm_operand(operand, width, scratch, code)?;
+                Ok(scratch)
+            }
+        }
+    }
+
     // The memory operand of a pointer load/store: its folded address, else
     // `[ptr]` through the pointer's register (staged in rcx when it has none).
     fn ptr_mem(&self, addr: &VOperand, key: (usize, usize), code: &mut Vec<MInst>) -> Result<Mem> {
@@ -2539,21 +2573,7 @@ impl VFuncSel<'_> {
                 self.store_result(*dst, result, code)
             }
             VInstKind::ICmp { dst, pred, lhs, rhs, .. } => {
-                match rhs {
-                    VOperand::Const(imm) if i32::try_from(*imm).is_ok() => {
-                        self.load_operand(lhs, Reg::Rax, code)?;
-                        code.push(MInst::AluImm {
-                            op: AluOp::Cmp,
-                            dst: Reg::Rax,
-                            imm: *imm as i32,
-                        });
-                    }
-                    _ => {
-                        let src = self.load_rhs(rhs, Reg::Rax, code)?;
-                        self.load_operand(lhs, Reg::Rax, code)?;
-                        code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src });
-                    }
-                }
+                self.int_compare(lhs, rhs, code)?;
                 let rt = match self.loc_of(*dst) {
                     super::regalloc::AllocLoc::Gpr(r) => r,
                     _ => Reg::Rax,
@@ -2824,16 +2844,7 @@ impl VFuncSel<'_> {
                 self.store_result(*dst, rt, code)
             }
             VInstKind::FCmp { dst, pred, lhs, rhs, ty, .. } => {
-                let width = fwidth(*ty, span)?;
-                let rhs_x = self.load_rhs_xmm(rhs, Xmm::X0, width, code)?;
-                self.load_xmm_operand(lhs, width, Xmm::X0, code)?;
-                let (swap, cc) = fcmp_flags(*pred);
-                let (a, b) = if swap {
-                    (rhs_x, Xmm::X0)
-                } else {
-                    (Xmm::X0, rhs_x)
-                };
-                code.push(MInst::Ucomi { width, a, b });
+                let cc = self.float_compare(*pred, lhs, rhs, fwidth(*ty, span)?, code)?;
                 let rt = match self.loc_of(*dst) {
                     super::regalloc::AllocLoc::Gpr(r) => r,
                     _ => Reg::Rax,
@@ -3108,6 +3119,43 @@ impl VFuncSel<'_> {
         }
     }
 
+    // Set the flags for `lhs <pred> rhs`, reading register-resident operands
+    // in place (lhs staged in rax, rhs in rcx otherwise). Against zero,
+    // `test` sets the flags every integer predicate reads exactly as `cmp`.
+    fn int_compare(&self, lhs: &VOperand, rhs: &VOperand, code: &mut Vec<MInst>) -> Result<()> {
+        let a = self.operand_reg(lhs, Reg::Rax, code)?;
+        match rhs {
+            VOperand::Const(0) => code.push(MInst::Test { a, b: a }),
+            VOperand::Const(imm) if i32::try_from(*imm).is_ok() => {
+                code.push(MInst::AluImm { op: AluOp::Cmp, dst: a, imm: *imm as i32 });
+            }
+            _ => {
+                let src = self.operand_reg(rhs, Reg::Rcx, code)?;
+                code.push(MInst::Alu { op: AluOp::Cmp, dst: a, src });
+            }
+        }
+        Ok(())
+    }
+
+    // `ucomis*` for `lhs <pred> rhs` over register-resident operands in
+    // place (lhs staged in xmm0, rhs in xmm1 otherwise); returns the
+    // condition the (possibly swapped) flags test.
+    fn float_compare(
+        &self,
+        pred: FPred,
+        lhs: &VOperand,
+        rhs: &VOperand,
+        width: FloatWidth,
+        code: &mut Vec<MInst>,
+    ) -> Result<Cc> {
+        let rhs_x = self.load_rhs_xmm(rhs, Xmm::X0, width, code)?;
+        let lhs_x = self.operand_xmm(lhs, width, Xmm::X0, code)?;
+        let (swap, cc) = fcmp_flags(pred);
+        let (a, b) = if swap { (rhs_x, lhs_x) } else { (lhs_x, rhs_x) };
+        code.push(MInst::Ucomi { width, a, b });
+        Ok(cc)
+    }
+
     // Fused integer compare-branch: cmp then one conditional jump to the
     // then-edge (or its inverse to the else-edge when then falls through).
     fn fused_int_branch(
@@ -3121,21 +3169,7 @@ impl VFuncSel<'_> {
         else_next: bool,
         code: &mut Vec<MInst>,
     ) -> Result<()> {
-        match rhs {
-            VOperand::Const(0) => {
-                self.load_operand(lhs, Reg::Rax, code)?;
-                code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
-            }
-            VOperand::Const(imm) if i32::try_from(*imm).is_ok() => {
-                self.load_operand(lhs, Reg::Rax, code)?;
-                code.push(MInst::AluImm { op: AluOp::Cmp, dst: Reg::Rax, imm: *imm as i32 });
-            }
-            _ => {
-                let src = self.load_rhs(rhs, Reg::Rax, code)?;
-                self.load_operand(lhs, Reg::Rax, code)?;
-                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src });
-            }
-        }
+        self.int_compare(lhs, rhs, code)?;
         let cc = cc_of(pred);
         if then_next {
             code.push(MInst::JmpCc { cc: inv_cc(cc), target: self.edge_label_v(else_bb) });
@@ -3164,16 +3198,7 @@ impl VFuncSel<'_> {
         else_next: bool,
         code: &mut Vec<MInst>,
     ) -> Result<()> {
-        let width = fwidth(ty, &self.func.span)?;
-        let rhs_x = self.load_rhs_xmm(rhs, Xmm::X0, width, code)?;
-        self.load_xmm_operand(lhs, width, Xmm::X0, code)?;
-        let (swap, cc) = fcmp_flags(pred);
-        let (a, b) = if swap {
-            (rhs_x, Xmm::X0)
-        } else {
-            (Xmm::X0, rhs_x)
-        };
-        code.push(MInst::Ucomi { width, a, b });
+        let cc = self.float_compare(pred, lhs, rhs, fwidth(ty, &self.func.span)?, code)?;
         match pred {
             FPred::OEq => {
                 // true iff ordered-equal (ZF set, PF clear)
@@ -3311,8 +3336,8 @@ impl VFuncSel<'_> {
                         )?;
                     }
                     None => {
-                        self.load_operand(cond, Reg::Rax, code)?;
-                        code.push(MInst::Test { a: Reg::Rax, b: Reg::Rax });
+                        let c = self.operand_reg(cond, Reg::Rax, code)?;
+                        code.push(MInst::Test { a: c, b: c });
                         if then_next {
                             code.push(MInst::JmpCc {
                                 cc: Cc::E,
@@ -3336,7 +3361,7 @@ impl VFuncSel<'_> {
                     cases,
                     default,
                     *signed,
-                    |code| self.load_operand(scrut, Reg::Rax, code),
+                    |code| self.operand_reg(scrut, Reg::Rax, code),
                     || self.new_label(),
                     |edge| self.edge_label_v(edge),
                     code,
