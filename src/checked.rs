@@ -195,7 +195,8 @@ impl ScalarCType {
 pub enum ObjectTy {
     Scalar(ScalarCType),
     Array { elem: Box<CType>, len: u64, layout: Layout },
-    // a complete structure or union (N3220 6.7.3.2)
+    // a complete structure or union (N3220 6.7.3.2), or a complex object,
+    // which is stored like an array of its two parts
     Record { ty: CType, layout: Layout },
     // an array whose size is known only at run time (a variable length
     // array, or an array of them): storage the declaration allocates
@@ -212,8 +213,10 @@ impl ObjectTy {
     }
 }
 
-/// A type passed to or returned from a function: a scalar, or a structure
-/// or union passed by value (N3220 6.5.3.3p4). A function may be declared
+/// A type passed to or returned from a function: a real scalar, or a
+/// structure, union (N3220 6.5.3.3p4) or complex value, which travel in
+/// storage like aggregates and are classified by `Record`'s type at the
+/// ABI. A function may be declared
 /// with a record type that is still incomplete (6.7.6.3p12); it is
 /// complete wherever the function is defined or called (6.9.1p7,
 /// 6.5.2.2p1), and its layout is read there.
@@ -1277,6 +1280,9 @@ pub enum UpdateOp {
     PtrStep { dir: PtrStepDir, elem_size: i64, index: Box<ValExpr> },
     // `comp_ty` is the floating common type the update computes in
     Float { op: FBinOp, comp_ty: ScalarTy, rhs: Box<ValExpr> },
+    // a real place with a complex `rhs`: computed in the complex type of
+    // real type `comp`, whose real part converts back (6.5.16.2p3)
+    Complex { op: FBinOp, comp: ScalarTy, rhs: Box<AggExpr> },
 }
 
 fn assert_int_op_signedness(op: IBinOp, ty: IntTy) {
@@ -1375,6 +1381,61 @@ impl ValExpr {
                 yield_val,
             },
             ty: place_ty,
+            span,
+        }
+    }
+
+    pub(crate) fn complex_update(
+        lhs: Place,
+        place_ty: ScalarTy,
+        op: FBinOp,
+        comp: ScalarTy,
+        rhs: AggExpr,
+        yield_val: UpdateYield,
+        span: Span,
+    ) -> Self {
+        assert_eq!(
+            rhs.layout(),
+            complex_layout(comp),
+            "complex Update rhs type"
+        );
+        Self {
+            kind: ValExprKind::Update {
+                lhs,
+                op: UpdateOp::Complex { op, comp, rhs: Box::new(rhs) },
+                yield_val,
+            },
+            ty: place_ty,
+            span,
+        }
+    }
+
+    pub(crate) fn complex_test(expr: AggExpr, real: ScalarTy, span: Span) -> Self {
+        assert_eq!(
+            expr.layout(),
+            complex_layout(real),
+            "ComplexTest operand type"
+        );
+        Self {
+            kind: ValExprKind::ComplexTest { expr: Box::new(expr), real },
+            ty: ScalarTy::Int(IntTy::Int),
+            span,
+        }
+    }
+
+    pub(crate) fn complex_cmp(
+        ne: bool,
+        lhs: ComplexOperand,
+        rhs: ComplexOperand,
+        real: ScalarTy,
+        span: Span,
+    ) -> Self {
+        assert!(lhs.is_complex() || rhs.is_complex(), "a complex operand");
+        lhs.check(real);
+        rhs.check(real);
+        Self {
+            kind: ValExprKind::ComplexCmp { ne, lhs: Box::new(lhs), rhs: Box::new(rhs), real },
+            ty: ScalarTy::Int(IntTy::Int),
             span,
         }
     }
@@ -1840,6 +1901,20 @@ pub enum ValExprKind {
     AtomicCmpXchg(Box<AtomicCmpXchgOp>),
     AtomicRmw(Box<AtomicRmwChecked>),
     SyncCmpXchg(Box<SyncCmpXchgOp>),
+    // a complex value of real type `real` compared against zero: 1 unless
+    // both parts are zero (6.3.1.2)
+    ComplexTest {
+        expr: Box<AggExpr>,
+        real: ScalarTy,
+    },
+    // `lhs == rhs` (`!=` when `ne`) with a complex operand, at real type
+    // `real` (6.5.9p4)
+    ComplexCmp {
+        ne: bool,
+        lhs: Box<ComplexOperand>,
+        rhs: Box<ComplexOperand>,
+        real: ScalarTy,
+    },
 }
 
 #[derive(Debug)]
@@ -1919,8 +1994,9 @@ pub enum CallArg {
     Agg(AggExpr, CType),
 }
 
-/// A checked expression of structure or union type (N3220 6.2.5p25). An
-/// aggregate never flows as a value: it evaluates to the address of storage
+/// A checked expression of structure, union (N3220 6.2.5p25) or complex
+/// type. An aggregate — and a complex value, held like an array of its two
+/// parts — never flows as a value: it evaluates to the address of storage
 /// holding it — the object itself for an lvalue, otherwise the storage its
 /// producer wrote — which a copy, member access, or discard consumes.
 #[derive(Debug)]
@@ -2015,6 +2091,38 @@ impl AggExpr {
         }
     }
 
+    /// A complex operation yielding a value of real type `real`.
+    pub(crate) fn complex(kind: ComplexKind, real: ScalarTy, span: Span) -> Self {
+        let layout = complex_layout(real);
+        match &kind {
+            ComplexKind::Make { re, im } => {
+                assert!(re.ty() == real && im.ty() == real, "complex parts type");
+            }
+            ComplexKind::Convert { expr, from } => {
+                assert_eq!(expr.layout, complex_layout(*from), "converted complex type");
+            }
+            ComplexKind::Neg(expr) | ComplexKind::Conj(expr) => {
+                assert_eq!(expr.layout, layout, "complex operand type");
+            }
+            ComplexKind::Bin { lhs, rhs, .. } => {
+                assert!(lhs.is_complex() || rhs.is_complex(), "a complex operand");
+                lhs.check(real);
+                rhs.check(real);
+            }
+            ComplexKind::Update { comp, rhs, .. } => rhs.check(*comp),
+        }
+        Self {
+            kind: AggExprKind::Complex(Box::new(ComplexExpr { kind, real })),
+            layout,
+            span,
+        }
+    }
+
+    pub(crate) fn with_span(mut self, span: Span) -> Self {
+        self.span = span;
+        self
+    }
+
     pub fn kind(&self) -> &AggExprKind {
         &self.kind
     }
@@ -2022,6 +2130,90 @@ impl AggExpr {
     pub fn layout(&self) -> Layout {
         self.layout
     }
+}
+
+/// The layout of a complex value whose parts have the real type `real`:
+/// an array of two of them (N3220 6.2.5p13).
+pub fn complex_layout(real: ScalarTy) -> Layout {
+    assert!(real.is_float(), "a complex type has a floating real type");
+    let size = real.machine_ty().size() as u64;
+    Layout { size: 2 * size, align: size }
+}
+
+/// One operand of a complex operation (N3220 6.3.1.8p1): a complex value,
+/// or a real one, which is not converted to complex first; either has the
+/// operation's corresponding real type.
+#[derive(Debug)]
+pub enum ComplexOperand {
+    Real(ValExpr),
+    Complex(AggExpr),
+}
+
+impl ComplexOperand {
+    fn check(&self, real: ScalarTy) {
+        match self {
+            Self::Real(v) => assert_eq!(v.ty(), real, "real complex operand type"),
+            Self::Complex(a) => {
+                assert_eq!(a.layout(), complex_layout(real), "complex operand type");
+            }
+        }
+    }
+
+    pub fn is_complex(&self) -> bool {
+        matches!(self, Self::Complex(_))
+    }
+}
+
+/// A complex-valued operation whose result has the corresponding real type
+/// `real` (N3220 6.2.5p11).
+#[derive(Debug)]
+pub struct ComplexExpr {
+    kind: ComplexKind,
+    real: ScalarTy,
+}
+
+impl ComplexExpr {
+    pub fn kind(&self) -> &ComplexKind {
+        &self.kind
+    }
+
+    pub fn real(&self) -> ScalarTy {
+        self.real
+    }
+}
+
+#[derive(Debug)]
+pub enum ComplexKind {
+    // `re + im·i` (a real value converted to complex, 6.3.1.7p1, with `im`
+    // a zero; `__builtin_complex`; an imaginary constant)
+    Make {
+        re: ValExpr,
+        im: ValExpr,
+    },
+    // a complex value of real type `from`, converted part by part (6.3.1.6)
+    Convert {
+        expr: AggExpr,
+        from: ScalarTy,
+    },
+    Neg(AggExpr),
+    // GNU `~z`: the complex conjugate
+    Conj(AggExpr),
+    // `+ - * /` with at least one complex operand (6.5.6, 6.5.5)
+    Bin {
+        op: FBinOp,
+        lhs: ComplexOperand,
+        rhs: ComplexOperand,
+    },
+    // `lhs op= rhs`, `++lhs`, `lhs--`, ... of a complex place, which is
+    // read as its own type, computed in the complex type of real type
+    // `comp`, and stored back converted (6.5.16.2p3)
+    Update {
+        lhs: Place,
+        op: FBinOp,
+        comp: ScalarTy,
+        rhs: ComplexOperand,
+        yield_val: UpdateYield,
+    },
 }
 
 #[derive(Debug)]
@@ -2035,6 +2227,7 @@ pub enum AggExprKind {
     VaArg { ap: Box<ValExpr>, ty: CType },
     AtomicLoad { ptr: Box<ValExpr>, order: AtomicOrder },
     AtomicXchg { ptr: Box<ValExpr>, val: Box<AggExpr>, order: AtomicOrder },
+    Complex(Box<ComplexExpr>),
 }
 
 /// A checked expression evaluated strictly for side effects, yielding no value

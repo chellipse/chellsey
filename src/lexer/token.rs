@@ -102,7 +102,17 @@ pub enum Kw {
     _while,
     _Atomic,
     _BitInt,
+    #[strum(
+        serialize = "__complex",
+        serialize = "__complex__",
+        to_string = "_Complex"
+    )]
     _Complex,
+    // GNU `__real__` / `__imag__`: the real or imaginary part of a value
+    #[strum(serialize = "__real", to_string = "__real__")]
+    real,
+    #[strum(serialize = "__imag", to_string = "__imag__")]
+    imag,
     _Decimal32,
     _Decimal64,
     _Decimal128,
@@ -292,6 +302,11 @@ pub enum TokenKind {
     LongDoubleConst {
         value: F80,
     },
+    // a GNU imaginary constant (`2.0i`, `1.5fi`, `3.0jL`): its `FloatConst`
+    // or `LongDoubleConst` real value times the imaginary unit
+    ImaginaryConst {
+        real: Box<TokenKind>,
+    },
     CharConst {
         // the constant's `int` value (6.4.4.4p13): a numeric escape is taken
         // through `char` (signed here), so `'\xff'` is -1; multiple characters
@@ -315,9 +330,9 @@ impl fmt::Display for TokenKind {
             Self::Punct(punct) => write!(f, "'{}'", punct.as_ref()),
             Self::Ident { .. } => f.write_str("an identifier"),
             Self::IntConst { .. } => f.write_str("an integer constant"),
-            Self::FloatConst { .. } | Self::LongDoubleConst { .. } => {
-                f.write_str("a floating constant")
-            }
+            Self::FloatConst { .. }
+            | Self::LongDoubleConst { .. }
+            | Self::ImaginaryConst { .. } => f.write_str("a floating constant"),
             Self::CharConst { .. } => f.write_str("a character constant"),
             Self::StrLit { .. } => f.write_str("a string literal"),
         }
@@ -537,6 +552,14 @@ impl PPToken {
             }
             ParsedPPNumber::Float { value, suf } => Ok(TokenKind::FloatConst { value, suf }),
             ParsedPPNumber::LongDouble(value) => Ok(TokenKind::LongDoubleConst { value }),
+            ParsedPPNumber::Imaginary(real) => {
+                let real = match *real {
+                    ParsedPPNumber::Float { value, suf } => TokenKind::FloatConst { value, suf },
+                    ParsedPPNumber::LongDouble(value) => TokenKind::LongDoubleConst { value },
+                    _ => unreachable!("only floating constants are imaginary"),
+                };
+                Ok(TokenKind::ImaginaryConst { real: Box::new(real) })
+            }
         }
     }
 
@@ -546,7 +569,9 @@ impl PPToken {
     pub(crate) fn convert_pp_int(&self) -> Result<(u64, bool), Error> {
         match self.parse_pp_number()? {
             ParsedPPNumber::Int { value, unsigned, .. } => Ok((value, unsigned)),
-            ParsedPPNumber::Float { .. } | ParsedPPNumber::LongDouble(_) => {
+            ParsedPPNumber::Float { .. }
+            | ParsedPPNumber::LongDouble(_)
+            | ParsedPPNumber::Imaginary(_) => {
                 Err(self.err("floating constant in `#if` expression"))
             }
         }
@@ -621,7 +646,17 @@ impl PPToken {
         if end == 0 && radix != 8 {
             return Err(self.err("integer constant needs digits"));
         }
-        let (unsigned, len) = self.parse_int_suf(&s[end..])?;
+        // GNU `2i` is a `_Complex int` constant: complex integer types are TBD
+        let suffix = &s[end..];
+        if let Some(at) = suffix.find(['i', 'I', 'j', 'J']) {
+            let real = format!("{}{}", &suffix[..at], &suffix[at + 1..]);
+            if self.parse_int_suf(&real).is_ok() {
+                return Err(self.err(format!(
+                    "imaginary integer constants (suffix `{suffix}`) are not yet supported (TBD)"
+                )));
+            }
+        }
+        let (unsigned, len) = self.parse_int_suf(suffix)?;
         Ok(ParsedPPNumber::Int { value, unsigned, len, decimal: radix == 10 })
     }
 
@@ -646,6 +681,15 @@ impl PPToken {
             }
         }
         let (body, suffix) = t.split_at(end);
+        // a GNU imaginary constant: one `i`/`j` before or after the real
+        // suffix (`1.0if`, `1.0Fi`, `1.0jl`)
+        if let Some(at) = suffix.find(['i', 'I', 'j', 'J']) {
+            let real = format!("{}{}", &suffix[..at], &suffix[at + 1..]);
+            if matches!(real.as_str(), "" | "f" | "F" | "l" | "L") {
+                let inner = self.convert_float(&format!("{body}{real}"), hex)?;
+                return Ok(ParsedPPNumber::Imaginary(Box::new(inner)));
+            }
+        }
         let suf = match suffix {
             "" => FloatSuf::Double,
             "f" | "F" => FloatSuf::Float,
@@ -1227,6 +1271,7 @@ enum ParsedPPNumber {
     Int { value: u64, unsigned: bool, len: ParsedIntLen, decimal: bool },
     Float { value: f64, suf: FloatSuf },
     LongDouble(F80),
+    Imaginary(Box<ParsedPPNumber>),
 }
 
 /// One decoded element of a char constant or string literal.

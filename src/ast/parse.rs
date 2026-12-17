@@ -804,7 +804,7 @@ impl Parser {
     /// Fold a specifier run (`unsigned long int`, `long long`, ...) into one
     /// canonical `CType` (FE-13). Order is free (6.7.2p2: `int long unsigned`
     /// is legal), so the run is gathered into counts first and validated as a
-    /// combination. `struct`/`union`/`enum`/`_BitInt`/`_Complex` are TBD.
+    /// combination. `_BitInt` and complex integer types are TBD.
     #[allow(clippy::type_complexity)]
     fn parse_type_specifiers(
         &mut self,
@@ -833,6 +833,8 @@ impl Parser {
         let mut signed: Option<bool> = None;
         let mut longs = 0u8;
         let mut short = false;
+        // `_Complex` (6.7.2p2), which only combines with a floating base
+        let mut complex = false;
         // the storage-class specifiers (6.7.2): at most one primary class,
         // plus optional `_Thread_local` (which may combine with `static` or
         // `extern`, 6.7.1p2); type names (casts, `sizeof`) carry none
@@ -883,6 +885,7 @@ impl Parser {
                     || signed.is_some()
                     || short
                     || longs > 0
+                    || complex
                     || !self.is_typedef_name(value)
                 {
                     break;
@@ -915,6 +918,12 @@ impl Parser {
                         return Err(self.error("duplicate `short`"));
                     }
                     short = true;
+                }
+                Kw::_Complex => {
+                    if complex {
+                        return Err(self.error("duplicate `_Complex`"));
+                    }
+                    complex = true;
                 }
                 Kw::_const => quals |= Quals::CONST,
                 Kw::volatile => quals |= Quals::VOLATILE,
@@ -1055,6 +1064,7 @@ impl Parser {
                 || signed.is_some()
                 || short
                 || longs > 0
+                || complex
             {
                 return Err(self.error("two base types in one specifier run"));
             }
@@ -1074,6 +1084,7 @@ impl Parser {
                 || signed.is_some()
                 || short
                 || longs > 0
+                || complex
             {
                 return Err(self.error("two base types in one specifier run"));
             }
@@ -1087,7 +1098,13 @@ impl Parser {
             return Ok((check_tl(storage)?, func_specs, base, quals, attrs, aligns));
         }
         if let Some(spec) = record {
-            if typedef_name.is_some() || base.is_some() || signed.is_some() || short || longs > 0 {
+            if typedef_name.is_some()
+                || base.is_some()
+                || signed.is_some()
+                || short
+                || longs > 0
+                || complex
+            {
                 return Err(self.error("two base types in one specifier run"));
             }
             if has_auto {
@@ -1103,7 +1120,7 @@ impl Parser {
         // A typedef name *is* the type: a keyword specifier after it
         // (`T int`, `T unsigned`) puts two type specifiers in one run.
         if typedef_name.is_some() {
-            if base.is_some() || signed.is_some() || short || longs > 0 {
+            if base.is_some() || signed.is_some() || short || longs > 0 || complex {
                 return Err(self.error("a typedef name cannot combine with other type specifiers"));
             }
             if has_auto {
@@ -1120,6 +1137,9 @@ impl Parser {
         // `unsigned char` (6.2.5p15).
         let int = |s, u| CType::Int(if signed.unwrap_or(true) { s } else { u });
         let modified = short || longs > 0 || signed.is_some();
+        if complex && base.is_none() && !modified {
+            return Err(self.error("`_Complex` needs a floating type (`double _Complex`)"));
+        }
         if base.is_none() && !modified {
             if has_auto {
                 if storage == Some(StorageClass::Typedef) {
@@ -1169,6 +1189,17 @@ impl Parser {
             None if signed.is_some() => int(IntTy::Int, IntTy::UInt),
             None => unreachable!("base.is_none() && !modified handled above"),
             Some(_) => unreachable!("base is only set to a base-type keyword"),
+        };
+        // the complex types (6.2.5p11); GNU complex integer types are TBD
+        let ty = match ty {
+            CType::Float | CType::Double | CType::LongDouble if complex => {
+                CType::Complex(Box::new(ty))
+            }
+            CType::Int(i) if complex && i != IntTy::Bool => {
+                return Err(self.error("complex integer types are not yet supported (TBD)"));
+            }
+            _ if complex => return Err(self.error("invalid type specifier combination")),
+            ty => ty,
         };
         Ok((
             storage,
@@ -2374,6 +2405,13 @@ impl Parser {
                 let kind = ExprKind::AddrOf { expr: Box::new(expr) };
                 return Ok(Expr { kind, span: self.spanned(lo) });
             }
+            // GNU `__real__ x` / `__imag__ x`, unary operators like `-`
+            TokenKind::Kw(kw @ (Kw::real | Kw::imag)) => {
+                self.consume(1);
+                let expr = self.parse_cast_expr()?;
+                let kind = ExprKind::Part { imag: kw == Kw::imag, expr: Box::new(expr) };
+                return Ok(Expr { kind, span: self.spanned(lo) });
+            }
             TokenKind::Kw(Kw::sizeof) => {
                 self.consume(1);
                 if self.at(TokenKind::Punct(Punct::LParen)) && self.type_name_ahead() {
@@ -2598,6 +2636,24 @@ impl Parser {
                 };
                 self.consume(1);
                 Ok(Expr { kind: ExprKind::FloatLit { value, ty }, span: self.spanned(lo) })
+            }
+            // GNU imaginary constant: its real value times `i`
+            TokenKind::ImaginaryConst { real } => {
+                let real = match *real {
+                    TokenKind::FloatConst { value, suf } => {
+                        let ty = match suf {
+                            FloatSuf::Double => CType::Double,
+                            FloatSuf::Float => CType::Float,
+                        };
+                        ExprKind::FloatLit { value, ty }
+                    }
+                    TokenKind::LongDoubleConst { value } => ExprKind::LongDoubleLit { value },
+                    _ => unreachable!("the lexer makes only floating constants imaginary"),
+                };
+                self.consume(1);
+                let span = self.spanned(lo);
+                let real = Box::new(Expr { kind: real, span: span.clone() });
+                Ok(Expr { kind: ExprKind::Imaginary { real }, span })
             }
             // `long double` with `l`/`L`, rounded by the lexer to `f80`
             TokenKind::LongDoubleConst { value } => {

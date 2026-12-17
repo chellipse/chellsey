@@ -793,6 +793,36 @@ mod tests {
     }
 
     #[test]
+    fn imaginary_constants_take_one_i_or_j_beside_the_real_suffix() {
+        for (s, want) in [
+            ("2.0i", FloatSuf::Double),
+            ("2.0J", FloatSuf::Double),
+            ("2.0if", FloatSuf::Float),
+            ("2.0Fi", FloatSuf::Float),
+            ("0x1p1j", FloatSuf::Double),
+            ("2e0jf", FloatSuf::Float),
+        ] {
+            match &lex_str(s)[0].kind {
+                TokenKind::ImaginaryConst { real } => match **real {
+                    TokenKind::FloatConst { value, suf } => {
+                        assert_eq!((value, suf), (2.0, want), "{s}");
+                    }
+                    ref other => panic!("{s}: {other:?}"),
+                },
+                other => panic!("{s}: {other:?}"),
+            }
+        }
+        for s in ["2.0il", "2.0Li", "2.0jL"] {
+            match &lex_str(s)[0].kind {
+                TokenKind::ImaginaryConst { real } => {
+                    assert!(matches!(**real, TokenKind::LongDoubleConst { .. }), "{s}");
+                }
+                other => panic!("{s}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn float_constants_round_once_to_their_own_type() {
         let value = |s: &str| match lex_str(s)[0].kind {
             TokenKind::FloatConst { value, .. } => value,
@@ -824,8 +854,14 @@ mod tests {
             ("1.0DD", "suffix `DD` is not yet supported (TBD)"),
             ("1.0d", "suffix `d` is not yet supported (TBD)"),
             ("1.0f32", "suffix `f32` is not yet supported (TBD)"),
-            ("1.0if", "suffix `if` is not yet supported (TBD)"),
-            ("1.0i", "suffix `i` is not yet supported (TBD)"),
+            ("1.0f16i", "suffix `f16i` is not yet supported (TBD)"),
+            ("1.0di", "suffix `di` is not yet supported (TBD)"),
+            (
+                "2i",
+                "imaginary integer constants (suffix `i`) are not yet supported (TBD)",
+            ),
+            ("2uLLj", "imaginary integer constants (suffix `uLLj`)"),
+            ("1.0fil", "invalid suffix `fil` on floating constant"),
             ("1.0fl", "invalid suffix `fl` on floating constant"),
             ("1.0ii", "invalid suffix `ii` on floating constant"),
             ("1e", "invalid floating constant"),

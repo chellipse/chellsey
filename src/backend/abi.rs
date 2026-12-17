@@ -620,6 +620,10 @@ impl CallConv for SysV64 {
         // integer register for its hidden storage pointer (§3.2.3).
         let ret = match sig.ret {
             None => RetLoc::Void,
+            // a `long double _Complex` returns in `st(0)` and `st(1)` (TBD)
+            Some(ret) if ret.agg_bytes().complex_x87 => {
+                return Err(AbiError::UnsupportedReturnType(ret.ty()));
+            }
             Some(ret) if ret.ty().is_agg() => {
                 let size = ret.ty().size() as u32;
                 match Self::classify_agg(ret).ok_or(AbiError::UnsupportedReturnType(ret.ty()))? {
@@ -1009,9 +1013,17 @@ mod tests {
         // SSE eightbytes take xmm registers, independently of INTEGER ones:
         // `{double, double}`, `{float, float, int}` (SSE then INTEGER), and
         // `{long, double}` returned in rax and xmm0
-        let dd = AbiParam::agg(16, 8, AggBytes { int: 0, float: 0xffff, x87: 0 });
-        let ffi = AbiParam::agg(12, 4, AggBytes { int: 0x0f00, float: 0x00ff, x87: 0 });
-        let ld = AbiParam::agg(16, 8, AggBytes { int: 0x00ff, float: 0xff00, x87: 0 });
+        let dd = AbiParam::agg(16, 8, AggBytes { float: 0xffff, ..AggBytes::NONE });
+        let ffi = AbiParam::agg(
+            12,
+            4,
+            AggBytes { int: 0x0f00, float: 0x00ff, ..AggBytes::NONE },
+        );
+        let ld = AbiParam::agg(
+            16,
+            8,
+            AggBytes { int: 0x00ff, float: 0xff00, ..AggBytes::NONE },
+        );
         let sig = Signature {
             params: vec![dd, ffi, AbiParam::i64()],
             ret: Some(ld),
@@ -1196,7 +1208,11 @@ mod tests {
         // `struct { long double }` (X87, X87UP): memory as an argument,
         // `st(0)` as a return; any other scalar beside it makes it MEMORY
         let lone = AbiParam::agg(16, 16, AggBytes { x87: 0xffff, ..AggBytes::NONE });
-        let mixed = AbiParam::agg(16, 16, AggBytes { int: 0x000f, x87: 0xffff, float: 0 });
+        let mixed = AbiParam::agg(
+            16,
+            16,
+            AggBytes { int: 0x000f, x87: 0xffff, ..AggBytes::NONE },
+        );
         assert_eq!(SysV64::classify_agg(lone), Some(AggClass::X87));
         assert_eq!(SysV64::classify_agg(mixed), Some(AggClass::Memory));
         let sig = Signature {

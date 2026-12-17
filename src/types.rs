@@ -1085,16 +1085,19 @@ pub struct AbiParam {
 /// pointer scalars (`int`), which SSE floating-point ones (`float`), and
 /// which an x87 `long double` covers, padding included (`x87`), one bit per
 /// byte: the layout facts the psABI's eightbyte classification (§3.2.3)
-/// merges. Bytes beyond 16 are irrelevant to it.
+/// merges. Bytes beyond 16 are irrelevant to it. `complex_x87` marks a
+/// `long double _Complex` value itself (class COMPLEX_X87), which a
+/// structure merely containing one never is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct AggBytes {
     pub int: u16,
     pub float: u16,
     pub x87: u16,
+    pub complex_x87: bool,
 }
 
 impl AggBytes {
-    pub const NONE: Self = Self { int: 0, float: 0, x87: 0 };
+    pub const NONE: Self = Self { int: 0, float: 0, x87: 0, complex_x87: false };
 }
 
 impl AbiParam {

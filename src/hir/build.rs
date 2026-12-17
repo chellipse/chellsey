@@ -14,10 +14,11 @@ use super::types::*;
 use crate::ast::{CType, Conv, IntTy, Layout};
 use crate::checked::{
     self, AggExpr, AggExprKind, ArrayInit, AtomicCmpXchgOp, AtomicDesired, AtomicFetchOp,
-    AtomicRmwChecked, AtomicVoid, BreakTarget, CallArg, CheckedFuncTy, ForInit, InitValue, IntUnOp,
-    LabelInfo, LabelKind, LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, ParamTy, Place,
-    PlaceKind, PtrStepDir, ScalarTy, Stmt, StmtKind, SyncCmpXchgOp, UpdateOp, UpdateYield, ValExpr,
-    ValExprKind, ValueTy, VoidExpr, VoidExprKind,
+    AtomicRmwChecked, AtomicVoid, BreakTarget, CallArg, CheckedFuncTy, ComplexExpr, ComplexKind,
+    ComplexOperand, ForInit, InitValue, IntUnOp, LabelInfo, LabelKind,
+    LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, ParamTy, Place, PlaceKind, PtrStepDir,
+    ScalarTy, Stmt, StmtKind, SyncCmpXchgOp, UpdateOp, UpdateYield, ValExpr, ValExprKind, ValueTy,
+    VoidExpr, VoidExprKind, complex_layout,
 };
 use crate::diagnostic::Span;
 use crate::types::{AggBytes, BitField, Id};
@@ -234,6 +235,8 @@ fn lower_sig(fty: &CheckedFuncTy) -> Signature {
 fn record_param(ty: &CType, layout: Layout) -> AbiParam {
     let mut bytes = AggBytes::default();
     agg_bytes(ty, 0, &mut bytes);
+    // a `long double _Complex` itself is class COMPLEX_X87 (psABI §3.2.3)
+    bytes.complex_x87 = ty.complex_real() == Some(&CType::LongDouble);
     AbiParam::agg(layout.size as usize, layout.align as usize, bytes)
 }
 
@@ -265,6 +268,12 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
             for i in 0..n.unwrap_or(0) {
                 agg_bytes(elem, offset + i * size, bytes);
             }
+        }
+        // classified as its two parts (psABI §3.2.3: `struct { T re, im; }`)
+        CType::Complex(real) => {
+            let size = real.layout().expect("real types are complete").size;
+            agg_bytes(real, offset, bytes);
+            agg_bytes(real, offset + size, bytes);
         }
         scalar => {
             let size = scalar.layout().expect("members are complete").size;
@@ -650,6 +659,10 @@ impl<'a> FnGen<'a> {
                 let dst = self.place_addr(items, &HirPlace::Slot(slot), span);
                 self.store_ptr_raw(items, dst, out_bits, int_ty, span);
                 dst
+            }
+            AggExprKind::Complex(c) => {
+                let parts = self.complex_parts_of(items, c, span);
+                self.complex_temp(items, parts, c.real(), span)
             }
             // an aggregate result's storage belongs to the call (the ABI
             // decides where it lives); its `dst` is that storage's address
@@ -2193,7 +2206,259 @@ impl<'a> FnGen<'a> {
                     Value::Temp(obs)
                 }
             }
+            // nonzero unless both parts are zero (a NaN part is nonzero)
+            ValExprKind::ComplexTest { expr, real } => {
+                let (re, im) = self.complex_value(items, expr, *real);
+                let re = self.test_nonzero(items, re, *real, span);
+                let im = self.test_nonzero(items, im.expect("a complex value"), *real, span);
+                self.emit_int_bin(items, IBinOp::Or, re, im, ty, span)
+            }
+            // equal when both parts are; a real operand's imaginary part
+            // is zero (6.5.9p4)
+            ValExprKind::ComplexCmp { ne, lhs, rhs, real } => {
+                let (a, b) = self.complex_operand(items, lhs, *real);
+                let (c, d) = self.complex_operand(items, rhs, *real);
+                let zero = Value::FConst(0.0);
+                let (pred, join) = if *ne {
+                    (FPred::UNe, IBinOp::Or)
+                } else {
+                    (FPred::OEq, IBinOp::And)
+                };
+                let re = self.emit_fcmp(items, pred, a, c, *real, span);
+                let im = self.emit_fcmp(
+                    items,
+                    pred,
+                    b.unwrap_or(zero),
+                    d.unwrap_or(zero),
+                    *real,
+                    span,
+                );
+                self.emit_int_bin(items, join, re, im, ty, span)
+            }
         }
+    }
+
+    fn emit_fcmp(
+        &mut self,
+        items: &mut Vec<Item>,
+        pred: FPred,
+        lhs: Value,
+        rhs: Value,
+        ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        let dst = self.new_temp();
+        let ty = ty.machine_ty();
+        self.emit(
+            items,
+            InstKind::FCmp { dst, pred, lhs, rhs, ty, mode: FpMode::Strict },
+            span,
+        );
+        Value::Temp(dst)
+    }
+
+    // ----- complex values: two parts, held in storage like an array --------
+
+    // The parts of the complex value of real type `real` at `addr`.
+    fn complex_parts(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        real: ScalarTy,
+        volatile: bool,
+        span: &Span,
+    ) -> (Value, Value) {
+        let ty = real.machine_ty();
+        let im_addr = self.offset_addr(items, addr, ty.size() as u64, span);
+        let mut load = |this: &mut Self, addr| {
+            let dst = this.new_temp();
+            let kind = InstKind::LoadPtr { dst, addr, ty, signed: false, volatile };
+            this.emit(items, kind, span);
+            Value::Temp(dst)
+        };
+        let re = load(self, addr);
+        let im = load(self, im_addr);
+        (re, im)
+    }
+
+    fn store_complex(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        (re, im): (Value, Value),
+        real: ScalarTy,
+        volatile: bool,
+        span: &Span,
+    ) {
+        let ty = real.machine_ty();
+        let im_addr = self.offset_addr(items, addr, ty.size() as u64, span);
+        self.emit(
+            items,
+            InstKind::StorePtr { addr, val: re, ty, volatile },
+            span,
+        );
+        self.emit(
+            items,
+            InstKind::StorePtr { addr: im_addr, val: im, ty, volatile },
+            span,
+        );
+    }
+
+    // The parts of a complex expression's value; `real` is its real type.
+    // The value of a complex operation is computed directly; any other
+    // complex expression is read from the storage it evaluates to.
+    fn complex_value(
+        &mut self,
+        items: &mut Vec<Item>,
+        e: &AggExpr,
+        real: ScalarTy,
+    ) -> (Value, Option<Value>) {
+        let span = &e.span;
+        let (re, im) = match e.kind() {
+            AggExprKind::Complex(c) => self.complex_parts_of(items, c, span),
+            AggExprKind::Place(place) if !place.atomic() => {
+                let p = self.place(items, place, span);
+                let addr = self.place_addr(items, &p, span);
+                self.complex_parts(items, addr, real, place.volatile(), span)
+            }
+            _ => {
+                let addr = self.agg(items, e);
+                self.complex_parts(items, addr, real, false, span)
+            }
+        };
+        (re, Some(im))
+    }
+
+    // An operand of a complex operation: a real one has no imaginary part
+    // (`None`), so none of its zero ever enters the arithmetic (Annex G.5.1)
+    fn complex_operand(
+        &mut self,
+        items: &mut Vec<Item>,
+        operand: &ComplexOperand,
+        real: ScalarTy,
+    ) -> (Value, Option<Value>) {
+        match operand {
+            ComplexOperand::Real(v) => (self.val(items, v), None),
+            ComplexOperand::Complex(e) => self.complex_value(items, e, real),
+        }
+    }
+
+    fn fneg(&mut self, items: &mut Vec<Item>, val: Value, ty: ScalarTy, span: &Span) -> Value {
+        let dst = self.new_temp();
+        let ty = ty.machine_ty();
+        self.emit(
+            items,
+            InstKind::FNeg { dst, val, ty, mode: FpMode::Strict },
+            span,
+        );
+        Value::Temp(dst)
+    }
+
+    // `l op r` at real type `real`, part by part, where a real side (no
+    // imaginary part) meets only the parts it must (Annex G.5.1).
+    fn complex_arith(
+        &mut self,
+        items: &mut Vec<Item>,
+        op: FBinOp,
+        real: ScalarTy,
+        (a, b): (Value, Option<Value>),
+        (c, d): (Value, Option<Value>),
+        span: &Span,
+    ) -> (Value, Option<Value>) {
+        let re = self.emit_float_bin(items, op, a, c, real, span);
+        let im = match (op, b, d) {
+            (FBinOp::Add | FBinOp::Sub, Some(b), Some(d)) => {
+                Some(self.emit_float_bin(items, op, b, d, real, span))
+            }
+            (FBinOp::Add | FBinOp::Sub, Some(b), None) => Some(b),
+            (FBinOp::Add, None, Some(d)) => Some(d),
+            (FBinOp::Sub, None, Some(d)) => Some(self.fneg(items, d, real, span)),
+            (FBinOp::Mul | FBinOp::Div, Some(b), None) => {
+                Some(self.emit_float_bin(items, op, b, c, real, span))
+            }
+            (FBinOp::Mul, None, Some(d)) => Some(self.emit_float_bin(items, op, a, d, real, span)),
+            (_, None, None) => None,
+            (FBinOp::Mul | FBinOp::Div, _, Some(_)) => {
+                unreachable!("sema rejects complex `*` and `/` (TBD)")
+            }
+        };
+        (re, im)
+    }
+
+    // The parts of a complex operation's value.
+    fn complex_parts_of(
+        &mut self,
+        items: &mut Vec<Item>,
+        c: &ComplexExpr,
+        span: &Span,
+    ) -> (Value, Value) {
+        let real = c.real();
+        match c.kind() {
+            ComplexKind::Make { re, im } => (self.val(items, re), self.val(items, im)),
+            ComplexKind::Convert { expr, from } => {
+                let (re, im) = self.complex_value(items, expr, *from);
+                let re = self.convert(items, re, *from, real, span);
+                let im = self.convert(items, im.expect("a complex value"), *from, real, span);
+                (re, im)
+            }
+            ComplexKind::Neg(expr) => {
+                let (re, im) = self.complex_value(items, expr, real);
+                let re = self.fneg(items, re, real, span);
+                (
+                    re,
+                    self.fneg(items, im.expect("a complex value"), real, span),
+                )
+            }
+            ComplexKind::Conj(expr) => {
+                let (re, im) = self.complex_value(items, expr, real);
+                (
+                    re,
+                    self.fneg(items, im.expect("a complex value"), real, span),
+                )
+            }
+            ComplexKind::Bin { op, lhs, rhs } => {
+                let l = self.complex_operand(items, lhs, real);
+                let r = self.complex_operand(items, rhs, real);
+                let (re, im) = self.complex_arith(items, *op, real, l, r, span);
+                (re, im.expect("a complex operand keeps an imaginary part"))
+            }
+            // as `lower_update` orders a scalar one: the rhs first, then
+            // the place, read once and written once
+            ComplexKind::Update { lhs, op, comp, rhs, yield_val } => {
+                let r = self.complex_operand(items, rhs, *comp);
+                let place = self.place(items, lhs, span);
+                let addr = self.place_addr(items, &place, span);
+                let volatile = lhs.volatile();
+                let (a, b) = self.complex_parts(items, addr, real, volatile, span);
+                let l = (
+                    self.convert(items, a, real, *comp, span),
+                    Some(self.convert(items, b, real, *comp, span)),
+                );
+                let (re, im) = self.complex_arith(items, *op, *comp, l, r, span);
+                let re = self.convert(items, re, *comp, real, span);
+                let im = im.expect("a complex place keeps an imaginary part");
+                let im = self.convert(items, im, *comp, real, span);
+                self.store_complex(items, addr, (re, im), real, volatile, span);
+                match yield_val {
+                    UpdateYield::Old => (a, b),
+                    UpdateYield::New => (re, im),
+                }
+            }
+        }
+    }
+
+    // A fresh temporary holding the complex value `parts`: its address.
+    fn complex_temp(
+        &mut self,
+        items: &mut Vec<Item>,
+        parts: (Value, Value),
+        real: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        let slot = self.new_local(agg_storage_ty(complex_layout(real)), false);
+        let addr = self.place_addr(items, &HirPlace::Slot(slot), span);
+        self.store_complex(items, addr, parts, real, false, span);
+        addr
     }
 
     fn lower_short_circuit(
@@ -2252,6 +2517,22 @@ impl<'a> FnGen<'a> {
         let operand = match op {
             UpdateOp::Int { rhs, .. } | UpdateOp::Float { rhs, .. } => self.val(items, rhs),
             UpdateOp::PtrStep { index, .. } => self.val(items, index),
+            // a real place with a complex rhs: the real part of the complex
+            // result converts back (6.5.16.2p3)
+            UpdateOp::Complex { op, comp, rhs } => {
+                let rhs = self.complex_value(items, rhs, *comp);
+                let place = self.place(items, lhs, span);
+                let cur = self.read_place(items, &place, ty, lhs.volatile(), span);
+                let lhs_c = (self.convert(items, cur, ty, *comp, span), None);
+                let (re, _) = self.complex_arith(items, *op, *comp, lhs_c, rhs, span);
+                let next = self.convert(items, re, *comp, ty, span);
+                let mty = ty.machine_ty();
+                let stored = self.write_place(items, &place, next, mty, lhs.volatile(), span);
+                return match yield_val {
+                    UpdateYield::Old => cur,
+                    UpdateYield::New => stored,
+                };
+            }
         };
         let place = self.place(items, lhs, span);
         let cur = self.read_place(items, &place, ty, lhs.volatile(), span);
@@ -2507,6 +2788,7 @@ impl<'a> FnGen<'a> {
                 let res = self.emit_float_bin(items, *op, cur_c, operand, *comp_ty, span);
                 self.convert(items, res, *comp_ty, ty, span)
             }
+            UpdateOp::Complex { .. } => unreachable!("`lower_update` computes complex updates"),
         }
     }
 
@@ -2661,6 +2943,7 @@ impl<'a> FnGen<'a> {
         let operand = match op {
             UpdateOp::Int { rhs, .. } | UpdateOp::Float { rhs, .. } => self.val(items, rhs),
             UpdateOp::PtrStep { index, .. } => self.val(items, index),
+            UpdateOp::Complex { .. } => unreachable!("sema rejects complex atomic updates"),
         };
         let place = self.place(items, lhs, span);
         let addr = self.place_addr(items, &place, span);
@@ -2684,7 +2967,7 @@ impl<'a> FnGen<'a> {
                     };
                     Some((rmw, delta))
                 }
-                UpdateOp::Float { .. } => None,
+                UpdateOp::Float { .. } | UpdateOp::Complex { .. } => None,
             };
             if let Some((rmw_op, val)) = direct {
                 let dst = self.new_temp();
@@ -2713,6 +2996,7 @@ impl<'a> FnGen<'a> {
         let op_ty = match op {
             UpdateOp::Int { rhs, .. } | UpdateOp::Float { rhs, .. } => rhs.ty(),
             UpdateOp::PtrStep { index, .. } => index.ty(),
+            UpdateOp::Complex { .. } => unreachable!("sema rejects complex atomic updates"),
         };
         if !lock_free_size(ty.machine_ty().size()) {
             return self

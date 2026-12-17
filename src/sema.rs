@@ -13,10 +13,10 @@ use crate::ast::{
     StorageClass, StorageSpecs, TranslationUnit, UnOp, VA_LIST,
 };
 use crate::checked::{
-    self, AggExpr, AtomicDesired, AtomicFetchOp, BreakTarget, CallArg, Callee, CheckedFuncTy,
-    ForInit, InitValue, IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy, ParamTy, Place,
-    PlaceKind, Program, ProgramInfo, PtrStepDir, ScalarCType, ScalarTy, StaticObj, UpdateYield,
-    ValExpr, ValExprKind, ValueTy, VoidExpr,
+    self, AggExpr, AggExprKind, AtomicDesired, AtomicFetchOp, BreakTarget, CallArg, Callee,
+    CheckedFuncTy, ComplexKind, ComplexOperand, ForInit, InitValue, IntUnOp, LabelKind, LocalDecl,
+    LogicOp, ObjectTy, ParamTy, Place, PlaceKind, Program, ProgramInfo, PtrStepDir, ScalarCType,
+    ScalarTy, StaticObj, UpdateYield, ValExpr, ValExprKind, ValueTy, VoidExpr, complex_layout,
 };
 use crate::diagnostic::{DiagOptions, Error, Span, Warning};
 use crate::types::{
@@ -743,6 +743,10 @@ impl CheckedVal {
             || (self.scalar_ty().int().is_some() && self.const_val.is_zero())
     }
 
+    fn is_arithmetic(&self) -> bool {
+        matches!(self.val_ty(), ValTy::Int(_) | ValTy::Float(_))
+    }
+
     fn into_ptr(self) -> std::result::Result<(ValExpr, CType), CType> {
         match self.ptr {
             Some(p) => Ok((self.val, p.pointee)),
@@ -785,6 +789,9 @@ enum PlaceTy {
     Void,
     // a structure or union, qualifiers included (complete or not)
     Record(CType),
+    // a complex object, qualifiers included: arithmetic, but held in
+    // storage like an aggregate
+    Complex(CType),
 }
 
 impl PlaceTy {
@@ -793,6 +800,7 @@ impl PlaceTy {
             array @ (CType::Array(..) | CType::Vla(..)) => Self::Array(array.clone()),
             CType::Void => Self::Void,
             CType::Record(_) => Self::Record(ty.clone()),
+            CType::Complex(_) => Self::Complex(ty.clone()),
             _ => Self::Scalar(ty.clone()),
         }
     }
@@ -802,6 +810,7 @@ impl PlaceTy {
             CType::Void => Self::Void,
             array @ (CType::Array(..) | CType::Vla(..)) => Self::Array(array.clone()),
             CType::Record(_) => Self::Record(ty),
+            CType::Complex(_) => Self::Complex(ty),
             CType::Int(_)
             | CType::Enum(_)
             | CType::Ptr(_)
@@ -825,7 +834,7 @@ impl PlaceTy {
     // (6.7.4p8): its lvalue type, or an array's element type, is volatile
     fn volatile(&self) -> bool {
         match self {
-            Self::Scalar(ty) | Self::Record(ty) => is_volatile_object(ty),
+            Self::Scalar(ty) | Self::Record(ty) | Self::Complex(ty) => is_volatile_object(ty),
             Self::Array(array) => is_volatile_object(array),
             Self::Func(_) | Self::Void => false,
         }
@@ -837,7 +846,7 @@ impl PlaceTy {
 
     fn into_ctype(self) -> CType {
         match self {
-            Self::Scalar(s) | Self::Record(s) | Self::Array(s) => s,
+            Self::Scalar(s) | Self::Record(s) | Self::Complex(s) | Self::Array(s) => s,
             Self::Func(sig) => CType::Func(Box::new(sig)),
             Self::Void => CType::Void,
         }
@@ -1942,6 +1951,10 @@ impl Sema {
                     "storage size of `{name}` isn't known (incomplete type `{ty}`)"
                 ))),
             },
+            complex @ CType::Complex(_) => {
+                let layout = complex.layout().expect("complex types are complete");
+                Ok((ty, ObjectTy::Record { ty: complex, layout }))
+            }
             CType::Enum(e) if e.0.underlying().is_none() => Err(span.clone().into_error(anyhow!(
                 "variable `{name}` declared with incomplete type `{ty}`"
             ))),
@@ -2880,7 +2893,7 @@ impl Sema {
                         .span
                         .into_error(anyhow!("parameter has incomplete type `{ty}`")));
                 }
-                let (scalar_cty, obj_ty, scalar) = if ty.record().is_some() {
+                let (scalar_cty, obj_ty, scalar) = if ty.is_agg_value() {
                     // A declaration may name a record that is still
                     // incomplete (6.7.6.3p12); a definition requires it
                     // complete (`check_complete_signature`), so this
@@ -3228,6 +3241,7 @@ impl Sema {
             | ExprKind::SizeofExpr { expr }
             | ExprKind::AlignofExpr { expr }
             | ExprKind::VaArg { ap: expr, .. }
+            | ExprKind::Part { expr, .. }
             | ExprKind::Member { expr, .. } => self.collect_labels_expr(expr, func),
             ExprKind::Offsetof { path, .. } => {
                 for step in path {
@@ -3270,6 +3284,7 @@ impl Sema {
             | ExprKind::IntLit { .. }
             | ExprKind::FloatLit { .. }
             | ExprKind::LongDoubleLit { .. }
+            | ExprKind::Imaginary { .. }
             | ExprKind::StrLit { .. }
             | ExprKind::Ident { .. }
             | ExprKind::SizeofType { .. }
@@ -3990,6 +4005,11 @@ impl Sema {
                     kind: ExprKind::IntLit { value: 0, ty: IntTy::Int },
                     span: span.clone(),
                 };
+                if ty.is_complex() {
+                    let zero = self.check_maybe_void(zero)?;
+                    self.init_value(ty, offset, zero, span, &mut rest, out)?;
+                    return Ok(1);
+                }
                 out.stores
                     .push((offset, InitValue::Scalar(self.init_scalar(ty, zero)?)));
                 return Ok(1);
@@ -4266,7 +4286,27 @@ impl Sema {
                 self.init_value(elem, offset, value, span, rest, out)?;
                 self.fill_elided(elem, *len, offset, 1, rest, out)?;
             }
+            // a complex object takes an arithmetic value, converted
+            (CType::Complex(real), value) => {
+                let real = scalar_ty_of(real);
+                let operand = match value {
+                    CheckedOptVal::Val(v) if v.is_arithmetic() => Operand::Real(v),
+                    CheckedOptVal::Agg(a) if a.ty.is_complex() => Operand::Complex(a),
+                    other => {
+                        return Err(span
+                            .clone()
+                            .into_error(incompatible_assign(&opt_ctype(&other), ty)));
+                    }
+                };
+                out.stores
+                    .push((offset, InitValue::Agg(to_complex(operand, real))));
+            }
             (_, CheckedOptVal::Val(v)) => {
+                out.stores
+                    .push((offset, InitValue::Scalar(self.convert_assign(ty, v)?.val)));
+            }
+            (_, CheckedOptVal::Agg(a)) if a.ty.is_complex() && ty.is_arithmetic() => {
+                let v = complex_to_real(a, ty);
                 out.stores
                     .push((offset, InitValue::Scalar(self.convert_assign(ty, v)?.val)));
             }
@@ -4443,6 +4483,12 @@ impl Sema {
         out: &mut InitBuf,
     ) -> Result<()> {
         let (mty, moffset, bits) = self.member_slot(ty, offset, index, span, out)?;
+        let value = match value {
+            CheckedOptVal::Agg(a) if bits.is_some() && a.ty.is_complex() => {
+                CheckedOptVal::Val(complex_to_real(a, &mty))
+            }
+            value => value,
+        };
         match (bits, value) {
             (Some(bits), CheckedOptVal::Val(v)) => {
                 let value = self.convert_assign(&mty, v)?.val;
@@ -4911,7 +4957,7 @@ impl Sema {
 
     /// A scalar initializer expression, converted as by assignment (6.7.10p12).
     fn init_scalar(&mut self, ty: &CType, expr: Expr) -> Result<ValExpr> {
-        let v = self.check_val(expr)?;
+        let v = self.check_val_as(expr, ty)?;
         Ok(self.convert_assign(ty, v)?.val)
     }
 
@@ -4981,7 +5027,11 @@ impl Sema {
             // compound literal (whose own list `init_sub` flattens against
             // a scalar or record object) flattens as an automatic object's
             // does (6.7.10p11); every store must then be constant
-            Initializer::Expr(e) if !string && !matches!(e.kind, ExprKind::CompoundLit(..)) => e,
+            Initializer::Expr(e)
+                if !string && !ty.is_complex() && !matches!(e.kind, ExprKind::CompoundLit(..)) =>
+            {
+                e
+            }
             init => {
                 let mut stores = Vec::new();
                 let previous = std::mem::replace(&mut self.in_static_init, true);
@@ -5036,7 +5086,7 @@ impl Sema {
             return Err(span.into_error(anyhow!("initializer element is not constant")));
         }
         // initialization converts as assignment does (6.7.10p12)
-        let init_val = self.check_val(init)?;
+        let init_val = self.check_val_as(init, &ty)?;
         let v = self.convert_assign(&ty, init_val)?;
         let sty = v.scalar_ty();
         let value = match sty {
@@ -5249,7 +5299,7 @@ impl Sema {
             }
             StmtKind::Expr(expr) => Ok(checked::Stmt::expr(self.check_void(expr)?.expr, span)),
             StmtKind::If { cond, then, els } => {
-                let cond = self.check_val(cond)?.val;
+                let cond = self.check_test(cond)?.val;
                 let then = self.check_stmt(*then, func, ret)?;
                 let els = match els {
                     Some(e) => Some(self.check_stmt(*e, func, ret)?),
@@ -5259,7 +5309,7 @@ impl Sema {
             }
             StmtKind::While { cond, body } => {
                 let id = self.next_loop_id();
-                let cond = self.check_val(cond)?.val;
+                let cond = self.check_test(cond)?.val;
                 let body = self.check_loop_body(id, *body, func, ret)?;
                 Ok(checked::Stmt::while_(id, cond, body, span))
             }
@@ -5268,7 +5318,7 @@ impl Sema {
                 // Body first (it always runs once), then the controlling
                 // expression, which lives in the enclosing scope.
                 let body = self.check_loop_body(id, *body, func, ret)?;
-                let cond = self.check_val(cond)?.val;
+                let cond = self.check_test(cond)?.val;
                 Ok(checked::Stmt::do_while(id, body, cond, span))
             }
             StmtKind::For { init, cond, step, body } => {
@@ -5419,7 +5469,7 @@ impl Sema {
                 None => None,
             };
             let cond = match cond {
-                Some(c) => Some(this.check_val(c)?.val),
+                Some(c) => Some(this.check_test(c)?.val),
                 None => None,
             };
             let step = match step {
@@ -5488,11 +5538,11 @@ impl Sema {
                     )),
                 }
             }
-            (Some(expr), Some(ret)) if ret.record().is_some() => {
+            (Some(expr), Some(ret)) if ret.is_agg_value() => {
                 Ok(checked::Stmt::ret_agg(self.check_agg(expr, ret)?, span))
             }
             (Some(expr), Some(ret)) => {
-                let checked = self.check_val(expr)?;
+                let checked = self.check_val_as(expr, ret)?;
                 // converts to the return type as if by assignment (6.8.6.4p3)
                 Ok(checked::Stmt::ret(
                     Some(self.convert_assign(ret, checked)?.val),
@@ -5534,6 +5584,16 @@ impl Sema {
     /// have a compatible type.
     fn check_agg(&mut self, expr: Expr, dst: &CType) -> Result<AggExpr> {
         let span = expr.span.clone();
+        // a complex `dst` takes any arithmetic value (6.5.16.1p1)
+        if let Some(real) = dst.complex_real() {
+            let real = scalar_ty_of(real);
+            return match self.check_operand(expr)? {
+                Operand::Real(v) if !v.is_arithmetic() => {
+                    Err(span.into_error(incompatible_assign(&v.to_ctype(), dst)))
+                }
+                src => Ok(to_complex(src, real)),
+            };
+        }
         let src = match self.check_maybe_void(expr)? {
             CheckedOptVal::Agg(a) if a.ty.compatible(dst.unatomic()) => {
                 return Ok(a.expr);
@@ -5541,6 +5601,253 @@ impl Sema {
             other => opt_ctype(&other),
         };
         Err(span.into_error(incompatible_assign(&src, dst)))
+    }
+
+    /// Check an operand of an arithmetic or scalar operator: a real
+    /// scalar, or a complex value (which is held in storage). Anything else
+    /// is rejected as `check_val` rejects it.
+    fn check_operand(&mut self, expr: Expr) -> Result<Operand> {
+        let span = expr.span.clone();
+        match self.check_maybe_void(expr)? {
+            CheckedOptVal::Val(v) => Ok(Operand::Real(v)),
+            CheckedOptVal::Agg(a) if a.ty.is_complex() => Ok(Operand::Complex(a)),
+            CheckedOptVal::Void(_) => {
+                Err(span.into_error(anyhow!("void value not ignored as it ought to be")))
+            }
+            CheckedOptVal::Agg(a) => {
+                Err(span.into_error(anyhow!("`{}` value used where a scalar is required", a.ty)))
+            }
+        }
+    }
+
+    /// `check_val` for a value about to convert as if by assignment to
+    /// `dst`: a complex value converts to a real or integer `dst` here
+    /// (6.3.1.7p2).
+    fn check_val_as(&mut self, expr: Expr, dst: &CType) -> Result<CheckedVal> {
+        let operand = self.check_operand(expr)?;
+        operand_as(operand, dst)
+    }
+
+    /// A scalar tested against zero: a controlling expression, or an
+    /// operand of `!`, `&&`, `||` or `?:`. A complex one is false only if
+    /// both its parts are zero (6.3.1.2).
+    fn check_test(&mut self, expr: Expr) -> Result<CheckedVal> {
+        match self.check_operand(expr)? {
+            Operand::Real(v) => Ok(v),
+            Operand::Complex(c) => {
+                let real = complex_real_sty(&c.ty);
+                let span = c.expr.span.clone();
+                let test = ValExpr::complex_test(c.expr, real, span);
+                Ok(CheckedVal::int(test, ConstVal::NotIce))
+            }
+        }
+    }
+
+    /// A binary operator with a complex operand (6.5.5–6.5.9): `+ - * /`
+    /// compute in the complex type of the operands' common real type
+    /// (6.3.1.8p1, a real operand staying real), `==`/`!=` compare in it,
+    /// and no other operator takes a complex operand.
+    fn check_complex_binary(
+        &mut self,
+        op: BinOp,
+        l: Operand,
+        r: Operand,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        let fop = match op {
+            BinOp::Add => Some(FBinOp::Add),
+            BinOp::Sub => Some(FBinOp::Sub),
+            BinOp::Mul => Some(FBinOp::Mul),
+            BinOp::Div => Some(FBinOp::Div),
+            _ => None,
+        };
+        let compares = matches!(op, BinOp::Eq | BinOp::Ne);
+        if !l.is_arithmetic() || !r.is_arithmetic() || (fop.is_none() && !compares) {
+            return Err(span.into_error(anyhow!(
+                "invalid operands to binary `{op}` (`{}` and `{}`)",
+                l.ctype(),
+                r.ctype()
+            )));
+        }
+        let real = float_common(l.real_sty(), r.real_sty());
+        let (lhs, rhs) = (complex_operand(l, real), complex_operand(r, real));
+        let Some(fop) = fop else {
+            let val = ValExpr::complex_cmp(op == BinOp::Ne, lhs, rhs, real, span);
+            return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
+        };
+        check_annex_g(fop, lhs.is_complex(), rhs.is_complex(), &span)?;
+        let expr = AggExpr::complex(ComplexKind::Bin { op: fop, lhs, rhs }, real, span);
+        Ok(CheckedOptVal::Agg(CheckedAgg {
+            expr,
+            ty: complex_of(real),
+        }))
+    }
+
+    /// `+z`, `-z`, and GNU `~z` (the conjugate); `!z` is `check_test`'s.
+    fn check_complex_unary(
+        &mut self,
+        op: UnOp,
+        c: CheckedAgg,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        let real = complex_real_sty(&c.ty);
+        let expr = match op {
+            UnOp::Plus => c.expr.with_span(span),
+            UnOp::Neg => AggExpr::complex(ComplexKind::Neg(c.expr), real, span),
+            UnOp::BitNot => {
+                self.warn_pedantic(
+                    span.clone(),
+                    "ISO C does not support `~` for complex conjugation",
+                );
+                AggExpr::complex(ComplexKind::Conj(c.expr), real, span)
+            }
+            UnOp::Not => unreachable!("`!` tests its operand"),
+        };
+        Ok(CheckedOptVal::Agg(CheckedAgg { expr, ty: c.ty }))
+    }
+
+    // `lhs op= rhs`, `++lhs`, `lhs--`, ... where the place or `rhs` is
+    // complex (6.5.16.2p3): the update computes in the complex type of the
+    // two sides' common real type, and stores the result converted to the
+    // place's type.
+    fn build_complex_update(
+        &mut self,
+        target: CheckedPlace,
+        op: BinOp,
+        rhs: Operand,
+        yield_val: UpdateYield,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        let place_ty = check_modifiable(&target)?;
+        let value_ty = place_ty.unatomic().clone();
+        let fop = match op {
+            BinOp::Add => Some(FBinOp::Add),
+            BinOp::Sub => Some(FBinOp::Sub),
+            BinOp::Mul => Some(FBinOp::Mul),
+            BinOp::Div => Some(FBinOp::Div),
+            _ => None,
+        };
+        let (Some(fop), true, true) = (fop, rhs.is_arithmetic(), value_ty.is_arithmetic()) else {
+            return Err(span.into_error(anyhow!(
+                "invalid operands to `{op}=` (`{place_ty}` and `{}`)",
+                rhs.ctype()
+            )));
+        };
+        if target.place.atomic() {
+            return Err(span.into_error(anyhow!(
+                "compound assignment of a complex value to an atomic object is not yet supported (TBD)"
+            )));
+        }
+        let place_real = value_ty.complex_real().map(scalar_ty_of);
+        let place_sty = place_real.unwrap_or_else(|| scalar_ty_of(&value_ty));
+        let comp = float_common(place_sty, rhs.real_sty());
+        let bits = target.place.bits();
+        let CheckedPlace { place, prelude, .. } = target;
+        match place_real {
+            Some(real) => {
+                let rhs = complex_operand(rhs, comp);
+                check_annex_g(fop, true, rhs.is_complex(), &span)?;
+                let update = ComplexKind::Update { lhs: place, op: fop, comp, rhs, yield_val };
+                let expr = AggExpr::complex(update, real, span.clone());
+                Ok(CheckedOptVal::Agg(CheckedAgg {
+                    expr: wrap_agg(prelude, expr, &span),
+                    ty: value_ty,
+                }))
+            }
+            None => {
+                check_annex_g(fop, false, true, &span)?;
+                let rhs = to_complex(rhs, comp);
+                let place_sty = scalar_ty_of(&place_ty);
+                let val = ValExpr::complex_update(
+                    place,
+                    place_sty,
+                    fop,
+                    comp,
+                    rhs,
+                    yield_val,
+                    span.clone(),
+                );
+                let val = wrap_val(prelude, val, &span);
+                Ok(CheckedOptVal::Val(match bits {
+                    Some(bits) => bit_field_value(val, &place_ty, bits),
+                    None => CheckedVal::from_scalar(val, value_ty, ConstVal::NotIce),
+                }))
+            }
+        }
+    }
+
+    // GNU `__real__ e` / `__imag__ e` of an lvalue: the part of a complex
+    // object, an lvalue of its real type; `__real__` of a real lvalue is
+    // that lvalue.
+    fn check_part_place(
+        &mut self,
+        imag: bool,
+        expr: Expr,
+        span: Span,
+        non_lvalue_msg: &str,
+        outer_span: &Span,
+    ) -> Result<CheckedPlace> {
+        let base = self.check_place(expr, non_lvalue_msg, outer_span, false)?;
+        match &base.ty {
+            PlaceTy::Complex(ty) => {
+                let real = ty.complex_real().expect("a complex place").clone();
+                let offset = if imag { layout_of(&real).size } else { 0 };
+                let part = CType::qualified(ty.quals(), real);
+                Ok(CheckedPlace {
+                    place: Place::member(base.place, offset),
+                    ty: PlaceTy::Scalar(part),
+                    span,
+                    ..base
+                })
+            }
+            PlaceTy::Scalar(ty) if !imag && ty.is_arithmetic() => Ok(base),
+            _ => Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}"))),
+        }
+    }
+
+    // `__real__ e` / `__imag__ e` as a value: a part of a complex value, or
+    // a real (arithmetic) value itself or a zero of its type.
+    fn check_part(&mut self, imag: bool, expr: Expr, span: Span) -> Result<CheckedOptVal> {
+        let which = if imag { "__imag__" } else { "__real__" };
+        match self.check_operand(expr)? {
+            Operand::Complex(c) => {
+                let real = complex_real_sty(&c.ty);
+                let offset = if imag {
+                    complex_layout(real).size / 2
+                } else {
+                    0
+                };
+                let place = Place::member(Place::agg(c.expr), offset);
+                let val = ValExpr::load(place, real, span);
+                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                    val,
+                    float_ctype(real),
+                    ConstVal::NotIce,
+                )))
+            }
+            Operand::Real(v) if !v.is_arithmetic() => Err(span.into_error(anyhow!(
+                "wrong type argument to `{which}` (have `{}`)",
+                v.to_ctype()
+            ))),
+            Operand::Real(v) if !imag => Ok(CheckedOptVal::Val(CheckedVal {
+                val: ValExpr::with_span(v.val, span),
+                ..v
+            })),
+            Operand::Real(v) => {
+                let ty = v.to_ctype().without_top_quals();
+                let zero = match v.scalar_ty() {
+                    ScalarTy::Int(i) => ValExpr::int_lit(0, i, span.clone()),
+                    real => zero_of(real, &span),
+                };
+                let lhs = VoidExpr::discard(v.val, span.clone());
+                let val = ValExpr::comma(lhs, zero, span);
+                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                    val,
+                    ty,
+                    ConstVal::NotIce,
+                )))
+            }
+        }
     }
 
     /// Check an expression evaluated strictly for its side effects (N3220 6.3.2.2).
@@ -5603,6 +5910,9 @@ impl Sema {
             ExprKind::Generic { ctrl, ctrl_span, assocs } => {
                 let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
                 return self.check_place(selected, non_lvalue_msg, outer_span, allow_func);
+            }
+            ExprKind::Part { imag, expr: inner } => {
+                self.check_part_place(imag, *inner, span, non_lvalue_msg, outer_span)?
             }
             _ => return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}"))),
         };
@@ -5690,7 +6000,7 @@ impl Sema {
                     return self.check_member_with_align(selected, name, false, span);
                 }
                 kind => match self.check_maybe_void(Expr { kind, span: base_span.clone() })? {
-                    CheckedOptVal::Agg(a) => CheckedPlace {
+                    CheckedOptVal::Agg(a) if a.ty.record().is_some() => CheckedPlace {
                         place: Place::agg(a.expr),
                         ty: PlaceTy::Record(a.ty),
                         span: base_span,
@@ -6224,6 +6534,20 @@ impl Sema {
                     ConstVal::NotIce,
                 )))
             }
+            // `0 + real·i`, of the complex type of `real`'s type
+            ExprKind::Imaginary { real } => {
+                self.warn_pedantic(span.clone(), "imaginary constants are a GNU extension");
+                let im = self.check_val(*real)?;
+                let real = im.scalar_ty();
+                let re = zero_of(real, &span);
+                let make = ComplexKind::Make { re, im: im.val };
+                let expr = AggExpr::complex(make, real, span);
+                Ok(CheckedOptVal::Agg(CheckedAgg {
+                    expr,
+                    ty: complex_of(real),
+                }))
+            }
+            ExprKind::Part { imag, expr: inner } => self.check_part(imag, *inner, span),
             ExprKind::Deref { expr: inner } => {
                 Ok(rvalue_conversion(self.check_deref(*inner, span)?)?)
             }
@@ -6304,8 +6628,9 @@ impl Sema {
             ExprKind::Assign { lhs, rhs } => {
                 let mut target =
                     self.check_place(*lhs, "left operand of `=` is not assignable", &span, false)?;
-                if let PlaceTy::Record(_) = target.ty {
-                    // structure assignment copies the whole object (6.5.16.1p2)
+                if let PlaceTy::Record(_) | PlaceTy::Complex(_) = target.ty {
+                    // structure assignment copies the whole object (6.5.16.1p2);
+                    // a complex one stores the value converted to its type
                     let place_ty = check_modifiable(&target)?;
                     let rhs = self.check_agg(*rhs, &place_ty)?;
                     let prelude = std::mem::take(&mut target.prelude);
@@ -6319,8 +6644,9 @@ impl Sema {
                         ty: place_ty.unatomic().clone(),
                     }));
                 }
-                let rhs = self.check_val(*rhs)?;
+                let rhs = self.check_operand(*rhs)?;
                 let place_ty = check_modifiable(&target)?;
+                let rhs = operand_as(rhs, &place_ty)?;
                 let rhs = self.convert_assign(&place_ty, rhs)?;
                 let bits = target.place.bits();
                 let prelude = std::mem::take(&mut target.prelude);
@@ -6435,8 +6761,9 @@ impl Sema {
         let ap = self.check_va_list(ap, "__builtin_va_arg")?;
         let (ty, bounds) = self.resolve_type_name(parsed, &span)?;
         let ty = ty.without_top_quals();
-        // a structure or union arrives as itself (by value, 6.5.2.2p7)
-        if ty.record().is_some() {
+        // a structure, union or complex value arrives as itself (by value,
+        // 6.5.2.2p7)
+        if ty.is_agg_value() {
             let Some(layout) = record_value_layout(&ty) else {
                 return Err(span.into_error(anyhow!("`va_arg` of incomplete type `{ty}`")));
             };
@@ -6711,6 +7038,7 @@ impl Sema {
                     | "__builtin_islessequal"
                     | "__builtin_islessgreater"
                     | "__builtin_isunordered"
+                    | "__builtin_complex"
             )
     }
 
@@ -6922,13 +7250,18 @@ impl Sema {
                 // the operand is unevaluated: checking it must not emit it
                 let float_const = matches!(
                     arg.kind,
-                    ExprKind::FloatLit { .. } | ExprKind::LongDoubleLit { .. }
+                    ExprKind::FloatLit { .. }
+                        | ExprKind::LongDoubleLit { .. }
+                        | ExprKind::Imaginary { .. }
                 );
                 let previous = std::mem::replace(&mut self.unevaluated, true);
-                let checked = self.check_val(arg);
+                let checked = self.check_operand(arg);
                 self.unevaluated = previous;
-                let checked = checked?;
-                let v = (float_const || !matches!(checked.const_val, ConstVal::NotIce)) as i64;
+                let folds = match checked? {
+                    Operand::Real(v) => !matches!(v.const_val, ConstVal::NotIce),
+                    Operand::Complex(_) => false,
+                };
+                let v = (float_const || folds) as i64;
                 Ok(CheckedOptVal::Val(CheckedVal::int(
                     ValExpr::int_lit(v, IntTy::Int, span.clone()),
                     ConstVal::Known(v),
@@ -7077,6 +7410,29 @@ impl Sema {
                 );
                 Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)))
             }
+            // `__builtin_complex(re, im)`: the complex value of two real
+            // floating operands of one type, whatever their signs (the
+            // `CMPLX` macros of 7.3.9.3 need it)
+            "__builtin_complex" => {
+                arity(2, &args)?;
+                let mut args = args.into_iter();
+                let re = self.check_val(args.next().unwrap())?;
+                let im = self.check_val(args.next().unwrap())?;
+                if !re.scalar_ty().is_float() || re.to_ctype() != im.to_ctype() {
+                    return Err(span.clone().into_error(anyhow!(
+                        "`__builtin_complex` needs two operands of one real floating type (have `{}` and `{}`)",
+                        re.to_ctype(),
+                        im.to_ctype()
+                    )));
+                }
+                let real = re.scalar_ty();
+                let make = ComplexKind::Make { re: re.val, im: im.val };
+                let expr = AggExpr::complex(make, real, span.clone());
+                Ok(CheckedOptVal::Agg(CheckedAgg {
+                    expr,
+                    ty: complex_of(real),
+                }))
+            }
             _ if Self::int_builtin_spec(name).is_some() => self.check_int_builtin(name, args, span),
             _ => {
                 let (plain, qsig) =
@@ -7204,6 +7560,11 @@ impl Sema {
         }
         if matches!(pointee.unatomic(), CType::Array(..) | CType::Func(_)) {
             return Err(span.into_error(anyhow!("invalid pointer target `{pointee}` in `{name}`")));
+        }
+        if pointee.is_complex() {
+            return Err(span.into_error(anyhow!(
+                "`{name}` on a complex object is not yet supported (TBD)"
+            )));
         }
         let Some(layout) = pointee.layout() else {
             return Err(span.into_error(anyhow!(
@@ -7907,7 +8268,9 @@ impl Sema {
     fn generic_ctrl_ty(&mut self, expr: Expr) -> Result<std::result::Result<CType, NarrowBits>> {
         fn place_ty(place: PlaceTy) -> CType {
             match place {
-                PlaceTy::Scalar(ty) | PlaceTy::Record(ty) => ty.unatomic().clone(),
+                PlaceTy::Scalar(ty) | PlaceTy::Record(ty) | PlaceTy::Complex(ty) => {
+                    ty.unatomic().clone()
+                }
                 PlaceTy::Array(array) => {
                     CType::Ptr(Box::new(array.pointee().expect("an array element").clone()))
                 }
@@ -8226,12 +8589,12 @@ impl Sema {
                 continue;
             };
             // each argument converts to its parameter's type as if by assignment (6.5.2.2p4)
-            if pty.record().is_some() {
+            if pty.is_agg_value() {
                 let expr = self.check_agg(arg, pty)?;
                 checked_args.push(CallArg::Agg(expr, pty.without_top_quals()));
                 continue;
             }
-            let v = self.check_val(arg)?;
+            let v = self.check_val_as(arg, pty)?;
             checked_args.push(CallArg::Val(self.convert_assign(pty, v)?.val));
         }
         match sig.ret.unatomic() {
@@ -8239,7 +8602,7 @@ impl Sema {
                 expr: VoidExpr::call(target, checked_args, span),
                 const_void: ConstVoid::NotIce,
             })),
-            _ if sig.ret.record().is_some() => {
+            _ if sig.ret.is_agg_value() => {
                 let ret = sig.ret.unatomic().clone();
                 let layout = ret.layout().expect("by-value records are complete");
                 Ok(CheckedOptVal::Agg(CheckedAgg {
@@ -8280,9 +8643,31 @@ impl Sema {
         els: Expr,
         span: Span,
     ) -> Result<CheckedOptVal> {
-        let cond = self.check_val(cond)?;
+        let cond = self.check_test(cond)?;
         let then = self.check_maybe_void(then)?;
         let els = self.check_maybe_void(els)?;
+        // a complex arm with another arithmetic one: both convert to the
+        // complex type of their common real type (6.5.15p5)
+        let complex = |v: &CheckedOptVal| matches!(v, CheckedOptVal::Agg(a) if a.ty.is_complex());
+        if complex(&then) || complex(&els) {
+            let operand = |v: CheckedOptVal| match v {
+                CheckedOptVal::Val(v) if v.is_arithmetic() => Ok(Operand::Real(v)),
+                CheckedOptVal::Agg(a) if a.ty.is_complex() => Ok(Operand::Complex(a)),
+                other => Err(opt_ctype(&other)),
+            };
+            let (t_ty, e_ty) = (opt_ctype(&then), opt_ctype(&els));
+            let (Ok(t), Ok(e)) = (operand(then), operand(els)) else {
+                return Err(span.into_error(anyhow!(
+                    "type mismatch in conditional expression (`{t_ty}` vs `{e_ty}`)"
+                )));
+            };
+            let real = float_common(t.real_sty(), e.real_sty());
+            let expr = AggExpr::cond(cond.val, to_complex(t, real), to_complex(e, real), span);
+            return Ok(CheckedOptVal::Agg(CheckedAgg {
+                expr,
+                ty: complex_of(real),
+            }));
+        }
         match (then, els) {
             (CheckedOptVal::Void(t), CheckedOptVal::Void(e)) => {
                 Ok(CheckedOptVal::Void(CheckedVoid {
@@ -8421,8 +8806,12 @@ impl Sema {
             &span,
             false,
         )?;
-        let rhs = self.check_val(rhs)?;
-        self.build_update(target, op, rhs, UpdateYield::New, span)
+        match self.check_operand(rhs)? {
+            Operand::Real(rhs) if !matches!(target.ty, PlaceTy::Complex(_)) => {
+                self.build_update(target, op, rhs, UpdateYield::New, span)
+            }
+            rhs => self.build_complex_update(target, op, rhs, UpdateYield::New, span),
+        }
     }
 
     fn check_inc_dec(
@@ -8448,6 +8837,9 @@ impl Sema {
         } else {
             UpdateYield::Old
         };
+        if let PlaceTy::Complex(_) = target.ty {
+            return self.build_complex_update(target, op, Operand::Real(one), yield_val, span);
+        }
         self.build_update(target, op, one, yield_val, span)
     }
 
@@ -8576,7 +8968,13 @@ impl Sema {
     }
 
     fn check_unary(&mut self, op: UnOp, inner: Expr, span: Span) -> Result<CheckedOptVal> {
-        let operand = self.check_val(inner)?;
+        let operand = match op {
+            UnOp::Not => self.check_test(inner)?,
+            _ => match self.check_operand(inner)? {
+                Operand::Real(v) => v,
+                Operand::Complex(c) => return self.check_complex_unary(op, c, span),
+            },
+        };
         match op {
             // a floating operand is not promoted; `-` flips its sign (6.5.4.3)
             UnOp::Plus | UnOp::Neg if operand.scalar_ty().is_float() => {
@@ -8667,13 +9065,43 @@ impl Sema {
                 const_void: ConstVoid::NotIce,
             }));
         }
+        // to a complex type from any arithmetic one (6.3.1.6, 6.3.1.7p1)
+        if let Some(real) = ty.complex_real() {
+            let real = scalar_ty_of(real);
+            let operand = self.check_operand(inner)?;
+            if !operand.is_arithmetic() {
+                return Err(
+                    span.into_error(anyhow!("cannot convert `{}` to `{ty}`", operand.ctype()))
+                );
+            }
+            let expr = to_complex(operand, real).with_span(span);
+            return Ok(CheckedOptVal::Agg(CheckedAgg {
+                expr,
+                ty: ty.without_top_quals(),
+            }));
+        }
         // a floating constant as the immediate operand of a cast (6.6p6)
         let (float_lit, long_double_lit) = match inner.kind {
             ExprKind::FloatLit { value, .. } => (Some(value), None),
             ExprKind::LongDoubleLit { value } => (None, Some(value)),
             _ => (None, None),
         };
-        let operand = self.check_val(inner)?;
+        let operand = match self.check_operand(inner)? {
+            Operand::Real(v) => v,
+            // from a complex type to a real or integer one (6.3.1.7p2)
+            Operand::Complex(c) => {
+                let CastTarget::Scalar(target) = resolve_cast_target(ty, &span)? else {
+                    unreachable!("void cast handled above");
+                };
+                if !target.is_arithmetic() {
+                    return Err(span.into_error(anyhow!("cannot convert `{}` to `{target}`", c.ty)));
+                }
+                let v = complex_to_real(c, &target);
+                let val = ValExpr::with_span(v.val, span);
+                let checked = CheckedVal::from_scalar(val, target, ConstVal::NotIce);
+                return Ok(CheckedOptVal::Val(checked));
+            }
+        };
         // `nullptr` casts to a pointer type or `bool`, never to another integer (6.3.1.2)
         if operand.is_nullptr()
             && let CType::Int(to) = ty
@@ -8730,10 +9158,9 @@ impl Sema {
         rhs: Expr,
         span: Span,
     ) -> Result<CheckedOptVal> {
-        let l = self.check_val(lhs)?;
-        let r = self.check_val(rhs)?;
-
         if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
+            let l = self.check_test(lhs)?;
+            let r = self.check_test(rhs)?;
             let logic = if op == BinOp::LogAnd {
                 LogicOp::And
             } else {
@@ -8743,6 +9170,10 @@ impl Sema {
             let val = ValExpr::logic(logic, l.val, r.val, span);
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, const_val)));
         }
+        let (l, r) = match (self.check_operand(lhs)?, self.check_operand(rhs)?) {
+            (Operand::Real(l), Operand::Real(r)) => (l, r),
+            (l, r) => return self.check_complex_binary(op, l, r, span),
+        };
 
         if l.scalar_ty().is_float() || r.scalar_ty().is_float() {
             return check_float_binary(op, l, r, span);
@@ -9413,9 +9844,11 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
         | ExprKind::IntLit { .. }
         | ExprKind::FloatLit { .. }
         | ExprKind::StrLit { .. }
+        | ExprKind::Imaginary { .. }
         | ExprKind::LongDoubleLit { .. } => false,
         ExprKind::Ident { name: n } => n == name,
         ExprKind::Unary { expr, .. }
+        | ExprKind::Part { expr, .. }
         | ExprKind::IncDec { expr, .. }
         | ExprKind::AddrOf { expr }
         | ExprKind::Deref { expr }
@@ -9610,7 +10043,7 @@ fn resolve_return_type(ty: CType, span: &Span) -> Result<Option<CType>> {
     if *ty.unatomic() == CType::Void {
         return Ok(None);
     }
-    if ty.record().is_some() {
+    if ty.is_agg_value() {
         return Ok(Some(ty.without_top_quals()));
     }
     match into_supported_scalar(ty) {
@@ -9705,8 +10138,8 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
             )))
         }
         // a structure's value is its object's contents; reading it needs a
-        // complete type (6.3.2.1p2)
-        PlaceTy::Record(ty) => {
+        // complete type (6.3.2.1p2); a complex one is read the same way
+        PlaceTy::Record(ty) | PlaceTy::Complex(ty) => {
             let Some(layout) = ty.layout() else {
                 return Err(span.into_error(anyhow!("invalid use of incomplete type `{ty}`")));
             };
@@ -9824,6 +10257,7 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool, allow_func_void
         | (CType::Double, CType::Double)
         | (CType::LongDouble, CType::LongDouble)
         | (CType::VaListTag, CType::VaListTag) => true,
+        (CType::Complex(a), CType::Complex(b)) => a == b,
         (a @ CType::Record(_), b @ CType::Record(_)) => a.compatible(b),
         // function types carry no qualifiers of their own; their returns and
         // (adjusted) parameters must be compatible (6.7.7.4p14)
@@ -9982,6 +10416,135 @@ fn float_common(a: ScalarTy, b: ScalarTy) -> ScalarTy {
     } else {
         ScalarTy::Float
     }
+}
+
+// ----- complex types (6.2.5p11, 6.3.1.6–6.3.1.8) ----------------------------
+
+// An operand of an arithmetic operator: a real scalar value, or a complex
+// value held in storage.
+enum Operand {
+    Real(CheckedVal),
+    Complex(CheckedAgg),
+}
+
+impl Operand {
+    fn ctype(&self) -> CType {
+        match self {
+            Self::Real(v) => v.to_ctype(),
+            Self::Complex(c) => c.ty.clone(),
+        }
+    }
+
+    fn is_arithmetic(&self) -> bool {
+        match self {
+            Self::Real(v) => v.is_arithmetic(),
+            Self::Complex(_) => true,
+        }
+    }
+
+    // the type the usual arithmetic conversions see: a complex operand's
+    // corresponding real type (6.3.1.8p1)
+    fn real_sty(&self) -> ScalarTy {
+        match self {
+            Self::Real(v) => v.scalar_ty(),
+            Self::Complex(c) => complex_real_sty(&c.ty),
+        }
+    }
+}
+
+fn complex_real_sty(ty: &CType) -> ScalarTy {
+    scalar_ty_of(ty.complex_real().expect("a complex type"))
+}
+
+fn complex_of(real: ScalarTy) -> CType {
+    CType::Complex(Box::new(float_ctype(real)))
+}
+
+// a positive zero of the real floating type `real`
+fn zero_of(real: ScalarTy, span: &Span) -> ValExpr {
+    match real {
+        ScalarTy::LongDouble => ValExpr::long_double_lit(F80::from_f64(0.0), span.clone()),
+        _ => ValExpr::float_lit(0.0, real, span.clone()),
+    }
+}
+
+/// An arithmetic value converted to the complex type of real type `real`:
+/// a real one becomes its real part, with a zero imaginary part
+/// (6.3.1.7p1); a complex one converts part by part (6.3.1.6).
+fn to_complex(src: Operand, real: ScalarTy) -> AggExpr {
+    match src {
+        Operand::Real(v) => {
+            let span = v.span().clone();
+            let re = convert_val(v, float_ctype(real)).val;
+            let im = zero_of(real, &span);
+            AggExpr::complex(ComplexKind::Make { re, im }, real, span)
+        }
+        Operand::Complex(c) => {
+            let from = complex_real_sty(&c.ty);
+            if from == real {
+                return c.expr;
+            }
+            let span = c.expr.span.clone();
+            AggExpr::complex(ComplexKind::Convert { expr: c.expr, from }, real, span)
+        }
+    }
+}
+
+/// An operand of a complex operation at real type `real`: a real operand
+/// converts to `real` only, not to complex (6.3.1.8p1).
+fn complex_operand(src: Operand, real: ScalarTy) -> ComplexOperand {
+    match src {
+        Operand::Real(v) => ComplexOperand::Real(convert_val(v, float_ctype(real)).val),
+        complex => ComplexOperand::Complex(to_complex(complex, real)),
+    }
+}
+
+/// A complex value converted to the real or integer type `dst`: its real
+/// part converts (6.3.1.7p2), except that `bool` tests the whole value
+/// against zero (6.3.1.2).
+fn complex_to_real(c: CheckedAgg, dst: &CType) -> CheckedVal {
+    let real = complex_real_sty(&c.ty);
+    let span = c.expr.span.clone();
+    let dst = dst.unatomic().clone();
+    if dst.int() == Some(IntTy::Bool) {
+        let test = ValExpr::complex_test(c.expr, real, span);
+        return convert_val(CheckedVal::int(test, ConstVal::NotIce), dst);
+    }
+    let part = ValExpr::load(Place::member(Place::agg(c.expr), 0), real, span);
+    let part = CheckedVal::from_scalar(part, float_ctype(real), ConstVal::NotIce);
+    convert_val(part, dst)
+}
+
+// An operand about to convert as if by assignment to `dst`: a complex one
+// converts to an arithmetic `dst` now.
+fn operand_as(src: Operand, dst: &CType) -> Result<CheckedVal> {
+    match src {
+        Operand::Real(v) => Ok(v),
+        Operand::Complex(c) if dst.is_arithmetic() && !dst.is_complex() => {
+            Ok(complex_to_real(c, dst))
+        }
+        Operand::Complex(c) => {
+            let span = c.expr.span.clone();
+            Err(span.into_error(incompatible_assign(&c.ty, dst)))
+        }
+    }
+}
+
+// Complex multiplication and division (Annex G.5.1): TBD until they follow
+// gcc's infinity and NaN recovery. A real operand on either side of `*`,
+// or a real divisor, needs none.
+fn check_annex_g(op: FBinOp, lhs_complex: bool, rhs_complex: bool, span: &Span) -> Result<()> {
+    let recovers = match op {
+        FBinOp::Mul => lhs_complex && rhs_complex,
+        FBinOp::Div => rhs_complex,
+        FBinOp::Add | FBinOp::Sub => false,
+    };
+    if recovers {
+        return Err(span.clone().into_error(anyhow!(
+            "complex multiplication and division are not yet supported (TBD)"
+        )));
+    }
+    Ok(())
 }
 
 fn float_ctype(ty: ScalarTy) -> CType {
@@ -10228,6 +10791,9 @@ fn check_atomic_target(inner: &CType, span: &Span) -> Result<()> {
         CType::Func(_) => Err(span
             .clone()
             .into_error(anyhow!("`_Atomic`-qualified function type"))),
+        CType::Complex(_) => Err(span.clone().into_error(anyhow!(
+            "`_Atomic` complex types are not yet supported (TBD)"
+        ))),
         _ => Ok(()),
     }
 }
@@ -10264,9 +10830,9 @@ fn erase_scalar(ty: &CType) -> ScalarCType {
 // The erased signature of a call through a pointer, as `erase_func_ty` is
 // of a function entity's.
 fn erase_sig(sig: &FuncTy) -> CheckedFuncTy {
-    let erase = |ty: &CType| match ty.record() {
-        Some(_) => ValueTy::Record(ty.without_top_quals()),
-        None => ValueTy::Scalar(erase_scalar(ty)),
+    let erase = |ty: &CType| match ty.is_agg_value() {
+        true => ValueTy::Record(ty.without_top_quals()),
+        false => ValueTy::Scalar(erase_scalar(ty)),
     };
     let ret = match sig.ret.unatomic() {
         CType::Void => None,
@@ -10302,11 +10868,10 @@ fn erase_func_ty(ty: &QFuncTy) -> CheckedFuncTy {
     erase_sig(&sig)
 }
 
-// The layout of a structure or union passed or returned by value; `None`
-// for other types and for a record that is still incomplete.
+// The layout of a structure, union or complex value passed or returned by
+// value; `None` for other types and for a record that is still incomplete.
 fn record_value_layout(ty: &CType) -> Option<Layout> {
-    ty.record()?;
-    ty.layout()
+    ty.is_agg_value().then(|| ty.layout())?
 }
 
 /// Validate a `CType` as a scalar in the currently supported subset: integer
@@ -10332,6 +10897,7 @@ fn supported_object(ty: &CType) -> bool {
         | CType::Float
         | CType::Double
         | CType::LongDouble
+        | CType::Complex(_)
         | CType::Record(_)
         | CType::VaListTag => true,
         _ => false,
@@ -10347,7 +10913,7 @@ fn supported_pointee(ty: &CType) -> bool {
         CType::Void => true,
         CType::Func(sig) => {
             *sig.ret.unatomic() == CType::Void
-                || sig.ret.record().is_some()
+                || sig.ret.is_agg_value()
                 || into_supported_scalar(sig.ret.clone()).is_ok()
         }
         _ => supported_object(ty),
@@ -10867,6 +11433,50 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
                 static_const(els, statics)
             }
         }
+        // a part of a complex constant (`(double) z`, `__real__ z`)
+        ValExprKind::Load(place) => match place.kind() {
+            PlaceKind::Member { base, offset } => match base.kind() {
+                PlaceKind::Agg(agg) => {
+                    let (_, re, im) = static_complex(agg, statics)?;
+                    Some(if *offset == 0 { re } else { im })
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        ValExprKind::ComplexTest { expr, .. } => {
+            let (_, re, im) = static_complex(expr, statics)?;
+            let nonzero = |x| match x {
+                StaticConst::Float(x) => Some(x != 0.0),
+                StaticConst::LongDouble(x) => Some(!x.is_zero()),
+                _ => None,
+            };
+            Some(StaticConst::Int((nonzero(re)? || nonzero(im)?) as i64))
+        }
+        ValExprKind::ComplexCmp { ne, lhs, rhs, real } => {
+            let parts = |o: &ComplexOperand| match o {
+                ComplexOperand::Real(v) => {
+                    let zero = match real {
+                        ScalarTy::LongDouble => StaticConst::LongDouble(F80::from_f64(0.0)),
+                        _ => StaticConst::Float(0.0),
+                    };
+                    Some((static_const(v, statics)?, zero))
+                }
+                ComplexOperand::Complex(e) => {
+                    static_complex(e, statics).map(|(_, re, im)| (re, im))
+                }
+            };
+            let equal = |a, b| match (a, b) {
+                (StaticConst::Float(a), StaticConst::Float(b)) => Some(a == b),
+                (StaticConst::LongDouble(a), StaticConst::LongDouble(b)) => {
+                    Some(a.compare(b) == Some(Ordering::Equal))
+                }
+                _ => None,
+            };
+            let ((a, b), (c, d)) = (parts(lhs)?, parts(rhs)?);
+            let eq = equal(a, c)? && equal(b, d)?;
+            Some(StaticConst::Int((eq != *ne) as i64))
+        }
         _ => None,
     }
 }
@@ -10890,6 +11500,112 @@ fn static_place(place: &Place, statics: &IdTable<GlobalId, StaticObj>) -> Option
             StaticConst::Float(_) | StaticConst::LongDouble(_) => None,
         },
         PlaceKind::Local(_) | PlaceKind::Agg(_) | PlaceKind::BitField { .. } => None,
+    }
+}
+
+/// Fold a complex static initializer to its real type and the constants of
+/// its two parts, each computed as at run time.
+fn static_complex(
+    e: &AggExpr,
+    statics: &IdTable<GlobalId, StaticObj>,
+) -> Option<(ScalarTy, StaticConst, StaticConst)> {
+    let AggExprKind::Complex(c) = e.kind() else {
+        return None;
+    };
+    let real = c.real();
+    let parts = |e: &AggExpr| static_complex(e, statics).map(|(_, re, im)| (re, im));
+    let operand = |o: &ComplexOperand| match o {
+        ComplexOperand::Real(v) => static_const(v, statics).map(|x| (x, None)),
+        ComplexOperand::Complex(e) => parts(e).map(|(re, im)| (re, Some(im))),
+    };
+    let (re, im) = match c.kind() {
+        ComplexKind::Make { re, im } => (static_const(re, statics)?, static_const(im, statics)?),
+        ComplexKind::Convert { expr, from } => {
+            let (re, im) = parts(expr)?;
+            (
+                float_const_as(re, *from, real)?,
+                float_const_as(im, *from, real)?,
+            )
+        }
+        ComplexKind::Neg(expr) => {
+            let (re, im) = parts(expr)?;
+            (float_const_neg(re)?, float_const_neg(im)?)
+        }
+        ComplexKind::Conj(expr) => {
+            let (re, im) = parts(expr)?;
+            (re, float_const_neg(im)?)
+        }
+        // with a real operand on one side, only the parts it meets change
+        // (Annex G.5.1); complex `*` and `/` are not folded
+        ComplexKind::Bin { op, lhs, rhs } => {
+            let bin = |l, r| float_const_bin(*op, real, l, r);
+            match (operand(lhs)?, operand(rhs)?, op) {
+                ((a, Some(b)), (c, Some(d)), FBinOp::Add | FBinOp::Sub) => (bin(a, c)?, bin(b, d)?),
+                ((a, Some(b)), (c, None), FBinOp::Add | FBinOp::Sub) => (bin(a, c)?, b),
+                ((a, None), (c, Some(d)), FBinOp::Add) => (bin(a, c)?, d),
+                ((a, None), (c, Some(d)), FBinOp::Sub) => (bin(a, c)?, float_const_neg(d)?),
+                ((a, None), (c, Some(d)), FBinOp::Mul) => (bin(a, c)?, bin(a, d)?),
+                ((a, Some(b)), (c, None), FBinOp::Mul | FBinOp::Div) => (bin(a, c)?, bin(b, c)?),
+                _ => return None,
+            }
+        }
+        ComplexKind::Update { .. } => return None,
+    };
+    Some((real, re, im))
+}
+
+// A floating constant of type `from` converted to the floating type `to`,
+// rounded once.
+fn float_const_as(x: StaticConst, from: ScalarTy, to: ScalarTy) -> Option<StaticConst> {
+    Some(match (x, to) {
+        (StaticConst::LongDouble(x), ScalarTy::LongDouble) => StaticConst::LongDouble(x),
+        (StaticConst::LongDouble(x), _) => StaticConst::Float(x.to_float(to == ScalarTy::Float)),
+        (StaticConst::Float(x), ScalarTy::LongDouble) => StaticConst::LongDouble(F80::from_f64(x)),
+        (StaticConst::Float(x), ScalarTy::Float) if from != ScalarTy::Float => {
+            StaticConst::Float(f64::from(x as f32))
+        }
+        (StaticConst::Float(x), _) => StaticConst::Float(x),
+        _ => return None,
+    })
+}
+
+fn float_const_neg(x: StaticConst) -> Option<StaticConst> {
+    match x {
+        StaticConst::Float(x) => Some(StaticConst::Float(-x)),
+        StaticConst::LongDouble(x) => Some(StaticConst::LongDouble(-x)),
+        _ => None,
+    }
+}
+
+// `l op r` at the floating type `ty`, as `static_const` folds `FloatBin`
+fn float_const_bin(
+    op: FBinOp,
+    ty: ScalarTy,
+    l: StaticConst,
+    r: StaticConst,
+) -> Option<StaticConst> {
+    match (l, r) {
+        (StaticConst::LongDouble(l), StaticConst::LongDouble(r)) => {
+            Some(StaticConst::LongDouble(match op {
+                FBinOp::Add => l + r,
+                FBinOp::Sub => l - r,
+                FBinOp::Mul => l * r,
+                FBinOp::Div => l / r,
+            }))
+        }
+        (StaticConst::Float(l), StaticConst::Float(r)) => {
+            let x = match op {
+                FBinOp::Add => l + r,
+                FBinOp::Sub => l - r,
+                FBinOp::Mul => l * r,
+                FBinOp::Div => l / r,
+            };
+            Some(StaticConst::Float(match ty {
+                ScalarTy::Float => f64::from(x as f32),
+                _ => x,
+            }))
+        }
+        _ => None,
     }
 }
 
@@ -10973,36 +11689,27 @@ fn static_image(
             }
             continue;
         }
-        // a structure value is never constant (6.6p7)
-        let InitValue::Scalar(v) = value else {
-            return Err(not_constant(span));
-        };
-        let value = static_const(&v, statics).ok_or_else(|| not_constant(v.span()))?;
-        let width = v.ty().machine_ty().size() as u64;
-        let end = offset + width;
-        let mut buf = vec![0; width as usize];
-        let mut own_relocs = Vec::new();
-        write_scalar(&mut buf, &mut own_relocs, 0, v.ty(), value);
-        // Drop only the bytes this store replaces, by range: a whole-map
-        // `retain` per store is quadratic in the number of stores (a
-        // 900k-character string literal has one store per character).
-        while let Some(at) = sparse.range(offset..end).next().map(|(&at, _)| at) {
-            sparse.remove(&at);
-        }
-        // A relocation spans 8 bytes, so one starting up to 7 bytes before
-        // this store also overlaps it.
-        let reloc_from = offset.saturating_sub(7);
-        while let Some(at) = relocs.range(reloc_from..end).next().map(|(&at, _)| at) {
-            relocs.remove(&at);
-        }
-        for (i, b) in buf.iter().enumerate() {
-            if *b != 0 {
-                sparse.insert(offset + i as u64, *b);
+        // a structure value is never constant (6.6p7); a complex one stores
+        // its two parts
+        let parts = match value {
+            InitValue::Scalar(v) => {
+                let value = static_const(&v, statics).ok_or_else(|| not_constant(v.span()))?;
+                vec![(offset, v.ty(), value)]
             }
-        }
-        for mut r in own_relocs {
-            r.offset = offset as usize + r.offset;
-            relocs.insert(r.offset as u64, r);
+            InitValue::Agg(a) => match static_complex(&a, statics) {
+                Some((real, re, im)) => {
+                    let size = real.machine_ty().size() as u64;
+                    vec![(offset, real, re), (offset + size, real, im)]
+                }
+                None if matches!(a.kind(), AggExprKind::Complex(_)) => {
+                    return Err(not_constant(&a.span));
+                }
+                None => return Err(not_constant(span)),
+            },
+            InitValue::Bits(..) => unreachable!("bit-field stores are folded above"),
+        };
+        for (offset, ty, value) in parts {
+            store_static_scalar(&mut sparse, &mut relocs, offset, ty, value);
         }
     }
     if sparse.is_empty() && relocs.is_empty() {
@@ -11019,6 +11726,43 @@ fn static_image(
         bytes[at as usize] = b;
     }
     Ok(GlobalInit::Bytes { bytes, relocs })
+}
+
+// One scalar store of a static image, replacing what earlier stores wrote
+// over its bytes, relocations included.
+fn store_static_scalar(
+    sparse: &mut BTreeMap<u64, u8>,
+    relocs: &mut BTreeMap<u64, DataReloc>,
+    offset: u64,
+    ty: ScalarTy,
+    value: StaticConst,
+) {
+    let width = ty.machine_ty().size() as u64;
+    let end = offset + width;
+    let mut buf = vec![0; width as usize];
+    let mut own_relocs = Vec::new();
+    write_scalar(&mut buf, &mut own_relocs, 0, ty, value);
+    // Drop only the bytes this store replaces, by range: a whole-map
+    // `retain` per store is quadratic in the number of stores (a
+    // 900k-character string literal has one store per character).
+    while let Some(at) = sparse.range(offset..end).next().map(|(&at, _)| at) {
+        sparse.remove(&at);
+    }
+    // A relocation spans 8 bytes, so one starting up to 7 bytes before
+    // this store also overlaps it.
+    let reloc_from = offset.saturating_sub(7);
+    while let Some(at) = relocs.range(reloc_from..end).next().map(|(&at, _)| at) {
+        relocs.remove(&at);
+    }
+    for (i, b) in buf.iter().enumerate() {
+        if *b != 0 {
+            sparse.insert(offset + i as u64, *b);
+        }
+    }
+    for mut r in own_relocs {
+        r.offset = offset as usize + r.offset;
+        relocs.insert(r.offset as u64, r);
+    }
 }
 
 /// Write one scalar constant into an image at `offset`, replacing whatever
@@ -11080,11 +11824,15 @@ fn check_modifiable(lv: &CheckedPlace) -> Result<CType> {
         // `check_place` turns designators away before an update reaches here
         PlaceTy::Func(_) => unreachable!("a function designator is not an lvalue"),
         // a modifiable lvalue is neither an array nor const-qualified (6.3.2.1p1)
-        PlaceTy::Scalar(scalar) if scalar.quals().contains(Quals::CONST) => Err(lv
-            .span
-            .clone()
-            .into_error(anyhow!("assignment of read-only lvalue of type `{scalar}`"))),
-        PlaceTy::Scalar(scalar) => Ok(scalar.clone()),
+        PlaceTy::Scalar(scalar) | PlaceTy::Complex(scalar)
+            if scalar.quals().contains(Quals::CONST) =>
+        {
+            Err(lv
+                .span
+                .clone()
+                .into_error(anyhow!("assignment of read-only lvalue of type `{scalar}`")))
+        }
+        PlaceTy::Scalar(scalar) | PlaceTy::Complex(scalar) => Ok(scalar.clone()),
         // nor, for a structure or union, complete with a `const` member at
         // any depth
         PlaceTy::Record(ty) => {
@@ -12015,6 +12763,75 @@ mod tests {
         assert!(matches!(
             stmts[0].kind(),
             checked::StmtKind::Label { kind: LabelKind::Case(3), .. }
+        ));
+    }
+
+    #[test]
+    fn a_real_operand_of_a_complex_operation_is_not_converted_to_complex() {
+        let program = analyze(
+            "int main(void) {
+                 float _Complex z = 1;
+                 long l = 2;
+                 l - z;
+                 z * 2.0;
+                 z == 0;
+                 l += z;
+                 return 0;
+             }",
+        )
+        .unwrap();
+        let body = program.funcs()[0].body();
+        let discarded = |idx: usize| {
+            let checked::StmtKind::Expr(void_expr) = body[idx].kind() else {
+                panic!("expected expr stmt at {idx}");
+            };
+            void_expr
+        };
+        let complex = |idx: usize| {
+            let VoidExprKind::DiscardAgg(agg) = discarded(idx).kind() else {
+                panic!("expected a discarded complex value at stmt {idx}");
+            };
+            let AggExprKind::Complex(c) = agg.kind() else {
+                panic!("expected a complex operation at stmt {idx}");
+            };
+            c
+        };
+        // `long - float _Complex`: the `long` converts to `float` only, and
+        // the difference is `float _Complex` (6.3.1.8p1)
+        let diff = complex(2);
+        assert_eq!(diff.real(), ScalarTy::Float);
+        let ComplexKind::Bin { op: FBinOp::Sub, lhs, rhs } = diff.kind() else {
+            panic!("expected a complex subtraction");
+        };
+        assert!(matches!(lhs, ComplexOperand::Real(v) if v.ty() == ScalarTy::Float));
+        assert!(rhs.is_complex());
+        // `float _Complex * double` computes in `double _Complex`
+        let prod = complex(3);
+        assert_eq!(prod.real(), ScalarTy::Double);
+        let ComplexKind::Bin { op: FBinOp::Mul, lhs, rhs } = prod.kind() else {
+            panic!("expected a complex multiplication");
+        };
+        assert!(matches!(lhs, ComplexOperand::Complex(_)));
+        assert!(matches!(rhs, ComplexOperand::Real(v) if v.ty() == ScalarTy::Double));
+        // `z == 0` compares in `float _Complex` with a real zero
+        let VoidExprKind::Discard(eq) = discarded(4).kind() else {
+            panic!("expected a discarded comparison");
+        };
+        assert!(matches!(
+            eq.kind(),
+            ValExprKind::ComplexCmp { ne: false, real: ScalarTy::Float, .. }
+        ));
+        // `long += float _Complex` computes in `float _Complex`, stores a `long`
+        let VoidExprKind::Discard(update) = discarded(5).kind() else {
+            panic!("expected a discarded update");
+        };
+        assert_eq!(update.ty(), ScalarTy::Int(IntTy::Long));
+        assert!(matches!(
+            update.kind(),
+            ValExprKind::Update {
+                op: UpdateOp::Complex { op: FBinOp::Add, comp: ScalarTy::Float, .. },
+                ..
+            }
         ));
     }
 

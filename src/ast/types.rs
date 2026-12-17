@@ -66,6 +66,10 @@ pub enum CType {
     Float,
     Double,
     LongDouble,
+    // a complex type (6.2.5p11) of its unqualified corresponding real type
+    // `Float`, `Double` or `LongDouble`: laid out as an array of two of
+    // them, the real part first (6.2.5p13)
+    Complex(Box<CType>),
     Ptr(Box<CType>),
     Array(Box<CType>, Option<u64>),
     // A variable length array (6.7.6.2p4): the element count is the value
@@ -635,6 +639,10 @@ impl CType {
             CType::Double | CType::Ptr(_) => scalar(8)?,
             // x87 extended: 10 value bytes padded to 16 (psABI §3.1.2)
             CType::LongDouble => scalar(16)?,
+            CType::Complex(real) => {
+                let part = real.layout()?;
+                Layout { size: 2 * part.size, align: part.align }
+            }
             // psABI §3.5.7: `{ unsigned gp_offset, fp_offset; void
             // *overflow_arg_area, *reg_save_area; }`
             CType::VaListTag => Layout { size: 24, align: 8 },
@@ -759,11 +767,45 @@ impl CType {
                 | CType::Float
                 | CType::Double
                 | CType::LongDouble
+                | CType::Complex(_)
                 | CType::Ptr(_)
                 | CType::Array(..)
                 | CType::Vla(..)
                 | CType::Record(_)
                 | CType::Enum(_)
+        )
+    }
+
+    /// The corresponding real type of a complex type (6.2.5p11), if this
+    /// is one.
+    pub fn complex_real(&self) -> Option<&CType> {
+        match self.unqual_top() {
+            CType::Complex(real) => Some(real),
+            _ => None,
+        }
+    }
+
+    pub fn is_complex(&self) -> bool {
+        self.complex_real().is_some()
+    }
+
+    /// A structure, union or complex type: a value that is held in storage
+    /// and passed, returned and copied like an aggregate.
+    pub fn is_agg_value(&self) -> bool {
+        self.record().is_some() || self.is_complex()
+    }
+
+    /// A real or complex floating type, or an integer one: an arithmetic
+    /// type (6.2.5p18).
+    pub fn is_arithmetic(&self) -> bool {
+        matches!(
+            self.unqual_top(),
+            CType::Int(_)
+                | CType::Enum(_)
+                | CType::Float
+                | CType::Double
+                | CType::LongDouble
+                | CType::Complex(_)
         )
     }
 
@@ -1081,6 +1123,7 @@ impl fmt::Display for CType {
             CType::Float => f.write_str("float")?,
             CType::Double => f.write_str("double")?,
             CType::LongDouble => f.write_str("long double")?,
+            CType::Complex(real) => write!(f, "{real} _Complex")?,
             CType::Record(r) => write!(f, "{r}")?,
             CType::Enum(e) => write!(f, "{e}")?,
             CType::VaListTag => f.write_str("__va_list_tag")?,
@@ -1570,6 +1613,11 @@ pub enum ExprKind {
     StrLit { value: Vec<u8>, enc: StrEnc },
     // an `L`-suffixed floating constant, of type `long double`
     LongDoubleLit { value: F80 },
+    // a GNU imaginary constant (`2.0i`): `real` (a `FloatLit` or
+    // `LongDoubleLit`) times `i`, of the corresponding complex type
+    Imaginary { real: Box<Expr> },
+    // GNU `__real__ expr` / `__imag__ expr`
+    Part { imag: bool, expr: Box<Expr> },
     Ident { name: String },
     Unary { op: UnOp, expr: Box<Expr> },
     Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },

@@ -138,5 +138,11 @@ int main(void) { return 1.0dl != 0; }
 // tbd: floating constant suffix `f32` is not yet supported (TBD)
 int main(void) { return 1.0f32 != 0; }
 // ---
-// tbd: floating constant suffix `i` is not yet supported (TBD)
-int main(void) { return 1.0i != 0; }
+// tbd: floating constant suffix `f32i` is not yet supported (TBD)
+int main(void) { return 1.0f32i != 0; }
+// ---
+// tbd: imaginary integer constants (suffix `i`) are not yet supported (TBD)
+int main(void) { return 2i != 0; }
+// ---
+// error: invalid suffix `ii` on floating constant
+int main(void) { return 1.0ii != 0; }
