@@ -1575,6 +1575,22 @@ impl Sema {
         } else {
             header.params
         };
+        if header.varargs && header_params.is_empty() && self.mode.std < Std::C23 {
+            self.warn_pedantic(
+                span.clone(),
+                "ISO C requires a named argument before `...` before C23",
+            );
+        }
+        if defined && !kr && self.mode.std < Std::C23 {
+            for p in &header_params {
+                if p.name.is_none() {
+                    self.warn_pedantic(
+                        p.span.clone(),
+                        "ISO C does not support omitting parameter name in function definition before C23",
+                    );
+                }
+            }
+        }
         let (param_tys, proto_params, proto_enums) = self.resolve_func_params(header_params, kr)?;
         let ret_scalar = resolve_return_type(ret, span)?;
         if defined {
@@ -1835,6 +1851,12 @@ impl Sema {
                     // `()` is `(void)` in C23 and no prototype before it:
                     // the type carries which one it is.
                     let prototyped = !empty_parens || self.mode.std >= Std::C23;
+                    if varargs && params.is_empty() && self.mode.std < Std::C23 {
+                        self.warn_pedantic(
+                            span.clone(),
+                            "ISO C requires a named argument before `...` before C23",
+                        );
+                    }
                     let (param_tys, ..) = self.resolve_func_params(params, false)?;
                     // a qualified return type does not change the function
                     // type, as `resolve_return_type` has it for declarations
@@ -2059,9 +2081,14 @@ impl Sema {
     // The index and stride of a step through a pointer to `pointee`: an
     // element whose size is known only at run time steps by bytes, the
     // index scaled by that size.
-    fn ptr_stride(pointee: &CType, index: ValExpr, span: &Span) -> Result<(ValExpr, i64)> {
+    fn ptr_stride(
+        &mut self,
+        pointee: &CType,
+        index: ValExpr,
+        span: &Span,
+    ) -> Result<(ValExpr, i64)> {
         if !pointee.is_runtime_array() {
-            return Ok((index, resolve_ptr_step(pointee, span)?));
+            return Ok((index, self.resolve_ptr_step(pointee, span)?));
         }
         let size = to_long(Self::runtime_size(pointee, span)?, span);
         let index = to_long(index, span);
@@ -3012,6 +3039,7 @@ impl Sema {
                 Ok(())
             }
             StmtKind::Compound(stmts) => {
+                self.check_block_labels(stmts);
                 for s in stmts {
                     self.collect_labels(s, func)?;
                 }
@@ -3058,6 +3086,38 @@ impl Sema {
         }
     }
 
+    fn check_block_labels(&mut self, stmts: &[Stmt]) {
+        if self.mode.std >= Std::C23 {
+            return;
+        }
+        for (i, stmt) in stmts.iter().enumerate() {
+            if !matches!(stmt.kind, StmtKind::Label { body: None, .. }) {
+                continue;
+            }
+            match stmts.get(i + 1).map(|s| &s.kind) {
+                None => {
+                    self.warn_pedantic(
+                        stmt.span.clone(),
+                        "ISO C does not support label at end of compound statement before C23",
+                    );
+                }
+                Some(
+                    StmtKind::Decl(..)
+                    | StmtKind::TagDecl(_)
+                    | StmtKind::EnumDecl(_)
+                    | StmtKind::StaticAssert { .. }
+                    | StmtKind::AttrDecl,
+                ) => {
+                    self.warn_pedantic(
+                        stmt.span.clone(),
+                        "ISO C does not support label before a declaration before C23",
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn collect_labels_init(&mut self, init: &Initializer, func: FuncId) -> Result<()> {
         match init {
             Initializer::Expr(e) => self.collect_labels_expr(e, func),
@@ -3078,6 +3138,7 @@ impl Sema {
     fn collect_labels_expr(&mut self, expr: &Expr, func: FuncId) -> Result<()> {
         match &expr.kind {
             ExprKind::StmtExpr { stmts } => {
+                self.check_block_labels(stmts);
                 let id = self.next_se;
                 self.next_se += 1;
                 self.se_stack.push(id);
@@ -3287,7 +3348,7 @@ impl Sema {
                             "invalid application of `alignas` to a function type"
                         )));
                     }
-                    require_layout(&ty, "alignas", &spec.span)?.align
+                    self.require_layout(&ty, "alignas", &spec.span)?.align
                 }
                 AlignSpecKind::Expr(expr) => {
                     let checked = self.check_unevaluated_val(expr)?;
@@ -3753,7 +3814,7 @@ impl Sema {
         // A `mode` may narrow the inferred type; the initializer value
         // converts to it as by assignment.
         let v = if item.attrs.iter().any(Self::is_mode_attr) {
-            convert_assign(&qual_ty, v)?
+            self.convert_assign(&qual_ty, v)?
         } else {
             v
         };
@@ -3832,8 +3893,13 @@ impl Sema {
         span: &Span,
         out: &mut InitBuf,
     ) -> Result<u64> {
-        // An empty list (C23 `{}`) is the GNU extension before C23, so it
-        // is accepted in every mode (XC-6).
+        // An empty list (C23 `{}`) is a GNU extension before C23.
+        if items.is_empty() && self.mode.std < Std::C23 {
+            self.warn_pedantic(
+                span.clone(),
+                "ISO C forbids empty initializer braces before C23",
+            );
+        }
         // a character array's string literal may be enclosed in braces
         // (6.7.10p14): `char s[] = {"ab"}`
         if let [only] = items.as_slice()
@@ -4127,7 +4193,7 @@ impl Sema {
             }
             (_, CheckedOptVal::Val(v)) => {
                 out.stores
-                    .push((offset, InitValue::Scalar(convert_assign(ty, v)?.val)));
+                    .push((offset, InitValue::Scalar(self.convert_assign(ty, v)?.val)));
             }
             (_, CheckedOptVal::Void(_)) => {
                 return Err(span
@@ -4260,7 +4326,15 @@ impl Sema {
             Initializer::List { items, span } => {
                 let mut items = items.into_iter();
                 match (items.next(), items.next()) {
-                    (None, _) => Expr { kind: ExprKind::IntLit { value: 0, ty: IntTy::Int }, span },
+                    (None, _) => {
+                        if self.mode.std < Std::C23 {
+                            self.warn_pedantic(
+                                span.clone(),
+                                "ISO C forbids empty initializer braces before C23",
+                            );
+                        }
+                        Expr { kind: ExprKind::IntLit { value: 0, ty: IntTy::Int }, span }
+                    }
                     (Some(_), Some(extra)) => {
                         return Err(extra
                             .init
@@ -4296,7 +4370,7 @@ impl Sema {
         let (mty, moffset, bits) = self.member_slot(ty, offset, index, span, out)?;
         match (bits, value) {
             (Some(bits), CheckedOptVal::Val(v)) => {
-                let value = convert_assign(&mty, v)?.val;
+                let value = self.convert_assign(&mty, v)?.val;
                 out.stores.push((moffset, InitValue::Bits(value, bits)));
                 Ok(())
             }
@@ -4746,7 +4820,7 @@ impl Sema {
     /// A scalar initializer expression, converted as by assignment (6.7.10p12).
     fn init_scalar(&mut self, ty: &CType, expr: Expr) -> Result<ValExpr> {
         let v = self.check_val(expr)?;
-        Ok(convert_assign(ty, v)?.val)
+        Ok(self.convert_assign(ty, v)?.val)
     }
 
     // Define a static object, zero-filled or from its initializer (N3220
@@ -4870,7 +4944,8 @@ impl Sema {
             return Err(span.into_error(anyhow!("initializer element is not constant")));
         }
         // initialization converts as assignment does (6.7.10p12)
-        let v = convert_assign(&ty, self.check_val(init)?)?;
+        let init_val = self.check_val(init)?;
+        let v = self.convert_assign(&ty, init_val)?;
         let sty = v.scalar_ty();
         let value = match sty {
             ScalarTy::Int(_) => match v.const_val.into_ice()? {
@@ -5189,17 +5264,49 @@ impl Sema {
                         None
                     }
                     StmtKind::TagDecl(spec) => {
+                        if this.mode.std < Std::C23 {
+                            this.warn_pedantic(
+                                init.span.clone(),
+                                "ISO C forbids declaration of non-`auto`/`register` entity in `for` loop before C23",
+                            );
+                        }
                         this.resolve_record(&spec, true, None)?;
                         None
                     }
                     StmtKind::EnumDecl(spec) => {
+                        if this.mode.std < Std::C23 {
+                            this.warn_pedantic(
+                                init.span.clone(),
+                                "ISO C forbids declaration of non-`auto`/`register` entity in `for` loop before C23",
+                            );
+                        }
                         this.resolve_enum(&spec, true)?;
                         None
                     }
                     StmtKind::Decl(decls, aligns) => {
-                        // `static`/`extern` objects are accepted here in
-                        // every mode: C23 dropped C17 6.8.5p3's restriction,
-                        // which gcc and clang diagnose only under -pedantic
+                        if this.mode.std < Std::C23 {
+                            for item in &decls {
+                                let bad_storage = item.storage.thread_local
+                                    || matches!(
+                                        item.storage.class,
+                                        Some(
+                                            StorageClass::Static
+                                                | StorageClass::Extern
+                                                | StorageClass::Typedef
+                                        )
+                                    );
+                                let is_func = matches!(
+                                    item.ty.derived.first(),
+                                    Some(Derived::Func { .. })
+                                ) || this.typedef_func_header(item).is_some();
+                                if bad_storage || is_func {
+                                    this.warn_pedantic(
+                                        item.span.clone(),
+                                        "ISO C forbids declaration of non-`auto`/`register` entity in `for` loop before C23",
+                                    );
+                                }
+                            }
+                        }
                         let locals = this.declare_locals(func, decls, aligns)?;
                         if let Some(vla) =
                             locals.iter().find(|d| matches!(d.kind(), checked::LocalKind::Vla { .. }))
@@ -5304,7 +5411,7 @@ impl Sema {
                 let checked = self.check_val(expr)?;
                 // converts to the return type as if by assignment (6.8.6.4p3)
                 Ok(checked::Stmt::ret(
-                    Some(convert_assign(ret, checked)?.val),
+                    Some(self.convert_assign(ret, checked)?.val),
                     span,
                 ))
             }
@@ -6113,7 +6220,7 @@ impl Sema {
                 }
                 let rhs = self.check_val(*rhs)?;
                 let place_ty = check_modifiable(&target)?;
-                let rhs = convert_assign(&place_ty, rhs)?;
+                let rhs = self.convert_assign(&place_ty, rhs)?;
                 let bits = target.place.bits();
                 let prelude = std::mem::take(&mut target.prelude);
                 let val = wrap_val(
@@ -6615,8 +6722,8 @@ impl Sema {
         // (so a wider argument's high bits are dropped, as in a call to a
         // function declared with that parameter), and only then to the
         // wider type the libgcc helper takes.
-        let param = convert_assign(&CType::Int(param_ty), raw)?;
-        let converted = convert_assign(&CType::Int(lib_param), param)?;
+        let param = self.convert_assign(&CType::Int(param_ty), raw)?;
+        let converted = self.convert_assign(&CType::Int(lib_param), param)?;
         let qsig = QFuncTy {
             ret: Some(CType::Int(lib_ret)),
             params: vec![CType::Int(lib_param)],
@@ -6990,7 +7097,7 @@ impl Sema {
             let val = ValExpr::comma(discard, size, span);
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
         }
-        let layout = require_layout(&ty, if align { "alignof" } else { "sizeof" }, &span)?;
+        let layout = self.require_layout(&ty, if align { "alignof" } else { "sizeof" }, &span)?;
         let value = if align { layout.align } else { layout.size } as i64;
         Ok(CheckedOptVal::Val(CheckedVal::int(
             ValExpr::int_lit(value, SIZE_T, span),
@@ -7026,13 +7133,13 @@ impl Sema {
             let tail = if ty.is_runtime_array() {
                 Self::runtime_size(&ty, &span)?
             } else {
-                let size = require_layout(&ty, op, &span)?.size as i64;
+                let size = self.require_layout(&ty, op, &span)?.size as i64;
                 ValExpr::int_lit(size, SIZE_T, span.clone())
             };
             let val = with_bounds(bounds, tail, &span);
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
         }
-        let layout = require_layout(&ty, op, &span)?;
+        let layout = self.require_layout(&ty, op, &span)?;
         let value = if align { layout.align } else { layout.size } as i64;
         Ok(CheckedOptVal::Val(CheckedVal::int(
             ValExpr::int_lit(value, SIZE_T, span),
@@ -7364,7 +7471,7 @@ impl Sema {
                 continue;
             }
             let v = self.check_val(arg)?;
-            checked_args.push(CallArg::Val(convert_assign(pty, v)?.val));
+            checked_args.push(CallArg::Val(self.convert_assign(pty, v)?.val));
         }
         match sig.ret.unqual_top() {
             CType::Void => Ok(CheckedOptVal::Void(CheckedVoid {
@@ -7475,6 +7582,14 @@ impl Sema {
                         } else if v.is_npc() {
                             CType::Ptr(Box::new(lp.clone()))
                         } else if t.is_void_ptr() || v.is_void_ptr() {
+                            if matches!(lp.unqual_top(), CType::Func(_))
+                                || matches!(rp.unqual_top(), CType::Func(_))
+                            {
+                                self.warn_pedantic(
+                                    span.clone(),
+                                    "ISO C forbids conditional expression between function pointer and `void *`",
+                                );
+                            }
                             let quals = lp.quals() | rp.quals();
                             CType::Ptr(Box::new(CType::qualified(quals, CType::Void)))
                         } else {
@@ -7596,7 +7711,7 @@ impl Sema {
         let CheckedPlace { place, prelude, .. } = target;
         match (place_ty.unqual_top(), rhs.val_ty()) {
             (CType::Ptr(pointee), ValTy::Int(_)) if matches!(op, BinOp::Add | BinOp::Sub) => {
-                let (index, elem_size) = Self::ptr_stride(pointee, rhs.val, &span)?;
+                let (index, elem_size) = self.ptr_stride(pointee, rhs.val, &span)?;
                 let dir = if op == BinOp::Add {
                     PtrStepDir::Add
                 } else {
@@ -7977,6 +8092,17 @@ impl Sema {
                 (BinOp::Eq | BinOp::Ne, ValTy::Ptr(lp), ValTy::Ptr(rp))
                     if lp.compatible_ignoring_quals(rp) || l.is_void_ptr() || r.is_void_ptr() =>
                 {
+                    if !lp.compatible_ignoring_quals(rp)
+                        && !l.is_npc()
+                        && !r.is_npc()
+                        && (matches!(lp.unqual_top(), CType::Func(_))
+                            || matches!(rp.unqual_top(), CType::Func(_)))
+                    {
+                        self.warn_pedantic(
+                            span.clone(),
+                            "ISO C forbids comparison between function pointer and `void *`",
+                        );
+                    }
                     (l.val, r.val)
                 }
                 (BinOp::Eq | BinOp::Ne, ValTy::Int(_), ValTy::Ptr(rp)) if l.is_npc() => {
@@ -8018,7 +8144,7 @@ impl Sema {
         match (op, l.val_ty(), r.val_ty()) {
             (BinOp::Add | BinOp::Sub, ValTy::Ptr(_), ValTy::Int(_)) => {
                 let (ptr, pointee) = l.into_ptr().ok().unwrap();
-                let (index, elem_size) = Self::ptr_stride(&pointee, r.val, &span)?;
+                let (index, elem_size) = self.ptr_stride(&pointee, r.val, &span)?;
                 let dir = if op == BinOp::Add {
                     PtrStepDir::Add
                 } else {
@@ -8029,7 +8155,7 @@ impl Sema {
             }
             (BinOp::Add, ValTy::Int(_), ValTy::Ptr(_)) => {
                 let (ptr, pointee) = r.into_ptr().ok().unwrap();
-                let (index, elem_size) = Self::ptr_stride(&pointee, l.val, &span)?;
+                let (index, elem_size) = self.ptr_stride(&pointee, l.val, &span)?;
                 let val = ValExpr::ptr_step(ptr, index, PtrStepDir::Add, elem_size, true, span);
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, pointee, false)))
             }
@@ -8048,8 +8174,10 @@ impl Sema {
             (BinOp::Sub, ValTy::Ptr(lp), ValTy::Ptr(rp)) if lp.compatible_ignoring_quals(rp) => {
                 // Both sides must point to complete types even when compatible
                 // (e.g. `int (*)[3]` minus `int (*)[]`).
-                let elem_size = resolve_ptr_step(lp, &span)?;
-                resolve_ptr_step(rp, &span)?;
+                let elem_size = self.resolve_ptr_step(lp, &span)?;
+                if *lp.unqual_top() != CType::Void {
+                    self.resolve_ptr_step(rp, &span)?;
+                }
                 let val = ValExpr::ptr_diff(l.val, r.val, elem_size, span);
                 Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)))
             }
@@ -8059,6 +8187,37 @@ impl Sema {
                 r.to_ctype()
             ))),
         }
+    }
+
+    fn convert_assign(&mut self, dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
+        if let (CType::Ptr(dp), ValTy::Ptr(sp)) = (dst.unqual_top(), src.val_ty())
+            && !src.is_npc()
+            && !pointee_assignable(dp, sp, true, false)
+            && pointee_assignable(dp, sp, true, true)
+        {
+            self.warn_pedantic(
+                src.span().clone(),
+                format!(
+                    "ISO C forbids conversion between function pointer and `void *` (`{}` to `{dst}`)",
+                    src.to_ctype()
+                ),
+            );
+        }
+        convert_assign(dst, src)
+    }
+
+    fn require_layout(&mut self, ty: &CType, op: &str, span: &Span) -> Result<Layout> {
+        if *ty.unqual_top() == CType::Void {
+            self.warn_pedantic(span.clone(), format!("ISO C forbids `{op}` on `void`"));
+        }
+        require_layout(ty, op, span)
+    }
+
+    fn resolve_ptr_step(&mut self, pointee: &CType, span: &Span) -> Result<i64> {
+        if *pointee.unqual_top() == CType::Void {
+            self.warn_pedantic(span.clone(), "ISO C forbids arithmetic on `void *`");
+        }
+        resolve_ptr_step(pointee, span)
     }
 }
 
@@ -8861,7 +9020,7 @@ fn default_promote(src: CheckedVal) -> CheckedVal {
 /// Qualifiers may be added at the pointed-to level — `int *` assigns to
 /// `const int *` and to `const void *` — but deeper levels must match
 /// exactly, so `int **` does not assign to `const int **`.
-fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool) -> bool {
+fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool, allow_func_void: bool) -> bool {
     let (dq, sq) = (dst.quals(), src.quals());
     if add_quals {
         if !sq.is_subset_of(dq) {
@@ -8871,17 +9030,25 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool) -> bool {
         return false;
     }
     match (dst.unqual_top(), src.unqual_top()) {
-        // a `void` pointee matches any object type, but only at the level
-        // being assigned: `int **` does not assign to `void **`.
-        (CType::Void, _) | (_, CType::Void) if add_quals => true,
+        // a `void` pointee matches any object type (and function types as a
+        // GNU extension), but only at the level being assigned: `int **` does
+        // not assign to `void **`.
+        (CType::Void, other) | (other, CType::Void)
+            if add_quals && (allow_func_void || !matches!(other, CType::Func(_))) =>
+        {
+            true
+        }
         (CType::Void, CType::Void) => true,
-        (CType::Ptr(a), CType::Ptr(b)) => pointee_assignable(a, b, false),
+        (CType::Ptr(a), CType::Ptr(b)) => pointee_assignable(a, b, false, allow_func_void),
         (CType::Array(a, n), CType::Array(b, m)) => {
-            (n.is_none() || m.is_none() || n == m) && pointee_assignable(a, b, add_quals)
+            (n.is_none() || m.is_none() || n == m)
+                && pointee_assignable(a, b, add_quals, allow_func_void)
         }
         // a variable length array matches any array length (6.7.6.2p6)
         (CType::Vla(a, _), CType::Array(b, _) | CType::Vla(b, _))
-        | (CType::Array(a, _), CType::Vla(b, _)) => pointee_assignable(a, b, add_quals),
+        | (CType::Array(a, _), CType::Vla(b, _)) => {
+            pointee_assignable(a, b, add_quals, allow_func_void)
+        }
         (CType::Int(a), CType::Int(b)) => a == b,
         (CType::Enum(a), CType::Enum(b)) => a == b,
         (CType::Enum(e), CType::Int(i)) | (CType::Int(i), CType::Enum(e)) => {
@@ -8904,7 +9071,7 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool) -> bool {
 /// on pointer mismatches matches GCC 14+, where C23 hardened these.
 fn convert_assign(dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
     let ok = match (dst.unqual_top(), src.val_ty()) {
-        (CType::Ptr(dp), ValTy::Ptr(sp)) => pointee_assignable(dp, sp, true),
+        (CType::Ptr(dp), ValTy::Ptr(sp)) => pointee_assignable(dp, sp, true, true),
         // a null pointer constant converts to any pointer type (6.3.2.3p3)
         (CType::Ptr(_), ValTy::Int(_)) => src.is_npc(),
         // a pointer assigns to `bool` (the `!= 0` test) but no other integer
@@ -11311,5 +11478,103 @@ mod tests {
             Some(Layout { size: 4, align: 1 }),
             Some(&GlobalInit::Bytes { bytes: vec![b'a', 0, 0, 0], relocs: vec![] }),
         )));
+    }
+
+    #[test]
+    fn pedantic_warnings_cover_all_nine_extensions_and_modes() {
+        let warnings_for = |source: &str, mode: LangMode, diag: DiagOptions| -> Vec<String> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT_PED: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "chellsey-ped-{}-{}.c",
+                std::process::id(),
+                NEXT_PED.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, source).unwrap();
+            let sources = SourceManager::new();
+            let tokens = Lexer::new(&sources, mode).lex(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let unit = Parser::new(tokens).parse().unwrap();
+            let mut sema = Sema::new(mode).with_diag(diag);
+            sema.analyze(unit).unwrap();
+            sema.take_warnings()
+                .into_iter()
+                .map(|w| w.message)
+                .collect()
+        };
+
+        let c17 = LangMode { std: Std::C17, gnu: false };
+        let c23 = LangMode { std: Std::C23, gnu: false };
+        let gnu17 = LangMode { std: Std::C17, gnu: true };
+        let plain = DiagOptions::default();
+        let ped = DiagOptions { pedantic: true, ..plain };
+
+        let cases = [
+            ("void f(void *p) { (void)(p + 1); }", "void *", false),
+            (
+                "int f(void *p, void *q) { return (int)(p - q); }",
+                "void *",
+                false,
+            ),
+            (
+                "int f(void) { return (int)sizeof(void); }",
+                "`sizeof` on `void`",
+                false,
+            ),
+            ("void f(void *p) { (void)p[0]; }", "void *", false),
+            (
+                "void g(void); void *f(void) { return g; }",
+                "function pointer",
+                false,
+            ),
+            (
+                "void g(void); int f(void *p) { return p == g; }",
+                "function pointer",
+                false,
+            ),
+            (
+                "void g(void); void *f(int c, void *p) { return c ? p : g; }",
+                "function pointer",
+                false,
+            ),
+            (
+                "int f(void) { int a[2] = {}; return a[0]; }",
+                "empty initializer",
+                true,
+            ),
+            (
+                "int f(void) { L: int x = 1; return x; }",
+                "label before a declaration",
+                true,
+            ),
+            (
+                "void f(void) { L: }",
+                "label at end of compound statement",
+                true,
+            ),
+            (
+                "void f(void) { for (static int i = 0; i < 1; i++) {} }",
+                "non-`auto`/`register`",
+                true,
+            ),
+            ("int f(int) { return 0; }", "omitting parameter name", true),
+            ("int f(...);", "named argument before `...`", true),
+        ];
+        for (src, want, ok_in_c23) in cases {
+            let ws = warnings_for(src, c17, plain);
+            assert_eq!(ws.len(), 1, "c17 {src}: {ws:?}");
+            assert!(ws[0].contains(want), "{ws:?}");
+            assert_eq!(
+                warnings_for(src, c23, plain).is_empty(),
+                ok_in_c23,
+                "c23 {src}"
+            );
+            assert!(warnings_for(src, gnu17, plain).is_empty(), "gnu17 {src}");
+            assert_eq!(
+                warnings_for(src, gnu17, ped).len(),
+                1,
+                "gnu17 -pedantic {src}"
+            );
+        }
     }
 }

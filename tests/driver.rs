@@ -892,3 +892,165 @@ fn warning_flags_control_preprocessor_warnings() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn pedantic_diagnostics_and_warning_flags() {
+    let s = Scratch::new("pedantic");
+    let run_raw = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(args)
+            .output()
+            .expect("execute compiler")
+    };
+
+    // Exercises all 9 pedantic items in one file; `sizeof(void)` sits before
+    // the trailing label `end:` to verify deterministic source order even
+    // though `collect_labels` runs before statement checking.
+    s.write(
+        "all9.c",
+        "static void g(void) {}\n\
+         static int omit(int) { return 0; }\n\
+         static int bare(...) { return 0; }\n\
+         int f(void *p, void *q, int c) {\n\
+             int n = (int)sizeof(void) + (int)(p - q);\n\
+             (void)(p + 1);\n\
+             (void)p[0];\n\
+             void *vp = g;\n\
+             void (*fp)(void) = p;\n\
+             int eq = (p == g) + ((c ? p : g) != 0);\n\
+             int a[2] = {};\n\
+             for (static int i = 0; i < 1; i++) {}\n\
+             L: int after = n + eq + a[0] + omit(1) + bare() + (vp != 0) + (fp != 0);\n\
+             { goto end; end: }\n\
+             return after;\n\
+         }\n",
+    );
+
+    // Strict c17: warns by default, exits 0, produces object, source order.
+    let out = run_raw(&["-std=c17", "-c", "all9.c", "-o", "c17.o"]);
+    assert!(out.status.success());
+    assert!(is_relocatable_object(&s.0.join("c17.o")));
+    let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    for needle in [
+        "warning:",
+        "all9.c:2:",
+        "omitting parameter name",
+        "named argument before `...`",
+        "`sizeof` on `void`",
+        "arithmetic on `void *`",
+        "function pointer and `void *`",
+        "empty initializer",
+        "non-`auto`/`register`",
+        "label before a declaration",
+        "label at end of compound statement",
+    ] {
+        assert!(err.contains(needle), "missing `{needle}` in:\n{err}");
+    }
+    assert!(
+        err.find("`sizeof` on `void`").unwrap()
+            < err.find("label at end of compound statement").unwrap(),
+        "expected source order in:\n{err}"
+    );
+
+    // `-w` suppresses all warnings.
+    let out = run_raw(&["-std=c17", "-w", "-c", "all9.c", "-o", "w.o"]);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+
+    // `-Werror` and `-pedantic-errors` fail compilation and produce no object.
+    for flag in ["-Werror", "-pedantic-errors"] {
+        let obj = format!("fail_{}.o", flag.trim_start_matches('-'));
+        let out = run_raw(&["-std=c17", flag, "-c", "all9.c", "-o", &obj]);
+        assert!(!out.status.success(), "{flag} should fail");
+        assert!(!s.0.join(&obj).exists());
+        let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert!(err.contains("error:"), "{flag}:\n{err}");
+    }
+
+    // GNU mode is silent by default (even with `-Werror`), warns with
+    // `-pedantic` / `-Wpedantic`, and errors with `-pedantic-errors`.
+    for args in [
+        &["-std=gnu17", "-c", "all9.c", "-o", "g1.o"][..],
+        &["-std=gnu17", "-Werror", "-c", "all9.c", "-o", "g2.o"][..],
+    ] {
+        let out = run_raw(args);
+        assert!(out.status.success(), "{args:?}");
+        assert!(out.stderr.is_empty(), "{args:?}");
+    }
+    for flag in ["-pedantic", "-Wpedantic"] {
+        let out = run_raw(&["-std=gnu17", flag, "-c", "all9.c", "-o", "gp.o"]);
+        assert!(out.status.success(), "{flag}");
+        let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert!(
+            err.contains("warning:") && err.contains("`sizeof` on `void`"),
+            "{err}"
+        );
+    }
+    let out = run_raw(&[
+        "-std=gnu17",
+        "-pedantic-errors",
+        "-c",
+        "all9.c",
+        "-o",
+        "gpe.o",
+    ]);
+    assert!(!out.status.success());
+
+    // C23 items (5–9) are silent in c23/gnu23 even under `-pedantic-errors`,
+    // while GNU-only items (1–4) still error in c23/gnu23 under `-pedantic-errors`.
+    s.write(
+        "c23_only.c",
+        "int omit(int) { return 0; }\n\
+         int bare(...) { return 0; }\n\
+         int f(void) { int a[2] = {}; for (static int i = 0; i < 1; i++) {} L: int x = a[0]; { goto e; e: } return x; }\n",
+    );
+    for std in ["-std=c23", "-std=gnu23"] {
+        let out = run_raw(&[std, "-pedantic-errors", "-c", "c23_only.c", "-o", "c23.o"]);
+        assert!(out.status.success(), "{std}");
+        assert!(out.stderr.is_empty(), "{std}");
+    }
+    s.write(
+        "gnu_only.c",
+        "int f(void *p) { return (int)sizeof(void) + (p + 1 != 0); }\n",
+    );
+    for std in ["-std=c23", "-std=gnu23"] {
+        let out = run_raw(&[std, "-pedantic-errors", "-c", "gnu_only.c", "-o", "go.o"]);
+        assert!(
+            !out.status.success(),
+            "{std} -pedantic-errors should reject GNU-only"
+        );
+    }
+
+    // Valid C17 adjacent constructs must stay silent even under `-pedantic-errors`.
+    s.write(
+        "valid_c17.c",
+        "#include <stddef.h>\n\
+         int decl(int);\n\
+         int vdecl(int, ...);\n\
+         void g(void) {}\n\
+         int f(void *p, int c) {\n\
+             (void)*p;\n\
+             void (*fp)(void) = (void *)0;\n\
+             void (*fp2)(void) = NULL;\n\
+             int ok = (fp == NULL) + ((c ? g : (void *)0) != 0);\n\
+             for (register int i = 0; i < 1; i++) ok += i;\n\
+             L1: L2: ;\n\
+             return ok + (fp2 == 0);\n\
+         }\n",
+    );
+    let out = run_raw(&[
+        "-std=c17",
+        "-pedantic-errors",
+        "-c",
+        "valid_c17.c",
+        "-o",
+        "ok.o",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        strip_ansi(&String::from_utf8_lossy(&out.stderr))
+    );
+    assert!(out.stderr.is_empty());
+}
