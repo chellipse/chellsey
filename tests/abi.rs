@@ -2382,6 +2382,131 @@ void ME_calls(void) {
     }
 }
 
+#[test]
+fn overaligned_sret_with_vla_caller_matches_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    let unit = |me: &str, other: &str| {
+        r#"
+#include <stdint.h>
+#include <stdio.h>
+
+struct s32 { _Alignas(32) long a, b, c, d; };
+struct s64 { _Alignas(64) long a, b, c, d, e, f, g, h; };
+
+struct s32 OTHER_ret32(int n);
+struct s64 OTHER_ret64(long n);
+struct s32 OTHER_callee_vla(int n);
+int OTHER_take32(struct s32 v);
+struct s32 OTHER_with_stack64(int a, int b, int c, int d, int e, int f, struct s64 v);
+
+struct s32 ME_ret32(int n) {
+    struct s32 r = { n, n + 1, n + 2, n + 3 };
+    r.a += (((uintptr_t)&r % 32) != 0) * 1000;
+    return r;
+}
+
+struct s64 ME_ret64(long n) {
+    struct s64 r = { n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7 };
+    r.a += (((uintptr_t)&r % 64) != 0) * 1000;
+    return r;
+}
+
+struct s32 ME_callee_vla(int n) {
+    int v[n];
+    v[0] = n;
+    struct s32 r = { v[0], v[0] + 1, v[0] + 2, v[0] + 3 };
+    r.a += (((uintptr_t)&r % 32) != 0) * 1000;
+    return r;
+}
+
+int ME_take32(struct s32 v) {
+    return (int)(v.a + v.d);
+}
+
+struct s32 ME_with_stack64(int a, int b, int c, int d, int e, int f, struct s64 v) {
+    if (((uintptr_t)&v % 64) != 0) printf("BAD64\n");
+    struct s32 r = { a + b + c + d + e + f + v.a, v.b, v.c, v.h };
+    return r;
+}
+
+void ME_calls(void) {
+    int n = 5;
+    int vla[n];
+    vla[0] = 1;
+    vla[4] = 9;
+    _Alignas(128) long loc128[2] = { 3, 4 };
+    struct s32 r1 = OTHER_ret32(n + vla[0]);
+    OTHER_ret64(7);
+    int u = OTHER_take32(OTHER_ret32(10));
+    struct s32 r3 = OTHER_with_stack64(1, 2, 3, 4, 5, 6, OTHER_ret64(20));
+    struct s64 (*fp)(long) = OTHER_ret64;
+    struct s64 r2 = fp(40);
+    long acc = 0;
+    int bad = 0;
+    for (int k = 0; k < 20; k++) {
+        long buf[k + 3];
+        for (int i = 0; i < k + 3; i++) buf[i] = i + k;
+        struct s64 lr;
+        if (k % 2)
+            lr = fp(k);
+        else
+            lr = OTHER_ret64(k);
+        bad += ((uintptr_t)&lr % 64) != 0;
+        struct s32 l32 = OTHER_ret32(k);
+        bad += ((uintptr_t)&l32 % 32) != 0;
+        acc += lr.a + lr.b + buf[0] + buf[k + 2] + l32.a + l32.d;
+    }
+    struct s32 m = OTHER_callee_vla(12);
+    char *p = __builtin_alloca(37);
+    p[0] = 5;
+    struct s32 after = OTHER_ret32(90 + p[0]);
+    printf("%ld,%ld %d %ld %ld,%ld %d %ld %ld %d %ld\n",
+           r1.a, r1.d, u, r3.a, r2.a, r2.b, bad, acc, loc128[0] + loc128[1], vla[0] + vla[4], m.a);
+    printf("%d %d %d %ld\n", (int)after.a, (int)((uintptr_t)&after % 32),
+           (int)((uintptr_t)loc128 % 128), m.d);
+}
+"#
+        .replace("ME_", me)
+        .replace("OTHER_", other)
+    };
+    fs::write(&chellsey_src, unit("ch_", "gcc_")).unwrap();
+    let main = "void ch_calls(void);\nint main(void) {\n    gcc_calls();\n    ch_calls();\n}\n";
+    fs::write(&driver_src, unit("gcc_", "ch_") + main).unwrap();
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    let include = run(Command::new(&cc).arg("-print-file-name=include")).stdout;
+    let include = String::from_utf8(include).unwrap();
+    for (mode, opt) in [("O0", "-O0"), ("O2", "-O2")] {
+        run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .arg(opt)
+            .arg("-isystem")
+            .arg(include.trim())
+            .arg(&chellsey_src)
+            .arg("-o")
+            .arg(&object));
+        for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+            run(Command::new(&cc)
+                .args(flags.split_whitespace())
+                .args(["-fuse-ld=mold", "-O2", "-std=c17", "-Wl,-z,noexecstack"])
+                .arg(&driver_src)
+                .arg(input)
+                .arg("-o")
+                .arg(output));
+        }
+        let expected = run(&mut Command::new(&reference));
+        let actual = run(&mut Command::new(&ours));
+        assert_eq!(actual.stdout, expected.stdout, "mode {mode}");
+        assert_eq!(actual.stderr, expected.stderr, "mode {mode}");
+    }
+}
+
 // Atomic objects libatomic accesses (16- and 24-byte structures, `long
 // double`) shared by a gcc-built and a chellsey-built object: each side
 // reads what the other stored, and a thread running each side's CAS and

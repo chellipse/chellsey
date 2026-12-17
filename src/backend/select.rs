@@ -47,21 +47,63 @@ pub enum LocalLoc {
 }
 
 impl LocalLoc {
+    // The prologue's operand, used before any dynamic allocation has
+    // moved `rsp`, so rsp-relative storage is still at `[rsp + disp]`.
     fn mem(self) -> Mem {
-        self.mem_add(0)
-    }
-
-    fn mem_add(self, add: i32) -> Mem {
         match self {
-            Self::Rbp(off) => Mem::Frame(FrameOffset::new(off.disp() + add)),
-            Self::Rsp(off) => Mem::Outgoing(OutgoingOffset::new(off.disp() + add)),
+            Self::Rbp(off) => Mem::Frame(off),
+            Self::Rsp(off) => Mem::Outgoing(off),
         }
     }
 
-    fn lea(self, dst: Reg) -> MInst {
+    // Memory operand for `add` bytes into this location. A rsp-relative
+    // location in a dynamically sized frame must be reached through the
+    // saved realigned stack pointer (staged in rcx), because `rsp` itself
+    // moves with every VLA or alloca block.
+    fn mem_at(self, add: i32, realigned_base: Option<FrameOffset>, code: &mut Vec<MInst>) -> Mem {
         match self {
-            Self::Rbp(offset) => MInst::LeaFrame { dst, offset },
-            Self::Rsp(offset) => MInst::LeaRsp { dst, offset },
+            Self::Rbp(off) => Mem::Frame(FrameOffset::new(off.disp() + add)),
+            Self::Rsp(off) => match realigned_base {
+                Some(base) => {
+                    code.push(MInst::Load {
+                        dst: Reg::Rcx,
+                        addr: Mem::Frame(base),
+                        mode: LoadMode::Qword,
+                    });
+                    match off.disp().checked_add(add) {
+                        Some(disp) => Mem::BaseDisp { base: Reg::Rcx, disp },
+                        None => {
+                            code.push(MInst::AluImm {
+                                op: AluOp::Add,
+                                dst: Reg::Rcx,
+                                imm: off.disp(),
+                            });
+                            code.push(MInst::MovImm { dst: Reg::Rdx, imm: i64::from(add) });
+                            code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rcx, src: Reg::Rdx });
+                            Mem::Indirect(Reg::Rcx)
+                        }
+                    }
+                }
+                None => Mem::Outgoing(OutgoingOffset::new(off.disp() + add)),
+            },
+        }
+    }
+
+    fn lea(self, dst: Reg, realigned_base: Option<FrameOffset>, code: &mut Vec<MInst>) {
+        match self {
+            Self::Rbp(offset) => code.push(MInst::LeaFrame { dst, offset }),
+            Self::Rsp(offset) => match realigned_base {
+                Some(base) => {
+                    code.push(MInst::Load { dst, addr: Mem::Frame(base), mode: LoadMode::Qword });
+                    if offset.disp() != 0 {
+                        code.push(MInst::Lea {
+                            dst,
+                            addr: Mem::BaseDisp { base: dst, disp: offset.disp() },
+                        });
+                    }
+                }
+                None => code.push(MInst::LeaRsp { dst, offset }),
+            },
         }
     }
 }
@@ -306,9 +348,6 @@ impl FrameLayout {
             }
         }
         let stage = needs_stage.then(|| reserve(STAGE_BYTES, 8)).transpose()?;
-        let realigned_base = (dynamic && max_align > frame_align)
-            .then(|| reserve(8, 8))
-            .transpose()?;
         let sret_save = matches!(callee.ret(), RetLoc::AggMemory { .. })
             .then(|| reserve(8, 8))
             .transpose()?;
@@ -325,13 +364,6 @@ impl FrameLayout {
                     ),
                 ));
             }
-            if align > frame_align && dynamic {
-                return Err(diag(
-                    &func.span,
-                    "over-aligned aggregate return (> 16 bytes) in a function with \
-                     variable-length arrays or alloca is not yet supported (TBD)",
-                ));
-            }
             if align > frame_align {
                 max_align = max_align.max(align);
                 let off = rsp_used
@@ -344,6 +376,13 @@ impl FrameLayout {
                 ret_bufs.insert(dst, LocalLoc::Rbp(reserve(padded, align)?));
             }
         }
+        // Reserved after the return buffers: an over-aligned buffer may be
+        // the only reason this frame realigns at all, and a dynamic frame
+        // with any over-aligned rsp-relative storage (locals or return
+        // buffers) saves the realigned stack pointer for the body.
+        let realigned_base = (dynamic && max_align > frame_align)
+            .then(|| reserve(8, 8))
+            .transpose()?;
         let mut saved = Vec::new();
         for reg in callee_saved.iter() {
             if !SysV64::CALLEE_SAVED_GPRS.contains(reg) {
@@ -2535,7 +2574,7 @@ impl VFuncSel<'_> {
                     width: ScalarWidth::B4,
                 });
                 if let Some(buf) = buf {
-                    let part = buf.mem_add(8 * j as i32);
+                    let part = buf.mem_at(8 * j as i32, self.frame.realigned_base(), code);
                     code.push(MInst::Load {
                         dst: Reg::R8,
                         addr: Mem::Indirect(Reg::Rdx),
@@ -2545,7 +2584,7 @@ impl VFuncSel<'_> {
                 }
             }
             if let Some(buf) = buf {
-                code.push(buf.lea(Reg::Rdx));
+                buf.lea(Reg::Rdx, self.frame.realigned_base(), code);
             }
             code.push(MInst::Jmp(done));
         }
@@ -3593,7 +3632,7 @@ impl VFuncSel<'_> {
                     self.frame.ret_bufs.get(&reg).copied()
                 });
                 if let (RetLoc::AggMemory { ptr, .. }, Some(buf)) = (call_plan.ret(), ret_buf) {
-                    code.push(buf.lea(ptr));
+                    buf.lea(ptr, self.frame.realigned_base(), code);
                 }
                 // psABI: a variadic callee gets the vector-register count in
                 // %al, loaded last (the indirect target then goes to r11).
@@ -3629,27 +3668,33 @@ impl VFuncSel<'_> {
                     (Some(dst), RetLoc::AggReg { lo, hi, .. }) if ret_buf.is_some() => {
                         let buf = ret_buf.unwrap();
                         for (j, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
-                            store_eightbyte(part, buf.mem_add(8 * j as i32), code);
+                            let addr = buf.mem_at(8 * j as i32, self.frame.realigned_base(), code);
+                            store_eightbyte(part, addr, code);
                         }
-                        code.push(buf.lea(Reg::Rax));
+                        buf.lea(Reg::Rax, self.frame.realigned_base(), code);
                         self.store_result(dst, Reg::Rax, code)
                     }
                     (Some(dst), RetLoc::AggMemory { .. }) if ret_buf.is_some() => {
-                        code.push(ret_buf.unwrap().lea(Reg::Rax));
+                        ret_buf
+                            .unwrap()
+                            .lea(Reg::Rax, self.frame.realigned_base(), code);
                         self.store_result(dst, Reg::Rax, code)
                     }
                     (Some(dst), RetLoc::AggX87 { .. }) if ret_buf.is_some() => {
                         let buf = ret_buf.unwrap();
-                        code.push(MInst::Fstp { addr: buf.mem(), fmt: X87Mem::F80 });
-                        code.push(buf.lea(Reg::Rax));
+                        let addr = buf.mem_at(0, self.frame.realigned_base(), code);
+                        code.push(MInst::Fstp { addr, fmt: X87Mem::F80 });
+                        buf.lea(Reg::Rax, self.frame.realigned_base(), code);
                         self.store_result(dst, Reg::Rax, code)
                     }
                     // pop the real part from `st(0)`, then the imaginary one
                     (Some(dst), RetLoc::ComplexX87) if ret_buf.is_some() => {
                         let buf = ret_buf.unwrap();
-                        code.push(MInst::Fstp { addr: buf.mem(), fmt: X87Mem::F80 });
-                        code.push(MInst::Fstp { addr: buf.mem_add(16), fmt: X87Mem::F80 });
-                        code.push(buf.lea(Reg::Rax));
+                        let addr = buf.mem_at(0, self.frame.realigned_base(), code);
+                        code.push(MInst::Fstp { addr, fmt: X87Mem::F80 });
+                        let addr = buf.mem_at(16, self.frame.realigned_base(), code);
+                        code.push(MInst::Fstp { addr, fmt: X87Mem::F80 });
+                        buf.lea(Reg::Rax, self.frame.realigned_base(), code);
                         self.store_result(dst, Reg::Rax, code)
                     }
                     (None, RetLoc::Void) => Ok(()),
