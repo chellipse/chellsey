@@ -1,6 +1,7 @@
 /target
-# `nix build .#fuzz-kit`
+# `nix build .#fuzz-kit`; fuzz/remote.sh writes PUSHED_REV only in a pushed copy
 /result
+/PUSHED_REV
 *.o
 /a.out
 *.org

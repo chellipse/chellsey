@@ -1437,6 +1437,7 @@ def main() -> int:
     p.add_argument("--ignore", metavar="REGEX",
                    help="skip crash signatures matching this (known bugs), e.g. 'non-void|stack overflow'")
     p.add_argument("-j", "--jobs", type=int, default=jobs)
+    p.add_argument("--status", action="store_true", help="list the findings so far; run nothing")
     p = sub.add_parser("reduce", help="reduce a test case with C-Vise")
     p.add_argument("file", type=Path)
     p.add_argument("--mode", required=True, choices=["crash", "miscompile", "rejects-valid"])
@@ -1498,6 +1499,12 @@ def main() -> int:
             print(f"{n}: {fetch(n)} @ {CORPORA[n].commit[:12]} ({CORPORA[n].license})")
     elif a.cmd == "sweep":
         sweep(a.names or list(CORPORA), a.jobs)
+    elif a.cmd == "crash" and a.status:
+        p = FINDINGS / "index.json"
+        index = json.loads(p.read_text()) if p.is_file() else {}
+        print(f"{len(index)} distinct crash findings")
+        for sig, e in sorted(index.items(), key=lambda kv: -kv[1]["hits"]):
+            print(f"{e['hits']:6}x {sig}\n        {FINDINGS / e['dir'] / 'input.c'} ({e['size']} bytes)")
     elif a.cmd == "crash":
         # SIGINT and SIGTERM both unwind, so fuzz_for's `finally` stops
         # tree-crasher (a session of its own) even when SIGINT came in

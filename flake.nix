@@ -214,6 +214,13 @@
           ];
           kitEnv = refEnv // {
             CHELLSEY_FUZZ_KIT = "1"; # fuzz.py and overnight.sh: no nix develop, cargo or cabal
+            # the revision the kit was built from, for its summaries: the git
+            # commit, or in a copy fuzz/remote.sh pushed (a path flake, no
+            # .git) the PUSHED_REV it wrote there
+            CHELLSEY_REV =
+              self.rev or self.dirtyRev or (
+                if builtins.pathExists ./PUSHED_REV then lib.trim (builtins.readFile ./PUSHED_REV) else "unknown"
+              );
             CHELLSEY_FUZZ_SHELL = "1";
             CHELLSEY_BIN = "${chellsey-fuzz}/bin/chellsey";
             FUZZ_GEN_BIN = "${fuzz-gen}/bin/fuzz-gen";

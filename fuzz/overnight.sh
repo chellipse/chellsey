@@ -38,6 +38,9 @@
 # State and findings go to --out DIR (or $CHELLSEY_FUZZ_OUT): DIR/findings
 # and DIR/cache. The kit defaults to $PWD/chellsey-fuzz-out; a checkout to
 # its own fuzz/findings and fuzz/cache. Where to look in the morning:
+#   DIR/SUMMARY.txt (in a checkout fuzz/findings/SUMMARY.txt): plain text,
+#       rewritten after every slice: the compiler revision, the time spent,
+#       seeds per tool and one line per finding bucket with its path
 #   <findings>/csmith/summary.json     csmith buckets, one reproducer each
 #   <findings>/<hash>/                 tree-crasher crashes (index.json)
 #   <findings>/gen/                    the generator's failing seeds
@@ -107,7 +110,15 @@ log="$OUT/run-$(date +%Y%m%d-%H%M%S).log"
 detach=$(command -v setsid || true)
 exec > >(exec $detach tee -p -a "$log") 2>&1
 
-echo "overnight: $hours h, $jobs jobs, MemoryMax $mem_max, ${KIT:+kit $ROOT, }findings $FINDINGS, log $log"
+if [ -n "$KIT" ]; then
+    REV=${CHELLSEY_REV:-unknown}
+else
+    REV=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
+    git -C "$ROOT" diff --quiet HEAD -- 2>/dev/null || REV="$REV-dirty"
+fi
+SUMMARY="${CHELLSEY_FUZZ_OUT:-$FINDINGS}/SUMMARY.txt"
+t_start=$(date +%s)
+echo "overnight: chellsey $REV, $hours h, $jobs jobs, MemoryMax $mem_max, ${KIT:+kit $ROOT, }findings $FINDINGS, log $log"
 
 # -- tools ------------------------------------------------------------------
 if [ -n "$KIT" ]; then
@@ -154,6 +165,41 @@ slice() {
     return "$code"
 }
 
+GEN_SEEDS="$OUT/gen-seeds.txt"  # one line per slice: start count date seconds exit
+
+# The plain-text state of the run, rewritten after every slice (so a pull
+# mid-run, or after a crash, shows where things stand) and at the end.
+sec_csmith=0 sec_crash=0 sec_gen=0
+tool() { "$@" 2>&1 | grep -v '^evaluation warning'; }  # nix develop's eval noise
+write_summary() {
+    local state=$1 now reports
+    now=$(date +%s)
+    reports=$(find "$FINDINGS/gen" -name 'report-*.txt' 2>/dev/null | sort)
+    # paths relative to SUMMARY.txt's directory, so they still hold in a
+    # copy pulled elsewhere (fuzz/remote.sh pull)
+    {
+        echo "chellsey fuzzing: $state; updated $(date '+%Y-%m-%d %H:%M:%S'); paths relative to this file"
+        echo "revision:     $REV"
+        echo "started:      $(date -d "@$t_start" '+%Y-%m-%d %H:%M'), $hours h planned, $(( (now - t_start) / 60 )) min so far"
+        echo "time spent:   csmith $(( sec_csmith / 60 )) min, tree-crasher $(( sec_crash / 60 )) min, fuzz-gen $(( sec_gen / 60 )) min"
+        echo "fuzz-gen:     $(awk '{ n += $2 } END { print n + 0 }' "$GEN_SEEDS" 2>/dev/null || echo 0) seeds" \
+            "(ranges in $GEN_SEEDS)"
+        echo "log:          $log"
+        echo
+        echo "== csmith: the line below counts seeds; one line per bucket, with a reproducer"
+        tool "${PY[@]}" csmith --status
+        echo
+        echo "== tree-crasher: one line per crash signature"
+        tool "${PY[@]}" crash --status
+        echo
+        echo "== fuzz-gen: $(printf '%s' "$reports" | grep -c . || true) failing seeds"
+        for r in $reports; do
+            echo "  $(dirname "$r"): $(head -n 1 "$r")"
+        done
+    } | sed "s|${SUMMARY%/*}/||g" >"$SUMMARY.tmp" && mv "$SUMMARY.tmp" "$SUMMARY"
+}
+write_summary "running (fetching corpora)"
+
 echo "== corpora (tree-crasher's seeds)"
 slice 1800 0 "${PY[@]}" corpora ||
     echo "overnight: could not fetch the corpora (offline?); tree-crasher seeds from c_test_files only"
@@ -162,8 +208,6 @@ slice 1800 0 "${PY[@]}" corpora ||
 total=$(awk -v h="$hours" 'BEGIN { printf "%d", h * 3600 }')
 deadline=$(( $(date +%s) + total ))
 echo "overnight: fuzzing until $(date -d "@$deadline" '+%H:%M')"
-
-GEN_SEEDS="$OUT/gen-seeds.txt"  # one line per slice: start count date seconds exit
 
 gen_slice() {
     # seeds/minute until measured (M0 programs measured ~600/min per job)
@@ -204,29 +248,29 @@ while [ -z "$stop" ]; do
     echo "== cycle $cycle: csmith ${cs}s, crash ${cr}s, fuzz-gen ${gs}s ($(( left / 60 )) min left)"
 
     echo "== fuzz.py csmith (${cs}s)"
+    t=$(date +%s)
     slice "$cs" 300 "${PY[@]}" csmith \
         --minutes "$(awk -v s="$cs" 'BEGIN { print s / 60 }')" -j "$jobs" --binary "$CHELLSEY"
+    sec_csmith=$(( sec_csmith + $(date +%s) - t ))
+    write_summary "running (cycle $cycle)"
     [ -n "$stop" ] && break
 
     echo "== fuzz.py crash (${cr}s)"
+    t=$(date +%s)
     slice "$cr" 120 "${PY[@]}" crash --minutes "$(awk -v s="$cr" 'BEGIN { print s / 60 }')" -j "$jobs"
+    sec_crash=$(( sec_crash + $(date +%s) - t ))
+    write_summary "running (cycle $cycle)"
     [ -n "$stop" ] && break
 
+    t=$(date +%s)
     gen_slice "$gs"
+    sec_gen=$(( sec_gen + $(date +%s) - t ))
+    write_summary "running (cycle $cycle)"
 done
 trap - INT TERM HUP
 
 # -- summary ------------------------------------------------------------------
+write_summary "$([ -n "$stop" ] && echo "stopped early (signal)" || echo finished)"
 echo
-echo "================ overnight summary ($(date '+%Y-%m-%d %H:%M'))"
-echo "== csmith ($FINDINGS/csmith/)"
-"${PY[@]}" csmith --status
-echo "== tree-crasher ($FINDINGS/<hash>/input.c; re-filed against this build)"
-"${PY[@]}" crash --minutes 0
-echo "== fuzz-gen ($FINDINGS/gen/; seed ranges in $GEN_SEEDS)"
-reports=$(find "$FINDINGS/gen" -name 'report-*.txt' 2>/dev/null | sort)
-echo "$(printf '%s' "$reports" | grep -c . || true) failing seeds"
-for r in $reports; do
-    echo "  $(dirname "$r"): $(head -n 1 "$r")"
-done | head -n 40
-echo "log: $log"
+echo "================ overnight summary: $SUMMARY"
+cat "$SUMMARY"

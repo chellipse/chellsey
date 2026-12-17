@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Run the overnight fuzzing on another machine from the prebuilt kit.
+# Run the overnight fuzzing on another machine: send it the source, let it
+# build the fuzz kit itself, run it there, and fetch the findings later.
 #
-#   fuzz/remote.sh HOST push   [--rsync] [--sign-key FILE] [--no-check-sigs]
+#   fuzz/remote.sh HOST push   [--dirty]
 #   fuzz/remote.sh HOST start  [--hours H] [--jobs J] [--mem-max 10G] [--force-systemd]
 #   fuzz/remote.sh HOST status
 #   fuzz/remote.sh HOST stop
@@ -9,46 +10,46 @@
 #
 # Common options: --dir REMOTE_DIR (default chellsey-fuzz, relative to the
 # remote home), --dry-run (print every command and remote script, run
-# nothing), --local (HOST is this machine: remote scripts run under bash
-# here instead of over ssh, and push copies nothing; for testing).
+# nothing), --local (HOST is this machine: the remote scripts run under bash
+# here instead of over ssh, and rsync copies locally; for testing).
 #
-# On HOST, REMOTE_DIR holds: kit (a GC root for the kit's store path), out/
-# (CHELLSEY_FUZZ_OUT: findings/ and cache/), log (the run's output), and
-# run.pid when the run was started without systemd.
+# HOST needs nix (with or without flakes enabled) and ssh access; nothing
+# else, no checkout. On HOST, REMOTE_DIR holds: src (the pushed source, with
+# PUSHED_REV), kit (the built `nix build .#fuzz-kit`, also its GC root), out
+# (the run's state and findings, with out/SUMMARY.txt), log (the run's
+# output) and run.pid when the run was started without systemd.
 #
-# push: `nix build .#fuzz-kit` here, then copy its closure into HOST's nix
-#   store and register REMOTE_DIR/kit as a GC root there. HOST must have nix
-#   (any install: the kit's binaries hard-code /nix/store paths, so a
-#   store-less HOST cannot run them; copying store paths into a remote
-#   /nix/store with plain rsync would bypass nix's database, so its GC would
-#   delete them and nothing would register them; this script does neither).
-#   By default `nix copy --to ssh://HOST`, which sends only the paths HOST
-#   lacks. The store paths built here (chellsey, fuzz-gen, the wrappers,
-#   tree-crasher-c) carry no signature HOST trusts, so HOST's nix accepts
-#   them only if the ssh user is in its trusted-users, or with --sign-key
-#   FILE (a secret key whose public half is in HOST's trusted-public-keys);
-#   --no-check-sigs asks HOST to skip the check, which it honours only for a
-#   trusted user anyway. --rsync instead exports the paths HOST lacks to one
-#   file (`nix-store --export`), rsyncs it (resumable over a flaky link) and
-#   imports it there; the export format carries no signatures, so that
-#   import, too, needs a trusted user (or a single-user nix install).
-# start: start the kit's overnight driver detached, so it outlives the ssh
-#   session: as the systemd user service `chellsey-fuzz` with MemoryMax,
-#   MemorySwapMax=0, KillMode=mixed (stop sends SIGTERM to the driver, which
-#   stops its current slice and writes the summary) when HOST's user manager
-#   lingers (`loginctl enable-linger`; without it the manager, and the run,
-#   end at logout), else with setsid/nohup and a warning (no total memory
-#   cap then). --force-systemd uses the service even without lingering.
-#   Refuses to start while a run is active.
+# push: rsync exactly the files git tracks here (`git ls-files`, so never
+#   target/, .git/, fuzz/cache, fuzz/findings or anything ignored or
+#   untracked) into a fresh REMOTE_DIR/src.new, which then replaces
+#   REMOTE_DIR/src whole (so files deleted here are gone there too), write
+#   the commit there as PUSHED_REV, and run `nix build
+#   path:REMOTE_DIR/src#fuzz-kit -o REMOTE_DIR/kit` on HOST. flake.lock
+#   travels, so the build is pinned exactly as here; without .git, nix reads
+#   the copy as a path flake, and the kit takes its revision from PUSHED_REV
+#   (every summary prints it). Refuses if tracked files have uncommitted
+#   changes, unless --dirty (then the working-tree contents travel, and the
+#   revision says `-dirty`). If HOST lacks rsync, nix provides one.
+# start: start the kit's overnight driver with --out REMOTE_DIR/out,
+#   detached so it outlives the ssh session: as the systemd user service
+#   `chellsey-fuzz` with MemoryMax, MemorySwapMax=0 and KillMode=mixed (stop
+#   sends SIGTERM to the driver, which stops its current slice and writes
+#   its summary) when HOST's user manager lingers (`loginctl enable-linger
+#   USER`: without it the manager, and the run, end at logout), else with
+#   setsid/nohup and a warning (no total memory cap then). --force-systemd
+#   uses the service even without lingering. Refuses while a run is active.
 # status: whether a run is active, its last summary line, the log's tail.
 # stop: SIGTERM and wait for the summary (up to 10 minutes, then SIGKILL).
-# pull: rsync REMOTE_DIR/out/findings and the log into
+# pull: rsync REMOTE_DIR/out's SUMMARY.txt and findings, and the log, into
 #   fuzz/findings/remote/HOST/ (gitignored); the cache stays on HOST.
+#   SUMMARY.txt is rewritten after every slice, so a pull mid-run (or after
+#   a crash) shows the state so far.
 
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 UNIT=chellsey-fuzz
+NIX_FLAGS="--extra-experimental-features 'nix-command flakes'"
 
 usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
 die() { echo "remote.sh: $*" >&2; exit 1; }
@@ -60,7 +61,7 @@ HOST=$1
 shift
 cmd=
 hours= jobs= mem_max=10G dir=chellsey-fuzz
-dry= local= use_rsync= sign_key= no_check_sigs= force_systemd=
+dry= local= dirty= force_systemd=
 while [ $# -gt 0 ]; do
     case "$1" in
         push|start|status|stop|pull) cmd=$1; shift ;;
@@ -68,9 +69,7 @@ while [ $# -gt 0 ]; do
         --jobs|-j) jobs=$2; shift 2 ;;
         --mem-max) mem_max=$2; shift 2 ;;
         --dir) dir=$2; shift 2 ;;
-        --rsync) use_rsync=1; shift ;;
-        --sign-key) sign_key=$2; shift 2 ;;
-        --no-check-sigs) no_check_sigs=1; shift ;;
+        --dirty) dirty=1; shift ;;
         --force-systemd) force_systemd=1; shift ;;
         --dry-run) dry=1; shift ;;
         --local) local=1; shift ;;
@@ -104,66 +103,63 @@ $1"
     fi
 }
 q() { printf %q "$1"; }
+# REMOTE_DIR as an absolute path on HOST, and as an rsync destination
+remote_dir() {
+    local d
+    d=$(rsh 'echo "$dir"')
+    [ -n "$dry" ] && d="~/$dir"
+    [ -n "$d" ] || die "cannot reach $HOST"
+    echo "$d"
+}
+rsync_target() { if [ -n "$local" ]; then echo "$1"; else echo "$HOST:$1"; fi; }
+
+# where nix is on HOST (a non-interactive ssh shell may not have it on PATH)
+FIND_NIX='nix=
+for p in "$(command -v nix)" ~/.nix-profile/bin/nix /nix/var/nix/profiles/default/bin/nix \
+        /run/current-system/sw/bin/nix; do
+    [ -n "$p" ] && [ -x "$p" ] && { nix=$p; break; }
+done'
 
 # -- push ---------------------------------------------------------------------
 push() {
-    [ -n "$dry" ] || mkdir -p "$ROOT/fuzz/cache/remote"
-    local link="$ROOT/fuzz/cache/remote/fuzz-kit" kit
-    run nix build "$ROOT#fuzz-kit" --out-link "$link" || die "nix build failed"
-    if [ -n "$dry" ]; then
-        kit='/nix/store/<hash>-chellsey-fuzz-kit'
-    else
-        kit=$(readlink -f "$link")
-        say "kit: $kit ($(nix path-info -Sh "$kit" | awk '{print $2, $3}') closure)"
+    cd "$ROOT" || exit 1
+    local rev rdir rsync_path=()
+    rev=$(git rev-parse HEAD) || die "not a git checkout"
+    if ! git diff --quiet HEAD --; then
+        [ -n "$dirty" ] || die "tracked files have uncommitted changes: commit them, or pass --dirty to push them as they are"
+        rev="$rev-dirty"
+        say "--dirty: pushing the working tree's tracked files"
     fi
-    if [ -n "$local" ]; then
-        say "--local: HOST's store is this one, nothing to copy; registering the GC root"
-        rsh "nix-store --realise $(q "$kit") --add-root \"\$dir/kit\" >/dev/null && echo \"kit: \$dir/kit\""
-        return
+    say "pushing $rev ($(git ls-files | wc -l) tracked files) to $HOST"
+    # nix and rsync on HOST, and a fresh directory to receive the source
+    local probe
+    probe=$(rsh "$FIND_NIX
+[ -n \"\$nix\" ] || { echo 'no-nix'; exit 0; }
+rm -rf \"\$dir/src.new\" && mkdir -p \"\$dir/src.new\" || exit 1
+echo \"\$nix \$(command -v rsync || echo no-rsync)\"")
+    [ -n "$dry" ] && probe="/path/to/nix /path/to/rsync"
+    case "$probe" in
+        no-nix) die "$HOST has no nix (looked on PATH, ~/.nix-profile, the default profile, NixOS): install it first" ;;
+        "") die "cannot reach $HOST" ;;
+    esac
+    local rnix=${probe%% *}
+    say "$HOST has nix at $rnix"
+    if [ "${probe##* }" = no-rsync ]; then
+        say "$HOST has no rsync: its nix provides one"
+        rsync_path=(--rsync-path="$rnix $NIX_FLAGS shell nixpkgs#rsync -c rsync")
     fi
-    # where HOST's nix is (a non-interactive ssh shell may not have it on PATH)
-    local rns
-    rns=$(rsh 'for p in "$(command -v nix-store)" ~/.nix-profile/bin/nix-store \
-            /nix/var/nix/profiles/default/bin/nix-store /run/current-system/sw/bin/nix-store; do
-        [ -n "$p" ] && [ -x "$p" ] && { echo "$p"; exit 0; }
-    done; exit 1')
-    if [ -z "$dry" ] && [ -z "$rns" ]; then
-        die "$HOST has no nix-store (looked on PATH, ~/.nix-profile, /nix/var/nix/profiles/default," \
-            "/run/current-system): install nix there first; the kit's binaries need /nix/store (see --help)"
+    rdir=$(remote_dir)
+    # exactly the tracked files, into the fresh directory
+    echo "+ git ls-files -z | rsync -a --from0 --files-from=- --ignore-missing-args ${rsync_path[*]} ./ $(rsync_target "$rdir/src.new/")" >&2
+    if [ -z "$dry" ]; then
+        git ls-files -z | rsync -a --from0 --files-from=- --ignore-missing-args "${rsync_path[@]}" \
+            ./ "$(rsync_target "$rdir/src.new/")" || die "rsync failed"
     fi
-    rns=${rns:-/path/to/nix-store}
-    say "$HOST has nix: $rns"
-    if [ -n "$sign_key" ]; then
-        say "signing the closure with $sign_key"
-        run nix store sign --key-file "$sign_key" --recursive "$kit" || die "signing failed"
-    fi
-    if [ -n "$use_rsync" ]; then
-        local paths missing
-        paths=$([ -n "$dry" ] || nix-store -qR "$kit")
-        missing=$(rsh "$(q "$rns") --check-validity --print-invalid $(echo $paths)")
-        say "--rsync: $(echo "$missing" | grep -c . || true) of $(echo "$paths" | grep -c . || true) closure paths missing on $HOST; exporting those"
-        local file="$ROOT/fuzz/cache/remote/kit.closure"
-        if [ -z "$dry" ] && [ -n "$missing" ]; then
-            nix-store --export $missing >"$file" || die "export failed"
-        else
-            echo "+ nix-store --export <missing paths> > $file" >&2
-        fi
-        rsh 'command -v rsync >/dev/null' || [ -n "$dry" ] || die "$HOST has no rsync on PATH: use plain push (nix copy)"
-        if [ -n "$missing" ] || [ -n "$dry" ]; then
-            local rdir
-            rdir=$(rsh 'echo "$dir"')
-            run rsync --partial --progress "$file" "$HOST:${rdir:-$dir}/kit.closure" || die "rsync failed"
-            rsh "$(q "$rns") --import <\"\$dir/kit.closure\" >/dev/null && rm \"\$dir/kit.closure\"" ||
-                die "import failed on $HOST: the export format has no signatures, so its nix must trust this user"
-        fi
-    else
-        say "copying with nix copy (only the paths $HOST lacks)"
-        run nix copy ${no_check_sigs:+--no-check-sigs} --to "ssh://$HOST?remote-program=$rns" "$kit" ||
-            die "nix copy failed. If $HOST rejected unsigned paths: add your ssh user to its" \
-                "trusted-users, or pass --sign-key FILE with a key it trusts, or try --no-check-sigs"
-    fi
-    rsh "$(q "$rns") --realise $(q "$kit") --add-root \"\$dir/kit\" >/dev/null && echo \"kit on $HOST: \$dir/kit\"" ||
-        die "could not register the GC root on $HOST"
+    rsh "printf '%s\n' $(q "$rev") >\"\$dir/src.new/PUSHED_REV\" &&
+rm -rf \"\$dir/src\" && mv \"\$dir/src.new\" \"\$dir/src\" || exit 1
+echo \"building the kit on $HOST (nix build path:\$dir/src#fuzz-kit)\" >&2
+$(q "$rnix") $NIX_FLAGS build \"path:\$dir/src#fuzz-kit\" -o \"\$dir/kit\" --print-out-paths || exit 1
+echo \"kit: \$dir/kit, chellsey $rev\"" || die "the build on $HOST failed"
 }
 
 # -- start / status / stop ----------------------------------------------------
@@ -184,24 +180,25 @@ kit=\"\$dir/kit/bin/chellsey-fuzz-overnight\"
 [ -z \"\$how\" ] || { echo \"a run is already active ($UNIT, \$how): status or stop it first\" >&2; exit 3; }
 mkdir -p \"\$dir/out\"
 echo \"== start \$(date '+%Y-%m-%d %H:%M')\" >>\"\$dir/log\"
+args=(--out \"\$dir/out\" $(printf '%q ' "${args[@]}"))
 linger=\$(loginctl show-user \"\$(id -un)\" -p Linger --value 2>/dev/null || true)
 if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1 &&
     { [ \"\$linger\" = yes ] || [ -n $(q "$force_systemd") ]; }; then
-    [ \"\$linger\" = yes ] || echo \"WARNING: this user's systemd manager does not linger: the run ends at logout\" >&2
+    [ \"\$linger\" = yes ] || echo \"WARNING: this user's systemd manager does not linger, so the run ends\" \\
+        \"at logout; \\\`loginctl enable-linger \$(id -un)\\\` keeps it\" >&2
     systemctl --user reset-failed $UNIT 2>/dev/null
     systemd-run --user --unit $UNIT --collect --quiet \\
         -p MemoryMax=$(q "$mem_max") -p MemorySwapMax=0 -p KillMode=mixed -p TimeoutStopSec=600 \\
         -p StandardOutput=append:\"\$dir/log\" -p StandardError=append:\"\$dir/log\" \\
-        --setenv=CHELLSEY_OVERNIGHT_SCOPE=1 --setenv=CHELLSEY_FUZZ_OUT=\"\$dir/out\" \\
-        \"\$kit\" $(printf '%q ' "${args[@]}") || exit 1
-    echo \"started: systemd user service $UNIT (MemoryMax=$mem_max), log \$dir/log\"
+        --setenv=CHELLSEY_OVERNIGHT_SCOPE=1 \"\$kit\" \"\${args[@]}\" || exit 1
+    echo \"started: systemd user service $UNIT (MemoryMax=$mem_max), log \$dir/log, summary \$dir/out/SUMMARY.txt\"
 else
-    echo \"WARNING: no lingering systemd user manager here (loginctl enable-linger \$(id -un) would give\" \\
-        \"one): starting with setsid/nohup, without a total memory cap (per-process caps still apply)\" >&2
-    CHELLSEY_OVERNIGHT_SCOPE=1 CHELLSEY_FUZZ_OUT=\"\$dir/out\" setsid nohup \"\$kit\" $(printf '%q ' "${args[@]}") \\
-        >>\"\$dir/log\" 2>&1 </dev/null &
+    echo \"WARNING: no lingering systemd user manager (\\\`loginctl enable-linger \$(id -un)\\\` would\" \\
+        \"give one that survives logout): starting with setsid/nohup, without a total memory cap\" \\
+        \"(the per-process caps still apply)\" >&2
+    CHELLSEY_OVERNIGHT_SCOPE=1 setsid nohup \"\$kit\" \"\${args[@]}\" >>\"\$dir/log\" 2>&1 </dev/null &
     echo \$! >\"\$dir/run.pid\"
-    echo \"started: pid \$(cat \"\$dir/run.pid\"), log \$dir/log\"
+    echo \"started: pid \$(cat \"\$dir/run.pid\"), log \$dir/log, summary \$dir/out/SUMMARY.txt\"
 fi"
 }
 
@@ -213,8 +210,10 @@ case \"\$how\" in
     pid) echo \"active: pid \$(cat \"\$dir/run.pid\")\" ;;
     *) echo 'not running' ;;
 esac
+[ -f \"\$dir/src/PUSHED_REV\" ] && echo \"pushed: \$(cat \"\$dir/src/PUSHED_REV\")\"
+[ -f \"\$dir/out/SUMMARY.txt\" ] && head -n 3 \"\$dir/out/SUMMARY.txt\"
 [ -f \"\$dir/log\" ] || { echo \"no log yet in \$dir\"; exit 0; }
-echo \"last summary: \$(grep -E '^\[[0-9:]{8}\] seeds' \"\$dir/log\" | tail -n 1)\"
+echo \"last summary line: \$(grep -E '^\[[0-9:]{8}\] seeds' \"\$dir/log\" | tail -n 1)\"
 echo \"== tail of \$dir/log\"
 tail -n 15 \"\$dir/log\""
 }
@@ -232,26 +231,20 @@ case \"\$how\" in
          rm -f \"\$dir/run.pid\" ;;
     *) echo 'not running' ;;
 esac
-[ -f \"\$dir/log\" ] && tail -n 8 \"\$dir/log\""
+[ -f \"\$dir/out/SUMMARY.txt\" ] && head -n 3 \"\$dir/out/SUMMARY.txt\""
 }
 
 # -- pull -----------------------------------------------------------------------
 pull() {
-    local dest="$ROOT/fuzz/findings/remote/$HOST" rdir src
-    rdir=$(rsh 'echo "$dir"')
-    rdir=${rdir:-"~/$dir"}
+    local dest="$ROOT/fuzz/findings/remote/$HOST" rdir rsync_path=()
+    rdir=$(remote_dir)
+    # the kit brings an rsync, in case HOST has none
+    [ -n "$local" ] || rsync_path=(--rsync-path="$rdir/kit/bin/rsync")
     [ -n "$dry" ] || mkdir -p "$dest"
-    if [ -n "$local" ]; then
-        src=$rdir
-        run rsync -a --exclude '.*.tmp' "$src/out/findings/" "$dest/findings/"
-        run rsync -a "$src/log" "$dest/log"
-    else
-        # HOST may lack rsync; the kit brings one
-        run rsync -a --rsync-path="$rdir/kit/bin/rsync" --exclude '.*.tmp' \
-            "$HOST:$rdir/out/findings/" "$dest/findings/"
-        run rsync -a --rsync-path="$rdir/kit/bin/rsync" "$HOST:$rdir/log" "$dest/log"
-    fi
-    say "pulled into $dest (csmith: findings/csmith/summary.json)"
+    run rsync -a "${rsync_path[@]}" --exclude '*.tmp' --exclude '.*.tmp' \
+        "$(rsync_target "$rdir/out/SUMMARY.txt")" "$(rsync_target "$rdir/out/findings")" \
+        "$(rsync_target "$rdir/log")" "$dest/" || die "rsync failed"
+    say "pulled into $dest: start with SUMMARY.txt"
 }
 
 "$cmd"
