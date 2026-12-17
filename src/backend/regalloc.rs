@@ -11,8 +11,9 @@ use super::select::SpillSlot;
 use crate::diagnostic::Span;
 use crate::ir::analysis::Cfg;
 use crate::ir::{
-    AbiParam, BlockId, CastKind, F80, FBinOp, FPred, FpMode, FuncDecl, FuncId, Function, GlobalId,
-    IBinOp, IPred, IdTable, RegId, Signature, Slot, SlotId, Type, UbFlags, Value,
+    AbiParam, AtomicOrder, AtomicRmwOp, BlockId, CastKind, F80, FBinOp, FPred, FpMode, FuncDecl,
+    FuncId, Function, GlobalId, IBinOp, IPred, IdTable, RegId, Signature, Slot, SlotId, Type,
+    UbFlags, Value,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,6 +402,50 @@ pub enum VInstKind {
         param: AbiParam,
     },
     Trap,
+    AtomicLoad {
+        dst: VReg,
+        addr: VOperand,
+        ty: Type,
+        signed: bool,
+        order: AtomicOrder,
+    },
+    AtomicStore {
+        addr: VOperand,
+        val: VOperand,
+        ty: Type,
+        order: AtomicOrder,
+    },
+    AtomicXchg {
+        dst: VReg,
+        addr: VOperand,
+        val: VOperand,
+        ty: Type,
+        signed: bool,
+        order: AtomicOrder,
+    },
+    AtomicCmpXchg {
+        dst: VReg,
+        addr: VOperand,
+        expected: VOperand,
+        desired: VOperand,
+        ty: Type,
+        signed: bool,
+        success: AtomicOrder,
+        failure: AtomicOrder,
+    },
+    AtomicRmw {
+        dst: Option<VReg>,
+        op: AtomicRmwOp,
+        addr: VOperand,
+        val: VOperand,
+        ty: Type,
+        signed: bool,
+        order: AtomicOrder,
+    },
+    AtomicFence {
+        order: AtomicOrder,
+        signal: bool,
+    },
 }
 
 // What a virtual call invokes, mirroring the block IR's `Callee`.
@@ -437,13 +482,18 @@ impl VInst {
             | VInstKind::FuncAddr { dst, .. }
             | VInstKind::GlobalAddr { dst, .. }
             | VInstKind::LoadPtr { dst, .. }
+            | VInstKind::AtomicLoad { dst, .. }
+            | VInstKind::AtomicXchg { dst, .. }
+            | VInstKind::AtomicCmpXchg { dst, .. }
             | VInstKind::FBin { dst, .. }
             | VInstKind::FCmp { dst, .. }
             | VInstKind::FNeg { dst, .. } => Some(*dst),
-            VInstKind::Call { dst, .. } => *dst,
+            VInstKind::Call { dst, .. } | VInstKind::AtomicRmw { dst, .. } => *dst,
             VInstKind::VaArg { dst, .. } => Some(*dst),
             VInstKind::Store { .. }
             | VInstKind::StorePtr { .. }
+            | VInstKind::AtomicStore { .. }
+            | VInstKind::AtomicFence { .. }
             | VInstKind::Copy { .. }
             | VInstKind::VaStart { .. }
             | VInstKind::Trap => None,
@@ -452,28 +502,38 @@ impl VInst {
 
     // The operands this instruction reads, in operand order.
     pub fn uses(&self) -> impl Iterator<Item = &VOperand> {
-        let (operands, rest): ([Option<&VOperand>; 2], &[VOperand]) = match &self.kind {
+        let (operands, rest): ([Option<&VOperand>; 3], &[VOperand]) = match &self.kind {
             VInstKind::IBin { lhs, rhs, .. }
             | VInstKind::ICmp { lhs, rhs, .. }
             | VInstKind::FBin { lhs, rhs, .. }
-            | VInstKind::FCmp { lhs, rhs, .. } => ([Some(lhs), Some(rhs)], &[]),
-            VInstKind::StorePtr { addr, val, .. } => ([Some(addr), Some(val)], &[]),
-            VInstKind::Copy { dst, src, .. } => ([Some(dst), Some(src)], &[]),
-            VInstKind::Call { callee: VCalflee::Direct(..), args, .. } => ([None, None], args),
+            | VInstKind::FCmp { lhs, rhs, .. } => ([Some(lhs), Some(rhs), None], &[]),
+            VInstKind::StorePtr { addr, val, .. }
+            | VInstKind::AtomicStore { addr, val, .. }
+            | VInstKind::AtomicXchg { addr, val, .. }
+            | VInstKind::AtomicRmw { addr, val, .. } => ([Some(addr), Some(val), None], &[]),
+            VInstKind::AtomicCmpXchg { addr, expected, desired, .. } => {
+                ([Some(addr), Some(expected), Some(desired)], &[])
+            }
+            VInstKind::Copy { dst, src, .. } => ([Some(dst), Some(src), None], &[]),
+            VInstKind::Call { callee: VCalflee::Direct(..), args, .. } => {
+                ([None, None, None], args)
+            }
             VInstKind::Call { callee: VCalflee::Indirect { ptr, .. }, args, .. } => {
-                ([Some(ptr), None], args)
+                ([Some(ptr), None, None], args)
             }
             VInstKind::Convert { val, .. }
             | VInstKind::Store { val, .. }
             | VInstKind::FNeg { val, .. }
             | VInstKind::VaStart { ap: val }
             | VInstKind::VaArg { ap: val, .. }
-            | VInstKind::LoadPtr { addr: val, .. } => ([Some(val), None], &[]),
+            | VInstKind::LoadPtr { addr: val, .. }
+            | VInstKind::AtomicLoad { addr: val, .. } => ([Some(val), None, None], &[]),
             VInstKind::Load { .. }
             | VInstKind::SlotAddr { .. }
             | VInstKind::FuncAddr { .. }
             | VInstKind::GlobalAddr { .. }
-            | VInstKind::Trap => ([None, None], &[]),
+            | VInstKind::AtomicFence { .. }
+            | VInstKind::Trap => ([None, None, None], &[]),
         };
         operands.into_iter().flatten().chain(rest)
     }
@@ -502,6 +562,12 @@ impl VInst {
             {
                 RegSet::from_regs(&[Reg::Rax, Reg::Rcx, Reg::Rdx])
             }
+            // lock cmpxchg fixes rax for expected/observed and stages addr/desired in rdx/rcx;
+            // bitwise fetch-RMW CAS loops likewise use rax/rcx/rdx
+            VInstKind::AtomicCmpXchg { .. } | VInstKind::AtomicRmw { .. } => {
+                RegSet::from_regs(&[Reg::Rax, Reg::Rcx, Reg::Rdx])
+            }
+            VInstKind::AtomicFence { .. } => RegSet::EMPTY,
             _ => RegSet::from_regs(&[Reg::Rax, Reg::Rcx]),
         }
     }
@@ -691,6 +757,31 @@ impl fmt::Display for VInstKind {
             Self::VaStart { ap } => write!(f, "va_start [{ap}]"),
             Self::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
             Self::Trap => f.write_str("trap"),
+            Self::AtomicLoad { dst, addr, ty, order, .. } => {
+                write!(f, "{dst} = atomic_load {order} {ty} [{addr}]")
+            }
+            Self::AtomicStore { addr, val, ty, order } => {
+                write!(f, "atomic_store {order} {ty} {val}, [{addr}]")
+            }
+            Self::AtomicXchg { dst, addr, val, ty, order, .. } => {
+                write!(f, "{dst} = atomic_xchg {order} {ty} [{addr}], {val}")
+            }
+            Self::AtomicCmpXchg { dst, addr, expected, desired, ty, success, failure, .. } => {
+                write!(
+                    f,
+                    "{dst} = atomic_cmpxchg {success}/{failure} {ty} [{addr}], {expected}, {desired}"
+                )
+            }
+            Self::AtomicRmw { dst, op, addr, val, ty, order, .. } => {
+                if let Some(dst) = dst {
+                    write!(f, "{dst} = ")?;
+                }
+                write!(f, "atomic_{op} {order} {ty} [{addr}], {val}")
+            }
+            Self::AtomicFence { order, signal } => {
+                let kind = if *signal { "signal_fence" } else { "fence" };
+                write!(f, "atomic_{kind} {order}")
+            }
         }
     }
 }
@@ -1279,9 +1370,13 @@ fn vintervals_pc(
                 VInstKind::Copy { .. } => {
                     clobbers_at.push((p, RegSet::from_regs(&[Reg::Rsi, Reg::Rdi])))
                 }
-                VInstKind::VaArg { .. } | VInstKind::VaStart { .. } => {
-                    clobbers_at.push((p, inst.clobbers()))
-                }
+                VInstKind::VaArg { .. }
+                | VInstKind::VaStart { .. }
+                | VInstKind::AtomicCmpXchg { .. }
+                | VInstKind::AtomicRmw { .. }
+                | VInstKind::AtomicXchg { .. }
+                | VInstKind::AtomicStore { .. }
+                | VInstKind::AtomicLoad { .. } => clobbers_at.push((p, inst.clobbers())),
                 _ => {}
             }
         }
@@ -2924,5 +3019,49 @@ mod tests {
         let (homes, count) = pack_slots(vec![range(0, 1, 3), range(1, 3, 4), range(2, 4, 5)]);
         assert_eq!(homes, [(RegId(0), 0), (RegId(1), 1), (RegId(2), 0)]);
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn checker_rejects_live_value_clobbered_by_atomic_cmpxchg() {
+        let f = vfn(vec![VBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![
+                ibin(vr(0), VOperand::Const(1)),
+                ibin(vr(1), VOperand::Const(2)),
+                vinst(VInstKind::AtomicCmpXchg {
+                    dst: vr(2),
+                    addr: VOperand::Reg(vr(0)),
+                    expected: VOperand::Const(0),
+                    desired: VOperand::Const(1),
+                    ty: Type::I64,
+                    signed: false,
+                    success: AtomicOrder::SeqCst,
+                    failure: AtomicOrder::SeqCst,
+                }),
+                ibin(vr(3), VOperand::Reg(vr(1))),
+            ],
+            term: VTerm::Ret(Some(VOperand::Reg(vr(3)))),
+        }]);
+        let mk = |live_loc: AllocLoc| Assignment {
+            locs: HashMap::from([
+                (vr(0), AllocLoc::Gpr(Reg::R8)),
+                (vr(1), live_loc),
+                (vr(2), AllocLoc::Gpr(Reg::R9)),
+                (vr(3), AllocLoc::Gpr(Reg::R10)),
+            ]),
+            scalar_spills: 0,
+            wide_spills: 0,
+            callee_saved: RegSet::EMPTY,
+        };
+        assert!(
+            check_assignment(&f, &mk(AllocLoc::Gpr(Reg::R11)), &FoldPlan::empty(), &[]).is_ok()
+        );
+        for clob in [Reg::Rax, Reg::Rcx, Reg::Rdx] {
+            assert!(
+                check_assignment(&f, &mk(AllocLoc::Gpr(clob)), &FoldPlan::empty(), &[]).is_err(),
+                "cmpxchg clobber of {clob:?} must be caught"
+            );
+        }
     }
 }

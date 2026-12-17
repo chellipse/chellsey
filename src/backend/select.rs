@@ -26,9 +26,9 @@ use super::regalloc::{
 };
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
-    self, AbiParam, BlockCall, BlockId, Callee, CastKind, F80, FBinOp, FPred, FuncDecl, FuncId,
-    GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdTable, InstKind, RegId, Signature,
-    Signedness, SlotId, Terminator, Type, Value,
+    self, AbiParam, AtomicOrder, AtomicRmwOp, BlockCall, BlockId, Callee, CastKind, F80, FBinOp,
+    FPred, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdTable, InstKind,
+    RegId, Signature, Signedness, SlotId, Terminator, Type, Value,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -932,12 +932,12 @@ fn vcfg_supported_inst(kind: &InstKind) -> bool {
         // same TransportPlan (stage/outgoing) whatever the argument kinds.
         InstKind::Call { .. } => true,
         InstKind::VaStart { .. } | InstKind::VaArg { .. } => true,
-        InstKind::AtomicLoad { .. }
-        | InstKind::AtomicStore { .. }
-        | InstKind::AtomicXchg { .. }
-        | InstKind::AtomicCmpXchg { .. }
-        | InstKind::AtomicRmw { .. }
-        | InstKind::AtomicFence { .. } => false,
+        InstKind::AtomicLoad { ty, .. }
+        | InstKind::AtomicStore { ty, .. }
+        | InstKind::AtomicXchg { ty, .. }
+        | InstKind::AtomicCmpXchg { ty, .. }
+        | InstKind::AtomicRmw { ty, .. } => vcfg_int_ty(*ty),
+        InstKind::AtomicFence { .. } => true,
     }
 }
 
@@ -1074,12 +1074,62 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                     VInstKind::VaArg { dst: vdst(*dst, &classes), ap: operand(ap)?, param: *param }
                 }
                 InstKind::Trap => VInstKind::Trap,
-                InstKind::AtomicLoad { .. }
-                | InstKind::AtomicStore { .. }
-                | InstKind::AtomicXchg { .. }
-                | InstKind::AtomicCmpXchg { .. }
-                | InstKind::AtomicRmw { .. }
-                | InstKind::AtomicFence { .. } => return None,
+                InstKind::AtomicLoad { dst, addr, ty, signed, order } => VInstKind::AtomicLoad {
+                    dst: vdst(*dst, &classes),
+                    addr: operand(addr)?,
+                    ty: *ty,
+                    signed: *signed,
+                    order: *order,
+                },
+                InstKind::AtomicStore { addr, val, ty, order } => VInstKind::AtomicStore {
+                    addr: operand(addr)?,
+                    val: operand(val)?,
+                    ty: *ty,
+                    order: *order,
+                },
+                InstKind::AtomicXchg { dst, addr, val, ty, signed, order } => {
+                    VInstKind::AtomicXchg {
+                        dst: vdst(*dst, &classes),
+                        addr: operand(addr)?,
+                        val: operand(val)?,
+                        ty: *ty,
+                        signed: *signed,
+                        order: *order,
+                    }
+                }
+                InstKind::AtomicCmpXchg {
+                    dst,
+                    addr,
+                    expected,
+                    desired,
+                    ty,
+                    signed,
+                    success,
+                    failure,
+                } => VInstKind::AtomicCmpXchg {
+                    dst: vdst(*dst, &classes),
+                    addr: operand(addr)?,
+                    expected: operand(expected)?,
+                    desired: operand(desired)?,
+                    ty: *ty,
+                    signed: *signed,
+                    success: *success,
+                    failure: *failure,
+                },
+                InstKind::AtomicRmw { dst, op, addr, val, ty, signed, order } => {
+                    VInstKind::AtomicRmw {
+                        dst: dst.map(|reg| vdst(reg, &classes)),
+                        op: *op,
+                        addr: operand(addr)?,
+                        val: operand(val)?,
+                        ty: *ty,
+                        signed: *signed,
+                        order: *order,
+                    }
+                }
+                InstKind::AtomicFence { order, signal } => {
+                    VInstKind::AtomicFence { order: *order, signal: *signal }
+                }
             };
             insts.push(VInst { kind, span: inst.span.clone() });
         }
@@ -3438,6 +3488,118 @@ impl VFuncSel<'_> {
                 code.push(MInst::Ud2);
                 Ok(())
             }
+            VInstKind::AtomicLoad { dst, addr, ty, signed, .. } => {
+                use super::regalloc::AllocLoc;
+                let width = atomic_width(*ty, span)?;
+                let ext = if *signed { Extend::Sign } else { Extend::Zero };
+                let base = self.operand_reg(addr, Reg::Rcx, code)?;
+                let rt = match self.loc_of(*dst) {
+                    AllocLoc::Gpr(r) => r,
+                    _ => Reg::Rax,
+                };
+                code.push(MInst::Load {
+                    dst: rt,
+                    addr: Mem::Indirect(base),
+                    mode: LoadMode::from_width(width, ext),
+                });
+                self.store_result(*dst, rt, code)
+            }
+            VInstKind::AtomicStore { addr, val, ty, order } => {
+                let width = atomic_width(*ty, span)?;
+                let base = self.operand_reg(addr, Reg::Rcx, code)?;
+                self.load_operand(val, Reg::Rax, code)?;
+                if *order == AtomicOrder::SeqCst {
+                    code.push(MInst::XchgMem { addr: Mem::Indirect(base), reg: Reg::Rax, width });
+                } else {
+                    code.push(MInst::Store { addr: Mem::Indirect(base), src: Reg::Rax, width });
+                }
+                Ok(())
+            }
+            VInstKind::AtomicXchg { dst, addr, val, ty, signed, .. } => {
+                let width = atomic_width(*ty, span)?;
+                let base = self.operand_reg(addr, Reg::Rcx, code)?;
+                self.load_operand(val, Reg::Rax, code)?;
+                code.push(MInst::XchgMem { addr: Mem::Indirect(base), reg: Reg::Rax, width });
+                emit_atomic_ext(Reg::Rax, width, *signed, false, code);
+                self.store_result(*dst, Reg::Rax, code)
+            }
+            VInstKind::AtomicCmpXchg { dst, addr, expected, desired, ty, signed, .. } => {
+                let width = atomic_width(*ty, span)?;
+                self.load_operand(addr, Reg::Rdx, code)?;
+                self.load_operand(desired, Reg::Rcx, code)?;
+                self.load_operand(expected, Reg::Rax, code)?;
+                code.push(MInst::LockCmpXchg {
+                    addr: Mem::Indirect(Reg::Rdx),
+                    src: Reg::Rcx,
+                    width,
+                });
+                // On 32-bit match `cmpxchg` does not write eax, so upper 32 bits
+                // of rax keep `expected`'s; always canonicalize narrow/32-bit forms.
+                emit_atomic_ext(Reg::Rax, width, *signed, true, code);
+                self.store_result(*dst, Reg::Rax, code)
+            }
+            VInstKind::AtomicRmw { dst, op, addr, val, ty, signed, .. } => {
+                let width = atomic_width(*ty, span)?;
+                match (*dst, *op) {
+                    (None, op) => {
+                        let base = self.operand_reg(addr, Reg::Rcx, code)?;
+                        self.load_operand(val, Reg::Rax, code)?;
+                        code.push(MInst::LockAlu {
+                            op,
+                            addr: Mem::Indirect(base),
+                            src: Reg::Rax,
+                            width,
+                        });
+                        Ok(())
+                    }
+                    (Some(dst), AtomicRmwOp::Add | AtomicRmwOp::Sub) => {
+                        let base = self.operand_reg(addr, Reg::Rcx, code)?;
+                        self.load_operand(val, Reg::Rax, code)?;
+                        if *op == AtomicRmwOp::Sub {
+                            code.push(MInst::Neg { dst: Reg::Rax });
+                        }
+                        code.push(MInst::LockXadd {
+                            addr: Mem::Indirect(base),
+                            reg: Reg::Rax,
+                            width,
+                        });
+                        emit_atomic_ext(Reg::Rax, width, *signed, false, code);
+                        self.store_result(dst, Reg::Rax, code)
+                    }
+                    (Some(dst), AtomicRmwOp::And | AtomicRmwOp::Or | AtomicRmwOp::Xor) => {
+                        let alu = match op {
+                            AtomicRmwOp::And => AluOp::And,
+                            AtomicRmwOp::Or => AluOp::Or,
+                            AtomicRmwOp::Xor => AluOp::Xor,
+                            _ => unreachable!(),
+                        };
+                        let retry = self.new_label();
+                        self.load_operand(addr, Reg::Rdx, code)?;
+                        code.push(MInst::Load {
+                            dst: Reg::Rax,
+                            addr: Mem::Indirect(Reg::Rdx),
+                            mode: LoadMode::from_width(width, Extend::Zero),
+                        });
+                        code.push(MInst::Label(retry));
+                        self.load_operand(val, Reg::Rcx, code)?;
+                        code.push(MInst::Alu { op: alu, dst: Reg::Rcx, src: Reg::Rax });
+                        code.push(MInst::LockCmpXchg {
+                            addr: Mem::Indirect(Reg::Rdx),
+                            src: Reg::Rcx,
+                            width,
+                        });
+                        code.push(MInst::JmpCc { cc: Cc::Ne, target: retry });
+                        emit_atomic_ext(Reg::Rax, width, *signed, true, code);
+                        self.store_result(dst, Reg::Rax, code)
+                    }
+                }
+            }
+            VInstKind::AtomicFence { order, signal } => {
+                if !*signal && *order == AtomicOrder::SeqCst {
+                    code.push(MInst::Mfence);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -4008,6 +4170,36 @@ fn peephole_jumps(code: &mut Vec<MInst>) {
         i += 1;
     }
     *code = out;
+}
+
+fn atomic_width(ty: Type, span: &Span) -> Result<ScalarWidth> {
+    ScalarWidth::from_int_ptr_type(ty)
+        .ok_or_else(|| diag(span, &format!("unsupported atomic width {ty}")))
+}
+
+// Re-canonicalize an atomic result left in `reg` (`B1`/`B2` leave upper bits
+// stale; `B4` needs `movsxd` for signed, and `mov r32, r32` after `cmpxchg`
+// because a matching 32-bit `cmpxchg` does not clear the upper 32 bits).
+fn emit_atomic_ext(
+    reg: Reg,
+    width: ScalarWidth,
+    signed: bool,
+    always_32: bool,
+    code: &mut Vec<MInst>,
+) {
+    let ext = if signed { Extend::Sign } else { Extend::Zero };
+    match width {
+        ScalarWidth::B1 => {
+            code.push(MInst::Extend { dst: reg, src: reg, width: NarrowWidth::B1, ext })
+        }
+        ScalarWidth::B2 => {
+            code.push(MInst::Extend { dst: reg, src: reg, width: NarrowWidth::B2, ext })
+        }
+        ScalarWidth::B4 if signed || always_32 => {
+            code.push(MInst::Extend { dst: reg, src: reg, width: NarrowWidth::B4, ext });
+        }
+        ScalarWidth::B4 | ScalarWidth::B8 => {}
+    }
 }
 
 const SMALL_COPY_LIMIT: usize = 64;
@@ -6740,5 +6932,183 @@ int main(void) {
             run_ir_cfg("peephole-jumps-vcfg", &prog, driver, true),
             "ok\n"
         );
+    }
+
+    #[test]
+    fn atomic_scalar_ops_work_across_widths_and_stress_modes() {
+        use crate::ir::analysis::build::{Builder, r};
+        let ptr_p = AbiParam::ptr();
+        let i64_p = AbiParam::i64();
+
+        let mk_suite = |ty: Type, signed: bool| {
+            let sign = if signed {
+                Signedness::Signed
+            } else {
+                Signedness::Unsigned
+            };
+            let ret_p = match ty {
+                Type::I8 => AbiParam::narrow(crate::types::NarrowInt::I8, sign),
+                Type::I16 => AbiParam::narrow(crate::types::NarrowInt::I16, sign),
+                Type::I32 => AbiParam::narrow(crate::types::NarrowInt::I32, sign),
+                _ => i64_p,
+            };
+            let mut f = Builder::new(&[ptr_p, i64_p, i64_p], Some(ret_p));
+            f.load(0, SlotId(0)).load(1, SlotId(1)).load(2, SlotId(2));
+            f.inst(InstKind::AtomicStore { addr: r(0), val: r(1), ty, order: AtomicOrder::SeqCst });
+            f.inst(InstKind::AtomicFence { order: AtomicOrder::SeqCst, signal: false });
+            f.inst(InstKind::AtomicFence { order: AtomicOrder::AcqRel, signal: true });
+            f.inst(InstKind::AtomicLoad {
+                dst: RegId(3),
+                addr: r(0),
+                ty,
+                signed,
+                order: AtomicOrder::Acquire,
+            });
+            for (dst, op, c) in [
+                (Some(RegId(4)), AtomicRmwOp::Add, 5),
+                (Some(RegId(5)), AtomicRmwOp::Sub, 2),
+                (Some(RegId(6)), AtomicRmwOp::Or, 0x40),
+                (Some(RegId(7)), AtomicRmwOp::Xor, 0x10),
+                (Some(RegId(8)), AtomicRmwOp::And, 0x7F),
+                (None, AtomicRmwOp::Add, 1),
+            ] {
+                f.inst(InstKind::AtomicRmw {
+                    dst,
+                    op,
+                    addr: r(0),
+                    val: Value::Const(c),
+                    ty,
+                    signed,
+                    order: AtomicOrder::SeqCst,
+                });
+            }
+            for (dst, exp) in [(RegId(9), Value::Const(0)), (RegId(10), r(9))] {
+                f.inst(InstKind::AtomicCmpXchg {
+                    dst,
+                    addr: r(0),
+                    expected: exp,
+                    desired: r(2),
+                    ty,
+                    signed,
+                    success: AtomicOrder::SeqCst,
+                    failure: AtomicOrder::Acquire,
+                });
+            }
+            f.inst(InstKind::AtomicXchg {
+                dst: RegId(11),
+                addr: r(0),
+                val: Value::Const(3),
+                ty,
+                signed,
+                order: AtomicOrder::SeqCst,
+            });
+            // Mix observed intermediates into return value to check canonicalization
+            f.add(12, r(3), r(4))
+                .add(13, r(5), r(6))
+                .add(14, r(7), r(8))
+                .add(15, r(9), r(10))
+                .add(16, r(12), r(13))
+                .add(17, r(14), r(15))
+                .add(18, r(16), r(17))
+                .add(19, r(18), r(11));
+            f.ret(Some(r(19)));
+            f.finish()
+        };
+
+        let prog = module(vec![
+            ("at_i8s", mk_suite(Type::I8, true)),
+            ("at_i8u", mk_suite(Type::I8, false)),
+            ("at_i16s", mk_suite(Type::I16, true)),
+            ("at_i32s", mk_suite(Type::I32, true)),
+            ("at_i32u", mk_suite(Type::I32, false)),
+            ("at_i64", mk_suite(Type::I64, true)),
+        ]);
+        let driver = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern int8_t at_i8s(int8_t *, int64_t, int64_t);
+extern uint8_t at_i8u(uint8_t *, int64_t, int64_t);
+extern int16_t at_i16s(int16_t *, int64_t, int64_t);
+extern int32_t at_i32s(int32_t *, int64_t, int64_t);
+extern uint32_t at_i32u(uint32_t *, int64_t, int64_t);
+extern int64_t at_i64(int64_t *, int64_t, int64_t);
+
+int main(void) {
+    int8_t b = 0;
+    uint8_t ub = 0;
+    int16_t s = 0;
+    int32_t i = 0;
+    uint32_t ui = 0;
+    int64_t l = 0;
+    /* init=-10, des=-20:
+       v3=-10, v4=-10 (mem=-5), v5=-5 (mem=-7), v6=-7 (mem=-7|0x40=-7),
+       v7=-7 (mem=-7^0x10=-23), v8=-23 (mem=-23&0x7F=105),
+       void +1 -> mem=106, v9=106 (fail), v10=106 (ok -> mem=-20),
+       v11=-20 (xchg -> mem=3). Sum = -10-10-5-7-7-23+106+106-20 = 130. */
+    if (at_i8s(&b, -10, -20) != (int8_t)130 || b != 3) exit(1);
+    /* Unsigned 8-bit: init=0xF6 (246), des=0xEC (236) -> low byte identical */
+    if (at_i8u(&ub, 0xF6, 0xEC) != (uint8_t)130 || ub != 3) exit(2);
+    if (at_i16s(&s, -10, -20) != 130 || s != 3) exit(3);
+    if (at_i32s(&i, -10, -20) != 130 || i != 3) exit(4);
+    if (at_i32u(&ui, 0x80000010u, 0x90000000u) != (uint32_t)(
+            0x80000010u + 0x80000010u + 0x80000015u + 0x80000013u
+            + 0x80000053u + 0x80000043u + 0x44u + 0x44u + 0x90000000u)
+        || ui != 3) exit(5);
+    if (at_i64(&l, -10, -20) != 130 || l != 3) exit(6);
+    puts("ok");
+    return 0;
+}
+"#;
+        for (tag, mode) in [
+            (
+                "atomic-ra",
+                CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::default_pools()),
+            ),
+            (
+                "atomic-spill",
+                CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::spill_all()),
+            ),
+            (
+                "atomic-restricted",
+                CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::restricted()),
+            ),
+            ("atomic-vcfg", CodegenMode::VirtualCfg),
+        ] {
+            crate::ir::verify(&prog).expect("valid IR");
+            let machine = select_program_cfg(&prog, &SysV64, &mode).expect("selects");
+            let elf = crate::backend::emit_object(&crate::backend::encode(&machine)).unwrap();
+            let dir = std::env::temp_dir().join(format!("chellsey-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("ir.o"), elf).unwrap();
+            std::fs::write(dir.join("driver.c"), driver).unwrap();
+            let cc = std::process::Command::new("cc")
+                .current_dir(&dir)
+                .args([
+                    "-fuse-ld=mold",
+                    "-z",
+                    "noexecstack",
+                    "ir.o",
+                    "driver.c",
+                    "-o",
+                    "prog",
+                ])
+                .output()
+                .expect("cc runs");
+            assert!(
+                cc.status.success(),
+                "{}",
+                String::from_utf8_lossy(&cc.stderr)
+            );
+            let run = std::process::Command::new("sh")
+                .current_dir(&dir)
+                .args(["-c", "ulimit -v 4194304; timeout 60 ./prog"])
+                .output()
+                .expect("prog runs");
+            std::fs::remove_dir_all(&dir).ok();
+            assert!(run.status.success(), "{tag}: {:?}", run.status);
+            assert_eq!(String::from_utf8(run.stdout).unwrap(), "ok\n");
+        }
     }
 }
