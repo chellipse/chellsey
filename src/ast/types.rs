@@ -330,23 +330,104 @@ pub struct FuncTy {
     pub ret: CType,
     pub params: Vec<CType>,
     pub varargs: bool,
+    // false for `()` before C23 (and for a K&R-defined function's designator
+    // type, whose `params` are then the declared types): calls through the
+    // type pass default-promoted arguments unchecked
+    pub prototyped: bool,
+}
+
+// Whether the default argument promotions (6.3.1.1p2) leave `ty` unchanged:
+// integers only at or above `int` rank, `float` widens (to `double`), and an
+// enumeration promotes through its underlying type.
+fn promotion_unchanged(ty: &CType) -> bool {
+    match ty.unqual_top() {
+        CType::Int(i) => i.promote() == *i,
+        CType::Float => false,
+        CType::Enum(e) => e.0.underlying().is_some_and(|u| u.promote() == u),
+        _ => true,
+    }
 }
 
 impl FuncTy {
     pub fn composite(&self, other: &Self) -> Option<Self> {
-        if self.varargs != other.varargs || self.params.len() != other.params.len() {
-            return None;
+        let ret = self.ret.composite(&other.ret)?;
+        match (self.prototyped, other.prototyped) {
+            (true, true) => {
+                if self.varargs != other.varargs || self.params.len() != other.params.len() {
+                    return None;
+                }
+                let params = self
+                    .params
+                    .iter()
+                    .zip(&other.params)
+                    .map(|(a, b)| a.composite(b))
+                    .collect::<Option<_>>()?;
+                Some(Self { ret, params, varargs: self.varargs, prototyped: true })
+            }
+            (false, false) => {
+                // Two `()` types, or designators of K&R definitions whose
+                // declared parameter lists compose elementwise.
+                if self.params.is_empty() || other.params.is_empty() {
+                    let params = if self.params.is_empty() && other.params.is_empty() {
+                        Vec::new()
+                    } else if self.params.is_empty() {
+                        other.params.clone()
+                    } else {
+                        self.params.clone()
+                    };
+                    return Some(Self { ret, params, varargs: false, prototyped: false });
+                }
+                if self.params.len() != other.params.len() {
+                    return None;
+                }
+                let params = self
+                    .params
+                    .iter()
+                    .zip(&other.params)
+                    .map(|(a, b)| a.composite(b))
+                    .collect::<Option<_>>()?;
+                Some(Self { ret, params, varargs: false, prototyped: false })
+            }
+            _ => {
+                // 6.7.6.3p15: the composite of a prototyped type with `()` is
+                // the prototyped type, when it has no ellipsis and default
+                // promotion leaves its parameter types unchanged. Against a
+                // K&R designator the declared types must promote to the
+                // prototype's parameters.
+                let (proto, unproto) = if self.prototyped {
+                    (self, other)
+                } else {
+                    (other, self)
+                };
+                if proto.varargs {
+                    return None;
+                }
+                let ok = if unproto.params.is_empty() {
+                    proto.params.iter().all(promotion_unchanged)
+                } else {
+                    proto.params.len() == unproto.params.len()
+                        && proto.params.iter().zip(&unproto.params).all(|(p, d)| {
+                            promoted_param_ty(d).composite(p).is_some() || d.composite(p).is_some()
+                        })
+                };
+                ok.then(|| Self {
+                    ret,
+                    params: proto.params.clone(),
+                    varargs: false,
+                    prototyped: true,
+                })
+            }
         }
-        let params = self
-            .params
-            .iter()
-            .zip(&other.params)
-            .map(|(a, b)| a.composite(b));
-        Some(Self {
-            ret: self.ret.composite(&other.ret)?,
-            params: params.collect::<Option<_>>()?,
-            varargs: self.varargs,
-        })
+    }
+}
+
+// The type a value of `ty` has after the default argument promotions
+// (6.3.1.1p2, 6.5.2.2p7), as `promotion_unchanged` tests for.
+fn promoted_param_ty(ty: &CType) -> CType {
+    match ty.unqual_top() {
+        CType::Int(i) => CType::Int(i.promote()),
+        CType::Float => CType::Double,
+        _ => ty.clone(),
     }
 }
 
@@ -671,6 +752,7 @@ impl CType {
                 ret: sig.ret.erase_quals(),
                 params: sig.params.iter().map(CType::erase_quals).collect(),
                 varargs: sig.varargs,
+                prototyped: sig.prototyped,
             })),
             other => other.clone(),
         }
@@ -857,7 +939,7 @@ impl fmt::Display for CType {
                 CType::Func(sig) => {
                     let mut params: Vec<String> =
                         sig.params.iter().map(|p| p.to_string()).collect();
-                    if params.is_empty() && !sig.varargs {
+                    if params.is_empty() && !sig.varargs && sig.prototyped {
                         params.push("void".into());
                     } else if sig.varargs {
                         params.push("...".into());
@@ -1606,8 +1688,18 @@ mod tests {
     #[test]
     fn function_composites_merge_returns_and_parameters() {
         let ptr = |n| CType::Ptr(Box::new(CType::Array(Box::new(CType::INT), n)));
-        let a = FuncTy { ret: ptr(None), params: vec![ptr(Some(3))], varargs: false };
-        let b = FuncTy { ret: ptr(Some(4)), params: vec![ptr(None)], varargs: false };
+        let a = FuncTy {
+            ret: ptr(None),
+            params: vec![ptr(Some(3))],
+            varargs: false,
+            prototyped: true,
+        };
+        let b = FuncTy {
+            ret: ptr(Some(4)),
+            params: vec![ptr(None)],
+            varargs: false,
+            prototyped: true,
+        };
         let c = a.composite(&b).unwrap();
         assert_eq!(c.ret, ptr(Some(4)));
         assert_eq!(c.params, vec![ptr(Some(3))]);

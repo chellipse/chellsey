@@ -1,12 +1,3 @@
-// tbd: function types without a prototype are not yet supported
-// std: c17
-int main(void) { int (*f)(); return 0; }
-// ---
-// tbd: using a function declared without a prototype as a value is not yet supported
-// std: c17
-int f();
-int main(void) { return f == f; }
-// ---
 // tbd: arithmetic on a pointer to a function is not yet supported
 int f(void);
 int main(void) { int (*p)(void) = f; p++; return 0; }

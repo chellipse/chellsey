@@ -85,6 +85,7 @@ impl QFuncTy {
             ret: self.ret.clone().unwrap_or(CType::Void),
             params: self.params.clone(),
             varargs: self.varargs,
+            prototyped: self.prototyped,
         }
     }
 
@@ -1733,8 +1734,6 @@ impl Sema {
                     self.reject_aligned_attrs(&dim.attrs)?;
                     self.array_of(ty, dim)?
                 }
-                // `FuncTy` carries no prototype flag, so a nested `()` is
-                // representable only where it means `(void)` (C23 6.7.7.4p13).
                 Derived::Func { params, varargs, empty_parens, kr_names, span, attrs: fattrs } => {
                     self.check_attrs(&fattrs)?;
                     self.reject_mode_attrs(&fattrs)?;
@@ -1749,16 +1748,19 @@ impl Sema {
                             span.into_error(anyhow!("function returning an array or function"))
                         );
                     }
-                    if empty_parens && self.mode.std < Std::C23 {
-                        return Err(span.into_error(anyhow!(
-                            "function types without a prototype are not yet supported (TBD)"
-                        )));
-                    }
+                    // `()` is `(void)` in C23 and no prototype before it:
+                    // the type carries which one it is.
+                    let prototyped = !empty_parens || self.mode.std >= Std::C23;
                     let (param_tys, ..) = self.resolve_func_params(params, false)?;
                     // a qualified return type does not change the function
                     // type, as `resolve_return_type` has it for declarations
                     let ret = ty.without_top_quals();
-                    CType::Func(Box::new(FuncTy { ret, params: param_tys, varargs }))
+                    CType::Func(Box::new(FuncTy {
+                        ret,
+                        params: param_tys,
+                        varargs,
+                        prototyped,
+                    }))
                 }
             };
         }
@@ -5190,11 +5192,7 @@ impl Sema {
             ScopeEntry::AutoSelf => Err(span.into_error(anyhow!(
                 "cannot use `auto` object `{ident}` in its own initializer"
             ))),
-            // `FuncTy` cannot say "no prototype", so the decayed pointer of
-            // a `()` function (before C23) would mistype as `(void)`
-            ScopeEntry::Func { ref ty, .. } if !ty.prototyped => Err(span.into_error(anyhow!(
-                "using a function declared without a prototype as a value is not yet supported (TBD)"
-            ))),
+
             // A designator's place is the dereferenced address of the
             // function, so `&f`, `*f`, and decay need no case of their own.
             ScopeEntry::Func { id, ref ty } => Ok(CheckedPlace {
@@ -6782,13 +6780,19 @@ impl Sema {
             },
             _ => None,
         };
-        let Some(sig) = sig else {
+        let Some(mut sig) = sig else {
             let what = name.map_or(String::new(), |n| format!(" `{n}`"));
             return Err(span.into_error(anyhow!(
                 "called object{what} is not a function or function pointer (have `{}`)",
                 ptr.to_ctype()
             )));
         };
+        // Calls through an unprototyped type pass promoted arguments
+        // unchecked, like a variadic prototype (6.5.2.2p6).
+        if !sig.prototyped {
+            sig.params = sig.params.iter().map(promoted_param_ty).collect();
+            sig.varargs = true;
+        }
         let target = match ptr.val.kind() {
             ValExprKind::FuncAddr(id) => Callee::Direct(*id, erase_sig(&sig)),
             _ => Callee::indirect(ptr.val, erase_sig(&sig)),
@@ -8635,8 +8639,20 @@ fn erase_sig(sig: &FuncTy) -> CheckedFuncTy {
         CType::Void => None,
         _ => Some(erase(&sig.ret)),
     };
-    let params = sig.params.iter().map(erase).collect();
-    CheckedFuncTy::new(ret, params, sig.varargs)
+    // As `erase_func_ty` has it for entities: an unprototyped type's calls
+    // pass default-promoted arguments like a variadic one's (any count),
+    // a K&R designator's declared parameters in promoted form.
+    if sig.prototyped {
+        let params = sig.params.iter().map(erase).collect();
+        CheckedFuncTy::new(ret, params, sig.varargs)
+    } else {
+        let params = sig
+            .params
+            .iter()
+            .map(|p| erase(&promoted_param_ty(p)))
+            .collect();
+        CheckedFuncTy::new(ret, params, true)
+    }
 }
 
 fn erase_func_ty(ty: &QFuncTy) -> CheckedFuncTy {
