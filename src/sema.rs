@@ -3461,6 +3461,20 @@ impl Sema {
         span: &Span,
         out: &mut Vec<(u64, InitValue)>,
     ) -> Result<u64> {
+        let mut buf = InitBuf::default();
+        let count = self.init_braced_buf(ty, offset, items, span, &mut buf)?;
+        out.extend(buf.stores);
+        Ok(count)
+    }
+
+    fn init_braced_buf(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        items: Vec<InitItem>,
+        span: &Span,
+        out: &mut InitBuf,
+    ) -> Result<u64> {
         // An empty list (C23 `{}`) is the GNU extension before C23, so it
         // is accepted in every mode (XC-6).
         // a character array's string literal may be enclosed in braces
@@ -3471,7 +3485,7 @@ impl Sema {
                 &only.init
             && can_init_array_from_string(ty, *enc)
         {
-            return self.init_string(ty, offset, value, *enc, span, out);
+            return self.init_string(ty, offset, value, *enc, span, &mut out.stores);
         }
         let mut rest = items.into_iter().peekable();
         if ty.record().is_some() {
@@ -3486,13 +3500,14 @@ impl Sema {
                     kind: ExprKind::IntLit { value: 0, ty: IntTy::Int },
                     span: span.clone(),
                 };
-                out.push((offset, InitValue::Scalar(self.init_scalar(ty, zero)?)));
+                out.stores
+                    .push((offset, InitValue::Scalar(self.init_scalar(ty, zero)?)));
                 return Ok(1);
             };
             if let Some(d) = item.designators.into_iter().next() {
                 return Err(designator_mismatch(d));
             }
-            self.init_sub(ty, offset, item.init, &mut rest, out)?;
+            self.init_sub_buf(ty, offset, item.init, &mut rest, out)?;
             if let Some(extra) = rest.next() {
                 return Err(extra
                     .init
@@ -3525,7 +3540,7 @@ impl Sema {
                         .into_error(anyhow!("excess elements in array initializer")));
                 }
                 let sub = offset + next * elem_size;
-                self.init_sub(elem, sub, item.init, &mut rest, out)?;
+                self.init_sub_buf(elem, sub, item.init, &mut rest, out)?;
                 next += 1;
             }
             count = count.max(next);
@@ -3546,16 +3561,30 @@ impl Sema {
         rest: &mut InitItems,
         out: &mut Vec<(u64, InitValue)>,
     ) -> Result<()> {
+        let mut buf = InitBuf::default();
+        self.init_sub_buf(ty, offset, init, rest, &mut buf)?;
+        out.extend(buf.stores);
+        Ok(())
+    }
+
+    fn init_sub_buf(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        init: Initializer,
+        rest: &mut InitItems,
+        out: &mut InitBuf,
+    ) -> Result<()> {
         match init {
             Initializer::List { items, span } => {
-                clear_range(out, offset, layout_of(ty).size);
-                self.init_braced(ty, offset, items, &span, out)?;
+                out.clear_subobject(ty, offset);
+                self.init_braced_buf(ty, offset, items, &span, out)?;
             }
             Initializer::Expr(Expr { kind: ExprKind::StrLit { value, enc }, span })
                 if can_init_array_from_string(ty, enc) =>
             {
-                clear_range(out, offset, layout_of(ty).size);
-                self.init_string(ty, offset, &value, enc, &span, out)?;
+                out.clear_subobject(ty, offset);
+                self.init_string(ty, offset, &value, enc, &span, &mut out.stores)?;
             }
             Initializer::Expr(e) if matches!(e.kind, ExprKind::CompoundLit(..)) => {
                 self.init_compound_sub(ty, offset, e, rest, out)?;
@@ -3581,7 +3610,7 @@ impl Sema {
         offset: u64,
         e: Expr,
         rest: &mut InitItems,
-        out: &mut Vec<(u64, InitValue)>,
+        out: &mut InitBuf,
     ) -> Result<()> {
         let span = e.span.clone();
         let ExprKind::CompoundLit(parsed, storage, init) = e.kind else {
@@ -3630,8 +3659,8 @@ impl Sema {
                         .clone()
                         .into_error(anyhow!("compound literal requires an initializer list")));
                 };
-                clear_range(out, offset, layout_of(ty).size);
-                self.init_braced(ty, offset, items, &list_span, out)?;
+                out.clear_subobject(ty, offset);
+                self.init_braced_buf(ty, offset, items, &list_span, out)?;
                 return Ok(());
             }
         }
@@ -3709,13 +3738,14 @@ impl Sema {
         value: CheckedOptVal,
         span: &Span,
         rest: &mut InitItems,
-        out: &mut Vec<(u64, InitValue)>,
+        out: &mut InitBuf,
     ) -> Result<()> {
         match (ty.unqual_top(), value) {
             (CType::Record(_), CheckedOptVal::Agg(a))
                 if a.ty.compatible(&ty.without_top_quals()) =>
             {
-                out.push((offset, InitValue::Agg(a.expr)));
+                out.clear_subobject(ty, offset);
+                out.stores.push((offset, InitValue::Agg(a.expr)));
             }
             (CType::Record(r), value) => {
                 let members = &r.0.def().expect("objects are complete").members;
@@ -3731,7 +3761,8 @@ impl Sema {
                 self.fill_elided(elem, *len, offset, 1, rest, out)?;
             }
             (_, CheckedOptVal::Val(v)) => {
-                out.push((offset, InitValue::Scalar(convert_assign(ty, v)?.val)));
+                out.stores
+                    .push((offset, InitValue::Scalar(convert_assign(ty, v)?.val)));
             }
             (_, CheckedOptVal::Void(_)) => {
                 return Err(span
@@ -3752,7 +3783,7 @@ impl Sema {
         ty: &CType,
         offset: u64,
         rest: &mut InitItems,
-        out: &mut Vec<(u64, InitValue)>,
+        out: &mut InitBuf,
     ) -> Result<()> {
         let record = ty.record().expect("a record type").clone();
         let members = &record.0.def().expect("objects are complete").members;
@@ -3801,15 +3832,17 @@ impl Sema {
     }
 
     /// The `index`th member of the structure or union `ty` at `offset`: its
-    /// type, qualified like the record (6.5.3.4p3), and its offset. A union
-    /// member's initializer replaces whatever initialized the union before.
+    /// type, qualified like the record (6.5.3.4p3), and its offset. Switching a
+    /// union to a different member replaces whatever initialized the union
+    /// before, while continuing within the same active member preserves sibling
+    /// subobjects (6.7.9p17–p19).
     fn member_slot(
         &self,
         ty: &CType,
         offset: u64,
         index: usize,
         span: &Span,
-        out: &mut Vec<(u64, InitValue)>,
+        out: &mut InitBuf,
     ) -> Result<(CType, u64, Option<BitField>)> {
         let record = ty.record().expect("a record type");
         let def = record.0.def().expect("objects are complete");
@@ -3824,7 +3857,7 @@ impl Sema {
             )));
         }
         if record.0.kind == RecordKind::Union {
-            clear_range(out, offset, def.layout.size);
+            out.select_union_member(ty, record, offset, def.layout.size, index);
         }
         let mty = member.ty.add_quals(ty.quals());
         Ok((mty, offset + member.offset, member.bits))
@@ -3837,12 +3870,12 @@ impl Sema {
         index: usize,
         init: Initializer,
         rest: &mut InitItems,
-        out: &mut Vec<(u64, InitValue)>,
+        out: &mut InitBuf,
     ) -> Result<()> {
         let (mty, moffset, bits) = self.member_slot(ty, offset, index, init.span(), out)?;
         match bits {
-            Some(bits) => self.init_bit_field(&mty, moffset, bits, init, out),
-            None => self.init_sub(&mty, moffset, init, rest, out),
+            Some(bits) => self.init_bit_field(&mty, moffset, bits, init, &mut out.stores),
+            None => self.init_sub_buf(&mty, moffset, init, rest, out),
         }
     }
 
@@ -3893,13 +3926,13 @@ impl Sema {
         value: CheckedOptVal,
         span: &Span,
         rest: &mut InitItems,
-        out: &mut Vec<(u64, InitValue)>,
+        out: &mut InitBuf,
     ) -> Result<()> {
         let (mty, moffset, bits) = self.member_slot(ty, offset, index, span, out)?;
         match (bits, value) {
             (Some(bits), CheckedOptVal::Val(v)) => {
                 let value = convert_assign(&mty, v)?.val;
-                out.push((moffset, InitValue::Bits(value, bits)));
+                out.stores.push((moffset, InitValue::Bits(value, bits)));
                 Ok(())
             }
             (_, value) => self.init_value(&mty, moffset, value, span, rest, out),
@@ -3914,7 +3947,7 @@ impl Sema {
         offset: u64,
         start: usize,
         rest: &mut InitItems,
-        out: &mut Vec<(u64, InitValue)>,
+        out: &mut InitBuf,
     ) -> Result<()> {
         let record = ty.record().expect("a record type");
         if record.0.kind == RecordKind::Union {
@@ -4222,7 +4255,7 @@ impl Sema {
         designators: std::vec::IntoIter<Designator>,
         init: Initializer,
         rest: &mut InitItems,
-        out: &mut Vec<(u64, InitValue)>,
+        out: &mut InitBuf,
     ) -> Result<usize> {
         let record = ty.record().expect("a record type");
         let def = record.0.def().expect("objects are complete");
@@ -4236,7 +4269,7 @@ impl Sema {
             if let Some(d) = designators.next() {
                 return Err(designator_mismatch(d));
             }
-            self.init_bit_field(&mty, moffset, bits, init, out)?;
+            self.init_bit_field(&mty, moffset, bits, init, &mut out.stores)?;
             return Ok(index);
         }
         let designators = if anonymous {
@@ -4262,14 +4295,14 @@ impl Sema {
         offset: u64,
         start: u64,
         rest: &mut InitItems,
-        out: &mut Vec<(u64, InitValue)>,
+        out: &mut InitBuf,
     ) -> Result<()> {
         let elem_size = layout_of(elem).size;
         for index in start..len {
             let Some(item) = rest.next_if(|item| item.designators.is_empty()) else {
                 break;
             };
-            self.init_sub(elem, offset + index * elem_size, item.init, rest, out)?;
+            self.init_sub_buf(elem, offset + index * elem_size, item.init, rest, out)?;
         }
         Ok(())
     }
@@ -4284,10 +4317,10 @@ impl Sema {
         mut designators: std::vec::IntoIter<Designator>,
         init: Initializer,
         rest: &mut InitItems,
-        out: &mut Vec<(u64, InitValue)>,
+        out: &mut InitBuf,
     ) -> Result<()> {
         let Some(d) = designators.next() else {
-            return self.init_sub(ty, offset, init, rest, out);
+            return self.init_sub_buf(ty, offset, init, rest, out);
         };
         if ty.record().is_some() {
             let Designator::Member { name, span } = d else {
@@ -7776,6 +7809,63 @@ fn check_no_fallthrough(attrs: &[ast::Attr]) -> Result<()> {
 
 // The not-yet-consumed items of the braced list being initialized.
 type InitItems = std::iter::Peekable<std::vec::IntoIter<InitItem>>;
+
+// Stores produced while lowering one braced initializer, plus the active
+// member of each union currently initialized via a member so later designators
+// into the same member preserve sibling fields (6.7.9p17–p19).
+#[derive(Default)]
+struct InitBuf {
+    stores: Vec<(u64, InitValue)>,
+    // `(byte_offset, byte_size, union_record_ptr, active_member_index)`.
+    unions: Vec<(u64, u64, usize, usize)>,
+}
+
+impl InitBuf {
+    fn clear_subobject(&mut self, ty: &CType, offset: u64) {
+        let size = layout_of(ty).size;
+        clear_range(&mut self.stores, offset, size);
+        self.unions.retain(|&(u_off, u_size, u_id, _)| {
+            !(u_off >= offset && u_off + u_size <= offset + size && type_contains_record(ty, u_id))
+        });
+    }
+
+    fn select_union_member(
+        &mut self,
+        ty: &CType,
+        record: &RecordRef,
+        offset: u64,
+        size: u64,
+        index: usize,
+    ) {
+        let id = std::rc::Rc::as_ptr(&record.0) as usize;
+        if self
+            .unions
+            .iter()
+            .any(|&(u_off, _, u_id, active)| u_off == offset && u_id == id && active == index)
+        {
+            return;
+        }
+        self.clear_subobject(ty, offset);
+        self.unions.push((offset, size, id, index));
+    }
+}
+
+fn type_contains_record(ty: &CType, target_id: usize) -> bool {
+    match ty.unqual_top() {
+        CType::Record(r) => {
+            if std::rc::Rc::as_ptr(&r.0) as usize == target_id {
+                return true;
+            }
+            r.0.def().is_some_and(|def| {
+                def.members
+                    .iter()
+                    .any(|m| type_contains_record(&m.ty, target_id))
+            })
+        }
+        CType::Array(elem, _) => type_contains_record(elem, target_id),
+        _ => false,
+    }
+}
 
 // Drop the stores an initializer of the `size` bytes at `offset` replaces
 // (6.7.10p20): those it overlaps.
