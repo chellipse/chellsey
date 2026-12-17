@@ -1655,14 +1655,65 @@ impl ValExpr {
             "AtomicCmpXchg expected must be a pointer"
         );
         Self {
-            kind: ValExprKind::AtomicCmpXchg {
-                ptr: Box::new(ptr),
-                expected: Box::new(expected),
+            kind: ValExprKind::AtomicCmpXchg(Box::new(AtomicCmpXchgOp {
+                ptr,
+                expected,
                 desired,
                 success,
                 failure,
-            },
+            })),
             ty: ScalarTy::Int(IntTy::Bool),
+            span,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn atomic_rmw(
+        ptr: ValExpr,
+        op: AtomicFetchOp,
+        val: ValExpr,
+        ty: ScalarTy,
+        scale: i64,
+        fetch_first: bool,
+        order: AtomicOrder,
+        span: Span,
+    ) -> Self {
+        assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicRmw requires a pointer");
+        Self {
+            kind: ValExprKind::AtomicRmw(Box::new(AtomicRmwChecked {
+                ptr,
+                op,
+                val,
+                scale,
+                fetch_first,
+                order,
+            })),
+            ty,
+            span,
+        }
+    }
+
+    pub(crate) fn sync_cmpxchg(
+        ptr: ValExpr,
+        expected: ValExpr,
+        desired: ValExpr,
+        return_bool: bool,
+        span: Span,
+    ) -> Self {
+        assert_eq!(ptr.ty(), ScalarTy::Ptr, "SyncCmpXchg requires a pointer");
+        let ty = if return_bool {
+            ScalarTy::Int(IntTy::Bool)
+        } else {
+            expected.ty()
+        };
+        Self {
+            kind: ValExprKind::SyncCmpXchg(Box::new(SyncCmpXchgOp {
+                ptr,
+                expected,
+                desired,
+                return_bool,
+            })),
+            ty,
             span,
         }
     }
@@ -1780,13 +1831,46 @@ pub enum ValExprKind {
         val: Box<ValExpr>,
         order: AtomicOrder,
     },
-    AtomicCmpXchg {
-        ptr: Box<ValExpr>,
-        expected: Box<ValExpr>,
-        desired: AtomicDesired,
-        success: AtomicOrder,
-        failure: AtomicOrder,
-    },
+    AtomicCmpXchg(Box<AtomicCmpXchgOp>),
+    AtomicRmw(Box<AtomicRmwChecked>),
+    SyncCmpXchg(Box<SyncCmpXchgOp>),
+}
+
+#[derive(Debug)]
+pub struct AtomicCmpXchgOp {
+    pub ptr: ValExpr,
+    pub expected: ValExpr,
+    pub desired: AtomicDesired,
+    pub success: AtomicOrder,
+    pub failure: AtomicOrder,
+}
+
+#[derive(Debug)]
+pub struct AtomicRmwChecked {
+    pub ptr: ValExpr,
+    pub op: AtomicFetchOp,
+    pub val: ValExpr,
+    pub scale: i64,
+    pub fetch_first: bool,
+    pub order: AtomicOrder,
+}
+
+#[derive(Debug)]
+pub struct SyncCmpXchgOp {
+    pub ptr: ValExpr,
+    pub expected: ValExpr,
+    pub desired: ValExpr,
+    pub return_bool: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicFetchOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Nand,
 }
 
 #[derive(Debug)]
@@ -2015,7 +2099,10 @@ impl VoidExpr {
         span: Span,
     ) -> Self {
         assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicStoreVal requires a pointer");
-        Self { kind: VoidExprKind::AtomicStoreVal { ptr, val, order }, span }
+        Self {
+            kind: VoidExprKind::Atomic(Box::new(AtomicVoid::StoreVal { ptr, val, order })),
+            span,
+        }
     }
 
     pub(crate) fn atomic_store_agg(
@@ -2025,7 +2112,10 @@ impl VoidExpr {
         span: Span,
     ) -> Self {
         assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicStoreAgg requires a pointer");
-        Self { kind: VoidExprKind::AtomicStoreAgg { ptr, val, order }, span }
+        Self {
+            kind: VoidExprKind::Atomic(Box::new(AtomicVoid::StoreAgg { ptr, val, order })),
+            span,
+        }
     }
 
     pub(crate) fn atomic_load_mem(
@@ -2042,7 +2132,7 @@ impl VoidExpr {
             "AtomicLoadMem ret must be a pointer"
         );
         Self {
-            kind: VoidExprKind::AtomicLoadMem { ptr, ret, size, order },
+            kind: VoidExprKind::Atomic(Box::new(AtomicVoid::LoadMem { ptr, ret, size, order })),
             span,
         }
     }
@@ -2061,7 +2151,7 @@ impl VoidExpr {
             "AtomicStoreMem val must be a pointer"
         );
         Self {
-            kind: VoidExprKind::AtomicStoreMem { ptr, val, size, order },
+            kind: VoidExprKind::Atomic(Box::new(AtomicVoid::StoreMem { ptr, val, size, order })),
             span,
         }
     }
@@ -2086,13 +2176,22 @@ impl VoidExpr {
             "AtomicXchgMem ret must be a pointer"
         );
         Self {
-            kind: VoidExprKind::AtomicXchgMem { ptr, val, ret, size, order },
+            kind: VoidExprKind::Atomic(Box::new(AtomicVoid::XchgMem {
+                ptr,
+                val,
+                ret,
+                size,
+                order,
+            })),
             span,
         }
     }
 
     pub(crate) fn atomic_fence(order: AtomicOrder, signal: bool, span: Span) -> Self {
-        Self { kind: VoidExprKind::AtomicFence { order, signal }, span }
+        Self {
+            kind: VoidExprKind::Atomic(Box::new(AtomicVoid::Fence { order, signal })),
+            span,
+        }
     }
 
     pub fn kind(&self) -> &VoidExprKind {
@@ -2105,58 +2204,50 @@ pub enum VoidExprKind {
     Discard(ValExpr),
     DiscardAgg(AggExpr),
     Cast(Box<VoidExpr>),
-    Call {
-        callee: Callee,
-        args: Vec<CallArg>,
-    },
+    Call { callee: Callee, args: Vec<CallArg> },
     // `__builtin_va_start` / `__builtin_va_copy` on `va_list` tag pointers
     // (7.16.1.4, 7.16.1.2); `va_end` is a `Discard` of its operand
     VaStart(ValExpr),
     Trap,
-    VaCopy {
-        dst: ValExpr,
-        src: ValExpr,
-    },
-    Comma {
-        lhs: Box<VoidExpr>,
-        rhs: Box<VoidExpr>,
-    },
-    Cond {
-        cond: ValExpr,
-        then: Box<VoidExpr>,
-        els: Box<VoidExpr>,
-    },
+    VaCopy { dst: ValExpr, src: ValExpr },
+    Comma { lhs: Box<VoidExpr>, rhs: Box<VoidExpr> },
+    Cond { cond: ValExpr, then: Box<VoidExpr>, els: Box<VoidExpr> },
     StmtExpr(Vec<Stmt>),
-    AtomicStoreVal {
+    Atomic(Box<AtomicVoid>),
+}
+
+#[derive(Debug)]
+pub enum AtomicVoid {
+    StoreVal {
         ptr: ValExpr,
         val: ValExpr,
         order: AtomicOrder,
     },
-    AtomicStoreAgg {
+    StoreAgg {
         ptr: ValExpr,
         val: AggExpr,
         order: AtomicOrder,
     },
-    AtomicLoadMem {
+    LoadMem {
         ptr: ValExpr,
         ret: ValExpr,
         size: u64,
         order: AtomicOrder,
     },
-    AtomicStoreMem {
+    StoreMem {
         ptr: ValExpr,
         val: ValExpr,
         size: u64,
         order: AtomicOrder,
     },
-    AtomicXchgMem {
+    XchgMem {
         ptr: ValExpr,
         val: ValExpr,
         ret: ValExpr,
         size: u64,
         order: AtomicOrder,
     },
-    AtomicFence {
+    Fence {
         order: AtomicOrder,
         signal: bool,
     },

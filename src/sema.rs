@@ -8,15 +8,15 @@ use crate::ast::{
     self, AlignSpec, AlignSpecKind, ArrayDim, BinOp, CType, Derived, Designator, Enum, EnumDef,
     EnumRef, EnumSpec, Enumerator, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncSpecs, FuncTy,
     GenericAssoc, GenericCtrl, InitDeclarator, InitItem, Initializer, IntTy, Layout,
-    MAX_OBJECT_SIZE, Member, MemberDecl, NULLPTR_T, OffsetofStep, ParsedBase, ParsedType, Quals,
-    Record, RecordDef, RecordKind, RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind, StorageClass,
-    StorageSpecs, TranslationUnit, UnOp, VA_LIST,
+    MAX_OBJECT_SIZE, Member, MemberDecl, NULLPTR_T, OffsetofStep, PTRDIFF, ParsedBase, ParsedType,
+    Quals, Record, RecordDef, RecordKind, RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind,
+    StorageClass, StorageSpecs, TranslationUnit, UnOp, VA_LIST,
 };
 use crate::checked::{
-    self, AggExpr, AtomicDesired, BreakTarget, CallArg, Callee, CheckedFuncTy, ForInit, InitValue,
-    IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy, ParamTy, Place, PlaceKind, Program,
-    ProgramInfo, PtrStepDir, ScalarCType, ScalarTy, StaticObj, UpdateYield, ValExpr, ValExprKind,
-    ValueTy, VoidExpr,
+    self, AggExpr, AtomicDesired, AtomicFetchOp, BreakTarget, CallArg, Callee, CheckedFuncTy,
+    ForInit, InitValue, IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy, ParamTy, Place,
+    PlaceKind, Program, ProgramInfo, PtrStepDir, ScalarCType, ScalarTy, StaticObj, UpdateYield,
+    ValExpr, ValExprKind, ValueTy, VoidExpr,
 };
 use crate::diagnostic::{DiagOptions, Error, Span, Warning};
 use crate::types::{
@@ -6989,24 +6989,64 @@ impl Sema {
         }
     }
 
+    fn atomic_fetch_spec(name: &str) -> Option<(AtomicFetchOp, bool, bool, bool)> {
+        // (op, fetch_first, has_memorder, scale_ptr)
+        use AtomicFetchOp::*;
+        Some(match name {
+            "__atomic_fetch_add" => (Add, true, true, false),
+            "__atomic_fetch_sub" => (Sub, true, true, false),
+            "__atomic_fetch_and" => (And, true, true, false),
+            "__atomic_fetch_or" => (Or, true, true, false),
+            "__atomic_fetch_xor" => (Xor, true, true, false),
+            "__atomic_fetch_nand" => (Nand, true, true, false),
+            "__atomic_add_fetch" => (Add, false, true, false),
+            "__atomic_sub_fetch" => (Sub, false, true, false),
+            "__atomic_and_fetch" => (And, false, true, false),
+            "__atomic_or_fetch" => (Or, false, true, false),
+            "__atomic_xor_fetch" => (Xor, false, true, false),
+            "__atomic_nand_fetch" => (Nand, false, true, false),
+            "__c11_atomic_fetch_add" => (Add, true, true, true),
+            "__c11_atomic_fetch_sub" => (Sub, true, true, true),
+            "__sync_fetch_and_add" => (Add, true, false, false),
+            "__sync_fetch_and_sub" => (Sub, true, false, false),
+            "__sync_fetch_and_and" => (And, true, false, false),
+            "__sync_fetch_and_or" => (Or, true, false, false),
+            "__sync_fetch_and_xor" => (Xor, true, false, false),
+            "__sync_fetch_and_nand" => (Nand, true, false, false),
+            "__sync_add_and_fetch" => (Add, false, false, false),
+            "__sync_sub_and_fetch" => (Sub, false, false, false),
+            "__sync_and_and_fetch" => (And, false, false, false),
+            "__sync_or_and_fetch" => (Or, false, false, false),
+            "__sync_xor_and_fetch" => (Xor, false, false, false),
+            "__sync_nand_and_fetch" => (Nand, false, false, false),
+            _ => return None,
+        })
+    }
+
     fn is_atomic_builtin(name: &str) -> bool {
-        matches!(
-            name,
-            "__atomic_load_n"
-                | "__atomic_load"
-                | "__atomic_store_n"
-                | "__atomic_store"
-                | "__atomic_exchange_n"
-                | "__atomic_exchange"
-                | "__atomic_compare_exchange_n"
-                | "__atomic_compare_exchange"
-                | "__atomic_thread_fence"
-                | "__atomic_signal_fence"
-                | "__atomic_test_and_set"
-                | "__atomic_clear"
-                | "__atomic_is_lock_free"
-                | "__atomic_always_lock_free"
-        )
+        Self::atomic_fetch_spec(name).is_some()
+            || matches!(
+                name,
+                "__atomic_load_n"
+                    | "__atomic_load"
+                    | "__atomic_store_n"
+                    | "__atomic_store"
+                    | "__atomic_exchange_n"
+                    | "__atomic_exchange"
+                    | "__atomic_compare_exchange_n"
+                    | "__atomic_compare_exchange"
+                    | "__atomic_thread_fence"
+                    | "__atomic_signal_fence"
+                    | "__atomic_test_and_set"
+                    | "__atomic_clear"
+                    | "__atomic_is_lock_free"
+                    | "__atomic_always_lock_free"
+                    | "__sync_val_compare_and_swap"
+                    | "__sync_bool_compare_and_swap"
+                    | "__sync_lock_test_and_set"
+                    | "__sync_lock_release"
+                    | "__sync_synchronize"
+            )
     }
 
     fn check_atomic_order(
@@ -7391,7 +7431,121 @@ impl Sema {
                 );
                 val_res(expr, CType::Int(IntTy::Bool), ptr_se)
             }
-            _ => unreachable!("is_atomic_builtin gates dispatch"),
+            "__sync_synchronize" => {
+                arity(0)?;
+                void_res(
+                    VoidExpr::atomic_fence(AtomicOrder::SeqCst, false, span.clone()),
+                    None,
+                )
+            }
+            "__sync_lock_test_and_set" => {
+                arity(2)?;
+                let (ptr, pointee, _) = self.check_atomic_ptr(it.next().unwrap(), name, true)?;
+                let val_ty = pointee.unatomic().clone();
+                if !(val_ty.is_integer() || val_ty.is_pointer()) {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("invalid operand type `{val_ty}` for `{name}`")));
+                }
+                let v = convert_assign(&val_ty, self.check_val(it.next().unwrap())?)?.val;
+                val_res(
+                    ValExpr::atomic_xchg(ptr, v, AtomicOrder::Acquire, span.clone()),
+                    val_ty,
+                    None,
+                )
+            }
+            "__sync_lock_release" => {
+                arity(1)?;
+                let (ptr, pointee, _) = self.check_atomic_ptr(it.next().unwrap(), name, true)?;
+                let val_ty = pointee.unatomic().clone();
+                if !(val_ty.is_integer() || val_ty.is_pointer()) {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("invalid operand type `{val_ty}` for `{name}`")));
+                }
+                let zero = ValExpr::convert(
+                    ValExpr::int_lit(0, IntTy::Int, span.clone()),
+                    scalar_ty_of(&val_ty),
+                    span.clone(),
+                );
+                void_res(
+                    VoidExpr::atomic_store_val(ptr, zero, AtomicOrder::Release, span.clone()),
+                    None,
+                )
+            }
+            "__sync_val_compare_and_swap" | "__sync_bool_compare_and_swap" => {
+                arity(3)?;
+                let (ptr, pointee, _) = self.check_atomic_ptr(it.next().unwrap(), name, true)?;
+                let val_ty = pointee.unatomic().clone();
+                if !(val_ty.is_integer() || val_ty.is_pointer()) {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("invalid operand type `{val_ty}` for `{name}`")));
+                }
+                let exp = convert_assign(&val_ty, self.check_val(it.next().unwrap())?)?.val;
+                let des = convert_assign(&val_ty, self.check_val(it.next().unwrap())?)?.val;
+                let return_bool = name == "__sync_bool_compare_and_swap";
+                let ret_ty = if return_bool {
+                    CType::Int(IntTy::Bool)
+                } else {
+                    val_ty
+                };
+                val_res(
+                    ValExpr::sync_cmpxchg(ptr, exp, des, return_bool, span.clone()),
+                    ret_ty,
+                    None,
+                )
+            }
+            _ => {
+                let (op, fetch_first, has_mo, scale_ptr) =
+                    Self::atomic_fetch_spec(name).expect("is_atomic_builtin gates dispatch");
+                arity(if has_mo { 3 } else { 2 })?;
+                let (ptr, pointee, _) = self.check_atomic_ptr(it.next().unwrap(), name, true)?;
+                let val_ty = pointee.unatomic().clone();
+                let (rhs, scale) = match &val_ty {
+                    CType::Ptr(inner) if matches!(op, AtomicFetchOp::Add | AtomicFetchOp::Sub) => {
+                        let step = if scale_ptr {
+                            resolve_ptr_step(inner, span)?
+                        } else {
+                            1
+                        };
+                        let v = convert_assign(
+                            &CType::Int(PTRDIFF),
+                            self.check_val(it.next().unwrap())?,
+                        )?
+                        .val;
+                        (v, step)
+                    }
+                    _ if val_ty.is_integer() => {
+                        let v = convert_assign(&val_ty, self.check_val(it.next().unwrap())?)?.val;
+                        (v, 1)
+                    }
+                    _ => {
+                        return Err(span
+                            .clone()
+                            .into_error(anyhow!("invalid operand type `{val_ty}` for `{name}`")));
+                    }
+                };
+                let (order, se) = if has_mo {
+                    self.check_atomic_order(it.next().unwrap(), name)?
+                } else {
+                    (AtomicOrder::SeqCst, None)
+                };
+                val_res(
+                    ValExpr::atomic_rmw(
+                        ptr,
+                        op,
+                        rhs,
+                        scalar_ty_of(&val_ty),
+                        scale,
+                        fetch_first,
+                        order,
+                        span.clone(),
+                    ),
+                    val_ty,
+                    se,
+                )
+            }
         }
     }
 

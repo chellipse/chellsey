@@ -13,10 +13,11 @@
 use super::types::*;
 use crate::ast::{CType, Conv, IntTy, Layout};
 use crate::checked::{
-    self, AggExpr, AggExprKind, ArrayInit, AtomicDesired, BreakTarget, CallArg, CheckedFuncTy,
-    ForInit, InitValue, IntUnOp, LabelInfo, LabelKind, LocalDecl as CheckedLocalDecl, LocalKind,
-    LogicOp, ParamTy, Place, PlaceKind, PtrStepDir, ScalarTy, Stmt, StmtKind, UpdateOp,
-    UpdateYield, ValExpr, ValExprKind, ValueTy, VoidExpr, VoidExprKind,
+    self, AggExpr, AggExprKind, ArrayInit, AtomicCmpXchgOp, AtomicDesired, AtomicFetchOp,
+    AtomicRmwChecked, AtomicVoid, BreakTarget, CallArg, CheckedFuncTy, ForInit, InitValue, IntUnOp,
+    LabelInfo, LabelKind, LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, ParamTy, Place,
+    PlaceKind, PtrStepDir, ScalarTy, Stmt, StmtKind, SyncCmpXchgOp, UpdateOp, UpdateYield, ValExpr,
+    ValExprKind, ValueTy, VoidExpr, VoidExprKind,
 };
 use crate::diagnostic::Span;
 use crate::types::{AggBytes, BitField};
@@ -1516,68 +1517,70 @@ impl<'a> FnGen<'a> {
                     span: span.clone(),
                 }));
             }
-            VoidExprKind::AtomicStoreVal { ptr, val, order } => {
-                let addr = self.val(items, ptr);
-                let v = self.val(items, val);
-                self.atomic_store_scalar(items, addr, v, val.ty(), *order, span);
-            }
-            VoidExprKind::AtomicStoreAgg { ptr, val, order } => {
-                let addr = self.val(items, ptr);
-                let src = self.agg(items, val);
-                let int_ty = int_ty_for_size(val.layout().size as usize);
-                let bits = self.load_ptr_raw(items, src, int_ty, span);
-                self.emit(
-                    items,
-                    InstKind::AtomicStore { addr, val: bits, ty: int_ty, order: *order },
-                    span,
-                );
-            }
-            VoidExprKind::AtomicLoadMem { ptr, ret, size, order } => {
-                let addr = self.val(items, ptr);
-                let dst = self.val(items, ret);
-                let int_ty = int_ty_for_size(*size as usize);
-                let bits = self.new_temp();
-                self.emit(
-                    items,
-                    InstKind::AtomicLoad {
-                        dst: bits,
-                        addr,
-                        ty: int_ty,
-                        signed: false,
-                        order: *order,
-                    },
-                    span,
-                );
-                self.store_ptr_raw(items, dst, Value::Temp(bits), int_ty, span);
-            }
-            VoidExprKind::AtomicStoreMem { ptr, val, size, order } => {
-                let addr = self.val(items, ptr);
-                let src = self.val(items, val);
-                let int_ty = int_ty_for_size(*size as usize);
-                let bits = self.load_ptr_raw(items, src, int_ty, span);
-                self.emit(
-                    items,
-                    InstKind::AtomicStore { addr, val: bits, ty: int_ty, order: *order },
-                    span,
-                );
-            }
-            VoidExprKind::AtomicXchgMem { ptr, val, ret, size, order } => {
-                let addr = self.val(items, ptr);
-                let src = self.val(items, val);
-                let dst = self.val(items, ret);
-                let int_ty = int_ty_for_size(*size as usize);
-                let in_bits = self.load_ptr_raw(items, src, int_ty, span);
-                let out_bits =
-                    self.atomic_xchg_raw(items, addr, in_bits, int_ty, false, *order, span);
-                self.store_ptr_raw(items, dst, out_bits, int_ty, span);
-            }
-            VoidExprKind::AtomicFence { order, signal } => {
-                self.emit(
-                    items,
-                    InstKind::AtomicFence { order: *order, signal: *signal },
-                    span,
-                );
-            }
+            VoidExprKind::Atomic(op) => match op.as_ref() {
+                AtomicVoid::StoreVal { ptr, val, order } => {
+                    let addr = self.val(items, ptr);
+                    let v = self.val(items, val);
+                    self.atomic_store_scalar(items, addr, v, val.ty(), *order, span);
+                }
+                AtomicVoid::StoreAgg { ptr, val, order } => {
+                    let addr = self.val(items, ptr);
+                    let src = self.agg(items, val);
+                    let int_ty = int_ty_for_size(val.layout().size as usize);
+                    let bits = self.load_ptr_raw(items, src, int_ty, span);
+                    self.emit(
+                        items,
+                        InstKind::AtomicStore { addr, val: bits, ty: int_ty, order: *order },
+                        span,
+                    );
+                }
+                AtomicVoid::LoadMem { ptr, ret, size, order } => {
+                    let addr = self.val(items, ptr);
+                    let dst = self.val(items, ret);
+                    let int_ty = int_ty_for_size(*size as usize);
+                    let bits = self.new_temp();
+                    self.emit(
+                        items,
+                        InstKind::AtomicLoad {
+                            dst: bits,
+                            addr,
+                            ty: int_ty,
+                            signed: false,
+                            order: *order,
+                        },
+                        span,
+                    );
+                    self.store_ptr_raw(items, dst, Value::Temp(bits), int_ty, span);
+                }
+                AtomicVoid::StoreMem { ptr, val, size, order } => {
+                    let addr = self.val(items, ptr);
+                    let src = self.val(items, val);
+                    let int_ty = int_ty_for_size(*size as usize);
+                    let bits = self.load_ptr_raw(items, src, int_ty, span);
+                    self.emit(
+                        items,
+                        InstKind::AtomicStore { addr, val: bits, ty: int_ty, order: *order },
+                        span,
+                    );
+                }
+                AtomicVoid::XchgMem { ptr, val, ret, size, order } => {
+                    let addr = self.val(items, ptr);
+                    let src = self.val(items, val);
+                    let dst = self.val(items, ret);
+                    let int_ty = int_ty_for_size(*size as usize);
+                    let in_bits = self.load_ptr_raw(items, src, int_ty, span);
+                    let out_bits =
+                        self.atomic_xchg_raw(items, addr, in_bits, int_ty, false, *order, span);
+                    self.store_ptr_raw(items, dst, out_bits, int_ty, span);
+                }
+                AtomicVoid::Fence { order, signal } => {
+                    self.emit(
+                        items,
+                        InstKind::AtomicFence { order: *order, signal: *signal },
+                        span,
+                    );
+                }
+            },
         }
     }
 
@@ -1871,7 +1874,8 @@ impl<'a> FnGen<'a> {
                 let old = self.atomic_xchg_raw(items, addr, bits, int_ty, signed, *order, span);
                 self.bits_to_scalar(items, old, ty, span)
             }
-            ValExprKind::AtomicCmpXchg { ptr, expected, desired, success, failure } => {
+            ValExprKind::AtomicCmpXchg(op) => {
+                let AtomicCmpXchgOp { ptr, expected, desired, success, failure } = op.as_ref();
                 let addr = self.val(items, ptr);
                 let exp_ptr = self.val(items, expected);
                 let (int_ty, des_bits) = match desired {
@@ -1937,6 +1941,50 @@ impl<'a> FnGen<'a> {
                     span: span.clone(),
                 }));
                 Value::Temp(ok)
+            }
+            ValExprKind::AtomicRmw(rmw) => {
+                let AtomicRmwChecked { ptr, op, val, scale, fetch_first, order } = rmw.as_ref();
+                self.lower_atomic_rmw(items, ptr, *op, val, ty, *scale, *fetch_first, *order, span)
+            }
+            ValExprKind::SyncCmpXchg(cas) => {
+                let SyncCmpXchgOp { ptr, expected, desired, return_bool } = cas.as_ref();
+                let addr = self.val(items, ptr);
+                let exp = self.val(items, expected);
+                let des = self.val(items, desired);
+                let mty = expected.ty().machine_ty();
+                let signed = expected.ty().is_signed();
+                let obs = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::AtomicCmpXchg {
+                        dst: obs,
+                        addr,
+                        expected: exp,
+                        desired: des,
+                        ty: mty,
+                        signed,
+                        success: AtomicOrder::SeqCst,
+                        failure: AtomicOrder::SeqCst,
+                    },
+                    span,
+                );
+                if *return_bool {
+                    let ok = self.new_temp();
+                    self.emit(
+                        items,
+                        InstKind::ICmp {
+                            dst: ok,
+                            pred: IPred::Eq,
+                            lhs: Value::Temp(obs),
+                            rhs: exp,
+                            ty: mty,
+                        },
+                        span,
+                    );
+                    Value::Temp(ok)
+                } else {
+                    Value::Temp(obs)
+                }
             }
         }
     }
@@ -2179,6 +2227,142 @@ impl<'a> FnGen<'a> {
                 self.convert(items, res, *comp_ty, ty, span)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_atomic_rmw(
+        &mut self,
+        items: &mut Vec<Item>,
+        ptr: &ValExpr,
+        op: AtomicFetchOp,
+        val: &ValExpr,
+        ty: ScalarTy,
+        scale: i64,
+        fetch_first: bool,
+        order: AtomicOrder,
+        span: &Span,
+    ) -> Value {
+        let addr = self.val(items, ptr);
+        let raw_v = self.val(items, val);
+        let v = self.scale_index(items, raw_v, scale, span);
+        let mty = ty.machine_ty();
+        let signed = ty.is_signed();
+        if op != AtomicFetchOp::Nand && ty != ScalarTy::Int(IntTy::Bool) {
+            let (rmw_op, ibin) = match op {
+                AtomicFetchOp::Add => (AtomicRmwOp::Add, IBinOp::Add),
+                AtomicFetchOp::Sub => (AtomicRmwOp::Sub, IBinOp::Sub),
+                AtomicFetchOp::And => (AtomicRmwOp::And, IBinOp::And),
+                AtomicFetchOp::Or => (AtomicRmwOp::Or, IBinOp::Or),
+                AtomicFetchOp::Xor => (AtomicRmwOp::Xor, IBinOp::Xor),
+                AtomicFetchOp::Nand => unreachable!(),
+            };
+            let dst = self.new_temp();
+            self.emit(
+                items,
+                InstKind::AtomicRmw {
+                    dst: Some(dst),
+                    op: rmw_op,
+                    addr,
+                    val: v,
+                    ty: mty,
+                    signed,
+                    order,
+                },
+                span,
+            );
+            let old = Value::Temp(dst);
+            return if fetch_first {
+                old
+            } else {
+                self.emit_int_bin(items, ibin, old, v, ty, span)
+            };
+        }
+        // CAS loop for `nand` and `_Bool` fetch ops.
+        let addr_slot = self.new_local(Type::Ptr, false);
+        let val_slot = self.new_local(mty, false);
+        let exp_slot = self.new_local(mty, false);
+        let res_slot = self.new_local(mty, false);
+        self.store(items, addr_slot, addr, Type::Ptr, span);
+        self.store(items, val_slot, v, mty, span);
+        let init_exp = self.new_temp();
+        self.emit(
+            items,
+            InstKind::AtomicLoad {
+                dst: init_exp,
+                addr,
+                ty: mty,
+                signed,
+                order: AtomicOrder::Relaxed,
+            },
+            span,
+        );
+        self.store(items, exp_slot, Value::Temp(init_exp), mty, span);
+        let loop_id = self.new_region_id();
+        let mut body = Vec::new();
+        let l_addr = Value::Temp(self.load(&mut body, addr_slot, ScalarTy::Ptr, span));
+        let l_val = Value::Temp(self.load(&mut body, val_slot, ty, span));
+        let exp = Value::Temp(self.load(&mut body, exp_slot, ty, span));
+        let raw_next = match op {
+            AtomicFetchOp::Add => self.emit_int_bin(&mut body, IBinOp::Add, exp, l_val, ty, span),
+            AtomicFetchOp::Sub => self.emit_int_bin(&mut body, IBinOp::Sub, exp, l_val, ty, span),
+            AtomicFetchOp::And => self.emit_int_bin(&mut body, IBinOp::And, exp, l_val, ty, span),
+            AtomicFetchOp::Or => self.emit_int_bin(&mut body, IBinOp::Or, exp, l_val, ty, span),
+            AtomicFetchOp::Xor => self.emit_int_bin(&mut body, IBinOp::Xor, exp, l_val, ty, span),
+            AtomicFetchOp::Nand => {
+                let a = self.emit_int_bin(&mut body, IBinOp::And, exp, l_val, ty, span);
+                self.emit_int_bin(&mut body, IBinOp::Xor, a, Value::Const(-1), ty, span)
+            }
+        };
+        let next = if ty == ScalarTy::Int(IntTy::Bool) {
+            self.apply_conv(&mut body, raw_next, ty, Conv::Test, span)
+        } else {
+            raw_next
+        };
+        let obs = self.new_temp();
+        self.emit(
+            &mut body,
+            InstKind::AtomicCmpXchg {
+                dst: obs,
+                addr: l_addr,
+                expected: exp,
+                desired: next,
+                ty: mty,
+                signed,
+                success: order,
+                failure: AtomicOrder::Relaxed,
+            },
+            span,
+        );
+        let ok = self.new_temp();
+        self.emit(
+            &mut body,
+            InstKind::ICmp {
+                dst: ok,
+                pred: IPred::Eq,
+                lhs: Value::Temp(obs),
+                rhs: exp,
+                ty: mty,
+            },
+            span,
+        );
+        let mut then_items = Vec::new();
+        let out_val = if fetch_first { exp } else { next };
+        self.store(&mut then_items, res_slot, out_val, mty, span);
+        then_items.push(Item::Break(loop_id));
+        let mut els_items = Vec::new();
+        self.store(&mut els_items, exp_slot, Value::Temp(obs), mty, span);
+        let if_id = self.new_region_id();
+        body.push(Item::Region(Region {
+            id: if_id,
+            kind: RegionKind::If { cond: Value::Temp(ok), then: then_items, els: els_items },
+            span: span.clone(),
+        }));
+        items.push(Item::Region(Region {
+            id: loop_id,
+            kind: RegionKind::Loop { body },
+            span: span.clone(),
+        }));
+        Value::Temp(self.load(items, res_slot, ty, span))
     }
 
     // SeqCst atomic compound assignment / inc / dec (C17 6.5.16.2p3, 6.5.2.4p2):
