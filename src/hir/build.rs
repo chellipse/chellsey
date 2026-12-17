@@ -20,8 +20,9 @@ use crate::checked::{
     ValExprKind, ValueTy, VoidExpr, VoidExprKind,
 };
 use crate::diagnostic::Span;
-use crate::types::{AggBytes, BitField};
+use crate::types::{AggBytes, BitField, Id};
 use crate::types::{LoopId, ObjId, SwitchId};
+use std::cell::Cell;
 
 /// A lowered place: where a read loads from and a write stores to. `Mem`
 /// holds an already-evaluated pointer, so a read-modify-write (`*p += n`,
@@ -78,12 +79,117 @@ pub fn build(program: &checked::Program) -> Program {
     // inliner (which may copy it into callers) but is dropped before
     // emission, and uses that were not inlined refer to the external
     // definition another translation unit provides.
+    let libatomic = LibAtomic { base: decls.len(), used: Cell::new(false) };
     let funcs = program
         .funcs()
         .iter()
-        .map(|f| function(&decls, program.info().labels(), f))
+        .map(|f| function(&decls, &libatomic, program.info().labels(), f))
         .collect();
+    // the libatomic entry points take the ids reserved for them, declared
+    // only if some access called one
+    if libatomic.used.get() {
+        for f in LibAtomicFn::ALL {
+            let pushed = decls.push(f.decl());
+            debug_assert_eq!(pushed, libatomic.id(f));
+        }
+    }
     Program { decls, globals, funcs }
+}
+
+// An atomic object whose size is not 1, 2, 4 or 8 bytes is accessed
+// through libatomic's generic entry points, as gcc does on x86-64 (16
+// bytes included: no `cmpxchg16b` without `-mcx16`). Each takes the
+// object's size and addresses of buffers holding the values.
+fn lock_free_size(size: usize) -> bool {
+    matches!(size, 1 | 2 | 4 | 8)
+}
+
+#[derive(Clone, Copy)]
+enum LibAtomicFn {
+    Load,
+    Store,
+    Exchange,
+    CompareExchange,
+}
+
+impl LibAtomicFn {
+    const ALL: [LibAtomicFn; 4] = [
+        Self::Load,
+        Self::Store,
+        Self::Exchange,
+        Self::CompareExchange,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Load => "__atomic_load",
+            Self::Store => "__atomic_store",
+            Self::Exchange => "__atomic_exchange",
+            Self::CompareExchange => "__atomic_compare_exchange",
+        }
+    }
+
+    // `void __atomic_load(size_t, void *obj, void *ret, int order)`, and
+    // the store, exchange and compare-exchange variations on it; the last
+    // returns `bool`
+    fn sig(self) -> Signature {
+        let order = abi_param(ScalarTy::Int(IntTy::Int));
+        let mut params = vec![abi_param(ScalarTy::Int(IntTy::ULong)), AbiParam::ptr()];
+        let (ptrs, orders, ret) = match self {
+            Self::Load | Self::Store => (1, 1, None),
+            Self::Exchange => (2, 1, None),
+            Self::CompareExchange => (2, 2, Some(abi_param(ScalarTy::Int(IntTy::Bool)))),
+        };
+        params.extend(std::iter::repeat_n(AbiParam::ptr(), ptrs));
+        params.extend(std::iter::repeat_n(order, orders));
+        Signature { params, ret, variadic: false }
+    }
+
+    fn decl(self) -> FuncDecl {
+        FuncDecl {
+            name: self.name().to_owned(),
+            sig: self.sig(),
+            linkage: Linkage::External,
+            weak: false,
+            returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
+        }
+    }
+}
+
+struct LibAtomic {
+    base: usize,
+    used: Cell<bool>,
+}
+
+impl LibAtomic {
+    fn id(&self, f: LibAtomicFn) -> FuncId {
+        FuncId::from_index(self.base + f as usize)
+    }
+}
+
+impl Program {
+    /// Whether the program calls into libatomic, so linking it needs `-latomic`.
+    pub fn needs_libatomic(&self) -> bool {
+        self.decls.iter().any(|(_, d)| {
+            d.linkage == Linkage::External
+                && (LibAtomicFn::ALL.iter().any(|f| f.name() == d.name)
+                    || d.name == "__atomic_is_lock_free")
+        })
+    }
+}
+
+fn atomic_order_arg(order: AtomicOrder) -> Value {
+    Value::Const(match order {
+        AtomicOrder::Relaxed => 0,
+        AtomicOrder::Consume => 1,
+        AtomicOrder::Acquire => 2,
+        AtomicOrder::Release => 3,
+        AtomicOrder::AcqRel => 4,
+        AtomicOrder::SeqCst => 5,
+    })
 }
 
 fn abi_param(ty: ScalarTy) -> AbiParam {
@@ -179,11 +285,12 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
 
 fn function(
     decls: &IdTable<FuncId, FuncDecl>,
+    libatomic: &LibAtomic,
     labels: &IdTable<LabelId, LabelInfo>,
     func: &checked::Function,
 ) -> Function {
     let decl = &decls[func.id()];
-    let mut g = FnGen::new(decls, labels);
+    let mut g = FnGen::new(decls, libatomic, labels);
 
     // Parameters occupy the leading locals in declaration order, including unnamed ones.
     for p in func.params() {
@@ -232,6 +339,7 @@ fn function(
 
 struct FnGen<'a> {
     decls: &'a IdTable<FuncId, FuncDecl>,
+    libatomic: &'a LibAtomic,
     labels: &'a IdTable<LabelId, LabelInfo>,
     locals: Vec<LocalDecl>,
     local_slots: IdMap<ObjId, LocalId>,
@@ -251,9 +359,14 @@ struct FnGen<'a> {
 }
 
 impl<'a> FnGen<'a> {
-    fn new(decls: &'a IdTable<FuncId, FuncDecl>, labels: &'a IdTable<LabelId, LabelInfo>) -> Self {
+    fn new(
+        decls: &'a IdTable<FuncId, FuncDecl>,
+        libatomic: &'a LibAtomic,
+        labels: &'a IdTable<LabelId, LabelInfo>,
+    ) -> Self {
         Self {
             decls,
+            libatomic,
             labels,
             locals: Vec::new(),
             local_slots: IdMap::new(),
@@ -400,6 +513,9 @@ impl<'a> FnGen<'a> {
                 let addr = self.place_addr(items, &p, span);
                 if place.atomic() {
                     let layout = e.layout();
+                    if !lock_free_size(layout.size as usize) {
+                        return self.generic_load(items, addr, layout, AtomicOrder::SeqCst, span);
+                    }
                     let int_ty = int_ty_for_size(layout.size as usize);
                     let bits = self.new_temp();
                     self.emit(
@@ -438,7 +554,13 @@ impl<'a> FnGen<'a> {
                 let src = self.agg(items, rhs);
                 let dst = self.place_addr(items, &p, span);
                 if lhs.atomic() {
-                    let int_ty = int_ty_for_size(e.layout().size as usize);
+                    let size = e.layout().size as usize;
+                    if !lock_free_size(size) {
+                        let args = [dst, src, atomic_order_arg(AtomicOrder::SeqCst)];
+                        self.libatomic_call(items, LibAtomicFn::Store, size, &args, span);
+                        return src;
+                    }
+                    let int_ty = int_ty_for_size(size);
                     let bits = self.new_temp();
                     self.emit(
                         items,
@@ -482,6 +604,9 @@ impl<'a> FnGen<'a> {
             AggExprKind::AtomicLoad { ptr, order } => {
                 let addr = self.val(items, ptr);
                 let layout = e.layout();
+                if !lock_free_size(layout.size as usize) {
+                    return self.generic_load(items, addr, layout, *order, span);
+                }
                 let int_ty = int_ty_for_size(layout.size as usize);
                 let bits = self.new_temp();
                 self.emit(
@@ -507,6 +632,13 @@ impl<'a> FnGen<'a> {
                 let addr = self.val(items, ptr);
                 let src = self.agg(items, val);
                 let layout = e.layout();
+                if !lock_free_size(layout.size as usize) {
+                    let ret = self.atomic_buf(items, layout, span);
+                    let args = [addr, src, ret, atomic_order_arg(*order)];
+                    let size = layout.size as usize;
+                    self.libatomic_call(items, LibAtomicFn::Exchange, size, &args, span);
+                    return ret;
+                }
                 let int_ty = int_ty_for_size(layout.size as usize);
                 let in_bits = self.load_ptr_raw(items, src, int_ty, span);
                 let out_bits =
@@ -1539,7 +1671,13 @@ impl<'a> FnGen<'a> {
                 AtomicVoid::StoreAgg { ptr, val, order } => {
                     let addr = self.val(items, ptr);
                     let src = self.agg(items, val);
-                    let int_ty = int_ty_for_size(val.layout().size as usize);
+                    let size = val.layout().size as usize;
+                    if !lock_free_size(size) {
+                        let args = [addr, src, atomic_order_arg(*order)];
+                        self.libatomic_call(items, LibAtomicFn::Store, size, &args, span);
+                        return;
+                    }
+                    let int_ty = int_ty_for_size(size);
                     let bits = self.load_ptr_raw(items, src, int_ty, span);
                     self.emit(
                         items,
@@ -1550,6 +1688,12 @@ impl<'a> FnGen<'a> {
                 AtomicVoid::LoadMem { ptr, ret, size, order } => {
                     let addr = self.val(items, ptr);
                     let dst = self.val(items, ret);
+                    if !lock_free_size(*size as usize) {
+                        let args = [addr, dst, atomic_order_arg(*order)];
+                        let size = *size as usize;
+                        self.libatomic_call(items, LibAtomicFn::Load, size, &args, span);
+                        return;
+                    }
                     let int_ty = int_ty_for_size(*size as usize);
                     let bits = self.new_temp();
                     self.emit(
@@ -1568,6 +1712,12 @@ impl<'a> FnGen<'a> {
                 AtomicVoid::StoreMem { ptr, val, size, order } => {
                     let addr = self.val(items, ptr);
                     let src = self.val(items, val);
+                    if !lock_free_size(*size as usize) {
+                        let args = [addr, src, atomic_order_arg(*order)];
+                        let size = *size as usize;
+                        self.libatomic_call(items, LibAtomicFn::Store, size, &args, span);
+                        return;
+                    }
                     let int_ty = int_ty_for_size(*size as usize);
                     let bits = self.load_ptr_raw(items, src, int_ty, span);
                     self.emit(
@@ -1580,6 +1730,12 @@ impl<'a> FnGen<'a> {
                     let addr = self.val(items, ptr);
                     let src = self.val(items, val);
                     let dst = self.val(items, ret);
+                    if !lock_free_size(*size as usize) {
+                        let args = [addr, src, dst, atomic_order_arg(*order)];
+                        let size = *size as usize;
+                        self.libatomic_call(items, LibAtomicFn::Exchange, size, &args, span);
+                        return;
+                    }
                     let int_ty = int_ty_for_size(*size as usize);
                     let in_bits = self.load_ptr_raw(items, src, int_ty, span);
                     let out_bits =
@@ -1880,6 +2036,14 @@ impl<'a> FnGen<'a> {
             ValExprKind::AtomicXchg { ptr, val, order } => {
                 let addr = self.val(items, ptr);
                 let v = self.val(items, val);
+                let size = ty.machine_ty().size();
+                if !lock_free_size(size) {
+                    let src = self.scalar_buf(items, v, ty, span);
+                    let ret = self.atomic_buf(items, Self::scalar_layout(ty), span);
+                    let args = [addr, src, ret, atomic_order_arg(*order)];
+                    self.libatomic_call(items, LibAtomicFn::Exchange, size, &args, span);
+                    return self.load_ptr_raw(items, ret, ty.machine_ty(), span);
+                }
                 let int_ty = if ty.is_float() {
                     int_ty_for_size(ty.machine_ty().size())
                 } else {
@@ -1894,6 +2058,33 @@ impl<'a> FnGen<'a> {
                 let AtomicCmpXchgOp { ptr, expected, desired, success, failure } = op.as_ref();
                 let addr = self.val(items, ptr);
                 let exp_ptr = self.val(items, expected);
+                let size = match desired {
+                    AtomicDesired::Val(v) => v.ty().machine_ty().size(),
+                    AtomicDesired::Agg(agg) => agg.layout().size as usize,
+                    AtomicDesired::Mem { size, .. } => *size as usize,
+                };
+                if !lock_free_size(size) {
+                    // libatomic writes the observed value back on failure
+                    let des = match desired {
+                        AtomicDesired::Val(v) => {
+                            let dv = self.val(items, v);
+                            self.scalar_buf(items, dv, v.ty(), span)
+                        }
+                        AtomicDesired::Agg(agg) => self.agg(items, agg),
+                        AtomicDesired::Mem { ptr: dp, .. } => self.val(items, dp),
+                    };
+                    let args = [
+                        addr,
+                        exp_ptr,
+                        des,
+                        atomic_order_arg(*success),
+                        atomic_order_arg(*failure),
+                    ];
+                    let f = LibAtomicFn::CompareExchange;
+                    return self
+                        .libatomic_call(items, f, size, &args, span)
+                        .expect("bool result");
+                }
                 let (int_ty, des_bits) = match desired {
                     AtomicDesired::Val(v) => {
                         let dv = self.val(items, v);
@@ -2153,6 +2344,69 @@ impl<'a> FnGen<'a> {
         );
     }
 
+    // `f(size, rest..)` into libatomic; the compare-exchange's `bool` result
+    fn libatomic_call(
+        &mut self,
+        items: &mut Vec<Item>,
+        f: LibAtomicFn,
+        size: usize,
+        rest: &[Value],
+        span: &Span,
+    ) -> Option<Value> {
+        self.libatomic.used.set(true);
+        let sig = f.sig();
+        let dst = sig.ret.is_some().then(|| self.new_temp());
+        let mut args = vec![Value::Const(size as i64)];
+        args.extend_from_slice(rest);
+        let callee = Callee::Direct(self.libatomic.id(f), sig);
+        self.emit(
+            items,
+            InstKind::Call { dst, callee, args, varargs: Vec::new() },
+            span,
+        );
+        dst.map(Value::Temp)
+    }
+
+    // the address of a fresh buffer for an atomic object's value
+    fn atomic_buf(&mut self, items: &mut Vec<Item>, layout: Layout, span: &Span) -> Value {
+        let slot = self.new_local(agg_storage_ty(layout), false);
+        self.place_addr(items, &HirPlace::Slot(slot), span)
+    }
+
+    // A generic load of the `layout`-sized object at `addr` into a fresh
+    // buffer, whose address it yields.
+    fn generic_load(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        layout: Layout,
+        order: AtomicOrder,
+        span: &Span,
+    ) -> Value {
+        let buf = self.atomic_buf(items, layout, span);
+        let args = [addr, buf, atomic_order_arg(order)];
+        self.libatomic_call(items, LibAtomicFn::Load, layout.size as usize, &args, span);
+        buf
+    }
+
+    fn scalar_layout(ty: ScalarTy) -> Layout {
+        let size = ty.machine_ty().size() as u64;
+        Layout { size, align: size }
+    }
+
+    // A scalar `val` of type `ty` in a fresh buffer, for a generic call.
+    fn scalar_buf(
+        &mut self,
+        items: &mut Vec<Item>,
+        val: Value,
+        ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        let buf = self.atomic_buf(items, Self::scalar_layout(ty), span);
+        self.store_ptr_raw(items, buf, val, ty.machine_ty(), span);
+        buf
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn atomic_xchg_raw(
         &mut self,
@@ -2181,6 +2435,10 @@ impl<'a> FnGen<'a> {
         order: AtomicOrder,
         span: &Span,
     ) -> Value {
+        if !lock_free_size(ty.machine_ty().size()) {
+            let buf = self.generic_load(items, addr, Self::scalar_layout(ty), order, span);
+            return self.load_ptr_raw(items, buf, ty.machine_ty(), span);
+        }
         let int_ty = if ty.is_float() {
             int_ty_for_size(ty.machine_ty().size())
         } else {
@@ -2205,6 +2463,13 @@ impl<'a> FnGen<'a> {
         order: AtomicOrder,
         span: &Span,
     ) {
+        let size = ty.machine_ty().size();
+        if !lock_free_size(size) {
+            let buf = self.scalar_buf(items, val, ty, span);
+            let args = [addr, buf, atomic_order_arg(order)];
+            self.libatomic_call(items, LibAtomicFn::Store, size, &args, span);
+            return;
+        }
         let int_ty = if ty.is_float() {
             int_ty_for_size(ty.machine_ty().size())
         } else {
@@ -2449,6 +2714,10 @@ impl<'a> FnGen<'a> {
             UpdateOp::Int { rhs, .. } | UpdateOp::Float { rhs, .. } => rhs.ty(),
             UpdateOp::PtrStep { index, .. } => index.ty(),
         };
+        if !lock_free_size(ty.machine_ty().size()) {
+            return self
+                .generic_atomic_update(items, addr, operand, op_ty, op, yield_val, ty, span);
+        }
         let int_ty = if ty.is_float() {
             int_ty_for_size(ty.machine_ty().size())
         } else {
@@ -2533,6 +2802,70 @@ impl<'a> FnGen<'a> {
         body.push(Item::Region(Region {
             id: if_id,
             kind: RegionKind::If { cond: Value::Temp(ok), then: then_items, els: els_items },
+            span: span.clone(),
+        }));
+        items.push(Item::Region(Region {
+            id: loop_id,
+            kind: RegionKind::Loop { body },
+            span: span.clone(),
+        }));
+        Value::Temp(self.load(items, res_slot, ty, span))
+    }
+
+    // `lower_atomic_update`'s CAS loop on an object libatomic accesses
+    // (`_Atomic long double`). The expected value lives in a buffer that a
+    // failed compare-exchange refreshes; the comparison is bytewise, so the
+    // buffer's padding is always the object's own.
+    #[allow(clippy::too_many_arguments)]
+    fn generic_atomic_update(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        operand: Value,
+        op_ty: ScalarTy,
+        op: &UpdateOp,
+        yield_val: UpdateYield,
+        ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        let layout = Self::scalar_layout(ty);
+        let size = layout.size as usize;
+        let mty = ty.machine_ty();
+        let addr_slot = self.new_local(Type::Ptr, false);
+        let op_slot = self.new_local(op_ty.machine_ty(), false);
+        let res_slot = self.new_local(mty, false);
+        let exp_slot = self.new_local(agg_storage_ty(layout), false);
+        let des_slot = self.new_local(agg_storage_ty(layout), false);
+        self.store(items, addr_slot, addr, Type::Ptr, span);
+        self.store(items, op_slot, operand, op_ty.machine_ty(), span);
+        let exp = self.place_addr(items, &HirPlace::Slot(exp_slot), span);
+        let seq = atomic_order_arg(AtomicOrder::SeqCst);
+        self.libatomic_call(items, LibAtomicFn::Load, size, &[addr, exp, seq], span);
+
+        let loop_id = self.new_region_id();
+        let mut body = Vec::new();
+        let l_addr = Value::Temp(self.load(&mut body, addr_slot, ScalarTy::Ptr, span));
+        let l_op = Value::Temp(self.load(&mut body, op_slot, op_ty, span));
+        let exp = self.place_addr(&mut body, &HirPlace::Slot(exp_slot), span);
+        let des = self.place_addr(&mut body, &HirPlace::Slot(des_slot), span);
+        let cur = self.load_ptr_raw(&mut body, exp, mty, span);
+        let next = self.apply_update_op(&mut body, cur, l_op, op, ty, span);
+        self.store_ptr_raw(&mut body, des, next, mty, span);
+        let args = [l_addr, exp, des, seq, seq];
+        let ok = self
+            .libatomic_call(&mut body, LibAtomicFn::CompareExchange, size, &args, span)
+            .expect("bool result");
+        let mut then_items = Vec::new();
+        let out_val = match yield_val {
+            UpdateYield::Old => cur,
+            UpdateYield::New => next,
+        };
+        self.store(&mut then_items, res_slot, out_val, mty, span);
+        then_items.push(Item::Break(loop_id));
+        let if_id = self.new_region_id();
+        body.push(Item::Region(Region {
+            id: if_id,
+            kind: RegionKind::If { cond: ok, then: then_items, els: Vec::new() },
             span: span.clone(),
         }));
         items.push(Item::Region(Region {

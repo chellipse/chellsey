@@ -6307,7 +6307,6 @@ impl Sema {
                 if let PlaceTy::Record(_) = target.ty {
                     // structure assignment copies the whole object (6.5.16.1p2)
                     let place_ty = check_modifiable(&target)?;
-                    check_atomic_access(&target.place, &place_ty, &span)?;
                     let rhs = self.check_agg(*rhs, &place_ty)?;
                     let prelude = std::mem::take(&mut target.prelude);
                     let agg = wrap_agg(
@@ -6322,7 +6321,6 @@ impl Sema {
                 }
                 let rhs = self.check_val(*rhs)?;
                 let place_ty = check_modifiable(&target)?;
-                check_atomic_access(&target.place, &place_ty, &span)?;
                 let rhs = self.convert_assign(&place_ty, rhs)?;
                 let bits = target.place.bits();
                 let prelude = std::mem::take(&mut target.prelude);
@@ -7158,12 +7156,6 @@ impl Sema {
                 "pointer to incomplete type `{pointee}` in `{name}`"
             )));
         };
-        if !matches!(layout.size, 1 | 2 | 4 | 8) {
-            return Err(span.into_error(anyhow!(
-                "atomic access to {}-byte `{pointee}` is not yet supported (TBD)",
-                layout.size
-            )));
-        }
         Ok((v.val, pointee, layout))
     }
 
@@ -7442,48 +7434,32 @@ impl Sema {
                         ConstVal::Known(lf),
                     )));
                 }
-                let ptr_se = (!matches!(ptr_v.val.kind(), ValExprKind::IntLit(_)))
-                    .then(|| VoidExpr::discard(ptr_v.val, span.clone()));
-                if let ConstVal::Known(n) = sz.const_val {
-                    let lf = i64::from(matches!(n, 1 | 2 | 4 | 8));
+                if let ConstVal::Known(1 | 2 | 4 | 8) = sz.const_val {
+                    let ptr_se = (!matches!(ptr_v.val.kind(), ValExprKind::IntLit(_)))
+                        .then(|| VoidExpr::discard(ptr_v.val, span.clone()));
                     return val_res(
-                        ValExpr::int_lit(lf, IntTy::Bool, span.clone()),
+                        ValExpr::int_lit(1, IntTy::Bool, span.clone()),
                         CType::Int(IntTy::Bool),
                         ptr_se,
                     );
                 }
-                let Some((func, _)) = self.current_func else {
-                    return Err(span.clone().into_error(anyhow!(
-                        "`{name}` with non-constant size outside a function"
-                    )));
+                // Any other size may or may not be lock-free for the object
+                // at hand, which libatomic decides at run time, as gcc asks it.
+                let qsig = QFuncTy {
+                    ret: Some(CType::Int(IntTy::Bool)),
+                    params: vec![CType::Int(SIZE_T), cvoid_ptr],
+                    varargs: false,
+                    prototyped: true,
+                    kr: false,
                 };
-                let obj = self.info.insert_local(
-                    func,
-                    String::new(),
-                    ObjectTy::Scalar(ScalarCType::Int(SIZE_T)),
+                let (id, _) = self.builtin_func_id(name, &qsig, span);
+                let call = ValExpr::call(
+                    Callee::Direct(id, erase_func_ty(&qsig)),
+                    vec![CallArg::Val(sz.val), CallArg::Val(ptr_v.val)],
+                    ScalarTy::Int(IntTy::Bool),
                     span.clone(),
                 );
-                let decl =
-                    LocalDecl::scalar(obj, ScalarTy::Int(SIZE_T), Some(sz.val), span.clone());
-                let load_sz =
-                    || ValExpr::load(Place::local(obj), ScalarTy::Int(SIZE_T), span.clone());
-                let eq = |n: i64| {
-                    ValExpr::cmp(
-                        IPred::Eq,
-                        load_sz(),
-                        ValExpr::int_lit(n, SIZE_T, span.clone()),
-                        span.clone(),
-                    )
-                };
-                let or = |a, b| ValExpr::int_bin(IBinOp::Or, a, b, span.clone());
-                let cond = or(or(eq(1), eq(2)), or(eq(4), eq(8)));
-                let tail = ValExpr::convert(cond, ScalarTy::Int(IntTy::Bool), span.clone());
-                let expr = ValExpr::stmt_expr(
-                    vec![checked::Stmt::decls(vec![decl], span.clone())],
-                    tail,
-                    span.clone(),
-                );
-                val_res(expr, CType::Int(IntTy::Bool), ptr_se)
+                val_res(call, CType::Int(IntTy::Bool), None)
             }
             "__sync_synchronize" => {
                 arity(0)?;
@@ -8431,7 +8407,6 @@ impl Sema {
         span: Span,
     ) -> Result<CheckedOptVal> {
         let place_ty = check_modifiable(&target)?;
-        check_atomic_access(&target.place, &place_ty, &span)?;
         let value_ty = place_ty.unatomic().clone();
         // a bit-field computes as the type it reads as and yields the value
         // it now holds (the old one for postfix `++`/`--`)
@@ -9659,7 +9634,6 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
             )))
         }
         PlaceTy::Scalar(scalar) => {
-            check_atomic_access(&place, &scalar, &span)?;
             let bits = place.bits();
             let val = wrap_val(
                 prelude,
@@ -9681,7 +9655,6 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
             let Some(layout) = ty.layout() else {
                 return Err(span.into_error(anyhow!("invalid use of incomplete type `{ty}`")));
             };
-            check_atomic_access(&place, &ty, &span)?;
             Ok(CheckedOptVal::Agg(CheckedAgg {
                 expr: wrap_agg(prelude, AggExpr::place(place, layout, span.clone()), &span),
                 ty: ty.unatomic().clone(),
@@ -10202,19 +10175,6 @@ fn check_atomic_target(inner: &CType, span: &Span) -> Result<()> {
             .into_error(anyhow!("`_Atomic`-qualified function type"))),
         _ => Ok(()),
     }
-}
-
-fn check_atomic_access(place: &Place, ty: &CType, span: &Span) -> Result<()> {
-    if !place.atomic() {
-        return Ok(());
-    }
-    let size = ty.layout().map(|l| l.size).unwrap_or(0);
-    if !matches!(size, 1 | 2 | 4 | 8) {
-        return Err(span.clone().into_error(anyhow!(
-            "atomic access to {size}-byte `{ty}` is not yet supported (TBD)"
-        )));
-    }
-    Ok(())
 }
 
 /// The machine scalar type of a qualified sema scalar type.

@@ -571,6 +571,9 @@ fn run() {
     let mut object_paths: Vec<Option<PathBuf>> = vec![None; cli.input.len()];
     let mut stdin_files: Vec<PathBuf> = Vec::new();
     let mut failed = false;
+    // Whether an object compiled here calls libatomic (an atomic object
+    // whose size is not 1, 2, 4 or 8 bytes); the link then needs it.
+    let mut libatomic = false;
     if !link && !diag.inhibit_warnings {
         for item in &link_items {
             if let LinkItem::Flag(tokens) = item
@@ -646,7 +649,7 @@ fn run() {
                 markers,
                 cli.dump_macros,
             )
-            .map(|()| true)
+            .map(|()| Some(false))
         } else {
             let out = match (&objects, &cli.output) {
                 (Some(dir), _) => dir.object(i, path),
@@ -671,8 +674,8 @@ fn run() {
             )
         };
         match result {
-            Ok(true) => {}
-            Ok(false) => failed = true,
+            Ok(Some(uses)) => libatomic |= uses,
+            Ok(None) => failed = true,
             Err(e) => {
                 // A span-carrying error resolves against the source store;
                 // anything else (e.g. a failed file open) has no source location.
@@ -699,6 +702,11 @@ fn run() {
                 }
                 LinkItem::Flag(tokens) => link_args.extend(tokens.iter().cloned()),
             }
+        }
+        // after every input, as a library goes; a missing libatomic is
+        // the linker's ordinary error
+        if libatomic {
+            link_args.push("-latomic".into());
         }
         failed = !link_executable(&link_args, &out);
     }
@@ -802,6 +810,8 @@ fn preprocess(
     Ok(())
 }
 
+// Compile one translation unit to the object `out`: `None` when warnings
+// promoted to errors stopped it, else whether the object calls libatomic.
 #[allow(clippy::too_many_arguments)]
 fn compile(
     sources: &SourceManager,
@@ -815,7 +825,7 @@ fn compile(
     regalloc: bool,
     regalloc_stress: Option<&str>,
     passes: &[ir::Pass],
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<bool>> {
     let dump = |stage: DumpStage| dumps.contains(&stage);
 
     // The mode feeds the lexer and sema only (XC-5): the parser sees its
@@ -859,11 +869,12 @@ fn compile(
         }
     };
     if sources.flush_warnings(&mut warnings, diag) {
-        return Ok(false);
+        return Ok(None);
     }
 
     // The frontend's terminal form: fully desugared and explicit (hir_design.org).
     let hir = hir::build(&checked);
+    let libatomic = hir.needs_libatomic();
     if dump(DumpStage::Hir) {
         println!("HIR:\n{hir}\n");
     }
@@ -947,5 +958,5 @@ fn compile(
     let obj = backend::emit_object(&encoded)?;
     std::fs::write(out, obj)?;
 
-    Ok(true)
+    Ok(Some(libatomic))
 }

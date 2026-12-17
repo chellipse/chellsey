@@ -54,10 +54,6 @@ _Atomic int f(void);
 int f(void) { return 0; }
 int main(void) { return 0; }
 // ---
-// tbd: atomic access to 16-byte `_Atomic struct S16` is not yet supported (TBD)
-struct S16 { long long a; long long b; };
-int main(void) { _Atomic struct S16 s = { 1, 2 }; struct S16 t = s; return (int)t.a; }
-// ---
 // error: cannot modify read-only object in `__atomic_store_n`
 int main(void) { const _Atomic int x = 1; __atomic_store_n(&x, 2, __ATOMIC_SEQ_CST); return x; }
 // ---
@@ -66,7 +62,3 @@ int main(void) { return __atomic_load_n(42, __ATOMIC_SEQ_CST); }
 // ---
 // error: invalid operand type `float` for `__atomic_fetch_add`
 int main(void) { float f = 1.0f; return __atomic_fetch_add(&f, 1, __ATOMIC_SEQ_CST) != 0; }
-// ---
-// tbd: atomic access to 16-byte `_Atomic struct S16` is not yet supported (TBD)
-struct S16 { long long a; long long b; };
-int main(void) { _Atomic struct S16 s = { 1, 2 }; struct S16 r; __atomic_load(&s, &r, __ATOMIC_SEQ_CST); return (int)r.a; }
