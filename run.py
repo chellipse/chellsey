@@ -68,8 +68,10 @@ ROOT = Path(__file__).resolve().parent
 with (ROOT / "Cargo.toml").open("rb") as manifest:
     CRATE_NAME = tomllib.load(manifest)["package"]["name"]
 
-TIMEOUT = 5  # seconds each compiled binary gets to run
-STAGE_TIMEOUT = 10  # seconds each compile/link gets: a hung compiler fails
+# TIMEOUT_SCALE stretches both limits for runs on a loaded machine
+TIMEOUT_SCALE = int(os.environ.get("TIMEOUT_SCALE", "1"))
+TIMEOUT = 5 * TIMEOUT_SCALE  # seconds each compiled binary gets to run
+STAGE_TIMEOUT = 10 * TIMEOUT_SCALE  # seconds each compile/link gets: a hung compiler fails
 
 # Invoked outside the dev shell (no REFCC in the environment)? Re-enter it.
 if "REFCC" not in os.environ:
