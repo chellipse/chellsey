@@ -348,6 +348,66 @@ int main(void) {
     assert_eq!(only.st_info >> 4, elf::STB_GLOBAL);
 }
 
+// An inline-only `always_inline` function leaves no symbol at all at
+// -O0 (inlined, then dropped unemitted — not even an undefined
+// reference), and a `noinline` static is still a defined local
+// function at -O2.
+#[test]
+fn always_inline_leaves_no_symbol_and_noinline_stays() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "{}-always-inline-{}-{nonce}",
+        env!("CARGO_PKG_NAME"),
+        std::process::id()
+    )));
+    fs::create_dir(&scratch.0).unwrap();
+
+    let src = scratch.0.join("ai.c");
+    fs::write(
+        &src,
+        r#"
+inline __attribute__((always_inline)) int ai(int x) { return x + 1; }
+__attribute__((noinline)) static int ni(int x) { return x + 1; }
+int main(void) { return ai(1) + ni(2); }
+"#,
+    )
+    .unwrap();
+
+    for (tag, opt) in [("o0", None), ("o2", Some("-O2"))] {
+        let obj_path = scratch.0.join(format!("ai_{tag}.o"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chellsey"));
+        if let Some(o) = opt {
+            cmd.arg(o);
+        }
+        let status = cmd
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj_path)
+            .status()
+            .expect("run chellsey");
+        assert!(status.success(), "chellsey failed: {status}");
+        let bytes = fs::read(&obj_path).unwrap();
+        let (_sections, symbols) = parse_elf64(&bytes);
+        assert!(
+            symbols.iter().all(|s| s.name != "ai"),
+            "`ai` must leave no symbol at {tag}"
+        );
+        let ni = symbols
+            .iter()
+            .find(|s| s.name == "ni")
+            .unwrap_or_else(|| panic!("missing symbol `ni` at {tag}"));
+        assert_ne!(ni.st_shndx, elf::SHN_UNDEF, "`ni` must be defined at {tag}");
+        assert_eq!(
+            ni.st_info >> 4,
+            elf::STB_LOCAL,
+            "`ni` must be STB_LOCAL at {tag}"
+        );
+    }
+}
+
 #[test]
 fn thread_local_emits_tls_sections_symbols_and_relocations() {
     let nonce = SystemTime::now()

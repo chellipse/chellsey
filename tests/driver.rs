@@ -1079,3 +1079,45 @@ fn stdatomic_pointer_fetch_scales_by_element_size() {
     chellsey(&s.0, &["-std=c17", "-O2", "main.c", "-o", "prog"]);
     assert_eq!(exit_code(&s.0.join("prog")), 0);
 }
+
+// GNU `always_inline` is honoured even at -O0 (no passes): a plain
+// `inline` always_inline function with no external definition anywhere
+// still links, because every call was inlined; a `noinline` static
+// keeps its call at -O0 and at -O2 alike.
+#[test]
+fn always_inline_inlines_at_o0_and_noinline_never() {
+    let s = Scratch::new("always-inline");
+    s.write(
+        "ai.c",
+        "inline __attribute__((always_inline)) int ai(int x) {\n\
+             int y = x;\n\
+             for (int i = 0; i < 50; i++) { y += i; }\n\
+             return y;\n\
+         }\n\
+         __attribute__((noinline)) static int ni(int x) { return x + 1; }\n\
+         int main(void) { return ai(0) == 1225 && ni(4) == 5 ? 0 : 1; }\n",
+    );
+    for extra in [&[][..], &["-O2"][..]] {
+        let mut args: Vec<&str> = extra.to_vec();
+        args.extend(["--dump=opt", "-c", "ai.c"]);
+        let out = chellsey(&s.0, &args);
+        let dump = String::from_utf8(out.stdout).unwrap();
+        assert!(!dump.contains("call signed i32 @ai("), "{dump}");
+        assert!(dump.contains("call signed i32 @ni("), "{dump}");
+    }
+    // A recursive always_inline function cannot be inlined (gcc rejects
+    // it outright); ours falls back to an ordinary call.
+    s.write(
+        "rec.c",
+        "__attribute__((always_inline)) static int rec(int n) {\n\
+             return n <= 0 ? 0 : rec(n - 1) + 1;\n\
+         }\n\
+         int main(void) { return rec(4) == 4 ? 0 : 1; }\n",
+    );
+    chellsey(&s.0, &["rec.c", "-o", "prog_rec"]);
+    assert_eq!(exit_code(&s.0.join("prog_rec")), 0);
+    chellsey(&s.0, &["ai.c", "-o", "prog0"]);
+    assert_eq!(exit_code(&s.0.join("prog0")), 0);
+    chellsey(&s.0, &["-O2", "ai.c", "-o", "prog2"]);
+    assert_eq!(exit_code(&s.0.join("prog2")), 0);
+}
