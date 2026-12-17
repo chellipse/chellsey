@@ -204,7 +204,7 @@ def self_diff(src: Path, std: list[str], compiler: list[str], flags: list[str]) 
     with tempfile.TemporaryDirectory() as tmp:
         plain, flagged = Path(tmp) / "plain", Path(tmp) / "flagged"
         for name, extra, binary in (("plain", [], plain), ("flagged", flags, flagged)):
-            stage(3, f"{name} build", [*compiler, *extra, *std, str(src), "-o", str(binary)])
+            stage(3, f"{name} build", [*compiler, *extra, *std, str(src), "-lm", "-o", str(binary)])
             if not binary.is_file():
                 bad(f"{name} build succeeded but produced no executable")
                 return 3
