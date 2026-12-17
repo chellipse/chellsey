@@ -22,9 +22,10 @@ judged ok / wrong-output / compile-crash / compile-reject / compile-timeout /
 run-crash / run-timeout. A failing seed lands in
 fuzz/findings/csmith/<verdict>/<signature>/<seed>/ (prog.c, csmith.txt,
 command.txt to reproduce, reference.txt, verdicts.txt, chellsey-<flags>.txt,
-summary.txt): crashes and rejects by message, wrong output, run crashes and
-timeouts by which flag sets fail (`wrong-output/O2+passes`, `.../all`). Only
---keep seeds per bucket are written; the rest are counted.
+summary.txt): crashes and rejects by message, the rest by which flag sets
+fail, wrong output and run crashes also by how (`wrong-output/exit@all`,
+`wrong-output/checksum@O2+passes`, `run-crash/SIGSEGV@O2`). Only --keep seeds
+per bucket are written; the rest are counted.
 
   fuzz.py csmith --self-test          fake compilers prove each verdict is seen
   fuzz.py csmith --minutes 60 -j 6    resumes where the last run stopped
@@ -756,14 +757,20 @@ REFCLANG_FLAGS = shlex.split(os.environ.get("REFCLANG_FLAGS", ""))
 FLAG_SETS = ("-O0", "-O2", "--passes=default --regalloc-stress=spill-all",
              "--regalloc-stress=restricted3", "--regalloc-stress=shuffle:42 --passes=default",
              "--virtual-cfg")
-# Csmith option profiles, used in turn by seed (seed % len). Its defaults
-# leave out everything chellsey lacks (__int128 is off; packed structs and
-# the rest compile) except one thing: chellsey rejects a pointer conversion
-# between signed and unsigned pointees (`int *` = `unsigned int *`), which
-# gcc only warns about: 135 of seeds 1-200 with pointers on (measured
-# 2026-12-17), 0 of 200 with --no-pointers. So half the seeds go without
-# pointers, and the other half keep testing pointer code.
-CSMITH_PROFILES = ((), ("--no-pointers",))
+# Csmith option profiles, used in turn by seed (seed % len), each Csmith's
+# defaults (__int128 is already off) minus what chellsey lacks:
+# - packed structs: Csmith packs them with `#pragma pack(1)`, which chellsey
+#   ignores for now, so every such program lays its structs out differently
+#   from gcc and lands in wrong-output/all, where it would hide real
+#   all-modes miscompiles (seed 95). Drop --no-packed-struct once chellsey
+#   implements `#pragma pack`.
+# - pointers, in half the seeds: chellsey rejects a pointer conversion
+#   between signed and unsigned pointees (`int *` = `unsigned int *`), which
+#   gcc only warns about: 135 of seeds 1-200 with pointers on (measured
+#   2026-12-17), 0 of 200 with --no-pointers. The other half keep testing
+#   pointer code.
+# --csmith-opts (repeatable, one profile each) replaces these.
+CSMITH_PROFILES = (("--no-packed-struct",), ("--no-packed-struct", "--no-pointers"))
 # as run.py links: libm (csmith's float wrappers call fabs, which gcc inlines
 # and chellsey may not) and libatomic, both only as needed
 LINK_LIBS = ("-Wl,--push-state,--as-needed", "-lm", "-latomic", "-Wl,--pop-state")
@@ -950,14 +957,19 @@ def chellsey_case(c: Campaign, src: Path, tmp: Path, flags: str, ref) -> dict:
             return done("run-crash", signal.Signals(-code).name)
         except ValueError:
             return done("run-crash", f"signal {-code}")
-    if code != ref["exit"] or out != ref["stdout"]:
-        return done("wrong-output")
+    # what differs splits wrong-output buckets a little: a different exit
+    # status (with or without the checksum) or only the checksum
+    if code != ref["exit"]:
+        return done("wrong-output", "exit")
+    if out != ref["stdout"]:
+        return done("wrong-output", "checksum")
     return rec
 
 
 def seed_buckets(results, flag_sets) -> dict:
     """The buckets one seed's failing flag sets fall into: crashes and
-    rejects by their signature, everything else by which flag sets fail."""
+    rejects by their signature, everything else by which flag sets fail,
+    run crashes and wrong output also by how (`SIGSEGV@O2`, `exit@all`)."""
     groups = {}
     for r in results:
         if r["verdict"] != "ok":
@@ -966,8 +978,9 @@ def seed_buckets(results, flag_sets) -> dict:
     for (v, sig), labels in groups.items():
         which = "all" if len(labels) == len(flag_sets) > 1 else "+".join(labels)
         name = slug(sig) if v in ("compile-crash", "compile-reject") else (
-            f"{sig}@{which}" if v == "run-crash" else which)
-        out[f"{v}/{name}"] = {"verdict": v, "signature": sig or which, "labels": labels}
+            f"{sig}@{which}" if v in ("run-crash", "wrong-output") else which)
+        out[f"{v}/{name}"] = {"verdict": v, "signature": name if v != "compile-crash" and
+                              v != "compile-reject" else sig, "labels": labels}
     return out
 
 
@@ -1378,7 +1391,7 @@ def csmith_self_test(binary) -> int:
     print(f"base program: csmith seed {base}, kept and passed by {binary} at -O0 and -O2")
     main = "int main (int argc, char* argv[])\n{"
     cases = [("control", None, None, "ok"),
-             ("miscompile", "miscompile", None, r"wrong-output/O2"),
+             ("miscompile", "miscompile", None, r"wrong-output/checksum@O2"),
              ("crash", "crash", None, r"compile-crash/panic_at_src_fake\.rs:12:5:_fake_assertion.*"),
              ("hang", "hang", None, r"compile-timeout/all"),
              ("reject", "reject", None, r"compile-reject/fake_rejection_of.*"),
