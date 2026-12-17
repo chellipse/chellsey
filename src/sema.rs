@@ -3192,9 +3192,12 @@ impl Sema {
             _ => ty,
         };
         // An unknown bound is completed by the initializer's element count
-        // (6.7.10p25), which must be known before the object exists; the
-        // initializer is checked first, so it must not name the object.
+        // (6.7.10p25), so the initializer is checked before the object's
+        // layout exists. The name is in scope there already (6.2.1p7):
+        // when the initializer names it (`void *a[] = { &a };`) the object
+        // enters scope first with its incomplete type, completed below.
         let mut early_stores = None;
+        let mut early_obj = None;
         let ty = match (ty.unqual_top(), init.take()) {
             (CType::Array(elem, None), Some(Initializer::List { items, span })) => {
                 if !supported_object(elem) {
@@ -3203,10 +3206,21 @@ impl Sema {
                         .into_error(anyhow!("`{ty}` locals are not yet supported (TBD)")));
                 }
                 if items.iter().any(|item| init_item_mentions(item, &name)) {
-                    return Err(span.into_error(anyhow!(
-                        "using unknown-size array `{name}` in its own initializer is \
-                         not yet supported (TBD)"
-                    )));
+                    if self.scopes.lookup_current(&name).is_some() {
+                        return Err(item.span.into_error(anyhow!("redeclaration of `{name}`")));
+                    }
+                    let align = elem.layout().map_or(1, |l| l.align);
+                    let incomplete = ObjectTy::Array {
+                        elem: Box::new(elem.erase_quals()),
+                        len: 0,
+                        layout: Layout { size: 0, align },
+                    };
+                    let obj =
+                        self.info
+                            .insert_local(func, name.clone(), incomplete, item.span.clone());
+                    self.qual_objs.insert(obj, ty.clone());
+                    self.scopes.bind(name.clone(), ScopeEntry::Obj(obj));
+                    early_obj = Some(obj);
                 }
                 let mut stores = Vec::new();
                 let len = self.init_braced(&ty, 0, items, &span, &mut stores)?;
@@ -3226,14 +3240,25 @@ impl Sema {
         let (qual_ty, obj_ty) = self.resolve_complete_object(ty, &name, &item.span)?;
         let nat_align = qual_ty.layout().expect("complete object has layout").align;
         let align = resolve_local_align(&qual_ty, nat_align, explicit_align, attr_align)?;
-        if self.scopes.lookup_current(&name).is_some() {
-            return Err(item.span.into_error(anyhow!("redeclaration of `{name}`")));
-        }
-        // The name enters scope after its declarator and before its initializer
-        // (6.2.1p7), so `int x = x;` resolves to this declaration.
-        let obj = self
-            .info
-            .insert_local(func, name.clone(), obj_ty.clone(), item.span.clone());
+        let obj = match early_obj {
+            Some(obj) => {
+                self.info.complete_local(obj, obj_ty.clone());
+                obj
+            }
+            None => {
+                if self.scopes.lookup_current(&name).is_some() {
+                    return Err(item.span.into_error(anyhow!("redeclaration of `{name}`")));
+                }
+                // The name enters scope after its declarator and before its
+                // initializer (6.2.1p7), so `int x = x;` resolves to this
+                // declaration.
+                let obj =
+                    self.info
+                        .insert_local(func, name.clone(), obj_ty.clone(), item.span.clone());
+                self.scopes.bind(name, ScopeEntry::Obj(obj));
+                obj
+            }
+        };
         if register {
             self.register_objs.insert(obj);
         }
@@ -3241,7 +3266,6 @@ impl Sema {
             self.local_aligns.insert(obj, a);
         }
         self.qual_objs.insert(obj, qual_ty.clone());
-        self.scopes.bind(name, ScopeEntry::Obj(obj));
 
         let volatile = is_volatile_object(&qual_ty);
         match obj_ty {

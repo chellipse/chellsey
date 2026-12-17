@@ -701,6 +701,12 @@ impl ProgramInfo {
         obj
     }
 
+    // Complete a local array whose bound its own initializer determined
+    // after the name entered scope (6.2.1p7, 6.7.10p25).
+    pub(crate) fn complete_local(&mut self, obj: ObjId, ty: ObjectTy) {
+        self.objs[obj].ty = ty;
+    }
+
     pub(crate) fn insert_label(&mut self, name: String, func: FuncId, span: Span) -> LabelId {
         self.labels.push(LabelInfo { name, func, span })
     }

@@ -74,5 +74,8 @@ int main(void) { int a[2] = {[0]}; return a[0]; }
 // tbd: designator ranges are not yet supported (TBD)
 int main(void) { int a[4] = {[0 ... 3] = 1}; return a[0]; }
 // ---
-// tbd: using unknown-size array `a` in its own initializer is not yet supported (TBD)
-int main(void) { int *a[] = {0, (int *)a}; return a[0] != 0; }
+// error: invalid application of `sizeof` to incomplete type `unsigned long[]`
+int main(void) { unsigned long a[] = {sizeof a}; return a[0] != 0; }
+// ---
+// error: invalid application of `sizeof` to incomplete type `int[]`
+int main(void) { int a[] = {[sizeof(a) / sizeof(int)] = 1}; return a[0]; }
