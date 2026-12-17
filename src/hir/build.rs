@@ -392,13 +392,72 @@ impl<'a> FnGen<'a> {
         match e.kind() {
             AggExprKind::Place(place) => {
                 let p = self.place(items, place, span);
-                self.place_addr(items, &p, span)
+                let addr = self.place_addr(items, &p, span);
+                if place.atomic() {
+                    let layout = e.layout();
+                    let int_ty = int_ty_for_size(layout.size as usize);
+                    let bits = self.new_temp();
+                    self.emit(
+                        items,
+                        InstKind::AtomicLoad {
+                            dst: bits,
+                            addr,
+                            ty: int_ty,
+                            signed: false,
+                            order: AtomicOrder::SeqCst,
+                        },
+                        span,
+                    );
+                    let tmp = self.new_local(
+                        Type::Agg { size: layout.size as usize, align: layout.align as usize },
+                        false,
+                    );
+                    let dst = self.place_addr(items, &HirPlace::Slot(tmp), span);
+                    self.emit(
+                        items,
+                        InstKind::StorePtr {
+                            addr: dst,
+                            val: Value::Temp(bits),
+                            ty: int_ty,
+                            volatile: false,
+                        },
+                        span,
+                    );
+                    return dst;
+                }
+                addr
             }
             // the lhs address first, as for scalar assignment
             AggExprKind::Assign { lhs, rhs } => {
                 let p = self.place(items, lhs, span);
                 let src = self.agg(items, rhs);
                 let dst = self.place_addr(items, &p, span);
+                if lhs.atomic() {
+                    let int_ty = int_ty_for_size(e.layout().size as usize);
+                    let bits = self.new_temp();
+                    self.emit(
+                        items,
+                        InstKind::LoadPtr {
+                            dst: bits,
+                            addr: src,
+                            ty: int_ty,
+                            signed: false,
+                            volatile: false,
+                        },
+                        span,
+                    );
+                    self.emit(
+                        items,
+                        InstKind::AtomicStore {
+                            addr: dst,
+                            val: Value::Temp(bits),
+                            ty: int_ty,
+                            order: AtomicOrder::SeqCst,
+                        },
+                        span,
+                    );
+                    return src;
+                }
                 self.copy(items, dst, src, e.layout(), span);
                 dst
             }
@@ -1511,7 +1570,12 @@ impl<'a> FnGen<'a> {
             }
             ValExprKind::Load(place) => {
                 let p = self.place(items, place, span);
-                self.read_place(items, &p, ty, place.volatile(), span)
+                if place.atomic() {
+                    let addr = self.place_addr(items, &p, span);
+                    self.atomic_load_scalar(items, addr, ty, AtomicOrder::SeqCst, span)
+                } else {
+                    self.read_place(items, &p, ty, place.volatile(), span)
+                }
             }
             ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => {
                 let p = self.place(items, place, span);
@@ -1633,10 +1697,20 @@ impl<'a> FnGen<'a> {
             ValExprKind::Assign { lhs, rhs } => {
                 let place = self.place(items, lhs, span);
                 let v = self.val(items, rhs);
-                self.write_place(items, &place, v, ty.machine_ty(), lhs.volatile(), span)
+                if lhs.atomic() {
+                    let addr = self.place_addr(items, &place, span);
+                    self.atomic_store_scalar(items, addr, v, ty, AtomicOrder::SeqCst, span);
+                    v
+                } else {
+                    self.write_place(items, &place, v, ty.machine_ty(), lhs.volatile(), span)
+                }
             }
             ValExprKind::Update { lhs, op, yield_val } => {
-                self.lower_update(items, lhs, op, *yield_val, ty, span)
+                if lhs.atomic() {
+                    self.lower_atomic_update(items, lhs, op, *yield_val, ty, span)
+                } else {
+                    self.lower_update(items, lhs, op, *yield_val, ty, span)
+                }
             }
             ValExprKind::Comma { lhs, rhs } => {
                 self.void_expr(items, lhs);
@@ -1740,7 +1814,125 @@ impl<'a> FnGen<'a> {
         };
         let place = self.place(items, lhs, span);
         let cur = self.read_place(items, &place, ty, lhs.volatile(), span);
-        let next = match op {
+        let next = self.apply_update_op(items, cur, operand, op, ty, span);
+        let stored = self.write_place(items, &place, next, ty.machine_ty(), lhs.volatile(), span);
+        match yield_val {
+            UpdateYield::Old => cur,
+            UpdateYield::New => stored,
+        }
+    }
+
+    fn bits_to_scalar(
+        &mut self,
+        items: &mut Vec<Item>,
+        bits: Value,
+        ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        if !ty.is_float() {
+            return bits;
+        }
+        let mty = ty.machine_ty();
+        let int_ty = int_ty_for_size(mty.size());
+        let tmp = self.new_local(Type::Agg { size: mty.size(), align: mty.align() }, false);
+        let addr = self.place_addr(items, &HirPlace::Slot(tmp), span);
+        self.emit(
+            items,
+            InstKind::StorePtr { addr, val: bits, ty: int_ty, volatile: false },
+            span,
+        );
+        let dst = self.new_temp();
+        self.emit(
+            items,
+            InstKind::LoadPtr { dst, addr, ty: mty, signed: false, volatile: false },
+            span,
+        );
+        Value::Temp(dst)
+    }
+
+    fn scalar_to_bits(
+        &mut self,
+        items: &mut Vec<Item>,
+        val: Value,
+        ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        if !ty.is_float() {
+            return val;
+        }
+        let mty = ty.machine_ty();
+        let int_ty = int_ty_for_size(mty.size());
+        let tmp = self.new_local(Type::Agg { size: mty.size(), align: mty.align() }, false);
+        let addr = self.place_addr(items, &HirPlace::Slot(tmp), span);
+        self.emit(
+            items,
+            InstKind::StorePtr { addr, val, ty: mty, volatile: false },
+            span,
+        );
+        let dst = self.new_temp();
+        self.emit(
+            items,
+            InstKind::LoadPtr { dst, addr, ty: int_ty, signed: false, volatile: false },
+            span,
+        );
+        Value::Temp(dst)
+    }
+
+    fn atomic_load_scalar(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        ty: ScalarTy,
+        order: AtomicOrder,
+        span: &Span,
+    ) -> Value {
+        let int_ty = if ty.is_float() {
+            int_ty_for_size(ty.machine_ty().size())
+        } else {
+            ty.machine_ty()
+        };
+        let signed = !ty.is_float() && ty.is_signed();
+        let dst = self.new_temp();
+        self.emit(
+            items,
+            InstKind::AtomicLoad { dst, addr, ty: int_ty, signed, order },
+            span,
+        );
+        self.bits_to_scalar(items, Value::Temp(dst), ty, span)
+    }
+
+    fn atomic_store_scalar(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        val: Value,
+        ty: ScalarTy,
+        order: AtomicOrder,
+        span: &Span,
+    ) {
+        let int_ty = if ty.is_float() {
+            int_ty_for_size(ty.machine_ty().size())
+        } else {
+            ty.machine_ty()
+        };
+        let bits = self.scalar_to_bits(items, val, ty, span);
+        self.emit(
+            items,
+            InstKind::AtomicStore { addr, val: bits, ty: int_ty, order },
+            span,
+        );
+    }
+
+    fn apply_update_op(
+        &mut self,
+        items: &mut Vec<Item>,
+        cur: Value,
+        operand: Value,
+        op: &UpdateOp,
+        ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        match op {
             UpdateOp::Int { op, comp_ty, .. } => {
                 let comp_scalar = ScalarTy::Int(*comp_ty);
                 let cur_c = self.apply_conv(items, cur, ty, ty.conversion(comp_scalar), span);
@@ -1755,12 +1947,169 @@ impl<'a> FnGen<'a> {
                 let res = self.emit_float_bin(items, *op, cur_c, operand, *comp_ty, span);
                 self.convert(items, res, *comp_ty, ty, span)
             }
-        };
-        let stored = self.write_place(items, &place, next, ty.machine_ty(), lhs.volatile(), span);
-        match yield_val {
-            UpdateYield::Old => cur,
-            UpdateYield::New => stored,
         }
+    }
+
+    // SeqCst atomic compound assignment / inc / dec (C17 6.5.16.2p3, 6.5.2.4p2):
+    // uses `AtomicRmw` for add/sub/and/or/xor on non-bool integers and pointers,
+    // and a `lock cmpxchg` CAS loop for everything else (including floats & bool).
+    fn lower_atomic_update(
+        &mut self,
+        items: &mut Vec<Item>,
+        lhs: &Place,
+        op: &UpdateOp,
+        yield_val: UpdateYield,
+        ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        let operand = match op {
+            UpdateOp::Int { rhs, .. } | UpdateOp::Float { rhs, .. } => self.val(items, rhs),
+            UpdateOp::PtrStep { index, .. } => self.val(items, index),
+        };
+        let place = self.place(items, lhs, span);
+        let addr = self.place_addr(items, &place, span);
+        // Direct RMW fast path for integer add/sub/and/or/xor (excluding `_Bool`)
+        // and pointer `+=`/`-=`/`++`/`--`.
+        if !ty.is_float() && ty != ScalarTy::Int(IntTy::Bool) {
+            let direct = match op {
+                UpdateOp::Int { op: ibin, .. } => match ibin {
+                    IBinOp::Add => Some((AtomicRmwOp::Add, operand)),
+                    IBinOp::Sub => Some((AtomicRmwOp::Sub, operand)),
+                    IBinOp::And => Some((AtomicRmwOp::And, operand)),
+                    IBinOp::Or => Some((AtomicRmwOp::Or, operand)),
+                    IBinOp::Xor => Some((AtomicRmwOp::Xor, operand)),
+                    _ => None,
+                },
+                UpdateOp::PtrStep { dir, elem_size, .. } => {
+                    let delta = self.scale_index(items, operand, *elem_size, span);
+                    let rmw = match dir {
+                        PtrStepDir::Add => AtomicRmwOp::Add,
+                        PtrStepDir::Sub => AtomicRmwOp::Sub,
+                    };
+                    Some((rmw, delta))
+                }
+                UpdateOp::Float { .. } => None,
+            };
+            if let Some((rmw_op, val)) = direct {
+                let dst = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::AtomicRmw {
+                        dst: Some(dst),
+                        op: rmw_op,
+                        addr,
+                        val,
+                        ty: ty.machine_ty(),
+                        signed: ty.is_signed(),
+                        order: AtomicOrder::SeqCst,
+                    },
+                    span,
+                );
+                let old = Value::Temp(dst);
+                return match yield_val {
+                    UpdateYield::Old => old,
+                    UpdateYield::New => self.apply_update_op(items, old, operand, op, ty, span),
+                };
+            }
+        }
+        // General CAS loop: store loop-invariant values in unaddressed locals so
+        // no temp crosses the loop back-edge (`mem2reg` promotes them to SSA).
+        let op_ty = match op {
+            UpdateOp::Int { rhs, .. } | UpdateOp::Float { rhs, .. } => rhs.ty(),
+            UpdateOp::PtrStep { index, .. } => index.ty(),
+        };
+        let int_ty = if ty.is_float() {
+            int_ty_for_size(ty.machine_ty().size())
+        } else {
+            ty.machine_ty()
+        };
+        let int_scalar = if ty.is_float() {
+            ScalarTy::Int(if int_ty == Type::I32 {
+                IntTy::UInt
+            } else {
+                IntTy::ULongLong
+            })
+        } else {
+            ty
+        };
+        let signed = !ty.is_float() && ty.is_signed();
+
+        let addr_slot = self.new_local(Type::Ptr, false);
+        let op_slot = self.new_local(op_ty.machine_ty(), false);
+        let exp_slot = self.new_local(int_ty, false);
+        let res_slot = self.new_local(ty.machine_ty(), false);
+        self.store(items, addr_slot, addr, Type::Ptr, span);
+        self.store(items, op_slot, operand, op_ty.machine_ty(), span);
+        let init_exp = self.new_temp();
+        self.emit(
+            items,
+            InstKind::AtomicLoad {
+                dst: init_exp,
+                addr,
+                ty: int_ty,
+                signed,
+                order: AtomicOrder::Relaxed,
+            },
+            span,
+        );
+        self.store(items, exp_slot, Value::Temp(init_exp), int_ty, span);
+
+        let loop_id = self.new_region_id();
+        let mut body = Vec::new();
+        let l_addr = Value::Temp(self.load(&mut body, addr_slot, ScalarTy::Ptr, span));
+        let l_op = Value::Temp(self.load(&mut body, op_slot, op_ty, span));
+        let exp = Value::Temp(self.load(&mut body, exp_slot, int_scalar, span));
+        let cur = self.bits_to_scalar(&mut body, exp, ty, span);
+        let next = self.apply_update_op(&mut body, cur, l_op, op, ty, span);
+        let next_bits = self.scalar_to_bits(&mut body, next, ty, span);
+        let obs = self.new_temp();
+        self.emit(
+            &mut body,
+            InstKind::AtomicCmpXchg {
+                dst: obs,
+                addr: l_addr,
+                expected: exp,
+                desired: next_bits,
+                ty: int_ty,
+                signed,
+                success: AtomicOrder::SeqCst,
+                failure: AtomicOrder::Relaxed,
+            },
+            span,
+        );
+        let ok = self.new_temp();
+        self.emit(
+            &mut body,
+            InstKind::ICmp {
+                dst: ok,
+                pred: IPred::Eq,
+                lhs: Value::Temp(obs),
+                rhs: exp,
+                ty: int_ty,
+            },
+            span,
+        );
+        let mut then_items = Vec::new();
+        let out_val = match yield_val {
+            UpdateYield::Old => cur,
+            UpdateYield::New => next,
+        };
+        self.store(&mut then_items, res_slot, out_val, ty.machine_ty(), span);
+        then_items.push(Item::Break(loop_id));
+        let mut els_items = Vec::new();
+        self.store(&mut els_items, exp_slot, Value::Temp(obs), int_ty, span);
+        let if_id = self.new_region_id();
+        body.push(Item::Region(Region {
+            id: if_id,
+            kind: RegionKind::If { cond: Value::Temp(ok), then: then_items, els: els_items },
+            span: span.clone(),
+        }));
+        items.push(Item::Region(Region {
+            id: loop_id,
+            kind: RegionKind::Loop { body },
+            span: span.clone(),
+        }));
+        Value::Temp(self.load(items, res_slot, ty, span))
     }
 
     fn lower_cond(
@@ -1806,4 +2155,14 @@ fn array_storage_ty(layout: Layout) -> Type {
 /// Storage type of a structure or union object: exactly its layout.
 fn agg_storage_ty(layout: Layout) -> Type {
     Type::Agg { size: layout.size as usize, align: layout.align as usize }
+}
+
+fn int_ty_for_size(size: usize) -> Type {
+    match size {
+        1 => Type::I8,
+        2 => Type::I16,
+        4 => Type::I32,
+        8 => Type::I64,
+        other => unreachable!("unsupported lock-free atomic size {other}"),
+    }
 }
