@@ -1,11 +1,12 @@
-/* <complex.h>: chellsey implements no _Complex types yet
-   (__STDC_NO_COMPLEX__ is predefined in every mode), so the header is
-   cleanly unavailable instead of failing deep inside the system
-   copy's declarations. Code that guards its use with
-   __STDC_NO_COMPLEX__ never reaches this file. */
-#ifndef _CHELLSEY_COMPLEX_H
-#define _CHELLSEY_COMPLEX_H
+/* <complex.h>: the system header, plus C11's CMPLX macros (7.3.9.3),
+   which the system header provides only to newer compilers than the GNU C
+   4.2.1 chellsey claims to be. __builtin_complex forms the value from
+   its two parts whatever their signs, so CMPLX(0.0, INFINITY) keeps its
+   real part zero. */
+#include_next <complex.h>
 
-#error "<complex.h> is unavailable: chellsey does not yet support _Complex (__STDC_NO_COMPLEX__)"
-
-#endif /* _CHELLSEY_COMPLEX_H */
+#if defined __USE_ISOC11 && !defined CMPLX
+#define CMPLX(x, y) __builtin_complex((double)(x), (double)(y))
+#define CMPLXF(x, y) __builtin_complex((float)(x), (float)(y))
+#define CMPLXL(x, y) __builtin_complex((long double)(x), (long double)(y))
+#endif

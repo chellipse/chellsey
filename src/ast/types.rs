@@ -1614,8 +1614,9 @@ pub enum ExprKind {
     // an `L`-suffixed floating constant, of type `long double`
     LongDoubleLit { value: F80 },
     // a GNU imaginary constant (`2.0i`): `real` (a `FloatLit` or
-    // `LongDoubleLit`) times `i`, of the corresponding complex type
-    Imaginary { real: Box<Expr> },
+    // `LongDoubleLit`) times `i`, of the corresponding complex type;
+    // `extension` if written inside GNU `__extension__`
+    Imaginary { real: Box<Expr>, extension: bool },
     // GNU `__real__ expr` / `__imag__ expr`
     Part { imag: bool, expr: Box<Expr> },
     Ident { name: String },

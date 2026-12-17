@@ -5802,6 +5802,34 @@ impl Sema {
         }
     }
 
+    // A call of <complex.h>'s `creal`, `cimag` or `conj` (of real type
+    // `real`), which gcc expands inline: the argument converts to the
+    // parameter's complex type, then yields its part or its conjugate.
+    fn check_complex_part_call(
+        &mut self,
+        part: PartFn,
+        real: ScalarTy,
+        arg: Expr,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        let ty = complex_of(real);
+        let expr = self.check_agg(arg, &ty)?;
+        let offset = match part {
+            PartFn::Conj => {
+                let expr = AggExpr::complex(ComplexKind::Conj(expr), real, span);
+                return Ok(CheckedOptVal::Agg(CheckedAgg { expr, ty }));
+            }
+            PartFn::Real => 0,
+            PartFn::Imag => complex_layout(real).size / 2,
+        };
+        let val = ValExpr::load(Place::member(Place::agg(expr), offset), real, span);
+        Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+            val,
+            float_ctype(real),
+            ConstVal::NotIce,
+        )))
+    }
+
     // `__real__ e` / `__imag__ e` as a value: a part of a complex value, or
     // a real (arithmetic) value itself or a zero of its type.
     fn check_part(&mut self, imag: bool, expr: Expr, span: Span) -> Result<CheckedOptVal> {
@@ -6532,8 +6560,10 @@ impl Sema {
                 )))
             }
             // `0 + real·i`, of the complex type of `real`'s type
-            ExprKind::Imaginary { real } => {
-                self.warn_pedantic(span.clone(), "imaginary constants are a GNU extension");
+            ExprKind::Imaginary { real, extension } => {
+                if !extension {
+                    self.warn_pedantic(span.clone(), "imaginary constants are a GNU extension");
+                }
                 let im = self.check_val(*real)?;
                 let real = im.scalar_ty();
                 let re = zero_of(real, &span);
@@ -7037,6 +7067,10 @@ impl Sema {
                     | "__builtin_isunordered"
                     | "__builtin_complex"
             )
+            || name
+                .strip_prefix("__builtin_")
+                .and_then(complex_part_fn)
+                .is_some()
     }
 
     // The entity a `__builtin_` call lowers to: the plain function (or the
@@ -7406,6 +7440,13 @@ impl Sema {
                     span.clone(),
                 );
                 Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)))
+            }
+            _ if let Some((part, real)) =
+                name.strip_prefix("__builtin_").and_then(complex_part_fn) =>
+            {
+                arity(1, &args)?;
+                let arg = args.into_iter().next().expect("one argument");
+                self.check_complex_part_call(part, real, arg, span.clone())
             }
             // `__builtin_complex(re, im)`: the complex value of two real
             // floating operands of one type, whatever their signs (the
@@ -8420,6 +8461,18 @@ impl Sema {
     // just that function's address; anything else calls through the
     // pointer value, its pointed-to type checking the call (6.5.2.2p1–p2).
     fn check_call(&mut self, callee: Expr, args: Vec<Expr>, span: Span) -> Result<CheckedOptVal> {
+        // a generic selection of a function designator (<tgmath.h>'s
+        // `_Generic(x, float: sinf, ...)(x)`) calls the selected one, as
+        // if it were written there
+        let callee = match callee.kind {
+            ExprKind::Generic { ctrl, ctrl_span, assocs } => {
+                self.resolve_generic(ctrl, ctrl_span, assocs, &callee.span)?
+            }
+            kind => Expr { kind, span: callee.span },
+        };
+        if let ExprKind::Generic { .. } = callee.kind {
+            return self.check_call(callee, args, span);
+        }
         let name = match &callee.kind {
             ExprKind::Ident { name } => Some(name.clone()),
             _ => None,
@@ -8468,6 +8521,15 @@ impl Sema {
                     } else {
                         sig.varargs = true;
                         sig.params.clear();
+                    }
+                    // gcc expands `creal`, `cimag` and `conj` (and their
+                    // float and long double forms) inline, never calling
+                    // libm for them
+                    if args.len() == 1
+                        && let Some((part, real)) = complex_part_builtin(name, &sig)
+                    {
+                        let arg = args.into_iter().next().expect("one argument");
+                        return self.check_complex_part_call(part, real, arg, span);
                     }
                     let what = format!("`{name}`");
                     // The call carries the signature visible here, not
@@ -10527,6 +10589,49 @@ fn operand_as(src: Operand, dst: &CType) -> Result<CheckedVal> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PartFn {
+    Real,
+    Imag,
+    Conj,
+}
+
+// <complex.h>'s `creal`, `cimag` and `conj` (and their `f`/`l` forms):
+// which part of which complex type `name` takes.
+fn complex_part_fn(name: &str) -> Option<(PartFn, ScalarTy)> {
+    let stems = [
+        ("creal", PartFn::Real),
+        ("cimag", PartFn::Imag),
+        ("conj", PartFn::Conj),
+    ];
+    let (part, suffix) = stems
+        .into_iter()
+        .find_map(|(stem, part)| name.strip_prefix(stem).map(|s| (part, s)))?;
+    let real = match suffix {
+        "" => ScalarTy::Double,
+        "f" => ScalarTy::Float,
+        "l" => ScalarTy::LongDouble,
+        _ => return None,
+    };
+    Some((part, real))
+}
+
+// Whether a call of the function `name` with signature `sig` is one of
+// `creal`, `cimag` and `conj` with its library prototype, which gcc
+// treats as a builtin.
+fn complex_part_builtin(name: &str, sig: &FuncTy) -> Option<(PartFn, ScalarTy)> {
+    let (part, real) = complex_part_fn(name)?;
+    let ret = match part {
+        PartFn::Conj => complex_of(real),
+        PartFn::Real | PartFn::Imag => float_ctype(real),
+    };
+    let library = sig.prototyped
+        && !sig.varargs
+        && *sig.ret.unqual_top() == ret
+        && matches!(&sig.params[..], [p] if *p.unqual_top() == complex_of(real));
+    library.then_some((part, real))
+}
+
 fn float_ctype(ty: ScalarTy) -> CType {
     match ty {
         ScalarTy::Float => CType::Float,
@@ -12419,6 +12524,10 @@ mod tests {
              int h(long double x) { return ilogb(x); }\n\
              double i(double x, double *p) { return modf(x, p); }\n\
              float j(float x, float *p) { return modf(x, p); }\n\
+             double _Complex cs(double _Complex z) { return sqrt(z); }\n\
+             float ca(float _Complex z) { return fabs(z); }\n\
+             double _Complex cp(float _Complex z, int n) { return pow(z, n); }\n\
+             long double _Complex cl(long double z) { return cproj(z); }\n\
              int k(float x) { return signbit(x); }\n\
              double all(float x, double y, long double z, int *ip, double *dp) {\n\
                  double s = 0;\n\
@@ -12470,7 +12579,25 @@ mod tests {
             "ilogbl",
             "modf",
             "modff",
+            "csqrt",
+            "cabsf",
+            "cpow",
+            "cprojl",
         ];
+        // a complex result returns as an aggregate
+        let callee = |idx: usize| -> String {
+            let body = program.funcs()[idx].body();
+            let checked::StmtKind::ReturnAgg(agg) = body[0].kind() else {
+                return callee(idx);
+            };
+            let checked::AggExprKind::Call { callee, .. } = agg.kind() else {
+                panic!("expected a call at {idx}");
+            };
+            let Callee::Direct(id, _) = callee else {
+                panic!("expected a direct call at {idx}");
+            };
+            program.info().funcs()[*id].name().to_owned()
+        };
         for (idx, want) in expected.iter().enumerate() {
             assert_eq!(callee(idx), *want, "function {idx}");
         }

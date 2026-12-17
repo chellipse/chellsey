@@ -42,6 +42,9 @@ pub struct Parser {
     // context an asm label cannot appear in)
     pending_asm: Option<String>,
     warnings: Vec<Warning>,
+    // the GNU `__extension__` expressions open at the cursor, inside which
+    // gcc reports no extension (glibc's `_Complex_I` is one)
+    extension: usize,
 }
 
 impl Parser {
@@ -62,6 +65,7 @@ impl Parser {
             next_align_group: 0,
             pending_asm: None,
             warnings: Vec::new(),
+            extension: 0,
         }
     }
 
@@ -2374,7 +2378,10 @@ impl Parser {
         // cast, not a call of the parenthesised type name.
         if self.at(TokenKind::Kw(Kw::extension)) {
             self.consume(1);
-            return self.parse_cast_expr();
+            self.extension += 1;
+            let operand = self.parse_cast_expr();
+            self.extension -= 1;
+            return operand;
         }
         // prefix `++`/`--`: the operand is a cast-expression (6.5.4), so a
         // compound literal may carry it; the node yields the *new* value,
@@ -2653,7 +2660,8 @@ impl Parser {
                 self.consume(1);
                 let span = self.spanned(lo);
                 let real = Box::new(Expr { kind: real, span: span.clone() });
-                Ok(Expr { kind: ExprKind::Imaginary { real }, span })
+                let extension = self.extension > 0;
+                Ok(Expr { kind: ExprKind::Imaginary { real, extension }, span })
             }
             // `long double` with `l`/`L`, rounded by the lexer to `f80`
             TokenKind::LongDoubleConst { value } => {

@@ -151,6 +151,67 @@ int main(void) {
     );
 }
 
+// glibc's <complex.h> functions from libm (which the corpus does not
+// link), called directly and through <tgmath.h>: both builds call the
+// same libm, so the results agree exactly when the arguments and results
+// cross the call as gcc passes them.
+#[test]
+fn complex_h_and_tgmath_call_libm_as_gcc_does() {
+    matches_gcc(
+        "libm",
+        r#"
+#include <complex.h>
+#include <math.h>
+#include <stdio.h>
+#include <tgmath.h>
+
+static void show(const char *what, double complex z) {
+    printf("%s: %a %a\n", what, creal(z), cimag(z));
+}
+static void showf(const char *what, float complex z) {
+    printf("%s: %a %a\n", what, (double)crealf(z), (double)cimagf(z));
+}
+static void showl(const char *what, long double complex z) {
+    printf("%s: %La %La\n", what, creall(z), cimagl(z));
+}
+
+// opaque, so gcc -O2 cannot fold the calls (exactly, unlike libm)
+static volatile double v[] = {3.0, 4.0, -4.0, -0.0, 0.5, 1.0, INFINITY, -2.0};
+static volatile float vf[] = {0.5f, -1.5f};
+static volatile long double vl[] = {-2.0L, 0.25L};
+
+int main(void) {
+    double complex z = CMPLX(v[0], v[1]);
+    float complex f = CMPLXF(vf[0], vf[1]);
+    long double complex l = CMPLXL(vl[0], vl[1]);
+    printf("cabs: %a %a %La\n", cabs(z), (double)cabsf(f), cabsl(l));
+    printf("carg: %a %a %La\n", carg(z), (double)cargf(f), cargl(l));
+    show("cexp", cexp(z));
+    showf("cexpf", cexpf(f));
+    showl("cexpl", cexpl(l));
+    show("clog", clog(z));
+    show("csqrt", csqrt(CMPLX(v[2], v[3])));
+    show("cpow", cpow(z, CMPLX(v[4], v[5])));
+    show("cproj", cproj(CMPLX(v[6], v[7])));
+    show("cproj finite", cproj(z));
+    show("csin", csin(z));
+    showl("ccoshl", ccoshl(l));
+    showf("catanf", catanf(f));
+    // <tgmath.h> picks the complex function for a complex argument
+    show("sqrt(z)", sqrt(z));
+    showf("exp(f)", exp(f));
+    showl("log(l)", log(l));
+    show("pow(z, z)", pow(z, z));
+    printf("fabs: %a %a %La\n", fabs(z), (double)fabs(f), fabs(l));
+    show("sin(z)", sin(z));
+    showf("acos(f)", acos(f));
+    printf("real: %a %a\n", sqrt(v[0]), (double)exp(vf[0]));
+    return 0;
+}
+"#,
+    );
+}
+
 // A bit-field with a complex right operand computes in the complex type
 // and stores the converted real part (clang 21 miscompiles this).
 #[test]

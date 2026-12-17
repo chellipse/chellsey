@@ -27,7 +27,7 @@ const MAX_IF_EXPR_DEPTH: usize = 256;
 
 // The built-in system include directory holding this compiler's own
 // headers (src/headers/: the freestanding set, plus <tgmath.h> and a
-// cleanly-unavailable <complex.h>), searched after `-I`/`-isystem` and
+// <complex.h> completing the system one), searched after `-I`/`-isystem` and
 // before the system directories, like gcc's internal include dir. It is a
 // sentinel path: no such directory exists on disk.
 const BUILTIN_INCLUDE_DIR: &str = "<chellsey-builtin>";
@@ -106,16 +106,14 @@ fn system_include_dirs() -> Vec<PathBuf> {
 }
 
 // N3220 6.10.10.2. `__STDC_VERSION__` follows the language mode
-// (`Preprocessor::new`). The conditional-feature macros of 6.10.8.3
-// honestly report what chellsey does not implement: no `_Complex`, in
-// every mode. Variable length arrays and atomics (`_Atomic` and
-// <stdatomic.h>) are implemented, so there is no `__STDC_NO_VLA__` or
-// `__STDC_NO_ATOMICS__`, and no `__STDC_NO_THREADS__`: glibc provides
-// `<threads.h>`.
+// (`Preprocessor::new`). None of the conditional-feature macros of
+// 6.10.8.3 is defined, as in gcc: complex types, variable length arrays
+// and atomics (`_Atomic` and <stdatomic.h>) are implemented, so there is
+// no `__STDC_NO_COMPLEX__`, `__STDC_NO_VLA__` or `__STDC_NO_ATOMICS__`,
+// and no `__STDC_NO_THREADS__`: glibc provides `<threads.h>`.
 const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
     ("__STDC__", "1"),
     ("__STDC_HOSTED__", "1"),
-    ("__STDC_NO_COMPLEX__", "1"),
     ("__STDC_EMBED_NOT_FOUND__", "0"),
     ("__STDC_EMBED_FOUND__", "1"),
     ("__STDC_EMBED_EMPTY__", "2"),
@@ -130,15 +128,17 @@ const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
 // the oldest dialect glibc's headers fully support, rather than diverting
 // them down newest-compiler extension paths. `linux`/`unix` (no leading
 // underscores) are GNU-mode only, and `__CHAR8_TYPE__` exists only from
-// C23; both are added in `load_root`. The IEC 559 complex macros are
-// deliberately absent (`__GCC_IEC_559_COMPLEX` is 0 so glibc's
-// `<stdc-predef.h>` does not define `__STDC_IEC_559_COMPLEX__`):
-// `_Complex` is unsupported (`__STDC_NO_COMPLEX__` is predefined instead),
-// and `__SIZEOF_INT128__` is omitted while `__int128` is unsupported.
+// C23; both are added in `load_root`. The Annex F/G conformance macros
+// are the ones glibc's `<stdc-predef.h>` gives gcc, which preincludes it
+// (`__GCC_IEC_559_COMPLEX` is gcc's 2, so the header itself, when a glibc
+// header includes it, redefines them identically). `__SIZEOF_INT128__` is
+// omitted while `__int128` is unsupported.
 const TARGET_MACROS: &str = "\
 #define __STDC_IEC_559__ 1
 #define __STDC_IEC_60559_BFP__ 201404L
-#define __GCC_IEC_559_COMPLEX 0
+#define __STDC_IEC_559_COMPLEX__ 1
+#define __STDC_IEC_60559_COMPLEX__ 201404L
+#define __GCC_IEC_559_COMPLEX 2
 #define __STDC_ISO_10646__ 201706L
 #define __GNUC__ 4
 #define __GNUC_MINOR__ 2
@@ -2702,16 +2702,15 @@ mod tests {
     }
 
     #[test]
-    fn conditional_feature_macros_are_defined_in_every_mode() {
-        // 6.10.8.3: chellsey implements no `_Complex`, so that absence macro
-        // is 1 in every mode; it implements variable length arrays and
-        // atomics, and glibc provides `<threads.h>`, so `__STDC_NO_VLA__`,
-        // `__STDC_NO_ATOMICS__` and `__STDC_NO_THREADS__` stay undefined
+    fn conditional_feature_macros_are_undefined_in_every_mode() {
+        // 6.10.8.3: chellsey implements complex types, variable length
+        // arrays and atomics, and glibc provides `<threads.h>`, so no
+        // `__STDC_NO_*__` macro is defined, in any mode
         for spelling in ["c11", "c17", "gnu11", "gnu17", "c23", "gnu23"] {
             let mode: LangMode = spelling.parse().unwrap();
             let sm = SourceManager::new();
             let src = sm.add_source(
-                "#if __STDC_NO_COMPLEX__ == 1 && !defined __STDC_NO_ATOMICS__ && \\\n                 !defined __STDC_NO_VLA__ && !defined __STDC_NO_THREADS__\n
+                "#if !defined __STDC_NO_COMPLEX__ && !defined __STDC_NO_ATOMICS__ && \\\n                 !defined __STDC_NO_VLA__ && !defined __STDC_NO_THREADS__\n
 yes\n#endif\n",
                 std::path::PathBuf::from("test.c"),
             );
@@ -2719,18 +2718,18 @@ yes\n#endif\n",
             let mut out = Vec::new();
             pp.run_file(src, 0, &mut out).unwrap();
             assert_eq!(texts(&out), ["yes"], "{spelling}");
-            assert!(!pp.macros.contains_key("__STDC_NO_VLA__"), "{spelling}");
-            assert!(!pp.macros.contains_key("__STDC_NO_ATOMICS__"), "{spelling}");
-            let name = "__STDC_NO_COMPLEX__";
-            assert_eq!(
-                pp.macros[name].dump_definition(name).as_deref(),
-                Some(format!("#define {name} 1\n").as_str()),
-                "{spelling} -dM output for {name}"
-            );
-            assert!(!pp.macros.contains_key("__STDC_NO_THREADS__"), "{spelling}");
+            for name in [
+                "__STDC_NO_COMPLEX__",
+                "__STDC_NO_VLA__",
+                "__STDC_NO_ATOMICS__",
+                "__STDC_NO_THREADS__",
+            ] {
+                assert!(!pp.macros.contains_key(name), "{spelling}: {name}");
+            }
         }
-        // the -dM dump (which runs the built-in target macros) must not
-        // claim Annex F complex conformance either
+        // the -dM dump (which runs the built-in target macros) claims
+        // Annex F and G conformance as gcc's preincluded <stdc-predef.h>
+        // does, token for token
         let path =
             std::env::temp_dir().join(format!("chellsey-pp-feature-{}.c", std::process::id()));
         std::fs::write(&path, "int x;\n").unwrap();
@@ -2739,10 +2738,16 @@ yes\n#endif\n",
             .dump_macros(&path)
             .unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert!(dump.contains("#define __STDC_NO_COMPLEX__ 1"), "{dump}");
-        assert!(dump.contains("#define __GCC_IEC_559_COMPLEX 0"), "{dump}");
-        assert!(!dump.contains("__STDC_IEC_559_COMPLEX__"), "{dump}");
-        assert!(!dump.contains("__STDC_IEC_60559_COMPLEX__"), "{dump}");
+        assert!(!dump.contains("__STDC_NO_COMPLEX__"), "{dump}");
+        assert!(dump.contains("#define __GCC_IEC_559_COMPLEX 2"), "{dump}");
+        assert!(
+            dump.contains("#define __STDC_IEC_559_COMPLEX__ 1"),
+            "{dump}"
+        );
+        assert!(
+            dump.contains("#define __STDC_IEC_60559_COMPLEX__ 201404L"),
+            "{dump}"
+        );
         assert!(!dump.contains("__SIZEOF_INT128__"), "{dump}");
     }
 
