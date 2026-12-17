@@ -1600,6 +1600,13 @@ impl<'a> FnGen<'a> {
                 self.emit(items, InstKind::VaArg { dst, ap, param }, span);
                 Value::Temp(dst)
             }
+            // gcc's alignment: the stack's own
+            ValExprKind::Alloca(size) => {
+                let size = self.val(items, size);
+                let dst = self.new_temp();
+                self.emit(items, InstKind::Alloca { dst, size, align: 16 }, span);
+                Value::Temp(dst)
+            }
         }
     }
 

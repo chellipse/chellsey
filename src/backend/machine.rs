@@ -572,6 +572,10 @@ pub enum MInst {
     MovRbpRsp,
     SubRsp(FrameSize),
     AndRsp(i32),
+    // `mov reg, rsp` / `mov rsp, reg`: the dynamic stack (alloca, stack
+    // save and restore); the frame stays rbp-addressed
+    ReadRsp(Reg),
+    WriteRsp(Reg),
     Leave,
     Ret,
     MovImm { dst: Reg, imm: i64 },
@@ -990,6 +994,16 @@ impl InstSink for Encoder {
                 self.b(0x81);
                 self.modrm(0b11, 4, RSP_CODE);
                 self.le32(mask);
+            }
+            MInst::ReadRsp(dst) => {
+                self.rex_w(RSP_CODE, dst.code());
+                self.b(0x89);
+                self.modrm(0b11, RSP_CODE, dst.code());
+            }
+            MInst::WriteRsp(src) => {
+                self.rex_w(src.code(), RSP_CODE);
+                self.b(0x89);
+                self.modrm(0b11, src.code(), RSP_CODE);
             }
             MInst::Leave => self.b(0xC9),
             MInst::RepMovsb => {
@@ -1606,6 +1620,12 @@ impl InstSink for AsmRenderer {
             }
             MInst::AndRsp(mask) => {
                 let _ = write!(self.out, "and rsp, {mask}");
+            }
+            MInst::ReadRsp(dst) => {
+                let _ = write!(self.out, "mov {}, rsp", dst.name64());
+            }
+            MInst::WriteRsp(src) => {
+                let _ = write!(self.out, "mov rsp, {}", src.name64());
             }
             MInst::Leave => self.out.push_str("leave"),
             MInst::RepMovsb => self.out.push_str("rep movsb"),

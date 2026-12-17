@@ -72,7 +72,9 @@ impl Inst {
             | InstKind::AtomicLoad { dst, .. }
             | InstKind::AtomicXchg { dst, .. }
             | InstKind::AtomicCmpXchg { dst, .. }
-            | InstKind::VaArg { dst, .. } => Some(*dst),
+            | InstKind::VaArg { dst, .. }
+            | InstKind::Alloca { dst, .. }
+            | InstKind::StackSave { dst } => Some(*dst),
             InstKind::Call { dst, .. } | InstKind::AtomicRmw { dst, .. } => *dst,
             InstKind::Store { .. }
             | InstKind::StorePtr { .. }
@@ -80,7 +82,8 @@ impl Inst {
             | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::Trap
-            | InstKind::VaStart { .. } => None,
+            | InstKind::VaStart { .. }
+            | InstKind::StackRestore { .. } => None,
         }
     }
 }
@@ -103,7 +106,9 @@ impl InstKind {
             | InstKind::LoadPtr { addr: val, .. }
             | InstKind::AtomicLoad { addr: val, .. }
             | InstKind::VaStart { ap: val }
-            | InstKind::VaArg { ap: val, .. } => ([Some(val), None, None], &[]),
+            | InstKind::VaArg { ap: val, .. }
+            | InstKind::Alloca { size: val, .. }
+            | InstKind::StackRestore { val } => ([Some(val), None, None], &[]),
             InstKind::StorePtr { addr, val, .. }
             | InstKind::AtomicStore { addr, val, .. }
             | InstKind::AtomicXchg { addr, val, .. }
@@ -117,6 +122,7 @@ impl InstKind {
             | InstKind::FuncAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::AtomicFence { .. }
+            | InstKind::StackSave { .. }
             | InstKind::Trap => ([None, None, None], &[]),
             InstKind::Call { callee: Callee::Direct(..), args, .. } => ([None, None, None], args),
             InstKind::Call { callee: Callee::Indirect { ptr, .. }, args, .. } => {
@@ -140,7 +146,9 @@ impl InstKind {
             | InstKind::LoadPtr { addr: val, .. }
             | InstKind::AtomicLoad { addr: val, .. }
             | InstKind::VaStart { ap: val }
-            | InstKind::VaArg { ap: val, .. } => ([Some(val), None, None], &mut []),
+            | InstKind::VaArg { ap: val, .. }
+            | InstKind::Alloca { size: val, .. }
+            | InstKind::StackRestore { val } => ([Some(val), None, None], &mut []),
             InstKind::StorePtr { addr, val, .. }
             | InstKind::AtomicStore { addr, val, .. }
             | InstKind::AtomicXchg { addr, val, .. }
@@ -154,6 +162,7 @@ impl InstKind {
             | InstKind::FuncAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::AtomicFence { .. }
+            | InstKind::StackSave { .. }
             | InstKind::Trap => ([None, None, None], &mut []),
             InstKind::Call { callee: Callee::Direct(..), args, .. } => ([None, None, None], args),
             InstKind::Call { callee: Callee::Indirect { ptr, .. }, args, .. } => {
@@ -189,6 +198,9 @@ impl InstKind {
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. }
             | InstKind::VaArg { .. }
+            | InstKind::Alloca { .. }
+            | InstKind::StackSave { .. }
+            | InstKind::StackRestore { .. }
             | InstKind::Trap
             | InstKind::Call { .. } => None,
         }
@@ -220,6 +232,9 @@ impl InstKind {
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. }
             | InstKind::VaArg { .. }
+            | InstKind::Alloca { .. }
+            | InstKind::StackSave { .. }
+            | InstKind::StackRestore { .. }
             | InstKind::Trap
             | InstKind::Call { .. } => None,
         }
@@ -243,7 +258,9 @@ impl InstKind {
             | InstKind::AtomicLoad { dst, .. }
             | InstKind::AtomicXchg { dst, .. }
             | InstKind::AtomicCmpXchg { dst, .. }
-            | InstKind::VaArg { dst, .. } => Some(dst),
+            | InstKind::VaArg { dst, .. }
+            | InstKind::Alloca { dst, .. }
+            | InstKind::StackSave { dst } => Some(dst),
             InstKind::Call { dst, .. } | InstKind::AtomicRmw { dst, .. } => dst.as_mut(),
             InstKind::Store { .. }
             | InstKind::StorePtr { .. }
@@ -251,7 +268,8 @@ impl InstKind {
             | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::Trap
-            | InstKind::VaStart { .. } => None,
+            | InstKind::VaStart { .. }
+            | InstKind::StackRestore { .. } => None,
         }
     }
 
@@ -285,9 +303,11 @@ impl InstKind {
                 | CastKind::FExt(_, to)
                 | CastKind::FTrunc(_, to) => *to,
             }),
-            InstKind::SlotAddr { .. } | InstKind::FuncAddr { .. } | InstKind::GlobalAddr { .. } => {
-                Some(Type::Ptr)
-            }
+            InstKind::SlotAddr { .. }
+            | InstKind::FuncAddr { .. }
+            | InstKind::GlobalAddr { .. }
+            | InstKind::Alloca { .. }
+            | InstKind::StackSave { .. } => Some(Type::Ptr),
             InstKind::Call { dst: None, .. } => None,
             InstKind::Call { dst: Some(_), callee, .. } => {
                 let (Callee::Direct(_, sig) | Callee::Indirect { sig, .. }) = callee;
@@ -300,6 +320,7 @@ impl InstKind {
             | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. }
+            | InstKind::StackRestore { .. }
             | InstKind::Trap => None,
         }
     }
@@ -328,6 +349,8 @@ impl InstKind {
             | InstKind::StorePtr { .. }
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. } => Effect::Write,
+            // the stack operations move the stack pointer: nothing may be
+            // removed or reordered across them
             InstKind::Call { .. }
             | InstKind::VaArg { .. }
             | InstKind::Trap
@@ -336,10 +359,16 @@ impl InstKind {
             | InstKind::AtomicXchg { .. }
             | InstKind::AtomicCmpXchg { .. }
             | InstKind::AtomicRmw { .. }
-            | InstKind::AtomicFence { .. } => Effect::Opaque,
+            | InstKind::AtomicFence { .. }
+            | InstKind::Alloca { .. }
+            | InstKind::StackSave { .. }
+            | InstKind::StackRestore { .. } => Effect::Opaque,
         }
     }
 }
+
+/// The largest alignment an `alloca` may ask for, as for any local.
+pub const MAX_ALLOCA_ALIGN: u32 = 4096;
 
 #[derive(Debug, Clone)]
 pub enum InstKind {
@@ -516,6 +545,22 @@ pub enum InstKind {
         dst: RegId,
         ap: Value,
         param: AbiParam,
+    },
+    // `%dst = alloca size, align` — `size` bytes of fresh stack memory at
+    // `align` (a power of two), below everything allocated before. It lives
+    // until a `stackrestore` to a value saved before it, or the return.
+    Alloca {
+        dst: RegId,
+        size: Value,
+        align: u32,
+    },
+    // `%dst = stacksave` / `stackrestore val` — the stack pointer, read for
+    // a later restore, which frees every `alloca` made since
+    StackSave {
+        dst: RegId,
+    },
+    StackRestore {
+        val: Value,
     },
 }
 
@@ -944,6 +989,9 @@ fn fmt_inst(
             write!(f, "atomic_{kind} {order}")
         }
         InstKind::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
+        InstKind::Alloca { dst, size, align } => write!(f, "{dst} = alloca {size}, {align}"),
+        InstKind::StackSave { dst } => write!(f, "{dst} = stacksave"),
+        InstKind::StackRestore { val } => write!(f, "stackrestore {val}"),
         InstKind::Call { dst, callee, args, varargs } => {
             if let Some(dst) = dst {
                 write!(f, "{dst} = ")?;

@@ -446,6 +446,18 @@ pub enum VInstKind {
         order: AtomicOrder,
         signal: bool,
     },
+    // the dynamic stack, mirroring the block IR (rax/rcx scratch only)
+    Alloca {
+        dst: VReg,
+        size: VOperand,
+        align: u32,
+    },
+    StackSave {
+        dst: VReg,
+    },
+    StackRestore {
+        val: VOperand,
+    },
 }
 
 // What a virtual call invokes, mirroring the block IR's `Callee`.
@@ -489,13 +501,16 @@ impl VInst {
             | VInstKind::FCmp { dst, .. }
             | VInstKind::FNeg { dst, .. } => Some(*dst),
             VInstKind::Call { dst, .. } | VInstKind::AtomicRmw { dst, .. } => *dst,
-            VInstKind::VaArg { dst, .. } => Some(*dst),
+            VInstKind::VaArg { dst, .. }
+            | VInstKind::Alloca { dst, .. }
+            | VInstKind::StackSave { dst } => Some(*dst),
             VInstKind::Store { .. }
             | VInstKind::StorePtr { .. }
             | VInstKind::AtomicStore { .. }
             | VInstKind::AtomicFence { .. }
             | VInstKind::Copy { .. }
             | VInstKind::VaStart { .. }
+            | VInstKind::StackRestore { .. }
             | VInstKind::Trap => None,
         }
     }
@@ -527,12 +542,15 @@ impl VInst {
             | VInstKind::VaStart { ap: val }
             | VInstKind::VaArg { ap: val, .. }
             | VInstKind::LoadPtr { addr: val, .. }
-            | VInstKind::AtomicLoad { addr: val, .. } => ([Some(val), None, None], &[]),
+            | VInstKind::AtomicLoad { addr: val, .. }
+            | VInstKind::Alloca { size: val, .. }
+            | VInstKind::StackRestore { val } => ([Some(val), None, None], &[]),
             VInstKind::Load { .. }
             | VInstKind::SlotAddr { .. }
             | VInstKind::FuncAddr { .. }
             | VInstKind::GlobalAddr { .. }
             | VInstKind::AtomicFence { .. }
+            | VInstKind::StackSave { .. }
             | VInstKind::Trap => ([None, None, None], &[]),
         };
         operands.into_iter().flatten().chain(rest)
@@ -782,6 +800,9 @@ impl fmt::Display for VInstKind {
                 let kind = if *signal { "signal_fence" } else { "fence" };
                 write!(f, "atomic_{kind} {order}")
             }
+            Self::Alloca { dst, size, align } => write!(f, "{dst} = alloca {size}, {align}"),
+            Self::StackSave { dst } => write!(f, "{dst} = stacksave"),
+            Self::StackRestore { val } => write!(f, "stackrestore {val}"),
         }
     }
 }

@@ -195,8 +195,10 @@ fn sccs(calls: &[Vec<usize>]) -> Vec<Vec<usize>> {
 
 // Whether a function's body may be copied into a caller: a non-weak static
 // definition taking a fixed parameter list, returning nothing a block
-// parameter cannot carry, with no `va_*` or `returns_twice` use and no frame
-// object over-aligned beyond the stack's own 16 bytes.
+// parameter cannot carry, with no `va_*` or `returns_twice` use, no frame
+// object over-aligned beyond the stack's own 16 bytes, and no dynamic stack
+// allocation (alloca, a VLA): its return frees that, which a caller's
+// copy would keep until the caller returns.
 fn inlinable(prog: &Program, f: usize) -> bool {
     let func = &prog.funcs[f];
     let decl = &prog.decls[func.id];
@@ -208,11 +210,12 @@ fn inlinable(prog: &Program, f: usize) -> bool {
         && sig.ret.is_none_or(|ret| ret.ty() != Type::F80)
         && func.slots.iter().all(|slot| slot.ty.align() <= 16)
         && !func.calls_returns_twice(&prog.decls)
-        && !func
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .any(|inst| matches!(inst.kind, InstKind::VaStart { .. } | InstKind::VaArg { .. }))
+        && !func.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+            matches!(
+                inst.kind,
+                InstKind::VaStart { .. } | InstKind::VaArg { .. } | InstKind::Alloca { .. }
+            )
+        })
 }
 
 // A body's size as roughly what survives the scalar passes: scalar slot
@@ -642,6 +645,27 @@ mod tests {
             ("other", Linkage::Internal, leaf()),
         ]);
         prog.decls[FuncId::from_index(2)].sig = variadic;
+        let before = prog.to_string();
+        assert_eq!(inline_text(prog), before);
+    }
+
+    // A callee allocating on the stack keeps its call: its return frees
+    // the allocation, and a copy would hold it until the caller returns.
+    #[test]
+    fn stack_allocating_callees_stay() {
+        let i64s = sig(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let mut g = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        g.load(0, SlotId(0));
+        g.inst(InstKind::Alloca { dst: RegId(1), size: r(0), align: 16 });
+        g.ret(Some(r(0)));
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        f.load(0, SlotId(0));
+        f.inst(call(Some(1), 1, &i64s, vec![r(0)]));
+        f.ret(Some(r(1)));
+        let prog = module(vec![
+            ("f", Linkage::External, f.finish()),
+            ("g", Linkage::Internal, g.finish()),
+        ]);
         let before = prog.to_string();
         assert_eq!(inline_text(prog), before);
     }

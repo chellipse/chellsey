@@ -384,6 +384,17 @@ impl Checker<'_> {
             }
             InstKind::AtomicFence { .. } => Ok(()),
             InstKind::Trap => Ok(()),
+            InstKind::Alloca { dst, size, align } => {
+                if !align.is_power_of_two() || *align > 4096 {
+                    return Err(format!("alloca alignment {align} is not a power of two"));
+                }
+                self.check_value_shape(size, Type::I64, "alloca size")?;
+                self.define(*dst, ValShape::of_type(Type::Ptr)?)
+            }
+            InstKind::StackSave { dst } => self.define(*dst, ValShape::of_type(Type::Ptr)?),
+            InstKind::StackRestore { val } => {
+                self.check_value_shape(val, Type::Ptr, "stack restore operand")
+            }
             InstKind::VaStart { ap } => {
                 if !self.decl.sig.variadic {
                     return Err(format!("va_start in non-variadic @{}", self.decl.name));
@@ -575,7 +586,9 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::LoadPtr { addr: val, .. }
         | InstKind::AtomicLoad { addr: val, .. }
         | InstKind::VaStart { ap: val }
-        | InstKind::VaArg { ap: val, .. } => vec![val],
+        | InstKind::VaArg { ap: val, .. }
+        | InstKind::Alloca { size: val, .. }
+        | InstKind::StackRestore { val } => vec![val],
         InstKind::StorePtr { addr, val, .. }
         | InstKind::AtomicStore { addr, val, .. }
         | InstKind::AtomicXchg { addr, val, .. }
@@ -587,6 +600,7 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::FuncAddr { .. }
         | InstKind::Trap
         | InstKind::AtomicFence { .. }
+        | InstKind::StackSave { .. }
         | InstKind::AddrGlobal { .. } => vec![],
         InstKind::Call { callee, args, .. } => match callee {
             Callee::Direct(..) => args.iter().collect(),
@@ -622,6 +636,9 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::VaStart { .. }
         | InstKind::VaArg { .. }
         | InstKind::Trap
+        | InstKind::Alloca { .. }
+        | InstKind::StackSave { .. }
+        | InstKind::StackRestore { .. }
         | InstKind::Call { .. } => None,
     }
 }

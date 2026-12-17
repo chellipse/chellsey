@@ -353,7 +353,10 @@ impl LoadElim {
                 InstKind::Call { .. }
                 | InstKind::VaStart { .. }
                 | InstKind::VaArg { .. }
-                | InstKind::Trap => {
+                | InstKind::Trap
+                | InstKind::Alloca { .. }
+                | InstKind::StackSave { .. }
+                | InstKind::StackRestore { .. } => {
                     summary.clobbers = true;
                     continue;
                 }
@@ -453,10 +456,15 @@ impl LoadElim {
                 self.kill(facts, at);
                 return false;
             }
+            // the stack operations hand out and take back memory that
+            // pointers may still name
             InstKind::Call { .. }
             | InstKind::VaStart { .. }
             | InstKind::VaArg { .. }
-            | InstKind::Trap => {
+            | InstKind::Trap
+            | InstKind::Alloca { .. }
+            | InstKind::StackSave { .. }
+            | InstKind::StackRestore { .. } => {
                 facts.retain(|f| self.prov.private(f.at.obj));
                 return false;
             }

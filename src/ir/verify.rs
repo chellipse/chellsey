@@ -393,7 +393,7 @@ fn verify_inst_contract(
             }
             Ok(None)
         }
-        InstKind::Trap | InstKind::AtomicFence { .. } => Ok(None),
+        InstKind::Trap | InstKind::AtomicFence { .. } | InstKind::StackRestore { .. } => Ok(None),
         InstKind::AtomicLoad { dst, ty, .. }
         | InstKind::AtomicXchg { dst, ty, .. }
         | InstKind::AtomicCmpXchg { dst, ty, .. } => {
@@ -411,6 +411,13 @@ fn verify_inst_contract(
                 None => Ok(None),
             }
         }
+        InstKind::Alloca { dst, align, .. } => {
+            if !align.is_power_of_two() || *align > MAX_ALLOCA_ALIGN {
+                return Err(format!("alloca alignment {align} is not a power of two"));
+            }
+            Ok(Some((*dst, ValShape::IntPtr)))
+        }
+        InstKind::StackSave { dst } => Ok(Some((*dst, ValShape::IntPtr))),
         InstKind::VaStart { .. } => {
             if !decls[func.id].sig.variadic {
                 return Err(format!("va_start in non-variadic @{}", decls[func.id].name));
@@ -505,7 +512,7 @@ fn verify_inst_operands(
             check_int_ptr_value(dst, def_shape, "copy destination")?;
             check_int_ptr_value(src, def_shape, "copy source")
         }
-        InstKind::Trap | InstKind::AtomicFence { .. } => Ok(()),
+        InstKind::Trap | InstKind::AtomicFence { .. } | InstKind::StackSave { .. } => Ok(()),
         InstKind::AtomicLoad { addr, .. } => {
             check_int_ptr_value(addr, def_shape, "atomic_load address")
         }
@@ -522,6 +529,10 @@ fn verify_inst_operands(
         }
         InstKind::VaStart { ap } | InstKind::VaArg { ap, .. } => {
             check_int_ptr_value(ap, def_shape, "va_list operand")
+        }
+        InstKind::Alloca { size, .. } => check_int_ptr_value(size, def_shape, "alloca size"),
+        InstKind::StackRestore { val } => {
+            check_int_ptr_value(val, def_shape, "stack restore operand")
         }
         InstKind::Call { callee, args, varargs, .. } => {
             if let Callee::Indirect { ptr, .. } = callee {
@@ -1845,6 +1856,32 @@ mod tests {
             )],
         );
         expect_err(&store_prog, "scalar access to aggregate slot $0");
+    }
+
+    // `alloca` takes an integer size and a power-of-two alignment up to a
+    // page; `stacksave` yields a pointer that `stackrestore` takes back.
+    #[test]
+    fn checks_the_dynamic_stack_operations() {
+        let ops = |align: u32, restore: Value| {
+            func(
+                vec![],
+                vec![blk(
+                    0,
+                    vec![
+                        inst(InstKind::StackSave { dst: RegId(0) }),
+                        inst(InstKind::Alloca { dst: RegId(1), size: Value::Const(24), align }),
+                        inst(InstKind::StackRestore { val: restore }),
+                    ],
+                    Terminator::Ret(Some(Value::Const(0))),
+                )],
+            )
+        };
+        let saved = Value::Reg(RegId(0));
+        assert_eq!(verify(&ops(32, saved)), Ok(()));
+        assert!(ops(32, saved).to_string().contains("%1 = alloca 24, 32\n"));
+        expect_err(&ops(24, saved), "alloca alignment 24 is not a power of two");
+        expect_err(&ops(8192, saved), "alloca alignment 8192");
+        expect_err(&ops(16, Value::FConst(1.0)), "stack restore operand");
     }
 
     #[test]

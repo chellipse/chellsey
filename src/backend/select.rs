@@ -93,6 +93,9 @@ pub struct FrameLayout {
     realign: Option<i32>,
     // base of a variadic function's register save area, if it uses `va_start`
     reg_save: Option<FrameOffset>,
+    // the 16-aligned bytes above rsp that a dynamic allocation leaves below
+    // its block: the outgoing-argument area
+    dynamic_bottom: i32,
 }
 
 // Bytes of `FrameLayout::stage`: one eightbyte per integer and SSE
@@ -220,7 +223,17 @@ impl FrameLayout {
             || sig_mentions_f80(sig)
             || insts().any(|i| mentions_f80(&i.kind, decls));
         let x87_scratch = if x87 { Some(slot16(&mut used)?) } else { None };
-        let mut rsp_used = outgoing as usize;
+        // With a dynamic stack, rsp moves while the frame lives: the
+        // outgoing area is a whole number of 16-byte units, so the space a
+        // block may reach up to stays clear of the rbp-addressed frame, and
+        // nothing else may be rsp-addressed.
+        let dynamic = insts().any(|i| matches!(i.kind, InstKind::Alloca { .. }));
+        let mut rsp_used = if dynamic {
+            (outgoing as usize).next_multiple_of(16)
+        } else {
+            outgoing as usize
+        };
+        let dynamic_bottom = i32::try_from(rsp_used).map_err(|_| too_large())?;
         let mut max_align = frame_align;
         let mut locals = Vec::with_capacity(func.slots.len());
         let mut reserve = |size: usize, align: usize| -> Result<FrameOffset> {
@@ -251,6 +264,13 @@ impl FrameLayout {
                         "requested alignment {align} of a local object exceeds maximum \
                          {MAX_LOCAL_ALIGN}"
                     ),
+                ));
+            }
+            if align > frame_align && dynamic {
+                return Err(diag(
+                    &func.span,
+                    "over-aligned local objects (> 16 bytes) in a function with \
+                     variable-length arrays or alloca are not yet supported (TBD)",
                 ));
             }
             if align > frame_align {
@@ -322,7 +342,12 @@ impl FrameLayout {
             ret_bufs,
             realign,
             reg_save,
+            dynamic_bottom,
         })
+    }
+
+    pub fn dynamic_bottom(&self) -> i32 {
+        self.dynamic_bottom
     }
 
     /// The `k`th eightbyte of the aggregate staging area.
@@ -941,7 +966,10 @@ fn vcfg_supported_inst(kind: &InstKind) -> bool {
         | InstKind::AtomicXchg { ty, .. }
         | InstKind::AtomicCmpXchg { ty, .. }
         | InstKind::AtomicRmw { ty, .. } => vcfg_int_ty(*ty),
-        InstKind::AtomicFence { .. } => true,
+        InstKind::AtomicFence { .. }
+        | InstKind::Alloca { .. }
+        | InstKind::StackSave { .. }
+        | InstKind::StackRestore { .. } => true,
     }
 }
 
@@ -1134,6 +1162,13 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                 InstKind::AtomicFence { order, signal } => {
                     VInstKind::AtomicFence { order: *order, signal: *signal }
                 }
+                InstKind::Alloca { dst, size, align } => VInstKind::Alloca {
+                    dst: vdst(*dst, &classes),
+                    size: operand(size)?,
+                    align: *align,
+                },
+                InstKind::StackSave { dst } => VInstKind::StackSave { dst: vdst(*dst, &classes) },
+                InstKind::StackRestore { val } => VInstKind::StackRestore { val: operand(val)? },
             };
             insts.push(VInst { kind, span: inst.span.clone() });
         }
@@ -3602,6 +3637,37 @@ impl VFuncSel<'_> {
                 if !*signal && *order == AtomicOrder::SeqCst {
                     code.push(MInst::Mfence);
                 }
+                Ok(())
+            }
+            // The outgoing-argument area stays at the bottom of the stack:
+            // the block starts `bottom` bytes above the new rsp, which stays
+            // 16-aligned, so calls made while it lives see the frame shape
+            // they always do. `rax = (rsp + bottom - size) & -align`,
+            // `rsp = rax - bottom`.
+            VInstKind::Alloca { dst, size, align } => {
+                let bottom = self.frame.dynamic_bottom();
+                let align = (*align).max(SysV64::STACK_ALIGN as u32);
+                self.load_operand(size, Reg::Rcx, code)?;
+                code.push(MInst::ReadRsp(Reg::Rax));
+                if bottom != 0 {
+                    code.push(MInst::AluImm { op: AluOp::Add, dst: Reg::Rax, imm: bottom });
+                }
+                code.push(MInst::Alu { op: AluOp::Sub, dst: Reg::Rax, src: Reg::Rcx });
+                code.push(MInst::AluImm { op: AluOp::And, dst: Reg::Rax, imm: -(align as i32) });
+                code.push(MInst::MovRR { dst: Reg::Rcx, src: Reg::Rax });
+                if bottom != 0 {
+                    code.push(MInst::AluImm { op: AluOp::Sub, dst: Reg::Rcx, imm: bottom });
+                }
+                code.push(MInst::WriteRsp(Reg::Rcx));
+                self.store_result(*dst, Reg::Rax, code)
+            }
+            VInstKind::StackSave { dst } => {
+                code.push(MInst::ReadRsp(Reg::Rax));
+                self.store_result(*dst, Reg::Rax, code)
+            }
+            VInstKind::StackRestore { val } => {
+                self.load_operand(val, Reg::Rax, code)?;
+                code.push(MInst::WriteRsp(Reg::Rax));
                 Ok(())
             }
         }

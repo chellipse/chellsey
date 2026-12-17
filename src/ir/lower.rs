@@ -459,6 +459,11 @@ impl Elab {
             hir::InstKind::VaArg { dst, ap, param } => {
                 InstKind::VaArg { dst: RegId(dst.0), ap: value(ap), param: *param }
             }
+            hir::InstKind::Alloca { dst, size, align } => {
+                InstKind::Alloca { dst: RegId(dst.0), size: value(size), align: *align }
+            }
+            hir::InstKind::StackSave { dst } => InstKind::StackSave { dst: RegId(dst.0) },
+            hir::InstKind::StackRestore { val } => InstKind::StackRestore { val: value(val) },
             hir::InstKind::Call { dst, callee, args, varargs } => InstKind::Call {
                 dst: dst.map(|d| RegId(d.0)),
                 callee: match callee {

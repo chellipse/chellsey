@@ -1572,6 +1572,16 @@ impl ValExpr {
         Self { kind: ValExprKind::VaArg(Box::new(ap)), ty, span }
     }
 
+    pub(crate) fn alloca(size: ValExpr, span: Span) -> Self {
+        assert_eq!(
+            size.ty(),
+            ScalarTy::Int(IntTy::ULong),
+            "Alloca requires a `size_t` size"
+        );
+        let kind = ValExprKind::Alloca(Box::new(size));
+        Self { kind, ty: ScalarTy::Ptr, span }
+    }
+
     pub(crate) fn with_span(mut self, span: Span) -> Self {
         self.span = span;
         self
@@ -1673,6 +1683,9 @@ pub enum ValExprKind {
     // `__builtin_va_arg`: the next variadic argument through a `va_list`
     // (pointer to its tag), read as the node's type (7.16.2.2)
     VaArg(Box<ValExpr>),
+    // `__builtin_alloca(size)`: fresh stack memory that lives until the
+    // function returns
+    Alloca(Box<ValExpr>),
 }
 
 /// What a call invokes (N3220 6.5.2.2): a function entity by name, or a

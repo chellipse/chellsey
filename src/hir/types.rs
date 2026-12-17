@@ -75,7 +75,9 @@ impl Inst {
             | InstKind::AtomicLoad { dst, .. }
             | InstKind::AtomicXchg { dst, .. }
             | InstKind::AtomicCmpXchg { dst, .. }
-            | InstKind::VaArg { dst, .. } => Some(*dst),
+            | InstKind::VaArg { dst, .. }
+            | InstKind::Alloca { dst, .. }
+            | InstKind::StackSave { dst } => Some(*dst),
             InstKind::Call { dst, .. } | InstKind::AtomicRmw { dst, .. } => *dst,
             InstKind::StoreLocal { .. }
             | InstKind::StorePtr { .. }
@@ -83,7 +85,8 @@ impl Inst {
             | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::Trap
-            | InstKind::VaStart { .. } => None,
+            | InstKind::VaStart { .. }
+            | InstKind::StackRestore { .. } => None,
         }
     }
 }
@@ -119,7 +122,10 @@ impl InstKind {
             | InstKind::AtomicXchg { .. }
             | InstKind::AtomicCmpXchg { .. }
             | InstKind::AtomicRmw { .. }
-            | InstKind::AtomicFence { .. } => Effect::Opaque,
+            | InstKind::AtomicFence { .. }
+            | InstKind::Alloca { .. }
+            | InstKind::StackSave { .. }
+            | InstKind::StackRestore { .. } => Effect::Opaque,
         }
     }
 }
@@ -322,6 +328,22 @@ pub enum InstKind {
         dst: TempId,
         ap: Value,
         param: AbiParam,
+    },
+    // `%dst = alloca size, align` — `size` bytes of fresh, `align`-aligned
+    // stack memory, live until a `stackrestore` of a value saved before it
+    // or the function's return (a VLA's storage, `__builtin_alloca`)
+    Alloca {
+        dst: TempId,
+        size: Value,
+        align: u32,
+    },
+    // `%dst = stacksave` / `stackrestore val` — the stack pointer before a
+    // VLA scope's first allocation, and its reset when the scope is left
+    StackSave {
+        dst: TempId,
+    },
+    StackRestore {
+        val: Value,
     },
 }
 
@@ -681,6 +703,9 @@ fn fmt_inst(
             write!(f, "atomic_{kind} {order}")
         }
         InstKind::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
+        InstKind::Alloca { dst, size, align } => write!(f, "{dst} = alloca {size}, {align}"),
+        InstKind::StackSave { dst } => write!(f, "{dst} = stacksave"),
+        InstKind::StackRestore { val } => write!(f, "stackrestore {val}"),
         InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
             let v = if *volatile { "volatile " } else { "" };
             let ext = if ty.size() == 8 || ty.is_float() {

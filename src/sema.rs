@@ -6341,9 +6341,20 @@ impl Sema {
                     ConstVal::Known(v),
                 )))
             }
-            "__builtin_alloca" => Err(span
-                .clone()
-                .into_error(anyhow!("`__builtin_alloca` is not yet supported (TBD)"))),
+            // `void *__builtin_alloca(size_t)`: storage until the return
+            "__builtin_alloca" => {
+                arity(1, &args)?;
+                let size = self.check_val(args.into_iter().next().unwrap())?;
+                if size.scalar_ty().int().is_none() {
+                    return Err(span.clone().into_error(anyhow!(
+                        "`__builtin_alloca` size has non-integer type `{}`",
+                        size.to_ctype()
+                    )));
+                }
+                let size = convert_val(size, CType::Int(IntTy::ULong));
+                let val = ValExpr::alloca(size.val, span.clone());
+                Ok(CheckedOptVal::Val(CheckedVal::ptr(val, CType::Void, false)))
+            }
             "__builtin_inf" | "__builtin_huge_val" | "__builtin_nan" => {
                 if name == "__builtin_nan" {
                     arity(1, &args)?;
@@ -10015,11 +10026,16 @@ mod tests {
         assert!(names.contains(&"sqrt"), "{names:?}");
         assert!(names.contains(&"abort"), "{names:?}");
 
-        let err = analyze("void *f(void) { return __builtin_alloca(8); }").unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "`__builtin_alloca` is not yet supported (TBD)"
-        );
+        // `__builtin_alloca` is no library call: its `size_t` operand
+        // feeds the stack allocation itself
+        let program = analyze("void *f(void) { return __builtin_alloca(8); }").unwrap();
+        let checked::StmtKind::Return(Some(ret)) = program.funcs()[0].body()[0].kind() else {
+            panic!("expected a value return");
+        };
+        let ValExprKind::Alloca(size) = ret.kind() else {
+            panic!("expected an alloca, got {ret:?}");
+        };
+        assert_eq!(size.ty(), ScalarTy::Int(IntTy::ULong));
 
         let err = analyze("int f(void) { return __builtin_wibble(1); }").unwrap_err();
         assert_eq!(
