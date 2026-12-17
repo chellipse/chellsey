@@ -2,7 +2,8 @@
 //! unit are replaced by a copy of the callee's body, bottom-up over the call
 //! graph (a callee has received its own inlining before it is copied). It
 //! runs on the memory form, ahead of the scalar passes, so each copy is
-//! promoted and folded in its caller's context.
+//! promoted and folded in its caller's context. Static functions that end
+//! up uncalled, with their address never taken, are dropped.
 //!
 //! A copy takes the callee's stack slots as fresh caller slots: the call
 //! stores its arguments into the parameter slots exactly as the callee's
@@ -14,17 +15,23 @@
 use super::analysis::{Cfg, Dominators, loop_depth, reg_bound};
 use super::types::*;
 use crate::diagnostic::Span;
-use crate::types::Signedness;
+use crate::types::{RelocTarget, Signedness};
 
 // A callee is copied when its `cost` is at most `SMALL`, or `IN_LOOP` at a
 // call inside a loop of the caller.
-const SMALL: usize = 16;
-const IN_LOOP: usize = 16;
+const SMALL: usize = 40;
+const IN_LOOP: usize = 60;
 // How much one caller may grow by in total: its own cost plus this.
 const GROWTH: usize = 400;
+// The one call of a static function, outside any loop, takes its body up
+// to this cost (and the function goes). A large body called from a loop
+// stays out of line: merged into the caller's loop, its own loops would
+// compete with the caller's values for registers.
+const ONCE: usize = 400;
 
 /// Inline the direct calls the cost model selects, in every function that
-/// does not call a `returns_twice` function.
+/// does not call a `returns_twice` function, then drop the static
+/// functions nothing calls any more.
 pub(super) fn inline(prog: &mut Program) {
     let n = prog.funcs.len();
     let mut index: IdMap<FuncId, usize> = IdMap::new();
@@ -32,9 +39,13 @@ pub(super) fn inline(prog: &mut Program) {
         index.insert(func.id, i);
     }
     let mut calls: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut sites = vec![0; n];
     for (f, func) in prog.funcs.iter().enumerate() {
         for inst in func.blocks.iter().flat_map(|b| &b.insts) {
-            calls[f].extend(direct_callee(&index, &inst.kind));
+            if let Some(g) = direct_callee(&index, &inst.kind) {
+                calls[f].push(g);
+                sites[g] += 1;
+            }
         }
     }
 
@@ -42,18 +53,81 @@ pub(super) fn inline(prog: &mut Program) {
     // its own inlining, so `cost[g]` is set exactly for the inlinable
     // functions of earlier components; the members of a recursive one
     // (a cycle, or one function calling itself) are never priced.
-    let mut cost: Vec<Option<usize>> = vec![None; n];
+    let taken = address_taken(prog, &index);
+    let mut callees = Callees { index, cost: vec![None; n], sites, taken };
     for component in sccs(&calls) {
         for &f in &component {
             if !prog.funcs[f].calls_returns_twice(&prog.decls) {
-                inline_into(prog, f, &index, &cost);
+                inline_into(prog, f, &mut callees);
             }
         }
         let f = component[0];
         if component.len() == 1 && !calls[f].contains(&f) {
-            cost[f] = inlinable(prog, f).then(|| body_cost(&prog.funcs[f]));
+            callees.cost[f] = inlinable(prog, f).then(|| body_cost(&prog.funcs[f]));
         }
     }
+    remove_dead(prog, &callees.index, &callees.taken);
+}
+
+// What the cost model knows of the functions defined here, by index.
+struct Callees {
+    index: IdMap<FuncId, usize>,
+    cost: Vec<Option<usize>>,
+    // the direct calls to each in the code as it stands
+    sites: Vec<usize>,
+    taken: Vec<bool>,
+}
+
+// The functions whose address is taken, in code or in a static initializer.
+fn address_taken(prog: &Program, index: &IdMap<FuncId, usize>) -> Vec<bool> {
+    let mut taken = vec![false; prog.funcs.len()];
+    let mut take = |id: FuncId| {
+        if let Some(&g) = index.get(id) {
+            taken[g] = true;
+        }
+    };
+    for func in &prog.funcs {
+        for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+            if let InstKind::FuncAddr { func, .. } = inst.kind {
+                take(func);
+            }
+        }
+    }
+    for (_, global) in prog.globals.iter() {
+        if let Some(GlobalInit::Bytes { relocs, .. }) = &global.init {
+            for reloc in relocs {
+                if let RelocTarget::Func(id) = reloc.target {
+                    take(id);
+                }
+            }
+        }
+    }
+    taken
+}
+
+// Drop the static functions nothing reaches any more: the roots are the
+// external definitions and the address-taken functions; reaching is by
+// direct call. Their declarations stay.
+fn remove_dead(prog: &mut Program, index: &IdMap<FuncId, usize>, taken: &[bool]) {
+    let mut live: Vec<bool> = prog
+        .funcs
+        .iter()
+        .zip(taken)
+        .map(|(func, &taken)| taken || prog.decls[func.id].linkage == Linkage::External)
+        .collect();
+    let mut work: Vec<usize> = (0..live.len()).filter(|&f| live[f]).collect();
+    while let Some(f) = work.pop() {
+        for inst in prog.funcs[f].blocks.iter().flat_map(|b| &b.insts) {
+            if let Some(g) = direct_callee(index, &inst.kind)
+                && !live[g]
+            {
+                live[g] = true;
+                work.push(g);
+            }
+        }
+    }
+    let mut live = live.into_iter();
+    prog.funcs.retain(|_| live.next() == Some(true));
 }
 
 // The defined function a call instruction calls directly, by index.
@@ -208,7 +282,8 @@ fn ret_ext(ret: AbiParam) -> Option<CastKind> {
 
 // Pick the call sites of `f` to inline, then rebuild its block list with
 // each selected call replaced by its callee's copy.
-fn inline_into(prog: &mut Program, f: usize, index: &IdMap<FuncId, usize>, cost: &[Option<usize>]) {
+fn inline_into(prog: &mut Program, f: usize, callees: &mut Callees) {
+    let Callees { index, cost, sites, taken } = callees;
     let func = &prog.funcs[f];
     let depth = {
         let cfg = Cfg::new(func);
@@ -233,7 +308,10 @@ fn inline_into(prog: &mut Program, f: usize, index: &IdMap<FuncId, usize>, cost:
                 continue;
             }
             let small = if depth[b] > 0 { IN_LOOP } else { SMALL };
-            if c <= small && grown + c <= limit {
+            let once = sites[g] == 1 && !taken[g] && depth[b] == 0;
+            if once && c <= ONCE {
+                plan.push((b, i, g));
+            } else if c <= small && grown + c <= limit {
                 grown += c;
                 plan.push((b, i, g));
             }
@@ -241,6 +319,15 @@ fn inline_into(prog: &mut Program, f: usize, index: &IdMap<FuncId, usize>, cost:
     }
     if plan.is_empty() {
         return;
+    }
+    // each copy trades its call for the calls in the callee's body
+    for &(_, _, g) in &plan {
+        sites[g] -= 1;
+        for inst in prog.funcs[g].blocks.iter().flat_map(|b| &b.insts) {
+            if let Some(h) = direct_callee(index, &inst.kind) {
+                sites[h] += 1;
+            }
+        }
     }
 
     // Each original block becomes its first piece, then per copied call the
@@ -593,6 +680,93 @@ mod tests {
              %5 = addr $2\n    %7 = addr $3\n    copy 16, [%7], [%5]\n    br bb4\nbb4:\n    \
              %2 = addr $3\n    ret %1\n}\n"
         );
+    }
+
+    // A static function goes once nothing reaches it: uncalled, or called
+    // only from a function that goes. One whose address is taken, in code
+    // or in a static initializer, stays though its one call was copied, as
+    // does an external definition.
+    #[test]
+    fn statics_nothing_reaches_go() {
+        let none = sig(&[], None);
+        let leaf = |calls: &[usize]| {
+            let mut leaf = Builder::new(&[], None);
+            for &callee in calls {
+                leaf.inst(call(None, callee, &none, vec![]));
+            }
+            leaf.finish()
+        };
+        let mut f = Builder::new(&[], None);
+        f.inst(InstKind::FuncAddr { dst: RegId(0), func: FuncId::from_index(3) });
+        f.inst(call(None, 3, &none, vec![]));
+        let mut prog = module(vec![
+            ("f", Linkage::External, f.finish()),
+            ("dead", Linkage::Internal, leaf(&[2])),
+            ("dead_callee", Linkage::Internal, leaf(&[])),
+            ("taken", Linkage::Internal, leaf(&[])),
+            ("in_data", Linkage::Internal, leaf(&[])),
+            ("ext", Linkage::External, leaf(&[])),
+        ]);
+        prog.globals.push(GlobalDecl {
+            name: "table".into(),
+            linkage: Linkage::Internal,
+            weak: false,
+            size: 8,
+            align: 8,
+            readonly: true,
+            thread_local: false,
+            init: Some(GlobalInit::Bytes {
+                bytes: vec![0; 8],
+                relocs: vec![DataReloc {
+                    offset: 0,
+                    target: RelocTarget::Func(FuncId::from_index(4)),
+                    addend: 0,
+                }],
+            }),
+        });
+        let text = inline_text(prog);
+        let defined: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_suffix("() -> void {"))
+            .collect();
+        assert_eq!(
+            defined,
+            ["fn @f", "static fn @taken", "static fn @in_data", "fn @ext"]
+        );
+        assert!(!text_of(&text, "f").contains("call"), "{text}");
+    }
+
+    // The one call of a static function takes a body past the small
+    // threshold when it sits outside any loop, not inside one.
+    #[test]
+    fn a_single_call_outside_loops_takes_a_large_body() {
+        let i64s = sig(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let big = || {
+            let mut big = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+            big.load(0, SlotId(0));
+            for k in 0..2 * IN_LOOP as u32 {
+                big.add(k + 1, r(k), Value::Const(3));
+            }
+            big.ret(Some(r(2 * IN_LOOP as u32)));
+            big.finish()
+        };
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let (head, exit) = (f.block(), f.block());
+        f.load(0, SlotId(0));
+        f.inst(call(Some(1), 1, &i64s, vec![r(0)]));
+        f.br(head);
+        f.at(head).inst(call(Some(2), 2, &i64s, vec![r(1)]));
+        f.cond_br(r(2), head, exit);
+        f.at(exit).ret(Some(r(1)));
+        let prog = module(vec![
+            ("f", Linkage::External, f.finish()),
+            ("outside", Linkage::Internal, big()),
+            ("inside", Linkage::Internal, big()),
+        ]);
+        let text = inline_text(prog);
+        assert!(!text.contains("fn @outside"), "{text}");
+        let f = text_of(&text, "f");
+        assert!(f.contains("call i64 @inside(i64 %1)"), "{text}");
     }
 
     // A caller of a returns_twice function keeps its calls.

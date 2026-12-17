@@ -2,9 +2,9 @@
    joining into the caller, narrow and _Bool results re-extended, float and
    aggregate parameters and results, out-parameters into the caller's
    locals, a callee's local array re-entered on every loop iteration,
-   chains of small helpers, recursion (direct and mutual), a static
-   function also called through a pointer, a variadic one, and a large
-   static function with one call. */
+   chains of small helpers, recursion (direct and mutual), static
+   functions also called through a pointer or a static table, a variadic
+   one, and a large static function with one call. */
 #include <stdarg.h>
 #include <stdio.h>
 
@@ -119,6 +119,11 @@ static unsigned checksum(const char *s) {
 static int side;
 static int next(void) { return ++side; }
 
+/* reached only through a static table, and directly once */
+static int op_add(int a, int b) { return a + b; }
+static int op_mul(int a, int b) { return a * b; }
+static int (*const ops[])(int, int) = {op_add, op_mul};
+
 int main(void) {
     int acc = 0;
     for (int i = -5; i < 15; i += 3)
@@ -163,5 +168,6 @@ int main(void) {
     int a = next();
     int b = clamp(next(), 0, 100) * 10 + next();
     printf("order %d %d %d\n", a, b, side);
+    printf("ops %d %d %d\n", ops[0](3, 4), ops[1](3, 4), op_add(5, 6));
     return 0;
 }
