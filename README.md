@@ -13,9 +13,18 @@ get this matrix:
 
 |    | c   | gnu |
 |----|-----|-----|
-| 11 | ❌  | ❌  |
-| 17 | ❌  | ❌  |
-| 23 | 🚧  | ❌  |
+| 11 | ✅  | ❌  |
+| 17 | ✅  | ❌  |
+| 23 | ❌  | ❌  |
+
+Not yet in c11/c17:
+
+- `_Atomic` complex types
+- returning an over-aligned struct into a function with a VLA or `alloca`
+- `#pragma STDC FENV_ACCESS` (constant folding ignores the rounding mode)
+- `FE_INVALID` from `<`, `<=`, `>`, `>=` on a quiet NaN
+- floating-point exception flags across atomic compound assignment
+- padding of `_Atomic long double` in compare-exchange
 
 We currently only support `x86-64`, however I would like to support
 `AArch64` as well. For `x64` the blessed path performance-wise will
