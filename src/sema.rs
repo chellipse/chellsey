@@ -2062,8 +2062,10 @@ impl Sema {
     }
 
     // The byte size of an array whose size is known only at run time, from
-    // its hidden bound objects (a `size_t`).
-    fn runtime_size(ty: &CType, span: &Span) -> Result<ValExpr> {
+    // its hidden bound objects (a `size_t`). Inside an unevaluated operand
+    // (e.g. `sizeof(sizeof(int[n++]))`, `sizeof((int (*)[n++])p + 1)`), an
+    // unspecified bound is never evaluated and stands in as a dummy `1`.
+    fn runtime_size(&self, ty: &CType, span: &Span) -> Result<ValExpr> {
         let ulong = ScalarTy::Int(IntTy::ULong);
         let lit = |n: u64| ValExpr::int_lit(n as i64, IntTy::ULong, span.clone());
         let (count, elem) = match ty.unqual_top() {
@@ -2071,6 +2073,7 @@ impl Sema {
                 let count = ValExpr::load(Place::local(*bound), ulong, span.clone());
                 (count, elem)
             }
+            CType::Vla(elem, None) if self.unevaluated => (lit(1), elem),
             CType::Vla(_, None) => {
                 return Err(span.clone().into_error(anyhow!(
                     "size of a variable length array of unspecified size `{ty}` is not known"
@@ -2082,7 +2085,7 @@ impl Sema {
                 return Ok(lit(layout.size));
             }
         };
-        let elem = Self::runtime_size(elem, span)?;
+        let elem = self.runtime_size(elem, span)?;
         Ok(ValExpr::int_bin(IBinOp::Mul, count, elem, span.clone()))
     }
 
@@ -2098,7 +2101,7 @@ impl Sema {
         if !pointee.is_runtime_array() {
             return Ok((index, self.resolve_ptr_step(pointee, span)?));
         }
-        let size = to_long(Self::runtime_size(pointee, span)?, span);
+        let size = to_long(self.runtime_size(pointee, span)?, span);
         let index = to_long(index, span);
         Ok((ValExpr::int_bin(IBinOp::Mul, index, size, span.clone()), 1))
     }
@@ -3744,7 +3747,7 @@ impl Sema {
         if self.scopes.lookup_current(&name).is_some() {
             return Err(span.into_error(anyhow!("redeclaration of `{name}`")));
         }
-        let size = Self::runtime_size(&qual_ty, &span)?;
+        let size = self.runtime_size(&qual_ty, &span)?;
         let obj = self
             .info
             .insert_local(func, name.clone(), obj_ty, span.clone());
@@ -7677,6 +7680,38 @@ impl Sema {
         )))
     }
 
+    fn eval_vla_sizeof_operand(
+        &mut self,
+        operand: Expr,
+        fallback_ty: CType,
+        span: &Span,
+    ) -> Result<(Option<VoidExpr>, CType)> {
+        let expr_span = operand.span.clone();
+        match operand.kind {
+            ExprKind::Generic { ctrl, ctrl_span, assocs } => {
+                let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &expr_span)?;
+                self.eval_vla_sizeof_operand(selected, fallback_ty, span)
+            }
+            // A plain VLA identifier has no side effects and its bounds are
+            // already in `fallback_ty`; skipping decay also keeps `sizeof` of
+            // a `register` VLA valid.
+            ExprKind::Ident { .. } => Ok((None, fallback_ty)),
+            ExprKind::Deref { expr: inner } => {
+                let place = self.check_deref(*inner, expr_span.clone())?;
+                let ty = place.ty.into_ctype();
+                let ptr = ValExpr::array_decay(place.place, expr_span.clone());
+                let val = wrap_val(place.prelude, ptr, &expr_span);
+                Ok((Some(VoidExpr::discard(val, expr_span)), ty))
+            }
+            _ => match self.check_maybe_void(operand)? {
+                CheckedOptVal::Val(v) => {
+                    Ok((Some(VoidExpr::discard(v.val, span.clone())), fallback_ty))
+                }
+                _ => unreachable!("an array operand decays to a pointer value"),
+            },
+        }
+    }
+
     fn check_sizeof_expr(&mut self, inner: Expr, span: Span, align: bool) -> Result<CheckedOptVal> {
         // typed first without evaluation; an operand of variable length
         // array type is evaluated after all (6.5.4.5p2)
@@ -7689,15 +7724,18 @@ impl Sema {
             if align {
                 return Ok(size_t_const(runtime_elem_layout(&ty).align, span));
             }
-            let size = Self::runtime_size(&ty, &span)?;
             if self.unevaluated {
-                return Ok(CheckedOptVal::Val(CheckedVal::int(size, ConstVal::NotIce)));
+                return Ok(CheckedOptVal::Val(CheckedVal::int(
+                    ValExpr::int_lit(0, SIZE_T, span),
+                    ConstVal::NotIce,
+                )));
             }
-            let discard = match self.check_maybe_void(operand)? {
-                CheckedOptVal::Val(v) => VoidExpr::discard(v.val, span.clone()),
-                _ => unreachable!("an array operand decays to a pointer value"),
+            let (discard, eval_ty) = self.eval_vla_sizeof_operand(operand, ty, &span)?;
+            let size = self.runtime_size(&eval_ty, &span)?;
+            let val = match discard {
+                Some(d) => ValExpr::comma(d, size, span),
+                None => size,
             };
-            let val = ValExpr::comma(discard, size, span);
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
         }
         let layout = self.require_layout(&ty, if align { "alignof" } else { "sizeof" }, &span)?;
@@ -7716,7 +7754,21 @@ impl Sema {
     ) -> Result<CheckedOptVal> {
         let op = if align { "alignof" } else { "sizeof" };
         let attr_align = self.resolve_aligned_attrs(&parsed.attrs)?;
-        let (ty, bounds) = self.resolve_type_name(parsed, &span)?;
+        // `_Alignof`, any enclosing unevaluated operand, and non-array type
+        // names (e.g. `int (*)[n++]`) do not evaluate variable bounds
+        // (6.5.3.4p2-3). Only an evaluated `sizeof` of an array type name may
+        // need to evaluate bounds in the declarator.
+        let eval_bounds = !align
+            && !self.unevaluated
+            && matches!(parsed.derived.first(), Some(Derived::Array(_)));
+        let (ty, bounds) = if eval_bounds {
+            self.resolve_type_name(parsed, &span)?
+        } else {
+            let previous = std::mem::replace(&mut self.unevaluated, true);
+            let res = self.resolve_type_name(parsed, &span);
+            self.unevaluated = previous;
+            res?
+        };
         let ty = match attr_align {
             Some((a, _)) => CType::aligned(a, ty),
             None => ty,
@@ -7731,14 +7783,16 @@ impl Sema {
         if align && ty.is_runtime_array() {
             return Ok(size_t_const(runtime_elem_layout(&ty).align, span));
         }
-        // a variable bound in the type name is evaluated here (6.5.4.5p2)
-        if !align && (!bounds.is_empty() || ty.is_runtime_array()) {
-            let tail = if ty.is_runtime_array() {
-                Self::runtime_size(&ty, &span)?
-            } else {
-                let size = self.require_layout(&ty, op, &span)?.size as i64;
-                ValExpr::int_lit(size, SIZE_T, span.clone())
-            };
+        // a VLA type name's size is computed at run time (6.5.4.5p2), unless
+        // this `sizeof` is itself inside an unevaluated operand
+        if !align && ty.is_runtime_array() {
+            if self.unevaluated {
+                return Ok(CheckedOptVal::Val(CheckedVal::int(
+                    ValExpr::int_lit(0, SIZE_T, span),
+                    ConstVal::NotIce,
+                )));
+            }
+            let tail = self.runtime_size(&ty, &span)?;
             let val = with_bounds(bounds, tail, &span);
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
         }
@@ -8553,10 +8607,14 @@ impl Sema {
         let is_void_ptr_npc = matches!(target.unqual_top(), CType::Ptr(inner) if *inner.unqual_top() == CType::Void)
             && from_ty.int().is_some()
             && operand.const_val.is_zero();
-        let const_val = match (float_lit, long_double_lit, target_sty.int()) {
-            (Some(value), _, Some(to)) => fold_float_cast(value, to, &span),
-            (_, Some(value), Some(to)) => fold_long_double_cast(value, to, &span),
-            _ => operand.const_val.convert(from_ty, target_sty),
+        let const_val = if !bounds.is_empty() {
+            ConstVal::NotIce
+        } else {
+            match (float_lit, long_double_lit, target_sty.int()) {
+                (Some(value), _, Some(to)) => fold_float_cast(value, to, &span),
+                (_, Some(value), Some(to)) => fold_long_double_cast(value, to, &span),
+                _ => operand.const_val.convert(from_ty, target_sty),
+            }
         };
         let val = ValExpr::convert(operand.val, target_sty, span.clone());
         let val = with_bounds(bounds, val, &span);
@@ -8774,7 +8832,7 @@ impl Sema {
                     && (lp.is_runtime_array() || rp.is_runtime_array()) =>
             {
                 let runtime = if lp.is_runtime_array() { lp } else { rp };
-                let size = to_long(Self::runtime_size(runtime, &span)?, &span);
+                let size = to_long(self.runtime_size(runtime, &span)?, &span);
                 let bytes = ValExpr::ptr_diff(l.val, r.val, 1, span.clone());
                 let val = ValExpr::int_bin(IBinOp::SDiv, bytes, size, span);
                 Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)))
