@@ -795,6 +795,14 @@ impl CType {
                 Some(Self::Array(Box::new(a.composite(b)?), n.or(*m)))
             }
             (Self::Func(a), Self::Func(b)) => Some(Self::Func(Box::new(a.composite(b)?))),
+            // C17 6.7.2.2p4 / C23 6.7.2.3p12: each enumerated type is
+            // compatible with its chosen (or fixed) underlying integer type,
+            // but two distinct enumerated types remain incompatible.
+            (Self::Enum(e), Self::Int(i)) | (Self::Int(i), Self::Enum(e))
+                if e.0.underlying() == Some(*i) =>
+            {
+                Some(Self::Int(*i))
+            }
             _ if self == other => Some(self.clone()),
             _ => None,
         }

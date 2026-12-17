@@ -142,3 +142,20 @@ int main(void) { struct E *p; return 0; }
 // error: member `e` has incomplete type `enum E`
 struct S { enum E e; };
 int main(void) { return 0; }
+// ---
+// error: incompatible types assigning `enum Neg *` to `unsigned int *`
+// std: c17
+enum Neg { A = -1 };
+int main(void) { enum Neg x = A; unsigned int *p = &x; return p != 0; }
+// ---
+// error: incompatible types assigning `enum Wide *` to `unsigned long long *`
+// std: c23
+enum Wide { W = 1ULL << 40 };
+int main(void) { enum Wide x = W; unsigned long long *p = &x; return p != 0; }
+// ---
+// error: conflicting declaration of `f`
+// std: c17
+enum Neg { A = -1 };
+int f(enum Neg e);
+int f(unsigned int e);
+int main(void) { return 0; }
