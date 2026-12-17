@@ -7034,7 +7034,49 @@ impl Sema {
                 "__signbitl",
                 q(Some(int(Int)), vec![CType::LongDouble], false),
             ),
-            _ => return None,
+            _ => return Self::math_builtin(name),
+        };
+        Some((plain, ty))
+    }
+
+    // gcc's `__builtin_` spellings of <math.h>'s `fmax`/`fmin` and of
+    // <complex.h>'s library functions, in all three precisions (no stem
+    // ends in `f` or `l`, so the last letter tells the precision)
+    fn math_builtin(name: &str) -> Option<(&'static str, QFuncTy)> {
+        const REAL_PAIR: [&str; 6] = ["fmax", "fmaxf", "fmaxl", "fmin", "fminf", "fminl"];
+        const TO_REAL: [&str; 6] = ["cabs", "cabsf", "cabsl", "carg", "cargf", "cargl"];
+        const PAIR: [&str; 3] = ["cpow", "cpowf", "cpowl"];
+        const UNARY: [&str; 48] = [
+            "cexp", "cexpf", "cexpl", "clog", "clogf", "clogl", "csqrt", "csqrtf", "csqrtl",
+            "csin", "csinf", "csinl", "ccos", "ccosf", "ccosl", "ctan", "ctanf", "ctanl", "casin",
+            "casinf", "casinl", "cacos", "cacosf", "cacosl", "catan", "catanf", "catanl", "csinh",
+            "csinhf", "csinhl", "ccosh", "ccoshf", "ccoshl", "ctanh", "ctanhf", "ctanhl", "casinh",
+            "casinhf", "casinhl", "cacosh", "cacoshf", "cacoshl", "catanh", "catanhf", "catanhl",
+            "cproj", "cprojf", "cprojl",
+        ];
+        let plain = name.strip_prefix("__builtin_")?;
+        let real = match plain.as_bytes().last() {
+            Some(b'f') => CType::Float,
+            Some(b'l') => CType::LongDouble,
+            _ => CType::Double,
+        };
+        let complex = CType::Complex(Box::new(real.clone()));
+        let find = |table: &[&'static str]| table.iter().copied().find(|n| *n == plain);
+        let (plain, ret, params) = if let Some(n) = find(&REAL_PAIR) {
+            (n, real.clone(), vec![real; 2])
+        } else if let Some(n) = find(&TO_REAL) {
+            (n, real, vec![complex])
+        } else if let Some(n) = find(&PAIR) {
+            (n, complex.clone(), vec![complex; 2])
+        } else {
+            (find(&UNARY)?, complex.clone(), vec![complex])
+        };
+        let ty = QFuncTy {
+            ret: Some(ret),
+            params,
+            varargs: false,
+            prototyped: true,
+            kr: false,
         };
         Some((plain, ty))
     }
@@ -12407,7 +12449,11 @@ mod tests {
         // `__builtin_` names stay undeclared calls.
         let program = analyze(
             "double f(double x) { return __builtin_fabs(x) + __builtin_sqrt(x); }\n\
-             void g(void) { __builtin_abort(); }",
+             void g(void) { __builtin_abort(); }\n\
+             float h(float x) { return __builtin_fmaxf(x, 1); }\n\
+             long double c(long double _Complex z) { return __builtin_cabsl(__builtin_cexpl(z)); }\n\
+             double _Complex p(double _Complex z) { return __builtin_cpow(z, 2); }\n\
+             double r(double _Complex z) { return __builtin_creal(z); }",
         )
         .unwrap();
         let names: Vec<&str> = program
@@ -12422,6 +12468,11 @@ mod tests {
         assert!(names.contains(&"fabs"), "{names:?}");
         assert!(names.contains(&"sqrt"), "{names:?}");
         assert!(names.contains(&"abort"), "{names:?}");
+        for name in ["fmaxf", "cabsl", "cexpl", "cpow"] {
+            assert!(names.contains(&name), "{name}: {names:?}");
+        }
+        // gcc expands `__builtin_creal` inline: no `creal` entity at all
+        assert!(!names.contains(&"creal"), "{names:?}");
 
         // `__builtin_alloca` is no library call: its `size_t` operand
         // feeds the stack allocation itself

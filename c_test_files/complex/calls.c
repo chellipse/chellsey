@@ -1,6 +1,8 @@
+// std: gnu17
 // float _Complex and double _Complex across calls: parameters, returns,
 // function pointers, variadic arguments and va_arg, and records holding
-// complex members; old-style definitions pass them unpromoted.
+// complex members; old-style definitions (hence gnu17: clang drops them
+// in C23) pass them unpromoted.
 #include <stdarg.h>
 #include <stdio.h>
 
