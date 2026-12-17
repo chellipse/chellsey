@@ -7,9 +7,6 @@ int main(void) { int *p = 0; long *q = 0; p = q; return 0; }
 // error: incompatible types assigning `int **` to `void **`
 int main(void) { void **pp = 0; int **ip = 0; pp = ip; return 0; }
 // ---
-// error: comparison of incompatible types `int *` and `void *`
-int main(void) { int x; int *p = &x; void *v = p; return p < v; }
-// ---
 // error: type mismatch in conditional expression (`int *` vs `long *`)
 int main(void) { int *p = 0; long *q = 0; return *(1 ? p : q); }
 // ---

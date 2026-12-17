@@ -9396,10 +9396,15 @@ impl Sema {
     ) -> Result<CheckedOptVal> {
         if is_comparison(op) {
             let (lhs, rhs) = match (op, l.val_ty(), r.val_ty()) {
-                (BinOp::Eq | BinOp::Ne, ValTy::Ptr(lp), ValTy::Ptr(rp))
-                    if lp.compatible_ignoring_quals(rp) || l.is_void_ptr() || r.is_void_ptr() =>
-                {
-                    if !lp.compatible_ignoring_quals(rp)
+                // gcc and clang accept comparisons of distinct pointer types
+                // with an always-on warning (an error under `-Werror` and
+                // `-pedantic-errors`); the addresses compare as usual. A
+                // `void *` equality against an object pointer is the
+                // ordinary compatible conversion and stays silent, while
+                // against a function pointer it keeps its pedantic warning.
+                (BinOp::Eq | BinOp::Ne, ValTy::Ptr(lp), ValTy::Ptr(rp)) => {
+                    if (l.is_void_ptr() || r.is_void_ptr())
+                        && !lp.compatible_ignoring_quals(rp)
                         && !l.is_npc()
                         && !r.is_npc()
                         && (matches!(lp.unqual_top(), CType::Func(_))
@@ -9408,6 +9413,15 @@ impl Sema {
                         self.warn_pedantic(
                             span.clone(),
                             "ISO C forbids comparison between function pointer and `void *`",
+                        );
+                    } else if distinct_pointer_compare(lp, rp, &l, &r, true) {
+                        self.warn_always(
+                            span.clone(),
+                            format!(
+                                "comparison of distinct pointer types (`{}` and `{}`)",
+                                l.to_ctype(),
+                                r.to_ctype()
+                            ),
                         );
                     }
                     (l.val, r.val)
@@ -9422,8 +9436,18 @@ impl Sema {
                 }
                 // ordered comparison needs two genuine pointers (6.5.8p4); `nullptr_t` is not one
                 (BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge, ValTy::Ptr(lp), ValTy::Ptr(rp))
-                    if lp.compatible_ignoring_quals(rp) && !l.is_nullptr() && !r.is_nullptr() =>
+                    if !l.is_nullptr() && !r.is_nullptr() =>
                 {
+                    if distinct_pointer_compare(lp, rp, &l, &r, false) {
+                        self.warn_always(
+                            span.clone(),
+                            format!(
+                                "comparison of distinct pointer types (`{}` and `{}`)",
+                                l.to_ctype(),
+                                r.to_ctype()
+                            ),
+                        );
+                    }
                     (l.val, r.val)
                 }
                 _ => {
@@ -9499,16 +9523,24 @@ impl Sema {
     fn convert_assign(&mut self, dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
         if let (CType::Ptr(dp), ValTy::Ptr(sp)) = (dst.unqual_top(), src.val_ty())
             && !src.is_npc()
-            && !pointee_assignable(dp, sp, true, false)
-            && pointee_assignable(dp, sp, true, true)
         {
-            self.warn_pedantic(
-                src.span().clone(),
-                format!(
-                    "ISO C forbids conversion between function pointer and `void *` (`{}` to `{dst}`)",
-                    src.to_ctype()
-                ),
-            );
+            if !pointee_assignable(dp, sp, true, false) && pointee_assignable(dp, sp, true, true) {
+                self.warn_pedantic(
+                    src.span().clone(),
+                    format!(
+                        "ISO C forbids conversion between function pointer and `void *` (`{}` to `{dst}`)",
+                        src.to_ctype()
+                    ),
+                );
+            } else if pointee_sign_mismatch(dp, sp) {
+                self.warn_pedantic(
+                    src.span().clone(),
+                    format!(
+                        "pointer targets differ in signedness in conversion from `{}` to `{dst}`",
+                        src.to_ctype()
+                    ),
+                );
+            }
         }
         convert_assign(dst, src)
     }
@@ -10384,13 +10416,65 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool, allow_func_void
     }
 }
 
+/// Do these integer types differ only in signedness, counting plain `char`
+/// against both `signed char` and `unsigned char`? `_Bool` and the
+/// enumerations have no counterpart here.
+fn int_sign_pair(a: IntTy, b: IntTy) -> bool {
+    a != b && a.to_unsigned() == b.to_unsigned()
+}
+
+/// Can a pointer to `src` be assigned to a pointer to `dst` solely because
+/// the pointees are integer types differing only in signedness (with
+/// qualifiers added, never dropped, and both sides equally `_Atomic` or
+/// neither)? gcc accepts this with `-Wpointer-sign` under `-pedantic`;
+/// deeper pointees (`int **` to `unsigned int **`) stay rejected.
+fn pointee_sign_mismatch(dst: &CType, src: &CType) -> bool {
+    if !src.quals().is_subset_of(dst.quals()) {
+        return false;
+    }
+    let pair = |a: &CType, b: &CType| match (a.unqual_top(), b.unqual_top()) {
+        (CType::Int(x), CType::Int(y)) => int_sign_pair(*x, *y),
+        _ => false,
+    };
+    match (dst.unqual_top(), src.unqual_top()) {
+        (CType::Int(_), CType::Int(_)) => pair(dst, src),
+        (CType::Atomic(a), CType::Atomic(b)) if a.quals() == b.quals() => pair(a, b),
+        _ => false,
+    }
+}
+
+/// Are two compared pointers of distinct types in gcc's sense: not
+/// compatible once the pointee's top-level qualifiers are dropped (so
+/// `int *` against `const int *` is not distinct, but `int **` against
+/// `const int **` is), with null pointer constants never distinct and a
+/// `void *` equality against an object pointer never distinct.
+fn distinct_pointer_compare(
+    lp: &CType,
+    rp: &CType,
+    l: &CheckedVal,
+    r: &CheckedVal,
+    equality: bool,
+) -> bool {
+    if l.is_npc() || r.is_npc() {
+        return false;
+    }
+    if lp.unqual_top().compatible(rp.unqual_top()) {
+        return false;
+    }
+    !(equality && (l.is_void_ptr() || r.is_void_ptr()))
+}
+
 /// The simple-assignment constraint and conversion (N3220 6.5.16.1p1), shared
 /// by `=`, initializers, `return`, and call arguments. Erroring (not warning)
-/// on pointer mismatches matches GCC 14+, where C23 hardened these.
+/// on pointer mismatches matches GCC 14+, where these were hardened —
+/// except a signedness-only mismatch of the pointees, which gcc accepts
+/// (the caller warns through the pedantic channel on that path).
 fn convert_assign(dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
     let dst = dst.unatomic();
     let ok = match (dst, src.val_ty()) {
-        (CType::Ptr(dp), ValTy::Ptr(sp)) => pointee_assignable(dp, sp, true, true),
+        (CType::Ptr(dp), ValTy::Ptr(sp)) => {
+            pointee_assignable(dp, sp, true, true) || pointee_sign_mismatch(dp, sp)
+        }
         // a null pointer constant converts to any pointer type (6.3.2.3p3)
         (CType::Ptr(_), ValTy::Int(_)) => src.is_npc(),
         // a pointer assigns to `bool` (the `!= 0` test) but no other integer
@@ -13478,6 +13562,93 @@ mod tests {
                 1,
                 "gnu17 -pedantic {src}"
             );
+        }
+    }
+
+    #[test]
+    fn pointer_sign_conversions_and_distinct_comparisons_match_gcc() {
+        let warnings_for = |source: &str, mode: LangMode, diag: DiagOptions| -> Vec<Warning> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT_SIGN: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "chellsey-sign-{}-{}.c",
+                std::process::id(),
+                NEXT_SIGN.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, source).unwrap();
+            let sources = SourceManager::new();
+            let tokens = Lexer::new(&sources, mode).lex(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let unit = Parser::new(tokens).parse().unwrap();
+            let mut sema = Sema::new(mode).with_diag(diag);
+            sema.analyze(unit).unwrap();
+            sema.take_warnings()
+        };
+        let c17 = LangMode { std: Std::C17, gnu: false };
+        let gnu17 = LangMode { std: Std::C17, gnu: true };
+        let plain = DiagOptions::default();
+        let ped = DiagOptions { pedantic: true, ..plain };
+
+        // Signedness-only conversions (initialization, argument, return,
+        // with qualifiers added) are accepted with a pedantic warning.
+        let sign_src = "int take(unsigned int *p) { return *p; } \
+                        unsigned int *give(int *p) { return p; } \
+                        int f(int *p, unsigned char *c) { \
+                            unsigned int *q = p; q = give(p); \
+                            char *d = c; const int *e = q; \
+                            return take(p) + *d + *e; }";
+        let ws = warnings_for(sign_src, c17, plain);
+        assert_eq!(
+            ws.len(),
+            5,
+            "c17: {}",
+            ws.iter()
+                .map(|w| w.message.clone())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+        assert!(ws.iter().all(|w| w.pedantic && !w.always));
+        assert!(
+            ws.iter()
+                .all(|w| w.message.contains("differ in signedness"))
+        );
+        assert!(warnings_for(sign_src, gnu17, plain).is_empty());
+        assert_eq!(warnings_for(sign_src, gnu17, ped).len(), 5);
+
+        // Comparisons of distinct pointer types are accepted with an
+        // always-on warning in every mode; a `void *` equality and a null
+        // pointer constant stay silent, as does a qualifier-only difference.
+        let distinct_src = "int f(int *p, long *q, unsigned int *u, void *v) { \
+                                return (p == q) + (p < u) + (p < v) + (p == v) + (p == 0); }";
+        for (mode, diag) in [(c17, plain), (gnu17, plain), (gnu17, ped)] {
+            let ws = warnings_for(distinct_src, mode, diag);
+            assert_eq!(ws.len(), 3, "{mode:?}: {ws:?}");
+            assert!(ws.iter().all(|w| w.always && !w.pedantic));
+            assert!(
+                ws.iter()
+                    .all(|w| w.message.contains("distinct pointer types"))
+            );
+        }
+        let qual_src = "int f(int *p, const int *q) { return (p == q) + (p < q); }";
+        assert!(warnings_for(qual_src, c17, plain).is_empty());
+        assert!(warnings_for(qual_src, gnu17, plain).is_empty());
+
+        // gcc still rejects sign-mismatched subtraction and conditional
+        // arms, otherwise-incompatible assignments (incl. at the second
+        // pointer level), and pointer/integer conversions and comparisons.
+        for src in [
+            "int f(int *p, unsigned int *q) { return (int)(p - q); }",
+            "int f(int c, int *p, unsigned int *q) { return *(c ? p : q); }",
+            "int f(int c, int *p, long *q) { return *(c ? p : q); }",
+            "int f(long *p) { int *q = p; return *q; }",
+            "int f(int **p) { unsigned int **q = p; return q != 0; }",
+            "int f(_Bool *b) { unsigned char *p = b; return *p; }",
+            "enum N { N = -1 }; int f(enum N *e) { unsigned int *p = e; return *p; }",
+            "int f(_Atomic int *p) { unsigned int *q = p; return *q; }",
+            "int f(int x) { int *p = x; return p != 0; }",
+            "int f(int *p) { return p == 1; }",
+        ] {
+            assert!(analyze(src).is_err(), "accepted: {src}");
         }
     }
 

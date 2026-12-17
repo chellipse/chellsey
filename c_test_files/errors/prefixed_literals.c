@@ -139,10 +139,6 @@ int main(void) { return a[0]; }
 int main(void) { char a[4] = { L"ab" }; return a[0]; }
 // ---
 // error: incompatible types
-// std: c23
-int main(void) { char *p = u8"ab"; return p[0]; }
-// ---
-// error: incompatible types
 int main(void) { char *p = L"ab"; return p[0]; }
 // ---
 // error: incompatible types

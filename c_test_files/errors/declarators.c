@@ -22,11 +22,6 @@ int main(void) { int (*p)(void) = f; (*p)++; return 0; }
 int f(void);
 int main(void) { return sizeof *f; }
 // ---
-// error: comparison of incompatible types `int (*)(void)` and `int (*)(int)`
-int f(void);
-int g(int);
-int main(void) { return f == g; }
-// ---
 // error: incompatible types assigning `int (*)(void)` to `int`
 int f(void);
 int main(void) { int x = f; return x; }

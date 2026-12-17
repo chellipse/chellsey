@@ -1141,6 +1141,114 @@ fn plain_complex_is_double_complex_with_a_pedantic_warning() {
     assert_eq!(exit_code(&s.0.join("ext")), 0);
 }
 
+// Signedness-only pointer conversions warn through the pedantic channel
+// (as gcc's `-Wpointer-sign` under `-pedantic`, and chellsey's convention
+// of pedantic warnings on by default in strict modes), while comparisons
+// of distinct pointer types warn always (gcc's
+// `-Wcompare-distinct-pointer-types`): an error under `-Werror` and under
+// `-pedantic-errors`, nothing under `-w`.
+#[test]
+fn pointer_sign_and_distinct_comparison_warning_flags() {
+    let s = Scratch::new("ptr_sign");
+    let run_raw = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(args)
+            .output()
+            .expect("execute compiler")
+    };
+    let compile = |args: &[&str], src: &str, obj: &str| {
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["-c", src, "-o", obj]);
+        run_raw(&full)
+    };
+    s.write(
+        "sign.c",
+        "int take(unsigned int *p) { return *p; }\n\
+         unsigned int *give(int *p) { return p; }\n\
+         int main(void) { int x = 3; unsigned int *q = &x; char *c = (char *)q; return take(&x) + *give(&x) + *c - 9; }\n",
+    );
+    s.write(
+        "distinct.c",
+        "int main(void) { int a[2] = {1, 2}; long *lp = (long *)a; unsigned int *up = (unsigned int *)a; return (a == lp) + (a < up) - 2; }\n",
+    );
+    // The sign conversion: silent in GNU modes by default (even under
+    // `-Werror`), warned in strict c17 by chellsey's pedantic convention
+    // and under `-pedantic`/`-Wpedantic`, an error under `-pedantic-errors`
+    // and (in strict modes, where it warns) under `-Werror`.
+    for args in [
+        &["-std=gnu17"][..],
+        &["-std=gnu17", "-Werror"],
+        &["-std=c17", "-w"],
+    ] {
+        let out = compile(args, "sign.c", "s.o");
+        assert!(out.status.success(), "{args:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    for args in [
+        &["-std=c17"][..],
+        &["-std=gnu17", "-pedantic"],
+        &["-std=gnu17", "-Wpedantic"],
+    ] {
+        let out = compile(args, "sign.c", "s.o");
+        assert!(out.status.success(), "{args:?}");
+        let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert!(
+            err.contains("warning:") && err.contains("differ in signedness"),
+            "{args:?}:\n{err}"
+        );
+    }
+    for args in [&["-pedantic-errors"][..], &["-Werror"]] {
+        for std in ["-std=c17", "-std=gnu17"] {
+            let out = compile(&[std, args[0]], "sign.c", "sfail.o");
+            if std == "-std=gnu17" && args[0] == "-Werror" {
+                continue;
+            }
+            assert!(!out.status.success(), "{std} {args:?}");
+            assert!(!s.0.join("sfail.o").exists());
+        }
+    }
+    // The distinct comparison: warned in every mode by default, promoted
+    // by `-Werror` and by `-pedantic-errors`, silenced by `-w`.
+    for args in [
+        &["-std=c17"][..],
+        &["-std=gnu17"],
+        &["-std=gnu17", "-pedantic"],
+        &["-std=c23"],
+    ] {
+        let out = compile(args, "distinct.c", "d.o");
+        assert!(out.status.success(), "{args:?}");
+        let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert!(
+            err.contains("warning:") && err.contains("distinct pointer types"),
+            "{args:?}:\n{err}"
+        );
+    }
+    for flag in ["-Werror", "-pedantic-errors"] {
+        for std in ["-std=c17", "-std=gnu17"] {
+            let out = compile(&[std, flag], "distinct.c", "dfail.o");
+            assert!(!out.status.success(), "{std} {flag}");
+            assert!(!s.0.join("dfail.o").exists());
+            let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+            assert!(
+                err.contains("error:") && err.contains("distinct pointer types"),
+                "{err}"
+            );
+        }
+    }
+    let out = compile(&["-std=c17", "-w"], "distinct.c", "dw.o");
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    // Both link and run to gcc's values.
+    let out = run_raw(&["-std=gnu17", "sign.c", "-o", "signprog"]);
+    assert!(out.status.success());
+    assert_eq!(exit_code(&s.0.join("signprog")), 0);
+}
+
 #[test]
 fn stdatomic_pointer_fetch_scales_by_element_size() {
     let s = Scratch::new("stdatomic_ptr_scale");
