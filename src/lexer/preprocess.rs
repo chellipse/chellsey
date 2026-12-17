@@ -106,13 +106,13 @@ fn system_include_dirs() -> Vec<PathBuf> {
 
 // N3220 6.10.10.2. `__STDC_VERSION__` follows the language mode
 // (`Preprocessor::new`). The conditional-feature macros of 6.10.8.3
-// honestly report what chellsey does not implement: no variable-length
-// arrays, no `_Complex`, no `_Atomic`, in every mode (there is no
-// `__STDC_NO_THREADS__`: glibc provides `<threads.h>`).
+// honestly report what chellsey does not implement: no `_Complex`, no
+// `_Atomic`, in every mode. Variable length arrays are implemented, so
+// there is no `__STDC_NO_VLA__`, and no `__STDC_NO_THREADS__`: glibc
+// provides `<threads.h>`.
 const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
     ("__STDC__", "1"),
     ("__STDC_HOSTED__", "1"),
-    ("__STDC_NO_VLA__", "1"),
     ("__STDC_NO_COMPLEX__", "1"),
     ("__STDC_NO_ATOMICS__", "1"),
     ("__STDC_EMBED_NOT_FOUND__", "0"),
@@ -2671,14 +2671,15 @@ mod tests {
 
     #[test]
     fn conditional_feature_macros_are_defined_in_every_mode() {
-        // 6.10.8.3: chellsey implements no VLAs, `_Complex`, or `_Atomic`,
-        // so the three absence macros are 1 in every mode; glibc provides
-        // `<threads.h>`, so `__STDC_NO_THREADS__` stays undefined
+        // 6.10.8.3: chellsey implements no `_Complex` or `_Atomic`, so those
+        // absence macros are 1 in every mode; it implements variable length
+        // arrays, and glibc provides `<threads.h>`, so `__STDC_NO_VLA__` and
+        // `__STDC_NO_THREADS__` stay undefined
         for spelling in ["c11", "c17", "gnu11", "gnu17", "c23", "gnu23"] {
             let mode: LangMode = spelling.parse().unwrap();
             let sm = SourceManager::new();
             let src = sm.add_source(
-                "#if __STDC_NO_VLA__ == 1 && __STDC_NO_COMPLEX__ == 1 && \\\n                 __STDC_NO_ATOMICS__ == 1 && !defined __STDC_NO_THREADS__\n
+                "#if __STDC_NO_COMPLEX__ == 1 && __STDC_NO_ATOMICS__ == 1 && \\\n                 !defined __STDC_NO_VLA__ && !defined __STDC_NO_THREADS__\n
 yes\n#endif\n",
                 std::path::PathBuf::from("test.c"),
             );
@@ -2686,11 +2687,8 @@ yes\n#endif\n",
             let mut out = Vec::new();
             pp.run_file(src, 0, &mut out).unwrap();
             assert_eq!(texts(&out), ["yes"], "{spelling}");
-            for name in [
-                "__STDC_NO_VLA__",
-                "__STDC_NO_COMPLEX__",
-                "__STDC_NO_ATOMICS__",
-            ] {
+            assert!(!pp.macros.contains_key("__STDC_NO_VLA__"), "{spelling}");
+            for name in ["__STDC_NO_COMPLEX__", "__STDC_NO_ATOMICS__"] {
                 assert_eq!(
                     pp.macros[name].dump_definition(name).as_deref(),
                     Some(format!("#define {name} 1\n").as_str()),
