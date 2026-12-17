@@ -178,15 +178,31 @@ int f(struct p *q) {
 }
 int main(void) { struct p a; a.x = 0; return f(&a); }
 // ---
-// tbd: `struct p` parameters are not yet supported (TBD)
+// error: parameter 1 has incomplete type `struct p`
 struct p;
-int f(struct p a);
+int f(struct p a) { return 0; }
 int main(void) { return 0; }
 // ---
-// tbd: `struct p` functions are not yet supported (TBD)
+// error: return type `struct p` is an incomplete type
+struct p;
+struct p f(void) { for (;;) {} }
+int main(void) { return 0; }
+// ---
+// error: calling `f` with incomplete return type `struct p`
 struct p;
 struct p f(void);
-int main(void) { return 0; }
+int main(void) { f(); return 0; }
+// ---
+// error: calling `fp` with incomplete return type `struct p`
+struct p;
+struct p (*fp)(void);
+int main(void) { fp(); return 0; }
+// ---
+// error: parameter 2 of `g` has incomplete type `union u`
+union u;
+struct p { int x; };
+void g(int, union u);
+int main(void) { union u *q = 0; g(1, *q); return 0; }
 // ---
 // error: incompatible types assigning `struct r` to `struct p`
 struct p { int x; };

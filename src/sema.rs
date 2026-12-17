@@ -1499,6 +1499,9 @@ impl Sema {
         };
         let (param_tys, proto_params, proto_enums) = self.resolve_func_params(header_params, kr)?;
         let ret_scalar = resolve_return_type(ret, span)?;
+        if defined {
+            check_complete_signature(ret_scalar.as_ref(), &param_tys, span)?;
+        }
         let ty = QFuncTy {
             ret: ret_scalar,
             params: param_tys,
@@ -2566,7 +2569,12 @@ impl Sema {
                         .span
                         .into_error(anyhow!("parameter has incomplete type `{ty}`")));
                 }
-                let (scalar_cty, obj_ty, scalar) = if let Some(layout) = record_value_layout(&ty) {
+                let (scalar_cty, obj_ty, scalar) = if ty.record().is_some() {
+                    // A declaration may name a record that is still
+                    // incomplete (6.7.6.3p12); a definition requires it
+                    // complete (`check_complete_signature`), so this
+                    // placeholder never lays out a parameter object.
+                    let layout = ty.layout().unwrap_or(Layout { size: 0, align: 1 });
                     let obj_ty = ObjectTy::Record { ty: ty.without_top_quals(), layout };
                     (ty, obj_ty, ParamTy::Record(layout))
                 } else {
@@ -6859,6 +6867,24 @@ impl Sema {
         span: Span,
     ) -> Result<CheckedOptVal> {
         let params = &sig.params;
+        // a record a declaration left incomplete must be complete at the
+        // call (6.5.2.2p1 for the result, p4's conversion for arguments)
+        if sig.ret.record().is_some() && sig.ret.layout().is_none() {
+            return Err(span.into_error(anyhow!(
+                "calling {what} with incomplete return type `{}`",
+                sig.ret
+            )));
+        }
+        if let Some((i, p)) = params
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.record().is_some() && p.layout().is_none())
+        {
+            return Err(span.into_error(anyhow!(
+                "parameter {} of {what} has incomplete type `{p}`",
+                i + 1
+            )));
+        }
         if args.len() < params.len() || (!sig.varargs && args.len() > params.len()) {
             return Err(span.into_error(anyhow!(
                 "{what} takes {}{} argument(s), but {} given",
@@ -8161,11 +8187,36 @@ fn check_main_signature(ty: &CheckedFuncTy, varargs: bool, span: &Span) -> Resul
     Ok(())
 }
 
+// A function definition's (adjusted) parameter types and its return type
+// shall be complete object types (6.9.1p3, p7): a record that a mere
+// declaration may leave incomplete must be complete by the definition.
+fn check_complete_signature(ret: Option<&CType>, params: &[CType], span: &Span) -> Result<()> {
+    if let Some(ret) = ret
+        && ret.record().is_some()
+        && ret.layout().is_none()
+    {
+        return Err(span
+            .clone()
+            .into_error(anyhow!("return type `{ret}` is an incomplete type")));
+    }
+    for (i, p) in params.iter().enumerate() {
+        if p.record().is_some() && p.layout().is_none() {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("parameter {} has incomplete type `{p}`", i + 1)));
+        }
+    }
+    Ok(())
+}
+
+// A declared function's return type. A structure or union may still be
+// incomplete here (6.7.6.3p12): the definition and every call need it
+// complete, and check that.
 fn resolve_return_type(ty: CType, span: &Span) -> Result<Option<CType>> {
     if *ty.unqual_top() == CType::Void {
         return Ok(None);
     }
-    if record_value_layout(&ty).is_some() {
+    if ty.record().is_some() {
         return Ok(Some(ty.without_top_quals()));
     }
     match into_supported_scalar(ty) {
@@ -8740,8 +8791,8 @@ fn erase_scalar(ty: &CType) -> ScalarCType {
 // The erased signature of a call through a pointer, as `erase_func_ty` is
 // of a function entity's.
 fn erase_sig(sig: &FuncTy) -> CheckedFuncTy {
-    let erase = |ty: &CType| match record_value_layout(ty) {
-        Some(layout) => ValueTy::Record { ty: ty.without_top_quals(), layout },
+    let erase = |ty: &CType| match ty.record() {
+        Some(_) => ValueTy::Record(ty.without_top_quals()),
         None => ValueTy::Scalar(erase_scalar(ty)),
     };
     let ret = match sig.ret.unqual_top() {
@@ -8778,9 +8829,8 @@ fn erase_func_ty(ty: &QFuncTy) -> CheckedFuncTy {
     erase_sig(&sig)
 }
 
-// The layout of a structure or union passed or returned by value. One
-// still incomplete where a function is declared is TBD: its layout would
-// have to be looked up again where the function is called.
+// The layout of a structure or union passed or returned by value; `None`
+// for other types and for a record that is still incomplete.
 fn record_value_layout(ty: &CType) -> Option<Layout> {
     ty.record()?;
     ty.layout()
@@ -8817,13 +8867,14 @@ fn supported_object(ty: &CType) -> bool {
 
 // What a supported pointer may point to. A function type's parameters were
 // validated as it was formed (`resolve_func_params`); its return was not:
-// `void`, a supported scalar, or a complete structure or union.
+// `void`, a supported scalar, or a structure or union (complete or not:
+// only a call through the pointer needs it complete, 6.5.2.2p1).
 fn supported_pointee(ty: &CType) -> bool {
     match ty.unqual_top() {
         CType::Void => true,
         CType::Func(sig) => {
             *sig.ret.unqual_top() == CType::Void
-                || record_value_layout(&sig.ret).is_some()
+                || sig.ret.record().is_some()
                 || into_supported_scalar(sig.ret.clone()).is_ok()
         }
         _ => supported_object(ty),

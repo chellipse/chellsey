@@ -209,21 +209,30 @@ impl ObjectTy {
     }
 }
 
-/// A type passed to or returned from a function: a scalar, or a complete
-/// structure or union, passed by value (N3220 6.5.3.3p4).
+/// A type passed to or returned from a function: a scalar, or a structure
+/// or union passed by value (N3220 6.5.3.3p4). A function may be declared
+/// with a record type that is still incomplete (6.7.6.3p12); it is
+/// complete wherever the function is defined or called (6.9.1p7,
+/// 6.5.2.2p1), and its layout is read there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueTy {
     Scalar(ScalarCType),
-    Record { ty: CType, layout: Layout },
+    Record(CType),
 }
 
 impl ValueTy {
+    // The layout of a record value: `None` while the record is incomplete.
+    pub fn record_layout(&self) -> Option<Layout> {
+        match self {
+            Self::Record(ty) => ty.layout(),
+            Self::Scalar(_) => None,
+        }
+    }
+
     pub fn composite(&self, other: &Self) -> Option<Self> {
         match (self, other) {
             (Self::Scalar(a), Self::Scalar(b)) => Some(Self::Scalar(a.composite(b)?)),
-            (Self::Record { ty: a, .. }, Self::Record { ty: b, .. }) if a.compatible(b) => {
-                Some(self.clone())
-            }
+            (Self::Record(a), Self::Record(b)) if a.compatible(b) => Some(self.clone()),
             _ => None,
         }
     }

@@ -106,7 +106,13 @@ fn abi_param(ty: ScalarTy) -> AbiParam {
 fn lower_sig(fty: &CheckedFuncTy) -> Signature {
     let lower = |ty: &ValueTy| match ty {
         ValueTy::Scalar(s) => abi_param(s.scalar_ty()),
-        ValueTy::Record { ty, layout } => record_param(ty, *layout),
+        // a record still incomplete at the end of the translation unit is
+        // only ever declared, never called or defined (sema requires it
+        // complete there): the slot is never classified
+        ValueTy::Record(ty) => match ty.layout() {
+            Some(layout) => record_param(ty, layout),
+            None => AbiParam::ptr(),
+        },
     };
     let params = fty.params().iter().map(lower).collect();
     let ret = fty.ret().map(lower);
