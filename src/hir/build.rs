@@ -38,7 +38,7 @@ pub fn build(program: &checked::Program) -> Program {
         let pushed = decls.push(FuncDecl {
             name: sig.name().to_owned(),
             sig: lower_sig(sig.ty()),
-            linkage: sig.binding(),
+            linkage: sig.linkage(),
             weak: sig.weak(),
             returns_twice: sig.returns_twice,
         });
@@ -69,9 +69,13 @@ pub fn build(program: &checked::Program) -> Program {
         });
         debug_assert_eq!(pushed, id);
     }
+    // An inline definition provides no external definition (6.7.4p7): with
+    // no inliner yet, its body is dropped and uses go to the external
+    // symbol another translation unit defines.
     let funcs = program
         .funcs()
         .iter()
+        .filter(|f| !program.info().funcs()[f.id()].inline_only())
         .map(|f| function(&decls, f))
         .collect();
     Program { decls, globals, funcs }

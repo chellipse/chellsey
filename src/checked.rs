@@ -344,15 +344,15 @@ impl FuncSig {
         self.weak
     }
 
-    // The symbol's binding: local for internal linkage (6.2.2p3), and for an
-    // inline definition with no external declaration (6.7.4p7), which
-    // provides no external definition — so TU-local calls still resolve.
-    pub fn binding(&self) -> Linkage {
-        if self.defined && self.inline_definition && !self.external_decl {
-            Linkage::Internal
-        } else {
-            self.linkage
-        }
+    // An inline definition of an external function with no external
+    // declaration in the TU (6.7.4p7): it provides no external definition,
+    // so it emits nothing and every use refers to the external definition
+    // another TU provides. (`static inline` is an ordinary internal one.)
+    pub fn inline_only(&self) -> bool {
+        self.linkage == Linkage::External
+            && self.defined
+            && self.inline_definition
+            && !self.external_decl
     }
 }
 

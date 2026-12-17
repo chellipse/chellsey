@@ -770,3 +770,62 @@ fn weak_definitions_are_overridden_by_strong_ones() {
     // (main expects the strong values, so this exits 1 by design)
     assert_eq!(exit_code(&s.0.join("prog_weakonly")), 1);
 }
+
+// C17 6.7.4p7: a function whose file-scope declarations are all bare
+// `inline` has an inline definition only. It provides no external
+// definition, so uses (calls and `&f`) refer to the one external
+// definition another translation unit provides.
+#[test]
+fn inline_definitions_defer_to_the_external_definition() {
+    let s = Scratch::new("inline-c99");
+    s.write(
+        "tu1.c",
+        "inline int f(int x) { return x + 1; }\n\
+         void *addr1(void) { return (void *)&f; }\n\
+         int call1(int x) { return f(x); }\n",
+    )
+    .write(
+        "tu2.c",
+        "inline int f(int x) { return x + 1; }\n\
+         extern inline int f(int x);\n\
+         void *addr1(void);\n\
+         int call1(int x);\n\
+         int main(void) { return addr1() != (void *)&f || call1(2) != 3 || f(4) != 5; }\n",
+    )
+    .write(
+        "lonely.c",
+        "inline int g(int x) { return x * 2; }\n\
+         int main(void) { return g(1) - 2; }\n",
+    );
+    chellsey(&s.0, &["-std=c17", "tu1.c", "tu2.c", "-o", "inline_two"]);
+    assert_eq!(exit_code(&s.0.join("inline_two")), 0);
+    // static inline stays internal, one copy per translation unit
+    s.write(
+        "st1.c",
+        "static inline int h(void) { return 1; }\n\
+         void *haddr1(void) { return (void *)&h; }\n",
+    )
+    .write(
+        "st2.c",
+        "static inline int h(void) { return 2; }\n\
+         void *haddr1(void);\n\
+         int main(void) { return haddr1() == (void *)&h || h() != 2; }\n",
+    );
+    chellsey(&s.0, &["-std=c17", "st1.c", "st2.c", "-o", "inline_static"]);
+    assert_eq!(exit_code(&s.0.join("inline_static")), 0);
+    // with no external definition anywhere the program must not link
+    let output = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .current_dir(&s.0)
+        .args(["-std=c17", "lonely.c", "-o", "inline_lonely"])
+        .output()
+        .expect("execute compiler");
+    assert!(
+        !output.status.success(),
+        "an inline-only definition linked as an external one"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("g"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

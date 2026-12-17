@@ -1,8 +1,8 @@
 // Called `inline` definitions here also carry an external definition
-// (a prior non-`inline` declaration, or `extern`), because gcc -O0 emits
-// no copy of an inline-only definition for the call to link against.
-// The inline-only (local-binding) emission is covered by
-// tests/elf_object.rs.
+// (a prior non-`inline` declaration, or `extern`): an inline-only
+// definition provides no definition for a call to link against
+// (6.7.4p7). That case is covered by tests/elf_object.rs and, across
+// translation units, by tests/driver.rs.
 int add1(int x);
 inline int add1(int x) { return x + 1; }
 

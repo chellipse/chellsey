@@ -309,11 +309,26 @@ int main(void) {
     };
 
     // 6.7.4p7: every file-scope declaration is `inline` and none is
-    // `extern`, so these definitions have no external definition and are
-    // emitted locally (a block-scope declaration does not count).
-    for name in ["local_add", "local_attr", "local_score", "unused_inline"] {
-        assert_eq!(binding(name), elf::STB_LOCAL, "`{name}` must be STB_LOCAL");
+    // `extern` (a block-scope declaration does not count), so these are
+    // inline definitions: they provide no definition here, and uses refer
+    // to the external definition of another translation unit.
+    for name in ["local_add", "local_attr", "local_score"] {
+        let sym = symbols
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing symbol `{name}`"));
+        assert_eq!(sym.st_shndx, elf::SHN_UNDEF, "`{name}` must stay undefined");
+        assert_eq!(
+            binding(name),
+            elf::STB_GLOBAL,
+            "`{name}` must be STB_GLOBAL"
+        );
     }
+    let unused = symbols.iter().find(|s| s.name == "unused_inline");
+    assert!(
+        unused.is_none_or(|s| s.st_shndx == elf::SHN_UNDEF),
+        "an unused inline definition must not be emitted"
+    );
     // A plain definition, a prior non-inline declaration, and `extern
     // inline` each make an external definition: STB_GLOBAL.
     for name in ["plain_add", "ext_decl", "ext_inline", "ext_attr"] {

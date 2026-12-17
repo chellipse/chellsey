@@ -1179,9 +1179,7 @@ pub enum Linkage {
 pub struct FuncDecl {
     pub name: String,
     pub sig: Signature,
-    // ELF binding of the symbol: `Internal` (STB_LOCAL) for internal
-    // linkage and for an inline definition with no external declaration
-    // (6.7.4p7), which provides no external definition
+    // ELF binding of the symbol: `Internal` (STB_LOCAL) for internal linkage
     pub linkage: Linkage,
     // STB_WEAK: a strong definition elsewhere overrides this one, and an
     // undefined weak reference resolves to zero (GNU `weak` attribute)
