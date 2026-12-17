@@ -46,11 +46,17 @@
 #ifndef FLT_DENORM_MIN
 #define FLT_DENORM_MIN __FLT_DENORM_MIN__
 #endif
+#ifndef FLT_TRUE_MIN
+#define FLT_TRUE_MIN __FLT_DENORM_MIN__
+#endif
 #ifndef FLT_NORM_MAX
 #define FLT_NORM_MAX __FLT_NORM_MAX__
 #endif
 #ifndef FLT_HAS_DENORM
 #define FLT_HAS_DENORM __FLT_HAS_DENORM__
+#endif
+#ifndef FLT_HAS_SUBNORM
+#define FLT_HAS_SUBNORM __FLT_HAS_DENORM__
 #endif
 #ifndef FLT_HAS_INFINITY
 #define FLT_HAS_INFINITY __FLT_HAS_INFINITY__
@@ -95,11 +101,17 @@
 #ifndef DBL_DENORM_MIN
 #define DBL_DENORM_MIN __DBL_DENORM_MIN__
 #endif
+#ifndef DBL_TRUE_MIN
+#define DBL_TRUE_MIN __DBL_DENORM_MIN__
+#endif
 #ifndef DBL_NORM_MAX
 #define DBL_NORM_MAX __DBL_NORM_MAX__
 #endif
 #ifndef DBL_HAS_DENORM
 #define DBL_HAS_DENORM __DBL_HAS_DENORM__
+#endif
+#ifndef DBL_HAS_SUBNORM
+#define DBL_HAS_SUBNORM __DBL_HAS_DENORM__
 #endif
 #ifndef DBL_HAS_INFINITY
 #define DBL_HAS_INFINITY __DBL_HAS_INFINITY__
@@ -144,11 +156,17 @@
 #ifndef LDBL_DENORM_MIN
 #define LDBL_DENORM_MIN __LDBL_DENORM_MIN__
 #endif
+#ifndef LDBL_TRUE_MIN
+#define LDBL_TRUE_MIN __LDBL_DENORM_MIN__
+#endif
 #ifndef LDBL_NORM_MAX
 #define LDBL_NORM_MAX __LDBL_NORM_MAX__
 #endif
 #ifndef LDBL_HAS_DENORM
 #define LDBL_HAS_DENORM __LDBL_HAS_DENORM__
+#endif
+#ifndef LDBL_HAS_SUBNORM
+#define LDBL_HAS_SUBNORM __LDBL_HAS_DENORM__
 #endif
 #ifndef LDBL_HAS_INFINITY
 #define LDBL_HAS_INFINITY __LDBL_HAS_INFINITY__
