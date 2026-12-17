@@ -130,12 +130,14 @@ const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
 // them down newest-compiler extension paths. `linux`/`unix` (no leading
 // underscores) are GNU-mode only, and `__CHAR8_TYPE__` exists only from
 // C23; both are added in `load_root`. The IEC 559 complex macros are
-// deliberately absent: `_Complex` is unsupported (`__STDC_NO_COMPLEX__`
-// is predefined instead), so claiming Annex F complex conformance
-// would be false.
+// deliberately absent (`__GCC_IEC_559_COMPLEX` is 0 so glibc's
+// `<stdc-predef.h>` does not define `__STDC_IEC_559_COMPLEX__`):
+// `_Complex` is unsupported (`__STDC_NO_COMPLEX__` is predefined instead),
+// and `__SIZEOF_INT128__` is omitted while `__int128` is unsupported.
 const TARGET_MACROS: &str = "\
 #define __STDC_IEC_559__ 1
 #define __STDC_IEC_60559_BFP__ 201404L
+#define __GCC_IEC_559_COMPLEX 0
 #define __STDC_ISO_10646__ 201706L
 #define __GNUC__ 4
 #define __GNUC_MINOR__ 2
@@ -274,7 +276,6 @@ const TARGET_MACROS: &str = "\
 #define __SIZEOF_LONG_DOUBLE__ 16
 #define __SIZEOF_FLOAT80__ 16
 #define __SIZEOF_FLOAT128__ 16
-#define __SIZEOF_INT128__ 16
 #define __SIZEOF_POINTER__ 8
 #define __SIZEOF_SIZE_T__ 8
 #define __SIZEOF_PTRDIFF_T__ 8
@@ -2709,8 +2710,10 @@ yes\n#endif\n",
             .unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(dump.contains("#define __STDC_NO_COMPLEX__ 1"), "{dump}");
+        assert!(dump.contains("#define __GCC_IEC_559_COMPLEX 0"), "{dump}");
         assert!(!dump.contains("__STDC_IEC_559_COMPLEX__"), "{dump}");
         assert!(!dump.contains("__STDC_IEC_60559_COMPLEX__"), "{dump}");
+        assert!(!dump.contains("__SIZEOF_INT128__"), "{dump}");
     }
 
     #[test]
