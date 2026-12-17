@@ -2008,6 +2008,7 @@ impl Sema {
         proto_params: &[ProtoParam],
         declared: Vec<ast::Param>,
     ) -> Result<Vec<LocalDecl>> {
+        let pending = self.vla_bounds.len();
         for ((param, proto), p) in params.iter().zip(proto_params).zip(declared) {
             let obj = param.obj();
             // `[*]` in a definition is diagnosed there, even when the
@@ -2031,7 +2032,7 @@ impl Sema {
             let ty = CType::qualified(self.qual_objs[&obj].quals(), adjusted);
             self.qual_objs.insert(obj, ty);
         }
-        Ok(std::mem::take(&mut self.vla_bounds))
+        Ok(self.vla_bounds.split_off(pending))
     }
 
     // Resolve a type name (6.7.8) in an expression: inside a function a
@@ -3455,8 +3456,9 @@ impl Sema {
                 }
                 // a variably modified typedef's bounds are evaluated here
                 // (6.7.8p3), as for an object
+                let pending = self.vla_bounds.len();
                 self.declare_typedef(item)?;
-                out.append(&mut self.vla_bounds);
+                out.extend(self.vla_bounds.drain(pending..));
                 continue;
             }
             if let Some(header) = self.typedef_func_header(&item) {
@@ -3495,10 +3497,11 @@ impl Sema {
                     self.declare_static(item, false, explicit_align.clone())?;
                 }
                 ExtItem::Obj(item) => {
+                    let pending = self.vla_bounds.len();
                     let decl =
                         self.declare_local(func, item, has_alignas, explicit_align.as_ref())?;
                     // the declarator's variable bounds, before the object
-                    out.append(&mut self.vla_bounds);
+                    out.extend(self.vla_bounds.drain(pending..));
                     out.push(decl);
                 }
             }
@@ -3726,13 +3729,6 @@ impl Sema {
         if init.is_some() {
             let msg = format!("variable-sized object `{name}` may not be initialized");
             return Err(span.into_error(anyhow!("{msg}")));
-        }
-        // its storage moves with the stack, which a statement expression's
-        // value outlives
-        if self.cf.iter().any(|e| matches!(e, CfEntry::StmtExpr)) {
-            return Err(span.into_error(anyhow!(
-                "a variable length array in a statement expression is not yet supported (TBD)"
-            )));
         }
         let (qual_ty, obj_ty) = self.resolve_complete_object(ty, &name, &span)?;
         let nat_align = runtime_elem_layout(&qual_ty).align;

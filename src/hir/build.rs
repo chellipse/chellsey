@@ -541,6 +541,7 @@ impl<'a> FnGen<'a> {
                 Value::Temp(self.load(items, join, ScalarTy::Ptr, span))
             }
             AggExprKind::StmtExpr { stmts, tail } => {
+                let live = self.vla_live.len();
                 let layout = e.layout();
                 let mut body = self.block_items(stmts);
                 let src = self.agg(&mut body, tail);
@@ -550,6 +551,8 @@ impl<'a> FnGen<'a> {
                 );
                 let dst = self.place_addr(&mut body, &HirPlace::Slot(slot), span);
                 self.copy(&mut body, dst, src, layout, span);
+                self.release_vlas(&mut body, live, span);
+                self.vla_live.truncate(live);
                 let id = self.new_region_id();
                 items.push(Item::Region(Region {
                     id,
@@ -1512,7 +1515,10 @@ impl<'a> FnGen<'a> {
                 }));
             }
             VoidExprKind::StmtExpr(stmts) => {
-                let body = self.block_items(stmts);
+                let live = self.vla_live.len();
+                let mut body = self.block_items(stmts);
+                self.release_vlas(&mut body, live, span);
+                self.vla_live.truncate(live);
                 let id = self.new_region_id();
                 items.push(Item::Region(Region {
                     id,
@@ -1833,11 +1839,14 @@ impl<'a> FnGen<'a> {
                 Value::Temp(dst)
             }
             ValExprKind::StmtExpr { stmts, tail } => {
+                let live = self.vla_live.len();
                 let mty = ty.machine_ty();
                 let mut body = self.block_items(stmts);
                 let res = self.val(&mut body, tail);
                 let slot = self.new_local(mty, false);
                 self.store(&mut body, slot, res, mty, span);
+                self.release_vlas(&mut body, live, span);
+                self.vla_live.truncate(live);
                 let id = self.new_region_id();
                 items.push(Item::Region(Region {
                     id,
