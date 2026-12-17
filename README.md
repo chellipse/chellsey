@@ -19,8 +19,6 @@ get this matrix:
 
 Not yet in c11/c17:
 
-- `_Atomic` complex types
-- returning an over-aligned struct into a function with a VLA or `alloca`
 - `#pragma STDC FENV_ACCESS` (constant folding ignores the rounding mode)
 - `FE_INVALID` from `<`, `<=`, `>`, `>=` on a quiet NaN
 - floating-point exception flags across atomic compound assignment
