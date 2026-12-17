@@ -73,6 +73,11 @@ TIMEOUT_SCALE = int(os.environ.get("TIMEOUT_SCALE", "1"))
 TIMEOUT = 5 * TIMEOUT_SCALE  # seconds each compiled binary gets to run
 STAGE_TIMEOUT = 10 * TIMEOUT_SCALE  # seconds each compile/link gets: a hung compiler fails
 
+# Appended to every link that gcc or clang drives: an atomic object whose
+# size is not 1, 2, 4 or 8 bytes calls libatomic (ours links it itself
+# when it drives the link). As-needed, so other programs don't depend on it.
+LIBATOMIC = ["-Wl,--push-state,--as-needed", "-latomic", "-Wl,--pop-state"]
+
 # Invoked outside the dev shell (no REFCC in the environment)? Re-enter it.
 if "REFCC" not in os.environ:
     me = Path(__file__).resolve()
@@ -419,7 +424,7 @@ class Matrix:
         cells = {}
         for name, (cc, flags) in self.refs.items():
             d = self.fresh(name)
-            built = [cc, *flags, std, "-fuse-ld=mold", str(src)]
+            built = [cc, *flags, std, "-fuse-ld=mold", str(src), *LIBATOMIC]
             outcome, diag = compile_outcome(self.compile([*built, "-O0", "-o", str(d / "prog")]))
             if outcome != "accept":
                 cells[name] = {"verdict": outcome, "diag": diag}
@@ -441,7 +446,7 @@ class Matrix:
             key = digest(obj)
             if key not in self.linked:
                 refcc, flags = self.refs["gcc"]
-                link = [refcc, *flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj)]
+                link = [refcc, *flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj), *LIBATOMIC]
                 p = self.compile([*link, "-o", str(d / "prog")])
                 self.linked[key] = (
                     run_cell(self.run(d / "prog")) if p.returncode == 0
@@ -598,7 +603,8 @@ def main() -> int:
 
         # fmt: off
         stage(2, "reference compile", [
-            refcc, *refcc_flags, *std, "-fuse-ld=mold", "-O0", "-g", str(src), "-o", str(ref_bin),
+            refcc, *refcc_flags, *std, "-fuse-ld=mold", "-O0", "-g", str(src), *LIBATOMIC,
+            "-o", str(ref_bin),
         ])
         # The UB screen: a test is only a reference if its behavior is
         # defined, so the sanitizers must find nothing, and the reference
@@ -607,7 +613,7 @@ def main() -> int:
         stage(2, "reference UB screen compile", [
             refcc, *refcc_flags, *std, "-fuse-ld=mold", "-O2", "-g",
             "-fsanitize=undefined,address", "-fno-sanitize-recover=all",
-            str(src), "-o", str(screen_bin),
+            str(src), *LIBATOMIC, "-o", str(screen_bin),
         ])
         our_compile = [*our_prefix, *std, str(src), "-o", str(obj)]
         stage(3, f"{CRATE_NAME} compile", our_compile)
@@ -617,7 +623,8 @@ def main() -> int:
             bad(f"{CRATE_NAME} compile succeeded but produced no object")
             return 3
         stage(4, f"link {obj}", [
-            refcc, *refcc_flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj), "-o", str(our_bin),
+            refcc, *refcc_flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj), *LIBATOMIC,
+            "-o", str(our_bin),
         ])
         # fmt: on
 
