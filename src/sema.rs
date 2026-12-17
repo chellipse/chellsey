@@ -1054,9 +1054,22 @@ impl Sema {
 
     pub fn warn_pedantic(&mut self, span: Span, message: impl Into<String>) {
         if self.diag.pedantic_enabled(self.mode.gnu) {
-            self.warnings
-                .push(Warning { span, message: message.into(), pedantic: true });
+            self.warnings.push(Warning {
+                span,
+                message: message.into(),
+                pedantic: true,
+                always: false,
+            });
         }
+    }
+
+    pub fn warn_always(&mut self, span: Span, message: impl Into<String>) {
+        self.warnings.push(Warning {
+            span,
+            message: message.into(),
+            pedantic: false,
+            always: true,
+        });
     }
 
     // N3220 6.2.7p4: each body sees the composite of declarations visible

@@ -87,7 +87,8 @@ impl SourceManager {
         warnings.sort_by_key(|w| (w.span.src, w.span.start, w.span.end));
         let mut any_error = false;
         for w in warnings.iter() {
-            let is_error = opts.warnings_as_errors || (opts.pedantic_errors && w.pedantic);
+            let is_error =
+                opts.warnings_as_errors || (opts.pedantic_errors && (w.pedantic || w.always));
             let level = if is_error {
                 any_error = true;
                 Level::ERROR
@@ -119,6 +120,7 @@ pub struct Warning {
     pub span: Span,
     pub message: String,
     pub pedantic: bool,
+    pub always: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -229,8 +231,14 @@ mod tests {
                     span: src.span(7, 12),
                     message: "second".into(),
                     pedantic: false,
+                    always: true,
                 },
-                Warning { span: src.span(0, 5), message: "first".into(), pedantic: true },
+                Warning {
+                    span: src.span(0, 5),
+                    message: "first".into(),
+                    pedantic: true,
+                    always: false,
+                },
             ]
         };
 
@@ -243,6 +251,14 @@ mod tests {
         assert!(sm.flush_warnings(
             &mut ws,
             DiagOptions { pedantic_errors: true, ..Default::default() },
+        ));
+
+        // An always-on warning is promoted by `-Werror` too, and by
+        // `-pedantic-errors` even though it is not a pedantic warning.
+        let mut ws = make();
+        assert!(sm.flush_warnings(
+            &mut ws,
+            DiagOptions { warnings_as_errors: true, ..Default::default() },
         ));
 
         let mut ws = make();

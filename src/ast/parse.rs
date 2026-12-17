@@ -1180,6 +1180,7 @@ impl Parser {
                 span: complex_span.expect("`_Complex` was seen"),
                 message: "ISO C does not support plain `_Complex` meaning `double _Complex`".into(),
                 pedantic: true,
+                always: false,
             });
         }
         let ty = match base {
