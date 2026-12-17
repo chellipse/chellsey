@@ -47,7 +47,7 @@ impl From<Type> for Slot {
 
 /// One instruction, carrying a source location (ME-1 design update, MIR-MD-1)
 /// so the diagnostic path and the codegen path share one data structure.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Inst {
     pub kind: InstKind,
     pub span: Span,
@@ -288,7 +288,7 @@ impl InstKind {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum InstKind {
     // `%dst = <op> <ty> lhs, rhs`
     IBin {
@@ -425,7 +425,7 @@ pub enum InstKind {
 /// value addresses, called with the signature it carries. A direct
 /// callee's signature is the one its arguments were checked against at
 /// the call site.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Callee {
     Direct(FuncId, Signature),
     Indirect { ptr: Value, sig: Signature },
@@ -460,7 +460,7 @@ impl BlockCall {
 
 /// A basic block's exit. Its successors are reached only through `edges`,
 /// so adding a terminator variant teaches every CFG walk at once.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Terminator {
     Ret(Option<Value>),
     Br(BlockCall),
@@ -603,7 +603,7 @@ pub struct BlockParam {
     pub ty: Type,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Block {
     pub id: BlockId,
     pub params: Vec<BlockParam>,

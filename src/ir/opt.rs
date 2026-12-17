@@ -19,6 +19,7 @@ use crate::types::{Scalar, eval_fneg};
 /// One optimization pass, or `Default`: the default pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pass {
+    Inline,
     Mem2Reg,
     Sccp,
     Simplify,
@@ -28,7 +29,8 @@ pub enum Pass {
     Default,
 }
 
-const PASSES: [(Pass, &str); 7] = [
+const PASSES: [(Pass, &str); 8] = [
+    (Pass::Inline, "inline"),
     (Pass::Mem2Reg, "mem2reg"),
     (Pass::Sccp, "sccp"),
     (Pass::Simplify, "simplify"),
@@ -38,11 +40,12 @@ const PASSES: [(Pass, &str); 7] = [
     (Pass::Default, "default"),
 ];
 
-/// What `--passes=default` runs: promotion, constant propagation, local
-/// simplification and dead code, then the CFG cleanup and redundant load
-/// elimination, after which the merged blocks and forwarded values give
-/// simplify and dce one more round.
-pub const DEFAULT_PIPELINE: [Pass; 8] = [
+/// What `--passes=default` (and so `-O1` and up) runs: inlining, then
+/// promotion, constant propagation, local simplification and dead code,
+/// then the CFG cleanup and redundant load elimination, after which the
+/// merged blocks and forwarded values give simplify and dce one more round.
+pub const DEFAULT_PIPELINE: [Pass; 9] = [
+    Pass::Inline,
     Pass::Mem2Reg,
     Pass::Sccp,
     Pass::Simplify,
@@ -89,9 +92,13 @@ pub fn optimize(prog: &mut Program, passes: &[Pass]) -> Result<(), String> {
         _ => vec![pass],
     });
     for pass in passes {
+        // the one module-level pass
+        if pass == Pass::Inline {
+            super::inline::inline(prog);
+        }
         let Program { decls, funcs, .. } = &mut *prog;
         for func in funcs.iter_mut() {
-            if func.calls_returns_twice(decls) {
+            if pass == Pass::Inline || func.calls_returns_twice(decls) {
                 continue;
             }
             match pass {
@@ -103,7 +110,7 @@ pub fn optimize(prog: &mut Program, passes: &[Pass]) -> Result<(), String> {
                 Pass::LoadElim => {
                     load_elim(func);
                 }
-                Pass::Default => unreachable!("expanded above"),
+                Pass::Inline | Pass::Default => unreachable!("run or expanded above"),
             }
         }
         if cfg!(debug_assertions) {
