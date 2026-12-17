@@ -5675,7 +5675,7 @@ impl Sema {
             let val = ValExpr::complex_cmp(op == BinOp::Ne, lhs, rhs, real, span);
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
         };
-        check_annex_g(fop, lhs.is_complex(), rhs.is_complex(), &span)?;
+        check_annex_g(fop, real, lhs.is_complex(), rhs.is_complex(), &span)?;
         let expr = AggExpr::complex(ComplexKind::Bin { op: fop, lhs, rhs }, real, span);
         Ok(CheckedOptVal::Agg(CheckedAgg {
             expr,
@@ -5746,7 +5746,7 @@ impl Sema {
         match place_real {
             Some(real) => {
                 let rhs = complex_operand(rhs, comp);
-                check_annex_g(fop, true, rhs.is_complex(), &span)?;
+                check_annex_g(fop, comp, true, rhs.is_complex(), &span)?;
                 let update = ComplexKind::Update { lhs: place, op: fop, comp, rhs, yield_val };
                 let expr = AggExpr::complex(update, real, span.clone());
                 Ok(CheckedOptVal::Agg(CheckedAgg {
@@ -5755,7 +5755,7 @@ impl Sema {
                 }))
             }
             None => {
-                check_annex_g(fop, false, true, &span)?;
+                check_annex_g(fop, comp, false, true, &span)?;
                 let rhs = to_complex(rhs, comp);
                 let place_sty = scalar_ty_of(&place_ty);
                 let val = ValExpr::complex_update(
@@ -10530,18 +10530,24 @@ fn operand_as(src: Operand, dst: &CType) -> Result<CheckedVal> {
     }
 }
 
-// Complex multiplication and division (Annex G.5.1): TBD until they follow
-// gcc's infinity and NaN recovery. A real operand on either side of `*`,
-// or a real divisor, needs none.
-fn check_annex_g(op: FBinOp, lhs_complex: bool, rhs_complex: bool, span: &Span) -> Result<()> {
+// Complex multiplication and division needing Annex G's recovery of
+// infinities call libgcc's helpers, which return a `long double _Complex`
+// in st0/st1 (TBD). A real operand of `*`, or a real divisor, needs none.
+fn check_annex_g(
+    op: FBinOp,
+    real: ScalarTy,
+    lhs_complex: bool,
+    rhs_complex: bool,
+    span: &Span,
+) -> Result<()> {
     let recovers = match op {
         FBinOp::Mul => lhs_complex && rhs_complex,
         FBinOp::Div => rhs_complex,
         FBinOp::Add | FBinOp::Sub => false,
     };
-    if recovers {
+    if recovers && real == ScalarTy::LongDouble {
         return Err(span.clone().into_error(anyhow!(
-            "complex multiplication and division are not yet supported (TBD)"
+            "`long double _Complex` multiplication and division are not yet supported (TBD)"
         )));
     }
     Ok(())
@@ -11536,16 +11542,43 @@ fn static_complex(
             (re, float_const_neg(im)?)
         }
         // with a real operand on one side, only the parts it meets change
-        // (Annex G.5.1); complex `*` and `/` are not folded
+        // (Annex G.5.1)
         ComplexKind::Bin { op, lhs, rhs } => {
-            let bin = |l, r| float_const_bin(*op, real, l, r);
-            match (operand(lhs)?, operand(rhs)?, op) {
-                ((a, Some(b)), (c, Some(d)), FBinOp::Add | FBinOp::Sub) => (bin(a, c)?, bin(b, d)?),
-                ((a, Some(b)), (c, None), FBinOp::Add | FBinOp::Sub) => (bin(a, c)?, b),
-                ((a, None), (c, Some(d)), FBinOp::Add) => (bin(a, c)?, d),
-                ((a, None), (c, Some(d)), FBinOp::Sub) => (bin(a, c)?, float_const_neg(d)?),
-                ((a, None), (c, Some(d)), FBinOp::Mul) => (bin(a, c)?, bin(a, d)?),
-                ((a, Some(b)), (c, None), FBinOp::Mul | FBinOp::Div) => (bin(a, c)?, bin(b, c)?),
+            let bin = |op, l, r| float_const_bin(op, real, l, r);
+            match (operand(lhs)?, operand(rhs)?, *op) {
+                ((a, Some(b)), (c, Some(d)), op @ (FBinOp::Add | FBinOp::Sub)) => {
+                    (bin(op, a, c)?, bin(op, b, d)?)
+                }
+                ((a, Some(b)), (c, None), op @ (FBinOp::Add | FBinOp::Sub)) => (bin(op, a, c)?, b),
+                ((a, None), (c, Some(d)), FBinOp::Add) => (bin(FBinOp::Add, a, c)?, d),
+                ((a, None), (c, Some(d)), FBinOp::Sub) => {
+                    (bin(FBinOp::Sub, a, c)?, float_const_neg(d)?)
+                }
+                ((a, None), (c, Some(d)), FBinOp::Mul) => {
+                    (bin(FBinOp::Mul, a, c)?, bin(FBinOp::Mul, a, d)?)
+                }
+                ((a, Some(b)), (c, None), op @ (FBinOp::Mul | FBinOp::Div)) => {
+                    (bin(op, a, c)?, bin(op, b, c)?)
+                }
+                // the formula, as at run time; a NaN part (which the
+                // run time would try to recover) is not folded
+                ((a, Some(b)), (c, Some(d)), FBinOp::Mul) => {
+                    let x = bin(
+                        FBinOp::Sub,
+                        bin(FBinOp::Mul, a, c)?,
+                        bin(FBinOp::Mul, b, d)?,
+                    )?;
+                    let y = bin(
+                        FBinOp::Add,
+                        bin(FBinOp::Mul, a, d)?,
+                        bin(FBinOp::Mul, b, c)?,
+                    )?;
+                    (finite_const(x)?, finite_const(y)?)
+                }
+                ((a, b), (c, Some(d)), FBinOp::Div) => {
+                    let b = b.unwrap_or(StaticConst::Float(0.0));
+                    complex_const_div(real, [a, b, c, d])?
+                }
                 _ => return None,
             }
         }
@@ -11567,6 +11600,48 @@ fn float_const_as(x: StaticConst, from: ScalarTy, to: ScalarTy) -> Option<Static
         (StaticConst::Float(x), _) => StaticConst::Float(x),
         _ => return None,
     })
+}
+
+// a finite floating constant, or `None`
+fn finite_const(x: StaticConst) -> Option<StaticConst> {
+    let finite = match x {
+        StaticConst::Float(x) => x.is_finite(),
+        StaticConst::LongDouble(x) => x.to_float(false).is_finite(),
+        _ => false,
+    };
+    finite.then_some(x)
+}
+
+// `(a+bi)/(c+di)` folded through `long double`, whose extra precision
+// leaves the parts' final rounding to `real` all but correct; only a
+// finite result is folded.
+fn complex_const_div(
+    real: ScalarTy,
+    parts: [StaticConst; 4],
+) -> Option<(StaticConst, StaticConst)> {
+    let wide = |x| match x {
+        StaticConst::Float(x) => Some(F80::from_f64(x)),
+        StaticConst::LongDouble(x) => Some(x),
+        _ => None,
+    };
+    let [a, b, c, d] = [
+        wide(parts[0])?,
+        wide(parts[1])?,
+        wide(parts[2])?,
+        wide(parts[3])?,
+    ];
+    let denom = c * c + d * d;
+    let re = (a * c + b * d) / denom;
+    let im = (b * c - a * d) / denom;
+    let narrow = |x: F80| {
+        let x = match real {
+            ScalarTy::LongDouble => StaticConst::LongDouble(x),
+            ScalarTy::Float => StaticConst::Float(x.to_float(true)),
+            _ => StaticConst::Float(x.to_float(false)),
+        };
+        finite_const(x)
+    };
+    Some((narrow(re)?, narrow(im)?))
 }
 
 fn float_const_neg(x: StaticConst) -> Option<StaticConst> {

@@ -23,7 +23,7 @@ use crate::checked::{
 use crate::diagnostic::Span;
 use crate::types::{AggBytes, BitField, Id};
 use crate::types::{LoopId, ObjId, SwitchId};
-use std::cell::Cell;
+use std::cell::RefCell;
 
 /// A lowered place: where a read loads from and a write stores to. `Mem`
 /// holds an already-evaluated pointer, so a read-modify-write (`*p += n`,
@@ -80,21 +80,77 @@ pub fn build(program: &checked::Program) -> Program {
     // inliner (which may copy it into callers) but is dropped before
     // emission, and uses that were not inlined refer to the external
     // definition another translation unit provides.
-    let libatomic = LibAtomic { base: decls.len(), used: Cell::new(false) };
+    let runtime = Runtime { base: decls.len(), used: RefCell::new(Vec::new()) };
     let funcs = program
         .funcs()
         .iter()
-        .map(|f| function(&decls, &libatomic, program.info().labels(), f))
+        .map(|f| function(&decls, &runtime, program.info().labels(), f))
         .collect();
-    // the libatomic entry points take the ids reserved for them, declared
-    // only if some access called one
-    if libatomic.used.get() {
-        for f in LibAtomicFn::ALL {
-            let pushed = decls.push(f.decl());
-            debug_assert_eq!(pushed, libatomic.id(f));
-        }
+    // the runtime functions take the ids handed out as they were first
+    // called, and only those are declared
+    for decl in runtime.used.into_inner() {
+        decls.push(decl);
     }
     Program { decls, globals, funcs }
+}
+
+// The functions generated code calls without a declaration in the
+// program: libatomic's generic entry points and libgcc's complex
+// arithmetic helpers. Each takes the next id after sema's functions when
+// it is first called.
+struct Runtime {
+    base: usize,
+    used: RefCell<Vec<FuncDecl>>,
+}
+
+impl Runtime {
+    fn id(&self, decl: FuncDecl) -> FuncId {
+        let mut used = self.used.borrow_mut();
+        let index = match used.iter().position(|d| d.name == decl.name) {
+            Some(index) => index,
+            None => {
+                used.push(decl);
+                used.len() - 1
+            }
+        };
+        FuncId::from_index(self.base + index)
+    }
+}
+
+fn external_decl(name: &str, sig: Signature) -> FuncDecl {
+    FuncDecl {
+        name: name.to_owned(),
+        sig,
+        linkage: Linkage::External,
+        weak: false,
+        returns_twice: false,
+        always_inline: false,
+        no_inline: false,
+        inline_only: false,
+    }
+}
+
+// libgcc's `__mulsc3`/`__muldc3`/`__mulxc3` and `__divsc3`/... : `a+bi`
+// times or over `c+di`, the four parts passed as reals, with Annex G's
+// recovery of infinities from NaN results
+fn libgcc_complex_decl(op: FBinOp, real: ScalarTy) -> FuncDecl {
+    let mode = match real {
+        ScalarTy::Float => "s",
+        ScalarTy::Double => "d",
+        _ => "x",
+    };
+    let op = if op == FBinOp::Mul { "mul" } else { "div" };
+    let ty = CType::Complex(Box::new(match real {
+        ScalarTy::Float => CType::Float,
+        ScalarTy::Double => CType::Double,
+        _ => CType::LongDouble,
+    }));
+    let ret = record_param(&ty, complex_layout(real));
+    let params = vec![abi_param(real); 4];
+    external_decl(
+        &format!("__{op}{mode}c3"),
+        Signature { params, ret: Some(ret), variadic: false },
+    )
 }
 
 // An atomic object whose size is not 1, 2, 4 or 8 bytes is accessed
@@ -147,27 +203,7 @@ impl LibAtomicFn {
     }
 
     fn decl(self) -> FuncDecl {
-        FuncDecl {
-            name: self.name().to_owned(),
-            sig: self.sig(),
-            linkage: Linkage::External,
-            weak: false,
-            returns_twice: false,
-            always_inline: false,
-            no_inline: false,
-            inline_only: false,
-        }
-    }
-}
-
-struct LibAtomic {
-    base: usize,
-    used: Cell<bool>,
-}
-
-impl LibAtomic {
-    fn id(&self, f: LibAtomicFn) -> FuncId {
-        FuncId::from_index(self.base + f as usize)
+        external_decl(self.name(), self.sig())
     }
 }
 
@@ -294,12 +330,12 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
 
 fn function(
     decls: &IdTable<FuncId, FuncDecl>,
-    libatomic: &LibAtomic,
+    runtime: &Runtime,
     labels: &IdTable<LabelId, LabelInfo>,
     func: &checked::Function,
 ) -> Function {
     let decl = &decls[func.id()];
-    let mut g = FnGen::new(decls, libatomic, labels);
+    let mut g = FnGen::new(decls, runtime, labels);
 
     // Parameters occupy the leading locals in declaration order, including unnamed ones.
     for p in func.params() {
@@ -348,7 +384,7 @@ fn function(
 
 struct FnGen<'a> {
     decls: &'a IdTable<FuncId, FuncDecl>,
-    libatomic: &'a LibAtomic,
+    runtime: &'a Runtime,
     labels: &'a IdTable<LabelId, LabelInfo>,
     locals: Vec<LocalDecl>,
     local_slots: IdMap<ObjId, LocalId>,
@@ -370,12 +406,12 @@ struct FnGen<'a> {
 impl<'a> FnGen<'a> {
     fn new(
         decls: &'a IdTable<FuncId, FuncDecl>,
-        libatomic: &'a LibAtomic,
+        runtime: &'a Runtime,
         labels: &'a IdTable<LabelId, LabelInfo>,
     ) -> Self {
         Self {
             decls,
-            libatomic,
+            runtime,
             labels,
             locals: Vec::new(),
             local_slots: IdMap::new(),
@@ -2365,6 +2401,21 @@ impl<'a> FnGen<'a> {
         (c, d): (Value, Option<Value>),
         span: &Span,
     ) -> (Value, Option<Value>) {
+        match (op, b, d) {
+            (FBinOp::Mul, Some(b), Some(d)) => {
+                let (re, im) = self.complex_mul(items, real, [a, b, c, d], span);
+                return (re, Some(im));
+            }
+            // gcc divides by a complex value only through libgcc, a real
+            // dividend's imaginary part a positive zero
+            (FBinOp::Div, b, Some(d)) => {
+                let b = b.unwrap_or(Value::FConst(0.0));
+                let addr = self.libgcc_complex_call(items, op, real, [a, b, c, d], span);
+                let (re, im) = self.complex_parts(items, addr, real, false, span);
+                return (re, Some(im));
+            }
+            _ => {}
+        }
         let re = self.emit_float_bin(items, op, a, c, real, span);
         let im = match (op, b, d) {
             (FBinOp::Add | FBinOp::Sub, Some(b), Some(d)) => {
@@ -2378,11 +2429,49 @@ impl<'a> FnGen<'a> {
             }
             (FBinOp::Mul, None, Some(d)) => Some(self.emit_float_bin(items, op, a, d, real, span)),
             (_, None, None) => None,
-            (FBinOp::Mul | FBinOp::Div, _, Some(_)) => {
-                unreachable!("sema rejects complex `*` and `/` (TBD)")
-            }
+            (FBinOp::Mul | FBinOp::Div, _, Some(_)) => unreachable!("handled above"),
         };
         (re, im)
+    }
+
+    // `(a+bi)(c+di)` (Annex G.5.1), as gcc computes it: the textbook
+    // formula, and only when both parts of that come out NaN (either one
+    // is NaN: the helper checks both) libgcc's `__mul?c3`, which recovers
+    // the infinities the formula lost.
+    fn complex_mul(
+        &mut self,
+        items: &mut Vec<Item>,
+        real: ScalarTy,
+        [a, b, c, d]: [Value; 4],
+        span: &Span,
+    ) -> (Value, Value) {
+        let ac = self.emit_float_bin(items, FBinOp::Mul, a, c, real, span);
+        let bd = self.emit_float_bin(items, FBinOp::Mul, b, d, real, span);
+        let ad = self.emit_float_bin(items, FBinOp::Mul, a, d, real, span);
+        let bc = self.emit_float_bin(items, FBinOp::Mul, b, c, real, span);
+        let x = self.emit_float_bin(items, FBinOp::Sub, ac, bd, real, span);
+        let y = self.emit_float_bin(items, FBinOp::Add, ad, bc, real, span);
+        let x_nan = self.emit_fcmp(items, FPred::UNe, x, x, real, span);
+        let y_nan = self.emit_fcmp(items, FPred::UNe, y, y, real, span);
+        let int = ScalarTy::Int(IntTy::Int);
+        let nan = self.emit_int_bin(items, IBinOp::Or, x_nan, y_nan, int, span);
+        let slot = self.new_local(agg_storage_ty(complex_layout(real)), false);
+        let mut recover = Vec::new();
+        let res = self.libgcc_complex_call(&mut recover, FBinOp::Mul, real, [a, b, c, d], span);
+        let parts = self.complex_parts(&mut recover, res, real, false, span);
+        let dst = self.place_addr(&mut recover, &HirPlace::Slot(slot), span);
+        self.store_complex(&mut recover, dst, parts, real, false, span);
+        let mut plain = Vec::new();
+        let dst = self.place_addr(&mut plain, &HirPlace::Slot(slot), span);
+        self.store_complex(&mut plain, dst, (x, y), real, false, span);
+        let id = self.new_region_id();
+        items.push(Item::Region(Region {
+            id,
+            kind: RegionKind::If { cond: nan, then: recover, els: plain },
+            span: span.clone(),
+        }));
+        let addr = self.place_addr(items, &HirPlace::Slot(slot), span);
+        self.complex_parts(items, addr, real, false, span)
     }
 
     // The parts of a complex operation's value.
@@ -2634,18 +2723,41 @@ impl<'a> FnGen<'a> {
         rest: &[Value],
         span: &Span,
     ) -> Option<Value> {
-        self.libatomic.used.set(true);
         let sig = f.sig();
         let dst = sig.ret.is_some().then(|| self.new_temp());
         let mut args = vec![Value::Const(size as i64)];
         args.extend_from_slice(rest);
-        let callee = Callee::Direct(self.libatomic.id(f), sig);
+        let callee = Callee::Direct(self.runtime.id(f.decl()), sig);
         self.emit(
             items,
             InstKind::Call { dst, callee, args, varargs: Vec::new() },
             span,
         );
         dst.map(Value::Temp)
+    }
+
+    // libgcc's complex `*` or `/` of `a+bi` and `c+di`: the address of
+    // the storage its result returns in
+    fn libgcc_complex_call(
+        &mut self,
+        items: &mut Vec<Item>,
+        op: FBinOp,
+        real: ScalarTy,
+        args: [Value; 4],
+        span: &Span,
+    ) -> Value {
+        let decl = libgcc_complex_decl(op, real);
+        let sig = decl.sig.clone();
+        let callee = Callee::Direct(self.runtime.id(decl), sig);
+        let dst = self.new_temp();
+        let call = InstKind::Call {
+            dst: Some(dst),
+            callee,
+            args: args.to_vec(),
+            varargs: Vec::new(),
+        };
+        self.emit(items, call, span);
+        Value::Temp(dst)
     }
 
     // the address of a fresh buffer for an atomic object's value
