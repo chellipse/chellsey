@@ -6705,6 +6705,12 @@ impl Sema {
                     | "__builtin_nan"
                     | "__builtin_nanf"
                     | "__builtin_nanl"
+                    | "__builtin_isgreater"
+                    | "__builtin_isgreaterequal"
+                    | "__builtin_isless"
+                    | "__builtin_islessequal"
+                    | "__builtin_islessgreater"
+                    | "__builtin_isunordered"
             )
     }
 
@@ -6998,6 +7004,54 @@ impl Sema {
                     CType::LongDouble,
                     ConstVal::NotIce,
                 )))
+            }
+            // The `<math.h>` quiet comparisons (7.12.14): glibc's macros
+            // expand to these builtins. Both operands undergo the usual
+            // arithmetic conversions to a floating common type (an integer
+            // operand converts to the other's floating type, as for the
+            // relational operators); at least one operand must be floating,
+            // as gcc and clang require. The comparison is the unordered
+            // (quiet) one the backend already selects for every floating
+            // comparison, so a quiet NaN operand raises no FE_INVALID: the
+            // ordered predicates are false when unordered, `islessgreater`
+            // is ordered-and-unequal (`ONe`) and `isunordered` is `Uno`.
+            "__builtin_isgreater"
+            | "__builtin_isgreaterequal"
+            | "__builtin_isless"
+            | "__builtin_islessequal"
+            | "__builtin_islessgreater"
+            | "__builtin_isunordered" => {
+                arity(2, &args)?;
+                let mut args = args.into_iter();
+                let l = self.check_val(args.next().unwrap())?;
+                let r = self.check_val(args.next().unwrap())?;
+                let arithmetic =
+                    |v: &CheckedVal| matches!(v.val_ty(), ValTy::Int(_) | ValTy::Float(_));
+                let floating = |v: &CheckedVal| matches!(v.val_ty(), ValTy::Float(_));
+                if !arithmetic(&l) || !arithmetic(&r) || (!floating(&l) && !floating(&r)) {
+                    return Err(span.clone().into_error(anyhow!(
+                        "`{name}` requires floating-point operands (got `{}` and `{}`)",
+                        l.to_ctype(),
+                        r.to_ctype()
+                    )));
+                }
+                let pred = match name {
+                    "__builtin_isgreater" => FPred::OGt,
+                    "__builtin_isgreaterequal" => FPred::OGe,
+                    "__builtin_isless" => FPred::OLt,
+                    "__builtin_islessequal" => FPred::OLe,
+                    "__builtin_islessgreater" => FPred::ONe,
+                    _ => FPred::Uno,
+                };
+                let ty = float_ctype(float_common(l.scalar_ty(), r.scalar_ty()));
+                let l = convert_val(l, ty.clone());
+                let r = convert_val(r, ty);
+                let val = ValExpr::float_cmp(pred, l.val, r.val, span.clone());
+                let const_val = match static_const(&val, self.info.statics()) {
+                    Some(StaticConst::Int(v)) => ConstVal::Known(v),
+                    _ => ConstVal::NotIce,
+                };
+                Ok(CheckedOptVal::Val(CheckedVal::int(val, const_val)))
             }
             // glibc's `__signbit` returns the sign byte (0x80), but the
             // builtin (and C's `signbit`) must yield exactly 0 or 1:
@@ -10682,6 +10736,8 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
                 FPred::OLe => matches!(order, Some(Ordering::Less | Ordering::Equal)),
                 FPred::OGt => order == Some(Ordering::Greater),
                 FPred::OGe => matches!(order, Some(Ordering::Greater | Ordering::Equal)),
+                FPred::ONe => matches!(order, Some(Ordering::Less | Ordering::Greater)),
+                FPred::Uno => order.is_none(),
             };
             Some(StaticConst::Int(holds as i64))
         }
@@ -10705,6 +10761,8 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
                 FPred::OLe => l <= r,
                 FPred::OGt => l > r,
                 FPred::OGe => l >= r,
+                FPred::ONe => l < r || l > r,
+                FPred::Uno => l.is_nan() || r.is_nan(),
             };
             Some(StaticConst::Int(holds as i64))
         }
@@ -11478,6 +11536,67 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "call to undeclared function `__builtin_wibble`"
+        );
+    }
+
+    #[test]
+    fn quiet_comparison_builtins_lower_to_unordered_predicates() {
+        // The six `<math.h>` quiet comparisons are floating comparisons
+        // under the usual arithmetic conversions (an integer operand
+        // converts to the floating common type); `islessgreater` is the
+        // ordered-and-unequal predicate and `isunordered` the unordered
+        // one, the other four the ordered relational predicates.
+        let program = analyze(
+            "int a(double x, double y) { return __builtin_isgreater(x, y); }\n\
+             int b(float x, long double y) { return __builtin_isgreaterequal(x, y); }\n\
+             int c(double x, int y) { return __builtin_isless(x, y); }\n\
+             int d(long double x, float y) { return __builtin_islessequal(x, y); }\n\
+             int e(float x, float y) { return __builtin_islessgreater(x, y); }\n\
+             int f(double x, double y) { return __builtin_isunordered(x, y); }",
+        )
+        .unwrap();
+        let preds: Vec<FPred> = program
+            .funcs()
+            .iter()
+            .map(|f| {
+                let checked::StmtKind::Return(Some(ret)) = &f.body()[0].kind() else {
+                    panic!("expected a value return");
+                };
+                let ValExprKind::FloatCmp { pred, .. } = ret.kind() else {
+                    panic!("expected a float comparison, got {ret:?}");
+                };
+                *pred
+            })
+            .collect();
+        assert_eq!(
+            preds,
+            [
+                FPred::OGt,
+                FPred::OGe,
+                FPred::OLt,
+                FPred::OLe,
+                FPred::ONe,
+                FPred::Uno,
+            ]
+        );
+        // floating literals fold in constant expressions, as gcc allows
+        analyze(
+            "_Static_assert(__builtin_isgreater(2.0, 1.0), \"gt\");\n\
+             _Static_assert(__builtin_islessgreater(1.0L, 2.0L), \"lg\");\n\
+             _Static_assert(__builtin_isunordered(__builtin_nan(\"\"), 1.0f), \"uno\");\n\
+             static const int folded = __builtin_islessequal(2, 2.0);\n\
+             int arr[__builtin_isgreater(3.0, 2.0) + 1];",
+        )
+        .unwrap();
+        let err = analyze("int f(void) { return __builtin_isgreater(2, 1); }").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "`__builtin_isgreater` requires floating-point operands (got `int` and `int`)"
+        );
+        let err = analyze("int f(void) { return __builtin_isless(1.0); }").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "`__builtin_isless` takes 2 argument(s), but 1 given"
         );
     }
 

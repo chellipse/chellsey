@@ -78,6 +78,10 @@ STAGE_TIMEOUT = 10 * TIMEOUT_SCALE  # seconds each compile/link gets: a hung com
 # when it drives the link). As-needed, so other programs don't depend on it.
 LIBATOMIC = ["-Wl,--push-state,--as-needed", "-latomic", "-Wl,--pop-state"]
 
+# Likewise libm, for the tests that call <math.h>/<fenv.h> library
+# functions (the fenv exception flags live there, not in libc).
+LIBM = ["-Wl,--push-state,--as-needed", "-lm", "-Wl,--pop-state"]
+
 # Invoked outside the dev shell (no REFCC in the environment)? Re-enter it.
 if "REFCC" not in os.environ:
     me = Path(__file__).resolve()
@@ -424,7 +428,7 @@ class Matrix:
         cells = {}
         for name, (cc, flags) in self.refs.items():
             d = self.fresh(name)
-            built = [cc, *flags, std, "-fuse-ld=mold", str(src), *LIBATOMIC]
+            built = [cc, *flags, std, "-fuse-ld=mold", str(src), *LIBATOMIC, *LIBM]
             outcome, diag = compile_outcome(self.compile([*built, "-O0", "-o", str(d / "prog")]))
             if outcome != "accept":
                 cells[name] = {"verdict": outcome, "diag": diag}
@@ -446,7 +450,7 @@ class Matrix:
             key = digest(obj)
             if key not in self.linked:
                 refcc, flags = self.refs["gcc"]
-                link = [refcc, *flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj), *LIBATOMIC]
+                link = [refcc, *flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj), *LIBATOMIC, *LIBM]
                 p = self.compile([*link, "-o", str(d / "prog")])
                 self.linked[key] = (
                     run_cell(self.run(d / "prog")) if p.returncode == 0
@@ -603,7 +607,7 @@ def main() -> int:
 
         # fmt: off
         stage(2, "reference compile", [
-            refcc, *refcc_flags, *std, "-fuse-ld=mold", "-O0", "-g", str(src), *LIBATOMIC,
+            refcc, *refcc_flags, *std, "-fuse-ld=mold", "-O0", "-g", str(src), *LIBATOMIC, *LIBM,
             "-o", str(ref_bin),
         ])
         # The UB screen: a test is only a reference if its behavior is
@@ -613,7 +617,7 @@ def main() -> int:
         stage(2, "reference UB screen compile", [
             refcc, *refcc_flags, *std, "-fuse-ld=mold", "-O2", "-g",
             "-fsanitize=undefined,address", "-fno-sanitize-recover=all",
-            str(src), *LIBATOMIC, "-o", str(screen_bin),
+            str(src), *LIBATOMIC, *LIBM, "-o", str(screen_bin),
         ])
         our_compile = [*our_prefix, *std, str(src), "-o", str(obj)]
         stage(3, f"{CRATE_NAME} compile", our_compile)
@@ -623,7 +627,7 @@ def main() -> int:
             bad(f"{CRATE_NAME} compile succeeded but produced no object")
             return 3
         stage(4, f"link {obj}", [
-            refcc, *refcc_flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj), *LIBATOMIC,
+            refcc, *refcc_flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj), *LIBATOMIC, *LIBM,
             "-o", str(our_bin),
         ])
         # fmt: on

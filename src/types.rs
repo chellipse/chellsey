@@ -737,7 +737,9 @@ pub enum FBinOp {
 
 /// Floating comparison predicates (ME-6), NaN behaviour explicit in the name:
 /// the ordered `O*` predicates are false when either operand is NaN, `UNe`
-/// (C's `!=`) is true. Result of an `fcmp` is a 0/1 `int`.
+/// (C's `!=`) is true, `ONe` is the ordered `!=` and `Uno` is true exactly
+/// when either operand is NaN (the `<math.h>` quiet comparisons, 7.12.14).
+/// Result of an `fcmp` is a 0/1 `int`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FPred {
     OEq,
@@ -746,6 +748,8 @@ pub enum FPred {
     OLe,
     OGt,
     OGe,
+    ONe,
+    Uno,
 }
 
 /// Strictness of a floating-point instruction (MIR-TY-6): every FP op carries
@@ -1039,6 +1043,8 @@ impl FPred {
             FPred::OLe => a <= b,
             FPred::OGt => a > b,
             FPred::OGe => a >= b,
+            FPred::ONe => a < b || a > b,
+            FPred::Uno => a.is_nan() || b.is_nan(),
         }
     }
 }
@@ -1425,6 +1431,8 @@ impl fmt::Display for FPred {
             FPred::OLe => "ole",
             FPred::OGt => "ogt",
             FPred::OGe => "oge",
+            FPred::ONe => "one",
+            FPred::Uno => "uno",
         })
     }
 }

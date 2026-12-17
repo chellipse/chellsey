@@ -2259,7 +2259,7 @@ impl VFuncSel<'_> {
     fn vfcmp_result(&self, pred: FPred, cc: Cc, rt: Reg, code: &mut Vec<MInst>) {
         code.push(MInst::SetCc { cc, dst: rt });
         match pred {
-            FPred::OEq => {
+            FPred::OEq | FPred::ONe => {
                 code.push(MInst::SetCc { cc: Cc::Np, dst: Reg::Rcx });
                 code.push(MInst::Alu { op: AluOp::And, dst: rt, src: Reg::Rcx });
             }
@@ -3907,6 +3907,20 @@ impl VFuncSel<'_> {
                     }
                 }
             }
+            FPred::ONe => {
+                // true iff ordered and not-equal (ZF clear, PF clear)
+                if then_next {
+                    code.push(MInst::JmpCc { cc: Cc::E, target: self.edge_label_v(else_bb) });
+                    code.push(MInst::JmpCc { cc: Cc::P, target: self.edge_label_v(else_bb) });
+                } else {
+                    code.push(MInst::JmpCc { cc: Cc::P, target: self.edge_label_v(else_bb) });
+                    code.push(MInst::JmpCc { cc: Cc::Ne, target: self.edge_label_v(then_bb) });
+                    self.edge_moves_v(else_bb, code)?;
+                    if !else_next {
+                        code.push(MInst::Jmp(LabelId::from(else_bb.block)));
+                    }
+                }
+            }
             FPred::UNe => {
                 // true iff unordered or not-equal (the dual of OEq)
                 if then_next {
@@ -4508,6 +4522,8 @@ fn fcmp_flags(pred: FPred) -> (bool, Cc) {
         FPred::OLe => (true, Cc::Ae),
         FPred::OEq => (false, Cc::E),
         FPred::UNe => (false, Cc::Ne),
+        FPred::ONe => (false, Cc::Ne),
+        FPred::Uno => (false, Cc::P),
     }
 }
 
@@ -6514,6 +6530,8 @@ mod tests {
                 FPred::OLe,
                 FPred::OGt,
                 FPred::OGe,
+                FPred::ONe,
+                FPred::Uno,
             ];
             for (k, pred) in preds.into_iter().enumerate() {
                 let name = format!("fcmp{k}_{ty}");
@@ -7166,6 +7184,8 @@ int main(void) {
             ("f_ole", make_fcmp_br(FPred::OLe)),
             ("f_ogt", make_fcmp_br(FPred::OGt)),
             ("f_oge", make_fcmp_br(FPred::OGe)),
+            ("f_one", make_fcmp_br(FPred::ONe)),
+            ("f_uno", make_fcmp_br(FPred::Uno)),
         ]);
         let driver = r#"
 #include <math.h>
@@ -7177,6 +7197,7 @@ extern int64_t int_br(int64_t, int64_t);
 extern int64_t f_oeq(double, double), f_une(double, double);
 extern int64_t f_olt(double, double), f_ole(double, double);
 extern int64_t f_ogt(double, double), f_oge(double, double);
+extern int64_t f_one(double, double), f_uno(double, double);
 
 int main(void) {
     if (int_br(-5, 3) != 10 || int_br(3, 3) != 20 || int_br(5, 3) != 20) exit(1);
@@ -7190,6 +7211,8 @@ int main(void) {
             if (f_ole(a, b) != (a <= b)) exit(5);
             if (f_ogt(a, b) != (a > b)) exit(6);
             if (f_oge(a, b) != (a >= b)) exit(7);
+            if (f_one(a, b) != ((a < b || a > b) ? 1 : 0)) exit(8);
+            if (f_uno(a, b) != ((a != a || b != b) ? 1 : 0)) exit(9);
         }
     }
     puts("ok");
