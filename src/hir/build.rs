@@ -474,6 +474,30 @@ impl<'a> FnGen<'a> {
                 self.emit(items, InstKind::VaArg { dst, ap, param }, span);
                 Value::Temp(dst)
             }
+            AggExprKind::AtomicLoad { ptr, order } => {
+                let addr = self.val(items, ptr);
+                let layout = e.layout();
+                let int_ty = int_ty_for_size(layout.size as usize);
+                let bits = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::AtomicLoad {
+                        dst: bits,
+                        addr,
+                        ty: int_ty,
+                        signed: false,
+                        order: *order,
+                    },
+                    span,
+                );
+                let slot = self.new_local(
+                    Type::Agg { size: layout.size as usize, align: layout.align as usize },
+                    false,
+                );
+                let dst = self.place_addr(items, &HirPlace::Slot(slot), span);
+                self.store_ptr_raw(items, dst, Value::Temp(bits), int_ty, span);
+                dst
+            }
             // an aggregate result's storage belongs to the call (the ABI
             // decides where it lives); its `dst` is that storage's address
             AggExprKind::Call { callee, args } => {
@@ -1476,6 +1500,58 @@ impl<'a> FnGen<'a> {
                     span: span.clone(),
                 }));
             }
+            VoidExprKind::AtomicStoreVal { ptr, val, order } => {
+                let addr = self.val(items, ptr);
+                let v = self.val(items, val);
+                self.atomic_store_scalar(items, addr, v, val.ty(), *order, span);
+            }
+            VoidExprKind::AtomicStoreAgg { ptr, val, order } => {
+                let addr = self.val(items, ptr);
+                let src = self.agg(items, val);
+                let int_ty = int_ty_for_size(val.layout().size as usize);
+                let bits = self.load_ptr_raw(items, src, int_ty, span);
+                self.emit(
+                    items,
+                    InstKind::AtomicStore { addr, val: bits, ty: int_ty, order: *order },
+                    span,
+                );
+            }
+            VoidExprKind::AtomicLoadMem { ptr, ret, size, order } => {
+                let addr = self.val(items, ptr);
+                let dst = self.val(items, ret);
+                let int_ty = int_ty_for_size(*size as usize);
+                let bits = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::AtomicLoad {
+                        dst: bits,
+                        addr,
+                        ty: int_ty,
+                        signed: false,
+                        order: *order,
+                    },
+                    span,
+                );
+                self.store_ptr_raw(items, dst, Value::Temp(bits), int_ty, span);
+            }
+            VoidExprKind::AtomicStoreMem { ptr, val, size, order } => {
+                let addr = self.val(items, ptr);
+                let src = self.val(items, val);
+                let int_ty = int_ty_for_size(*size as usize);
+                let bits = self.load_ptr_raw(items, src, int_ty, span);
+                self.emit(
+                    items,
+                    InstKind::AtomicStore { addr, val: bits, ty: int_ty, order: *order },
+                    span,
+                );
+            }
+            VoidExprKind::AtomicFence { order, signal } => {
+                self.emit(
+                    items,
+                    InstKind::AtomicFence { order: *order, signal: *signal },
+                    span,
+                );
+            }
         }
     }
 
@@ -1752,6 +1828,23 @@ impl<'a> FnGen<'a> {
                 self.emit(items, InstKind::Alloca { dst, size, align: 16 }, span);
                 Value::Temp(dst)
             }
+            ValExprKind::AtomicLoad { ptr, order } => {
+                let addr = self.val(items, ptr);
+                self.atomic_load_scalar(items, addr, ty, *order, span)
+            }
+            ValExprKind::AtomicXchg { ptr, val, order } => {
+                let addr = self.val(items, ptr);
+                let v = self.val(items, val);
+                let int_ty = if ty.is_float() {
+                    int_ty_for_size(ty.machine_ty().size())
+                } else {
+                    ty.machine_ty()
+                };
+                let signed = !ty.is_float() && ty.is_signed();
+                let bits = self.scalar_to_bits(items, v, ty, span);
+                let old = self.atomic_xchg_raw(items, addr, bits, int_ty, signed, *order, span);
+                self.bits_to_scalar(items, old, ty, span)
+            }
         }
     }
 
@@ -1873,6 +1966,51 @@ impl<'a> FnGen<'a> {
         self.emit(
             items,
             InstKind::LoadPtr { dst, addr, ty: int_ty, signed: false, volatile: false },
+            span,
+        );
+        Value::Temp(dst)
+    }
+
+    fn load_ptr_raw(&mut self, items: &mut Vec<Item>, addr: Value, ty: Type, span: &Span) -> Value {
+        let dst = self.new_temp();
+        self.emit(
+            items,
+            InstKind::LoadPtr { dst, addr, ty, signed: false, volatile: false },
+            span,
+        );
+        Value::Temp(dst)
+    }
+
+    fn store_ptr_raw(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        val: Value,
+        ty: Type,
+        span: &Span,
+    ) {
+        self.emit(
+            items,
+            InstKind::StorePtr { addr, val, ty, volatile: false },
+            span,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn atomic_xchg_raw(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        val: Value,
+        ty: Type,
+        signed: bool,
+        order: AtomicOrder,
+        span: &Span,
+    ) -> Value {
+        let dst = self.new_temp();
+        self.emit(
+            items,
+            InstKind::AtomicXchg { dst, addr, val, ty, signed, order },
             span,
         );
         Value::Temp(dst)

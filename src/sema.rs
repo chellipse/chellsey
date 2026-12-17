@@ -20,9 +20,9 @@ use crate::checked::{
 };
 use crate::diagnostic::{DiagOptions, Error, Span, Warning};
 use crate::types::{
-    BitField, DataReloc, DeclId, F80, FBinOp, FPred, FuncId, FxHashMap, FxHashSet, GlobalId,
-    GlobalInit, IBinOp, IPred, Id, IdTable, LabelId, LangMode, Linkage, LoopId, ObjId, RelocTarget,
-    Std, StrEnc, SwitchId, Type,
+    AtomicOrder, BitField, DataReloc, DeclId, F80, FBinOp, FPred, FuncId, FxHashMap, FxHashSet,
+    GlobalId, GlobalInit, IBinOp, IPred, Id, IdTable, LabelId, LangMode, Linkage, LoopId, ObjId,
+    RelocTarget, Std, StrEnc, SwitchId, Type,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -6989,6 +6989,335 @@ impl Sema {
         }
     }
 
+    fn is_atomic_builtin(name: &str) -> bool {
+        matches!(
+            name,
+            "__atomic_load_n"
+                | "__atomic_load"
+                | "__atomic_store_n"
+                | "__atomic_store"
+                | "__atomic_thread_fence"
+                | "__atomic_signal_fence"
+                | "__atomic_test_and_set"
+                | "__atomic_clear"
+                | "__atomic_is_lock_free"
+                | "__atomic_always_lock_free"
+        )
+    }
+
+    fn check_atomic_order(
+        &mut self,
+        expr: Expr,
+        name: &str,
+    ) -> Result<(AtomicOrder, Option<VoidExpr>)> {
+        let span = expr.span.clone();
+        let v = self.check_val(expr)?;
+        if v.scalar_ty().int().is_none() {
+            return Err(span.into_error(anyhow!(
+                "memory order argument to `{name}` must have integer type"
+            )));
+        }
+        if let ConstVal::Known(k) = v.const_val {
+            let order = match k & 0xffff {
+                0 => AtomicOrder::Relaxed,
+                1 => AtomicOrder::Consume,
+                2 => AtomicOrder::Acquire,
+                3 => AtomicOrder::Release,
+                4 => AtomicOrder::AcqRel,
+                _ => AtomicOrder::SeqCst,
+            };
+            let se = (!matches!(v.val.kind(), ValExprKind::IntLit(_)))
+                .then(|| VoidExpr::discard(v.val, span));
+            Ok((order, se))
+        } else {
+            Ok((AtomicOrder::SeqCst, Some(VoidExpr::discard(v.val, span))))
+        }
+    }
+
+    fn check_atomic_ptr(
+        &mut self,
+        expr: Expr,
+        name: &str,
+        writable: bool,
+    ) -> Result<(ValExpr, CType, Layout)> {
+        let span = expr.span.clone();
+        let v = self.check_val(expr)?;
+        let ValTy::Ptr(pointee) = v.val_ty() else {
+            return Err(span.into_error(anyhow!("first argument to `{name}` must be a pointer")));
+        };
+        let pointee = pointee.clone();
+        if writable
+            && (pointee.quals().contains(Quals::CONST)
+                || pointee.record().is_some_and(|r| r.0.has_const_member()))
+        {
+            return Err(span.into_error(anyhow!("cannot modify read-only object in `{name}`")));
+        }
+        if matches!(pointee.unatomic(), CType::Array(..) | CType::Func(_)) {
+            return Err(span.into_error(anyhow!("invalid pointer target `{pointee}` in `{name}`")));
+        }
+        let Some(layout) = pointee.layout() else {
+            return Err(span.into_error(anyhow!(
+                "pointer to incomplete type `{pointee}` in `{name}`"
+            )));
+        };
+        if !matches!(layout.size, 1 | 2 | 4 | 8) {
+            return Err(span.into_error(anyhow!(
+                "atomic access to {}-byte `{pointee}` is not yet supported (TBD)",
+                layout.size
+            )));
+        }
+        Ok((v.val, pointee, layout))
+    }
+
+    fn check_atomic_peer_ptr(
+        &mut self,
+        expr: Expr,
+        expected: &CType,
+        name: &str,
+        writable: bool,
+    ) -> Result<ValExpr> {
+        let span = expr.span.clone();
+        let v = self.check_val(expr)?;
+        let ValTy::Ptr(pointee) = v.val_ty() else {
+            return Err(span.into_error(anyhow!("argument to `{name}` must be a pointer")));
+        };
+        let pointee = pointee.clone();
+        if writable && pointee.quals().contains(Quals::CONST) {
+            return Err(span.into_error(anyhow!(
+                "cannot write through pointer to `const` in `{name}`"
+            )));
+        }
+        if *pointee.unatomic() != CType::Void {
+            let same_size = pointee.layout().map(|l| l.size) == expected.layout().map(|l| l.size);
+            if !same_size
+                || !pointee
+                    .unatomic()
+                    .compatible_ignoring_quals(expected.unatomic())
+            {
+                return Err(span.into_error(anyhow!(
+                    "incompatible pointer type `{pointee} *` in `{name}` (expected `{expected} *`)"
+                )));
+            }
+        }
+        Ok(v.val)
+    }
+
+    fn check_atomic_byte_ptr(&mut self, expr: Expr, name: &str) -> Result<ValExpr> {
+        let span = expr.span.clone();
+        let v = self.check_val(expr)?;
+        let ValTy::Ptr(pointee) = v.val_ty() else {
+            return Err(span.into_error(anyhow!("first argument to `{name}` must be a pointer")));
+        };
+        if pointee.quals().contains(Quals::CONST) {
+            return Err(span.into_error(anyhow!("cannot modify read-only object in `{name}`")));
+        }
+        Ok(v.val)
+    }
+
+    fn check_atomic_builtin(
+        &mut self,
+        name: &str,
+        args: Vec<Expr>,
+        span: &Span,
+    ) -> Result<CheckedOptVal> {
+        let nargs = args.len();
+        let arity = |want: usize| -> Result<()> {
+            if nargs != want {
+                return Err(span.clone().into_error(anyhow!(
+                    "`{name}` takes {want} argument(s), but {nargs} given"
+                )));
+            }
+            Ok(())
+        };
+        let void_res = |expr: VoidExpr, se: Option<VoidExpr>| -> Result<CheckedOptVal> {
+            let expr = match se {
+                Some(s) => VoidExpr::comma(s, expr, span.clone()),
+                None => expr,
+            };
+            Ok(CheckedOptVal::Void(CheckedVoid {
+                expr,
+                const_void: ConstVoid::NotIce,
+            }))
+        };
+        let val_res = |expr: ValExpr, ty: CType, se: Option<VoidExpr>| -> Result<CheckedOptVal> {
+            let expr = match se {
+                Some(s) => ValExpr::comma(s, expr, span.clone()),
+                None => expr,
+            };
+            Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                expr,
+                ty,
+                ConstVal::NotIce,
+            )))
+        };
+        let agg_res = |expr: AggExpr, ty: CType, se: Option<VoidExpr>| -> Result<CheckedOptVal> {
+            let expr = match se {
+                Some(s) => AggExpr::comma(s, expr, span.clone()),
+                None => expr,
+            };
+            Ok(CheckedOptVal::Agg(CheckedAgg { expr, ty }))
+        };
+        let mut it = args.into_iter();
+        match name {
+            "__atomic_load_n" => {
+                arity(2)?;
+                let (ptr, pointee, layout) =
+                    self.check_atomic_ptr(it.next().unwrap(), name, false)?;
+                let (order, se) = self.check_atomic_order(it.next().unwrap(), name)?;
+                let val_ty = pointee.unatomic().clone();
+                if val_ty.record().is_some() {
+                    agg_res(
+                        AggExpr::atomic_load(ptr, layout, order, span.clone()),
+                        val_ty,
+                        se,
+                    )
+                } else {
+                    let expr =
+                        ValExpr::atomic_load(ptr, scalar_ty_of(&val_ty), order, span.clone());
+                    val_res(expr, val_ty, se)
+                }
+            }
+            "__atomic_load" => {
+                arity(3)?;
+                let (ptr, pointee, layout) =
+                    self.check_atomic_ptr(it.next().unwrap(), name, false)?;
+                let ret = self.check_atomic_peer_ptr(it.next().unwrap(), &pointee, name, true)?;
+                let (order, se) = self.check_atomic_order(it.next().unwrap(), name)?;
+                void_res(
+                    VoidExpr::atomic_load_mem(ptr, ret, layout.size, order, span.clone()),
+                    se,
+                )
+            }
+            "__atomic_store_n" => {
+                arity(3)?;
+                let (ptr, pointee, _) = self.check_atomic_ptr(it.next().unwrap(), name, true)?;
+                let val_arg = it.next().unwrap();
+                let val_ty = pointee.unatomic().clone();
+                let (order, se) = self.check_atomic_order(it.next().unwrap(), name)?;
+                let expr = if val_ty.record().is_some() {
+                    VoidExpr::atomic_store_agg(
+                        ptr,
+                        self.check_agg(val_arg, &val_ty)?,
+                        order,
+                        span.clone(),
+                    )
+                } else {
+                    let v = convert_assign(&val_ty, self.check_val(val_arg)?)?.val;
+                    VoidExpr::atomic_store_val(ptr, v, order, span.clone())
+                };
+                void_res(expr, se)
+            }
+            "__atomic_store" => {
+                arity(3)?;
+                let (ptr, pointee, layout) =
+                    self.check_atomic_ptr(it.next().unwrap(), name, true)?;
+                let val = self.check_atomic_peer_ptr(it.next().unwrap(), &pointee, name, false)?;
+                let (order, se) = self.check_atomic_order(it.next().unwrap(), name)?;
+                void_res(
+                    VoidExpr::atomic_store_mem(ptr, val, layout.size, order, span.clone()),
+                    se,
+                )
+            }
+            "__atomic_thread_fence" | "__atomic_signal_fence" => {
+                arity(1)?;
+                let (order, se) = self.check_atomic_order(it.next().unwrap(), name)?;
+                void_res(
+                    VoidExpr::atomic_fence(order, name == "__atomic_signal_fence", span.clone()),
+                    se,
+                )
+            }
+            "__atomic_test_and_set" => {
+                arity(2)?;
+                let ptr = self.check_atomic_byte_ptr(it.next().unwrap(), name)?;
+                let (order, se) = self.check_atomic_order(it.next().unwrap(), name)?;
+                let one = ValExpr::int_lit(1, IntTy::UChar, span.clone());
+                let old = ValExpr::atomic_xchg(ptr, one, order, span.clone());
+                val_res(
+                    ValExpr::convert(old, ScalarTy::Int(IntTy::Bool), span.clone()),
+                    CType::Int(IntTy::Bool),
+                    se,
+                )
+            }
+            "__atomic_clear" => {
+                arity(2)?;
+                let ptr = self.check_atomic_byte_ptr(it.next().unwrap(), name)?;
+                let (order, se) = self.check_atomic_order(it.next().unwrap(), name)?;
+                let zero = ValExpr::int_lit(0, IntTy::UChar, span.clone());
+                void_res(
+                    VoidExpr::atomic_store_val(ptr, zero, order, span.clone()),
+                    se,
+                )
+            }
+            "__atomic_always_lock_free" | "__atomic_is_lock_free" => {
+                arity(2)?;
+                let sz_arg = it.next().unwrap();
+                let sz_span = sz_arg.span.clone();
+                let sz = convert_assign(&CType::Int(SIZE_T), self.check_val(sz_arg)?)?;
+                let cvoid_ptr = CType::Ptr(Box::new(CType::qualified(
+                    Quals::CONST | Quals::VOLATILE,
+                    CType::Void,
+                )));
+                let ptr_v = convert_assign(&cvoid_ptr, self.check_val(it.next().unwrap())?)?;
+                if name == "__atomic_always_lock_free" {
+                    let Some(n) = sz.const_val.into_ice()? else {
+                        return Err(sz_span.into_error(anyhow!(
+                            "first argument to `{name}` must be a constant expression"
+                        )));
+                    };
+                    let lf = i64::from(matches!(n, 1 | 2 | 4 | 8));
+                    return Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                        ValExpr::int_lit(lf, IntTy::Bool, span.clone()),
+                        CType::Int(IntTy::Bool),
+                        ConstVal::Known(lf),
+                    )));
+                }
+                let ptr_se = (!matches!(ptr_v.val.kind(), ValExprKind::IntLit(_)))
+                    .then(|| VoidExpr::discard(ptr_v.val, span.clone()));
+                if let ConstVal::Known(n) = sz.const_val {
+                    let lf = i64::from(matches!(n, 1 | 2 | 4 | 8));
+                    return val_res(
+                        ValExpr::int_lit(lf, IntTy::Bool, span.clone()),
+                        CType::Int(IntTy::Bool),
+                        ptr_se,
+                    );
+                }
+                let Some((func, _)) = self.current_func else {
+                    return Err(span.clone().into_error(anyhow!(
+                        "`{name}` with non-constant size outside a function"
+                    )));
+                };
+                let obj = self.info.insert_local(
+                    func,
+                    String::new(),
+                    ObjectTy::Scalar(ScalarCType::Int(SIZE_T)),
+                    span.clone(),
+                );
+                let decl =
+                    LocalDecl::scalar(obj, ScalarTy::Int(SIZE_T), Some(sz.val), span.clone());
+                let load_sz =
+                    || ValExpr::load(Place::local(obj), ScalarTy::Int(SIZE_T), span.clone());
+                let eq = |n: i64| {
+                    ValExpr::cmp(
+                        IPred::Eq,
+                        load_sz(),
+                        ValExpr::int_lit(n, SIZE_T, span.clone()),
+                        span.clone(),
+                    )
+                };
+                let or = |a, b| ValExpr::int_bin(IBinOp::Or, a, b, span.clone());
+                let cond = or(or(eq(1), eq(2)), or(eq(4), eq(8)));
+                let tail = ValExpr::convert(cond, ScalarTy::Int(IntTy::Bool), span.clone());
+                let expr = ValExpr::stmt_expr(
+                    vec![checked::Stmt::decls(vec![decl], span.clone())],
+                    tail,
+                    span.clone(),
+                );
+                val_res(expr, CType::Int(IntTy::Bool), ptr_se)
+            }
+            _ => unreachable!("is_atomic_builtin gates dispatch"),
+        }
+    }
+
     // Type an unevaluated `sizeof` operand without retaining checked IR or
     // performing lvalue conversion / array decay (N3220 6.3.2.1p3–p4, 6.5.4.5).
     fn type_uneval_operand(&mut self, expr: Expr) -> Result<CType> {
@@ -7381,6 +7710,11 @@ impl Sema {
             && Self::is_builtin_name(name)
         {
             return self.check_builtin_call(name, args, &span);
+        }
+        if let Some(name) = &name
+            && Self::is_atomic_builtin(name)
+        {
+            return self.check_atomic_builtin(name, args, &span);
         }
         if let Some(name) = &name {
             match self.scopes.lookup(name) {

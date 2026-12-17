@@ -53,8 +53,8 @@
 use crate::ast::{CType, Conv, IntTy, Layout, PTRDIFF};
 use crate::diagnostic::Span;
 use crate::types::{
-    BitField, DeclId, F80, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred, IdTable,
-    LabelId, Linkage, LoopId, ObjId, SwitchId, Type,
+    AtomicOrder, BitField, DeclId, F80, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred,
+    IdTable, LabelId, Linkage, LoopId, ObjId, SwitchId, Type,
 };
 
 /// A scalar value type that can flow through a checked expression
@@ -1621,6 +1621,25 @@ impl ValExpr {
         Self { kind, ty: ScalarTy::Ptr, span }
     }
 
+    pub(crate) fn atomic_load(ptr: ValExpr, ty: ScalarTy, order: AtomicOrder, span: Span) -> Self {
+        assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicLoad requires a pointer");
+        Self {
+            kind: ValExprKind::AtomicLoad { ptr: Box::new(ptr), order },
+            ty,
+            span,
+        }
+    }
+
+    pub(crate) fn atomic_xchg(ptr: ValExpr, val: ValExpr, order: AtomicOrder, span: Span) -> Self {
+        assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicXchg requires a pointer");
+        let ty = val.ty();
+        Self {
+            kind: ValExprKind::AtomicXchg { ptr: Box::new(ptr), val: Box::new(val), order },
+            ty,
+            span,
+        }
+    }
+
     pub(crate) fn with_span(mut self, span: Span) -> Self {
         self.span = span;
         self
@@ -1725,6 +1744,15 @@ pub enum ValExprKind {
     // `__builtin_alloca(size)`: fresh stack memory that lives until the
     // function returns
     Alloca(Box<ValExpr>),
+    AtomicLoad {
+        ptr: Box<ValExpr>,
+        order: AtomicOrder,
+    },
+    AtomicXchg {
+        ptr: Box<ValExpr>,
+        val: Box<ValExpr>,
+        order: AtomicOrder,
+    },
 }
 
 /// What a call invokes (N3220 6.5.2.2): a function entity by name, or a
@@ -1832,6 +1860,20 @@ impl AggExpr {
         }
     }
 
+    pub(crate) fn atomic_load(
+        ptr: ValExpr,
+        layout: Layout,
+        order: AtomicOrder,
+        span: Span,
+    ) -> Self {
+        assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicLoad requires a pointer");
+        Self {
+            kind: AggExprKind::AtomicLoad { ptr: Box::new(ptr), order },
+            layout,
+            span,
+        }
+    }
+
     pub fn kind(&self) -> &AggExprKind {
         &self.kind
     }
@@ -1850,6 +1892,7 @@ pub enum AggExprKind {
     Call { callee: Callee, args: Vec<CallArg> },
     StmtExpr { stmts: Vec<Stmt>, tail: Box<AggExpr> },
     VaArg { ap: Box<ValExpr>, ty: CType },
+    AtomicLoad { ptr: Box<ValExpr>, order: AtomicOrder },
 }
 
 /// A checked expression evaluated strictly for side effects, yielding no value
@@ -1913,6 +1956,68 @@ impl VoidExpr {
         Self { kind: VoidExprKind::StmtExpr(stmts), span }
     }
 
+    pub(crate) fn atomic_store_val(
+        ptr: ValExpr,
+        val: ValExpr,
+        order: AtomicOrder,
+        span: Span,
+    ) -> Self {
+        assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicStoreVal requires a pointer");
+        Self { kind: VoidExprKind::AtomicStoreVal { ptr, val, order }, span }
+    }
+
+    pub(crate) fn atomic_store_agg(
+        ptr: ValExpr,
+        val: AggExpr,
+        order: AtomicOrder,
+        span: Span,
+    ) -> Self {
+        assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicStoreAgg requires a pointer");
+        Self { kind: VoidExprKind::AtomicStoreAgg { ptr, val, order }, span }
+    }
+
+    pub(crate) fn atomic_load_mem(
+        ptr: ValExpr,
+        ret: ValExpr,
+        size: u64,
+        order: AtomicOrder,
+        span: Span,
+    ) -> Self {
+        assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicLoadMem requires a pointer");
+        assert_eq!(
+            ret.ty(),
+            ScalarTy::Ptr,
+            "AtomicLoadMem ret must be a pointer"
+        );
+        Self {
+            kind: VoidExprKind::AtomicLoadMem { ptr, ret, size, order },
+            span,
+        }
+    }
+
+    pub(crate) fn atomic_store_mem(
+        ptr: ValExpr,
+        val: ValExpr,
+        size: u64,
+        order: AtomicOrder,
+        span: Span,
+    ) -> Self {
+        assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicStoreMem requires a pointer");
+        assert_eq!(
+            val.ty(),
+            ScalarTy::Ptr,
+            "AtomicStoreMem val must be a pointer"
+        );
+        Self {
+            kind: VoidExprKind::AtomicStoreMem { ptr, val, size, order },
+            span,
+        }
+    }
+
+    pub(crate) fn atomic_fence(order: AtomicOrder, signal: bool, span: Span) -> Self {
+        Self { kind: VoidExprKind::AtomicFence { order, signal }, span }
+    }
+
     pub fn kind(&self) -> &VoidExprKind {
         &self.kind
     }
@@ -1932,6 +2037,11 @@ pub enum VoidExprKind {
     Comma { lhs: Box<VoidExpr>, rhs: Box<VoidExpr> },
     Cond { cond: ValExpr, then: Box<VoidExpr>, els: Box<VoidExpr> },
     StmtExpr(Vec<Stmt>),
+    AtomicStoreVal { ptr: ValExpr, val: ValExpr, order: AtomicOrder },
+    AtomicStoreAgg { ptr: ValExpr, val: AggExpr, order: AtomicOrder },
+    AtomicLoadMem { ptr: ValExpr, ret: ValExpr, size: u64, order: AtomicOrder },
+    AtomicStoreMem { ptr: ValExpr, val: ValExpr, size: u64, order: AtomicOrder },
+    AtomicFence { order: AtomicOrder, signal: bool },
 }
 
 #[cfg(test)]
