@@ -2,41 +2,52 @@
 # Unattended fuzzing: one command for a night on a spare machine.
 #
 #   fuzz/overnight.sh [--hours H] [--jobs J] [--mem-max 10G] [--cycle-minutes 60]
+#                     [--out DIR]
 #
-# Builds chellsey's fuzz profile and fuzz/gen's generator, then rotates until
-# H hours (default 8) are up through cycles of three time slices:
+# In a checkout it builds chellsey's fuzz profile and fuzz/gen's generator;
+# from the prebuilt kit (`nix build .#fuzz-kit`, then
+# `result/bin/chellsey-fuzz-overnight ...`, see fuzz/remote.sh) everything is
+# already built and nothing needs nix develop, cargo or cabal. Then it
+# rotates until H hours (default 8) are up through cycles of three slices:
 #
 #   70%  fuzz.py csmith    Csmith differential campaign (resumes its own state)
 #   15%  fuzz.py crash     tree-crasher-c crash fuzzing
 #   15%  fuzz-gen chellsey the Haskell generator, a fresh seed range each slice
 #
-# A cycle is --cycle-minutes long (shorter if less time is left). Everything
-# runs inside ONE `systemd-run --user --scope -p MemoryMax=<mem-max>
+# A cycle is --cycle-minutes long (shorter if less time is left). The run
+# first fetches the pinned corpora tree-crasher seeds from (once; offline,
+# it seeds from the kit's c_test_files alone, and says so).
+#
+# Everything runs inside ONE `systemd-run --user --scope -p MemoryMax=<mem-max>
 # -p MemorySwapMax=0`, so whatever leaks, the kernel's OOM killer stops it
 # inside the scope rather than taking the machine down; without systemd-run
-# it warns and runs unscoped. On top of that each tool caps its own children:
-# fuzz.py runs every chellsey and every binary under a 4 GiB address-space
-# limit, and the generator runs under `ulimit -v` of the same size. --jobs
-# defaults to half the CPUs, capped so that jobs x 1.5 GiB < mem-max.
+# it warns and runs unscoped (CHELLSEY_OVERNIGHT_SCOPE=1 skips the scope, for
+# a caller that already provides one, as fuzz/remote.sh's service does). On
+# top of that each tool caps its own children: fuzz.py runs every chellsey
+# and every binary under a 4 GiB address-space limit, and the generator runs
+# under `ulimit -v` of the same size. --jobs defaults to half the CPUs,
+# capped so that jobs x 1.5 GiB < mem-max.
 #
-# Safe to Ctrl-C (the current slice stops its children and saves its state;
-# the rotation then ends with the summary) and to re-run: the csmith campaign
-# resumes where it stopped, and the generator's seed ranges are recorded in
-# fuzz/findings/overnight/gen-seeds.txt so no range is ever repeated. To stop
-# a run from elsewhere: `systemctl --user stop <unit>` (the unit is printed).
+# Safe to Ctrl-C or SIGTERM (the current slice stops its children and saves
+# its state; the rotation then ends with the summary) and to re-run: the
+# csmith campaign resumes where it stopped, and the generator's seed ranges
+# are recorded in <findings>/overnight/gen-seeds.txt so no range is ever
+# repeated. To stop a run from elsewhere: `systemctl --user stop <unit>`
+# (the unit is printed).
 #
-# Where to look in the morning (all gitignored):
-#   fuzz/findings/csmith/summary.json     csmith buckets, one reproducer each
-#   fuzz/findings/<hash>/                 tree-crasher crashes (index.json)
-#   fuzz/findings/gen/                    the generator's failing seeds
-#   fuzz/findings/overnight/*.log         this script's log, per run
+# State and findings go to --out DIR (or $CHELLSEY_FUZZ_OUT): DIR/findings
+# and DIR/cache. The kit defaults to $PWD/chellsey-fuzz-out; a checkout to
+# its own fuzz/findings and fuzz/cache. Where to look in the morning:
+#   <findings>/csmith/summary.json     csmith buckets, one reproducer each
+#   <findings>/<hash>/                 tree-crasher crashes (index.json)
+#   <findings>/gen/                    the generator's failing seeds
+#   <findings>/overnight/*.log         this script's log, per run
 
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SELF="$ROOT/fuzz/overnight.sh"
-OUT="$ROOT/fuzz/findings/overnight"
-cd "$ROOT"
+KIT=${CHELLSEY_FUZZ_KIT:-}
 
 hours=8
 jobs=
@@ -49,10 +60,18 @@ while [ $# -gt 0 ]; do
         --jobs|-j) jobs=$2; shift 2 ;;
         --mem-max) mem_max=$2; shift 2 ;;
         --cycle-minutes) cycle_minutes=$2; shift 2 ;;
+        --out) mkdir -p "$2" && CHELLSEY_FUZZ_OUT=$(cd "$2" && pwd); export CHELLSEY_FUZZ_OUT; shift 2 ;;
         -h|--help) sed -n '2,/^$/s/^# \{0,1\}//p' "$SELF"; exit 0 ;;
         *) echo "overnight.sh: unknown argument $1 (see --help)" >&2; exit 2 ;;
     esac
 done
+if [ -n "${CHELLSEY_FUZZ_OUT:-}" ]; then
+    mkdir -p "$CHELLSEY_FUZZ_OUT"
+    FINDINGS="$CHELLSEY_FUZZ_OUT/findings"
+else
+    FINDINGS="$ROOT/fuzz/findings"
+fi
+OUT="$FINDINGS/overnight"
 
 case "$mem_max" in
     *[Gg]) mem_mib=$(( ${mem_max%[Gg]} * 1024 )) ;;
@@ -88,31 +107,61 @@ log="$OUT/run-$(date +%Y%m%d-%H%M%S).log"
 detach=$(command -v setsid || true)
 exec > >(exec $detach tee -p -a "$log") 2>&1
 
-stop=
-trap 'stop=1' INT TERM
+echo "overnight: $hours h, $jobs jobs, MemoryMax $mem_max, ${KIT:+kit $ROOT, }findings $FINDINGS, log $log"
 
+# -- tools ------------------------------------------------------------------
+if [ -n "$KIT" ]; then
+    CHELLSEY=$CHELLSEY_BIN
+    PY=(python3 "$ROOT/fuzz/fuzz.py")
+    GEN=(bash -c 'ulimit -v 4194304 && exec "$@"' fuzz-gen "$FUZZ_GEN_BIN")
+else
+    echo "== build"
+    nix develop "$ROOT#fuzz" --command bash -c "cd '$ROOT' && cargo build --quiet --profile fuzz" ||
+        { echo "chellsey build failed"; exit 1; }
+    gen=$(nix develop "$ROOT#fuzzgen" --command bash -c \
+        "cd '$ROOT/fuzz/gen' && cabal build -v0 exe:fuzz-gen >&2 && cabal list-bin exe:fuzz-gen") ||
+        { echo "fuzz-gen build failed"; exit 1; }
+    CHELLSEY="$ROOT/target/fuzz/chellsey"
+    PY=(nix develop "$ROOT#fuzz" --command python3 "$ROOT/fuzz/fuzz.py")
+    GEN=(nix develop "$ROOT#fuzzgen" --command bash -c 'ulimit -v 4194304 && exec "$@"' fuzz-gen "$gen")
+fi
+echo "chellsey: $CHELLSEY"
+echo "fuzz-gen: ${GEN[*]: -1}"
+
+# A slice: the command under `timeout --foreground -s INT` (every tool here
+# stops its children on SIGINT) at the slice's end plus a grace period for
+# its in-flight work. It runs as a background job so that a SIGINT or
+# SIGTERM to this script is forwarded at once (bash runs traps while it
+# waits for a job, not while a foreground command runs).
+stop=
+child=
+on_stop() {
+    stop=1
+    [ -n "$child" ] && kill -INT "$child" 2>/dev/null
+}
+trap on_stop INT TERM HUP
+slice() {
+    local secs=$1 grace=$2 code
+    shift 2
+    timeout --foreground -s INT -k 60 $(( secs + grace )) "$@" &
+    child=$!
+    while :; do
+        wait "$child"
+        code=$?
+        kill -0 "$child" 2>/dev/null || break  # still running: a trap ended the wait
+    done
+    child=
+    return "$code"
+}
+
+echo "== corpora (tree-crasher's seeds)"
+slice 1800 0 "${PY[@]}" corpora ||
+    echo "overnight: could not fetch the corpora (offline?); tree-crasher seeds from c_test_files only"
+
+# the hours count from here, after the builds and the fetch
 total=$(awk -v h="$hours" 'BEGIN { printf "%d", h * 3600 }')
 deadline=$(( $(date +%s) + total ))
-echo "overnight: $hours h until $(date -d "@$deadline" '+%H:%M'), $jobs jobs, MemoryMax $mem_max, log $log"
-
-# -- build --------------------------------------------------------------------
-echo "== build"
-nix develop .#fuzz --command cargo build --quiet --profile fuzz || { echo "chellsey build failed"; exit 1; }
-gen=$(nix develop .#fuzzgen --command bash -c 'cd fuzz/gen && cabal build -v0 exe:fuzz-gen >&2 && cabal list-bin exe:fuzz-gen') ||
-    { echo "fuzz-gen build failed"; exit 1; }
-CHELLSEY="$ROOT/target/fuzz/chellsey"
-echo "chellsey: $CHELLSEY"
-echo "fuzz-gen: $gen"
-
-# A slice: the command under `timeout --foreground`, which keeps it in the
-# terminal's process group (so Ctrl-C reaches it) and sends SIGINT, which
-# every tool here handles by stopping its children, at the slice's end plus
-# a grace period for its in-flight work.
-slice() {
-    local secs=$1 grace=$2
-    shift 2
-    timeout --foreground -s INT -k 60 $(( secs + grace )) "$@"
-}
+echo "overnight: fuzzing until $(date -d "@$deadline" '+%H:%M')"
 
 GEN_SEEDS="$OUT/gen-seeds.txt"  # one line per slice: start count date seconds exit
 
@@ -134,9 +183,8 @@ gen_slice() {
     echo "== fuzz-gen chellsey: seeds $next..$(( next + count - 1 )) (${secs}s)"
     local t0 code
     t0=$(date +%s)
-    slice "$secs" 120 nix develop .#fuzzgen --command bash -c \
-        'cd fuzz/gen && ulimit -v 4194304 && exec "$@"' fuzz-gen "$gen" chellsey \
-        --seed "$next" --count "$count" --jobs "$jobs" --out ../findings/gen --cc "$CHELLSEY"
+    slice "$secs" 120 "${GEN[@]}" chellsey \
+        --seed "$next" --count "$count" --jobs "$jobs" --out "$FINDINGS/gen" --cc "$CHELLSEY"
     code=$?
     # rewrite the last line with how it went (sed -i is the script's own state, not source)
     sed -i '$d' "$GEN_SEEDS"
@@ -156,28 +204,27 @@ while [ -z "$stop" ]; do
     echo "== cycle $cycle: csmith ${cs}s, crash ${cr}s, fuzz-gen ${gs}s ($(( left / 60 )) min left)"
 
     echo "== fuzz.py csmith (${cs}s)"
-    slice "$cs" 300 nix develop .#fuzz --command python3 fuzz/fuzz.py csmith \
+    slice "$cs" 300 "${PY[@]}" csmith \
         --minutes "$(awk -v s="$cs" 'BEGIN { print s / 60 }')" -j "$jobs" --binary "$CHELLSEY"
     [ -n "$stop" ] && break
 
     echo "== fuzz.py crash (${cr}s)"
-    slice "$cr" 120 nix develop .#fuzz --command python3 fuzz/fuzz.py crash \
-        --minutes "$(awk -v s="$cr" 'BEGIN { print s / 60 }')" -j "$jobs"
+    slice "$cr" 120 "${PY[@]}" crash --minutes "$(awk -v s="$cr" 'BEGIN { print s / 60 }')" -j "$jobs"
     [ -n "$stop" ] && break
 
     gen_slice "$gs"
 done
-trap - INT TERM
+trap - INT TERM HUP
 
 # -- summary ------------------------------------------------------------------
 echo
 echo "================ overnight summary ($(date '+%Y-%m-%d %H:%M'))"
-echo "== csmith (fuzz/findings/csmith/)"
-nix develop .#fuzz --command python3 fuzz/fuzz.py csmith --status
-echo "== tree-crasher (fuzz/findings/<hash>/input.c; re-filed against this build)"
-nix develop .#fuzz --command python3 fuzz/fuzz.py crash --minutes 0
-echo "== fuzz-gen (fuzz/findings/gen/; seed ranges in ${GEN_SEEDS#"$ROOT"/})"
-reports=$(find fuzz/findings/gen -name 'report-*.txt' 2>/dev/null | sort)
+echo "== csmith ($FINDINGS/csmith/)"
+"${PY[@]}" csmith --status
+echo "== tree-crasher ($FINDINGS/<hash>/input.c; re-filed against this build)"
+"${PY[@]}" crash --minutes 0
+echo "== fuzz-gen ($FINDINGS/gen/; seed ranges in $GEN_SEEDS)"
+reports=$(find "$FINDINGS/gen" -name 'report-*.txt' 2>/dev/null | sort)
 echo "$(printf '%s' "$reports" | grep -c . || true) failing seeds"
 for r in $reports; do
     echo "  $(dirname "$r"): $(head -n 1 "$r")"

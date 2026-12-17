@@ -65,6 +65,15 @@ upstream file or a nondeterministic apply fails loudly.
 
 Everything runs inside `nix develop .#fuzz` (re-entered automatically), which
 provides cvise, tree-crasher-c and run.py's REFCC/REFCC_FLAGS.
+
+Kit mode: the flake's prebuilt `nix build .#fuzz-kit` runs this script from
+the read-only store through its wrappers (bin/chellsey-fuzz for this script,
+bin/chellsey-fuzz-overnight for overnight.sh), which set CHELLSEY_FUZZ_KIT=1,
+the tools' PATH and the dev shell's environment. Then nothing re-enters
+nix develop or calls cargo: chellsey is $CHELLSEY_BIN, as built by the kit.
+In either mode $CHELLSEY_FUZZ_OUT, when set, takes everything mutable
+(cache/ and findings/, for the corpora, sweeps, crash and csmith findings);
+the kit's wrappers default it to $PWD/chellsey-fuzz-out.
 """
 
 import argparse
@@ -91,11 +100,15 @@ from pathlib import Path
 
 FUZZ = Path(__file__).resolve().parent
 ROOT = FUZZ.parent
-CACHE = FUZZ / "cache"
-FINDINGS = FUZZ / "findings"
+KIT = os.environ.get("CHELLSEY_FUZZ_KIT") == "1"  # see the docstring
+OUT = Path(os.environ["CHELLSEY_FUZZ_OUT"]).resolve() if os.environ.get("CHELLSEY_FUZZ_OUT") else None
+if KIT and not OUT:
+    sys.exit("kit mode needs CHELLSEY_FUZZ_OUT (the kit's wrappers set it)")
+CACHE = OUT / "cache" if OUT else FUZZ / "cache"
+FINDINGS = OUT / "findings" if OUT else FUZZ / "findings"
 RECIPES = FUZZ / "recipes"
 RUN_PY = ROOT / "run.py"
-BIN = ROOT / "target" / "fuzz" / "chellsey"
+BIN = Path(os.environ["CHELLSEY_BIN"]) if KIT else ROOT / "target" / "fuzz" / "chellsey"
 COMPILE_TIMEOUT = 10  # seconds per chellsey/gcc compile, as run.py's STAGE_TIMEOUT
 MEM_LIMIT = 4 << 30  # bytes of address space a chellsey or a binary it built may take
 
@@ -150,8 +163,9 @@ def sha256(data: bytes) -> str:
 
 
 def build() -> str:
-    """Build the fuzz profile (release + debug assertions); return its hash."""
-    if subprocess.run(["cargo", "build", "--quiet", "--profile", "fuzz"], cwd=ROOT).returncode:
+    """Build the fuzz profile (release + debug assertions); return its hash.
+    The kit's chellsey is prebuilt."""
+    if not KIT and subprocess.run(["cargo", "build", "--quiet", "--profile", "fuzz"], cwd=ROOT).returncode:
         sys.exit("chellsey build failed")
     return sha256(BIN.read_bytes())
 
@@ -1015,7 +1029,8 @@ def write_finding(d: Path, res, key, bucket, c: Campaign, meta):
 
 
 def disk_ok(min_free_gb) -> bool:
-    paths = [CSMITH if CSMITH.is_dir() else FUZZ, Path(tempfile.gettempdir())]
+    findings = next(p for p in (CSMITH, *CSMITH.parents) if p.is_dir())
+    paths = [findings, Path(tempfile.gettempdir())]
     return all(shutil.disk_usage(p).free >= min_free_gb * 2**30 for p in paths)
 
 
@@ -1441,7 +1456,7 @@ def main() -> int:
                    help="afterwards, C-Vise the first seed of each bucket not tried yet")
     p.add_argument("--reduce-minutes", type=float, default=20, help="time limit per reduction")
     p.add_argument("--reset", action="store_true",
-                   help=f"delete {CSMITH.relative_to(ROOT)} (state and findings) first")
+                   help=f"delete {CSMITH} (state and findings) first")
     p.add_argument("--self-test", action="store_true", help="show each verdict class is detected")
     p.add_argument("--status", action="store_true", help="print the totals and buckets so far; run nothing")
     p = sub.add_parser("check", help="(internal) C-Vise interestingness check")
@@ -1471,7 +1486,18 @@ def main() -> int:
     elif a.cmd == "sweep":
         sweep(a.names or list(CORPORA), a.jobs)
     elif a.cmd == "crash":
-        crash(a.minutes, a.jobs, a.ignore)
+        # SIGINT and SIGTERM both unwind, so fuzz_for's `finally` stops
+        # tree-crasher (a session of its own) even when SIGINT came in
+        # ignored, as for a background job of overnight.sh
+        def unwind(_signum, _frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGINT, unwind)
+        signal.signal(signal.SIGTERM, unwind)
+        try:
+            crash(a.minutes, a.jobs, a.ignore)
+        except KeyboardInterrupt:
+            print("crash: interrupted", flush=True)
+            return 130
     elif a.cmd == "reduce":
         reduce(a.file, a.mode, a.name, a.jobs)
     elif a.cmd == "csmith":

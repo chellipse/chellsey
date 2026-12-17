@@ -1,4 +1,6 @@
 /target
+# `nix build .#fuzz-kit`
+/result
 *.o
 /a.out
 *.org

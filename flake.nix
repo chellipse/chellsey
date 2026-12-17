@@ -21,9 +21,9 @@
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
-    in
-    {
-      devShells = forAllSystems (
+      # One system's dev shells and (on x86_64-linux) fuzz kit, which share
+      # the toolchain pin and the reference compilers' environment.
+      perSystem =
         system:
         let
           pkgs = import nixpkgs {
@@ -72,12 +72,14 @@
             ++ extraInputs;
             LD_LIBRARY_PATH = libPath;
           }
+          // refEnv;
           # Reference toolchain for run.sh: *unwrapped* gcc, so the NixOS
           # cc-wrapper can't inject hardening/search flags — run.sh owns
           # every setting the reference compiler runs with. The unwrapped
           # compiler knows nothing about libc, so REFCC_FLAGS hands it
           # glibc's headers, crt objects, and dynamic linker explicitly.
-          // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+          # (The fuzz kit's wrappers set exactly these too.)
+          refEnv = pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
             REFCC = "${pkgs.gcc-unwrapped}/bin/gcc";
             REFCC_FLAGS = builtins.concatStringsSep " " [
               "-B${pkgs.glibc}/lib"
@@ -113,11 +115,158 @@
               "-Wno-unused-command-line-argument"
             ];
           };
+
+          # -- the fuzz kit: everything an unattended run needs, prebuilt --
+          # (`nix build .#fuzz-kit`; fuzz/remote.sh copies it to a second
+          # machine, which then needs no checkout, cargo, cabal or dev shell)
+          inherit (pkgs) lib;
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = rust;
+            rustc = rust;
+          };
+          # chellsey exactly as fuzz/fuzz.py builds it (`cargo build --profile
+          # fuzz`, debug assertions on), with the dev shell's toolchain. Its
+          # tests diff against the dev shell's gcc, so they don't run here.
+          chellsey-fuzz = rustPlatform.buildRustPackage {
+            pname = "chellsey-fuzz";
+            version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./src
+              ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            buildType = "fuzz";
+            doCheck = false;
+            # std's panic locations would otherwise keep the whole toolchain
+            # (~2 GiB) in the kit's closure; chellsey's own stay `src/...`,
+            # so crash signatures match the dev build's
+            env.RUSTFLAGS = "--remap-path-prefix=${rust}=/rust";
+            meta.mainProgram = "chellsey";
+          };
+          # fuzz/gen's generator from its cabal file's dependencies, in the
+          # package set the fuzzgen shell's GHC uses (no cabal2nix, so no
+          # import-from-derivation). Its test suite is left to `cabal test`.
+          fuzz-gen = pkgs.haskell.lib.justStaticExecutables (
+            pkgs.haskellPackages.callPackage (
+              {
+                mkDerivation,
+                async,
+                base,
+                containers,
+                directory,
+                filepath,
+                optparse-applicative,
+                prettyprinter,
+                process,
+                QuickCheck,
+                time,
+              }:
+              mkDerivation {
+                pname = "fuzz-gen";
+                version = "0.1.0.0";
+                src = ./fuzz/gen;
+                isLibrary = true;
+                isExecutable = true;
+                libraryHaskellDepends = [
+                  async
+                  base
+                  containers
+                  directory
+                  filepath
+                  prettyprinter
+                  process
+                  QuickCheck
+                  time
+                ];
+                executableHaskellDepends = [
+                  base
+                  containers
+                  optparse-applicative
+                  prettyprinter
+                  QuickCheck
+                ];
+                doCheck = false;
+                license = lib.licenses.free;
+                mainProgram = "fuzz-gen";
+              }
+            ) { }
+          );
+          # what fuzz.py, run.py, overnight.sh and fuzz-gen shell out to;
+          # systemd-run comes from the host (it talks to the host's systemd)
+          kitTools = with pkgs; [
+            python3
+            csmith
+            cvise
+            tree-crasher-c
+            git
+            coreutils
+            util-linux
+            gnused
+            gawk
+            gnugrep
+            findutils
+            bash
+            rsync
+          ];
+          kitEnv = refEnv // {
+            CHELLSEY_FUZZ_KIT = "1"; # fuzz.py and overnight.sh: no nix develop, cargo or cabal
+            CHELLSEY_FUZZ_SHELL = "1";
+            CHELLSEY_BIN = "${chellsey-fuzz}/bin/chellsey";
+            FUZZ_GEN_BIN = "${fuzz-gen}/bin/fuzz-gen";
+            CSMITH_INCLUDE = "${pkgs.csmith}/include";
+          };
+          kitScripts = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions [
+              ./run.py
+              ./Cargo.toml # run.py reads the crate name
+              ./fuzz/fuzz.py
+              ./fuzz/overnight.sh
+              ./fuzz/recipes
+              ./c_test_files # tree-crasher's seeds
+            ];
+          };
+          # mutable state goes to --out / $CHELLSEY_FUZZ_OUT, never the store
+          wrapArgs = lib.concatStringsSep " " (
+            [
+              "--prefix PATH : ${lib.makeBinPath kitTools}"
+              "--run 'export CHELLSEY_FUZZ_OUT=\${CHELLSEY_FUZZ_OUT:-$PWD/chellsey-fuzz-out}'"
+            ]
+            ++ lib.mapAttrsToList (k: v: "--set ${k} ${lib.escapeShellArg v}") kitEnv
+          );
+          fuzz-kit =
+            pkgs.runCommand "chellsey-fuzz-kit"
+              {
+                nativeBuildInputs = [ pkgs.makeWrapper ];
+                buildInputs = [
+                  pkgs.python3
+                  pkgs.bash
+                ];
+              }
+              ''
+                share=$out/share/chellsey-fuzz
+                mkdir -p $out/bin $share
+                cp -r ${kitScripts}/. $share/
+                chmod -R u+w $share
+                patchShebangs $share/run.py $share/fuzz/fuzz.py $share/fuzz/overnight.sh
+                ln -s ${chellsey-fuzz}/bin/chellsey ${fuzz-gen}/bin/fuzz-gen ${pkgs.rsync}/bin/rsync $out/bin/
+                makeWrapper ${pkgs.bash}/bin/bash $out/bin/chellsey-fuzz-overnight \
+                  --add-flags $share/fuzz/overnight.sh ${wrapArgs}
+                makeWrapper ${pkgs.python3}/bin/python3 $out/bin/chellsey-fuzz \
+                  --add-flags $share/fuzz/fuzz.py ${wrapArgs}
+              '';
         in
         {
-          default = pkgs.mkShell (shellAttrs [ ]);
+          packages = {
+            inherit chellsey-fuzz fuzz-gen fuzz-kit;
+          };
+          devShells.default = pkgs.mkShell (shellAttrs [ ]);
           # fuzz/fuzz.py's tools, kept out of the default shell: cvise pulls in LLVM.
-          fuzz = pkgs.mkShell (
+          devShells.fuzz = pkgs.mkShell (
             shellAttrs [
               pkgs.cvise
               tree-crasher-c
@@ -137,7 +286,7 @@
           # fuzz/gen: the Haskell random C program generator (see
           # fuzz/gen/README.md), with the same REFCC/REFCLANG references it
           # calibrates its C model against.
-          fuzzgen = pkgs.mkShell (
+          devShells.fuzzgen = pkgs.mkShell (
             shellAttrs [
               (pkgs.haskellPackages.ghcWithPackages (
                 hp: with hp; [
@@ -164,7 +313,11 @@
               hardeningDisable = [ "all" ];
             }
           );
-        }
-      );
+        };
+    in
+    {
+      devShells = forAllSystems (system: (perSystem system).devShells);
+      # the kit's references and chellsey's codegen are x86-64 Linux only
+      packages = nixpkgs.lib.genAttrs [ "x86_64-linux" ] (system: (perSystem system).packages);
     };
 }
