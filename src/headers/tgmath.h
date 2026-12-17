@@ -61,27 +61,43 @@
 #define tgamma(x) _Generic((x), float : tgammaf(x), long double : tgammal(x), default : tgamma(x))
 #define lgamma(x) _Generic((x), float : lgammaf(x), long double : lgammal(x), default : lgamma(x))
 
-/* Two arguments, selected on their common type. */
+/* Two arguments, selected on their common type (C17 7.25p3: any integer
+   argument promotes the selection to at least double, so float + int
+   selects the double form rather than the float form). */
+#define __tg_real(x) _Generic((x), float : 0.0f, long double : 0.0L, default : 0.0)
 #define atan2(x, y) \
-    _Generic(((x) + (y)), float : atan2f(x, y), long double : atan2l(x, y), default : atan2(x, y))
+    _Generic(__tg_real(x) + __tg_real(y), float : atan2f(x, y), long double : atan2l(x, y), \
+             default : atan2(x, y))
 #define pow(x, y) \
-    _Generic(((x) + (y)), float : powf(x, y), long double : powl(x, y), default : pow(x, y))
+    _Generic(__tg_real(x) + __tg_real(y), float : powf(x, y), long double : powl(x, y), \
+             default : pow(x, y))
 #define hypot(x, y) \
-    _Generic(((x) + (y)), float : hypotf(x, y), long double : hypotl(x, y), default : hypot(x, y))
+    _Generic(__tg_real(x) + __tg_real(y), float : hypotf(x, y), long double : hypotl(x, y), \
+             default : hypot(x, y))
 #define fdim(x, y) \
-    _Generic(((x) + (y)), float : fdimf(x, y), long double : fdiml(x, y), default : fdim(x, y))
+    _Generic(__tg_real(x) + __tg_real(y), float : fdimf(x, y), long double : fdiml(x, y), \
+             default : fdim(x, y))
 #define fmax(x, y) \
-    _Generic(((x) + (y)), float : fmaxf(x, y), long double : fmaxl(x, y), default : fmax(x, y))
+    _Generic(__tg_real(x) + __tg_real(y), float : fmaxf(x, y), long double : fmaxl(x, y), \
+             default : fmax(x, y))
 #define fmin(x, y) \
-    _Generic(((x) + (y)), float : fminf(x, y), long double : fminl(x, y), default : fmin(x, y))
-#define remainder(x, y) _Generic(((x) + (y)), float : remainderf(x, y),                                        \
-                                 long double : remainderl(x, y), default : remainder(x, y))
-#define copysign(x, y) _Generic(((x) + (y)), float : copysignf(x, y),                                          \
-                                long double : copysignl(x, y), default : copysign(x, y))
-#define nextafter(x, y) _Generic(((x) + (y)), float : nextafterf(x, y),                                       \
-                                 long double : nextafterl(x, y), default : nextafter(x, y))
-#define remquo(x, y, p) _Generic(((x) + (y)), float : remquof(x, y, p),                                       \
-                                 long double : remquol(x, y, p), default : remquo(x, y, p))
+    _Generic(__tg_real(x) + __tg_real(y), float : fminf(x, y), long double : fminl(x, y), \
+             default : fmin(x, y))
+#define fmod(x, y) \
+    _Generic(__tg_real(x) + __tg_real(y), float : fmodf(x, y), long double : fmodl(x, y), \
+             default : fmod(x, y))
+#define remainder(x, y) \
+    _Generic(__tg_real(x) + __tg_real(y), float : remainderf(x, y), \
+             long double : remainderl(x, y), default : remainder(x, y))
+#define copysign(x, y) \
+    _Generic(__tg_real(x) + __tg_real(y), float : copysignf(x, y), \
+             long double : copysignl(x, y), default : copysign(x, y))
+#define nextafter(x, y) \
+    _Generic(__tg_real(x) + __tg_real(y), float : nextafterf(x, y), \
+             long double : nextafterl(x, y), default : nextafter(x, y))
+#define remquo(x, y, p) \
+    _Generic(__tg_real(x) + __tg_real(y), float : remquof(x, y, p), \
+             long double : remquol(x, y, p), default : remquo(x, y, p))
 
 /* Two arguments, selected on the first (the second is an integer
    exponent, an exponent or quotient pointer, or a long double that
@@ -100,11 +116,13 @@
 #define scalbln(x, e) \
     _Generic((x), float : scalblnf(x, e), long double : scalblnl(x, e), default : scalbln(x, e))
 #define nexttoward(x, y) \
-    _Generic((x), long double : nexttowardl(x, y), default : nexttoward(x, y))
+    _Generic((x), float : nexttowardf(x, y), long double : nexttowardl(x, y), \
+             default : nexttoward(x, y))
 
 /* Three arguments, selected on their common type. */
-#define fma(x, y, z) _Generic(((x) + (y) + (z)), float : fmaf(x, y, z),                                       \
-                              long double : fmal(x, y, z), default : fma(x, y, z))
+#define fma(x, y, z) \
+    _Generic(__tg_real(x) + __tg_real(y) + __tg_real(z), float : fmaf(x, y, z), \
+             long double : fmal(x, y, z), default : fma(x, y, z))
 
 /* Purely complex families: the macro names exist, but complex
    arguments cannot be formed while _Complex is unsupported. */

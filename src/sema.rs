@@ -9943,9 +9943,13 @@ mod tests {
              double b(double x) { return sqrt(x); }\n\
              long double c(long double x) { return sqrt(x); }\n\
              double d(int x) { return sqrt(x); }\n\
-             float e(float x) { return pow(x, 2); }\n\
+             double e(float x) { return pow(x, 2); }\n\
+             float e2(float x) { return pow(x, 2.0f); }\n\
              long double f(double x, long double y) { return pow(x, y); }\n\
              float g(float x) { return fma(x, x, x); }\n\
+             double g2(float x) { return fma(x, x, 1); }\n\
+             float fm(float x) { return fmod(x, x); }\n\
+             float nt(float x) { return nexttoward(x, 2.0L); }\n\
              int h(long double x) { return ilogb(x); }\n\
              double i(double x, double *p) { return modf(x, p); }\n\
              float j(float x, float *p) { return modf(x, p); }\n\
@@ -9961,7 +9965,7 @@ mod tests {
                  s += nearbyint(x); s += rint(y); s += fabs(z); s += logb(x);\n\
                  s += erf(y); s += erfc(z); s += tgamma(x); s += lgamma(y);\n\
                  s += atan2(x, y); s += hypot(y, z); s += fdim(x, y);\n\
-                 s += fmax(y, z); s += fmin(x, z); s += remainder(y, z);\n\
+                 s += fmax(y, z); s += fmin(x, z); s += fmod(x, x); s += remainder(y, z);\n\
                  s += copysign(x, y); s += nextafter(y, z);\n\
                  s += nexttoward(x, z); s += frexp(y, ip); s += frexp(z, ip);\n\
                  s += modf(y, dp); s += ldexp(x, 2); s += scalbn(z, 2);\n\
@@ -9986,13 +9990,26 @@ mod tests {
             program.info().funcs()[*id].name().to_owned()
         };
         let expected = [
-            "sqrtf", "sqrt", "sqrtl", "sqrt", "powf", "powl", "fmaf", "ilogbl", "modf", "modff",
+            "sqrtf",
+            "sqrt",
+            "sqrtl",
+            "sqrt",
+            "pow",
+            "powf",
+            "powl",
+            "fmaf",
+            "fma",
+            "fmodf",
+            "nexttowardf",
+            "ilogbl",
+            "modf",
+            "modff",
         ];
         for (idx, want) in expected.iter().enumerate() {
             assert_eq!(callee(idx), *want, "function {idx}");
         }
         // signbit normalizes glibc's 0x80 to exactly 1 even for floats
-        let body = program.funcs()[10].body();
+        let body = program.funcs()[expected.len()].body();
         let checked::StmtKind::Return(Some(ret)) = body[0].kind() else {
             panic!("expected a return");
         };
