@@ -2233,3 +2233,123 @@ void ME_calls(void) {
         assert_eq!(actual.stderr, expected.stderr, "mode {mode}");
     }
 }
+
+// Atomic objects libatomic accesses (16- and 24-byte structures, `long
+// double`) shared by a gcc-built and a chellsey-built object: each side
+// reads what the other stored, and a thread running each side's CAS and
+// compound-assignment loops loses no update and sees no torn value. The
+// objects are defined on the side under test, so their layout must agree.
+#[test]
+fn libatomic_objects_are_shared_with_gcc_across_threads() {
+    let scratch = Scratch::new();
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    let common = |prefix: &str, storage: &str| {
+        format!(
+            r#"
+#include <stdatomic.h>
+#include <stddef.h>
+struct S16 {{ long a, b; }};
+struct S24 {{ long a, b, c; }};
+{storage}_Atomic struct S16 g16;
+{storage}_Atomic struct S24 g24;
+{storage}_Atomic long double gld;
+
+void {prefix}store(long x) {{
+    g16 = (struct S16){{ x, -x }};
+    atomic_store(&g24, ((struct S24){{ x, x + 1, x + 2 }}));
+    gld = x;
+}}
+
+long {prefix}check(void) {{
+    struct S16 a = atomic_load(&g16);
+    struct S24 b = g24;
+    long double c = gld;
+    if (a.b != -a.a || b.b != b.a + 1 || b.c != b.a + 2) return -1;
+    return a.a + b.a + (long)c;
+}}
+
+void *{prefix}worker(void *arg) {{
+    (void)arg;
+    for (int i = 0; i < 20000; i++) {{
+        gld += 1;
+        struct S16 c16 = g16, n16;
+        do {{
+            if (c16.b != -c16.a) return "torn16";
+            n16 = (struct S16){{ c16.a + 1, -(c16.a + 1) }};
+        }} while (!atomic_compare_exchange_weak(&g16, &c16, n16));
+        struct S24 c24 = atomic_load(&g24), n24;
+        do {{
+            if (c24.b != c24.a + 1 || c24.c != c24.a + 2) return "torn24";
+            n24 = (struct S24){{ c24.a + 2, c24.a + 3, c24.a + 4 }};
+        }} while (!atomic_compare_exchange_strong(&g24, &c24, n24));
+    }}
+    return NULL;
+}}
+"#
+        )
+    };
+    fs::write(&chellsey_src, common("ch_", "")).unwrap();
+    let main = r#"
+#include <pthread.h>
+#include <stdio.h>
+void ch_store(long x);
+long ch_check(void);
+void *ch_worker(void *arg);
+
+int main(void) {
+    ch_store(5);
+    printf("%ld\n", gcc_check());
+    gcc_store(7);
+    printf("%ld\n", ch_check());
+    gcc_store(0);
+    pthread_t a, b;
+    pthread_create(&a, NULL, ch_worker, NULL);
+    pthread_create(&b, NULL, gcc_worker, NULL);
+    void *ra, *rb;
+    pthread_join(a, &ra);
+    pthread_join(b, &rb);
+    printf("%s %s %ld %ld\n", ra ? (char *)ra : "ok", rb ? (char *)rb : "ok",
+           ch_check(), gcc_check());
+    return 0;
+}
+"#;
+    fs::write(&driver_src, common("gcc_", "extern ") + main).unwrap();
+
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg("-O2")
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args([
+                "-fuse-ld=mold",
+                "-O2",
+                "-std=c17",
+                "-pthread",
+                "-Wl,-z,noexecstack",
+            ])
+            .arg(&driver_src)
+            .arg(input)
+            .args(["-latomic", "-o"])
+            .arg(output));
+    }
+
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(
+        String::from_utf8_lossy(&expected.stdout),
+        "15\n21\nok ok 160000 160000\n"
+    );
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}

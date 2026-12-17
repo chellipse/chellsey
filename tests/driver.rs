@@ -1121,3 +1121,40 @@ fn always_inline_inlines_at_o0_and_noinline_never() {
     chellsey(&s.0, &["-O2", "ai.c", "-o", "prog2"]);
     assert_eq!(exit_code(&s.0.join("prog2")), 0);
 }
+
+// An atomic object libatomic accesses (here 24 bytes) makes the driver
+// link `-latomic` after every input, whichever translation unit needs it;
+// a link no unit needs it for does not depend on libatomic.
+#[test]
+fn links_libatomic_only_when_a_unit_needs_it() {
+    let s = Scratch::new("libatomic_link");
+    s.write(
+        "big.c",
+        "struct S24 { long a, b, c; };\n\
+         static _Atomic struct S24 g;\n\
+         long big(long x) {\n\
+             g = (struct S24){ x, x + 1, x + 2 };\n\
+             struct S24 v = g;\n\
+             return v.c;\n\
+         }\n",
+    );
+    s.write(
+        "main.c",
+        "long big(long);\n\
+         int main(void) { _Atomic int i = 1; i += 1; return (int)big(i) - 4; }\n",
+    );
+    s.write(
+        "plain.c",
+        "int main(void) { _Atomic long n = 3; return (int)--n - 2; }\n",
+    );
+    chellsey(&s.0, &["main.c", "big.c", "-o", "prog"]);
+    assert_eq!(exit_code(&s.0.join("prog")), 0);
+    chellsey(&s.0, &["plain.c", "-o", "plain"]);
+    assert_eq!(exit_code(&s.0.join("plain")), 0);
+    let needs = |name: &str| {
+        let bytes = fs::read(s.0.join(name)).unwrap();
+        bytes.windows(9).any(|w| w == b"libatomic")
+    };
+    assert!(needs("prog"));
+    assert!(!needs("plain"));
+}
