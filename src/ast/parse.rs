@@ -4,7 +4,7 @@ use std::rc::Rc;
 use anyhow::anyhow;
 
 use super::types::*;
-use crate::diagnostic::{Error, Span};
+use crate::diagnostic::{Error, Span, Warning};
 use crate::lexer::{CharEnc, FloatSuf, Kw, Punct, StrEnc, Token, TokenKind, TokenStream};
 use crate::types::FxHashMap;
 
@@ -39,6 +39,7 @@ pub struct Parser {
     // declaration-list parser that owns the declarator (`None` in any
     // context an asm label cannot appear in)
     pending_asm: Option<String>,
+    warnings: Vec<Warning>,
 }
 
 impl Parser {
@@ -57,10 +58,15 @@ impl Parser {
             next_enum: 0,
             next_align_group: 0,
             pending_asm: None,
+            warnings: Vec::new(),
         }
     }
 
-    pub fn parse(mut self) -> Result<TranslationUnit> {
+    pub fn take_warnings(&mut self) -> Vec<Warning> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    pub fn parse(&mut self) -> Result<TranslationUnit> {
         let Some(first) = self.tokens.first() else {
             return Err(self.error("translation unit requires an external declaration"));
         };

@@ -76,6 +76,49 @@ impl SourceManager {
         let file = &self.files[span.src];
         show(&file.path, &file.chars, span, msg, level);
     }
+
+    /// Render collected warnings in deterministic source order, honoring `-w`,
+    /// `-Werror`, and `-pedantic-errors`. Returns `true` if any diagnostic was
+    /// promoted to an error.
+    pub fn flush_warnings(&self, warnings: &mut [Warning], opts: DiagOptions) -> bool {
+        if opts.inhibit_warnings {
+            return false;
+        }
+        warnings.sort_by_key(|w| (w.span.src, w.span.start, w.span.end));
+        let mut any_error = false;
+        for w in warnings.iter() {
+            let is_error = opts.warnings_as_errors || (opts.pedantic_errors && w.pedantic);
+            let level = if is_error {
+                any_error = true;
+                Level::ERROR
+            } else {
+                Level::WARNING
+            };
+            self.display(&w.span, Some(w.message.clone()), level);
+        }
+        any_error
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiagOptions {
+    pub pedantic: bool,
+    pub pedantic_errors: bool,
+    pub inhibit_warnings: bool,
+    pub warnings_as_errors: bool,
+}
+
+impl DiagOptions {
+    pub fn pedantic_enabled(self, gnu: bool) -> bool {
+        !gnu || self.pedantic || self.pedantic_errors
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Warning {
+    pub span: Span,
+    pub message: String,
+    pub pedantic: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -155,4 +198,62 @@ fn show(path: impl AsRef<Path>, slice: &[char], span: &Span, msg: Option<String>
     };
 
     eprintln!("{}", Renderer::styled().render(&[group]));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pedantic_enabled_policy_matches_mode_and_flags() {
+        let plain = DiagOptions::default();
+        assert!(plain.pedantic_enabled(false));
+        assert!(!plain.pedantic_enabled(true));
+
+        let ped = DiagOptions { pedantic: true, ..plain };
+        assert!(ped.pedantic_enabled(false));
+        assert!(ped.pedantic_enabled(true));
+
+        let ped_err = DiagOptions { pedantic_errors: true, ..plain };
+        assert!(ped_err.pedantic_enabled(false));
+        assert!(ped_err.pedantic_enabled(true));
+    }
+
+    #[test]
+    fn flush_warnings_sorts_in_source_order_and_applies_flags() {
+        let sm = SourceManager::new();
+        let src = sm.add_source("int a;\nint b;\n", PathBuf::from("t.c"));
+        let make = || {
+            vec![
+                Warning {
+                    span: src.span(7, 12),
+                    message: "second".into(),
+                    pedantic: false,
+                },
+                Warning { span: src.span(0, 5), message: "first".into(), pedantic: true },
+            ]
+        };
+
+        let mut ws = make();
+        assert!(!sm.flush_warnings(&mut ws, DiagOptions::default()));
+        assert_eq!(ws[0].message, "first");
+        assert_eq!(ws[1].message, "second");
+
+        let mut ws = make();
+        assert!(sm.flush_warnings(
+            &mut ws,
+            DiagOptions { pedantic_errors: true, ..Default::default() },
+        ));
+
+        let mut ws = make();
+        assert!(!sm.flush_warnings(
+            &mut ws,
+            DiagOptions {
+                inhibit_warnings: true,
+                warnings_as_errors: true,
+                pedantic_errors: true,
+                pedantic: true,
+            },
+        ));
+    }
 }

@@ -814,6 +814,7 @@ impl directive::ExpansionLoc for PresumedLocation<'_> {
 pub struct Preprocessor<'a> {
     sm: &'a SourceManager,
     mode: LangMode,
+    diag: crate::diagnostic::DiagOptions,
     // N3220 6.10.3: included definitions remain visible in the includer.
     macros: directive::Macros,
     // Saved macro states for `#pragma push_macro` / `#pragma pop_macro`
@@ -858,6 +859,7 @@ pub struct PPOptions {
     // `-include file`: files processed, as if by `#include "file"`, before
     // the main source (gcc's forced includes), in command-line order.
     pub forced_includes: Vec<PathBuf>,
+    pub diag: crate::diagnostic::DiagOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -921,6 +923,7 @@ impl<'a> Preprocessor<'a> {
         Self {
             sm,
             mode,
+            diag: crate::diagnostic::DiagOptions::default(),
             macros,
             macro_stacks: HashMap::new(),
             loaded: HashMap::new(),
@@ -955,7 +958,20 @@ impl<'a> Preprocessor<'a> {
         self.angle_start = options.iquote.len();
         self.command_line = options.macros.clone();
         self.forced_includes = options.forced_includes.clone();
+        self.diag = options.diag;
         self
+    }
+
+    fn warn(&self, span: &Span, msg: String) -> Result<()> {
+        if self.diag.inhibit_warnings {
+            return Ok(());
+        }
+        if self.diag.warnings_as_errors {
+            return Err(span.clone().into_error(anyhow!("{msg}")).into());
+        }
+        self.sm
+            .display(span, Some(msg), crate::diagnostic::Level::WARNING);
+        Ok(())
     }
 
     /// Preprocess `path` and everything it includes into one pp-token stream.
@@ -1187,11 +1203,7 @@ impl<'a> Preprocessor<'a> {
                             return Err(name.err(format_diagnostic(name, rest)).into());
                         }
                         Directive::Warning { name, rest } => {
-                            self.sm.display(
-                                &name.span,
-                                Some(format_diagnostic(name, rest)),
-                                crate::diagnostic::Level::WARNING,
-                            );
+                            self.warn(&name.span, format_diagnostic(name, rest))?;
                         }
                         Directive::Embed { name, rest } => {
                             out.extend(self.embed(src, name, rest, &presumed)?);
@@ -1293,11 +1305,10 @@ impl<'a> Preprocessor<'a> {
                 .into());
         }
         if let Some(extra) = extra.first() {
-            self.sm.display(
+            self.warn(
                 &extra.span,
-                Some("extra tokens at end of `#pragma` directive".into()),
-                crate::diagnostic::Level::WARNING,
-            );
+                "extra tokens at end of `#pragma` directive".into(),
+            )?;
         }
         let name = destringize(&string.text);
         // Predefined macros can be neither redefined nor undefined, so

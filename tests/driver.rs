@@ -829,3 +829,66 @@ fn inline_definitions_defer_to_the_external_definition() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.next() == Some('[') {
+            for ch in chars.by_ref() {
+                if ch == 'm' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[test]
+fn warning_flags_control_preprocessor_warnings() {
+    let s = Scratch::new("warnflags");
+    s.write("w.c", "#warning hello warn\nint main(void) { return 0; }\n");
+
+    let run_raw = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(args)
+            .output()
+            .expect("execute compiler")
+    };
+
+    let out = run_raw(&["-c", "w.c", "-o", "w1.o"]);
+    assert!(out.status.success());
+    let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(
+        err.contains("warning:") && err.contains("hello warn") && err.contains("w.c:1:"),
+        "{err}"
+    );
+
+    let out = run_raw(&["-w", "-c", "w.c", "-o", "w2.o"]);
+    assert!(out.status.success());
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run_raw(&["-Werror", "-c", "w.c", "-o", "w3.o"]);
+    assert!(!out.status.success());
+    let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(
+        err.contains("error:") && err.contains("hello warn"),
+        "{err}"
+    );
+
+    let out = run_raw(&["-w", "-Werror", "-c", "w.c", "-o", "w4.o"]);
+    assert!(out.status.success());
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

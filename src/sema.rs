@@ -18,7 +18,7 @@ use crate::checked::{
     PtrStepDir, ScalarCType, ScalarTy, StaticObj, UpdateYield, ValExpr, ValExprKind, ValueTy,
     VoidExpr,
 };
-use crate::diagnostic::{Error, Span};
+use crate::diagnostic::{DiagOptions, Error, Span, Warning};
 use crate::types::{
     BitField, DataReloc, DeclId, F80, FBinOp, FPred, FuncId, FxHashMap, FxHashSet, GlobalId,
     GlobalInit, IBinOp, IPred, Id, IdTable, LabelId, LangMode, Linkage, LoopId, ObjId, RelocTarget,
@@ -1010,6 +1010,8 @@ pub struct Sema {
     // there flattens into the object's image even at block scope, where
     // its own storage would otherwise be automatic (6.7.10p13)
     in_static_init: bool,
+    diag: DiagOptions,
+    warnings: Vec<Warning>,
 }
 
 impl Sema {
@@ -1017,9 +1019,29 @@ impl Sema {
         Self { mode, ..Self::default() }
     }
 
+    pub fn with_diag(mut self, diag: DiagOptions) -> Self {
+        self.diag = diag;
+        self
+    }
+
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+
+    pub fn take_warnings(&mut self) -> Vec<Warning> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    pub fn warn_pedantic(&mut self, span: Span, message: impl Into<String>) {
+        if self.diag.pedantic_enabled(self.mode.gnu) {
+            self.warnings
+                .push(Warning { span, message: message.into(), pedantic: true });
+        }
+    }
+
     // N3220 6.2.7p4: each body sees the composite of declarations visible
     // at that point, not declarations later in the translation unit.
-    pub fn analyze(mut self, unit: TranslationUnit) -> Result<Program> {
+    pub fn analyze(&mut self, unit: TranslationUnit) -> Result<Program> {
         let mut funcs = Vec::new();
         for decl in unit.decls {
             let span = decl.span;
@@ -1153,7 +1175,7 @@ impl Sema {
         }
         self.finish_tentative()?;
         self.assign_deferred_symbols()?;
-        Ok(Program::new(self.info, funcs))
+        Ok(Program::new(std::mem::take(&mut self.info), funcs))
     }
 
     // N3220 6.9.2p2: a tentatively defined entity still undefined at the end

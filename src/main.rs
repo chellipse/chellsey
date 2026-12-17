@@ -16,7 +16,7 @@ pub mod lexer;
 pub mod sema;
 pub mod types;
 
-use diagnostic::SourceManager;
+use diagnostic::{DiagOptions, SourceManager};
 use lexer::{MacroOption, PPOptions};
 use types::LangMode;
 
@@ -131,6 +131,7 @@ struct DriverScan {
     // Per positional input, whether `-x c` was in force for it.
     forced_c: Vec<bool>,
     pthread: bool,
+    diag: DiagOptions,
 }
 
 // gcc lets the last `-std` win; drop earlier spellings from the clap
@@ -233,10 +234,7 @@ fn f_flag_ignored(rest: &str) -> bool {
 // `-Wl,...` never reaches here; it is a link flag. Optimisation levels
 // are handled in the scan (see there), not here.
 fn driver_flag_ignored(arg: &str) -> bool {
-    if matches!(
-        arg,
-        "-w" | "-pedantic" | "-pedantic-errors" | "-pipe" | "-m64"
-    ) {
+    if matches!(arg, "-pipe" | "-m64") {
         return true;
     }
     if matches!(arg, "-MD" | "-MMD" | "-MP" | "-MM") {
@@ -268,6 +266,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         link_items: Vec::new(),
         forced_c: Vec::new(),
         pthread: false,
+        diag: DiagOptions::default(),
     };
     let mut iter = argv.into_iter();
     if let Some(argv0) = iter.next() {
@@ -406,6 +405,34 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
             opt_passes = s == "-O" || !s[2..].chars().all(|c| c == '0');
             continue;
         }
+        match s {
+            "-w" => {
+                scan.diag.inhibit_warnings = true;
+                continue;
+            }
+            "-pedantic" | "-Wpedantic" => {
+                scan.diag.pedantic = true;
+                continue;
+            }
+            "-Wno-pedantic" => {
+                scan.diag.pedantic = false;
+                continue;
+            }
+            "-pedantic-errors" => {
+                scan.diag.pedantic = true;
+                scan.diag.pedantic_errors = true;
+                continue;
+            }
+            "-Werror" => {
+                scan.diag.warnings_as_errors = true;
+                continue;
+            }
+            "-Wno-error" => {
+                scan.diag.warnings_as_errors = false;
+                continue;
+            }
+            _ => {}
+        }
         if driver_flag_ignored(s) {
             continue;
         }
@@ -498,10 +525,10 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
 
 fn run() {
     let scan = scan_driver_args(std::env::args_os().collect());
-    let DriverScan { args, link_items, forced_c, pthread } = scan;
+    let DriverScan { args, link_items, forced_c, pthread, diag } = scan;
     let matches = Cli::command().get_matches_from(args);
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    let mut options = pp_options(&cli, &matches);
+    let mut options = pp_options(&cli, &matches, diag);
     if pthread
         && !options.macros.iter().any(|m| match m {
             MacroOption::Define(d) => d == "_REENTRANT" || d.starts_with("_REENTRANT="),
@@ -544,7 +571,7 @@ fn run() {
     let mut object_paths: Vec<Option<PathBuf>> = vec![None; cli.input.len()];
     let mut stdin_files: Vec<PathBuf> = Vec::new();
     let mut failed = false;
-    if !link {
+    if !link && !diag.inhibit_warnings {
         for item in &link_items {
             if let LinkItem::Flag(tokens) = item
                 && tokens.first().is_some_and(|t| {
@@ -569,7 +596,7 @@ fn run() {
                 .extension()
                 .is_some_and(|e| ["o", "a", "so"].map(OsStr::new).contains(&e));
         if is_linker_input {
-            if !link {
+            if !link && !diag.inhibit_warnings {
                 eprintln!(
                     "warning: {}: linker input file unused because linking not done",
                     path.display()
@@ -619,6 +646,7 @@ fn run() {
                 markers,
                 cli.dump_macros,
             )
+            .map(|()| true)
         } else {
             let out = match (&objects, &cli.output) {
                 (Some(dir), _) => dir.object(i, path),
@@ -633,6 +661,7 @@ fn run() {
                 path,
                 &out,
                 cli.std,
+                diag,
                 &options,
                 &cli.dump,
                 cli.virtual_cfg,
@@ -641,14 +670,18 @@ fn run() {
                 &cli.passes,
             )
         };
-        if let Err(e) = result {
-            // A span-carrying error resolves against the source store;
-            // anything else (e.g. a failed file open) has no source location.
-            match e.downcast_ref::<diagnostic::Error>() {
-                Some(diag) => sources.report(diag),
-                None => eprintln!("error: {e:?}"),
+        match result {
+            Ok(true) => {}
+            Ok(false) => failed = true,
+            Err(e) => {
+                // A span-carrying error resolves against the source store;
+                // anything else (e.g. a failed file open) has no source location.
+                match e.downcast_ref::<diagnostic::Error>() {
+                    Some(diag) => sources.report(diag),
+                    None => eprintln!("error: {e:?}"),
+                }
+                failed = true;
             }
-            failed = true;
         }
     }
     for file in &stdin_files {
@@ -675,7 +708,7 @@ fn run() {
     }
 }
 
-fn pp_options(cli: &Cli, matches: &clap::ArgMatches) -> PPOptions {
+fn pp_options(cli: &Cli, matches: &clap::ArgMatches, diag: DiagOptions) -> PPOptions {
     // `-D` and `-U` interleave: order them by command-line position.
     let mut macros: Vec<(usize, MacroOption)> = Vec::new();
     for (id, make) in [
@@ -696,6 +729,7 @@ fn pp_options(cli: &Cli, matches: &clap::ArgMatches) -> PPOptions {
         idirafter: cli.idirafter.clone(),
         macros: macros.into_iter().map(|(_, m)| m).collect(),
         forced_includes: cli.include_file.clone(),
+        diag,
     }
 }
 
@@ -768,18 +802,20 @@ fn preprocess(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile(
     sources: &SourceManager,
     path: &Path,
     out: &Path,
     mode: LangMode,
+    diag: DiagOptions,
     options: &PPOptions,
     dumps: &[DumpStage],
     virtual_cfg: bool,
     regalloc: bool,
     regalloc_stress: Option<&str>,
     passes: &[ir::Pass],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let dump = |stage: DumpStage| dumps.contains(&stage);
 
     // The mode feeds the lexer and sema only (XC-5): the parser sees its
@@ -791,14 +827,40 @@ fn compile(
         println!("Tokens:\n{tokens:?}\n");
     }
 
-    let ast = ast::Parser::new(tokens).parse()?;
+    let mut warnings = Vec::new();
+    let mut parser = ast::Parser::new(tokens);
+    let ast = match parser.parse() {
+        Ok(ast) => {
+            warnings.extend(parser.take_warnings());
+            ast
+        }
+        Err(e) => {
+            warnings.extend(parser.take_warnings());
+            sources.flush_warnings(&mut warnings, diag);
+            return Err(e.into());
+        }
+    };
     if dump(DumpStage::Ast) {
         println!("AST:\n{ast:?}\n");
     }
 
     // Sema consumes the syntactic AST and returns a checked program; HIR
     // generation accepts nothing else.
-    let checked = sema::Sema::new(mode).analyze(ast)?;
+    let mut sema = sema::Sema::new(mode).with_diag(diag);
+    let checked = match sema.analyze(ast) {
+        Ok(checked) => {
+            warnings.extend(sema.take_warnings());
+            checked
+        }
+        Err(e) => {
+            warnings.extend(sema.take_warnings());
+            sources.flush_warnings(&mut warnings, diag);
+            return Err(e.into());
+        }
+    };
+    if sources.flush_warnings(&mut warnings, diag) {
+        return Ok(false);
+    }
 
     // The frontend's terminal form: fully desugared and explicit (hir_design.org).
     let hir = hir::build(&checked);
@@ -865,5 +927,5 @@ fn compile(
     let obj = backend::emit_object(&encoded)?;
     std::fs::write(out, obj)?;
 
-    Ok(())
+    Ok(true)
 }
