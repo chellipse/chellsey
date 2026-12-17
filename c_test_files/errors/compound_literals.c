@@ -18,7 +18,7 @@ int main(void) { struct s v = (struct s){1, 2}; return v.a; }
 // error: excess elements in scalar initializer
 int main(void) { return (int){1, 2}; }
 // ---
-// error: variable-length arrays are TBD
+// error: array size is not an integer constant expression
 int main(void) { int n = 3; return ((int[n]){1})[0]; }
 // ---
 // error: initializer element is not constant

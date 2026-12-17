@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::diagnostic::Span;
 use crate::lexer::{IntLen, IntSuf};
-use crate::types::{BitField, CastKind, F80, StrEnc};
+use crate::types::{BitField, CastKind, F80, ObjId, StrEnc};
 
 /// Type qualifiers (N3220 6.7.4) as a bitset: a type carries one `Quals` at
 /// each derivation level instead of a bool per qualifier, so adding
@@ -68,6 +68,11 @@ pub enum CType {
     LongDouble,
     Ptr(Box<CType>),
     Array(Box<CType>, Option<u64>),
+    // A variable length array (6.7.6.2p4): the element count is the value
+    // of the hidden `unsigned long` object, which the declaration that
+    // formed the type set when it was reached; `None` is the unspecified
+    // `[*]` of a prototype. It has no constant layout.
+    Vla(Box<CType>, Option<ObjId>),
     Func(Box<FuncTy>),
     Qual(Quals, Box<CType>),
     // Alignment override from a typedef's `aligned` attribute: changes the
@@ -204,7 +209,7 @@ impl Record {
         self.def().is_some_and(|d| {
             d.members.iter().any(|m| {
                 let mut ty = &m.ty;
-                while let CType::Array(elem, _) = ty.unqual_top() {
+                while let CType::Array(elem, _) | CType::Vla(elem, _) = ty.unqual_top() {
                     ty = elem;
                 }
                 ty.quals().contains(Quals::CONST)
@@ -620,7 +625,7 @@ impl CType {
     pub fn layout(&self) -> Option<Layout> {
         let scalar = |size| Some(Layout { size, align: size });
         let mut layout = match self.unqual_top() {
-            CType::Void | CType::Func(_) | CType::Array(_, None) => return None,
+            CType::Void | CType::Func(_) | CType::Array(_, None) | CType::Vla(..) => return None,
             CType::Nullptr => scalar(8)?,
             CType::Int(i) => scalar(u64::from(i.bits() / 8))?,
             CType::Float => scalar(4)?,
@@ -716,9 +721,32 @@ impl CType {
                 | CType::LongDouble
                 | CType::Ptr(_)
                 | CType::Array(..)
+                | CType::Vla(..)
                 | CType::Record(_)
                 | CType::Enum(_)
         )
+    }
+
+    /// Whether this is a variably modified type (6.7.6p3): a variable
+    /// length array somewhere along its pointer, array or return-type
+    /// derivations.
+    pub fn is_vm(&self) -> bool {
+        match self.unqual_top() {
+            CType::Vla(..) => true,
+            CType::Ptr(inner) | CType::Array(inner, _) => inner.is_vm(),
+            CType::Func(sig) => sig.ret.is_vm(),
+            _ => false,
+        }
+    }
+
+    /// Whether this is an array whose size is only known at run time: a
+    /// variable length array, or a fixed-length array of them.
+    pub fn is_runtime_array(&self) -> bool {
+        match self.unqual_top() {
+            CType::Vla(..) => true,
+            CType::Array(elem, Some(_)) => elem.is_runtime_array(),
+            _ => false,
+        }
     }
 
     /// This type with `quals` added at its own level; an array's qualifiers
@@ -727,6 +755,7 @@ impl CType {
     pub fn add_quals(&self, quals: Quals) -> CType {
         let ty = match self.unqual_top() {
             CType::Array(elem, n) => CType::Array(Box::new(elem.add_quals(quals)), *n),
+            CType::Vla(elem, n) => CType::Vla(Box::new(elem.add_quals(quals)), *n),
             inner => CType::qualified(self.quals() | quals, inner.clone()),
         };
         match self.explicit_align() {
@@ -748,6 +777,7 @@ impl CType {
         match self.unqual_top() {
             CType::Ptr(inner) => CType::Ptr(Box::new(inner.erase_quals())),
             CType::Array(elem, n) => CType::Array(Box::new(elem.erase_quals()), *n),
+            CType::Vla(elem, n) => CType::Vla(Box::new(elem.erase_quals()), *n),
             CType::Func(sig) => CType::Func(Box::new(FuncTy {
                 ret: sig.ret.erase_quals(),
                 params: sig.params.iter().map(CType::erase_quals).collect(),
@@ -794,6 +824,19 @@ impl CType {
             (Self::Array(a, n), Self::Array(b, m)) if n.is_none() || m.is_none() || n == m => {
                 Some(Self::Array(Box::new(a.composite(b)?), n.or(*m)))
             }
+            // a variable length array is compatible with any array of a
+            // compatible element type; a constant size wins the composite,
+            // then a specified variable one (6.2.7p3)
+            (Self::Vla(a, n), Self::Vla(b, m)) => {
+                Some(Self::Vla(Box::new(a.composite(b)?), n.or(*m)))
+            }
+            (Self::Vla(a, _), Self::Array(b, Some(m)))
+            | (Self::Array(b, Some(m)), Self::Vla(a, _)) => {
+                Some(Self::Array(Box::new(a.composite(b)?), Some(*m)))
+            }
+            (Self::Vla(a, n), Self::Array(b, None)) | (Self::Array(b, None), Self::Vla(a, n)) => {
+                Some(Self::Vla(Box::new(a.composite(b)?), *n))
+            }
             (Self::Func(a), Self::Func(b)) => Some(Self::Func(Box::new(a.composite(b)?))),
             // C17 6.7.2.2p4 / C23 6.7.2.3p12: each enumerated type is
             // compatible with its chosen (or fixed) underlying integer type,
@@ -819,6 +862,14 @@ impl CType {
         let inner = match (self.unqual_top(), other.unqual_top()) {
             (Self::Array(a, n), Self::Array(b, m)) if n.is_none() || m.is_none() || n == m => {
                 Self::Array(Box::new(a.common(b)?), n.or(*m))
+            }
+            (Self::Vla(a, n), Self::Vla(b, m)) => Self::Vla(Box::new(a.common(b)?), n.or(*m)),
+            (Self::Vla(a, _), Self::Array(b, Some(m)))
+            | (Self::Array(b, Some(m)), Self::Vla(a, _)) => {
+                Self::Array(Box::new(a.common(b)?), Some(*m))
+            }
+            (Self::Vla(a, n), Self::Array(b, None)) | (Self::Array(b, None), Self::Vla(a, n)) => {
+                Self::Vla(Box::new(a.common(b)?), *n)
             }
             (a, b) => a.composite(b)?,
         };
@@ -860,7 +911,7 @@ impl CType {
     /// The referenced element type of a pointer or array, if any.
     pub fn pointee(&self) -> Option<&CType> {
         match self.unqual_top() {
-            CType::Ptr(inner) | CType::Array(inner, _) => Some(inner),
+            CType::Ptr(inner) | CType::Array(inner, _) | CType::Vla(inner, _) => Some(inner),
             _ => None,
         }
     }
@@ -932,7 +983,10 @@ impl fmt::Display for CType {
                     };
                     quals = Quals::NONE;
                     decl.insert_str(0, &star);
-                    if matches!(inner.unqual_top(), CType::Array(..) | CType::Func(_)) {
+                    if matches!(
+                        inner.unqual_top(),
+                        CType::Array(..) | CType::Vla(..) | CType::Func(_)
+                    ) {
                         decl = format!("({decl})");
                     }
                     ty = inner;
@@ -942,6 +996,11 @@ impl fmt::Display for CType {
                         Some(n) => format!("[{n}]"),
                         None => "[]".into(),
                     });
+                    ty = inner;
+                }
+                // gcc's spelling of a variable bound
+                CType::Vla(inner, _) => {
+                    decl.push_str("[*]");
                     ty = inner;
                 }
                 CType::Func(sig) => {
@@ -973,6 +1032,7 @@ impl fmt::Display for CType {
             CType::VaListTag => f.write_str("__va_list_tag")?,
             CType::Ptr(_)
             | CType::Array(..)
+            | CType::Vla(..)
             | CType::Func(_)
             | CType::Qual(..)
             | CType::Aligned(..) => {

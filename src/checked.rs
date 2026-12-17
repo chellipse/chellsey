@@ -197,6 +197,9 @@ pub enum ObjectTy {
     Array { elem: Box<CType>, len: u64, layout: Layout },
     // a complete structure or union (N3220 6.7.3.2)
     Record { ty: CType, layout: Layout },
+    // an array whose size is known only at run time (a variable length
+    // array, or an array of them): storage the declaration allocates
+    RuntimeArray(CType),
 }
 
 impl ObjectTy {
@@ -204,7 +207,7 @@ impl ObjectTy {
         match self {
             Self::Scalar(s) => s.to_ctype(),
             Self::Array { elem, len, .. } => CType::Array(elem.clone(), Some(*len)),
-            Self::Record { ty, .. } => ty.clone(),
+            Self::Record { ty, .. } | Self::RuntimeArray(ty) => ty.clone(),
         }
     }
 }
@@ -433,11 +436,18 @@ pub struct LabelInfo {
     name: String,
     func: FuncId,
     span: Span,
+    // the variable length array objects live at the label, outermost
+    // first: a `goto` from where more are live leaves the rest's scopes
+    vlas: Vec<ObjId>,
 }
 
 impl LabelInfo {
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn vlas(&self) -> &[ObjId] {
+        &self.vlas
     }
 
     pub fn func(&self) -> FuncId {
@@ -708,7 +718,12 @@ impl ProgramInfo {
     }
 
     pub(crate) fn insert_label(&mut self, name: String, func: FuncId, span: Span) -> LabelId {
-        self.labels.push(LabelInfo { name, func, span })
+        let vlas = Vec::new();
+        self.labels.push(LabelInfo { name, func, span, vlas })
+    }
+
+    pub(crate) fn set_label_vlas(&mut self, label: LabelId, vlas: Vec<ObjId>) {
+        self.labels[label].vlas = vlas;
     }
 }
 
@@ -793,6 +808,10 @@ pub enum LocalKind {
     Scalar { ty: ScalarTy, init: Option<ValExpr> },
     Array { layout: Layout, init: Option<ArrayInit> },
     Record { layout: Layout, init: Option<ArrayInit> },
+    // a variable length array object (6.7.6.2p4): `size` (a `size_t`) is
+    // its byte size, computed from bounds already evaluated; never
+    // initialized (6.7.10p4). Its storage lives until its scope is left.
+    Vla { size: ValExpr, align: u64 },
 }
 
 /// A brace initializer of an array or structure/union flattened to stores
@@ -912,6 +931,17 @@ impl LocalDecl {
         Self {
             obj,
             kind: LocalKind::Record { layout, init },
+            align: None,
+            volatile: false,
+            span,
+        }
+    }
+
+    pub(crate) fn vla(obj: ObjId, size: ValExpr, align: u64, span: Span) -> Self {
+        assert_eq!(size.ty(), ScalarTy::Int(IntTy::ULong), "VLA size type");
+        Self {
+            obj,
+            kind: LocalKind::Vla { size, align },
             align: None,
             volatile: false,
             span,

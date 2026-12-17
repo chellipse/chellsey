@@ -14,9 +14,9 @@ use super::types::*;
 use crate::ast::{CType, Conv, IntTy, Layout};
 use crate::checked::{
     self, AggExpr, AggExprKind, ArrayInit, BreakTarget, CallArg, CheckedFuncTy, ForInit, InitValue,
-    IntUnOp, LabelKind, LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, ParamTy, Place,
-    PlaceKind, PtrStepDir, ScalarTy, Stmt, StmtKind, UpdateOp, UpdateYield, ValExpr, ValExprKind,
-    ValueTy, VoidExpr, VoidExprKind,
+    IntUnOp, LabelInfo, LabelKind, LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, ParamTy,
+    Place, PlaceKind, PtrStepDir, ScalarTy, Stmt, StmtKind, UpdateOp, UpdateYield, ValExpr,
+    ValExprKind, ValueTy, VoidExpr, VoidExprKind,
 };
 use crate::diagnostic::Span;
 use crate::types::{AggBytes, BitField};
@@ -76,7 +76,7 @@ pub fn build(program: &checked::Program) -> Program {
         .funcs()
         .iter()
         .filter(|f| !program.info().funcs()[f.id()].inline_only())
-        .map(|f| function(&decls, f))
+        .map(|f| function(&decls, program.info().labels(), f))
         .collect();
     Program { decls, globals, funcs }
 }
@@ -172,9 +172,13 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
     }
 }
 
-fn function(decls: &IdTable<FuncId, FuncDecl>, func: &checked::Function) -> Function {
+fn function(
+    decls: &IdTable<FuncId, FuncDecl>,
+    labels: &IdTable<LabelId, LabelInfo>,
+    func: &checked::Function,
+) -> Function {
     let decl = &decls[func.id()];
-    let mut g = FnGen::new(decls);
+    let mut g = FnGen::new(decls, labels);
 
     // Parameters occupy the leading locals in declaration order, including unnamed ones.
     for p in func.params() {
@@ -223,25 +227,52 @@ fn function(decls: &IdTable<FuncId, FuncDecl>, func: &checked::Function) -> Func
 
 struct FnGen<'a> {
     decls: &'a IdTable<FuncId, FuncDecl>,
+    labels: &'a IdTable<LabelId, LabelInfo>,
     locals: Vec<LocalDecl>,
     local_slots: IdMap<ObjId, LocalId>,
     loop_regions: IdMap<LoopId, (RegionId, RegionId)>,
     switch_regions: IdMap<SwitchId, RegionId>,
+    // A variable length array's local slot holds its storage's address;
+    // `vla_saves` holds the stack pointer from before the allocation.
+    // `vla_live` lists the arrays in scope, outermost first, and the loop
+    // and switch maps how many were live where each began, so a jump out
+    // releases the storage of every scope it leaves.
+    vla_saves: IdMap<ObjId, LocalId>,
+    vla_live: Vec<ObjId>,
+    loop_vlas: IdMap<LoopId, usize>,
+    switch_vlas: IdMap<SwitchId, usize>,
     next_temp: u32,
     next_region: u32,
 }
 
 impl<'a> FnGen<'a> {
-    fn new(decls: &'a IdTable<FuncId, FuncDecl>) -> Self {
+    fn new(decls: &'a IdTable<FuncId, FuncDecl>, labels: &'a IdTable<LabelId, LabelInfo>) -> Self {
         Self {
             decls,
+            labels,
             locals: Vec::new(),
             local_slots: IdMap::new(),
             loop_regions: IdMap::new(),
             switch_regions: IdMap::new(),
+            vla_saves: IdMap::new(),
+            vla_live: Vec::new(),
+            loop_vlas: IdMap::new(),
+            switch_vlas: IdMap::new(),
             next_temp: 0,
             next_region: 0,
         }
+    }
+
+    // Release the storage of every variable length array live past the
+    // first `keep`: restore the stack pointer saved before the first of
+    // them. Nothing to do when none are.
+    fn release_vlas(&mut self, items: &mut Vec<Item>, keep: usize, span: &Span) {
+        let Some(&first) = self.vla_live.get(keep) else {
+            return;
+        };
+        let save = self.vla_saves[first];
+        let val = Value::Temp(self.load(items, save, ScalarTy::Ptr, span));
+        self.emit(items, InstKind::StackRestore { val }, span);
     }
 
     fn new_temp(&mut self) -> TempId {
@@ -300,6 +331,11 @@ impl<'a> FnGen<'a> {
     /// Lower a checked place, evaluating any address computation once.
     fn place(&mut self, items: &mut Vec<Item>, place: &Place, span: &Span) -> HirPlace {
         match place.kind() {
+            // a variable length array lives where its slot points
+            PlaceKind::Local(obj) if self.vla_saves.get(*obj).is_some() => {
+                let slot = self.local_slots[*obj];
+                HirPlace::Mem(Value::Temp(self.load(items, slot, ScalarTy::Ptr, span)))
+            }
             PlaceKind::Local(obj) => HirPlace::Slot(self.local_slots[*obj]),
             // a static object lives at its symbol's address (N3220 6.2.4p3)
             PlaceKind::Static(global) => {
@@ -948,11 +984,30 @@ impl<'a> FnGen<'a> {
                     }
                     Type::Agg { size: layout.size as usize, align: layout.align as usize }
                 }
+                // the slot holds the storage's address
+                LocalKind::Vla { .. } => Type::Ptr,
             };
-            let local = self.new_local(slot_ty, decl.volatile);
+            let volatile = decl.volatile && !matches!(decl.kind(), LocalKind::Vla { .. });
+            let local = self.new_local(slot_ty, volatile);
             // Binding precedes initializer (N3220 6.2.1p7), matching sema.
             self.bind_local(decl.obj(), local);
             match decl.kind() {
+                // save the stack pointer the scope's exit restores, then
+                // allocate below it
+                LocalKind::Vla { size, align } => {
+                    let span = &decl.span;
+                    let save = self.new_local(Type::Ptr, false);
+                    let sp = self.new_temp();
+                    self.emit(items, InstKind::StackSave { dst: sp }, span);
+                    self.store(items, save, Value::Temp(sp), Type::Ptr, span);
+                    let size = self.val(items, size);
+                    let addr = self.new_temp();
+                    let align = *align as u32;
+                    self.emit(items, InstKind::Alloca { dst: addr, size, align }, span);
+                    self.store(items, local, Value::Temp(addr), Type::Ptr, span);
+                    self.vla_saves.insert(decl.obj(), save);
+                    self.vla_live.push(decl.obj());
+                }
                 LocalKind::Scalar { ty, init: Some(init) } => {
                     let val = self.val(items, init);
                     let slot = HirPlace::Slot(local);
@@ -1096,8 +1151,12 @@ impl<'a> FnGen<'a> {
     fn stmt(&mut self, items: &mut Vec<Item>, stmt: &Stmt) {
         let span = &stmt.span;
         match stmt.kind() {
+            // leaving the block's end releases its arrays' storage
             StmtKind::Compound(stmts) => {
-                let body = self.block_items(stmts);
+                let live = self.vla_live.len();
+                let mut body = self.block_items(stmts);
+                self.release_vlas(&mut body, live, span);
+                self.vla_live.truncate(live);
                 let id = self.new_region_id();
                 items.push(Item::Region(Region {
                     id,
@@ -1150,15 +1209,24 @@ impl<'a> FnGen<'a> {
                 span,
             ),
             StmtKind::Switch { id, disc, body } => self.lower_switch(items, *id, disc, body, span),
+            // a jump releases the arrays of every scope it leaves (sema
+            // rejects jumps into one)
             StmtKind::Break(target) => {
-                let region = match target {
-                    BreakTarget::Loop(id) => self.loop_regions[*id].0,
-                    BreakTarget::Switch(id) => self.switch_regions[*id],
+                let (region, live) = match target {
+                    BreakTarget::Loop(id) => (self.loop_regions[*id].0, self.loop_vlas[*id]),
+                    BreakTarget::Switch(id) => (self.switch_regions[*id], self.switch_vlas[*id]),
                 };
+                self.release_vlas(items, live, span);
                 items.push(Item::Break(region));
             }
-            StmtKind::Continue(id) => items.push(Item::Break(self.loop_regions[*id].1)),
-            StmtKind::Goto(label) => items.push(Item::Goto(*label)),
+            StmtKind::Continue(id) => {
+                self.release_vlas(items, self.loop_vlas[*id], span);
+                items.push(Item::Break(self.loop_regions[*id].1));
+            }
+            StmtKind::Goto(label) => {
+                self.release_vlas(items, self.labels[*label].vlas().len(), span);
+                items.push(Item::Goto(*label));
+            }
             StmtKind::Label { kind, body } => {
                 let item = match kind {
                     LabelKind::Named(label) => Item::Label(*label),
@@ -1187,6 +1255,7 @@ impl<'a> FnGen<'a> {
         let loop_id = self.new_region_id();
         let body_id = self.new_region_id();
         self.loop_regions.insert(id, (loop_id, body_id));
+        self.loop_vlas.insert(id, self.vla_live.len());
         let mut li = Vec::new();
         if body_first {
             self.push_loop_body(&mut li, body_id, body);
@@ -1225,6 +1294,7 @@ impl<'a> FnGen<'a> {
         let loop_id = self.new_region_id();
         let body_id = self.new_region_id();
         self.loop_regions.insert(id, (loop_id, body_id));
+        self.loop_vlas.insert(id, self.vla_live.len());
         let mut li = Vec::new();
         if let Some(cond) = cond {
             let c = self.cond_val(&mut li, cond);
@@ -1259,6 +1329,7 @@ impl<'a> FnGen<'a> {
         let scrut = self.val(items, disc);
         let switch_id = self.new_region_id();
         self.switch_regions.insert(id, switch_id);
+        self.switch_vlas.insert(id, self.vla_live.len());
         let mut bi = Vec::new();
         self.stmt(&mut bi, body);
         items.push(Item::Region(Region {

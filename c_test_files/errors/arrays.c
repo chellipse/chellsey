@@ -10,8 +10,8 @@ int main(void) { int a[3]; a += 1; return 0; }
 // error: invalid initializer
 int main(void) { int a[3] = 0; return 0; }
 // ---
-// tbd: variable-length arrays are TBD
-int main(void) { int n = 3; int a[n]; return 0; }
+// error: variable-sized object `a` may not be initialized
+int main(void) { int n = 3; int a[n] = {1}; return a[0]; }
 // ---
 // tbd: zero-length arrays are not yet supported
 int main(void) { int a[0]; return 0; }
@@ -47,9 +47,8 @@ int main(void) { int a[3]; return -a; }
 // error: incompatible types assigning `int *` to `int`
 int main(void) { int a[3]; int x = a; return x; }
 // ---
-// tbd: variable-length arrays are TBD
-int f(int n, int a[n]) { return 0; }
-int main(void) { return 0; }
+// error: jump into the scope of an identifier with variably modified type
+int main(void) { int n = 3; goto in; { int a[n]; in: a[0] = 1; return a[0]; } }
 // ---
 // error: array type has incomplete element type
 int f(int a[][]) { return 0; }
@@ -119,3 +118,26 @@ int main(void) { return 0; }
    declaration of the same function (N3220 6.2.7p4). */
 int (*g(void))[3];
 int main(void) { int (*g(void))[]; int (*p)[4] = g(); return p != 0; }
+// ---
+// error: switch jumps into the scope of an identifier with variably modified type
+int main(void) { int n = 2; switch (n) { int a[n]; case 2: a[0] = 1; return a[0]; } return 0; }
+// ---
+// error: jump into the scope of an identifier with variably modified type
+int main(void) { int n = 2; goto in; { int (*p)[n] = 0; in: return p != 0; } }
+// ---
+// error: array size is not an integer constant expression
+int n = 4;
+int a[n];
+int main(void) { return 0; }
+// ---
+// error: array size is not an integer constant expression
+int main(void) { int n = 4; static int a[n]; return a[0]; }
+// ---
+// error: array size is not an integer constant expression
+int main(void) { int n = 4; struct s { int a[n]; } v; return v.a[0]; }
+// ---
+// tbd: a variable length array in a `for` declaration is not yet supported (TBD)
+int main(void) { int n = 4; for (int a[n]; ; ) return 0; }
+// ---
+// tbd: a variable length array in a statement expression is not yet supported (TBD)
+int main(void) { int n = 4; return ({ int a[n]; a[0] = 0; a[0]; }); }

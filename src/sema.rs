@@ -311,6 +311,8 @@ struct SwitchAcc {
     narrow: Option<NarrowBits>,
     ranges: BTreeMap<i128, i128>,
     has_default: bool,
+    // the variably modified identifiers in scope at the `switch`
+    vm_depth: usize,
 }
 
 fn switch_math_val(v: i64, ty: IntTy) -> i128 {
@@ -750,12 +752,35 @@ impl CheckedVal {
 }
 
 // Type of an lvalue before lvalue conversion or array decay (N3220 6.3.2.1).
+// Where an array bound need not be an integer constant expression while a
+// declarator is resolved (6.7.6.2p2), and what a variable bound means there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum VlaCtx {
+    // file scope, members, static storage, type names: constants only
+    #[default]
+    Constant,
+    // prototype scope: the bound is unevaluated, an unspecified `[*]`
+    // (6.7.6.2p5)
+    Proto,
+    // a block-scope declaration: the bound is evaluated once, when the
+    // declaration is reached
+    Block,
+}
+
+// An array declarator's bound: constant (or omitted), or variable.
+enum ArrayLen {
+    Fixed(Option<u64>),
+    Var(Option<ObjId>),
+}
+
 // A function designator rides along as `Func`: not an lvalue (6.3.2.1p1),
 // but its place is the dereference of the function's address, so decay,
 // `&`, and `*` treat it exactly like the other non-scalar designators.
 enum PlaceTy {
     Scalar(CType),
-    Array { elem: Box<CType>, len: Option<u64> },
+    // a constant-length, incomplete or variable length array type, its
+    // qualifiers its element's
+    Array(CType),
     Func(FuncTy),
     Void,
     // a structure or union, qualifiers included (complete or not)
@@ -765,7 +790,7 @@ enum PlaceTy {
 impl PlaceTy {
     fn from_object(ty: &CType) -> Self {
         match ty.unqual_top() {
-            CType::Array(elem, len) => Self::Array { elem: elem.clone(), len: *len },
+            array @ (CType::Array(..) | CType::Vla(..)) => Self::Array(array.clone()),
             CType::Void => Self::Void,
             CType::Record(_) => Self::Record(ty.clone()),
             _ => Self::Scalar(ty.clone()),
@@ -775,7 +800,7 @@ impl PlaceTy {
     fn from_pointee(ty: CType) -> Self {
         match ty.unqual_top() {
             CType::Void => Self::Void,
-            CType::Array(elem, len) => Self::Array { elem: elem.clone(), len: *len },
+            array @ (CType::Array(..) | CType::Vla(..)) => Self::Array(array.clone()),
             CType::Record(_) => Self::Record(ty),
             CType::Int(_)
             | CType::Enum(_)
@@ -799,15 +824,14 @@ impl PlaceTy {
     fn volatile(&self) -> bool {
         match self {
             Self::Scalar(ty) | Self::Record(ty) => is_volatile_object(ty),
-            Self::Array { elem, .. } => is_volatile_object(elem),
+            Self::Array(array) => is_volatile_object(array),
             Self::Func(_) | Self::Void => false,
         }
     }
 
     fn into_ctype(self) -> CType {
         match self {
-            Self::Scalar(s) | Self::Record(s) => s,
-            Self::Array { elem, len } => CType::Array(elem, len),
+            Self::Scalar(s) | Self::Record(s) | Self::Array(s) => s,
             Self::Func(sig) => CType::Func(Box::new(sig)),
             Self::Void => CType::Void,
         }
@@ -911,6 +935,19 @@ pub struct Sema {
     pending_gotos: Vec<(String, Vec<u32>, Span)>,
     se_stack: Vec<u32>,
     next_se: u32,
+    // what a non-constant array bound means in the declarator being
+    // resolved, and the hidden bound objects its variable bounds created,
+    // each to be initialized just before the declaration that formed it
+    vla_ctx: VlaCtx,
+    vla_bounds: Vec<LocalDecl>,
+    // the variably modified identifiers in scope, outermost first: an id
+    // per declaration and, for a variable length array object, the object
+    // whose storage leaving the scope releases. Labels and gotos keep the
+    // ids live at them, so a jump into such a scope is caught (6.8.6.1p1).
+    vm_live: Vec<(u32, Option<ObjId>)>,
+    next_vm: u32,
+    label_vm: FxHashMap<String, Vec<u32>>,
+    pending_vm_gotos: Vec<(String, Vec<u32>, Span)>,
     current_func: Option<(FuncId, Option<CType>)>,
     // Qualified object and prototype-parameter types (6.7.4), kept beside
     // the erased types in `info` so the checked program never carries them.
@@ -1245,6 +1282,9 @@ impl Sema {
             this.pending_gotos.clear();
             this.se_stack.clear();
             this.next_se = 0;
+            this.vm_live.clear();
+            this.label_vm.clear();
+            this.pending_vm_gotos.clear();
             this.variadic_body = this.qual_funcs[&func].varargs;
             this.collect_labels(&body, func)?;
             for (name, goto_path, goto_span) in std::mem::take(&mut this.pending_gotos) {
@@ -1266,6 +1306,15 @@ impl Sema {
                 }
                 for stmt in stmts {
                     checked.push(this.check_stmt(stmt, func, ret)?);
+                }
+                // a goto may leave the scope of a variably modified
+                // identifier, never enter one (6.8.6.1p1)
+                for (name, live, span) in std::mem::take(&mut this.pending_vm_gotos) {
+                    if !live.starts_with(&this.label_vm[&name]) {
+                        return Err(span.into_error(anyhow!(
+                            "jump into the scope of an identifier with variably modified type"
+                        )));
+                    }
                 }
                 Ok(checked)
             })();
@@ -1465,7 +1514,7 @@ impl Sema {
             span,
         )?;
         let ret = self.resolve_type(header.ret, span)?;
-        if matches!(ret.unqual_top(), CType::Array(..)) {
+        if matches!(ret.unqual_top(), CType::Array(..) | CType::Vla(..)) {
             return Err(span.clone().into_error(anyhow!(
                 "`{}` declared as a function returning an array",
                 header.name
@@ -1746,7 +1795,10 @@ impl Sema {
                             "parameter names without types in a function declaration"
                         )));
                     }
-                    if matches!(ty.unqual_top(), CType::Array(..) | CType::Func(_)) {
+                    if matches!(
+                        ty.unqual_top(),
+                        CType::Array(..) | CType::Vla(..) | CType::Func(_)
+                    ) {
                         return Err(
                             span.into_error(anyhow!("function returning an array or function"))
                         );
@@ -1783,6 +1835,15 @@ impl Sema {
         name: &str,
         span: &Span,
     ) -> Result<(CType, ObjectTy)> {
+        if ty.is_runtime_array() {
+            if !supported_object(&ty) {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("`{ty}` locals are not yet supported (TBD)")));
+            }
+            let erased = ty.erase_quals();
+            return Ok((ty, ObjectTy::RuntimeArray(erased)));
+        }
         match ty.unqual_top().clone() {
             CType::Array(_, None) => Err(span
                 .clone()
@@ -1841,24 +1902,67 @@ impl Sema {
         if has_flexible_member(&elem) {
             return Err(err("invalid use of structure with flexible array member"));
         }
-        let Some(layout) = elem.layout() else {
+        // a variable length element is complete, its size known at run time
+        let layout = elem.layout();
+        if layout.is_none() && !elem.is_runtime_array() {
             return Err(err("array type has incomplete element type"));
-        };
-        if layout.size % layout.align != 0 {
+        }
+        if let Some(layout) = layout
+            && layout.size % layout.align != 0
+        {
             return Err(err(
                 "alignment of array elements is greater than element size",
             ));
         }
-        let n = self.array_size(dim.size)?;
-        if let Some(n) = n
-            && !layout
-                .size
-                .checked_mul(n)
-                .is_some_and(|s| s <= MAX_OBJECT_SIZE)
-        {
-            return Err(err("size of array is too large"));
+        match self.array_size(dim.size)? {
+            ArrayLen::Fixed(n) => {
+                if let (Some(n), Some(layout)) = (n, layout)
+                    && !layout
+                        .size
+                        .checked_mul(n)
+                        .is_some_and(|s| s <= MAX_OBJECT_SIZE)
+                {
+                    return Err(err("size of array is too large"));
+                }
+                Ok(CType::Array(Box::new(elem), n))
+            }
+            ArrayLen::Var(bound) => Ok(CType::Vla(Box::new(elem), bound)),
         }
-        Ok(CType::Array(Box::new(elem), n))
+    }
+
+    // Resolve a declarator's type where a non-constant bound means `ctx`.
+    fn resolve_type_in(&mut self, ctx: VlaCtx, parsed: ParsedType, span: &Span) -> Result<CType> {
+        let outer = std::mem::replace(&mut self.vla_ctx, ctx);
+        let ty = self.resolve_type(parsed, span);
+        self.vla_ctx = outer;
+        ty
+    }
+
+    // The byte size of an array whose size is known only at run time, from
+    // its hidden bound objects (a `size_t`).
+    fn runtime_size(ty: &CType, span: &Span) -> ValExpr {
+        let ulong = ScalarTy::Int(IntTy::ULong);
+        let lit = |n: u64| ValExpr::int_lit(n as i64, IntTy::ULong, span.clone());
+        let (count, elem) = match ty.unqual_top() {
+            CType::Vla(elem, Some(bound)) => {
+                let count = ValExpr::load(Place::local(*bound), ulong, span.clone());
+                (count, elem)
+            }
+            CType::Array(elem, Some(n)) if elem.is_runtime_array() => (lit(*n), elem),
+            other => {
+                let layout = other.layout().expect("innermost element is complete");
+                return lit(layout.size);
+            }
+        };
+        let elem = Self::runtime_size(elem, span);
+        ValExpr::int_bin(IBinOp::Mul, count, elem, span.clone())
+    }
+
+    // Record a variably modified declaration entering scope; `vla` is its
+    // object when it has variable length array storage.
+    fn enter_vm(&mut self, vla: Option<ObjId>) {
+        self.next_vm += 1;
+        self.vm_live.push((self.next_vm, vla));
     }
 
     fn resolve_base(&mut self, base: ParsedBase, span: &Span) -> Result<CType> {
@@ -2295,8 +2399,13 @@ impl Sema {
                 self.resolve_aligned_attrs(&ty.attrs)?,
                 self.resolve_aligned_attrs(&attrs)?,
             );
-            let ty = self.resolve_type(ty, &span)?;
+            let ty = self.resolve_type_in(VlaCtx::Constant, ty, &span)?;
             let ty = self.apply_mode_attrs(ty, &attrs)?;
+            if ty.is_vm() {
+                return Err(span.into_error(anyhow!(
+                    "a member of a structure or union cannot have a variably modified type"
+                )));
+            }
             // `alignas` on a member raises its alignment (and so the
             // record's); it never lowers it below the natural alignment.
             let member_align = match align_group {
@@ -2553,11 +2662,13 @@ impl Sema {
                 }
                 this.reject_aligned_attrs(&p.ty.attrs)?;
                 this.reject_aligned_attrs(&p.attrs)?;
-                let raw_ty = this.resolve_type(p.ty, &p.span)?;
+                let raw_ty = this.resolve_type_in(VlaCtx::Proto, p.ty, &p.span)?;
                 let raw_ty = this.apply_mode_attrs(raw_ty, &p.attrs)?;
                 // Parameter adjustment (N3220 6.7.6.3p7–p8).
                 let ty = match raw_ty.unqual_top().clone() {
-                    CType::Array(elem, _) => CType::qualified(dim_quals, CType::Ptr(elem)),
+                    CType::Array(elem, _) | CType::Vla(elem, _) => {
+                        CType::qualified(dim_quals, CType::Ptr(elem))
+                    }
                     CType::Func(_) => CType::Ptr(Box::new(raw_ty.clone())),
                     _ => raw_ty.clone(),
                 };
@@ -2707,12 +2818,21 @@ impl Sema {
         }
     }
 
-    // N3220 6.7.6.2: an omitted bound is incomplete, not a zero bound.
-    fn array_size(&mut self, size: Option<Expr>) -> Result<Option<u64>> {
+    // N3220 6.7.6.2: an omitted bound is incomplete, not a zero bound. A
+    // bound that is not an integer constant expression makes a variable
+    // length array where `vla_ctx` allows one: in a block-scope
+    // declaration it is evaluated (once, here, in declaration order) into a
+    // hidden `size_t` object, in prototype scope it stays unevaluated.
+    fn array_size(&mut self, size: Option<Expr>) -> Result<ArrayLen> {
         let Some(size) = size else {
-            return Ok(None);
+            return Ok(ArrayLen::Fixed(None));
         };
-        let checked = self.check_unevaluated_val(size)?;
+        let evaluated = self.vla_ctx == VlaCtx::Block && !self.unevaluated;
+        let mut checked = if evaluated {
+            self.check_val(size)?
+        } else {
+            self.check_unevaluated_val(size)?
+        };
         let span = checked.span().clone();
         let err = |msg: &str| span.clone().into_error(anyhow!("{msg}"));
         let Some(ity) = checked.scalar_ty().int() else {
@@ -2721,13 +2841,31 @@ impl Sema {
                 checked.to_ctype()
             )));
         };
-        match checked.const_val.into_ice()? {
+        let ice = std::mem::replace(&mut checked.const_val, ConstVal::NotIce).into_ice()?;
+        match ice {
             Some(n) if ity.is_signed() && n < 0 => Err(err("size of array is negative")),
             Some(0) => Err(err("zero-length arrays are not yet supported (TBD)")),
             // canonical, so an unsigned size reads back as `u64`
-            Some(n) => Ok(Some(n as u64)),
-            None => Err(err("array size is not an integer constant expression \
-                 (variable-length arrays are TBD)")),
+            Some(n) => Ok(ArrayLen::Fixed(Some(n as u64))),
+            None if self.vla_ctx == VlaCtx::Constant => Err(err(
+                "array size is not an integer constant expression (a variable length \
+                 array needs block or prototype scope and automatic storage)",
+            )),
+            None if !evaluated => Ok(ArrayLen::Var(None)),
+            None => {
+                let (func, _) = self.current_func.clone().expect("a block is in a function");
+                let ulong = CType::Int(IntTy::ULong);
+                let bound = self.info.insert_local(
+                    func,
+                    String::new(),
+                    ObjectTy::Scalar(erase_scalar(&ulong)),
+                    span.clone(),
+                );
+                let init = convert_val(checked, ulong).val;
+                let decl = LocalDecl::scalar(bound, ScalarTy::Int(IntTy::ULong), Some(init), span);
+                self.vla_bounds.push(decl);
+                Ok(ArrayLen::Var(Some(bound)))
+            }
         }
     }
 
@@ -2918,7 +3056,13 @@ impl Sema {
             self.resolve_aligned_attrs(&item.ty.attrs)?,
             self.resolve_aligned_attrs(&item.attrs)?,
         );
-        let ty = self.resolve_type(item.ty, &item.span)?;
+        // a block-scope typedef may be variably modified (6.7.8p2)
+        let ctx = if self.current_func.is_some() {
+            VlaCtx::Block
+        } else {
+            VlaCtx::Constant
+        };
+        let ty = self.resolve_type_in(ctx, item.ty, &item.span)?;
         let ty = self.apply_mode_attrs(ty, &item.attrs)?;
         let ty = if let Some((req_align, align_span)) = attr_align {
             if matches!(ty.unqual_top(), CType::Func(_) | CType::Void) {
@@ -2930,6 +3074,9 @@ impl Sema {
         } else {
             ty
         };
+        if ty.is_vm() {
+            self.enter_vm(None);
+        }
         enum Prev {
             SameTypedef,
             OtherTypedef,
@@ -3096,7 +3243,10 @@ impl Sema {
                         .span
                         .into_error(anyhow!("alignment specifier is not allowed on a typedef")));
                 }
+                // a variably modified typedef's bounds are evaluated here
+                // (6.7.8p3), as for an object
                 self.declare_typedef(item)?;
+                out.append(&mut self.vla_bounds);
                 continue;
             }
             if let Some(header) = self.typedef_func_header(&item) {
@@ -3135,12 +3285,11 @@ impl Sema {
                     self.declare_static(item, false, explicit_align.clone())?;
                 }
                 ExtItem::Obj(item) => {
-                    out.push(self.declare_local(
-                        func,
-                        item,
-                        has_alignas,
-                        explicit_align.as_ref(),
-                    )?);
+                    let decl =
+                        self.declare_local(func, item, has_alignas, explicit_align.as_ref())?;
+                    // the declarator's variable bounds, before the object
+                    out.append(&mut self.vla_bounds);
+                    out.push(decl);
                 }
             }
         }
@@ -3171,8 +3320,20 @@ impl Sema {
             self.resolve_aligned_attrs(&item.ty.attrs)?,
             self.resolve_aligned_attrs(&item.attrs)?,
         );
-        let ty = self.resolve_type(item.ty, &item.span)?;
+        let ty = self.resolve_type_in(VlaCtx::Block, item.ty, &item.span)?;
         let ty = self.apply_mode_attrs(ty, &item.attrs)?;
+        if ty.is_runtime_array() {
+            if let Some((_, align_span)) = attr_align {
+                return Err(align_span.into_error(anyhow!(
+                    "an `aligned` attribute on a variable length array is not yet supported (TBD)"
+                )));
+            }
+            let (init, span) = (item.init, item.span);
+            return self.declare_vla(func, name, ty, init, register, explicit_align, span);
+        }
+        if ty.is_vm() {
+            self.enter_vm(None);
+        }
         let mut init = item.init;
         // a string literal completes a compatible character array's unknown
         // bound with its own length, terminator included (6.7.10p14–p15, p25)
@@ -3317,6 +3478,7 @@ impl Sema {
                     .with_align(align)
                     .with_volatile(volatile))
             }
+            ObjectTy::RuntimeArray(_) => unreachable!("`declare_vla` declares runtime arrays"),
             ObjectTy::Scalar(scalar) => {
                 let init = match init {
                     Some(init) => {
@@ -3335,6 +3497,63 @@ impl Sema {
                     .with_volatile(volatile))
             }
         }
+    }
+
+    // A variable length array object (6.7.6.2p4): no initializer (6.7.10p4),
+    // its storage allocated when the declaration is reached and released
+    // when its scope is left.
+    #[allow(clippy::too_many_arguments)]
+    fn declare_vla(
+        &mut self,
+        func: FuncId,
+        name: String,
+        ty: CType,
+        init: Option<Initializer>,
+        register: bool,
+        explicit_align: Option<&(u64, Span)>,
+        span: Span,
+    ) -> Result<LocalDecl> {
+        if init.is_some() {
+            let msg = format!("variable-sized object `{name}` may not be initialized");
+            return Err(span.into_error(anyhow!("{msg}")));
+        }
+        // its storage moves with the stack, which a statement expression's
+        // value outlives
+        if self.cf.iter().any(|e| matches!(e, CfEntry::StmtExpr)) {
+            return Err(span.into_error(anyhow!(
+                "a variable length array in a statement expression is not yet supported (TBD)"
+            )));
+        }
+        let (qual_ty, obj_ty) = self.resolve_complete_object(ty, &name, &span)?;
+        let mut elem = qual_ty.unqual_top();
+        while let CType::Array(inner, _) | CType::Vla(inner, _) = elem {
+            elem = inner.unqual_top();
+        }
+        let nat_align = elem.layout().expect("element is complete").align;
+        let align = match explicit_align {
+            Some(&(req, ref align_span)) if req < nat_align => {
+                return Err(align_span.clone().into_error(anyhow!(
+                    "requested alignment {req} is less than natural alignment {nat_align} of `{qual_ty}`"
+                )));
+            }
+            Some(&(req, _)) => req,
+            None => nat_align,
+        };
+        if self.scopes.lookup_current(&name).is_some() {
+            return Err(span.into_error(anyhow!("redeclaration of `{name}`")));
+        }
+        let size = Self::runtime_size(&qual_ty, &span);
+        let obj = self
+            .info
+            .insert_local(func, name.clone(), obj_ty, span.clone());
+        if register {
+            self.register_objs.insert(obj);
+        }
+        let volatile = is_volatile_object(&qual_ty);
+        self.qual_objs.insert(obj, qual_ty);
+        self.scopes.bind(name, ScopeEntry::Obj(obj));
+        self.enter_vm(Some(obj));
+        Ok(LocalDecl::vla(obj, size, align, span).with_volatile(volatile))
     }
 
     fn declare_auto_local(
@@ -4078,8 +4297,15 @@ impl Sema {
             self.resolve_aligned_attrs(&parsed.attrs)?,
             self.resolve_aligned_attrs(&attrs)?,
         );
-        let ty = self.resolve_type(parsed, &span)?;
+        let ty = self.resolve_type_in(VlaCtx::Constant, parsed, &span)?;
         let ty = self.apply_mode_attrs(ty, &attrs)?;
+        // a variably modified type needs block scope, no linkage and
+        // automatic storage (6.7.6.2p2), as through a typedef
+        if ty.is_vm() {
+            return Err(err(format!(
+                "`{name}` with static storage or linkage cannot have a variably modified type"
+            )));
+        }
         // GNU C lets `extern void v;` name an object only to take its address
         if *ty.unqual_top() == CType::Void && storage == Some(StorageClass::Extern) {
             return Err(err(
@@ -4600,6 +4826,9 @@ impl Sema {
     }
 
     fn check_label(&mut self, kind: ast::LabelKind, span: &Span) -> Result<Option<LabelKind>> {
+        if !matches!(kind, ast::LabelKind::Named(_)) {
+            self.check_case_vm(span)?;
+        }
         match kind {
             ast::LabelKind::Case(value) => {
                 let Some(acc) = self.current_switch_mut().map(|acc| (acc.ty, acc.narrow)) else {
@@ -4651,7 +4880,26 @@ impl Sema {
                 acc.has_default = true;
                 Ok(Some(LabelKind::Default))
             }
-            ast::LabelKind::Named(name) => Ok(Some(LabelKind::Named(self.labels[&name]))),
+            ast::LabelKind::Named(name) => {
+                let id = self.labels[&name];
+                let ids = self.vm_live.iter().map(|&(id, _)| id).collect();
+                let vlas = self.vm_live.iter().filter_map(|&(_, vla)| vla).collect();
+                self.label_vm.insert(name, ids);
+                self.info.set_label_vlas(id, vlas);
+                Ok(Some(LabelKind::Named(id)))
+            }
+        }
+    }
+
+    // A `switch` may not jump past a variably modified declaration into
+    // its scope (6.8.4.2p2).
+    fn check_case_vm(&mut self, span: &Span) -> Result<()> {
+        let live = self.vm_live.len();
+        match self.current_switch_mut() {
+            Some(acc) if acc.vm_depth < live => Err(span.clone().into_error(anyhow!(
+                "switch jumps into the scope of an identifier with variably modified type"
+            ))),
+            _ => Ok(()),
         }
     }
 
@@ -4666,6 +4914,7 @@ impl Sema {
         match stmt.kind {
             StmtKind::Compound(stmts) => {
                 // a block opens a scope; its declarations vanish at the `}`
+                let vm_depth = self.vm_live.len();
                 let checked = self.in_scope(|this| {
                     let mut out = Vec::with_capacity(stmts.len());
                     let mut iter = stmts.into_iter().peekable();
@@ -4695,6 +4944,7 @@ impl Sema {
                     }
                     Ok(out)
                 })?;
+                self.vm_live.truncate(vm_depth);
                 Ok(checked::Stmt::compound(checked, span))
             }
             StmtKind::AttrDecl => {
@@ -4775,6 +5025,8 @@ impl Sema {
                 let Some(&id) = self.labels.get(&label) else {
                     return Err(span.into_error(anyhow!("use of undeclared label `{label}`")));
                 };
+                let ids = self.vm_live.iter().map(|&(id, _)| id).collect();
+                self.pending_vm_gotos.push((label, ids, span.clone()));
                 Ok(checked::Stmt::goto(id, span))
             }
             StmtKind::Label { kind, body } => {
@@ -4818,9 +5070,10 @@ impl Sema {
         span: Span,
     ) -> Result<checked::Stmt> {
         let id = self.next_loop_id();
+        let vm_depth = self.vm_live.len();
         // The for clause opens a scope enclosing cond, step, and body
         // (6.8.5.3); the body's own block still nests inside it.
-        self.in_scope(|this| {
+        let res = self.in_scope(|this| {
             let init = match init {
                 Some(init) => {
                     this.check_attrs(&init.attrs)?;
@@ -4842,6 +5095,14 @@ impl Sema {
                         // every mode: C23 dropped C17 6.8.5p3's restriction,
                         // which gcc and clang diagnose only under -pedantic
                         let locals = this.declare_locals(func, decls, aligns)?;
+                        if let Some(vla) =
+                            locals.iter().find(|d| matches!(d.kind(), checked::LocalKind::Vla { .. }))
+                        {
+                            return Err(vla.span.clone().into_error(anyhow!(
+                                "a variable length array in a `for` declaration is not \
+                                 yet supported (TBD)"
+                            )));
+                        }
                         if locals.is_empty() {
                             None
                         } else {
@@ -4870,7 +5131,9 @@ impl Sema {
             };
             let body = this.check_loop_body(id, body, func, ret)?;
             Ok(checked::Stmt::for_(id, init, cond, step, body, span))
-        })
+        });
+        self.vm_live.truncate(vm_depth);
+        res
     }
 
     fn check_switch(
@@ -4902,6 +5165,7 @@ impl Sema {
             narrow,
             ranges: BTreeMap::new(),
             has_default: false,
+            vm_depth: self.vm_live.len(),
         }));
         let body = self.check_stmt(body, func, ret);
         self.cf.pop();
@@ -5372,6 +5636,11 @@ impl Sema {
         span: Span,
     ) -> Result<CheckedPlace> {
         let ty = self.resolve_type(parsed, &span)?;
+        if ty.is_vm() {
+            return Err(span.into_error(anyhow!(
+                "compound literal has variably modified type `{ty}`"
+            )));
+        }
         self.compound_place(ty, storage, init, &span)
     }
 
@@ -5524,6 +5793,7 @@ impl Sema {
             ObjectTy::Record { layout, .. } => {
                 LocalDecl::record(obj, layout, Some(stores), span.clone())
             }
+            ObjectTy::RuntimeArray(_) => unreachable!("rejected as variably modified"),
         }
         .with_align(align)
         .with_volatile(is_volatile_object(&qual_ty));
@@ -5791,6 +6061,7 @@ impl Sema {
             _ => None,
         };
         self.cf.push(CfEntry::StmtExpr);
+        let vm_depth = self.vm_live.len();
         let res = self.in_scope(|this| {
             let mut checked = Vec::with_capacity(stmts.len());
             for stmt in stmts {
@@ -5828,6 +6099,7 @@ impl Sema {
                 }))
             }
         });
+        self.vm_live.truncate(vm_depth);
         self.cf.pop();
         res
     }
@@ -6638,7 +6910,9 @@ impl Sema {
         fn place_ty(place: PlaceTy) -> CType {
             match place {
                 PlaceTy::Scalar(ty) | PlaceTy::Record(ty) => ty.without_top_quals(),
-                PlaceTy::Array { elem, .. } => CType::Ptr(elem),
+                PlaceTy::Array(array) => {
+                    CType::Ptr(Box::new(array.pointee().expect("an array element").clone()))
+                }
                 PlaceTy::Func(sig) => CType::Ptr(Box::new(CType::Func(Box::new(sig)))),
                 PlaceTy::Void => CType::Void,
             }
@@ -8276,7 +8550,7 @@ fn resolve_cast_target(ty: CType, span: &Span) -> Result<CastTarget> {
     if *ty.unqual_top() == CType::Void {
         return Ok(CastTarget::Void);
     }
-    if matches!(ty.unqual_top(), CType::Array(..)) {
+    if matches!(ty.unqual_top(), CType::Array(..) | CType::Vla(..)) {
         return Err(span
             .clone()
             .into_error(anyhow!("cast specifies array type `{ty}`")));
@@ -8317,9 +8591,10 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
         PlaceTy::Array { .. } if register => {
             Err(span.into_error(anyhow!("cannot decay a `register` array to a pointer")))
         }
-        PlaceTy::Array { elem, .. } => {
+        PlaceTy::Array(array) => {
+            let elem = array.pointee().expect("array element").clone();
             let val = wrap_val(prelude, ValExpr::array_decay(place, span.clone()), &span);
-            Ok(CheckedOptVal::Val(CheckedVal::ptr(val, *elem, false)))
+            Ok(CheckedOptVal::Val(CheckedVal::ptr(val, elem, false)))
         }
         // function-to-pointer conversion (6.3.2.1p4): the place is already
         // the dereferenced pointer, so the value is that pointer
@@ -8450,6 +8725,9 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool) -> bool {
         (CType::Array(a, n), CType::Array(b, m)) => {
             (n.is_none() || m.is_none() || n == m) && pointee_assignable(a, b, add_quals)
         }
+        // a variable length array matches any array length (6.7.6.2p6)
+        (CType::Vla(a, _), CType::Array(b, _) | CType::Vla(b, _))
+        | (CType::Array(a, _), CType::Vla(b, _)) => pointee_assignable(a, b, add_quals),
         (CType::Int(a), CType::Int(b)) => a == b,
         (CType::Enum(a), CType::Enum(b)) => a == b,
         (CType::Enum(e), CType::Int(i)) | (CType::Int(i), CType::Enum(e)) => {
@@ -8662,6 +8940,11 @@ fn require_layout(ty: &CType, op: &str, span: &Span) -> Result<Layout> {
     if *ty.unqual_top() == CType::Void {
         return Ok(Layout { size: 1, align: 1 });
     }
+    if ty.is_runtime_array() {
+        return Err(span.clone().into_error(anyhow!(
+            "`{op}` of a variable length array is not yet supported (TBD)"
+        )));
+    }
     let Some(layout) = ty.layout() else {
         return Err(span.clone().into_error(anyhow!(
             "invalid application of `{op}` to incomplete type `{ty}`"
@@ -8684,6 +8967,11 @@ fn resolve_ptr_step(pointee: &CType, span: &Span) -> Result<i64> {
             "arithmetic on a pointer to a function is not yet supported (TBD)"
         )));
     }
+    if pointee.is_runtime_array() {
+        return Err(span.clone().into_error(anyhow!(
+            "arithmetic on a pointer to a variable length array is not yet supported (TBD)"
+        )));
+    }
     let Some(layout) = pointee.layout() else {
         return Err(span
             .clone()
@@ -8696,7 +8984,10 @@ fn resolve_ptr_step(pointee: &CType, span: &Span) -> Result<i64> {
 // qualifiers are independent of its pointee's.
 fn is_volatile_object(ty: &CType) -> bool {
     ty.quals().contains(Quals::VOLATILE)
-        || matches!(ty.unqual_top(), CType::Array(elem, _) if is_volatile_object(elem))
+        || matches!(
+            ty.unqual_top(),
+            CType::Array(elem, _) | CType::Vla(elem, _) if is_volatile_object(elem)
+        )
 }
 
 // Apply a specifier run's qualifiers to the type a typedef name denotes
@@ -8712,6 +9003,9 @@ fn qualify_typedef(quals: Quals, ty: CType) -> CType {
     let ty = match ty.unqual_top().clone() {
         CType::Array(elem, len) => {
             CType::Array(Box::new(qualify_typedef(quals | ty.quals(), *elem)), len)
+        }
+        CType::Vla(elem, len) => {
+            CType::Vla(Box::new(qualify_typedef(quals | ty.quals(), *elem)), len)
         }
         _ => CType::qualified(quals, ty),
     };
@@ -8793,7 +9087,9 @@ fn check_restrict(ty: &CType, span: &Span) -> Result<()> {
         }
     }
     match ty.unqual_top() {
-        CType::Ptr(inner) | CType::Array(inner, _) => check_restrict(inner, span),
+        CType::Ptr(inner) | CType::Array(inner, _) | CType::Vla(inner, _) => {
+            check_restrict(inner, span)
+        }
         CType::Func(sig) => {
             check_restrict(&sig.ret, span)?;
             sig.params.iter().try_for_each(|p| check_restrict(p, span))
@@ -8895,7 +9191,7 @@ fn into_supported_scalar(ty: CType) -> std::result::Result<CType, CType> {
 /// when it was defined), or an array (of any rank) of one.
 fn supported_object(ty: &CType) -> bool {
     match ty.unqual_top() {
-        CType::Array(elem, _) => supported_object(elem),
+        CType::Array(elem, _) | CType::Vla(elem, _) => supported_object(elem),
         CType::Ptr(inner) => supported_pointee(inner),
         CType::Int(_)
         | CType::Enum(_)
@@ -9224,7 +9520,7 @@ fn check_static_type(ty: &CType, name: &str, span: &Span) -> Result<()> {
 /// which may live in read-only storage: modifying it is undefined (6.7.4.1p7).
 fn is_readonly(ty: &CType) -> bool {
     match ty.unqual_top() {
-        CType::Array(elem, _) => is_readonly(elem),
+        CType::Array(elem, _) | CType::Vla(elem, _) => is_readonly(elem),
         _ => ty.quals().contains(Quals::CONST),
     }
 }
@@ -9635,13 +9931,10 @@ fn finish_image(bytes: Vec<u8>, relocs: Vec<DataReloc>) -> GlobalInit {
 /// no object at all.
 fn check_modifiable(lv: &CheckedPlace) -> Result<CType> {
     match &lv.ty {
-        PlaceTy::Array { elem, len } => {
-            let ty = CType::Array(elem.clone(), *len);
-            Err(lv
-                .span
-                .clone()
-                .into_error(anyhow!("array type `{ty}` is not assignable")))
-        }
+        PlaceTy::Array(ty) => Err(lv
+            .span
+            .clone()
+            .into_error(anyhow!("array type `{ty}` is not assignable"))),
         PlaceTy::Void => Err(lv
             .span
             .clone()
@@ -9714,6 +10007,48 @@ mod tests {
     // pointer to volatile, a volatile record's members and bit-fields, a
     // volatile global, and the initializer of a volatile aggregate local;
     // the pointer objects themselves and plain accesses stay unmarked.
+    // A variable bound becomes a hidden `size_t` object initialized just
+    // before the declaration that formed it; the array's storage is
+    // allocated there (after the stack pointer is saved) and released
+    // where its block ends and where a jump leaves it.
+    #[test]
+    fn variable_length_arrays_evaluate_bounds_once_and_release_storage() {
+        let program =
+            analyze("int f(int n) { int m = n; int a[m][3]; a[0][0] = m; return a[0][0]; }")
+                .unwrap();
+        let checked::StmtKind::Decls(decls) = program.funcs()[0].body()[1].kind() else {
+            panic!("expected the bound and the array");
+        };
+        let ulong = ScalarTy::Int(IntTy::ULong);
+        assert!(matches!(decls[0].kind(), LocalKind::Scalar { ty, init: Some(_) } if *ty == ulong));
+        assert!(matches!(decls[1].kind(), LocalKind::Vla { align: 4, .. }));
+        let lines = ir_stack_ops(
+            "int f(int n) { int s = 0; for (int i = 0; i < n; i++) { int a[n]; a[0] = i; \
+             if (i == 2) continue; if (i == 5) break; s += a[0]; } return s; }",
+        );
+        // one save and allocation; restores for `continue`, `break` and the
+        // block's end
+        let count = |op: &str| lines.iter().filter(|l| l.contains(op)).count();
+        let ops = (count("stacksave"), count("alloca"), count("stackrestore"));
+        assert_eq!(ops, (1, 1, 3));
+        let err = analyze("int f(int n) { goto in; { int a[n]; in: a[0] = 1; return a[0]; } }")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "jump into the scope of an identifier with variably modified type"
+        );
+    }
+
+    // The stack operations of the source's IR, one per line, in order.
+    fn ir_stack_ops(source: &str) -> Vec<String> {
+        let ir = crate::ir::lower(&crate::hir::build(&analyze(source).unwrap()));
+        ir.to_string()
+            .lines()
+            .filter(|l| l.contains("alloca") || l.contains("stack"))
+            .map(|l| l.trim().to_owned())
+            .collect()
+    }
+
     #[test]
     fn accesses_carry_their_lvalue_volatility() {
         let source = "struct S { int a; int b : 3; }; volatile int g; int h;\n\
