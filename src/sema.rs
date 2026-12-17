@@ -3624,6 +3624,14 @@ impl Sema {
         let ExprKind::CompoundLit(parsed, storage, init) = e.kind else {
             unreachable!("init_compound_sub takes a compound literal");
         };
+        // An array's initializer is a braced list or a string literal
+        // (6.7.10p16); only gcc's static extension reads one from a
+        // compound literal, and an unknown bound cannot be taken from it.
+        if matches!(ty.unqual_top(), CType::Array(_, None)) {
+            return Err(span.into_error(anyhow!(
+                "invalid initializer: an array of unknown size needs a braced list"
+            )));
+        }
         let cty = self.resolve_type(parsed, &span)?;
         let static_storage = match storage.class {
             Some(StorageClass::Static) => true,

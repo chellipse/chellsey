@@ -42,6 +42,14 @@ int main(void) { (int[]){1} = (int[]){2}; return 0; }
 // error: invalid initializer: an array needs a braced list
 int main(void) { int a[2] = (int[]){1, 2}; return a[0]; }
 // ---
+// error: invalid initializer: an array of unknown size needs a braced list
+void f(void) { static const unsigned short a[] = (const unsigned short[]){1}; (void)a; }
+int main(void) { f(); return 0; }
+// ---
+// error: invalid initializer: an array of unknown size needs a braced list
+static const int g[] = (const int[2]){1, 2};
+int main(void) { return g[0]; }
+// ---
 // error: `static` compound literal requires C23
 // std: c17
 int main(void) { int *p = (static int[]){1}; return p[0]; }
