@@ -878,6 +878,19 @@ fn compile(
 
     ir::verify(&ir).map_err(|e| anyhow::anyhow!("internal compiler error: invalid IR: {e}"))?;
 
+    // `always_inline` is honoured at every level, -O0 included: when the
+    // requested pipeline has no inliner (`--passes=default`/`-O1+` bring
+    // one, and it honours the attribute itself), run the always-only
+    // inliner first. It is a no-op (one declaration scan) when no
+    // declaration carries the attribute.
+    let has_inliner = passes
+        .iter()
+        .any(|p| matches!(p, ir::Pass::Inline | ir::Pass::Default));
+    if !has_inliner && ir::inline_always(&mut ir) {
+        ir::verify(&ir).map_err(|e| {
+            anyhow::anyhow!("internal compiler error: invalid IR after always_inline: {e}")
+        })?;
+    }
     // No pass runs unless asked for; each one's output verifies (after
     // every pass in debug builds, here once more in all builds).
     if !passes.is_empty() {
@@ -886,6 +899,13 @@ fn compile(
         ir::verify(&ir).map_err(|e| {
             anyhow::anyhow!("internal compiler error: invalid IR after the passes: {e}")
         })?;
+    }
+    // An inline-only definition provides no external definition
+    // (6.7.4p7): any body the inliner did not consume (or drop) goes
+    // here, unemitted, and remaining uses refer to the external symbol.
+    // The scan is over declarations only, and copies nothing.
+    if ir.decls.iter().any(|(_, d)| d.inline_only) {
+        ir.funcs.retain(|f| !ir.decls[f.id].inline_only);
     }
     if dump(DumpStage::Opt) {
         println!("OPT:\n{ir}\n");

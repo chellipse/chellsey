@@ -1185,6 +1185,14 @@ pub struct FuncDecl {
     // undefined weak reference resolves to zero (GNU `weak` attribute)
     pub weak: bool,
     pub returns_twice: bool,
+    // GNU `always_inline`: every direct call in this TU is inlined, even
+    // at -O0 and whatever the body would cost
+    pub always_inline: bool,
+    // GNU `noinline`: no direct call in this TU is ever inlined
+    pub no_inline: bool,
+    // A C99 inline definition with no external declaration (6.7.4p7): the
+    // body may be inlined here but is never emitted from this TU
+    pub inline_only: bool,
 }
 
 /// One 64-bit pointer relocation inside a static initializer's byte image
@@ -1866,6 +1874,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         };
         assert_eq!(
             decl.to_string(),

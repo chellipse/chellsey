@@ -1573,6 +1573,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: true,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let before = prog.to_string();
         assert_eq!(mem2reg_text(prog), before);

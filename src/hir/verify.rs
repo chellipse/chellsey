@@ -693,6 +693,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let locals = (0..locals)
             .map(|_| LocalDecl { ty: Type::I32, addr_taken: false, volatile: false })
@@ -863,6 +866,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -874,6 +880,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let load = InstKind::LoadLocal {
             dst: TempId(0),
@@ -954,6 +963,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -965,6 +977,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let wrong_arity = Program {
             decls: decls.clone(),
@@ -1139,6 +1154,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let locals = local_tys
             .into_iter()
@@ -1171,6 +1189,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -1178,6 +1199,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let body = make_body(ext, ext_sig);
         let locals = f_local_tys

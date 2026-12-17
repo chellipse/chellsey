@@ -42,6 +42,9 @@ pub fn build(program: &checked::Program) -> Program {
             linkage: sig.linkage(),
             weak: sig.weak(),
             returns_twice: sig.returns_twice,
+            always_inline: sig.always_inline,
+            no_inline: sig.no_inline,
+            inline_only: sig.inline_only(),
         });
         debug_assert_eq!(pushed, id);
     }
@@ -70,13 +73,14 @@ pub fn build(program: &checked::Program) -> Program {
         });
         debug_assert_eq!(pushed, id);
     }
-    // An inline definition provides no external definition (6.7.4p7): with
-    // no inliner yet, its body is dropped and uses go to the external
-    // symbol another translation unit defines.
+    // An inline definition provides no external definition (6.7.4p7), so
+    // its body is marked `inline_only` on the declaration: it reaches the
+    // inliner (which may copy it into callers) but is dropped before
+    // emission, and uses that were not inlined refer to the external
+    // definition another translation unit provides.
     let funcs = program
         .funcs()
         .iter()
-        .filter(|f| !program.info().funcs()[f.id()].inline_only())
         .map(|f| function(&decls, program.info().labels(), f))
         .collect();
     Program { decls, globals, funcs }

@@ -6,6 +6,7 @@ mod opt;
 mod types;
 mod verify;
 
+pub use inline::inline_always;
 pub use lower::lower;
 pub use opt::{Pass, optimize};
 pub use types::*;

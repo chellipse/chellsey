@@ -33,6 +33,27 @@ const ONCE: usize = 400;
 /// does not call a `returns_twice` function, then drop the static
 /// functions nothing calls any more.
 pub(super) fn inline(prog: &mut Program) {
+    run(prog, false);
+}
+
+/// The always-inline-only run the driver makes at every optimization level
+/// whose pipeline lacks the inliner (in particular -O0): direct calls to
+/// `always_inline` functions are inlined whatever they cost, and nothing
+/// else is. It costs nothing when no declaration carries the attribute:
+/// one scan of the declarations, then an immediate return.
+pub fn inline_always(prog: &mut Program) -> bool {
+    if !prog
+        .decls
+        .iter()
+        .any(|(_, d)| d.always_inline && !d.no_inline)
+    {
+        return false;
+    }
+    run(prog, true);
+    true
+}
+
+fn run(prog: &mut Program, always_only: bool) {
     let n = prog.funcs.len();
     let mut index: IdMap<FuncId, usize> = IdMap::new();
     for (i, func) in prog.funcs.iter().enumerate() {
@@ -63,10 +84,10 @@ pub(super) fn inline(prog: &mut Program) {
         }
         let f = component[0];
         if component.len() == 1 && !calls[f].contains(&f) {
-            callees.cost[f] = inlinable(prog, f).then(|| body_cost(&prog.funcs[f]));
+            callees.cost[f] = priced(prog, f, always_only);
         }
     }
-    remove_dead(prog, &callees.index, &callees.taken);
+    remove_dead(prog, &callees.index, &callees.taken, always_only);
 }
 
 // What the cost model knows of the functions defined here, by index.
@@ -107,19 +128,41 @@ fn address_taken(prog: &Program, index: &IdMap<FuncId, usize>) -> Vec<bool> {
 
 // Drop the static functions nothing reaches any more: the roots are the
 // external definitions and the address-taken functions; reaching is by
-// direct call. Their declarations stay.
-fn remove_dead(prog: &mut Program, index: &IdMap<FuncId, usize>, taken: &[bool]) {
+// direct call. Their declarations stay. An inline-only definition is
+// never a root and never reached into emission (6.7.4p7): it goes,
+// and any call left to it refers to the external definition elsewhere.
+// In the always-only run the ordinary statics are all roots too (-O0
+// emits them whether called or not); only an always_inline static
+// whose calls were all inlined (and whose address is untaken) goes.
+fn remove_dead(
+    prog: &mut Program,
+    index: &IdMap<FuncId, usize>,
+    taken: &[bool],
+    always_only: bool,
+) {
     let mut live: Vec<bool> = prog
         .funcs
         .iter()
         .zip(taken)
-        .map(|(func, &taken)| taken || prog.decls[func.id].linkage == Linkage::External)
+        .map(|(func, &taken)| {
+            let decl = &prog.decls[func.id];
+            if decl.inline_only {
+                false
+            } else if always_only && decl.linkage == Linkage::Internal && decl.always_inline {
+                taken
+            } else if always_only {
+                true
+            } else {
+                taken || decl.linkage == Linkage::External
+            }
+        })
         .collect();
     let mut work: Vec<usize> = (0..live.len()).filter(|&f| live[f]).collect();
     while let Some(f) = work.pop() {
         for inst in prog.funcs[f].blocks.iter().flat_map(|b| &b.insts) {
             if let Some(g) = direct_callee(index, &inst.kind)
                 && !live[g]
+                && !prog.decls[prog.funcs[g].id].inline_only
             {
                 live[g] = true;
                 work.push(g);
@@ -193,17 +236,43 @@ fn sccs(calls: &[Vec<usize>]) -> Vec<Vec<usize>> {
     out
 }
 
-// Whether a function's body may be copied into a caller: a non-weak static
-// definition taking a fixed parameter list, returning nothing a block
-// parameter cannot carry, with no `va_*` or `returns_twice` use, no frame
-// object over-aligned beyond the stack's own 16 bytes, and no dynamic stack
-// allocation (alloca, a VLA): its return frees that, which a caller's
-// copy would keep until the caller returns.
-fn inlinable(prog: &Program, f: usize) -> bool {
+// A function's price for the cost model, `None` when it may not be copied
+// at all: a `noinline` function never, an `always_inline` one whenever its
+// body can be copied (its price is then ignored by the selection), and
+// in the always-only run nothing else. Recursion never reaches here (the
+// caller prices only acyclic singletons), so a recursive always_inline
+// function simply keeps its calls.
+fn priced(prog: &Program, f: usize, always_only: bool) -> Option<usize> {
+    let decl = &prog.decls[prog.funcs[f].id];
+    if decl.no_inline {
+        return None;
+    }
+    if decl.always_inline {
+        return copyable(prog, f, true).then(|| body_cost(&prog.funcs[f]));
+    }
+    if always_only {
+        return None;
+    }
+    copyable(prog, f, false).then(|| body_cost(&prog.funcs[f]))
+}
+
+// Whether a function's body may be copied into a caller: a non-weak
+// definition whose linkage keeps it in this TU (internal, an inline-only
+// definition whose body is here only to be copied, or — under
+// `always_inline` — any definition) taking a fixed parameter list,
+// returning nothing a block parameter cannot carry, with no `va_start`
+// or `returns_twice` use, no frame object over-aligned beyond the
+// stack's own 16 bytes, and no dynamic stack allocation (alloca, a
+// VLA): its return frees that, which a caller's copy would keep until
+// the caller returns. `va_arg` is copyable only under `always_inline`:
+// it advances the caller's own `va_list` object through the same
+// pointer the call would pass, so a copy advances it identically,
+// while `va_start` would initialise the caller's frame instead.
+fn copyable(prog: &Program, f: usize, always: bool) -> bool {
     let func = &prog.funcs[f];
     let decl = &prog.decls[func.id];
     let sig = &decl.sig;
-    decl.linkage == Linkage::Internal
+    (decl.linkage == Linkage::Internal || decl.inline_only || (always && decl.always_inline))
         && !decl.weak
         && !decl.returns_twice
         && !sig.variadic
@@ -213,8 +282,8 @@ fn inlinable(prog: &Program, f: usize) -> bool {
         && !func.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
             matches!(
                 inst.kind,
-                InstKind::VaStart { .. } | InstKind::VaArg { .. } | InstKind::Alloca { .. }
-            )
+                InstKind::VaStart { .. } | InstKind::Alloca { .. }
+            ) || (!always && matches!(inst.kind, InstKind::VaArg { .. }))
         })
 }
 
@@ -308,6 +377,14 @@ fn inline_into(prog: &mut Program, f: usize, callees: &mut Callees) {
             // the call must pass exactly what the definition takes
             if *sig != prog.decls[*id].sig || !varargs.is_empty() || args.len() != sig.params.len()
             {
+                continue;
+            }
+            // An always_inline callee was priced (else we would not be
+            // here): its calls go whatever they cost and however the
+            // caller grows. `noinline` callees are never priced, so
+            // they never reach this branch either.
+            if prog.decls[*id].always_inline && !prog.decls[*id].no_inline {
+                plan.push((b, i, g));
                 continue;
             }
             let small = if depth[b] > 0 { IN_LOOP } else { SMALL };
@@ -812,5 +889,97 @@ mod tests {
         prog.decls[FuncId::from_index(2)].returns_twice = true;
         let before = prog.to_string();
         assert_eq!(inline_text(prog), before);
+    }
+
+    // A noinline callee keeps its call however small it is.
+    #[test]
+    fn noinline_callees_keep_their_calls() {
+        let i64s = sig(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let mut g = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        g.load(0, SlotId(0)).ret(Some(r(0)));
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        f.load(0, SlotId(0));
+        f.inst(call(Some(1), 1, &i64s, vec![r(0)]));
+        f.ret(Some(r(1)));
+        let mut prog = module(vec![
+            ("f", Linkage::External, f.finish()),
+            ("g", Linkage::Internal, g.finish()),
+        ]);
+        prog.decls[FuncId::from_index(1)].no_inline = true;
+        let before = prog.to_string();
+        assert_eq!(inline_text(prog), before);
+    }
+
+    // An always_inline callee goes whatever it costs, at every call;
+    // with its calls gone the static definition goes too.
+    #[test]
+    fn always_inline_callees_go_whatever_they_cost() {
+        let i64s = sig(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let mut g = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        g.load(0, SlotId(0));
+        for k in 0..2 * ONCE as u32 {
+            g.add(k + 1, r(k), Value::Const(3));
+        }
+        g.ret(Some(r(2 * ONCE as u32)));
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        f.load(0, SlotId(0));
+        f.inst(call(Some(1), 1, &i64s, vec![r(0)]));
+        f.inst(call(Some(2), 1, &i64s, vec![r(0)]));
+        f.add(3, r(1), r(2)).ret(Some(r(3)));
+        let mut prog = module(vec![
+            ("f", Linkage::External, f.finish()),
+            ("g", Linkage::Internal, g.finish()),
+        ]);
+        prog.decls[FuncId::from_index(1)].always_inline = true;
+        let text = inline_text(prog);
+        assert!(!text.contains("fn @g"), "{text}");
+        assert!(!text_of(&text, "f").contains("call"), "{text}");
+    }
+
+    // va_arg on a caller-owned va_list copies soundly: the copy loads
+    // the same pointer the call would pass and advances the same object.
+    #[test]
+    fn always_inline_may_consume_a_callers_va_list() {
+        let psig = sig(&[AbiParam::ptr()], Some(AbiParam::i64()));
+        let mut g = Builder::new(&[AbiParam::ptr()], Some(AbiParam::i64()));
+        g.load(0, SlotId(0));
+        g.inst(InstKind::VaArg { dst: RegId(1), ap: r(0), param: AbiParam::i64() });
+        g.ret(Some(r(1)));
+        let mut f = Builder::new(&[AbiParam::ptr()], Some(AbiParam::i64()));
+        f.load(0, SlotId(0));
+        f.inst(call(Some(1), 1, &psig, vec![r(0)]));
+        f.ret(Some(r(1)));
+        let mut prog = module(vec![
+            ("f", Linkage::External, f.finish()),
+            ("g", Linkage::Internal, g.finish()),
+        ]);
+        prog.decls[FuncId::from_index(1)].always_inline = true;
+        let text = inline_text(prog);
+        let f = text_of(&text, "f");
+        assert!(f.contains("va_arg i64"), "{text}");
+        assert!(!f.contains("call"), "{text}");
+    }
+
+    // An inline-only always_inline definition (external linkage, no
+    // external declaration) is used as a body and emits nothing.
+    #[test]
+    fn inline_only_always_inline_callees_leave_no_definition() {
+        let i64s = sig(&[AbiParam::i64()], Some(AbiParam::i64()));
+        let mut g = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        g.load(0, SlotId(0)).ret(Some(r(0)));
+        let mut f = Builder::new(&[AbiParam::i64()], Some(AbiParam::i64()));
+        f.load(0, SlotId(0));
+        f.inst(call(Some(1), 1, &i64s, vec![r(0)]));
+        f.ret(Some(r(1)));
+        let mut prog = module(vec![
+            ("f", Linkage::External, f.finish()),
+            ("g", Linkage::External, g.finish()),
+        ]);
+        let gdecl = &mut prog.decls[FuncId::from_index(1)];
+        gdecl.always_inline = true;
+        gdecl.inline_only = true;
+        let text = inline_text(prog);
+        assert!(!text.contains("fn @g"), "{text}");
+        assert!(!text_of(&text, "f").contains("call"), "{text}");
     }
 }

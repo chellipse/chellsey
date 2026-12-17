@@ -4658,6 +4658,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         };
         let func = Function {
             id: <FuncId as crate::types::Id>::from_index(0),
@@ -4920,6 +4923,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let const_inst = |dst: u32, v: i64| {
             vinst(InstKind::IBin {
@@ -5048,6 +5054,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let func = Function {
             id,
@@ -5167,6 +5176,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let id = decls.push(FuncDecl {
             name: "chain".into(),
@@ -5174,6 +5186,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let count = 4096;
         let mut value = Value::Const(0);
@@ -5235,6 +5250,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let ext7_id = decls.push(FuncDecl {
             name: "ext7".into(),
@@ -5246,6 +5264,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let ext9_id = decls.push(FuncDecl {
             name: "ext9".into(),
@@ -5257,6 +5278,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
@@ -5264,6 +5288,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let callee = Function {
             id: seven_id,
@@ -5346,6 +5373,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
@@ -5353,6 +5383,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let call = Inst {
             kind: InstKind::Call {
@@ -5390,6 +5423,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
@@ -5397,6 +5433,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let mut slots = vec![Type::I64.into(); 6];
         slots.push(Type::I8.into());
@@ -5471,6 +5510,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -5482,6 +5524,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let call = Inst {
             kind: InstKind::Call {
@@ -5536,6 +5581,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let ext_a = decls.push(FuncDecl {
             name: "ext_a".into(),
@@ -5547,6 +5595,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let ext_b = decls.push(FuncDecl {
             name: "ext_b".into(),
@@ -5566,6 +5617,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let caller = decls.push(FuncDecl {
             name: "caller".into(),
@@ -5573,6 +5627,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let func = Function {
             id: caller,
@@ -5672,6 +5729,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
 
         // A sparse ID is harmless when packing, but the dedicated frame
@@ -5869,6 +5929,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let mut globals = IdTable::new();
         let t_init = globals.push(GlobalDecl {

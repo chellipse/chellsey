@@ -1745,6 +1745,16 @@ impl Sema {
         self.info.func_mut(func_id).returns_twice |= is_returns_twice_symbol(&entity_key)
             || Self::has_gnu_attr(&header.attrs, "returns_twice")
             || Self::has_gnu_attr(&header.func_attrs, "returns_twice");
+        // `always_inline` / `noinline` (either spelling: the parser
+        // normalizes `__always_inline__` to `always_inline`, and
+        // `has_gnu_attr` also catches the `[[gnu::…]]` forms) stick to
+        // the entity from any declaration, like `weak` above. When both
+        // appear, the inliner lets `noinline` win.
+        let func = self.info.func_mut(func_id);
+        func.always_inline |= Self::has_gnu_attr(&header.attrs, "always_inline")
+            || Self::has_gnu_attr(&header.func_attrs, "always_inline");
+        func.no_inline |= Self::has_gnu_attr(&header.attrs, "noinline")
+            || Self::has_gnu_attr(&header.func_attrs, "noinline");
         self.scopes.bind_func(name, func_id, visible_ty.clone());
         Ok((func_id, visible_ty, proto_params, proto_enums))
     }

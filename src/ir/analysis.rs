@@ -805,6 +805,9 @@ pub(crate) mod build {
                 linkage: Linkage::External,
                 weak: false,
                 returns_twice: false,
+                always_inline: false,
+                no_inline: false,
+                inline_only: false,
             });
             Program { decls, globals: IdTable::new(), funcs: vec![self.func] }
         }

@@ -855,6 +855,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let f = Function {
             id,
@@ -1390,6 +1393,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let f = Function {
             id,
@@ -1439,6 +1445,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let void_ext = decls.push(FuncDecl {
             name: "vext".into(),
@@ -1446,6 +1455,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -1457,6 +1469,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
 
         // Nonexistent callee declaration.
@@ -1677,6 +1692,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         Program {
             decls,
@@ -1705,6 +1723,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -1712,6 +1733,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         let blocks = make_blocks(ext, ext_sig);
         Program {
@@ -2752,6 +2776,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         assert!(
             verify(&Program {
@@ -2769,6 +2796,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         dup_name_decls.push(FuncDecl {
             name: "same".into(),
@@ -2776,6 +2806,9 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
+            inline_only: false,
         });
         assert!(
             verify(&Program { decls: dup_name_decls, globals: IdTable::new(), funcs: vec![] })

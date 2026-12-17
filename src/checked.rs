@@ -304,6 +304,10 @@ pub struct FuncSig {
     // any declaration carried GNU `weak`: the entity's symbol is STB_WEAK
     weak: bool,
     pub(crate) returns_twice: bool,
+    // GNU `always_inline` / `noinline` from any declaration (sticky, like
+    // `weak`); the inliner reads them through HIR's FuncDecl
+    pub(crate) always_inline: bool,
+    pub(crate) no_inline: bool,
     span: Span,
 }
 
@@ -582,6 +586,8 @@ impl ProgramInfo {
             external_decl,
             weak,
             returns_twice: false,
+            always_inline: false,
+            no_inline: false,
             span,
         });
         debug_assert_eq!(pushed, func_id);
