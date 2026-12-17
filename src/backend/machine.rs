@@ -11,7 +11,7 @@ use std::num::NonZeroI32;
 
 pub use super::abi::{Extend, FloatWidth, NarrowWidth, ScalarWidth};
 use crate::ir::BlockId;
-use crate::types::{Linkage, Type};
+use crate::types::{AtomicRmwOp, Linkage, Type};
 
 /// General-purpose value registers. Frame registers rsp and rbp have their
 /// own instruction and address forms.
@@ -651,6 +651,16 @@ pub enum MInst {
     RepMovsb,
     // `ud2`: the `__builtin_unreachable` trap
     Ud2,
+    // `mfence`: full memory barrier for seq_cst thread fences
+    Mfence,
+    // `xchg <width> ptr addr, reg`: implicit lock atomic exchange
+    XchgMem { addr: Mem, reg: Reg, width: ScalarWidth },
+    // `lock xadd <width> ptr addr, reg`: atomic fetch-and-add
+    LockXadd { addr: Mem, reg: Reg, width: ScalarWidth },
+    // `lock cmpxchg <width> ptr addr, src`: compare `rax` with `[addr]`
+    LockCmpXchg { addr: Mem, src: Reg, width: ScalarWidth },
+    // `lock <add|sub|and|or|xor> <width> ptr addr, src`: void atomic RMW
+    LockAlu { op: AtomicRmwOp, addr: Mem, src: Reg, width: ScalarWidth },
     // `lea dst, addr` for any memory operand
     Lea { dst: Reg, addr: Mem },
     // 32-bit `lea dst32, addr`, zero-extending into the upper 32 bits
@@ -926,6 +936,22 @@ impl Encoder {
         self.b(opcode);
         self.mem(ext, addr);
     }
+
+    // Legacy prefixes (`lock`, `0x66`) and REX for a sized `r/m, r` op.
+    fn mem_reg_prefix(&mut self, lock: bool, width: ScalarWidth, reg: Reg, addr: Mem) {
+        if lock {
+            self.b(0xF0);
+        }
+        if width == ScalarWidth::B2 {
+            self.b(0x66);
+        }
+        self.rex_mem(
+            width == ScalarWidth::B8,
+            reg.code(),
+            addr,
+            width == ScalarWidth::B1 && reg.code() >= 4,
+        );
+    }
 }
 
 // Shared x86-64 `movzx`/`movsx`/`movsxd` opcode bytes for narrow loads and
@@ -973,6 +999,46 @@ impl InstSink for Encoder {
             MInst::Ud2 => {
                 self.b(0x0F);
                 self.b(0x0B);
+            }
+            MInst::Mfence => {
+                self.out.extend_from_slice(&[0x0F, 0xAE, 0xF0]);
+            }
+            MInst::XchgMem { addr, reg, width } => {
+                self.mem_reg_prefix(false, width, reg, addr);
+                self.b(if width == ScalarWidth::B1 { 0x86 } else { 0x87 });
+                self.mem(reg.code(), addr);
+            }
+            MInst::LockXadd { addr, reg, width } => {
+                self.mem_reg_prefix(true, width, reg, addr);
+                let op = if width == ScalarWidth::B1 {
+                    [0x0F, 0xC0]
+                } else {
+                    [0x0F, 0xC1]
+                };
+                self.out.extend_from_slice(&op);
+                self.mem(reg.code(), addr);
+            }
+            MInst::LockCmpXchg { addr, src, width } => {
+                self.mem_reg_prefix(true, width, src, addr);
+                let op = if width == ScalarWidth::B1 {
+                    [0x0F, 0xB0]
+                } else {
+                    [0x0F, 0xB1]
+                };
+                self.out.extend_from_slice(&op);
+                self.mem(src.code(), addr);
+            }
+            MInst::LockAlu { op, addr, src, width } => {
+                self.mem_reg_prefix(true, width, src, addr);
+                let base = match op {
+                    AtomicRmwOp::Add => 0x00,
+                    AtomicRmwOp::Or => 0x08,
+                    AtomicRmwOp::And => 0x20,
+                    AtomicRmwOp::Sub => 0x28,
+                    AtomicRmwOp::Xor => 0x30,
+                };
+                self.b(base + u8::from(width != ScalarWidth::B1));
+                self.mem(src.code(), addr);
             }
             MInst::Ret => self.b(0xC3),
             MInst::MovImm { dst, imm } => {
@@ -1508,6 +1574,15 @@ impl AsmRenderer {
     }
 }
 
+fn width_reg(width: ScalarWidth, reg: Reg) -> (&'static str, &'static str) {
+    match width {
+        ScalarWidth::B1 => ("byte", reg.name8()),
+        ScalarWidth::B2 => ("word", reg.name16()),
+        ScalarWidth::B4 => ("dword", reg.name32()),
+        ScalarWidth::B8 => ("qword", reg.name64()),
+    }
+}
+
 impl InstSink for AsmRenderer {
     type Output = String;
 
@@ -1535,6 +1610,23 @@ impl InstSink for AsmRenderer {
             MInst::Leave => self.out.push_str("leave"),
             MInst::RepMovsb => self.out.push_str("rep movsb"),
             MInst::Ud2 => self.out.push_str("ud2"),
+            MInst::Mfence => self.out.push_str("mfence"),
+            MInst::XchgMem { addr, reg, width } => {
+                let (size_name, r) = width_reg(*width, *reg);
+                let _ = write!(self.out, "xchg {size_name} ptr {addr}, {r}");
+            }
+            MInst::LockXadd { addr, reg, width } => {
+                let (size_name, r) = width_reg(*width, *reg);
+                let _ = write!(self.out, "lock xadd {size_name} ptr {addr}, {r}");
+            }
+            MInst::LockCmpXchg { addr, src, width } => {
+                let (size_name, r) = width_reg(*width, *src);
+                let _ = write!(self.out, "lock cmpxchg {size_name} ptr {addr}, {r}");
+            }
+            MInst::LockAlu { op, addr, src, width } => {
+                let (size_name, r) = width_reg(*width, *src);
+                let _ = write!(self.out, "lock {op} {size_name} ptr {addr}, {r}");
+            }
             MInst::Ret => self.out.push_str("ret"),
             MInst::MovImm { dst, imm } => {
                 let _ = write!(self.out, "mov {}, {imm}", dst.name64());
@@ -2665,6 +2757,29 @@ mod tests {
         insts.push(MInst::LeaRsp { dst: Reg::R9, offset: OutgoingOffset::new(256) });
         insts.push(MInst::Call { callee: "ext_fn".into() });
         insts.push(MInst::RepMovsb);
+        insts.push(MInst::Mfence);
+        for &r in &[Reg::Rax, Reg::Rcx, Reg::Rsi, Reg::R8, Reg::R15] {
+            for &addr in &[
+                Mem::Indirect(Reg::Rcx),
+                Mem::Indirect(Reg::R12),
+                Mem::Frame(FrameOffset::new(-16)),
+            ] {
+                for &width in &all_widths {
+                    insts.push(MInst::XchgMem { addr, reg: r, width });
+                    insts.push(MInst::LockXadd { addr, reg: r, width });
+                    insts.push(MInst::LockCmpXchg { addr, src: r, width });
+                    for op in [
+                        AtomicRmwOp::Add,
+                        AtomicRmwOp::Sub,
+                        AtomicRmwOp::And,
+                        AtomicRmwOp::Or,
+                        AtomicRmwOp::Xor,
+                    ] {
+                        insts.push(MInst::LockAlu { op, addr, src: r, width });
+                    }
+                }
+            }
+        }
         insts.push(MInst::Lea { dst: Reg::Rsi, addr: Mem::Incoming(IncomingOffset::new(24)) });
         insts.push(MInst::Lea { dst: Reg::Rdi, addr: Mem::Outgoing(OutgoingOffset::new(8)) });
         for &addr in &sample_mems {
