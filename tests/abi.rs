@@ -2125,3 +2125,111 @@ void ME_calls(void) {
         assert_eq!(actual.stderr, expected.stderr, "mode {mode}");
     }
 }
+
+#[test]
+fn overaligned_struct_abi_matches_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    let unit = |me: &str, other: &str| {
+        r#"
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+
+struct s32 { _Alignas(32) long a, b, c, d; };
+struct s64 { _Alignas(64) long a, b, c, d, e, f, g, h; };
+
+static struct s32 g32 = { 11, 22, 33, 44 };
+static struct s64 g64 = { 55, 66, 77, 88, 99, 110, 121, 132 };
+
+struct s32 OTHER_va32(int n, ...);
+struct s64 OTHER_va64(int n, ...);
+struct s32 OTHER_dir32(int a, int b, int c, int d, int e, int f, int g, struct s32 v);
+struct s64 OTHER_dir64(int a, long double ld, struct s64 v);
+
+struct s32 ME_va32(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    long sum = 0;
+    for (int i = 0; i < n; i++) sum += va_arg(ap, int);
+    struct s32 v = va_arg(ap, struct s32);
+    va_end(ap);
+    v.a += sum;
+    return v;
+}
+
+struct s64 ME_va64(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    long sum = 0;
+    for (int i = 0; i < n; i++) sum += va_arg(ap, int);
+    long double ld = va_arg(ap, long double);
+    struct s32 v32 = va_arg(ap, struct s32);
+    int mid = va_arg(ap, int);
+    struct s64 v64 = va_arg(ap, struct s64);
+    va_end(ap);
+    v64.a += sum + (long)ld + v32.a + v32.d + mid;
+    return v64;
+}
+
+struct s32 ME_dir32(int a, int b, int c, int d, int e, int f, int g, struct s32 v) {
+    if (((uintptr_t)&v & 31u) != 0) printf("BAD32\n");
+    v.a += a + b + c + d + e + f + g;
+    return v;
+}
+
+struct s64 ME_dir64(int a, long double ld, struct s64 v) {
+    if (((uintptr_t)&v & 63u) != 0) printf("BAD64\n");
+    v.h += a + (long)ld;
+    return v;
+}
+
+void ME_calls(void) {
+    struct s32 r1 = OTHER_va32(0, g32);
+    struct s32 r2 = OTHER_va32(7, 1, 2, 3, 4, 5, 6, 7, g32);
+    struct s64 r3 = OTHER_va64(6, 1, 2, 3, 4, 5, 6, 9.0L, g32, 8, g64);
+    struct s32 d1 = OTHER_dir32(1, 2, 3, 4, 5, 6, 7, g32);
+    struct s64 d2 = OTHER_dir64(3, 4.0L, g64);
+    printf("%ld,%ld %ld,%ld %ld,%ld %ld,%ld %ld,%ld\n",
+           r1.a, r1.d, r2.a, r2.d, r3.a, r3.h, d1.a, d1.d, d2.a, d2.h);
+}
+"#
+        .replace("ME_", me)
+        .replace("OTHER_", other)
+    };
+    fs::write(&chellsey_src, unit("ch_", "gcc_")).unwrap();
+    let main = "void ch_calls(void);\nint main(void) {\n    gcc_calls();\n    ch_calls();\n}\n";
+    fs::write(&driver_src, unit("gcc_", "ch_") + main).unwrap();
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    let include = run(Command::new(&cc).arg("-print-file-name=include")).stdout;
+    let include = String::from_utf8(include).unwrap();
+    for (mode, opt) in [("O0", "-O0"), ("O2", "-O2")] {
+        run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .arg(opt)
+            .arg("-isystem")
+            .arg(include.trim())
+            .arg(&chellsey_src)
+            .arg("-o")
+            .arg(&object));
+        for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+            run(Command::new(&cc)
+                .args(flags.split_whitespace())
+                .args(["-fuse-ld=mold", "-O2", "-std=c17", "-Wl,-z,noexecstack"])
+                .arg(&driver_src)
+                .arg(input)
+                .arg("-o")
+                .arg(output));
+        }
+        let expected = run(&mut Command::new(&reference));
+        let actual = run(&mut Command::new(&ours));
+        assert_eq!(actual.stdout, expected.stdout, "mode {mode}");
+        assert_eq!(actual.stderr, expected.stderr, "mode {mode}");
+    }
+}

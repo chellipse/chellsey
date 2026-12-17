@@ -271,6 +271,7 @@ pub struct TransportPlan<R> {
     args: Vec<ArgLoc<R>>,
     ret: RetLoc<R>,
     stack_arg_bytes: u32,
+    stack_arg_align: u32,
 }
 
 impl<R: Copy + Eq> TransportPlan<R> {
@@ -329,7 +330,13 @@ impl<R: Copy + Eq> TransportPlan<R> {
                 used_slots.push((start, end));
             }
         }
-        Ok(Self { args, ret, stack_arg_bytes })
+        Ok(Self { args, ret, stack_arg_bytes, stack_arg_align: 1 })
+    }
+
+    pub fn with_stack_align(mut self, align: u32) -> Self {
+        debug_assert!(align.is_power_of_two());
+        self.stack_arg_align = align;
+        self
     }
 
     pub fn args(&self) -> &[ArgLoc<R>] {
@@ -342,6 +349,10 @@ impl<R: Copy + Eq> TransportPlan<R> {
 
     pub fn stack_arg_bytes(&self) -> u32 {
         self.stack_arg_bytes
+    }
+
+    pub fn stack_arg_align(&self) -> u32 {
+        self.stack_arg_align
     }
 
     /// How many general and vector argument registers the plan occupies —
@@ -604,6 +615,7 @@ impl CallConv for SysV64 {
         let mut next_int = 0usize;
         let mut next_sse = 0usize;
         let mut stack_bytes = 0u32;
+        let mut stack_align = Self::STACK_ALIGN as u32;
         // The return comes first: a MEMORY-class return takes the first
         // integer register for its hidden storage pointer (§3.2.3).
         let ret = match sig.ret {
@@ -671,13 +683,21 @@ impl CallConv for SysV64 {
                     args.push(ArgLoc::AggReg { lo, hi, size });
                     continue;
                 }
-                let align = (param.ty().align() as u32).max(8);
-                let offset = stack_bytes.next_multiple_of(align);
+                let align = u32::try_from(param.ty().align())
+                    .map_err(|_| AbiError::StackArgsTooLarge)?
+                    .max(8);
+                let offset = stack_bytes
+                    .checked_next_multiple_of(align)
+                    .ok_or(AbiError::StackArgsTooLarge)?;
+                let padded = size
+                    .checked_next_multiple_of(8)
+                    .ok_or(AbiError::StackArgsTooLarge)?;
                 let end = offset
-                    .checked_add(size.next_multiple_of(8))
+                    .checked_add(padded)
                     .filter(|&end| i32::try_from(end).is_ok())
                     .ok_or(AbiError::StackArgsTooLarge)?;
                 stack_bytes = end;
+                stack_align = stack_align.max(align);
                 args.push(ArgLoc::AggStack { offset, size });
                 continue;
             }
@@ -710,7 +730,8 @@ impl CallConv for SysV64 {
             }
         }
         let plan = TransportPlan::try_new(args, ret, stack_bytes)
-            .expect("SysV64 classifier produces non-aliasing transport plans");
+            .expect("SysV64 classifier produces non-aliasing transport plans")
+            .with_stack_align(stack_align);
         Ok(plan)
     }
 }
@@ -1194,5 +1215,24 @@ mod tests {
             .classify(&Signature { params: vec![], ret: Some(mixed), variadic: false })
             .unwrap();
         assert!(matches!(plan.ret(), RetLoc::AggMemory { .. }));
+        assert_eq!(plan.stack_arg_align(), 16);
+    }
+
+    #[test]
+    fn classifies_overaligned_stack_aggregates() {
+        let s32 = AbiParam::agg(32, 32, AggBytes::NONE);
+        let s64 = AbiParam::agg(64, 64, AggBytes::NONE);
+        let mut params = vec![AbiParam::i64(); 7];
+        params.push(s32);
+        params.push(s64);
+        let plan = SysV64
+            .classify(&Signature { params, ret: Some(s32), variadic: false })
+            .unwrap();
+        // sret takes rdi, so 5 ints in regs and 2 ints on stack (offsets 0, 8);
+        // s32 pads to offset 32 (end 64), s64 starts at offset 64 (end 128).
+        assert_eq!(plan.args()[7], ArgLoc::AggStack { offset: 32, size: 32 });
+        assert_eq!(plan.args()[8], ArgLoc::AggStack { offset: 64, size: 64 });
+        assert_eq!(plan.stack_arg_bytes(), 128);
+        assert_eq!(plan.stack_arg_align(), 64);
     }
 }

@@ -48,9 +48,20 @@ pub enum LocalLoc {
 
 impl LocalLoc {
     fn mem(self) -> Mem {
+        self.mem_add(0)
+    }
+
+    fn mem_add(self, add: i32) -> Mem {
         match self {
-            Self::Rbp(off) => Mem::Frame(off),
-            Self::Rsp(off) => Mem::Outgoing(off),
+            Self::Rbp(off) => Mem::Frame(FrameOffset::new(off.disp() + add)),
+            Self::Rsp(off) => Mem::Outgoing(OutgoingOffset::new(off.disp() + add)),
+        }
+    }
+
+    fn lea(self, dst: Reg) -> MInst {
+        match self {
+            Self::Rbp(offset) => MInst::LeaFrame { dst, offset },
+            Self::Rsp(offset) => MInst::LeaRsp { dst, offset },
         }
     }
 }
@@ -89,15 +100,16 @@ pub struct FrameLayout {
     // where the incoming hidden return-storage pointer is kept
     sret_save: Option<FrameOffset>,
     // the result storage of each call returning an aggregate, by its `dst`
-    ret_bufs: HashMap<RegId, FrameOffset>,
+    ret_bufs: HashMap<RegId, LocalLoc>,
     realign: Option<i32>,
     // saved realigned rsp for over-aligned locals when dynamic allocations move rsp
     realigned_base: Option<FrameOffset>,
     // base of a variadic function's register save area, if it uses `va_start`
     reg_save: Option<FrameOffset>,
-    // the 16-aligned bytes above rsp that a dynamic allocation leaves below
-    // its block: the outgoing-argument area
+    // the call_align-aligned bytes above rsp that a dynamic allocation leaves
+    // below its block: the outgoing-argument area
     dynamic_bottom: i32,
+    dynamic_align: u32,
 }
 
 // Bytes of `FrameLayout::stage`: one eightbyte per integer and SSE
@@ -166,7 +178,7 @@ impl FrameLayout {
         decls: &IdTable<FuncId, FuncDecl>,
         callee: &TransportPlan<Reg>,
         calls: impl IntoIterator<Item = &'a TransportPlan<Reg>>,
-        agg_calls: &[(RegId, usize)],
+        agg_calls: &[(RegId, usize, usize)],
         spills: SpillSlots,
         callee_saved: RegSet,
     ) -> Result<Self> {
@@ -201,13 +213,24 @@ impl FrameLayout {
 
         let frame_align = SysV64::STACK_ALIGN;
         let mut outgoing = 0u32;
+        let mut call_align = frame_align;
         let mut needs_stage = matches!(callee.ret(), RetLoc::AggReg { .. });
         for call_plan in calls {
             outgoing = outgoing.max(call_plan.stack_arg_bytes());
+            call_align = call_align.max(call_plan.stack_arg_align() as usize);
             needs_stage |= call_plan
                 .args()
                 .iter()
                 .any(|a| matches!(a, ArgLoc::AggReg { .. }));
+        }
+        if call_align > MAX_LOCAL_ALIGN {
+            return Err(diag(
+                &func.span,
+                &format!(
+                    "requested alignment {call_align} of a stack argument exceeds maximum \
+                     {MAX_LOCAL_ALIGN}"
+                ),
+            ));
         }
 
         let slot16 = |used: &mut usize| -> Result<FrameOffset> {
@@ -231,12 +254,14 @@ impl FrameLayout {
         // nothing else may be rsp-addressed.
         let dynamic = insts().any(|i| matches!(i.kind, InstKind::Alloca { .. }));
         let mut rsp_used = if dynamic {
-            (outgoing as usize).next_multiple_of(16)
+            (outgoing as usize)
+                .checked_next_multiple_of(call_align)
+                .ok_or_else(too_large)?
         } else {
             outgoing as usize
         };
         let dynamic_bottom = i32::try_from(rsp_used).map_err(|_| too_large())?;
-        let mut max_align = frame_align;
+        let mut max_align = call_align;
         let mut locals = Vec::with_capacity(func.slots.len());
         let mut reserve = |size: usize, align: usize| -> Result<FrameOffset> {
             used = used
@@ -288,8 +313,36 @@ impl FrameLayout {
             .then(|| reserve(8, 8))
             .transpose()?;
         let mut ret_bufs = HashMap::new();
-        for &(dst, size) in agg_calls {
-            ret_bufs.insert(dst, reserve(size.next_multiple_of(8), 8)?);
+        for &(dst, size, align) in agg_calls {
+            let padded = size.checked_next_multiple_of(8).ok_or_else(too_large)?;
+            let align = align.max(8);
+            if align > MAX_LOCAL_ALIGN {
+                return Err(diag(
+                    &func.span,
+                    &format!(
+                        "requested alignment {align} of a return buffer exceeds maximum \
+                         {MAX_LOCAL_ALIGN}"
+                    ),
+                ));
+            }
+            if align > frame_align && dynamic {
+                return Err(diag(
+                    &func.span,
+                    "over-aligned aggregate return (> 16 bytes) in a function with \
+                     variable-length arrays or alloca is not yet supported (TBD)",
+                ));
+            }
+            if align > frame_align {
+                max_align = max_align.max(align);
+                let off = rsp_used
+                    .checked_next_multiple_of(align)
+                    .ok_or_else(too_large)?;
+                let disp = i32::try_from(off).map_err(|_| too_large())?;
+                rsp_used = off.checked_add(padded).ok_or_else(too_large)?;
+                ret_bufs.insert(dst, LocalLoc::Rsp(OutgoingOffset::new(disp)));
+            } else {
+                ret_bufs.insert(dst, LocalLoc::Rbp(reserve(padded, align)?));
+            }
         }
         let mut saved = Vec::new();
         for reg in callee_saved.iter() {
@@ -342,6 +395,7 @@ impl FrameLayout {
             realigned_base,
             reg_save,
             dynamic_bottom,
+            dynamic_align: call_align as u32,
         })
     }
 
@@ -351,6 +405,10 @@ impl FrameLayout {
 
     pub fn realigned_base(&self) -> Option<FrameOffset> {
         self.realigned_base
+    }
+
+    pub fn dynamic_align(&self) -> u32 {
+        self.dynamic_align
     }
 
     /// The `k`th eightbyte of the aggregate staging area.
@@ -1639,18 +1697,19 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
             }
         }
     }
-    let mut agg_calls: Vec<(RegId, usize)> = Vec::new();
+    let mut agg_calls: Vec<(RegId, usize, usize)> = Vec::new();
     for inst in vfunc.blocks.iter().flat_map(|b| &b.insts) {
         if let VInstKind::Call { dst: Some(dst), callee, .. } = &inst.kind
             && let Some(ret) = callee.sig(decls).and_then(|sig| sig.ret)
             && ret.ty().is_agg()
         {
-            agg_calls.push((RegId::from(*dst), ret.ty().size()));
+            agg_calls.push((RegId::from(*dst), ret.ty().size(), ret.ty().align()));
         }
         if let VInstKind::VaArg { dst, param, .. } = &inst.kind
             && param.ty().is_agg()
+            && param.ty().size() <= 16
         {
-            agg_calls.push((RegId::from(*dst), param.ty().size()));
+            agg_calls.push((RegId::from(*dst), param.ty().size(), param.ty().align()));
         }
     }
     let frame = FrameLayout::compute(
@@ -2476,7 +2535,7 @@ impl VFuncSel<'_> {
                     width: ScalarWidth::B4,
                 });
                 if let Some(buf) = buf {
-                    let part = Mem::Frame(FrameOffset::new(buf.disp() + 8 * j as i32));
+                    let part = buf.mem_add(8 * j as i32);
                     code.push(MInst::Load {
                         dst: Reg::R8,
                         addr: Mem::Indirect(Reg::Rdx),
@@ -2486,7 +2545,7 @@ impl VFuncSel<'_> {
                 }
             }
             if let Some(buf) = buf {
-                code.push(MInst::LeaFrame { dst: Reg::Rdx, offset: buf });
+                code.push(buf.lea(Reg::Rdx));
             }
             code.push(MInst::Jmp(done));
         }
@@ -2500,9 +2559,10 @@ impl VFuncSel<'_> {
             mode: LoadMode::Qword,
         });
         if ty.align() > 8 {
-            code.push(MInst::MovImm { dst: Reg::Rdi, imm: 15 });
+            let align = ty.align() as i64;
+            code.push(MInst::MovImm { dst: Reg::Rdi, imm: align - 1 });
             code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rdx, src: Reg::Rdi });
-            code.push(MInst::MovImm { dst: Reg::Rdi, imm: -16 });
+            code.push(MInst::MovImm { dst: Reg::Rdi, imm: -align });
             code.push(MInst::Alu { op: AluOp::And, dst: Reg::Rdx, src: Reg::Rdi });
         }
         let advance = ty.size().next_multiple_of(8) as i64;
@@ -3533,7 +3593,7 @@ impl VFuncSel<'_> {
                     self.frame.ret_bufs.get(&reg).copied()
                 });
                 if let (RetLoc::AggMemory { ptr, .. }, Some(buf)) = (call_plan.ret(), ret_buf) {
-                    code.push(MInst::LeaFrame { dst: ptr, offset: buf });
+                    code.push(buf.lea(ptr));
                 }
                 // psABI: a variadic callee gets the vector-register count in
                 // %al, loaded last (the indirect target then goes to r11).
@@ -3569,20 +3629,19 @@ impl VFuncSel<'_> {
                     (Some(dst), RetLoc::AggReg { lo, hi, .. }) if ret_buf.is_some() => {
                         let buf = ret_buf.unwrap();
                         for (j, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
-                            let addr = Mem::Frame(FrameOffset::new(buf.disp() + 8 * j as i32));
-                            store_eightbyte(part, addr, code);
+                            store_eightbyte(part, buf.mem_add(8 * j as i32), code);
                         }
-                        code.push(MInst::LeaFrame { dst: Reg::Rax, offset: buf });
+                        code.push(buf.lea(Reg::Rax));
                         self.store_result(dst, Reg::Rax, code)
                     }
                     (Some(dst), RetLoc::AggMemory { .. }) if ret_buf.is_some() => {
-                        code.push(MInst::LeaFrame { dst: Reg::Rax, offset: ret_buf.unwrap() });
+                        code.push(ret_buf.unwrap().lea(Reg::Rax));
                         self.store_result(dst, Reg::Rax, code)
                     }
                     (Some(dst), RetLoc::AggX87 { .. }) if ret_buf.is_some() => {
                         let buf = ret_buf.unwrap();
-                        code.push(MInst::Fstp { addr: Mem::Frame(buf), fmt: X87Mem::F80 });
-                        code.push(MInst::LeaFrame { dst: Reg::Rax, offset: buf });
+                        code.push(MInst::Fstp { addr: buf.mem(), fmt: X87Mem::F80 });
+                        code.push(buf.lea(Reg::Rax));
                         self.store_result(dst, Reg::Rax, code)
                     }
                     (None, RetLoc::Void) => Ok(()),
@@ -3726,7 +3785,7 @@ impl VFuncSel<'_> {
                     ));
                 }
                 let bottom = self.frame.dynamic_bottom();
-                let align = (*align).max(SysV64::STACK_ALIGN as u32);
+                let align = (*align).max(self.frame.dynamic_align());
                 self.load_operand(size, Reg::Rcx, code)?;
                 code.push(MInst::ReadRsp(Reg::Rax));
                 if bottom != 0 {
