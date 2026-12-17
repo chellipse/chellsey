@@ -901,6 +901,9 @@ struct ProtoParam {
     // the type the parameter arrives as: the declared type normally, its
     // default-promoted form for an old-style definition
     ty: ParamTy,
+    // whether the unadjusted parameter type was variably modified (including
+    // an outermost VLA bound that array-to-pointer adjustment drops, 6.9.1p10)
+    raw_vm: bool,
     // old-style definitions only: the declared parameter the promoted
     // arrival converts into on entry (its object is a body local; a record
     // arrival is the parameter object itself, records not promoting)
@@ -2015,13 +2018,14 @@ impl Sema {
             // adjustment drops it
             let star = |d: &Derived| matches!(d, Derived::Array(dim) if dim.star);
             let star = p.ty.derived.iter().any(star);
-            if proto.kr.is_some() || !(star || self.qual_objs[&obj].is_vm()) {
+            if proto.kr.is_some() || !(star || proto.raw_vm || self.qual_objs[&obj].is_vm()) {
                 continue;
             }
             let mut parsed = p.ty;
             // the bracket qualifiers already qualify the adjusted pointer
             if let Some(Derived::Array(dim)) = parsed.derived.first_mut() {
                 dim.quals = Quals::NONE;
+                dim.atomic = false;
                 dim.is_static = false;
             }
             let raw = self.resolve_type_in(VlaCtx::Block, parsed, &p.span)?;
@@ -2029,7 +2033,13 @@ impl Sema {
                 CType::Array(elem, _) | CType::Vla(elem, _) => CType::Ptr(elem.clone()),
                 _ => raw.without_top_quals(),
             };
-            let ty = CType::qualified(self.qual_objs[&obj].quals(), adjusted);
+            let prev = &self.qual_objs[&obj];
+            let adjusted = if prev.is_atomic() {
+                CType::atomic(adjusted)
+            } else {
+                adjusted
+            };
+            let ty = CType::qualified(prev.quals(), adjusted);
             self.qual_objs.insert(obj, ty);
         }
         Ok(self.vla_bounds.split_off(pending))
@@ -2922,6 +2932,7 @@ impl Sema {
                     proto_params.push(ProtoParam {
                         decl,
                         ty: arrival,
+                        raw_vm: raw_ty.is_vm(),
                         kr: Some(KrParam {
                             name: p.name.clone().expect("K&R parameters are named"),
                             span: p.span.clone(),
@@ -2941,7 +2952,12 @@ impl Sema {
                     if let Some(name) = p.name.clone() {
                         this.scopes.bind(name, ScopeEntry::ProtoParam(decl));
                     }
-                    proto_params.push(ProtoParam { decl, ty: scalar, kr: None });
+                    proto_params.push(ProtoParam {
+                        decl,
+                        ty: scalar,
+                        raw_vm: raw_ty.is_vm(),
+                        kr: None,
+                    });
                 }
                 param_tys.push(compat_ty);
             }
