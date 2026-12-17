@@ -216,7 +216,8 @@ def verdict(code, err: bytes):
 
 def chellsey(src, std=None, timeout=COMPILE_TIMEOUT):
     with tempfile.TemporaryDirectory() as tmp:
-        code, _, err = run([BIN, *std_flags(std), src, "-o", Path(tmp) / "out.o"], timeout)
+        code, _, err = run(["prlimit", f"--as={MEM_LIMIT}", "--", BIN, *std_flags(std), src,
+                            "-o", Path(tmp) / "out.o"], timeout)
     return verdict(code, err)
 
 
@@ -438,7 +439,9 @@ def sweep(names, jobs):
 HARNESS = """#!/bin/sh
 # tree-crasher counts exit codes >= 128 as crashes, so a signal (and the
 # KILL of a hang) reaches it as one, while chellsey's panics and internal
-# errors are matched on stderr.
+# errors are matched on stderr. The address-space cap (KiB) turns a runaway
+# allocation into an abort, a crash like any other, instead of an OOM.
+ulimit -v {kib}
 timeout -s KILL {t} {bin} "$1" -o /dev/null >/dev/null
 s=$?
 [ $s -eq 137 ] && echo "chellsey-fuzz: timeout" >&2
@@ -496,6 +499,7 @@ def crash(minutes, jobs, ignore):
         fuzz_for(minutes, jobs, ignore, work, raw)
         time.sleep(2)
         index = harvest(raw, ignore)
+    print(f"{len(index)} distinct crash findings")
     for sig, e in sorted(index.items(), key=lambda kv: -kv[1]["hits"]):
         print(f"{e['hits']:6}x {sig}\n        {FINDINGS / e['dir'] / 'input.c'} ({e['size']} bytes)")
 
@@ -513,7 +517,7 @@ def fuzz_for(minutes, jobs, ignore, work: Path, raw: Path):
             if p.stat().st_size < 65536 and not link.is_symlink():
                 link.symlink_to(p)
     harness = work / "harness.sh"
-    harness.write_text(HARNESS.format(t=3, bin=shlex.quote(str(BIN))))
+    harness.write_text(HARNESS.format(t=3, bin=shlex.quote(str(BIN)), kib=MEM_LIMIT >> 10))
     harness.chmod(0o755)
     regex = r"panicked at|internal compiler error|internal:|overflowed its stack|chellsey-fuzz: timeout"
     cmd = ["tree-crasher-c", "--interesting-stderr", regex, "--timeout", "5000",
@@ -779,6 +783,9 @@ def limited(cmd, timeout, tmp: Path, mem=MEM_LIMIT, env=None):
         raise Interrupted
     fo, out_path = tempfile.mkstemp(dir=tmp, prefix="out-")
     fe, err_path = tempfile.mkstemp(dir=tmp, prefix="err-")
+    # TMPDIR too: a compiler killed mid-run leaves its temp files where the
+    # seed's directory takes them away
+    env = {**(env or os.environ), "TMPDIR": str(tmp)}
     start = time.monotonic()
     try:
         p = subprocess.Popen(["prlimit", *caps, "--", *map(str, cmd)], stdin=subprocess.DEVNULL,
@@ -869,7 +876,7 @@ def reference(c: Campaign, src: Path, tmp: Path):
     env = {k: v for k, v in os.environ.items() if not k.endswith("SAN_OPTIONS")}
     env["ASAN_OPTIONS"] = f"detect_leaks=0:hard_rss_limit_mb={c.mem >> 20}"
     code, out, err, _ = limited([tmp / "ref-screen"], 4 * c.run_timeout, tmp, None, env)
-    text = err.decode(errors="replace")
+    text = err.decode(errors="replace").replace(f"{tmp}/", "")
     if code is None:
         return "screen-timeout"
     if "rss limit exhausted" in text:
@@ -1472,7 +1479,17 @@ def main() -> int:
     elif a.cmd == "check":
         t = json.loads(a.target.read_text())
         if t["mode"] == "csmith":
-            return 0 if csmith_check(t, a.file) else 1
+            def give_up(_signum, _frame):  # C-Vise is done with this candidate
+                STOP.set()
+                for p in list(LIVE):
+                    kill(p)
+                raise SystemExit(1)  # unwinds, so csmith_check removes its temp dir
+            signal.signal(signal.SIGTERM, give_up)
+            signal.signal(signal.SIGINT, give_up)
+            try:
+                return 0 if csmith_check(t, a.file) else 1
+            except Interrupted:
+                return 1
         return 0 if interesting(t["mode"], a.file, t["target"]) else 1
     elif a.cmd == "derive":
         case = find_case(a.original)
