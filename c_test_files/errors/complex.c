@@ -97,19 +97,6 @@ int main(void) { int *p = 0; return __real__ p != 0; }
 struct S { int a; } s;
 int main(void) { return __imag__ s != 0; }
 // ---
-// tbd: `long double _Complex` multiplication and division are not yet supported (TBD)
-int main(void) { long double _Complex z = 1, w = 2; return (z * w) != 2; }
-// ---
-// tbd: `long double _Complex` multiplication and division are not yet supported (TBD)
-int main(void) { long double _Complex z = 2; return (1 / z) != 0.5; }
-// ---
-// tbd: `long double _Complex` multiplication and division are not yet supported (TBD)
-int main(void) { float _Complex z = 2; z /= 1.0L + 1.0iL; return z != 1; }
-// ---
-// tbd: return values are not yet supported (TBD)
-long double _Complex f(void) { return 1; }
-int main(void) { return f() != 1; }
-// ---
 // tbd: complex integer types are not yet supported (TBD)
 int main(void) { _Complex int z = 1; return __real__ z - 1; }
 // ---

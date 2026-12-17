@@ -3644,6 +3644,14 @@ impl VFuncSel<'_> {
                         code.push(buf.lea(Reg::Rax));
                         self.store_result(dst, Reg::Rax, code)
                     }
+                    // pop the real part from `st(0)`, then the imaginary one
+                    (Some(dst), RetLoc::ComplexX87) if ret_buf.is_some() => {
+                        let buf = ret_buf.unwrap();
+                        code.push(MInst::Fstp { addr: buf.mem(), fmt: X87Mem::F80 });
+                        code.push(MInst::Fstp { addr: buf.mem_add(16), fmt: X87Mem::F80 });
+                        code.push(buf.lea(Reg::Rax));
+                        self.store_result(dst, Reg::Rax, code)
+                    }
                     (None, RetLoc::Void) => Ok(()),
                     _ => Err(diag(
                         span,
@@ -3969,6 +3977,19 @@ impl VFuncSel<'_> {
                         }
                         RetLoc::AggX87 { .. } => {
                             self.load_operand(v, Reg::Rcx, code)?;
+                            code.push(MInst::Fld {
+                                addr: Mem::Indirect(Reg::Rcx),
+                                fmt: X87Mem::F80,
+                            });
+                        }
+                        // the imaginary part first, so the real one ends
+                        // up in `st(0)` above it
+                        RetLoc::ComplexX87 => {
+                            self.load_operand(v, Reg::Rcx, code)?;
+                            code.push(MInst::Fld {
+                                addr: Mem::BaseDisp { base: Reg::Rcx, disp: 16 },
+                                fmt: X87Mem::F80,
+                            });
                             code.push(MInst::Fld {
                                 addr: Mem::Indirect(Reg::Rcx),
                                 fmt: X87Mem::F80,

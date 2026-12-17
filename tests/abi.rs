@@ -1705,6 +1705,154 @@ void ME_calls(void) {
     assert_eq!(actual.stderr, expected.stderr);
 }
 
+// The three complex types across the boundary, each side calling the
+// other: `float _Complex` packed in one SSE register, `double _Complex`
+// in two (or memory once fewer than two are left), `long double _Complex`
+// in memory and returned in st0/st1 (COMPLEX_X87); as members of records
+// (classified as the record), through `...` and `va_arg`, and through
+// function pointers.
+#[test]
+fn sysv_complex_abi_matches_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    let unit = |me: &str, other: &str| {
+        r#"
+#include <stdarg.h>
+int printf(const char *fmt, ...);
+typedef float _Complex fc;
+typedef double _Complex dc;
+typedef long double _Complex ldc;
+struct ff { fc a, b; };
+struct fi { fc z; int i; };
+struct d1 { dc z; };
+struct l1 { ldc z; };
+struct fff { fc a, b, c; };
+union ud { dc z; double d[2]; };
+
+fc OTHER_fc(fc a, fc b);
+dc OTHER_dc(dc a, double x, dc b);
+ldc OTHER_ldc(ldc a, int i, ldc b);
+dc OTHER_spill(dc a, dc b, dc c, fc d, dc e, double f, dc g);
+ldc OTHER_mixed(int i, fc a, long double l, dc b, ldc c, float f);
+struct ff OTHER_ff(struct ff s);
+struct fi OTHER_fi(struct fi s);
+struct d1 OTHER_d1(struct d1 s);
+struct l1 OTHER_l1(struct l1 s);
+struct fff OTHER_fff(struct fff s);
+union ud OTHER_ud(union ud u);
+ldc OTHER_va(const char *kinds, ...);
+
+static void ME_show(const char *what, ldc z) {
+    printf("ME %s: %La %La\n", what, __real__ z, __imag__ z);
+}
+
+fc ME_fc(fc a, fc b) { return a * b + 1.0f; }
+dc ME_dc(dc a, double x, dc b) { return a - x * b; }
+ldc ME_ldc(ldc a, int i, ldc b) { return a * i - ~b; }
+dc ME_spill(dc a, dc b, dc c, fc d, dc e, double f, dc g) {
+    return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g;
+}
+ldc ME_mixed(int i, fc a, long double l, dc b, ldc c, float f) {
+    return i + a * l + b - c / f;
+}
+struct ff ME_ff(struct ff s) { struct ff r = { s.b, -s.a }; return r; }
+struct fi ME_fi(struct fi s) { s.z *= s.i; s.i++; return s; }
+struct d1 ME_d1(struct d1 s) { s.z = ~s.z; return s; }
+struct l1 ME_l1(struct l1 s) { s.z = s.z * 1.0iL; return s; }
+struct fff ME_fff(struct fff s) { struct fff r = { s.c, s.a, s.b }; return r; }
+union ud ME_ud(union ud u) { u.d[0] += 1; return u; }
+ldc ME_va(const char *kinds, ...) {
+    va_list ap;
+    va_start(ap, kinds);
+    ldc s = 0;
+    for (int k = 0; kinds[k]; k++) {
+        s *= 2;
+        switch (kinds[k]) {
+        case 'f': s += va_arg(ap, fc); break;
+        case 'd': s += va_arg(ap, dc); break;
+        case 'l': s += va_arg(ap, ldc); break;
+        case 'S': { struct ff v = va_arg(ap, struct ff); s += v.a - v.b; break; }
+        case 'i': s += va_arg(ap, int); break;
+        default: s += va_arg(ap, double); break;
+        }
+    }
+    va_end(ap);
+    return s;
+}
+
+void ME_calls(void) {
+    ME_show("fc", OTHER_fc(1.5f + 2.0fi, -0.5f + 4.0fi));
+    ME_show("dc", OTHER_dc(1.0 + 2.0i, 0.5, 3.0 - 4.0i));
+    ME_show("ldc", OTHER_ldc(1.0L + 0.25iL, 3, -2.0L + 8.0iL));
+    ME_show("spill", OTHER_spill(1.0i, 2.0, 3.0i, 4.0f, 5.0i, 6.0, 7.0 + 7.0i));
+    ME_show("mixed", OTHER_mixed(9, 1.0f + 1.0fi, 2.5L, 3.0i, 4.0L + 4.0iL, 0.5f));
+    struct ff ff = OTHER_ff((struct ff){ 1.0f + 2.0fi, 3.0f + 4.0fi });
+    ME_show("ff.a", ff.a);
+    ME_show("ff.b", ff.b);
+    struct fi fi = OTHER_fi((struct fi){ 2.0f - 1.0fi, 5 });
+    printf("ME fi.i: %d\n", fi.i);
+    ME_show("fi.z", fi.z);
+    ME_show("d1", OTHER_d1((struct d1){ 6.0 + 7.0i }).z);
+    ME_show("l1", OTHER_l1((struct l1){ 6.0L + 7.0iL }).z);
+    struct fff fff = OTHER_fff((struct fff){ 1.0f, 2.0fi, 3.0f + 3.0fi });
+    ME_show("fff.a", fff.a);
+    ME_show("fff.c", fff.c);
+    ME_show("ud", OTHER_ud((union ud){ .z = 0.5 + 0.25i }).z);
+    struct ff sf = { 1.0f, 1.0fi };
+    ME_show("va", OTHER_va("fdlSid", 1.0f + 1.0fi, 2.0 + 2.0i, 3.0L + 3.0iL, sf, 4, 0.5));
+    // the registers run out: the last values arrive in memory
+    ME_show("va2", OTHER_va("ddddlfff", 1.0i, 2.0i, 3.0i, 4.0i, (ldc)5.0L, (fc)6.0f, 7.0fi,
+                            (fc)8.0f));
+    ldc (*fp)(ldc, int, ldc) = OTHER_ldc;
+    ME_show("fp", fp(1.0L, 2, 1.0iL));
+    dc (*gp)(dc, double, dc) = OTHER_dc;
+    ME_show("gp", gp(1.0, 2.0, 3.0));
+}
+"#
+        .replace("ME_", me)
+        .replace("OTHER_", other)
+    };
+    fs::write(&chellsey_src, unit("ch_", "gcc_")).unwrap();
+    let main = "void ch_calls(void);\nint main(void) {\n    gcc_calls();\n    ch_calls();\n}\n";
+    let driver = unit("gcc_", "ch_") + main;
+    fs::write(&driver_src, driver).unwrap();
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    let include = run(Command::new(&cc).arg("-print-file-name=include")).stdout;
+    let include = String::from_utf8(include).unwrap();
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg("-isystem")
+        .arg(include.trim())
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=gnu17", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(input)
+            .arg("-o")
+            .arg(output));
+    }
+
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(
+        String::from_utf8_lossy(&actual.stdout),
+        String::from_utf8_lossy(&expected.stdout)
+    );
+    assert_eq!(actual.stderr, expected.stderr);
+}
+
 #[test]
 fn array_variables_are_sixteen_byte_aligned_across_the_gcc_boundary() {
     let scratch = Scratch::new();

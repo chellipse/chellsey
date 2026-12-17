@@ -231,6 +231,9 @@ pub enum RetLoc<R> {
     // an aggregate that is exactly one `long double` (eightbytes X87,
     // X87UP): its ten value bytes return in `st(0)`
     AggX87 { size: u32 },
+    // a `long double _Complex` (class COMPLEX_X87): the real part returns
+    // in `st(0)`, the imaginary part in `st(1)`
+    ComplexX87,
 }
 
 /// The class of one eightbyte of an aggregate (psABI §3.2.3).
@@ -620,10 +623,9 @@ impl CallConv for SysV64 {
         // integer register for its hidden storage pointer (§3.2.3).
         let ret = match sig.ret {
             None => RetLoc::Void,
-            // a `long double _Complex` returns in `st(0)` and `st(1)` (TBD)
-            Some(ret) if ret.agg_bytes().complex_x87 => {
-                return Err(AbiError::UnsupportedReturnType(ret.ty()));
-            }
+            // psABI §3.2.3: class COMPLEX_X87 returns in `st(0)` and `st(1)`
+            // (as an argument it is MEMORY, the aggregate path below)
+            Some(ret) if ret.agg_bytes().complex_x87 => RetLoc::ComplexX87,
             Some(ret) if ret.ty().is_agg() => {
                 let size = ret.ty().size() as u32;
                 match Self::classify_agg(ret).ok_or(AbiError::UnsupportedReturnType(ret.ty()))? {
@@ -1232,6 +1234,53 @@ mod tests {
             .unwrap();
         assert!(matches!(plan.ret(), RetLoc::AggMemory { .. }));
         assert_eq!(plan.stack_arg_align(), 16);
+    }
+
+    #[test]
+    fn classifies_complex_values_as_their_parts() {
+        // `float _Complex` is one SSE eightbyte, `double _Complex` two;
+        // `long double _Complex` (COMPLEX_X87) is memory as an argument and
+        // returns in `st(0)`/`st(1)`, which a structure holding one does not
+        let fc = AbiParam::agg(8, 4, AggBytes { float: 0x00ff, ..AggBytes::NONE });
+        let dc = AbiParam::agg(16, 8, AggBytes { float: 0xffff, ..AggBytes::NONE });
+        let x87 = AggBytes { x87: 0xffff, ..AggBytes::NONE };
+        let ldc = AbiParam::agg(32, 16, AggBytes { complex_x87: true, ..x87 });
+        let holder = AbiParam::agg(32, 16, x87);
+        let sig = Signature {
+            params: vec![fc, dc, ldc, dc, dc, dc],
+            ret: Some(ldc),
+            variadic: false,
+        };
+        let plan = SysV64.classify(&sig).unwrap();
+        assert_eq!(
+            plan.args(),
+            &[
+                ArgLoc::AggReg { lo: Eightbyte::Sse(Xmm::X0), hi: None, size: 8 },
+                ArgLoc::AggReg {
+                    lo: Eightbyte::Sse(Xmm::X1),
+                    hi: Some(Eightbyte::Sse(Xmm::X2)),
+                    size: 16
+                },
+                ArgLoc::AggStack { offset: 0, size: 32 },
+                ArgLoc::AggReg {
+                    lo: Eightbyte::Sse(Xmm::X3),
+                    hi: Some(Eightbyte::Sse(Xmm::X4)),
+                    size: 16
+                },
+                ArgLoc::AggReg {
+                    lo: Eightbyte::Sse(Xmm::X5),
+                    hi: Some(Eightbyte::Sse(Xmm::X6)),
+                    size: 16
+                },
+                // one SSE register left: the whole value goes to memory
+                ArgLoc::AggStack { offset: 32, size: 16 },
+            ]
+        );
+        assert_eq!(plan.ret(), RetLoc::ComplexX87);
+        let plan = SysV64
+            .classify(&Signature { params: vec![], ret: Some(holder), variadic: false })
+            .unwrap();
+        assert!(matches!(plan.ret(), RetLoc::AggMemory { .. }));
     }
 
     #[test]

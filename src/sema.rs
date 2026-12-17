@@ -5675,7 +5675,6 @@ impl Sema {
             let val = ValExpr::complex_cmp(op == BinOp::Ne, lhs, rhs, real, span);
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
         };
-        check_annex_g(fop, real, lhs.is_complex(), rhs.is_complex(), &span)?;
         let expr = AggExpr::complex(ComplexKind::Bin { op: fop, lhs, rhs }, real, span);
         Ok(CheckedOptVal::Agg(CheckedAgg {
             expr,
@@ -5746,7 +5745,6 @@ impl Sema {
         match place_real {
             Some(real) => {
                 let rhs = complex_operand(rhs, comp);
-                check_annex_g(fop, comp, true, rhs.is_complex(), &span)?;
                 let update = ComplexKind::Update { lhs: place, op: fop, comp, rhs, yield_val };
                 let expr = AggExpr::complex(update, real, span.clone());
                 Ok(CheckedOptVal::Agg(CheckedAgg {
@@ -5755,7 +5753,6 @@ impl Sema {
                 }))
             }
             None => {
-                check_annex_g(fop, comp, false, true, &span)?;
                 let rhs = to_complex(rhs, comp);
                 let place_sty = scalar_ty_of(&place_ty);
                 let val = ValExpr::complex_update(
@@ -10528,29 +10525,6 @@ fn operand_as(src: Operand, dst: &CType) -> Result<CheckedVal> {
             Err(span.into_error(incompatible_assign(&c.ty, dst)))
         }
     }
-}
-
-// Complex multiplication and division needing Annex G's recovery of
-// infinities call libgcc's helpers, which return a `long double _Complex`
-// in st0/st1 (TBD). A real operand of `*`, or a real divisor, needs none.
-fn check_annex_g(
-    op: FBinOp,
-    real: ScalarTy,
-    lhs_complex: bool,
-    rhs_complex: bool,
-    span: &Span,
-) -> Result<()> {
-    let recovers = match op {
-        FBinOp::Mul => lhs_complex && rhs_complex,
-        FBinOp::Div => rhs_complex,
-        FBinOp::Add | FBinOp::Sub => false,
-    };
-    if recovers && real == ScalarTy::LongDouble {
-        return Err(span.clone().into_error(anyhow!(
-            "`long double _Complex` multiplication and division are not yet supported (TBD)"
-        )));
-    }
-    Ok(())
 }
 
 fn float_ctype(ty: ScalarTy) -> CType {
