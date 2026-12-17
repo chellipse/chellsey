@@ -983,30 +983,24 @@ impl PPToken {
             return Err(self.err("empty character constant"));
         }
         if enc == CharEnc::Plain {
-            let byte = |c: &CChar| -> Result<u32, Error> {
+            // Encode each character to its execution-charset (UTF-8) byte(s):
+            // a single byte is taken through `char` (signed) into `int`
+            // (6.4.4.4p13), while multiple bytes pack big-endian into `int`,
+            // wrapping past four (gcc's implementation-defined rule).
+            let mut bytes = Vec::with_capacity(decoded.len());
+            let mut buf = [0u8; 4];
+            for c in &decoded {
                 match c {
-                    CChar::Unit(u) => Ok(*u),
-                    CChar::Char(c) if c.is_ascii() => Ok(*c as u32),
-                    // gcc packs a non-ASCII character's multibyte UTF-8 encoding into
-                    // the `int` (with -Wmultichar); not modelled
-                    CChar::Char(_) => Err(self.err("non-ASCII character constants are TBD")),
+                    CChar::Unit(u) => bytes.push(*u as u8),
+                    CChar::Char(ch) => bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes()),
                 }
-            };
-            // a single character is taken through `char` (signed) into `int`
-            // (6.4.4.4p13); a multi-character constant packs its bytes big-endian
-            // into the `int`, wrapping past four (6.4.5.5p13, gcc's definition)
-            let value = match decoded.as_slice() {
-                [c] => match c {
-                    CChar::Unit(u) => *u as u8 as i8 as i32,
-                    CChar::Char(_) => byte(c)? as i32,
-                },
-                many => {
-                    let mut v: u32 = 0;
-                    for c in many {
-                        v = v.wrapping_mul(256).wrapping_add(byte(c)?);
-                    }
-                    v as i32
-                }
+            }
+            let value = match bytes.as_slice() {
+                [b] => *b as i8 as i32,
+                many => many
+                    .iter()
+                    .fold(0u32, |v, &b| v.wrapping_mul(256).wrapping_add(b as u32))
+                    as i32,
             };
             return Ok((value, CharEnc::Plain));
         }

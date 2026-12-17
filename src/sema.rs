@@ -5821,19 +5821,33 @@ impl Sema {
                 "`va_arg` of type `{ty}` is not yet supported (TBD)"
             ))
         })?;
+        let sty = scalar_ty_of(&ty);
         // A type the default argument promotions change never arrives through
-        // `...`: gcc compiles such a `va_arg` to a trap (7.16.2.2p2 UB).
-        let promoted = match scalar_ty_of(&ty) {
+        // `...`: gcc compiles such a `va_arg` to a trap (7.16.2.2p2 UB), so
+        // unexecuted calls (e.g. `if (0) va_arg(ap, char)`) still compile.
+        let promoted = match sty {
             ScalarTy::Int(i) => i.promote() != i,
             ScalarTy::Float => true,
             _ => false,
         };
         if promoted {
-            return Err(span.into_error(anyhow!(
-                "`va_arg` of `{ty}`, which is promoted when passed through `...`, is not yet supported (TBD)"
+            let zero = match sty {
+                ScalarTy::Int(i) => ValExpr::int_lit(0, i, span.clone()),
+                ScalarTy::Float => ValExpr::float_lit(0.0, ScalarTy::Float, span.clone()),
+                _ => unreachable!("only narrow ints and float promote"),
+            };
+            let stmts = vec![
+                checked::Stmt::expr(VoidExpr::discard(ap, span.clone()), span.clone()),
+                checked::Stmt::expr(VoidExpr::trap(span.clone()), span.clone()),
+            ];
+            let val = ValExpr::stmt_expr(stmts, zero, span);
+            return Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                val,
+                ty,
+                ConstVal::NotIce,
             )));
         }
-        let val = ValExpr::va_arg(ap, scalar_ty_of(&ty), span);
+        let val = ValExpr::va_arg(ap, sty, span);
         Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
             val,
             ty,
