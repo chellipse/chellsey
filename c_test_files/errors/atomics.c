@@ -62,3 +62,10 @@ int main(void) { return __atomic_load_n(42, __ATOMIC_SEQ_CST); }
 // ---
 // error: invalid operand type `float` for `__atomic_fetch_add`
 int main(void) { float f = 1.0f; return __atomic_fetch_add(&f, 1, __ATOMIC_SEQ_CST) != 0; }
+// ---
+// error: invalid operand type `bool` for `__c11_atomic_fetch_add`
+#include <stdatomic.h>
+int main(void) { atomic_bool b = 0; atomic_fetch_add(&b, 1); return b; }
+// ---
+// error: invalid operand type `bool` for `__sync_fetch_and_or`
+int main(void) { _Bool b = 0; return __sync_fetch_and_or(&b, 1); }

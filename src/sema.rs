@@ -7546,7 +7546,8 @@ impl Sema {
                         .val;
                         (v, step)
                     }
-                    _ if val_ty.is_integer() => {
+                    // not `_Bool`, as in gcc (C17 7.17.7.5p1 excludes atomic_bool)
+                    _ if val_ty.is_integer() && val_ty != CType::Int(IntTy::Bool) => {
                         let v = convert_assign(&val_ty, self.check_val(it.next().unwrap())?)?.val;
                         (v, 1)
                     }
