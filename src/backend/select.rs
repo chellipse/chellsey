@@ -91,6 +91,8 @@ pub struct FrameLayout {
     // the result storage of each call returning an aggregate, by its `dst`
     ret_bufs: HashMap<RegId, FrameOffset>,
     realign: Option<i32>,
+    // saved realigned rsp for over-aligned locals when dynamic allocations move rsp
+    realigned_base: Option<FrameOffset>,
     // base of a variadic function's register save area, if it uses `va_start`
     reg_save: Option<FrameOffset>,
     // the 16-aligned bytes above rsp that a dynamic allocation leaves below
@@ -266,13 +268,6 @@ impl FrameLayout {
                     ),
                 ));
             }
-            if align > frame_align && dynamic {
-                return Err(diag(
-                    &func.span,
-                    "over-aligned local objects (> 16 bytes) in a function with \
-                     variable-length arrays or alloca are not yet supported (TBD)",
-                ));
-            }
             if align > frame_align {
                 max_align = max_align.max(align);
                 let off = rsp_used
@@ -286,6 +281,9 @@ impl FrameLayout {
             }
         }
         let stage = needs_stage.then(|| reserve(STAGE_BYTES, 8)).transpose()?;
+        let realigned_base = (dynamic && max_align > frame_align)
+            .then(|| reserve(8, 8))
+            .transpose()?;
         let sret_save = matches!(callee.ret(), RetLoc::AggMemory { .. })
             .then(|| reserve(8, 8))
             .transpose()?;
@@ -341,6 +339,7 @@ impl FrameLayout {
             sret_save,
             ret_bufs,
             realign,
+            realigned_base,
             reg_save,
             dynamic_bottom,
         })
@@ -348,6 +347,10 @@ impl FrameLayout {
 
     pub fn dynamic_bottom(&self) -> i32 {
         self.dynamic_bottom
+    }
+
+    pub fn realigned_base(&self) -> Option<FrameOffset> {
+        self.realigned_base
     }
 
     /// The `k`th eightbyte of the aggregate staging area.
@@ -391,6 +394,14 @@ impl FrameLayout {
         }
         if let Some(mask) = self.realign_mask() {
             code.push(MInst::AndRsp(mask));
+        }
+        if let Some(off) = self.realigned_base {
+            code.push(MInst::ReadRsp(Reg::R11));
+            code.push(MInst::Store {
+                addr: Mem::Frame(off),
+                src: Reg::R11,
+                width: ScalarWidth::B8,
+            });
         }
         for &(reg, off) in &self.saved {
             code.push(MInst::Store { addr: Mem::Frame(off), src: reg, width: ScalarWidth::B8 });
@@ -2268,6 +2279,40 @@ impl VFuncSel<'_> {
         }
     }
 
+    // Address a local slot from the function body: when dynamic stack
+    // allocations may have moved `rsp`, over-aligned slots resolve through
+    // the realigned stack pointer saved in the prologue (staged in `rcx`).
+    fn body_local_mem_at(&self, slot: SlotId, add: i32, code: &mut Vec<MInst>) -> Result<Mem> {
+        match self.frame.try_local(slot) {
+            Some(LocalLoc::Rbp(off)) => Ok(Mem::Frame(FrameOffset::new(off.disp() + add))),
+            Some(LocalLoc::Rsp(off)) => {
+                if let Some(base) = self.frame.realigned_base() {
+                    code.push(MInst::Load {
+                        dst: Reg::Rcx,
+                        addr: Mem::Frame(base),
+                        mode: LoadMode::Qword,
+                    });
+                    match off.disp().checked_add(add) {
+                        Some(disp) => Ok(Mem::BaseDisp { base: Reg::Rcx, disp }),
+                        None => {
+                            code.push(MInst::AluImm {
+                                op: AluOp::Add,
+                                dst: Reg::Rcx,
+                                imm: off.disp(),
+                            });
+                            code.push(MInst::MovImm { dst: Reg::Rdx, imm: i64::from(add) });
+                            code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rcx, src: Reg::Rdx });
+                            Ok(Mem::Indirect(Reg::Rcx))
+                        }
+                    }
+                } else {
+                    Ok(Mem::Outgoing(OutgoingOffset::new(off.disp() + add)))
+                }
+            }
+            None => Err(diag(&self.func.span, "internal: stack slot out of bounds")),
+        }
+    }
+
     // A `va_start`ing function's prologue spills every argument register
     // to the register save area (legacy template).
     fn save_arg_regs(&self, code: &mut Vec<MInst>) {
@@ -2610,7 +2655,16 @@ impl VFuncSel<'_> {
                     code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rcx, src: Reg::Rdx });
                     Ok(Mem::Indirect(Reg::Rcx))
                 }
-                _ => self.local_mem_at(*slot, *disp),
+                Some(LocalLoc::Rsp(off))
+                    if self.frame.realigned_base().is_none()
+                        && off.disp().checked_add(*disp).is_none_or(|d| d < 0) =>
+                {
+                    code.push(MInst::LeaRsp { dst: Reg::Rcx, offset: off });
+                    code.push(MInst::MovImm { dst: Reg::Rdx, imm: i64::from(*disp) });
+                    code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rcx, src: Reg::Rdx });
+                    Ok(Mem::Indirect(Reg::Rcx))
+                }
+                _ => self.body_local_mem_at(*slot, *disp, code),
             },
             FoldedAddr::BaseDisp { base, disp } => {
                 let b = self.operand_reg(base, Reg::Rcx, code)?;
@@ -3048,7 +3102,7 @@ impl VFuncSel<'_> {
                 }
             },
             VInstKind::Load { dst, slot, ty, signed } if *ty == Type::F80 => {
-                let addr = self.local_mem(*slot)?;
+                let addr = self.body_local_mem_at(*slot, 0, code)?;
                 code.push(MInst::Fld { addr, fmt: X87Mem::F80 });
                 self.fstp_result(*dst, code)
             }
@@ -3100,7 +3154,7 @@ impl VFuncSel<'_> {
                     }
                     return Ok(());
                 }
-                let addr = self.local_mem(*slot)?;
+                let addr = self.body_local_mem_at(*slot, 0, code)?;
                 match self.loc_of(*dst) {
                     AllocLoc::Gpr(g) => code.push(MInst::Load { dst: g, addr, mode }),
                     AllocLoc::Xmm(x) => {
@@ -3115,15 +3169,16 @@ impl VFuncSel<'_> {
             }
             VInstKind::Store { slot, val, ty } if *ty == Type::F80 => {
                 self.fld_operand(val, Type::F80, code)?;
-                let addr = self.local_mem(*slot)?;
+                let addr = self.body_local_mem_at(*slot, 0, code)?;
                 code.push(MInst::Fstp { addr, fmt: X87Mem::F80 });
                 Ok(())
             }
             VInstKind::Store { slot, val, ty } => {
                 let width = mem_width(*ty)
                     .ok_or_else(|| diag(span, "unsupported scalar store type (TBD)"))?;
-                let addr = self.local_mem(*slot)?;
-                self.store_value(val, *ty, width, span, code, |_| Ok(addr))
+                self.store_value(val, *ty, width, span, code, |code| {
+                    self.body_local_mem_at(*slot, 0, code)
+                })
             }
             VInstKind::SlotAddr { dst, slot } => {
                 use super::regalloc::AllocLoc;
@@ -3133,7 +3188,23 @@ impl VFuncSel<'_> {
                 };
                 match self.frame.try_local(*slot) {
                     Some(LocalLoc::Rbp(offset)) => code.push(MInst::LeaFrame { dst: rt, offset }),
-                    Some(LocalLoc::Rsp(offset)) => code.push(MInst::LeaRsp { dst: rt, offset }),
+                    Some(LocalLoc::Rsp(offset)) => {
+                        if let Some(base) = self.frame.realigned_base() {
+                            code.push(MInst::Load {
+                                dst: rt,
+                                addr: Mem::Frame(base),
+                                mode: LoadMode::Qword,
+                            });
+                            if offset.disp() != 0 {
+                                code.push(MInst::Lea {
+                                    dst: rt,
+                                    addr: Mem::BaseDisp { base: rt, disp: offset.disp() },
+                                });
+                            }
+                        } else {
+                            code.push(MInst::LeaRsp { dst: rt, offset });
+                        }
+                    }
                     None => {
                         return Err(diag(span, "internal: stack slot out of bounds"));
                     }
@@ -3645,6 +3716,15 @@ impl VFuncSel<'_> {
             // they always do. `rax = (rsp + bottom - size) & -align`,
             // `rsp = rax - bottom`.
             VInstKind::Alloca { dst, size, align } => {
+                if (*align as usize) > MAX_LOCAL_ALIGN {
+                    return Err(diag(
+                        span,
+                        &format!(
+                            "requested alignment {align} of a local object exceeds maximum \
+                             {MAX_LOCAL_ALIGN}"
+                        ),
+                    ));
+                }
                 let bottom = self.frame.dynamic_bottom();
                 let align = (*align).max(SysV64::STACK_ALIGN as u32);
                 self.load_operand(size, Reg::Rcx, code)?;
