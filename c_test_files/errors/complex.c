@@ -1,7 +1,3 @@
-// error: `_Complex` needs a floating type
-_Complex x;
-int main(void) { return 0; }
-// ---
 // error: duplicate `_Complex`
 _Complex _Complex double x;
 int main(void) { return 0; }

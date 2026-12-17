@@ -837,15 +837,24 @@ fn compile(
         println!("Tokens:\n{tokens:?}\n");
     }
 
+    // the parser knows no mode: its pedantic warnings pass the gate
+    // `Sema::warn_pedantic` applies here
     let mut warnings = Vec::new();
     let mut parser = ast::Parser::new(tokens);
+    let parser_warnings = |parser: &mut ast::Parser| {
+        let gate = diag.pedantic_enabled(mode.gnu);
+        parser
+            .take_warnings()
+            .into_iter()
+            .filter(move |w| !w.pedantic || gate)
+    };
     let ast = match parser.parse() {
         Ok(ast) => {
-            warnings.extend(parser.take_warnings());
+            warnings.extend(parser_warnings(&mut parser));
             ast
         }
         Err(e) => {
-            warnings.extend(parser.take_warnings());
+            warnings.extend(parser_warnings(&mut parser));
             sources.flush_warnings(&mut warnings, diag);
             return Err(e.into());
         }

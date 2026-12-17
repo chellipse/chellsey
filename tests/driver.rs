@@ -1055,6 +1055,92 @@ fn pedantic_diagnostics_and_warning_flags() {
     assert!(out.stderr.is_empty());
 }
 
+// A plain `_Complex` is `double _Complex` with gcc's pedantic warning, one
+// per specifier run, through the same channel as the items above: a
+// warning in strict modes (gcc warns only under -pedantic there), silent
+// in GNU modes unless `-pedantic`, an error under `-pedantic-errors`,
+// nothing under `-w`, and never inside GNU `__extension__`.
+#[test]
+fn plain_complex_is_double_complex_with_a_pedantic_warning() {
+    let s = Scratch::new("plain_complex");
+    let run_raw = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(args)
+            .output()
+            .expect("execute compiler")
+    };
+    s.write(
+        "plain.c",
+        "_Complex g = 1.0;\n\
+         static double f(_Complex z, const _Complex *p) { return __real__ z + __real__ *p; }\n\
+         int main(void) {\n\
+             _Complex a = 2.0, b;\n\
+             b = (_Complex)3 + a;\n\
+             return (int)f(b, &g) + (int)sizeof(_Complex) - 22;\n\
+         }\n",
+    );
+    s.write(
+        "extension.c",
+        "__extension__ _Complex g = 1.0;\n\
+         struct S { __extension__ _Complex z; };\n\
+         int main(void) { return (int)__extension__ sizeof(_Complex) - 16; }\n",
+    );
+    let warned = |out: &std::process::Output| {
+        let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        let lines: Vec<_> = err
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix("--> plain.c:"))
+            .map(str::to_owned)
+            .collect();
+        (err, lines)
+    };
+    let expected_at = ["1:1", "2:17", "2:35", "4:1", "5:6", "6:36"];
+
+    for args in [
+        &["-std=c17"][..],
+        &["-std=gnu17", "-pedantic"],
+        &["-std=gnu23", "-Wpedantic"],
+    ] {
+        let out = run_raw(&[args, &["plain.c", "-o", "prog"]].concat());
+        assert!(out.status.success(), "{args:?}");
+        let (err, at) = warned(&out);
+        assert!(
+            err.contains(
+                "warning: ISO C does not support plain `_Complex` meaning `double _Complex`"
+            ),
+            "{args:?}:\n{err}"
+        );
+        assert_eq!(at, expected_at, "{args:?}:\n{err}");
+        assert_eq!(exit_code(&s.0.join("prog")), 0, "{args:?}");
+    }
+    for args in [&["-std=gnu17"][..], &["-std=gnu23"], &["-std=c17", "-w"]] {
+        let out = run_raw(&[args, &["plain.c", "-o", "quiet"]].concat());
+        assert!(out.status.success(), "{args:?}");
+        assert!(out.stderr.is_empty(), "{args:?}");
+        assert_eq!(exit_code(&s.0.join("quiet")), 0, "{args:?}");
+    }
+    for std in ["-std=c17", "-std=gnu17", "-std=c23"] {
+        let out = run_raw(&[std, "-pedantic-errors", "-c", "plain.c", "-o", "fail.o"]);
+        assert!(!out.status.success(), "{std}");
+        assert!(!s.0.join("fail.o").exists());
+        let (err, at) = warned(&out);
+        assert!(
+            err.contains("error: ISO C does not support plain"),
+            "{std}:\n{err}"
+        );
+        assert_eq!(at, expected_at, "{std}:\n{err}");
+    }
+    let out = run_raw(&["-std=c17", "-pedantic-errors", "extension.c", "-o", "ext"]);
+    assert!(out.status.success());
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(exit_code(&s.0.join("ext")), 0);
+}
+
 #[test]
 fn stdatomic_pointer_fetch_scales_by_element_size() {
     let s = Scratch::new("stdatomic_ptr_scale");

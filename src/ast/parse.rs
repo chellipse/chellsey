@@ -856,12 +856,17 @@ impl Parser {
         // the function specifiers (6.7.4), in any position and any number of
         // times; sema decides where each is allowed
         let mut func_specs = FuncSpecs::default();
+        // the `_Complex` keyword, for a plain one's warning
+        let mut complex_span: Option<Span> = None;
+        // GNU `__extension__` in a declaration changes nothing but the
+        // pedantic warnings, which it silences as in gcc
+        let mut extension = self.extension > 0;
 
         self.reject_tbd_syntax()?;
         loop {
-            // GNU `__extension__` in a declaration changes nothing
             if self.at(TokenKind::Kw(Kw::extension)) {
                 self.consume(1);
+                extension = true;
                 continue;
             }
             if self.at_attr_start() {
@@ -928,6 +933,7 @@ impl Parser {
                         return Err(self.error("duplicate `_Complex`"));
                     }
                     complex = true;
+                    complex_span = Some(tok.span.clone());
                 }
                 Kw::_const => quals |= Quals::CONST,
                 Kw::volatile => quals |= Quals::VOLATILE,
@@ -1141,8 +1147,11 @@ impl Parser {
         // `unsigned char` (6.2.5p15).
         let int = |s, u| CType::Int(if signed.unwrap_or(true) { s } else { u });
         let modified = short || longs > 0 || signed.is_some();
-        if complex && base.is_none() && !modified {
-            return Err(self.error("`_Complex` needs a floating type (`double _Complex`)"));
+        // a plain `_Complex` is `double _Complex`, as gcc and clang read it,
+        // with gcc's pedantic warning (below)
+        let plain_complex = complex && base.is_none() && !modified;
+        if plain_complex {
+            base = Some(Kw::double);
         }
         if base.is_none() && !modified {
             if has_auto {
@@ -1165,6 +1174,14 @@ impl Parser {
             storage = Some(StorageClass::Auto);
         }
         let storage = check_tl(storage)?;
+        // gated by mode and flags in the driver, as `Sema::warn_pedantic` is
+        if plain_complex && !extension {
+            self.warnings.push(Warning {
+                span: complex_span.expect("`_Complex` was seen"),
+                message: "ISO C does not support plain `_Complex` meaning `double _Complex`".into(),
+                pedantic: true,
+            });
+        }
         let ty = match base {
             Some(Kw::void) | Some(Kw::bool) | Some(Kw::float) if modified => {
                 return Err(self.error("invalid type specifier combination"));
@@ -1349,8 +1366,12 @@ impl Parser {
         let mut members = Vec::new();
         while !self.eat(TokenKind::Punct(Punct::RBrace)) {
             let lo = self.cursor;
-            // GNU `__extension__` before a member declaration changes nothing.
-            while self.eat(TokenKind::Kw(Kw::extension)) {}
+            // GNU `__extension__` before a member declaration changes nothing
+            // but the pedantic warnings of its specifiers
+            let mut extension = false;
+            while self.eat(TokenKind::Kw(Kw::extension)) {
+                extension = true;
+            }
             if self.at(TokenKind::Kw(Kw::static_assert)) {
                 let (expr, message) = self.parse_static_assert()?;
                 members.push(MemberDecl::StaticAssert { expr, message, span: self.spanned(lo) });
@@ -1362,8 +1383,10 @@ impl Parser {
             // Member names live in the record's own name space (6.2.3), so
             // they are never bound in the lexer-hack scopes: `T T;` declares
             // a member `T` and leaves the typedef `T` visible.
-            let (_, _, base_ty, quals, spec_attrs, mut aligns) =
-                self.parse_type_specifiers(false, true)?;
+            self.extension += usize::from(extension);
+            let specs = self.parse_type_specifiers(false, true);
+            self.extension -= usize::from(extension);
+            let (_, _, base_ty, quals, spec_attrs, mut aligns) = specs?;
             // One `alignas` run serves every declarator of this member
             // declaration: the first field carries the specs, the rest
             // share their resolved value by group.
