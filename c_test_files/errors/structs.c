@@ -220,14 +220,6 @@ int main(void) { return 0; }
 struct [[gnu::packed]] p { char c; int i; };
 int main(void) { return 0; }
 // ---
-// tbd: `aligned` attribute is not yet supported (TBD)
-struct p { char c; int i __attribute__((aligned(16))); };
-int main(void) { return 0; }
-// ---
-// tbd: `aligned` attribute is not yet supported (TBD)
-struct p { char c; __attribute__((aligned(16))) int i; };
-int main(void) { return 0; }
-// ---
 // error: excess elements in struct initializer
 struct p { int x; };
 int main(void) { struct p a = { 1, 2 }; return a.x; }

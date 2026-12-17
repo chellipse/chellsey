@@ -70,6 +70,10 @@ pub enum CType {
     Array(Box<CType>, Option<u64>),
     Func(Box<FuncTy>),
     Qual(Quals, Box<CType>),
+    // Alignment override from a typedef's `aligned` attribute: changes the
+    // type's alignment (including `_Alignof` and member placement) without
+    // changing `sizeof` or type compatibility.
+    Aligned(u64, Box<CType>),
     Record(RecordRef),
     // A resolved enumeration type (6.7.2.2): distinct from every integer
     // type, behaving as its underlying (fixed or compatible) integer type
@@ -130,6 +134,7 @@ pub struct Member {
     pub ty: CType,
     pub offset: u64,
     pub bits: Option<BitField>,
+    pub align: Option<u64>,
 }
 
 impl Member {
@@ -146,6 +151,7 @@ pub struct FoundMember<'a> {
     pub ty: &'a CType,
     pub offset: u64,
     pub bits: Option<BitField>,
+    pub align: Option<u64>,
 }
 
 impl Record {
@@ -170,7 +176,12 @@ impl Record {
         for m in &self.def()?.members {
             match &m.name {
                 Some(n) if n == name => {
-                    return Some(FoundMember { ty: &m.ty, offset: m.offset, bits: m.bits });
+                    return Some(FoundMember {
+                        ty: &m.ty,
+                        offset: m.offset,
+                        bits: m.bits,
+                        align: m.align,
+                    });
                 }
                 Some(_) => {}
                 None if m.bits.is_some() => {}
@@ -527,27 +538,52 @@ impl CType {
     /// overflow.
     pub fn layout(&self) -> Option<Layout> {
         let scalar = |size| Some(Layout { size, align: size });
-        match self.unqual_top() {
-            CType::Void | CType::Func(_) | CType::Array(_, None) => None,
-            CType::Nullptr => scalar(8),
-            CType::Int(i) => scalar(u64::from(i.bits() / 8)),
-            CType::Float => scalar(4),
-            CType::Double | CType::Ptr(_) => scalar(8),
+        let mut layout = match self.unqual_top() {
+            CType::Void | CType::Func(_) | CType::Array(_, None) => return None,
+            CType::Nullptr => scalar(8)?,
+            CType::Int(i) => scalar(u64::from(i.bits() / 8))?,
+            CType::Float => scalar(4)?,
+            CType::Double | CType::Ptr(_) => scalar(8)?,
             // x87 extended: 10 value bytes padded to 16 (psABI §3.1.2)
-            CType::LongDouble => scalar(16),
+            CType::LongDouble => scalar(16)?,
             // psABI §3.5.7: `{ unsigned gp_offset, fp_offset; void
             // *overflow_arg_area, *reg_save_area; }`
-            CType::VaListTag => Some(Layout { size: 24, align: 8 }),
+            CType::VaListTag => Layout { size: 24, align: 8 },
             CType::Array(elem, Some(n)) => {
                 let elem = elem.layout()?;
-                Some(Layout { size: elem.size * n, align: elem.align })
+                Layout { size: elem.size * n, align: elem.align }
             }
-            CType::Record(r) => r.0.def().map(|d| d.layout),
+            CType::Record(r) => r.0.def()?.layout,
             CType::Enum(e) => {
-                e.0.underlying()
-                    .and_then(|u| scalar(u64::from(u.bits() / 8)))
+                let u = e.0.underlying()?;
+                scalar(u64::from(u.bits() / 8))?
             }
-            CType::Qual(..) => unreachable!("unqual_top peels the wrapper"),
+            CType::Qual(..) | CType::Aligned(..) => {
+                unreachable!("unqual_top peels the wrapper")
+            }
+        };
+        if let Some(align) = self.explicit_align() {
+            layout.align = align;
+        }
+        Some(layout)
+    }
+
+    /// Wrap `ty` with an explicit type alignment (kept inside any top-level
+    /// `Qual` wrapper so qualifiers and alignment never duplicate layers).
+    pub fn aligned(align: u64, ty: CType) -> CType {
+        match ty {
+            CType::Qual(q, inner) => CType::Qual(q, Box::new(CType::aligned(align, *inner))),
+            CType::Aligned(_, inner) => CType::Aligned(align, inner),
+            other => CType::Aligned(align, Box::new(other)),
+        }
+    }
+
+    /// Explicit alignment override on this type, if any.
+    pub fn explicit_align(&self) -> Option<u64> {
+        match self {
+            CType::Qual(_, inner) => inner.explicit_align(),
+            CType::Aligned(a, _) => Some(*a),
+            _ => None,
         }
     }
 
@@ -573,11 +609,14 @@ impl CType {
         }
     }
 
-    /// This type without its outermost qualifiers.
+    /// This type without its outermost qualifiers or alignment override.
     pub fn unqual_top(&self) -> &CType {
-        match self {
-            CType::Qual(_, inner) => inner,
-            other => other,
+        let mut cur = self;
+        loop {
+            match cur {
+                CType::Qual(_, inner) | CType::Aligned(_, inner) => cur = inner,
+                other => return other,
+            }
         }
     }
 
@@ -605,9 +644,13 @@ impl CType {
     /// are its element's (N3220 6.7.4.1p10). Used to qualify a member by
     /// the qualifiers of the record it is accessed through (6.5.3.4p3).
     pub fn add_quals(&self, quals: Quals) -> CType {
-        match self.unqual_top() {
+        let ty = match self.unqual_top() {
             CType::Array(elem, n) => CType::Array(Box::new(elem.add_quals(quals)), *n),
             inner => CType::qualified(self.quals() | quals, inner.clone()),
+        };
+        match self.explicit_align() {
+            Some(a) => CType::aligned(a, ty),
+            None => ty,
         }
     }
 
@@ -642,6 +685,25 @@ impl CType {
 
     pub fn composite(&self, other: &Self) -> Option<Self> {
         match (self, other) {
+            (Self::Aligned(x, a), Self::Aligned(y, b)) => {
+                Some(Self::aligned((*x).max(*y), a.composite(b)?))
+            }
+            (Self::Aligned(x, a), b) => {
+                let inner = a.composite(b)?;
+                Some(if inner.layout().is_some_and(|l| *x <= l.align) {
+                    inner
+                } else {
+                    Self::aligned(*x, inner)
+                })
+            }
+            (a, Self::Aligned(y, b)) => {
+                let inner = a.composite(b)?;
+                Some(if inner.layout().is_some_and(|l| *y <= l.align) {
+                    inner
+                } else {
+                    Self::aligned(*y, inner)
+                })
+            }
             (Self::Qual(q, a), Self::Qual(r, b)) if q == r => {
                 Some(Self::qualified(*q, a.composite(b)?))
             }
@@ -769,6 +831,9 @@ impl fmt::Display for CType {
                     quals |= *q;
                     ty = inner;
                 }
+                CType::Aligned(_, inner) => {
+                    ty = inner;
+                }
                 CType::Ptr(inner) => {
                     let star = if quals.is_empty() {
                         "*".to_string()
@@ -816,7 +881,11 @@ impl fmt::Display for CType {
             CType::Record(r) => write!(f, "{r}")?,
             CType::Enum(e) => write!(f, "{e}")?,
             CType::VaListTag => f.write_str("__va_list_tag")?,
-            CType::Ptr(_) | CType::Array(..) | CType::Func(_) | CType::Qual(..) => {
+            CType::Ptr(_)
+            | CType::Array(..)
+            | CType::Func(_)
+            | CType::Qual(..)
+            | CType::Aligned(..) => {
                 unreachable!("peeled above")
             }
         }
@@ -839,7 +908,13 @@ pub enum AttrStyle {
     Gnu,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
+pub enum AttrExpr {
+    Pending(Expr),
+    Resolved(u64),
+}
+
+#[derive(Debug, Clone)]
 pub enum AttrArgs {
     None,
     Empty,
@@ -847,6 +922,9 @@ pub enum AttrArgs {
     // One identifier argument (`mode(QI)`), kept for the attributes that
     // take a name (today only `mode`).
     Ident(String),
+    // One expression argument (`aligned(N)`), shared so cloned specifier-run
+    // attributes evaluate once and cache the resolved value.
+    Expr(Rc<RefCell<AttrExpr>>),
     Other,
 }
 

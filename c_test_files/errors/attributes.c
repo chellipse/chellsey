@@ -93,3 +93,29 @@ int main(void) { return p != 0; }
 // error: mode `QI` applied to inappropriate type
 __attribute__((mode(QI))) int arr[3];
 int main(void) { return (int)sizeof(arr); }
+// ---
+// error: requested alignment 3 is not a power of two
+int x __attribute__((aligned(3)));
+int main(void) { return x; }
+// ---
+// error: requested alignment is negative
+int x __attribute__((aligned(-4)));
+int main(void) { return x; }
+// ---
+// error: requested alignment is not an integer constant
+int n = 16;
+int x __attribute__((aligned(n)));
+int main(void) { return x; }
+// ---
+// error: alignment of array elements is greater than element size
+typedef int over_int __attribute__((aligned(16)));
+over_int arr[2];
+int main(void) { return arr[0]; }
+// ---
+// error: parentheses must be omitted if attribute argument list is empty
+[[gnu::aligned()]] int x;
+int main(void) { return x; }
+// ---
+// tbd: lowering alignment of an object with `aligned` attribute is not yet supported (TBD)
+int x __attribute__((aligned(2)));
+int main(void) { return x; }

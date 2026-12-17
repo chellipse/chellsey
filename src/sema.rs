@@ -789,7 +789,7 @@ impl PlaceTy {
                 )
             }
             CType::VaListTag => unreachable!("`check_deref` rejects `__va_list_tag` designators"),
-            CType::Qual(..) => unreachable!("unqual_top peels the wrapper"),
+            CType::Qual(..) | CType::Aligned(..) => unreachable!("unqual_top peels the wrapper"),
         }
     }
 
@@ -938,9 +938,13 @@ pub struct Sema {
     linked_objs: FxHashMap<String, GlobalId>,
     // The qualified composite type of each linked object entity (6.2.7p2).
     qual_statics: FxHashMap<GlobalId, CType>,
-    // The largest `_Alignas` alignment requested for a static-storage
-    // object across its declarations, applied to its layout (6.7.5)
-    static_aligns: FxHashMap<GlobalId, u64>,
+    // The largest `_Alignas` / `aligned` alignment requested for a
+    // static-storage object across its declarations: `(strict, attr)` where
+    // `_Alignas` is strict (errors if less than natural alignment) and
+    // `__attribute__((aligned))` only raises alignment; 0 means none.
+    static_aligns: FxHashMap<GlobalId, (u64, u64)>,
+    // Explicit alignment requested for a local object (`_Alignas` or `aligned`).
+    local_aligns: FxHashMap<ObjId, u64>,
     // Entities with a tentative definition (6.9.2p2) and, so far, no
     // definition: each becomes a zero-initialized definition at the end of
     // the translation unit.
@@ -987,15 +991,18 @@ impl Sema {
                 }
                 ExtDeclKind::AttrDecl(attrs) => {
                     self.check_attrs(&attrs)?;
+                    self.reject_aligned_attrs(&attrs)?;
                     check_no_fallthrough(&attrs)?;
                 }
                 ExtDeclKind::TagDecl(spec, attrs) => {
                     self.check_attrs(&attrs)?;
                     self.reject_mode_attrs(&attrs)?;
-                    self.resolve_record(&spec, true)?;
+                    let extra_align = self.resolve_aligned_attrs(&attrs)?;
+                    self.resolve_record(&spec, true, extra_align)?;
                 }
                 ExtDeclKind::EnumDecl(spec, attrs) => {
                     self.check_attrs(&attrs)?;
+                    self.reject_aligned_attrs(&attrs)?;
                     let enumeration = self.resolve_enum(&spec, true)?;
                     self.apply_mode_attrs(CType::Enum(enumeration), &attrs)?;
                 }
@@ -1329,6 +1336,95 @@ impl Sema {
         Ok(ty)
     }
 
+    fn is_aligned_attr(attr: &ast::Attr) -> bool {
+        attr.name == "aligned"
+            && (attr.style == ast::AttrStyle::Gnu
+                || matches!(attr.prefix.as_deref(), Some("gnu" | "__gnu__")))
+    }
+
+    fn reject_aligned_attrs(&self, attrs: &[ast::Attr]) -> Result<()> {
+        if let Some(attr) = attrs.iter().find(|a| Self::is_aligned_attr(a)) {
+            return Err(attr
+                .span
+                .clone()
+                .into_error(anyhow!("`aligned` attribute is not yet supported (TBD)")));
+        }
+        Ok(())
+    }
+
+    // Resolve any `aligned` / `gnu::aligned` attributes in `attrs`, returning
+    // the largest requested alignment (or `None` if no `aligned` attribute is
+    // present or all requested 0). Bare `aligned` gives x86-64's max useful
+    // alignment (16 bytes).
+    fn resolve_aligned_attrs(&mut self, attrs: &[ast::Attr]) -> Result<Option<(u64, Span)>> {
+        const BIGGEST_ALIGNMENT: u64 = 16;
+        const MAX_OBJ_ALIGN: u64 = 1 << 28;
+        let mut best: Option<(u64, Span)> = None;
+        for attr in attrs {
+            if !Self::is_aligned_attr(attr) {
+                continue;
+            }
+            let align = match &attr.args {
+                ast::AttrArgs::None | ast::AttrArgs::Empty => BIGGEST_ALIGNMENT,
+                ast::AttrArgs::Expr(cell) => {
+                    let cached = match &*cell.borrow() {
+                        ast::AttrExpr::Resolved(a) => Some(*a),
+                        ast::AttrExpr::Pending(_) => None,
+                    };
+                    if let Some(a) = cached {
+                        a
+                    } else {
+                        let expr = match std::mem::replace(
+                            &mut *cell.borrow_mut(),
+                            ast::AttrExpr::Resolved(0),
+                        ) {
+                            ast::AttrExpr::Pending(e) => e,
+                            ast::AttrExpr::Resolved(_) => unreachable!(),
+                        };
+                        let checked = self.check_unevaluated_val(expr)?;
+                        let span = checked.span().clone();
+                        let Some(ity) = checked.scalar_ty().int() else {
+                            return Err(span.into_error(anyhow!(
+                                "requested alignment is not an integer constant"
+                            )));
+                        };
+                        let Some(v) = checked.const_val.into_ice()? else {
+                            return Err(span.into_error(anyhow!(
+                                "requested alignment is not an integer constant"
+                            )));
+                        };
+                        if ity.is_signed() && v < 0 {
+                            return Err(span.into_error(anyhow!("requested alignment is negative")));
+                        }
+                        let a = v as u64;
+                        if a != 0 && !a.is_power_of_two() {
+                            return Err(span.into_error(anyhow!(
+                                "requested alignment {a} is not a power of two"
+                            )));
+                        }
+                        if a > MAX_OBJ_ALIGN {
+                            return Err(span.into_error(anyhow!(
+                                "requested alignment {a} exceeds object file maximum {MAX_OBJ_ALIGN}"
+                            )));
+                        }
+                        *cell.borrow_mut() = ast::AttrExpr::Resolved(a);
+                        a
+                    }
+                }
+                _ => {
+                    return Err(attr
+                        .span
+                        .clone()
+                        .into_error(anyhow!("requested alignment is not an integer constant")));
+                }
+            };
+            if align != 0 && best.as_ref().is_none_or(|(b, _)| align > *b) {
+                best = Some((align, attr.span.clone()));
+            }
+        }
+        Ok(best)
+    }
+
     fn check_attrs(&mut self, attrs: &[ast::Attr]) -> Result<()> {
         for attr in attrs {
             // `[[gnu::packed]]` is the GNU attribute too
@@ -1355,6 +1451,8 @@ impl Sema {
         self.check_attrs(&header.func_attrs)?;
         self.reject_mode_attrs(&header.attrs)?;
         self.reject_mode_attrs(&header.func_attrs)?;
+        self.reject_aligned_attrs(&header.attrs)?;
+        self.reject_aligned_attrs(&header.func_attrs)?;
         check_storage_class(
             header.storage,
             if file_scope {
@@ -1620,6 +1718,7 @@ impl Sema {
             ty = match d {
                 Derived::Ptr(quals, pattrs) => {
                     self.check_attrs(&pattrs)?;
+                    self.reject_aligned_attrs(&pattrs)?;
                     // A `mode` after the `*` names the pointer type itself:
                     // only the 64-bit modes are valid there.
                     self.apply_mode_attrs(
@@ -1631,6 +1730,7 @@ impl Sema {
                     // A `mode` after the `[...]` would name the array type,
                     // which no mode fits.
                     self.reject_mode_attrs(&dim.attrs)?;
+                    self.reject_aligned_attrs(&dim.attrs)?;
                     self.array_of(ty, dim)?
                 }
                 // `FuncTy` carries no prototype flag, so a nested `()` is
@@ -1638,6 +1738,7 @@ impl Sema {
                 Derived::Func { params, varargs, empty_parens, kr_names, span, attrs: fattrs } => {
                     self.check_attrs(&fattrs)?;
                     self.reject_mode_attrs(&fattrs)?;
+                    self.reject_aligned_attrs(&fattrs)?;
                     if !kr_names.is_empty() {
                         return Err(span.into_error(anyhow!(
                             "parameter names without types in a function declaration"
@@ -1738,6 +1839,11 @@ impl Sema {
         let Some(layout) = elem.layout() else {
             return Err(err("array type has incomplete element type"));
         };
+        if layout.size % layout.align != 0 {
+            return Err(err(
+                "alignment of array elements is greater than element size",
+            ));
+        }
         let n = self.array_size(dim.size)?;
         if let Some(n) = n
             && !layout
@@ -1765,7 +1871,7 @@ impl Sema {
                 Ok(qualify_typedef(quals, resolved))
             }
             ParsedBase::Record { quals, spec } => {
-                let record = self.resolve_record(&spec, false)?;
+                let record = self.resolve_record(&spec, false, None)?;
                 Ok(CType::qualified(quals, CType::Record(record)))
             }
             ParsedBase::Enum { quals, spec } => {
@@ -1782,11 +1888,17 @@ impl Sema {
     // a bare `struct S;` (`standalone`), declares the tag in the current
     // scope; any other `struct S` refers to the visible declaration, or
     // declares a new incomplete type in the current scope if none is visible.
-    fn resolve_record(&mut self, spec: &RecordSpec, standalone: bool) -> Result<RecordRef> {
+    fn resolve_record(
+        &mut self,
+        spec: &RecordSpec,
+        standalone: bool,
+        extra_align: Option<(u64, Span)>,
+    ) -> Result<RecordRef> {
         if let Some(r) = self.record_specs.get(&spec.id) {
             return Ok(r.clone());
         }
         self.check_attrs(&spec.attrs)?;
+        let spec_align = merge_opt_align(self.resolve_aligned_attrs(&spec.attrs)?, extra_align);
         let span = &spec.span;
         let c23 = self.mode.std >= Std::C23;
         let new = |tag: Option<String>| RecordRef(Rc::new(Record::new(spec.kind, tag, c23)));
@@ -1798,7 +1910,7 @@ impl Sema {
             None => {
                 let record = new(None);
                 if let Some(members) = &spec.members {
-                    self.define_record(&record, members.take(), span)?;
+                    self.define_record(&record, members.take(), spec_align, span)?;
                 }
                 record
             }
@@ -1818,12 +1930,12 @@ impl Sema {
                 };
                 if let Some(members) = &spec.members {
                     if record.0.def().is_none() {
-                        self.define_record(&record, members.take(), span)?;
+                        self.define_record(&record, members.take(), spec_align, span)?;
                     } else {
                         // C23 lets a tag be redefined with the same content,
                         // which denotes the same type (6.7.3.4p1, 6.2.7p1)
                         let again = new(Some(tag.clone()));
-                        self.define_record(&again, members.take(), span)?;
+                        self.define_record(&again, members.take(), spec_align, span)?;
                         if self.mode.std < Std::C23 || !same_content(&record, &again) {
                             return Err(span
                                 .clone()
@@ -1858,6 +1970,7 @@ impl Sema {
             return Ok(e.clone());
         }
         self.check_attrs(&spec.attrs)?;
+        self.reject_aligned_attrs(&spec.attrs)?;
         let span = &spec.span;
         let new = |tag: Option<String>| {
             EnumRef(Rc::new(Enum::new(
@@ -2124,6 +2237,7 @@ impl Sema {
         &mut self,
         record: &RecordRef,
         decls: Vec<MemberDecl>,
+        record_align: Option<(u64, Span)>,
         span: &Span,
     ) -> Result<()> {
         if self.defining.contains(record) {
@@ -2132,7 +2246,7 @@ impl Sema {
                 .into_error(anyhow!("nested redefinition of `{record}`")));
         }
         self.defining.push(record.clone());
-        let result = self.lay_out_record(record, decls, span);
+        let result = self.lay_out_record(record, decls, record_align, span);
         self.defining.pop();
         result
     }
@@ -2141,6 +2255,7 @@ impl Sema {
         &mut self,
         record: &RecordRef,
         decls: Vec<MemberDecl>,
+        record_align: Option<(u64, Span)>,
         span: &Span,
     ) -> Result<()> {
         let union = record.0.kind == RecordKind::Union;
@@ -2171,6 +2286,10 @@ impl Sema {
                 && ty.derived.is_empty()
                 && matches!(&ty.base, ParsedBase::Record { spec, .. }
                     if spec.tag.is_none() && spec.members.is_some());
+            let attr_align = merge_opt_align(
+                self.resolve_aligned_attrs(&ty.attrs)?,
+                self.resolve_aligned_attrs(&attrs)?,
+            );
             let ty = self.resolve_type(ty, &span)?;
             let ty = self.apply_mode_attrs(ty, &attrs)?;
             // `alignas` on a member raises its alignment (and so the
@@ -2216,23 +2335,30 @@ impl Sema {
                     }
                     continue;
                 }
-                // a bit-field never straddles a unit of its type
-                let start = match size_bits {
-                    _ if union => 0,
-                    s if s / unit_bits != (s + u128::from(width) - 1) / unit_bits => {
-                        s.next_multiple_of(unit_bits)
-                    }
-                    s => s,
+                // a bit-field never straddles a unit of its type; an `aligned`
+                // attribute starts it at the requested byte boundary and raises
+                // the record's alignment.
+                let start = if union {
+                    0
+                } else if let Some((req, _)) = &attr_align {
+                    size_bits.next_multiple_of(u128::from(*req) * 8)
+                } else if size_bits / unit_bits != (size_bits + u128::from(width) - 1) / unit_bits {
+                    size_bits.next_multiple_of(unit_bits)
+                } else {
+                    size_bits
                 };
                 size_bits = size_bits.max(start + u128::from(width));
                 if name.is_some() {
                     align = align.max(unit.align);
                 }
+                if let Some((req, _)) = &attr_align {
+                    align = align.max(*req);
+                }
                 if size_bits.div_ceil(8) > u128::from(MAX_OBJECT_SIZE) {
                     return Err(err(format!("`{record}` is too large")));
                 }
                 let (offset, bits) = place_bit_field(start as u64, width, &ty);
-                members.push(Member { name, ty, offset, bits: Some(bits) });
+                members.push(Member { name, ty, offset, bits: Some(bits), align: None });
                 continue;
             }
             if name.is_none() && !anonymous {
@@ -2287,6 +2413,9 @@ impl Sema {
                 }
                 layout.align = *req_align;
             }
+            if let Some((req_align, _)) = &attr_align {
+                layout.align = layout.align.max(*req_align);
+            }
             let mut names = Vec::new();
             match &name {
                 Some(n) => names.push(n.clone()),
@@ -2309,15 +2438,30 @@ impl Sema {
             if size_bits.div_ceil(8) > u128::from(MAX_OBJECT_SIZE) {
                 return Err(err(format!("`{record}` is too large")));
             }
-            members.push(Member { name, ty, offset: offset as u64, bits: None });
+            let member_explicit_align =
+                (member_align.is_some() || attr_align.is_some()).then_some(layout.align);
+            members.push(Member {
+                name,
+                ty,
+                offset: offset as u64,
+                bits: None,
+                align: member_explicit_align,
+            });
         }
         if members.iter().all(Member::is_unnamed_bit_field) {
             return Err(span.clone().into_error(anyhow!(
                 "structures or unions without named members are not yet supported (TBD)"
             )));
         }
+        if let Some((req_align, _)) = record_align {
+            align = align.max(req_align);
+        }
         let size = size_bits.div_ceil(8) as u64;
-        let layout = Layout { size: size.next_multiple_of(align), align };
+        let padded = size
+            .checked_next_multiple_of(align)
+            .filter(|&s| s <= MAX_OBJECT_SIZE)
+            .ok_or_else(|| span.clone().into_error(anyhow!("`{record}` is too large")))?;
+        let layout = Layout { size: padded, align };
         record
             .0
             .complete(RecordDef { members, layout, flexible: flexible.is_some() });
@@ -2402,6 +2546,8 @@ impl Sema {
                     dim.quals = Quals::NONE;
                     dim.is_static = false;
                 }
+                this.reject_aligned_attrs(&p.ty.attrs)?;
+                this.reject_aligned_attrs(&p.attrs)?;
                 let raw_ty = this.resolve_type(p.ty, &p.span)?;
                 let raw_ty = this.apply_mode_attrs(raw_ty, &p.attrs)?;
                 // Parameter adjustment (N3220 6.7.6.3p7–p8).
@@ -2758,8 +2904,22 @@ impl Sema {
                 .span
                 .into_error(anyhow!("typedef `{name}` cannot have an initializer")));
         }
+        let attr_align = merge_opt_align(
+            self.resolve_aligned_attrs(&item.ty.attrs)?,
+            self.resolve_aligned_attrs(&item.attrs)?,
+        );
         let ty = self.resolve_type(item.ty, &item.span)?;
         let ty = self.apply_mode_attrs(ty, &item.attrs)?;
+        let ty = if let Some((req_align, align_span)) = attr_align {
+            if matches!(ty.unqual_top(), CType::Func(_) | CType::Void) {
+                return Err(
+                    align_span.into_error(anyhow!("`aligned` attribute is not valid on `{ty}`"))
+                );
+            }
+            CType::aligned(req_align, ty)
+        } else {
+            ty
+        };
         enum Prev {
             SameTypedef,
             OtherTypedef,
@@ -2767,7 +2927,7 @@ impl Sema {
             Free,
         }
         let prev = match self.scopes.lookup_current(&name) {
-            Some(ScopeEntry::Typedef(prev)) if *prev == ty => Prev::SameTypedef,
+            Some(ScopeEntry::Typedef(prev)) if same_typedef_type(prev, &ty) => Prev::SameTypedef,
             Some(ScopeEntry::Typedef(_)) => Prev::OtherTypedef,
             Some(_) => Prev::Ordinary,
             None => Prev::Free,
@@ -2995,6 +3155,10 @@ impl Sema {
             )));
         }
         let name = item.name;
+        let attr_align = merge_opt_align(
+            self.resolve_aligned_attrs(&item.ty.attrs)?,
+            self.resolve_aligned_attrs(&item.attrs)?,
+        );
         let ty = self.resolve_type(item.ty, &item.span)?;
         let ty = self.apply_mode_attrs(ty, &item.attrs)?;
         let mut init = item.init;
@@ -3048,17 +3212,8 @@ impl Sema {
             }
         };
         let (qual_ty, obj_ty) = self.resolve_complete_object(ty, &name, &item.span)?;
-        let align = if let Some(&(req_align, ref align_span)) = explicit_align {
-            let nat_align = qual_ty.layout().expect("complete object has layout").align;
-            if req_align < nat_align {
-                return Err(align_span.clone().into_error(anyhow!(
-                    "requested alignment {req_align} is less than natural alignment {nat_align} of `{qual_ty}`"
-                )));
-            }
-            Some(req_align)
-        } else {
-            None
-        };
+        let nat_align = qual_ty.layout().expect("complete object has layout").align;
+        let align = resolve_local_align(&qual_ty, nat_align, explicit_align, attr_align)?;
         if self.scopes.lookup_current(&name).is_some() {
             return Err(item.span.into_error(anyhow!("redeclaration of `{name}`")));
         }
@@ -3069,6 +3224,9 @@ impl Sema {
             .insert_local(func, name.clone(), obj_ty.clone(), item.span.clone());
         if register {
             self.register_objs.insert(obj);
+        }
+        if let Some(a) = align {
+            self.local_aligns.insert(obj, a);
         }
         self.qual_objs.insert(obj, qual_ty.clone());
         self.scopes.bind(name, ScopeEntry::Obj(obj));
@@ -3153,6 +3311,10 @@ impl Sema {
     ) -> Result<LocalDecl> {
         self.check_attrs(&item.attrs)?;
         self.check_attrs(&item.ty.attrs)?;
+        let attr_align = merge_opt_align(
+            self.resolve_aligned_attrs(&item.ty.attrs)?,
+            self.resolve_aligned_attrs(&item.attrs)?,
+        );
         check_storage_class(item.storage, StorageCtx::Block, false, &item.span)?;
         let register = item.storage.class == Some(StorageClass::Register);
         if register && has_alignas {
@@ -3197,17 +3359,8 @@ impl Sema {
                 let qual_ty = self.apply_mode_attrs(qual_ty, &item.attrs)?;
                 check_restrict(&qual_ty, &item.span)?;
                 let layout = qual_ty.layout().expect("aggregate initializer is complete");
-                let align = if let Some(&(req_align, ref align_span)) = explicit_align {
-                    if req_align < layout.align {
-                        return Err(align_span.clone().into_error(anyhow!(
-                            "requested alignment {req_align} is less than natural alignment {} of `{qual_ty}`",
-                            layout.align
-                        )));
-                    }
-                    Some(req_align)
-                } else {
-                    None
-                };
+                let align =
+                    resolve_local_align(&qual_ty, layout.align, explicit_align, attr_align)?;
                 let obj = self.info.insert_local(
                     func,
                     name.clone(),
@@ -3216,6 +3369,9 @@ impl Sema {
                 );
                 if register {
                     self.register_objs.insert(obj);
+                }
+                if let Some(a) = align {
+                    self.local_aligns.insert(obj, a);
                 }
                 let volatile = is_volatile_object(&qual_ty);
                 self.qual_objs.insert(obj, qual_ty);
@@ -3248,17 +3404,8 @@ impl Sema {
                     .into_error(anyhow!("`{ty}` locals are not yet supported (TBD)")));
             }
         };
-        let align = if let Some(&(req_align, ref align_span)) = explicit_align {
-            let nat_align = qual_ty.layout().expect("scalar has layout").align;
-            if req_align < nat_align {
-                return Err(align_span.clone().into_error(anyhow!(
-                    "requested alignment {req_align} is less than natural alignment {nat_align} of `{qual_ty}`"
-                )));
-            }
-            Some(req_align)
-        } else {
-            None
-        };
+        let nat_align = qual_ty.layout().expect("scalar has layout").align;
+        let align = resolve_local_align(&qual_ty, nat_align, explicit_align, attr_align)?;
         let scalar_ty = scalar.scalar_ty();
         let obj = self.info.insert_local(
             func,
@@ -3268,6 +3415,9 @@ impl Sema {
         );
         if register {
             self.register_objs.insert(obj);
+        }
+        if let Some(a) = align {
+            self.local_aligns.insert(obj, a);
         }
         let volatile = is_volatile_object(&qual_ty);
         self.qual_objs.insert(obj, qual_ty);
@@ -3783,29 +3933,46 @@ impl Sema {
     // (N3220 6.2.4p3): file-scope objects and block-scope `static`/`extern`
     // ones. Linkage (6.2.2), the entity's composite type (6.2.7p2), and its
     // definition status (6.9.2) resolve here.
-    fn note_static_align(&mut self, id: GlobalId, align: &Option<(u64, Span)>) {
-        if let Some((req, _)) = align {
-            let entry = self.static_aligns.entry(id).or_insert(0);
-            *entry = (*entry).max(*req);
+    fn note_static_align(
+        &mut self,
+        id: GlobalId,
+        strict: &Option<(u64, Span)>,
+        attr: &Option<(u64, Span)>,
+    ) {
+        if strict.is_none() && attr.is_none() {
+            return;
+        }
+        let entry = self.static_aligns.entry(id).or_insert((0, 0));
+        if let Some((req, _)) = strict {
+            entry.0 = entry.0.max(*req);
+        }
+        if let Some((req, _)) = attr {
+            entry.1 = entry.1.max(*req);
         }
     }
 
     fn aligned_layout(&self, id: GlobalId, layout: Layout, span: &Span) -> Result<Layout> {
-        let Some(req) = self.static_aligns.get(&id) else {
+        let Some(&(strict, attr)) = self.static_aligns.get(&id) else {
             return Ok(layout);
         };
-        if *req > MAX_OBJECT_SIZE {
+        let req = strict.max(attr);
+        if req > MAX_OBJECT_SIZE {
             return Err(span
                 .clone()
                 .into_error(anyhow!("requested alignment {req} is too large")));
         }
-        if *req < layout.align {
+        if strict > 0 && strict < layout.align {
             return Err(span.clone().into_error(anyhow!(
-                "requested alignment {req} is less than natural alignment {} of the object",
+                "requested alignment {strict} is less than natural alignment {} of the object",
                 layout.align
             )));
         }
-        Ok(Layout { size: layout.size, align: *req })
+        if attr > 0 && attr < layout.align && strict == 0 {
+            return Err(span.clone().into_error(anyhow!(
+                "lowering alignment of an object with `aligned` attribute is not yet supported (TBD)"
+            )));
+        }
+        Ok(Layout { size: layout.size, align: layout.align.max(req) })
     }
 
     fn declare_static(
@@ -3830,6 +3997,10 @@ impl Sema {
         check_func_specs(func_specs, "variable", Some(&name), &span)?;
         // `weak` may ride the specifier run or trail the declarator.
         let spec_weak = Self::has_gnu_attr(&parsed.attrs, "weak");
+        let attr_align = merge_opt_align(
+            self.resolve_aligned_attrs(&parsed.attrs)?,
+            self.resolve_aligned_attrs(&attrs)?,
+        );
         let ty = self.resolve_type(parsed, &span)?;
         let ty = self.apply_mode_attrs(ty, &attrs)?;
         // GNU C lets `extern void v;` name an object only to take its address
@@ -3883,7 +4054,7 @@ impl Sema {
             }
             // in scope from its declarator on, initializer included (6.2.1p7)
             self.scopes.bind_static(name.clone(), id, ty.clone());
-            self.note_static_align(id, &explicit_align);
+            self.note_static_align(id, &explicit_align, &attr_align);
             let ty = self.define_static_obj(id, ty, init, &name, &span)?;
             self.scopes.bind_static(name, id, ty);
             return Ok(());
@@ -3979,7 +4150,7 @@ impl Sema {
                 id
             }
         };
-        self.note_static_align(id, &explicit_align);
+        self.note_static_align(id, &explicit_align, &attr_align);
         // the type in this scope composes only with a visible prior
         // declaration of the entity (6.2.7p4)
         let visible_ty = match visible {
@@ -4461,7 +4632,7 @@ impl Sema {
                 Ok(checked::Stmt::empty(span))
             }
             StmtKind::TagDecl(spec) => {
-                self.resolve_record(&spec, true)?;
+                self.resolve_record(&spec, true, None)?;
                 Ok(checked::Stmt::empty(span))
             }
             StmtKind::EnumDecl(spec) => {
@@ -4582,7 +4753,7 @@ impl Sema {
                         None
                     }
                     StmtKind::TagDecl(spec) => {
-                        this.resolve_record(&spec, true)?;
+                        this.resolve_record(&spec, true, None)?;
                         None
                     }
                     StmtKind::EnumDecl(spec) => {
@@ -4815,6 +4986,17 @@ impl Sema {
         arrow: bool,
         span: Span,
     ) -> Result<CheckedPlace> {
+        self.check_member_with_align(base, name, arrow, span)
+            .map(|(place, _)| place)
+    }
+
+    fn check_member_with_align(
+        &mut self,
+        base: Expr,
+        name: &str,
+        arrow: bool,
+        span: Span,
+    ) -> Result<(CheckedPlace, Option<u64>)> {
         let not_record = |ty: &dyn std::fmt::Display| {
             span.clone().into_error(anyhow!(
                 "request for member `{name}` in something not a structure or union (have `{ty}`)"
@@ -4861,7 +5043,7 @@ impl Sema {
                 }
                 ExprKind::Generic { ctrl, ctrl_span, assocs } => {
                     let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &base_span)?;
-                    return self.check_member(selected, name, false, span);
+                    return self.check_member_with_align(selected, name, false, span);
                 }
                 kind => match self.check_maybe_void(Expr { kind, span: base_span.clone() })? {
                     CheckedOptVal::Agg(a) => CheckedPlace {
@@ -4891,14 +5073,17 @@ impl Sema {
             Some(bits) => Place::bit_field(base.place, found.offset, bits),
             None => Place::member(base.place, found.offset),
         };
-        Ok(CheckedPlace {
-            place,
-            ty: PlaceTy::from_object(&mty),
-            span,
-            prelude: base.prelude,
-            register: base.register,
-            lvalue: base.lvalue,
-        })
+        Ok((
+            CheckedPlace {
+                place,
+                ty: PlaceTy::from_object(&mty),
+                span,
+                prelude: base.prelude,
+                register: base.register,
+                lvalue: base.lvalue,
+            },
+            found.align,
+        ))
     }
 
     // The predefined identifiers of 6.4.2.2p2 (and gcc's `__FUNCTION__` /
@@ -5246,6 +5431,10 @@ impl Sema {
         let obj = self
             .info
             .insert_local(func, String::new(), obj_ty.clone(), span.clone());
+        let align = qual_ty.explicit_align();
+        if let Some(a) = align {
+            self.local_aligns.insert(obj, a);
+        }
         self.qual_objs.insert(obj, qual_ty.clone());
         let decl = match obj_ty {
             ObjectTy::Scalar(scalar) => {
@@ -5263,6 +5452,7 @@ impl Sema {
                 LocalDecl::record(obj, layout, Some(stores), span.clone())
             }
         }
+        .with_align(align)
         .with_volatile(is_volatile_object(&qual_ty));
         Ok(CheckedPlace {
             place: Place::local(obj),
@@ -6180,13 +6370,29 @@ impl Sema {
                 None => match self.scopes.lookup(&name) {
                     None => Err(span.into_error(anyhow!("use of undeclared identifier `{name}`"))),
                     Some(ScopeEntry::Func { ty, .. }) => Ok(CType::Func(Box::new(ty.func_ty()))),
-                    Some(ScopeEntry::Obj(obj_id)) => Ok(self.qual_objs[obj_id].clone()),
+                    Some(ScopeEntry::Obj(obj_id)) => {
+                        let ty = self.qual_objs[obj_id].clone();
+                        Ok(match self.local_aligns.get(obj_id) {
+                            Some(&a) => CType::aligned(a, ty),
+                            None => ty,
+                        })
+                    }
                     Some(ScopeEntry::ProtoParam(decl_id)) => Ok(self.qual_decls[decl_id].clone()),
                     Some(ScopeEntry::Typedef(_)) => {
                         Err(span.into_error(anyhow!("`{name}` is a typedef name, not an object")))
                     }
                     Some(ScopeEntry::Enum { ty, .. }) => Ok(CType::Int(*ty)),
-                    Some(ScopeEntry::Static { ty, .. }) => Ok(ty.clone()),
+                    Some(ScopeEntry::Static { id, ty }) => {
+                        let ty = ty.clone();
+                        Ok(match self.static_aligns.get(id) {
+                            Some(&(strict, attr)) => {
+                                let req = strict.max(attr);
+                                let align = ty.layout().map_or(req, |l| l.align.max(req));
+                                CType::aligned(align, ty)
+                            }
+                            None => ty,
+                        })
+                    }
                     Some(ScopeEntry::AutoSelf) => Err(span.into_error(anyhow!(
                         "cannot use `auto` object `{name}` in its own initializer"
                     ))),
@@ -6194,11 +6400,16 @@ impl Sema {
             },
             ExprKind::Deref { expr: inner } => Ok(self.check_deref(*inner, span)?.ty.into_ctype()),
             ExprKind::Member { expr: inner, name, arrow } => {
-                let place = self.check_member(*inner, &name, arrow, span.clone())?;
+                let (place, align) =
+                    self.check_member_with_align(*inner, &name, arrow, span.clone())?;
                 if place.place.bits().is_some() {
                     return Err(span.into_error(anyhow!("`sizeof` applied to a bit-field")));
                 }
-                Ok(place.ty.into_ctype())
+                let ty = place.ty.into_ctype();
+                Ok(match align {
+                    Some(a) => CType::aligned(a, ty),
+                    None => ty,
+                })
             }
             ExprKind::StrLit { value, enc } => Ok(string_literal_type(&value, enc, self.mode)),
             ExprKind::CompoundLit(ty, storage, init) => Ok(self
@@ -6300,7 +6511,12 @@ impl Sema {
         span: Span,
     ) -> Result<CheckedOptVal> {
         let op = if align { "alignof" } else { "sizeof" };
+        let attr_align = self.resolve_aligned_attrs(&parsed.attrs)?;
         let ty = self.resolve_type(parsed, &span)?;
+        let ty = match attr_align {
+            Some((a, _)) => CType::aligned(a, ty),
+            None => ty,
+        };
         if matches!(ty.unqual_top(), CType::Func(_)) {
             return Err(
                 span.into_error(anyhow!("invalid application of `{op}` to a function type"))
@@ -7499,7 +7715,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
     matches!(
         name,
         "alias"
-            | "aligned"
             | "alloc_align"
             | "bnd_instrument"
             | "bnd_legacy"
@@ -8286,11 +8501,75 @@ fn qualify_typedef(quals: Quals, ty: CType) -> CType {
     if quals.is_empty() {
         return ty;
     }
-    match ty.unqual_top().clone() {
+    let align = ty.explicit_align();
+    let ty = match ty.unqual_top().clone() {
         CType::Array(elem, len) => {
             CType::Array(Box::new(qualify_typedef(quals | ty.quals(), *elem)), len)
         }
         _ => CType::qualified(quals, ty),
+    };
+    match align {
+        Some(a) => CType::aligned(a, ty),
+        None => ty,
+    }
+}
+
+fn merge_opt_align(a: Option<(u64, Span)>, b: Option<(u64, Span)>) -> Option<(u64, Span)> {
+    match (a, b) {
+        (Some((x, xs)), Some((y, ys))) => Some(if y >= x { (y, ys) } else { (x, xs) }),
+        (a, b) => a.or(b),
+    }
+}
+
+fn resolve_local_align(
+    qual_ty: &CType,
+    nat_align: u64,
+    explicit_align: Option<&(u64, Span)>,
+    attr_align: Option<(u64, Span)>,
+) -> Result<Option<u64>> {
+    let mut align = if let Some(&(req_align, ref align_span)) = explicit_align {
+        if req_align < nat_align {
+            return Err(align_span.clone().into_error(anyhow!(
+                "requested alignment {req_align} is less than natural alignment {nat_align} of `{qual_ty}`"
+            )));
+        }
+        Some(req_align)
+    } else {
+        None
+    };
+    if let Some((req_align, align_span)) = attr_align {
+        if req_align < nat_align && align.is_none() {
+            return Err(align_span.into_error(anyhow!(
+                "lowering alignment of an object with `aligned` attribute is not yet supported (TBD)"
+            )));
+        }
+        align = Some(align.unwrap_or(nat_align).max(req_align));
+    }
+    if let Some(type_align) = qual_ty.explicit_align() {
+        align = Some(align.unwrap_or(0).max(type_align));
+    }
+    Ok(align)
+}
+
+// Equality for typedef redeclarations (C11 6.7p3): ignores `aligned`
+// wrappers while keeping array bounds strict (`int[]` != `int[3]`).
+fn same_typedef_type(a: &CType, b: &CType) -> bool {
+    match (a, b) {
+        (CType::Aligned(_, x), y) => same_typedef_type(x, y),
+        (x, CType::Aligned(_, y)) => same_typedef_type(x, y),
+        (CType::Qual(q, x), CType::Qual(r, y)) => q == r && same_typedef_type(x, y),
+        (CType::Ptr(x), CType::Ptr(y)) => same_typedef_type(x, y),
+        (CType::Array(x, n), CType::Array(y, m)) => n == m && same_typedef_type(x, y),
+        (CType::Func(x), CType::Func(y)) => {
+            x.varargs == y.varargs
+                && x.params.len() == y.params.len()
+                && same_typedef_type(&x.ret, &y.ret)
+                && x.params
+                    .iter()
+                    .zip(&y.params)
+                    .all(|(p, q)| same_typedef_type(p, q))
+        }
+        _ => a == b,
     }
 }
 
@@ -8432,11 +8711,11 @@ fn same_content(a: &RecordRef, b: &RecordRef) -> bool {
     let (Some(a), Some(b)) = (a.0.def(), b.0.def()) else {
         return false;
     };
-    a.members.len() == b.members.len()
-        && a.members
-            .iter()
-            .zip(&b.members)
-            .all(|(x, y)| x.name == y.name && x.bits == y.bits && x.ty.compatible(&y.ty))
+    a.layout == b.layout
+        && a.members.len() == b.members.len()
+        && a.members.iter().zip(&b.members).all(|(x, y)| {
+            x.name == y.name && x.offset == y.offset && x.bits == y.bits && x.ty.compatible(&y.ty)
+        })
 }
 
 // The access unit of a bit-field of declared type `ty` occupying `width`

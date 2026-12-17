@@ -255,15 +255,22 @@ impl Parser {
             } else {
                 (None, first)
             };
+            let name = normalize_attr_name(name);
+            let is_aligned =
+                name == "aligned" && matches!(prefix.as_deref(), Some("gnu" | "__gnu__"));
             let args = if self.at(TokenKind::Punct(Punct::LParen)) {
-                self.parse_attr_args()?
+                if is_aligned {
+                    self.parse_aligned_attr_args()?
+                } else {
+                    self.parse_attr_args()?
+                }
             } else {
                 AttrArgs::None
             };
             let attr = Attr {
                 style: AttrStyle::C23,
                 prefix,
-                name: normalize_attr_name(name),
+                name,
                 args,
                 span: self.spanned(lo),
             };
@@ -282,16 +289,20 @@ impl Parser {
                 break;
             }
             let lo = self.cursor;
-            let name = self.parse_gnu_attr_name()?;
+            let name = normalize_attr_name(self.parse_gnu_attr_name()?);
             let args = if self.at(TokenKind::Punct(Punct::LParen)) {
-                self.parse_attr_args()?
+                if name == "aligned" {
+                    self.parse_aligned_attr_args()?
+                } else {
+                    self.parse_attr_args()?
+                }
             } else {
                 AttrArgs::None
             };
             let attr = Attr {
                 style: AttrStyle::Gnu,
                 prefix: None,
-                name: normalize_attr_name(name),
+                name,
                 args,
                 span: self.spanned(lo),
             };
@@ -325,6 +336,18 @@ impl Parser {
         };
         self.consume(1);
         Ok(name)
+    }
+
+    fn parse_aligned_attr_args(&mut self) -> Result<AttrArgs> {
+        self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+        if self.eat(TokenKind::Punct(Punct::RParen)) {
+            return Ok(AttrArgs::Empty);
+        }
+        let expr = self.nested("expression", Self::parse_cond)?;
+        self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+        Ok(AttrArgs::Expr(Rc::new(RefCell::new(AttrExpr::Pending(
+            expr,
+        )))))
     }
 
     /// A balanced parenthesised argument clause, kept only as far as the
@@ -1113,7 +1136,7 @@ impl Parser {
         };
         self.consume(1);
         // attributes between the keyword and the tag appertain to the type
-        let attrs = if self.at_attr_start() {
+        let mut attrs = if self.at_attr_start() {
             self.parse_attrs()?
         } else {
             Vec::new()
@@ -1131,6 +1154,14 @@ impl Parser {
         } else {
             None
         };
+        // GNU attributes immediately following `}` of a record definition
+        // appertain to the record type itself (e.g. `struct S { ... }
+        // __attribute__((aligned(16))) v;`).
+        if members.is_some() {
+            while self.at(TokenKind::Kw(Kw::attribute)) {
+                attrs.extend(self.parse_gnu_attrs()?);
+            }
+        }
         let id = self.next_record;
         self.next_record += 1;
         Ok(Rc::new(RecordSpec {
@@ -2660,7 +2691,7 @@ fn normalize_attr_name(name: String) -> String {
 /// vendor-scoped attributes take any balanced clause.
 fn check_attr_args(attr: &Attr) -> Result<()> {
     let err = |msg: String| attr.span.clone().into_error(anyhow!("{msg}"));
-    if attr.style == AttrStyle::C23 && attr.args == AttrArgs::Empty {
+    if attr.style == AttrStyle::C23 && matches!(attr.args, AttrArgs::Empty) {
         return Err(err(
             "parentheses must be omitted if attribute argument list is empty".into(),
         ));
