@@ -130,8 +130,14 @@ int n = 4;
 int a[n];
 int main(void) { return 0; }
 // ---
-// error: array size is not an integer constant expression
+// error: with static storage or linkage cannot have a variably modified type
 int main(void) { int n = 4; static int a[n]; return a[0]; }
+// ---
+// error: array size is not an integer constant expression
+int main(void) { int n = 4; extern int (*p)[n]; return p == 0; }
+// ---
+// error: jump into the scope of an identifier with variably modified type
+int main(void) { int n = 4; goto in; { static int (*p)[n] = 0; in: return p == 0; } }
 // ---
 // error: array size is not an integer constant expression
 int main(void) { int n = 4; struct s { int a[n]; } v; return v.a[0]; }

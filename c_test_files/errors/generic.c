@@ -46,3 +46,6 @@ int main(void) { enum N n = NA; return _Generic(n, unsigned int: 1, enum N: 3, d
 // error: duplicate compatible type `enum N` in `_Generic` association
 enum N { NA = -1 };
 int main(void) { enum N n = NA; return _Generic(n, int: 1, enum N: 3, default: 2); }
+// ---
+// error: variably modified type `int[*]` is not allowed in a `_Generic` association
+int main(void) { int n = 4; typedef int T[n]; int x = 0; return _Generic(x, T: 1, default: 0); }

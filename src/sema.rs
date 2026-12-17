@@ -3490,14 +3490,17 @@ impl Sema {
                     self.declare_func(header, false, false, &span)?;
                 }
                 // block-scope `static`/`extern` objects have static storage
-                // duration (6.2.4p3): no frame slot, no code at the declaration
+                // duration (6.2.4p3): no frame slot, though a block-scope
+                // `static` variably modified pointer still evaluates its bounds
                 ExtItem::Obj(item)
                     if matches!(
                         item.storage.class,
                         Some(StorageClass::Static | StorageClass::Extern)
                     ) =>
                 {
+                    let pending = self.vla_bounds.len();
                     self.declare_static(item, false, explicit_align.clone())?;
+                    out.extend(self.vla_bounds.drain(pending..));
                 }
                 ExtItem::Obj(item) => {
                     let pending = self.vla_bounds.len();
@@ -4085,13 +4088,18 @@ impl Sema {
                 "invalid initializer: an array of unknown size needs a braced list"
             )));
         }
-        let cty = self.resolve_type(parsed, &span)?;
+        let (cty, bounds) = self.resolve_type_name(parsed, &span)?;
+        if cty.is_runtime_array() {
+            return Err(span.into_error(anyhow!(
+                "compound literal has variable length array type `{cty}`"
+            )));
+        }
         let static_storage = match storage.class {
             Some(StorageClass::Static) => true,
             Some(_) => false,
             None => self.current_func.is_none() || self.in_static_init,
         };
-        if static_storage {
+        if static_storage && bounds.is_empty() {
             let flatten = match (ty.unqual_top(), cty.unqual_top()) {
                 (CType::Record(_), CType::Record(_)) => {
                     ty.without_top_quals().compatible(&cty.without_top_quals())
@@ -4133,7 +4141,12 @@ impl Sema {
                 return Ok(());
             }
         }
-        let place = self.compound_place(cty, storage, *init, &span)?;
+        let mut place = self.compound_place(cty, storage, *init, &span)?;
+        if !bounds.is_empty() {
+            let mut prelude = vec![checked::Stmt::decls(bounds, span.clone())];
+            prelude.append(&mut place.prelude);
+            place.prelude = prelude;
+        }
         let value = rvalue_conversion(place)?;
         self.init_value(ty, offset, value, &span, rest, out)
     }
@@ -4513,11 +4526,28 @@ impl Sema {
             self.resolve_aligned_attrs(&parsed.attrs)?,
             self.resolve_aligned_attrs(&attrs)?,
         );
-        let ty = self.resolve_type_in(VlaCtx::Constant, parsed, &span)?;
+        // A block-scope `static` object has no linkage (6.2.2p6), so it may
+        // have a variably modified type as long as it is not itself a VLA
+        // (6.7.6.2p2); file-scope and `extern` objects have linkage and may
+        // not have a variably modified type at all.
+        let block_static = !file_scope && storage == Some(StorageClass::Static);
+        let ctx = if block_static {
+            VlaCtx::Block
+        } else {
+            VlaCtx::Constant
+        };
+        let ty = self.resolve_type_in(ctx, parsed, &span)?;
         let ty = self.apply_mode_attrs(ty, &attrs)?;
-        // a variably modified type needs block scope, no linkage and
-        // automatic storage (6.7.6.2p2), as through a typedef
-        if ty.is_vm() {
+        if block_static {
+            if ty.is_runtime_array() {
+                return Err(err(format!(
+                    "`{name}` with static storage or linkage cannot have a variably modified type"
+                )));
+            }
+            if ty.is_vm() {
+                self.enter_vm(None);
+            }
+        } else if ty.is_vm() {
             return Err(err(format!(
                 "`{name}` with static storage or linkage cannot have a variably modified type"
             )));
@@ -5887,13 +5917,19 @@ impl Sema {
         init: Initializer,
         span: Span,
     ) -> Result<CheckedPlace> {
-        let ty = self.resolve_type(parsed, &span)?;
-        if ty.is_vm() {
+        let (ty, bounds) = self.resolve_type_name(parsed, &span)?;
+        if ty.is_runtime_array() {
             return Err(span.into_error(anyhow!(
-                "compound literal has variably modified type `{ty}`"
+                "compound literal has variable length array type `{ty}`"
             )));
         }
-        self.compound_place(ty, storage, init, &span)
+        let mut place = self.compound_place(ty, storage, init, &span)?;
+        if !bounds.is_empty() {
+            let mut prelude = vec![checked::Stmt::decls(bounds, span)];
+            prelude.append(&mut place.prelude);
+            place.prelude = prelude;
+        }
+        Ok(place)
     }
 
     // Build a compound literal's object from its resolved type and braced
@@ -6373,7 +6409,8 @@ impl Sema {
 
     fn check_va_arg(&mut self, ap: Expr, parsed: ParsedType, span: Span) -> Result<CheckedOptVal> {
         let ap = self.check_va_list(ap, "__builtin_va_arg")?;
-        let ty = self.resolve_type(parsed, &span)?.without_top_quals();
+        let (ty, bounds) = self.resolve_type_name(parsed, &span)?;
+        let ty = ty.without_top_quals();
         // a structure or union arrives as itself (by value, 6.5.2.2p7)
         if ty.record().is_some() {
             let Some(layout) = record_value_layout(&ty) else {
@@ -6413,7 +6450,7 @@ impl Sema {
                 ConstVal::NotIce,
             )));
         }
-        let val = ValExpr::va_arg(ap, sty, span);
+        let val = with_bounds(bounds, ValExpr::va_arg(ap, sty, span.clone()), &span);
         Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
             val,
             ty,
@@ -7912,6 +7949,11 @@ impl Sema {
                 }
                 Some(parsed) => {
                     let ty = self.resolve_type(parsed, &assoc.span)?;
+                    if ty.is_vm() {
+                        return Err(assoc.span.into_error(anyhow!(
+                            "variably modified type `{ty}` is not allowed in a `_Generic` association"
+                        )));
+                    }
                     if seen_types.iter().any(|prev| prev.compatible(&ty)) {
                         return Err(assoc.span.into_error(anyhow!(
                             "duplicate compatible type `{ty}` in `_Generic` association"
