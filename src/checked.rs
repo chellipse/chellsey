@@ -1640,6 +1640,33 @@ impl ValExpr {
         }
     }
 
+    pub(crate) fn atomic_cmpxchg(
+        ptr: ValExpr,
+        expected: ValExpr,
+        desired: AtomicDesired,
+        success: AtomicOrder,
+        failure: AtomicOrder,
+        span: Span,
+    ) -> Self {
+        assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicCmpXchg requires a pointer");
+        assert_eq!(
+            expected.ty(),
+            ScalarTy::Ptr,
+            "AtomicCmpXchg expected must be a pointer"
+        );
+        Self {
+            kind: ValExprKind::AtomicCmpXchg {
+                ptr: Box::new(ptr),
+                expected: Box::new(expected),
+                desired,
+                success,
+                failure,
+            },
+            ty: ScalarTy::Int(IntTy::Bool),
+            span,
+        }
+    }
+
     pub(crate) fn with_span(mut self, span: Span) -> Self {
         self.span = span;
         self
@@ -1753,6 +1780,20 @@ pub enum ValExprKind {
         val: Box<ValExpr>,
         order: AtomicOrder,
     },
+    AtomicCmpXchg {
+        ptr: Box<ValExpr>,
+        expected: Box<ValExpr>,
+        desired: AtomicDesired,
+        success: AtomicOrder,
+        failure: AtomicOrder,
+    },
+}
+
+#[derive(Debug)]
+pub enum AtomicDesired {
+    Val(Box<ValExpr>),
+    Agg(Box<AggExpr>),
+    Mem { ptr: Box<ValExpr>, size: u64 },
 }
 
 /// What a call invokes (N3220 6.5.2.2): a function entity by name, or a
@@ -1874,6 +1915,16 @@ impl AggExpr {
         }
     }
 
+    pub(crate) fn atomic_xchg(ptr: ValExpr, val: AggExpr, order: AtomicOrder, span: Span) -> Self {
+        assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicXchg requires a pointer");
+        let layout = val.layout;
+        Self {
+            kind: AggExprKind::AtomicXchg { ptr: Box::new(ptr), val: Box::new(val), order },
+            layout,
+            span,
+        }
+    }
+
     pub fn kind(&self) -> &AggExprKind {
         &self.kind
     }
@@ -1893,6 +1944,7 @@ pub enum AggExprKind {
     StmtExpr { stmts: Vec<Stmt>, tail: Box<AggExpr> },
     VaArg { ap: Box<ValExpr>, ty: CType },
     AtomicLoad { ptr: Box<ValExpr>, order: AtomicOrder },
+    AtomicXchg { ptr: Box<ValExpr>, val: Box<AggExpr>, order: AtomicOrder },
 }
 
 /// A checked expression evaluated strictly for side effects, yielding no value
@@ -2014,6 +2066,31 @@ impl VoidExpr {
         }
     }
 
+    pub(crate) fn atomic_xchg_mem(
+        ptr: ValExpr,
+        val: ValExpr,
+        ret: ValExpr,
+        size: u64,
+        order: AtomicOrder,
+        span: Span,
+    ) -> Self {
+        assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicXchgMem requires a pointer");
+        assert_eq!(
+            val.ty(),
+            ScalarTy::Ptr,
+            "AtomicXchgMem val must be a pointer"
+        );
+        assert_eq!(
+            ret.ty(),
+            ScalarTy::Ptr,
+            "AtomicXchgMem ret must be a pointer"
+        );
+        Self {
+            kind: VoidExprKind::AtomicXchgMem { ptr, val, ret, size, order },
+            span,
+        }
+    }
+
     pub(crate) fn atomic_fence(order: AtomicOrder, signal: bool, span: Span) -> Self {
         Self { kind: VoidExprKind::AtomicFence { order, signal }, span }
     }
@@ -2028,20 +2105,61 @@ pub enum VoidExprKind {
     Discard(ValExpr),
     DiscardAgg(AggExpr),
     Cast(Box<VoidExpr>),
-    Call { callee: Callee, args: Vec<CallArg> },
+    Call {
+        callee: Callee,
+        args: Vec<CallArg>,
+    },
     // `__builtin_va_start` / `__builtin_va_copy` on `va_list` tag pointers
     // (7.16.1.4, 7.16.1.2); `va_end` is a `Discard` of its operand
     VaStart(ValExpr),
     Trap,
-    VaCopy { dst: ValExpr, src: ValExpr },
-    Comma { lhs: Box<VoidExpr>, rhs: Box<VoidExpr> },
-    Cond { cond: ValExpr, then: Box<VoidExpr>, els: Box<VoidExpr> },
+    VaCopy {
+        dst: ValExpr,
+        src: ValExpr,
+    },
+    Comma {
+        lhs: Box<VoidExpr>,
+        rhs: Box<VoidExpr>,
+    },
+    Cond {
+        cond: ValExpr,
+        then: Box<VoidExpr>,
+        els: Box<VoidExpr>,
+    },
     StmtExpr(Vec<Stmt>),
-    AtomicStoreVal { ptr: ValExpr, val: ValExpr, order: AtomicOrder },
-    AtomicStoreAgg { ptr: ValExpr, val: AggExpr, order: AtomicOrder },
-    AtomicLoadMem { ptr: ValExpr, ret: ValExpr, size: u64, order: AtomicOrder },
-    AtomicStoreMem { ptr: ValExpr, val: ValExpr, size: u64, order: AtomicOrder },
-    AtomicFence { order: AtomicOrder, signal: bool },
+    AtomicStoreVal {
+        ptr: ValExpr,
+        val: ValExpr,
+        order: AtomicOrder,
+    },
+    AtomicStoreAgg {
+        ptr: ValExpr,
+        val: AggExpr,
+        order: AtomicOrder,
+    },
+    AtomicLoadMem {
+        ptr: ValExpr,
+        ret: ValExpr,
+        size: u64,
+        order: AtomicOrder,
+    },
+    AtomicStoreMem {
+        ptr: ValExpr,
+        val: ValExpr,
+        size: u64,
+        order: AtomicOrder,
+    },
+    AtomicXchgMem {
+        ptr: ValExpr,
+        val: ValExpr,
+        ret: ValExpr,
+        size: u64,
+        order: AtomicOrder,
+    },
+    AtomicFence {
+        order: AtomicOrder,
+        signal: bool,
+    },
 }
 
 #[cfg(test)]

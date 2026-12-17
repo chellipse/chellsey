@@ -13,10 +13,10 @@
 use super::types::*;
 use crate::ast::{CType, Conv, IntTy, Layout};
 use crate::checked::{
-    self, AggExpr, AggExprKind, ArrayInit, BreakTarget, CallArg, CheckedFuncTy, ForInit, InitValue,
-    IntUnOp, LabelInfo, LabelKind, LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, ParamTy,
-    Place, PlaceKind, PtrStepDir, ScalarTy, Stmt, StmtKind, UpdateOp, UpdateYield, ValExpr,
-    ValExprKind, ValueTy, VoidExpr, VoidExprKind,
+    self, AggExpr, AggExprKind, ArrayInit, AtomicDesired, BreakTarget, CallArg, CheckedFuncTy,
+    ForInit, InitValue, IntUnOp, LabelInfo, LabelKind, LocalDecl as CheckedLocalDecl, LocalKind,
+    LogicOp, ParamTy, Place, PlaceKind, PtrStepDir, ScalarTy, Stmt, StmtKind, UpdateOp,
+    UpdateYield, ValExpr, ValExprKind, ValueTy, VoidExpr, VoidExprKind,
 };
 use crate::diagnostic::Span;
 use crate::types::{AggBytes, BitField};
@@ -496,6 +496,22 @@ impl<'a> FnGen<'a> {
                 );
                 let dst = self.place_addr(items, &HirPlace::Slot(slot), span);
                 self.store_ptr_raw(items, dst, Value::Temp(bits), int_ty, span);
+                dst
+            }
+            AggExprKind::AtomicXchg { ptr, val, order } => {
+                let addr = self.val(items, ptr);
+                let src = self.agg(items, val);
+                let layout = e.layout();
+                let int_ty = int_ty_for_size(layout.size as usize);
+                let in_bits = self.load_ptr_raw(items, src, int_ty, span);
+                let out_bits =
+                    self.atomic_xchg_raw(items, addr, in_bits, int_ty, false, *order, span);
+                let slot = self.new_local(
+                    Type::Agg { size: layout.size as usize, align: layout.align as usize },
+                    false,
+                );
+                let dst = self.place_addr(items, &HirPlace::Slot(slot), span);
+                self.store_ptr_raw(items, dst, out_bits, int_ty, span);
                 dst
             }
             // an aggregate result's storage belongs to the call (the ABI
@@ -1545,6 +1561,16 @@ impl<'a> FnGen<'a> {
                     span,
                 );
             }
+            VoidExprKind::AtomicXchgMem { ptr, val, ret, size, order } => {
+                let addr = self.val(items, ptr);
+                let src = self.val(items, val);
+                let dst = self.val(items, ret);
+                let int_ty = int_ty_for_size(*size as usize);
+                let in_bits = self.load_ptr_raw(items, src, int_ty, span);
+                let out_bits =
+                    self.atomic_xchg_raw(items, addr, in_bits, int_ty, false, *order, span);
+                self.store_ptr_raw(items, dst, out_bits, int_ty, span);
+            }
             VoidExprKind::AtomicFence { order, signal } => {
                 self.emit(
                     items,
@@ -1844,6 +1870,73 @@ impl<'a> FnGen<'a> {
                 let bits = self.scalar_to_bits(items, v, ty, span);
                 let old = self.atomic_xchg_raw(items, addr, bits, int_ty, signed, *order, span);
                 self.bits_to_scalar(items, old, ty, span)
+            }
+            ValExprKind::AtomicCmpXchg { ptr, expected, desired, success, failure } => {
+                let addr = self.val(items, ptr);
+                let exp_ptr = self.val(items, expected);
+                let (int_ty, des_bits) = match desired {
+                    AtomicDesired::Val(v) => {
+                        let dv = self.val(items, v);
+                        let dty = v.ty();
+                        let int_ty = if dty.is_float() {
+                            int_ty_for_size(dty.machine_ty().size())
+                        } else {
+                            dty.machine_ty()
+                        };
+                        (int_ty, self.scalar_to_bits(items, dv, dty, span))
+                    }
+                    AtomicDesired::Agg(agg) => {
+                        let int_ty = int_ty_for_size(agg.layout().size as usize);
+                        let src = self.agg(items, agg);
+                        (int_ty, self.load_ptr_raw(items, src, int_ty, span))
+                    }
+                    AtomicDesired::Mem { ptr: dp, size } => {
+                        let int_ty = int_ty_for_size(*size as usize);
+                        let daddr = self.val(items, dp);
+                        (int_ty, self.load_ptr_raw(items, daddr, int_ty, span))
+                    }
+                };
+                let exp = self.load_ptr_raw(items, exp_ptr, int_ty, span);
+                let obs = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::AtomicCmpXchg {
+                        dst: obs,
+                        addr,
+                        expected: exp,
+                        desired: des_bits,
+                        ty: int_ty,
+                        signed: false,
+                        success: *success,
+                        failure: *failure,
+                    },
+                    span,
+                );
+                let ok = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::ICmp {
+                        dst: ok,
+                        pred: IPred::Eq,
+                        lhs: Value::Temp(obs),
+                        rhs: exp,
+                        ty: int_ty,
+                    },
+                    span,
+                );
+                let mut els_items = Vec::new();
+                self.store_ptr_raw(&mut els_items, exp_ptr, Value::Temp(obs), int_ty, span);
+                let if_id = self.new_region_id();
+                items.push(Item::Region(Region {
+                    id: if_id,
+                    kind: RegionKind::If {
+                        cond: Value::Temp(ok),
+                        then: Vec::new(),
+                        els: els_items,
+                    },
+                    span: span.clone(),
+                }));
+                Value::Temp(ok)
             }
         }
     }

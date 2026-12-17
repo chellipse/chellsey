@@ -13,10 +13,10 @@ use crate::ast::{
     StorageSpecs, TranslationUnit, UnOp, VA_LIST,
 };
 use crate::checked::{
-    self, AggExpr, BreakTarget, CallArg, Callee, CheckedFuncTy, ForInit, InitValue, IntUnOp,
-    LabelKind, LocalDecl, LogicOp, ObjectTy, ParamTy, Place, PlaceKind, Program, ProgramInfo,
-    PtrStepDir, ScalarCType, ScalarTy, StaticObj, UpdateYield, ValExpr, ValExprKind, ValueTy,
-    VoidExpr,
+    self, AggExpr, AtomicDesired, BreakTarget, CallArg, Callee, CheckedFuncTy, ForInit, InitValue,
+    IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy, ParamTy, Place, PlaceKind, Program,
+    ProgramInfo, PtrStepDir, ScalarCType, ScalarTy, StaticObj, UpdateYield, ValExpr, ValExprKind,
+    ValueTy, VoidExpr,
 };
 use crate::diagnostic::{DiagOptions, Error, Span, Warning};
 use crate::types::{
@@ -6996,6 +6996,10 @@ impl Sema {
                 | "__atomic_load"
                 | "__atomic_store_n"
                 | "__atomic_store"
+                | "__atomic_exchange_n"
+                | "__atomic_exchange"
+                | "__atomic_compare_exchange_n"
+                | "__atomic_compare_exchange"
                 | "__atomic_thread_fence"
                 | "__atomic_signal_fence"
                 | "__atomic_test_and_set"
@@ -7129,6 +7133,12 @@ impl Sema {
             }
             Ok(())
         };
+        let chain_se = |a: Option<VoidExpr>, b: Option<VoidExpr>| -> Option<VoidExpr> {
+            match (a, b) {
+                (Some(x), Some(y)) => Some(VoidExpr::comma(x, y, span.clone())),
+                (a, b) => a.or(b),
+            }
+        };
         let void_res = |expr: VoidExpr, se: Option<VoidExpr>| -> Result<CheckedOptVal> {
             let expr = match se {
                 Some(s) => VoidExpr::comma(s, expr, span.clone()),
@@ -7215,6 +7225,73 @@ impl Sema {
                 let (order, se) = self.check_atomic_order(it.next().unwrap(), name)?;
                 void_res(
                     VoidExpr::atomic_store_mem(ptr, val, layout.size, order, span.clone()),
+                    se,
+                )
+            }
+            "__atomic_exchange_n" => {
+                arity(3)?;
+                let (ptr, pointee, _) = self.check_atomic_ptr(it.next().unwrap(), name, true)?;
+                let val_arg = it.next().unwrap();
+                let val_ty = pointee.unatomic().clone();
+                let (order, se) = self.check_atomic_order(it.next().unwrap(), name)?;
+                if val_ty.record().is_some() {
+                    let agg = self.check_agg(val_arg, &val_ty)?;
+                    agg_res(
+                        AggExpr::atomic_xchg(ptr, agg, order, span.clone()),
+                        val_ty,
+                        se,
+                    )
+                } else {
+                    let v = convert_assign(&val_ty, self.check_val(val_arg)?)?.val;
+                    val_res(
+                        ValExpr::atomic_xchg(ptr, v, order, span.clone()),
+                        val_ty,
+                        se,
+                    )
+                }
+            }
+            "__atomic_exchange" => {
+                arity(4)?;
+                let (ptr, pointee, layout) =
+                    self.check_atomic_ptr(it.next().unwrap(), name, true)?;
+                let val = self.check_atomic_peer_ptr(it.next().unwrap(), &pointee, name, false)?;
+                let ret = self.check_atomic_peer_ptr(it.next().unwrap(), &pointee, name, true)?;
+                let (order, se) = self.check_atomic_order(it.next().unwrap(), name)?;
+                void_res(
+                    VoidExpr::atomic_xchg_mem(ptr, val, ret, layout.size, order, span.clone()),
+                    se,
+                )
+            }
+            "__atomic_compare_exchange_n" | "__atomic_compare_exchange" => {
+                arity(6)?;
+                let (ptr, pointee, layout) =
+                    self.check_atomic_ptr(it.next().unwrap(), name, true)?;
+                let exp = self.check_atomic_peer_ptr(it.next().unwrap(), &pointee, name, true)?;
+                let des_arg = it.next().unwrap();
+                let val_ty = pointee.unatomic().clone();
+                let desired = if name == "__atomic_compare_exchange_n" {
+                    if val_ty.record().is_some() {
+                        AtomicDesired::Agg(Box::new(self.check_agg(des_arg, &val_ty)?))
+                    } else {
+                        let v = convert_assign(&val_ty, self.check_val(des_arg)?)?.val;
+                        AtomicDesired::Val(Box::new(v))
+                    }
+                } else {
+                    let dp = self.check_atomic_peer_ptr(des_arg, &pointee, name, false)?;
+                    AtomicDesired::Mem { ptr: Box::new(dp), size: layout.size }
+                };
+                let weak_v = convert_assign(
+                    &CType::Int(IntTy::Bool),
+                    self.check_val(it.next().unwrap())?,
+                )?;
+                let weak_se = (!matches!(weak_v.val.kind(), ValExprKind::IntLit(_)))
+                    .then(|| VoidExpr::discard(weak_v.val, span.clone()));
+                let (suc, s_se) = self.check_atomic_order(it.next().unwrap(), name)?;
+                let (fail, f_se) = self.check_atomic_order(it.next().unwrap(), name)?;
+                let se = chain_se(weak_se, chain_se(s_se, f_se));
+                val_res(
+                    ValExpr::atomic_cmpxchg(ptr, exp, desired, suc, fail, span.clone()),
+                    CType::Int(IntTy::Bool),
                     se,
                 )
             }
