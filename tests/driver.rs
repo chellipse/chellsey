@@ -1054,3 +1054,28 @@ fn pedantic_diagnostics_and_warning_flags() {
     );
     assert!(out.stderr.is_empty());
 }
+
+#[test]
+fn stdatomic_pointer_fetch_scales_by_element_size() {
+    let s = Scratch::new("stdatomic_ptr_scale");
+    s.write(
+        "main.c",
+        "#include <stdatomic.h>\n\
+         #include <stddef.h>\n\
+         int main(void) {\n\
+             int arr[8] = {10, 20, 30, 40, 50, 60, 70, 80};\n\
+             _Atomic(int *) ap = &arr[1];\n\
+             int *old1 = atomic_fetch_add(&ap, 3);\n\
+             int *mid = atomic_load(&ap);\n\
+             int *old2 = atomic_fetch_sub(&ap, 2);\n\
+             int *fin = atomic_load(&ap);\n\
+             if (old1 != &arr[1] || mid != &arr[4] || old2 != &arr[4] || fin != &arr[2]) return 1;\n\
+             int *p = &arr[1];\n\
+             int *raw_old = __atomic_fetch_add(&p, 4, __ATOMIC_SEQ_CST);\n\
+             if (raw_old != &arr[1] || (char *)p - (char *)raw_old != 4) return 2;\n\
+             return 0;\n\
+         }\n",
+    );
+    chellsey(&s.0, &["-std=c17", "-O2", "main.c", "-o", "prog"]);
+    assert_eq!(exit_code(&s.0.join("prog")), 0);
+}

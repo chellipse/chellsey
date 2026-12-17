@@ -45,6 +45,7 @@ fn builtin_header(name: &str) -> Option<&'static str> {
         "iso646.h" => include_str!("../headers/iso646.h"),
         "tgmath.h" => include_str!("../headers/tgmath.h"),
         "complex.h" => include_str!("../headers/complex.h"),
+        "stdatomic.h" => include_str!("../headers/stdatomic.h"),
         _ => return None,
     })
 }
@@ -281,6 +282,26 @@ const TARGET_MACROS: &str = "\
 #define __SIZEOF_PTRDIFF_T__ 8
 #define __SIZEOF_WCHAR_T__ 4
 #define __SIZEOF_WINT_T__ 4
+#define __ATOMIC_RELAXED 0
+#define __ATOMIC_CONSUME 1
+#define __ATOMIC_ACQUIRE 2
+#define __ATOMIC_RELEASE 3
+#define __ATOMIC_ACQ_REL 4
+#define __ATOMIC_SEQ_CST 5
+#define __ATOMIC_HLE_ACQUIRE 65536
+#define __ATOMIC_HLE_RELEASE 131072
+#define __GCC_ATOMIC_BOOL_LOCK_FREE 2
+#define __GCC_ATOMIC_CHAR_LOCK_FREE 2
+#define __GCC_ATOMIC_CHAR8_T_LOCK_FREE 2
+#define __GCC_ATOMIC_CHAR16_T_LOCK_FREE 2
+#define __GCC_ATOMIC_CHAR32_T_LOCK_FREE 2
+#define __GCC_ATOMIC_WCHAR_T_LOCK_FREE 2
+#define __GCC_ATOMIC_SHORT_LOCK_FREE 2
+#define __GCC_ATOMIC_INT_LOCK_FREE 2
+#define __GCC_ATOMIC_LONG_LOCK_FREE 2
+#define __GCC_ATOMIC_LLONG_LOCK_FREE 2
+#define __GCC_ATOMIC_POINTER_LOCK_FREE 2
+#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1
 #define __FLT_RADIX__ 2
 #define __FLT_EVAL_METHOD__ 0
 #define __FLT_MAX__ 3.40282346638528859811704183484516925e+38F
