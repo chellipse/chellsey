@@ -1135,12 +1135,15 @@ impl Sema {
                             span.into_error(anyhow!("a `typedef` cannot define a function"))
                         );
                     }
+                    // a variably modified parameter's bounds are evaluated
+                    // on entry, from the declarators resolved once more
+                    let declared = header.params.clone();
                     let (id, visible_ty, proto_params, proto_enums) =
                         self.declare_func(header, true, true, &span)?;
                     let (params, checked_body, body_span) = self.check_func_body(
                         id,
                         visible_ty.ret.as_ref(),
-                        &proto_params,
+                        (&proto_params, declared),
                         &proto_enums,
                         body,
                     )?;
@@ -1256,7 +1259,7 @@ impl Sema {
         &mut self,
         func: FuncId,
         ret: Option<&CType>,
-        proto_params: &[ProtoParam],
+        (proto_params, declared): (&[ProtoParam], Vec<ast::Param>),
         proto_enums: &ProtoEnums,
         body: Stmt,
     ) -> Result<(Vec<checked::Param>, Vec<checked::Stmt>, Span)> {
@@ -1303,6 +1306,10 @@ impl Sema {
                 let mut checked = Vec::with_capacity(stmts.len() + 1);
                 if !kr_entry.is_empty() {
                     checked.push(checked::Stmt::decls(kr_entry, body_span.clone()));
+                }
+                let bounds = this.param_bounds(&params, proto_params, declared)?;
+                if !bounds.is_empty() {
+                    checked.push(checked::Stmt::decls(bounds, body_span.clone()));
                 }
                 for stmt in stmts {
                     checked.push(this.check_stmt(stmt, func, ret)?);
@@ -1914,7 +1921,17 @@ impl Sema {
                 "alignment of array elements is greater than element size",
             ));
         }
-        match self.array_size(dim.size)? {
+        // `[*]` names a variable length array of unspecified size, only in
+        // a prototype (6.7.6.2p4)
+        if dim.star && self.vla_ctx != VlaCtx::Proto {
+            return Err(err("`[*]` is allowed only in a function prototype"));
+        }
+        let len = if dim.star {
+            ArrayLen::Var(None)
+        } else {
+            self.array_size(dim.size)?
+        };
+        match len {
             ArrayLen::Fixed(n) => {
                 if let (Some(n), Some(layout)) = (n, layout)
                     && !layout
@@ -1930,6 +1947,60 @@ impl Sema {
         }
     }
 
+    // A definition's variably modified parameters (6.9.1p10): each
+    // declarator is resolved again in the body's scope, where the
+    // parameters it names are objects, so its bounds are evaluated on entry
+    // into hidden bound objects; the parameter takes the type they give.
+    fn param_bounds(
+        &mut self,
+        params: &[checked::Param],
+        proto_params: &[ProtoParam],
+        declared: Vec<ast::Param>,
+    ) -> Result<Vec<LocalDecl>> {
+        for ((param, proto), p) in params.iter().zip(proto_params).zip(declared) {
+            let obj = param.obj();
+            // `[*]` in a definition is diagnosed there, even when the
+            // adjustment drops it
+            let star = |d: &Derived| matches!(d, Derived::Array(dim) if dim.star);
+            let star = p.ty.derived.iter().any(star);
+            if proto.kr.is_some() || !(star || self.qual_objs[&obj].is_vm()) {
+                continue;
+            }
+            let mut parsed = p.ty;
+            // the bracket qualifiers already qualify the adjusted pointer
+            if let Some(Derived::Array(dim)) = parsed.derived.first_mut() {
+                dim.quals = Quals::NONE;
+                dim.is_static = false;
+            }
+            let raw = self.resolve_type_in(VlaCtx::Block, parsed, &p.span)?;
+            let adjusted = match raw.unqual_top() {
+                CType::Array(elem, _) | CType::Vla(elem, _) => CType::Ptr(elem.clone()),
+                _ => raw.without_top_quals(),
+            };
+            let ty = CType::qualified(self.qual_objs[&obj].quals(), adjusted);
+            self.qual_objs.insert(obj, ty);
+        }
+        Ok(std::mem::take(&mut self.vla_bounds))
+    }
+
+    // Resolve a type name (6.7.8) in an expression: inside a function a
+    // variable bound is evaluated where the type name is, each into a
+    // hidden bound object, returned for the caller to initialize first.
+    fn resolve_type_name(
+        &mut self,
+        parsed: ParsedType,
+        span: &Span,
+    ) -> Result<(CType, Vec<LocalDecl>)> {
+        let ctx = if self.current_func.is_some() {
+            VlaCtx::Block
+        } else {
+            VlaCtx::Constant
+        };
+        let pending = self.vla_bounds.len();
+        let ty = self.resolve_type_in(ctx, parsed, span)?;
+        Ok((ty, self.vla_bounds.split_off(pending)))
+    }
+
     // Resolve a declarator's type where a non-constant bound means `ctx`.
     fn resolve_type_in(&mut self, ctx: VlaCtx, parsed: ParsedType, span: &Span) -> Result<CType> {
         let outer = std::mem::replace(&mut self.vla_ctx, ctx);
@@ -1940,7 +2011,7 @@ impl Sema {
 
     // The byte size of an array whose size is known only at run time, from
     // its hidden bound objects (a `size_t`).
-    fn runtime_size(ty: &CType, span: &Span) -> ValExpr {
+    fn runtime_size(ty: &CType, span: &Span) -> Result<ValExpr> {
         let ulong = ScalarTy::Int(IntTy::ULong);
         let lit = |n: u64| ValExpr::int_lit(n as i64, IntTy::ULong, span.clone());
         let (count, elem) = match ty.unqual_top() {
@@ -1948,14 +2019,31 @@ impl Sema {
                 let count = ValExpr::load(Place::local(*bound), ulong, span.clone());
                 (count, elem)
             }
+            CType::Vla(_, None) => {
+                return Err(span.clone().into_error(anyhow!(
+                    "size of a variable length array of unspecified size `{ty}` is not known"
+                )));
+            }
             CType::Array(elem, Some(n)) if elem.is_runtime_array() => (lit(*n), elem),
             other => {
                 let layout = other.layout().expect("innermost element is complete");
-                return lit(layout.size);
+                return Ok(lit(layout.size));
             }
         };
-        let elem = Self::runtime_size(elem, span);
-        ValExpr::int_bin(IBinOp::Mul, count, elem, span.clone())
+        let elem = Self::runtime_size(elem, span)?;
+        Ok(ValExpr::int_bin(IBinOp::Mul, count, elem, span.clone()))
+    }
+
+    // The index and stride of a step through a pointer to `pointee`: an
+    // element whose size is known only at run time steps by bytes, the
+    // index scaled by that size.
+    fn ptr_stride(pointee: &CType, index: ValExpr, span: &Span) -> Result<(ValExpr, i64)> {
+        if !pointee.is_runtime_array() {
+            return Ok((index, resolve_ptr_step(pointee, span)?));
+        }
+        let size = to_long(Self::runtime_size(pointee, span)?, span);
+        let index = to_long(index, span);
+        Ok((ValExpr::int_bin(IBinOp::Mul, index, size, span.clone()), 1))
     }
 
     // Record a variably modified declaration entering scope; `vla` is its
@@ -3525,11 +3613,7 @@ impl Sema {
             )));
         }
         let (qual_ty, obj_ty) = self.resolve_complete_object(ty, &name, &span)?;
-        let mut elem = qual_ty.unqual_top();
-        while let CType::Array(inner, _) | CType::Vla(inner, _) = elem {
-            elem = inner.unqual_top();
-        }
-        let nat_align = elem.layout().expect("element is complete").align;
+        let nat_align = runtime_elem_layout(&qual_ty).align;
         let align = match explicit_align {
             Some(&(req, ref align_span)) if req < nat_align => {
                 return Err(align_span.clone().into_error(anyhow!(
@@ -3542,7 +3626,7 @@ impl Sema {
         if self.scopes.lookup_current(&name).is_some() {
             return Err(span.into_error(anyhow!("redeclaration of `{name}`")));
         }
-        let size = Self::runtime_size(&qual_ty, &span);
+        let size = Self::runtime_size(&qual_ty, &span)?;
         let obj = self
             .info
             .insert_local(func, name.clone(), obj_ty, span.clone());
@@ -6862,10 +6946,28 @@ impl Sema {
     }
 
     fn check_sizeof_expr(&mut self, inner: Expr, span: Span, align: bool) -> Result<CheckedOptVal> {
+        // typed first without evaluation; an operand of variable length
+        // array type is evaluated after all (6.5.4.5p2)
+        let operand = inner.clone();
         let previous = std::mem::replace(&mut self.unevaluated, true);
         let ty = self.type_uneval_operand(inner);
         self.unevaluated = previous;
         let ty = ty?;
+        if ty.is_runtime_array() {
+            if align {
+                return Ok(size_t_const(runtime_elem_layout(&ty).align, span));
+            }
+            let size = Self::runtime_size(&ty, &span)?;
+            if self.unevaluated {
+                return Ok(CheckedOptVal::Val(CheckedVal::int(size, ConstVal::NotIce)));
+            }
+            let discard = match self.check_maybe_void(operand)? {
+                CheckedOptVal::Val(v) => VoidExpr::discard(v.val, span.clone()),
+                _ => unreachable!("an array operand decays to a pointer value"),
+            };
+            let val = ValExpr::comma(discard, size, span);
+            return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
+        }
         let layout = require_layout(&ty, if align { "alignof" } else { "sizeof" }, &span)?;
         let value = if align { layout.align } else { layout.size } as i64;
         Ok(CheckedOptVal::Val(CheckedVal::int(
@@ -6882,7 +6984,7 @@ impl Sema {
     ) -> Result<CheckedOptVal> {
         let op = if align { "alignof" } else { "sizeof" };
         let attr_align = self.resolve_aligned_attrs(&parsed.attrs)?;
-        let ty = self.resolve_type(parsed, &span)?;
+        let (ty, bounds) = self.resolve_type_name(parsed, &span)?;
         let ty = match attr_align {
             Some((a, _)) => CType::aligned(a, ty),
             None => ty,
@@ -6891,6 +6993,22 @@ impl Sema {
             return Err(
                 span.into_error(anyhow!("invalid application of `{op}` to a function type"))
             );
+        }
+        // an array's alignment is its element's, a constant; `alignof`
+        // evaluates nothing
+        if align && ty.is_runtime_array() {
+            return Ok(size_t_const(runtime_elem_layout(&ty).align, span));
+        }
+        // a variable bound in the type name is evaluated here (6.5.4.5p2)
+        if !align && (!bounds.is_empty() || ty.is_runtime_array()) {
+            let tail = if ty.is_runtime_array() {
+                Self::runtime_size(&ty, &span)?
+            } else {
+                let size = require_layout(&ty, op, &span)?.size as i64;
+                ValExpr::int_lit(size, SIZE_T, span.clone())
+            };
+            let val = with_bounds(bounds, tail, &span);
+            return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
         }
         let layout = require_layout(&ty, op, &span)?;
         let value = if align { layout.align } else { layout.size } as i64;
@@ -7456,7 +7574,7 @@ impl Sema {
         let CheckedPlace { place, prelude, .. } = target;
         match (place_ty.unqual_top(), rhs.val_ty()) {
             (CType::Ptr(pointee), ValTy::Int(_)) if matches!(op, BinOp::Add | BinOp::Sub) => {
-                let elem_size = resolve_ptr_step(pointee, &span)?;
+                let (index, elem_size) = Self::ptr_stride(pointee, rhs.val, &span)?;
                 let dir = if op == BinOp::Add {
                     PtrStepDir::Add
                 } else {
@@ -7464,7 +7582,7 @@ impl Sema {
                 };
                 let val = wrap_val(
                     prelude,
-                    ValExpr::ptr_update(place, dir, elem_size, rhs.val, yield_val, span.clone()),
+                    ValExpr::ptr_update(place, dir, elem_size, index, yield_val, span.clone()),
                     &span,
                 );
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
@@ -7639,7 +7757,8 @@ impl Sema {
     }
 
     fn check_cast(&mut self, parsed: ParsedType, inner: Expr, span: Span) -> Result<CheckedOptVal> {
-        let ty = self.resolve_type(parsed, &span)?;
+        // a variably modified target's bounds are evaluated before the operand
+        let (ty, bounds) = self.resolve_type_name(parsed, &span)?;
         if matches!(ty.unqual_top(), CType::Func(_)) {
             return Err(span.into_error(anyhow!("cast specifies function type")));
         }
@@ -7694,7 +7813,8 @@ impl Sema {
             (_, Some(value), Some(to)) => fold_long_double_cast(value, to, &span),
             _ => operand.const_val.convert(from_ty, target_sty),
         };
-        let val = ValExpr::convert(operand.val, target_sty, span);
+        let val = ValExpr::convert(operand.val, target_sty, span.clone());
+        let val = with_bounds(bounds, val, &span);
         // a cast converts without qualification constraints (6.5.4p4): the
         // target's qualifiers, added or dropped, are the result's
         let checked =
@@ -7874,22 +7994,34 @@ impl Sema {
             )));
         }
         match (op, l.val_ty(), r.val_ty()) {
-            (BinOp::Add | BinOp::Sub, ValTy::Ptr(lp), ValTy::Int(_)) => {
-                let elem_size = resolve_ptr_step(lp, &span)?;
+            (BinOp::Add | BinOp::Sub, ValTy::Ptr(_), ValTy::Int(_)) => {
                 let (ptr, pointee) = l.into_ptr().ok().unwrap();
+                let (index, elem_size) = Self::ptr_stride(&pointee, r.val, &span)?;
                 let dir = if op == BinOp::Add {
                     PtrStepDir::Add
                 } else {
                     PtrStepDir::Sub
                 };
-                let val = ValExpr::ptr_step(ptr, r.val, dir, elem_size, false, span);
+                let val = ValExpr::ptr_step(ptr, index, dir, elem_size, false, span);
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, pointee, false)))
             }
-            (BinOp::Add, ValTy::Int(_), ValTy::Ptr(rp)) => {
-                let elem_size = resolve_ptr_step(rp, &span)?;
+            (BinOp::Add, ValTy::Int(_), ValTy::Ptr(_)) => {
                 let (ptr, pointee) = r.into_ptr().ok().unwrap();
-                let val = ValExpr::ptr_step(ptr, l.val, PtrStepDir::Add, elem_size, true, span);
+                let (index, elem_size) = Self::ptr_stride(&pointee, l.val, &span)?;
+                let val = ValExpr::ptr_step(ptr, index, PtrStepDir::Add, elem_size, true, span);
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, pointee, false)))
+            }
+            // pointers to arrays of run-time size differ in bytes, divided
+            // by that size
+            (BinOp::Sub, ValTy::Ptr(lp), ValTy::Ptr(rp))
+                if lp.compatible_ignoring_quals(rp)
+                    && (lp.is_runtime_array() || rp.is_runtime_array()) =>
+            {
+                let runtime = if lp.is_runtime_array() { lp } else { rp };
+                let size = to_long(Self::runtime_size(runtime, &span)?, &span);
+                let bytes = ValExpr::ptr_diff(l.val, r.val, 1, span.clone());
+                let val = ValExpr::int_bin(IBinOp::SDiv, bytes, size, span);
+                Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)))
             }
             (BinOp::Sub, ValTy::Ptr(lp), ValTy::Ptr(rp)) if lp.compatible_ignoring_quals(rp) => {
                 // Both sides must point to complete types even when compatible
@@ -8967,17 +9099,50 @@ fn resolve_ptr_step(pointee: &CType, span: &Span) -> Result<i64> {
             "arithmetic on a pointer to a function is not yet supported (TBD)"
         )));
     }
-    if pointee.is_runtime_array() {
-        return Err(span.clone().into_error(anyhow!(
-            "arithmetic on a pointer to a variable length array is not yet supported (TBD)"
-        )));
-    }
     let Some(layout) = pointee.layout() else {
         return Err(span
             .clone()
             .into_error(anyhow!("arithmetic on pointer to incomplete type")));
     };
     Ok(layout.size as i64)
+}
+
+// A type name's hidden bound objects, initialized before `tail` is
+// evaluated.
+fn with_bounds(bounds: Vec<LocalDecl>, tail: ValExpr, span: &Span) -> ValExpr {
+    if bounds.is_empty() {
+        return tail;
+    }
+    let stmts = vec![checked::Stmt::decls(bounds, span.clone())];
+    ValExpr::stmt_expr(stmts, tail, span.clone())
+}
+
+// The innermost element layout of an array whose size is only known at
+// run time; the array's alignment is its.
+fn runtime_elem_layout(ty: &CType) -> Layout {
+    let mut elem = ty.unqual_top();
+    while let CType::Array(inner, _) | CType::Vla(inner, _) = elem {
+        elem = inner.unqual_top();
+    }
+    elem.layout().expect("element is complete")
+}
+
+fn size_t_const(value: u64, span: Span) -> CheckedOptVal {
+    let value = value as i64;
+    CheckedOptVal::Val(CheckedVal::int(
+        ValExpr::int_lit(value, SIZE_T, span),
+        ConstVal::Known(value),
+    ))
+}
+
+// An integer value as a `long`, the canonical form already its value.
+fn to_long(val: ValExpr, span: &Span) -> ValExpr {
+    let long = ScalarTy::Int(IntTy::Long);
+    if val.ty() == long {
+        val
+    } else {
+        ValExpr::convert(val, long, span.clone())
+    }
 }
 
 // Arrays inherit qualification from their elements. A pointer object's
@@ -10037,6 +10202,28 @@ mod tests {
             err.to_string(),
             "jump into the scope of an identifier with variably modified type"
         );
+    }
+
+    // `sizeof` of a variable length array is computed at run time and is no
+    // integer constant expression; its alignment, and the size of a
+    // pointer to one, are constants. A definition's VLA parameter bounds
+    // are hidden objects initialized on entry.
+    #[test]
+    fn variable_length_array_sizes_are_run_time_values() {
+        let case = |e: &str| {
+            format!("int f(int n) {{ int a[n]; switch (1) {{ case {e}: return 1; }} return 0; }}")
+        };
+        let err = analyze(&case("sizeof a")).unwrap_err().to_string();
+        assert_eq!(err, "case label is not an integer constant expression");
+        for constant in ["_Alignof(int[n])", "sizeof(int (*)[3])", "sizeof &a"] {
+            analyze(&case(constant)).unwrap();
+        }
+        let program = analyze("int g(int n, int m, int a[n][m]) { return a[1][2]; }").unwrap();
+        let checked::StmtKind::Decls(bounds) = program.funcs()[0].body()[0].kind() else {
+            panic!("expected the entry bounds");
+        };
+        // `n` and `m`, though only `m` survives the adjustment
+        assert_eq!(bounds.len(), 2);
     }
 
     // The stack operations of the source's IR, one per line, in order.

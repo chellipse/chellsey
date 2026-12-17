@@ -1124,7 +1124,7 @@ pub struct ExtDecl {
 
 /// A parsed C type: base specifiers paired with outermost-first declarator
 /// derivations (N3220 6.7.6–6.7.7). Sema resolves this into a `CType`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParsedType {
     pub base: ParsedBase,
     pub derived: Vec<Derived>,
@@ -1210,7 +1210,7 @@ pub enum MemberDecl {
 }
 
 /// One step of `__builtin_offsetof`'s member designator (GCC; N3220 7.21p3).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum OffsetofStep {
     Member(String),
     Index(Expr),
@@ -1260,6 +1260,7 @@ pub struct FuncSpecs {
 
 /// One formal parameter of a function declarator. The name is optional in both
 /// prototypes and definitions (N3220 6.9.1p6).
+#[derive(Clone)]
 pub struct Param {
     pub ty: ParsedType,
     pub name: Option<String>,
@@ -1273,6 +1274,7 @@ pub struct Param {
 /// outermost first — the order the type reads aloud: `int *a[3]` is
 /// `[Array(3), Ptr]` ("array of 3 pointers to int"), `int (*p)[3]` is
 /// `[Ptr, Array(3)]` ("pointer to array of 3 int").
+#[derive(Clone)]
 pub enum Derived {
     Ptr(Quals, Vec<Attr>),
     Array(ArrayDim),
@@ -1294,8 +1296,11 @@ pub enum Derived {
 /// expression until sema folds it: whether it is an integer constant
 /// expression, and its value, need sema's types. `None` is an unknown bound,
 /// producing an incomplete array type (6.7.6.2).
+#[derive(Clone)]
 pub struct ArrayDim {
     pub size: Option<Expr>,
+    // `[*]`: a variable length array of unspecified size (prototypes only)
+    pub star: bool,
     // `static` and type qualifiers written inside the brackets
     // (6.7.6.2p1): legal only on a function's outermost array parameter,
     // where sema applies the qualifiers to the adjusted pointer
@@ -1344,18 +1349,19 @@ pub enum ExtDeclKind {
     EnumDecl(Rc<EnumSpec>, Vec<Attr>),
 }
 
+#[derive(Clone)]
 pub struct AlignSpec {
     pub kind: AlignSpecKind,
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum AlignSpecKind {
     Type(ParsedType),
     Expr(Expr),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InitDeclarator {
     pub span: Span,
     pub name: String,
@@ -1370,7 +1376,7 @@ pub struct InitDeclarator {
 
 /// An initializer (N3220 6.7.10): an assignment expression, or a braced list
 /// (empty in C23's `= {}`) whose items may carry designations.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Initializer {
     Expr(Expr),
     List { items: Vec<InitItem>, span: Span },
@@ -1387,14 +1393,14 @@ impl Initializer {
 
 // one `designation? initializer` of a braced list; `designators` is empty
 // when the item continues positionally (6.7.10p18)
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InitItem {
     pub designators: Vec<Designator>,
     pub init: Initializer,
 }
 
 // `[constant-expression]` or `.identifier` (6.7.10p1)
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Designator {
     Index(Expr),
     Member { name: String, span: Span },
@@ -1402,7 +1408,7 @@ pub enum Designator {
 
 // Case values are integer constant expressions (6.8.4.2p3). Statements
 // following a block label are siblings reached by fallthrough (6.8.2).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum LabelKind {
     Named(String),
     Case(Expr),
@@ -1410,13 +1416,14 @@ pub enum LabelKind {
     Default,
 }
 
+#[derive(Clone)]
 pub struct Stmt {
     pub kind: StmtKind,
     pub attrs: Vec<Attr>,
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum StmtKind {
     Compound(Vec<Stmt>),
     Return(Option<Expr>),
@@ -1480,12 +1487,13 @@ pub enum StmtKind {
     Empty,
 }
 
+#[derive(Clone)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ExprKind {
     // the `nullptr` constant (N3220 6.4.4.6), of type `nullptr_t`
     Nullptr,
@@ -1543,12 +1551,13 @@ pub enum ExprKind {
     TypesCompatible { lhs: ParsedType, rhs: ParsedType },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum GenericCtrl {
     Expr(Box<Expr>),
     Type(ParsedType),
 }
 
+#[derive(Clone)]
 pub struct GenericAssoc {
     pub ty: Option<ParsedType>,
     pub expr: Expr,

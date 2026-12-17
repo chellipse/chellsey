@@ -141,3 +141,10 @@ int main(void) { int n = 4; for (int a[n]; ; ) return 0; }
 // ---
 // tbd: a variable length array in a statement expression is not yet supported (TBD)
 int main(void) { int n = 4; return ({ int a[n]; a[0] = 0; a[0]; }); }
+// ---
+// error: `[*]` is allowed only in a function prototype
+int main(void) { int a[*]; return 0; }
+// ---
+// error: `[*]` is allowed only in a function prototype
+int f(int n, int a[*]) { return a[0]; }
+int main(void) { return 0; }

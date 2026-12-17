@@ -140,7 +140,3 @@ int main(void) { return 1.0f32 != 0; }
 // ---
 // tbd: floating constant suffix `i` is not yet supported (TBD)
 int main(void) { return 1.0i != 0; }
-// ---
-// tbd: `sizeof` of a variable length array is not yet supported (TBD)
-/* not an integer constant expression: the cast's operand is a comparison */
-int main(void) { int a[(int)(1.5 > 1)]; return sizeof a != sizeof(int); }

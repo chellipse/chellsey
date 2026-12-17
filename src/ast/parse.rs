@@ -1447,8 +1447,15 @@ impl Parser {
                     break;
                 }
                 // the sizes stay unfolded for sema, which also decides where
-                // a size may be omitted
-                let size = if self.at(TokenKind::Punct(Punct::RBracket)) {
+                // a size may be omitted, and where `[*]` may stand for one
+                let star = self.at(TokenKind::Punct(Punct::Star))
+                    && self
+                        .peek2()
+                        .is_some_and(|t| t.kind == TokenKind::Punct(Punct::RBracket));
+                let size = if star {
+                    self.consume(1);
+                    None
+                } else if self.at(TokenKind::Punct(Punct::RBracket)) {
                     None
                 } else {
                     Some(self.parse_assign()?)
@@ -1458,6 +1465,7 @@ impl Parser {
                 after.extend(self.parse_attrs()?);
                 derived.push(Derived::Array(ArrayDim {
                     size,
+                    star,
                     quals,
                     is_static,
                     attrs: after,
