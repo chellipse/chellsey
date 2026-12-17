@@ -79,6 +79,9 @@ pub enum CType {
     // type's alignment (including `_Alignof` and member placement) without
     // changing `sizeof` or type compatibility.
     Aligned(u64, Box<CType>),
+    // Atomic type (C17 6.7.2.4 / 6.7.3): incompatible with its non-atomic
+    // underlying type; sits inside any top-level `Qual` wrapper.
+    Atomic(Box<CType>),
     Record(RecordRef),
     // A resolved enumeration type (6.7.2.2): distinct from every integer
     // type, behaving as its underlying (fixed or compatible) integer type
@@ -213,7 +216,7 @@ impl Record {
                     ty = elem;
                 }
                 ty.quals().contains(Quals::CONST)
-                    || matches!(ty.unqual_top(), CType::Record(r) if r.0.has_const_member())
+                    || matches!(ty.unatomic(), CType::Record(r) if r.0.has_const_member())
             })
         })
     }
@@ -644,6 +647,15 @@ impl CType {
                 let u = e.0.underlying()?;
                 scalar(u64::from(u.bits() / 8))?
             }
+            CType::Atomic(inner) => {
+                let mut layout = inner.layout()?;
+                // GCC x86-64: `_Atomic` raises alignment to `size` for power-of-two
+                // sizes up to 16 bytes, leaving non-power-of-two and >16 sizes as-is.
+                if matches!(layout.size, 1 | 2 | 4 | 8 | 16) {
+                    layout.align = layout.align.max(layout.size);
+                }
+                layout
+            }
             CType::Qual(..) | CType::Aligned(..) => {
                 unreachable!("unqual_top peels the wrapper")
             }
@@ -670,6 +682,34 @@ impl CType {
             CType::Qual(_, inner) => inner.explicit_align(),
             CType::Aligned(a, _) => Some(*a),
             _ => None,
+        }
+    }
+
+    /// Wrap `ty` as `_Atomic`, keeping outer qualifiers and `Aligned` outside
+    /// and avoiding double `Atomic` layers (`_Atomic _Atomic int`).
+    pub fn atomic(ty: CType) -> CType {
+        match ty {
+            CType::Qual(q, inner) => CType::Qual(q, Box::new(CType::atomic(*inner))),
+            CType::Aligned(a, inner) => CType::Aligned(a, Box::new(CType::atomic(*inner))),
+            CType::Atomic(_) => ty,
+            other => CType::Atomic(Box::new(other)),
+        }
+    }
+
+    pub fn is_atomic(&self) -> bool {
+        matches!(self.unqual_top(), CType::Atomic(_))
+    }
+
+    /// This type without outermost qualifiers, alignment overrides, or `_Atomic`.
+    pub fn unatomic(&self) -> &CType {
+        let mut cur = self;
+        loop {
+            match cur {
+                CType::Qual(_, inner) | CType::Aligned(_, inner) | CType::Atomic(inner) => {
+                    cur = inner;
+                }
+                other => return other,
+            }
         }
     }
 
@@ -714,7 +754,7 @@ impl CType {
     /// An object type (6.2.5p21), as opposed to `void` or a function.
     pub fn is_object(&self) -> bool {
         matches!(
-            self.unqual_top(),
+            self.unatomic(),
             CType::Int(_)
                 | CType::Float
                 | CType::Double
@@ -766,7 +806,7 @@ impl CType {
 
     /// The record type, if this is a structure or union.
     pub fn record(&self) -> Option<&RecordRef> {
-        match self.unqual_top() {
+        match self.unatomic() {
             CType::Record(r) => Some(r),
             _ => None,
         }
@@ -775,6 +815,7 @@ impl CType {
     /// This type with every derivation level's qualifiers removed.
     pub fn erase_quals(&self) -> CType {
         match self.unqual_top() {
+            CType::Atomic(inner) => CType::Atomic(Box::new(inner.erase_quals())),
             CType::Ptr(inner) => CType::Ptr(Box::new(inner.erase_quals())),
             CType::Array(elem, n) => CType::Array(Box::new(elem.erase_quals()), *n),
             CType::Vla(elem, n) => CType::Vla(Box::new(elem.erase_quals()), *n),
@@ -820,6 +861,8 @@ impl CType {
                 Some(Self::qualified(*q, a.composite(b)?))
             }
             (Self::Qual(..), _) | (_, Self::Qual(..)) => None,
+            (Self::Atomic(a), Self::Atomic(b)) => Some(Self::Atomic(Box::new(a.composite(b)?))),
+            (Self::Atomic(_), _) | (_, Self::Atomic(_)) => None,
             (Self::Ptr(a), Self::Ptr(b)) => Some(Self::Ptr(Box::new(a.composite(b)?))),
             (Self::Array(a, n), Self::Array(b, m)) if n.is_none() || m.is_none() || n == m => {
                 Some(Self::Array(Box::new(a.composite(b)?), n.or(*m)))
@@ -966,6 +1009,7 @@ impl fmt::Display for CType {
         // Qualifiers seen at the current level, applied to the `*` or base
         // type that level turns out to be next.
         let mut quals = Quals::NONE;
+        let mut atomic = false;
         loop {
             match ty {
                 CType::Qual(q, inner) => {
@@ -975,13 +1019,20 @@ impl fmt::Display for CType {
                 CType::Aligned(_, inner) => {
                     ty = inner;
                 }
+                CType::Atomic(inner) => {
+                    atomic = true;
+                    ty = inner;
+                }
                 CType::Ptr(inner) => {
-                    let star = if quals.is_empty() {
-                        "*".to_string()
-                    } else {
-                        format!("*{quals} ")
-                    };
+                    let mut star = "*".to_string();
+                    if atomic {
+                        star.push_str("_Atomic ");
+                    }
+                    if !quals.is_empty() {
+                        star.push_str(&format!("{quals} "));
+                    }
                     quals = Quals::NONE;
+                    atomic = false;
                     decl.insert_str(0, &star);
                     if matches!(
                         inner.unqual_top(),
@@ -1020,6 +1071,9 @@ impl fmt::Display for CType {
         if !quals.is_empty() {
             write!(f, "{quals} ")?;
         }
+        if atomic {
+            f.write_str("_Atomic ")?;
+        }
         match ty {
             CType::Void => f.write_str("void")?,
             CType::Nullptr => f.write_str("nullptr_t")?,
@@ -1035,7 +1089,8 @@ impl fmt::Display for CType {
             | CType::Vla(..)
             | CType::Func(_)
             | CType::Qual(..)
-            | CType::Aligned(..) => {
+            | CType::Aligned(..)
+            | CType::Atomic(_) => {
                 unreachable!("peeled above")
             }
         }
@@ -1144,7 +1199,16 @@ pub enum ParsedBase {
     Typedef(String, Quals),
     Record { quals: Quals, spec: Rc<RecordSpec> },
     Enum { quals: Quals, spec: Rc<EnumSpec> },
+    AtomicSpec { quals: Quals, spec: Rc<AtomicSpec> },
+    AtomicQual { quals: Quals, base: Box<ParsedBase> },
     Auto(Quals),
+}
+
+#[derive(Debug)]
+pub struct AtomicSpec {
+    pub id: u32,
+    pub ty: RefCell<Option<ParsedType>>,
+    pub span: Span,
 }
 
 /// A `struct`/`union` specifier (N3220 6.7.3.2): `members` is `None` without
@@ -1276,7 +1340,7 @@ pub struct Param {
 /// `[Ptr, Array(3)]` ("pointer to array of 3 int").
 #[derive(Clone)]
 pub enum Derived {
-    Ptr(Quals, Vec<Attr>),
+    Ptr(Quals, bool, Vec<Attr>),
     Array(ArrayDim),
     // a function declarator's parameter list `(params)`; `empty_parens` marks
     // `()`, which sema reads per language mode (no prototype before C23).
@@ -1305,6 +1369,7 @@ pub struct ArrayDim {
     // (6.7.6.2p1): legal only on a function's outermost array parameter,
     // where sema applies the qualifiers to the adjusted pointer
     pub quals: Quals,
+    pub atomic: bool,
     pub is_static: bool,
     pub attrs: Vec<Attr>,
     pub span: Span,
@@ -1663,7 +1728,13 @@ impl fmt::Debug for Param {
 impl fmt::Debug for Derived {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Derived::Ptr(q, _) => write!(f, "Ptr({q})"),
+            Derived::Ptr(q, atomic, _) => {
+                if *atomic {
+                    write!(f, "Ptr(_Atomic {q})")
+                } else {
+                    write!(f, "Ptr({q})")
+                }
+            }
             Derived::Array(dim) => f.debug_tuple("Array").field(dim).finish(),
             Derived::Func { params, varargs, empty_parens, .. } => f
                 .debug_struct("Func")

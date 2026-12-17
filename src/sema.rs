@@ -789,7 +789,7 @@ enum PlaceTy {
 
 impl PlaceTy {
     fn from_object(ty: &CType) -> Self {
-        match ty.unqual_top() {
+        match ty.unatomic() {
             array @ (CType::Array(..) | CType::Vla(..)) => Self::Array(array.clone()),
             CType::Void => Self::Void,
             CType::Record(_) => Self::Record(ty.clone()),
@@ -798,7 +798,7 @@ impl PlaceTy {
     }
 
     fn from_pointee(ty: CType) -> Self {
-        match ty.unqual_top() {
+        match ty.unatomic() {
             CType::Void => Self::Void,
             array @ (CType::Array(..) | CType::Vla(..)) => Self::Array(array.clone()),
             CType::Record(_) => Self::Record(ty),
@@ -815,7 +815,9 @@ impl PlaceTy {
                 )
             }
             CType::VaListTag => unreachable!("`check_deref` rejects `__va_list_tag` designators"),
-            CType::Qual(..) | CType::Aligned(..) => unreachable!("unqual_top peels the wrapper"),
+            CType::Qual(..) | CType::Aligned(..) | CType::Atomic(_) => {
+                unreachable!("unatomic peels the wrapper")
+            }
         }
     }
 
@@ -827,6 +829,10 @@ impl PlaceTy {
             Self::Array(array) => is_volatile_object(array),
             Self::Func(_) | Self::Void => false,
         }
+    }
+
+    fn atomic(&self) -> bool {
+        matches!(self, Self::Scalar(ty) | Self::Record(ty) if ty.is_atomic())
     }
 
     fn into_ctype(self) -> CType {
@@ -968,6 +974,8 @@ pub struct Sema {
     defining: Vec<RecordRef>,
     // each enumeration specifier's type, by `EnumSpec::id`
     enum_specs: FxHashMap<u32, EnumRef>,
+    // each `_Atomic(type-name)` specifier's resolved type, by `AtomicSpec::id`
+    atomic_specs: FxHashMap<u32, CType>,
     // enumerations whose definitions are being checked, innermost last
     defining_enums: Vec<EnumRef>,
     // Object entities with linkage (N3220 6.2.2), internal or external, by
@@ -1814,15 +1822,14 @@ impl Sema {
         let mut ty = self.resolve_base(parsed.base, span)?;
         for d in parsed.derived.into_iter().rev() {
             ty = match d {
-                Derived::Ptr(quals, pattrs) => {
+                Derived::Ptr(quals, atomic, pattrs) => {
                     self.check_attrs(&pattrs)?;
                     self.reject_aligned_attrs(&pattrs)?;
                     // A `mode` after the `*` names the pointer type itself:
                     // only the 64-bit modes are valid there.
-                    self.apply_mode_attrs(
-                        CType::qualified(quals, CType::Ptr(Box::new(ty))),
-                        &pattrs,
-                    )?
+                    let ptr = CType::Ptr(Box::new(ty));
+                    let ptr = if atomic { CType::atomic(ptr) } else { ptr };
+                    self.apply_mode_attrs(CType::qualified(quals, ptr), &pattrs)?
                 }
                 Derived::Array(dim) => {
                     // A `mode` after the `[...]` would name the array type,
@@ -1895,7 +1902,7 @@ impl Sema {
             let erased = ty.erase_quals();
             return Ok((ty, ObjectTy::RuntimeArray(erased)));
         }
-        match ty.unqual_top().clone() {
+        match ty.unatomic().clone() {
             CType::Array(_, None) => Err(span
                 .clone()
                 .into_error(anyhow!("array size missing in `{name}`"))),
@@ -1942,7 +1949,7 @@ impl Sema {
         // outermost array derivation of a function parameter (6.7.6.3p7);
         // `resolve_func_params` strips them there before resolving, so
         // any that reach this point are misplaced
-        if dim.is_static || !dim.quals.is_empty() {
+        if dim.is_static || !dim.quals.is_empty() || dim.atomic {
             return Err(err(
                 "`static` or type qualifiers in array declarator are not allowed here",
             ));
@@ -2123,6 +2130,30 @@ impl Sema {
             ParsedBase::Enum { quals, spec } => {
                 let enumeration = self.resolve_enum(&spec, false)?;
                 Ok(CType::qualified(quals, CType::Enum(enumeration)))
+            }
+            ParsedBase::AtomicSpec { quals, spec } => {
+                let atomic_ty = if let Some(cached) = self.atomic_specs.get(&spec.id) {
+                    cached.clone()
+                } else {
+                    let parsed = spec.ty.borrow_mut().take().expect("AtomicSpec parsed once");
+                    let inner = self.resolve_type(parsed, &spec.span)?;
+                    if !inner.quals().is_empty() || inner.is_atomic() {
+                        return Err(spec
+                            .span
+                            .clone()
+                            .into_error(anyhow!("`_Atomic` applied to a qualified type")));
+                    }
+                    check_atomic_target(&inner, &spec.span)?;
+                    let resolved = CType::atomic(inner);
+                    self.atomic_specs.insert(spec.id, resolved.clone());
+                    resolved
+                };
+                Ok(CType::qualified(quals, atomic_ty))
+            }
+            ParsedBase::AtomicQual { quals, base } => {
+                let inner = self.resolve_base(*base, span)?;
+                check_atomic_target(&inner, span)?;
+                Ok(CType::qualified(quals, CType::atomic(inner)))
             }
             ParsedBase::Auto(_) => Err(span
                 .clone()
@@ -2565,6 +2596,9 @@ impl Sema {
             }
             if let Some(width) = bits {
                 let shown = name.as_deref().unwrap_or("<anonymous>");
+                if ty.is_atomic() {
+                    return Err(err(format!("bit-field `{shown}` has atomic type")));
+                }
                 if let Some((_, align_span)) = &member_align {
                     return Err(align_span.clone().into_error(anyhow!(
                         "`alignas` cannot be applied to bit-field `{shown}`"
@@ -2787,6 +2821,7 @@ impl Sema {
                 // promises at least that many elements (p8) but, the
                 // adjustment discarding the bound, has no code effect.
                 let mut dim_quals = Quals::NONE;
+                let mut dim_atomic = false;
                 if let Some(Derived::Array(dim)) = p.ty.derived.first_mut() {
                     if dim.is_static && dim.size.is_none() {
                         return Err(dim.span.clone().into_error(anyhow!(
@@ -2794,7 +2829,9 @@ impl Sema {
                         )));
                     }
                     dim_quals = dim.quals;
+                    dim_atomic = dim.atomic;
                     dim.quals = Quals::NONE;
+                    dim.atomic = false;
                     dim.is_static = false;
                 }
                 this.reject_aligned_attrs(&p.ty.attrs)?;
@@ -2804,7 +2841,9 @@ impl Sema {
                 // Parameter adjustment (N3220 6.7.6.3p7–p8).
                 let ty = match raw_ty.unqual_top().clone() {
                     CType::Array(elem, _) | CType::Vla(elem, _) => {
-                        CType::qualified(dim_quals, CType::Ptr(elem))
+                        let ptr = CType::Ptr(elem);
+                        let ptr = if dim_atomic { CType::atomic(ptr) } else { ptr };
+                        CType::qualified(dim_quals, ptr)
                     }
                     CType::Func(_) => CType::Ptr(Box::new(raw_ty.clone())),
                     _ => raw_ty.clone(),
@@ -4171,10 +4210,8 @@ impl Sema {
         rest: &mut InitItems,
         out: &mut InitBuf,
     ) -> Result<()> {
-        match (ty.unqual_top(), value) {
-            (CType::Record(_), CheckedOptVal::Agg(a))
-                if a.ty.compatible(&ty.without_top_quals()) =>
-            {
+        match (ty.unatomic(), value) {
+            (CType::Record(_), CheckedOptVal::Agg(a)) if a.ty.compatible(ty.unatomic()) => {
                 out.clear_subobject(ty, offset);
                 out.stores.push((offset, InitValue::Agg(a.expr)));
             }
@@ -5451,7 +5488,7 @@ impl Sema {
     fn check_agg(&mut self, expr: Expr, dst: &CType) -> Result<AggExpr> {
         let span = expr.span.clone();
         let src = match self.check_maybe_void(expr)? {
-            CheckedOptVal::Agg(a) if a.ty.compatible(&dst.without_top_quals()) => {
+            CheckedOptVal::Agg(a) if a.ty.compatible(dst.unatomic()) => {
                 return Ok(a.expr);
             }
             other => opt_ctype(&other),
@@ -5527,6 +5564,7 @@ impl Sema {
         }
         let mut target = target;
         target.place.set_volatile(target.ty.volatile());
+        target.place.set_atomic(target.ty.atomic());
         Ok(target)
     }
 
@@ -5568,6 +5606,11 @@ impl Sema {
             };
             let ty = ptr.to_ctype();
             match ptr.into_ptr() {
+                Ok((_, pointee)) if pointee.is_atomic() && pointee.record().is_some() => {
+                    return Err(span.into_error(anyhow!(
+                        "cannot access member `{name}` of atomic type `{pointee}`"
+                    )));
+                }
                 Ok((val, pointee)) if pointee.record().is_some() => CheckedPlace {
                     place: Place::deref(val),
                     ty: PlaceTy::Record(pointee),
@@ -5615,6 +5658,11 @@ impl Sema {
         let PlaceTy::Record(rty) = &base.ty else {
             return Err(not_record(&base.ty.into_ctype()));
         };
+        if rty.is_atomic() {
+            return Err(span.into_error(anyhow!(
+                "cannot access member `{name}` of atomic type `{rty}`"
+            )));
+        }
         let record = rty.record().expect("a record place has record type");
         if record.0.def().is_none() {
             return Err(span.into_error(anyhow!("invalid use of incomplete type `{rty}`")));
@@ -5901,7 +5949,7 @@ impl Sema {
                 }
             }
         };
-        match ty.unqual_top() {
+        match ty.unatomic() {
             CType::Void => {
                 return Err(span
                     .clone()
@@ -6206,6 +6254,7 @@ impl Sema {
                 if let PlaceTy::Record(_) = target.ty {
                     // structure assignment copies the whole object (6.5.16.1p2)
                     let place_ty = check_modifiable(&target)?;
+                    check_atomic_access(&target.place, &place_ty, &span)?;
                     let rhs = self.check_agg(*rhs, &place_ty)?;
                     let prelude = std::mem::take(&mut target.prelude);
                     let agg = wrap_agg(
@@ -6215,11 +6264,12 @@ impl Sema {
                     );
                     return Ok(CheckedOptVal::Agg(CheckedAgg {
                         expr: agg,
-                        ty: place_ty.without_top_quals(),
+                        ty: place_ty.unatomic().clone(),
                     }));
                 }
                 let rhs = self.check_val(*rhs)?;
                 let place_ty = check_modifiable(&target)?;
+                check_atomic_access(&target.place, &place_ty, &span)?;
                 let rhs = self.convert_assign(&place_ty, rhs)?;
                 let bits = target.place.bits();
                 let prelude = std::mem::take(&mut target.prelude);
@@ -6234,7 +6284,7 @@ impl Sema {
                 }
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                     val,
-                    place_ty,
+                    place_ty.unatomic().clone(),
                     ConstVal::NotIce,
                 )))
             }
@@ -7022,6 +7072,11 @@ impl Sema {
         for step in path {
             match step {
                 OffsetofStep::Member(name) => {
+                    if ty.is_atomic() {
+                        return Err(err(format!(
+                            "cannot access member `{name}` of atomic type `{ty}`"
+                        )));
+                    }
                     let Some(record) = ty.record() else {
                         return Err(err(format!(
                             "request for member `{name}` in something not a structure or union"
@@ -7156,7 +7211,7 @@ impl Sema {
     fn generic_ctrl_ty(&mut self, expr: Expr) -> Result<std::result::Result<CType, NarrowBits>> {
         fn place_ty(place: PlaceTy) -> CType {
             match place {
-                PlaceTy::Scalar(ty) | PlaceTy::Record(ty) => ty.without_top_quals(),
+                PlaceTy::Scalar(ty) | PlaceTy::Record(ty) => ty.unatomic().clone(),
                 PlaceTy::Array(array) => {
                     CType::Ptr(Box::new(array.pointee().expect("an array element").clone()))
                 }
@@ -7473,13 +7528,13 @@ impl Sema {
             let v = self.check_val(arg)?;
             checked_args.push(CallArg::Val(self.convert_assign(pty, v)?.val));
         }
-        match sig.ret.unqual_top() {
+        match sig.ret.unatomic() {
             CType::Void => Ok(CheckedOptVal::Void(CheckedVoid {
                 expr: VoidExpr::call(target, checked_args, span),
                 const_void: ConstVoid::NotIce,
             })),
             _ if sig.ret.record().is_some() => {
-                let ret = sig.ret.without_top_quals();
+                let ret = sig.ret.unatomic().clone();
                 let layout = ret.layout().expect("by-value records are complete");
                 Ok(CheckedOptVal::Agg(CheckedAgg {
                     expr: AggExpr::call(target, checked_args, layout, span),
@@ -7487,7 +7542,7 @@ impl Sema {
                 }))
             }
             _ => {
-                let ret = sig.ret.without_top_quals();
+                let ret = sig.ret.unatomic().clone();
                 let val = ValExpr::call(target, checked_args, scalar_ty_of(&ret), span);
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                     val,
@@ -7701,6 +7756,8 @@ impl Sema {
         span: Span,
     ) -> Result<CheckedOptVal> {
         let place_ty = check_modifiable(&target)?;
+        check_atomic_access(&target.place, &place_ty, &span)?;
+        let value_ty = place_ty.unatomic().clone();
         // a bit-field computes as the type it reads as and yields the value
         // it now holds (the old one for postfix `++`/`--`)
         let bits = target.place.bits();
@@ -7709,7 +7766,7 @@ impl Sema {
             None => CheckedVal::from_scalar(val, ty, ConstVal::NotIce),
         };
         let CheckedPlace { place, prelude, .. } = target;
-        match (place_ty.unqual_top(), rhs.val_ty()) {
+        match (&value_ty, rhs.val_ty()) {
             (CType::Ptr(pointee), ValTy::Int(_)) if matches!(op, BinOp::Add | BinOp::Sub) => {
                 let (index, elem_size) = self.ptr_stride(pointee, rhs.val, &span)?;
                 let dir = if op == BinOp::Add {
@@ -7724,7 +7781,7 @@ impl Sema {
                 );
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                     val,
-                    place_ty,
+                    value_ty,
                     ConstVal::NotIce,
                 )))
             }
@@ -7732,7 +7789,7 @@ impl Sema {
             (
                 CType::Int(_) | CType::Float | CType::Double | CType::LongDouble,
                 ValTy::Int(_) | ValTy::Float(_),
-            ) if (rhs.scalar_ty().is_float() || !place_ty.is_integer())
+            ) if (rhs.scalar_ty().is_float() || !value_ty.is_integer())
                 && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) =>
             {
                 let place_sty = scalar_ty_of(&place_ty);
@@ -7757,10 +7814,7 @@ impl Sema {
                     ),
                     &span,
                 );
-                Ok(CheckedOptVal::Val(result(
-                    val,
-                    place_ty.without_top_quals(),
-                )))
+                Ok(CheckedOptVal::Val(result(val, value_ty)))
             }
             (lt, ValTy::Int(r_ity)) if lt.int().is_some() => {
                 let l_ity = lt.int().unwrap();
@@ -7896,6 +7950,7 @@ impl Sema {
     fn check_cast(&mut self, parsed: ParsedType, inner: Expr, span: Span) -> Result<CheckedOptVal> {
         // a variably modified target's bounds are evaluated before the operand
         let (ty, bounds) = self.resolve_type_name(parsed, &span)?;
+        let ty = ty.unatomic().clone();
         if matches!(ty.unqual_top(), CType::Func(_)) {
             return Err(span.into_error(anyhow!("cast specifies function type")));
         }
@@ -8521,7 +8576,7 @@ impl InitBuf {
 }
 
 fn type_contains_record(ty: &CType, target_id: usize) -> bool {
-    match ty.unqual_top() {
+    match ty.unatomic() {
         CType::Record(r) => {
             if std::rc::Rc::as_ptr(&r.0) as usize == target_id {
                 return true;
@@ -8843,7 +8898,7 @@ fn check_complete_signature(ret: Option<&CType>, params: &[CType], span: &Span) 
 // incomplete here (6.7.6.3p12): the definition and every call need it
 // complete, and check that.
 fn resolve_return_type(ty: CType, span: &Span) -> Result<Option<CType>> {
-    if *ty.unqual_top() == CType::Void {
+    if *ty.unatomic() == CType::Void {
         return Ok(None);
     }
     if ty.record().is_some() {
@@ -8892,6 +8947,7 @@ fn resolve_cast_target(ty: CType, span: &Span) -> Result<CastTarget> {
 fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
     let CheckedPlace { mut place, ty, span, prelude, register, .. } = target;
     place.set_volatile(ty.volatile());
+    place.set_atomic(ty.atomic());
     match ty {
         PlaceTy::Void => Ok(CheckedOptVal::Void(CheckedVoid {
             expr: wrap_void(
@@ -8924,6 +8980,7 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
             )))
         }
         PlaceTy::Scalar(scalar) => {
+            check_atomic_access(&place, &scalar, &span)?;
             let bits = place.bits();
             let val = wrap_val(
                 prelude,
@@ -8935,7 +8992,7 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
             }
             Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                 val,
-                scalar.without_top_quals(),
+                scalar.unatomic().clone(),
                 ConstVal::NotIce,
             )))
         }
@@ -8945,9 +9002,10 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
             let Some(layout) = ty.layout() else {
                 return Err(span.into_error(anyhow!("invalid use of incomplete type `{ty}`")));
             };
+            check_atomic_access(&place, &ty, &span)?;
             Ok(CheckedOptVal::Agg(CheckedAgg {
                 expr: wrap_agg(prelude, AggExpr::place(place, layout, span.clone()), &span),
-                ty: ty.without_top_quals(),
+                ty: ty.unatomic().clone(),
             }))
         }
     }
@@ -9039,6 +9097,7 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool, allow_func_void
             true
         }
         (CType::Void, CType::Void) => true,
+        (CType::Atomic(a), CType::Atomic(b)) => pointee_assignable(a, b, false, allow_func_void),
         (CType::Ptr(a), CType::Ptr(b)) => pointee_assignable(a, b, false, allow_func_void),
         (CType::Array(a, n), CType::Array(b, m)) => {
             (n.is_none() || m.is_none() || n == m)
@@ -9070,7 +9129,8 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool, allow_func_void
 /// by `=`, initializers, `return`, and call arguments. Erroring (not warning)
 /// on pointer mismatches matches GCC 14+, where C23 hardened these.
 fn convert_assign(dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
-    let ok = match (dst.unqual_top(), src.val_ty()) {
+    let dst = dst.unatomic();
+    let ok = match (dst, src.val_ty()) {
         (CType::Ptr(dp), ValTy::Ptr(sp)) => pointee_assignable(dp, sp, true, true),
         // a null pointer constant converts to any pointer type (6.3.2.3p3)
         (CType::Ptr(_), ValTy::Int(_)) => src.is_npc(),
@@ -9258,7 +9318,7 @@ fn require_layout(ty: &CType, op: &str, span: &Span) -> Result<Layout> {
             .clone()
             .into_error(anyhow!("invalid application of `{op}` to a function type")));
     }
-    if *ty.unqual_top() == CType::Void {
+    if *ty.unatomic() == CType::Void {
         return Ok(Layout { size: 1, align: 1 });
     }
     if ty.is_runtime_array() {
@@ -9279,7 +9339,7 @@ fn require_layout(ty: &CType, op: &str, span: &Span) -> Result<Layout> {
 /// a 1-byte stride across all `-std` modes. Shared by `+`, `-`, `+=`, `-=`,
 /// `++`, `--`.
 fn resolve_ptr_step(pointee: &CType, span: &Span) -> Result<i64> {
-    if *pointee.unqual_top() == CType::Void {
+    if *pointee.unatomic() == CType::Void {
         return Ok(1);
     }
     // GNU C steps a function pointer by 1 byte, like `void *`
@@ -9412,6 +9472,7 @@ fn same_typedef_type(a: &CType, b: &CType) -> bool {
     match (a, b) {
         (CType::Aligned(_, x), y) => same_typedef_type(x, y),
         (x, CType::Aligned(_, y)) => same_typedef_type(x, y),
+        (CType::Atomic(x), CType::Atomic(y)) => same_typedef_type(x, y),
         (CType::Qual(q, x), CType::Qual(r, y)) => q == r && same_typedef_type(x, y),
         (CType::Ptr(x), CType::Ptr(y)) => same_typedef_type(x, y),
         (CType::Array(x, n), CType::Array(y, m)) => n == m && same_typedef_type(x, y),
@@ -9433,14 +9494,14 @@ fn same_typedef_type(a: &CType, b: &CType) -> bool {
 /// declaration specifier run (`restrict int`) and never a function pointer.
 fn check_restrict(ty: &CType, span: &Span) -> Result<()> {
     if ty.quals().contains(Quals::RESTRICT) {
-        let ok = matches!(ty.unqual_top(), CType::Ptr(inner) if inner.is_object() || *inner.unqual_top() == CType::Void);
+        let ok = matches!(ty.unatomic(), CType::Ptr(inner) if inner.is_object() || *inner.unqual_top() == CType::Void);
         if !ok {
             return Err(span.clone().into_error(anyhow!(
                 "invalid use of `restrict` (only a pointer to an object type)"
             )));
         }
     }
-    match ty.unqual_top() {
+    match ty.unatomic() {
         CType::Ptr(inner) | CType::Array(inner, _) | CType::Vla(inner, _) => {
             check_restrict(inner, span)
         }
@@ -9452,9 +9513,34 @@ fn check_restrict(ty: &CType, span: &Span) -> Result<()> {
     }
 }
 
+fn check_atomic_target(inner: &CType, span: &Span) -> Result<()> {
+    match inner.unqual_top() {
+        CType::Array(..) | CType::Vla(..) => Err(span
+            .clone()
+            .into_error(anyhow!("`_Atomic`-qualified array type"))),
+        CType::Func(_) => Err(span
+            .clone()
+            .into_error(anyhow!("`_Atomic`-qualified function type"))),
+        _ => Ok(()),
+    }
+}
+
+fn check_atomic_access(place: &Place, ty: &CType, span: &Span) -> Result<()> {
+    if !place.atomic() {
+        return Ok(());
+    }
+    let size = ty.layout().map(|l| l.size).unwrap_or(0);
+    if !matches!(size, 1 | 2 | 4 | 8) {
+        return Err(span.clone().into_error(anyhow!(
+            "atomic access to {size}-byte `{ty}` is not yet supported (TBD)"
+        )));
+    }
+    Ok(())
+}
+
 /// The machine scalar type of a qualified sema scalar type.
 fn scalar_ty_of(ty: &CType) -> ScalarTy {
-    match ty.unqual_top() {
+    match ty.unatomic() {
         CType::Int(i) => ScalarTy::Int(*i),
         CType::Enum(e) => ScalarTy::Int(e.0.underlying().expect("scalar enum type is complete")),
         CType::Ptr(_) => ScalarTy::Ptr,
@@ -9470,7 +9556,7 @@ fn scalar_ty_of(ty: &CType) -> ScalarTy {
 // spill-everything backend (volatile included), so nothing downstream of
 // the checked program needs them.
 fn erase_scalar(ty: &CType) -> ScalarCType {
-    match ty.erase_quals().unqual_top().clone() {
+    match ty.erase_quals().unatomic().clone() {
         CType::Int(i) => ScalarCType::Int(i),
         CType::Enum(e) => ScalarCType::Int(e.0.underlying().expect("scalar enum type is complete")),
         CType::Ptr(inner) => ScalarCType::Ptr(inner),
@@ -9488,7 +9574,7 @@ fn erase_sig(sig: &FuncTy) -> CheckedFuncTy {
         Some(_) => ValueTy::Record(ty.without_top_quals()),
         None => ValueTy::Scalar(erase_scalar(ty)),
     };
-    let ret = match sig.ret.unqual_top() {
+    let ret = match sig.ret.unatomic() {
         CType::Void => None,
         _ => Some(erase(&sig.ret)),
     };
@@ -9533,7 +9619,7 @@ fn record_value_layout(ty: &CType) -> Option<Layout> {
 /// types (`bool`..`long long`, both signednesses), the real floating types,
 /// and pointers to `void`, any supported object, or a supported function.
 fn into_supported_scalar(ty: CType) -> std::result::Result<CType, CType> {
-    match ty.unqual_top() {
+    match ty.unatomic() {
         CType::Int(_) | CType::Float | CType::Double | CType::LongDouble => Ok(ty),
         CType::Enum(e) if e.0.underlying().is_some() => Ok(ty),
         CType::Ptr(inner) if supported_pointee(inner) => Ok(ty),
@@ -9544,7 +9630,7 @@ fn into_supported_scalar(ty: CType) -> std::result::Result<CType, CType> {
 /// A supported scalar, a structure or union (whose members were checked
 /// when it was defined), or an array (of any rank) of one.
 fn supported_object(ty: &CType) -> bool {
-    match ty.unqual_top() {
+    match ty.unatomic() {
         CType::Array(elem, _) | CType::Vla(elem, _) => supported_object(elem),
         CType::Ptr(inner) => supported_pointee(inner),
         CType::Int(_)
@@ -9563,10 +9649,10 @@ fn supported_object(ty: &CType) -> bool {
 // `void`, a supported scalar, or a structure or union (complete or not:
 // only a call through the pointer needs it complete, 6.5.2.2p1).
 fn supported_pointee(ty: &CType) -> bool {
-    match ty.unqual_top() {
+    match ty.unatomic() {
         CType::Void => true,
         CType::Func(sig) => {
-            *sig.ret.unqual_top() == CType::Void
+            *sig.ret.unatomic() == CType::Void
                 || sig.ret.record().is_some()
                 || into_supported_scalar(sig.ret.clone()).is_ok()
         }
@@ -11574,6 +11660,21 @@ mod tests {
                 warnings_for(src, gnu17, ped).len(),
                 1,
                 "gnu17 -pedantic {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn member_access_on_atomic_record_is_diagnosed() {
+        for src in [
+            "struct S { int x; }; int f(_Atomic struct S s) { return s.x; }",
+            "struct S { int x; }; int f(_Atomic struct S *p) { return p->x; }",
+            "struct S { int x; }; unsigned long f(void) { return __builtin_offsetof(_Atomic struct S, x); }",
+        ] {
+            let err = analyze(src).unwrap_err().to_string();
+            assert!(
+                err.contains("cannot access member `x` of atomic type"),
+                "unexpected error for `{src}`: {err}"
             );
         }
     }

@@ -33,6 +33,8 @@ pub struct Parser {
     next_record: u32,
     // the next `EnumSpec::id`
     next_enum: u32,
+    // the next `AtomicSpec::id`
+    next_atomic: u32,
     // the next member-declaration `alignas` group id
     next_align_group: u32,
     // GNU asm label from the declarator just parsed, taken by the
@@ -56,6 +58,7 @@ impl Parser {
             ])],
             next_record: 0,
             next_enum: 0,
+            next_atomic: 0,
             next_align_group: 0,
             pending_asm: None,
             warnings: Vec::new(),
@@ -842,6 +845,8 @@ impl Parser {
         // other type specifier — qualifiers, a storage class, and function
         // specifiers may join it
         let mut typedef_name: Option<String> = None;
+        let mut atomic_spec: Option<Rc<AtomicSpec>> = None;
+        let mut atomic_qual = false;
         // the function specifiers (6.7.4), in any position and any number of
         // times; sema decides where each is allowed
         let mut func_specs = FuncSpecs::default();
@@ -873,6 +878,7 @@ impl Parser {
                 if typedef_name.is_some()
                     || record.is_some()
                     || enumeration.is_some()
+                    || atomic_spec.is_some()
                     || base.is_some()
                     || signed.is_some()
                     || short
@@ -913,6 +919,29 @@ impl Parser {
                 Kw::_const => quals |= Quals::CONST,
                 Kw::volatile => quals |= Quals::VOLATILE,
                 Kw::restrict => quals |= Quals::RESTRICT,
+                Kw::_Atomic => {
+                    if self
+                        .peek2()
+                        .is_some_and(|t| t.kind == TokenKind::Punct(Punct::LParen))
+                    {
+                        if atomic_spec.is_some() {
+                            return Err(self.error("two base types in one specifier run"));
+                        }
+                        let lo = self.cursor;
+                        self.consume(2); // `_Atomic` `(`
+                        let inner = self.nested("type name", Self::parse_type_name)?;
+                        self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                        let id = self.next_atomic;
+                        self.next_atomic += 1;
+                        atomic_spec = Some(Rc::new(AtomicSpec {
+                            id,
+                            ty: RefCell::new(Some(inner)),
+                            span: self.spanned(lo),
+                        }));
+                        continue;
+                    }
+                    atomic_qual = true;
+                }
                 Kw::auto => {
                     if !allow_storage {
                         return Err(self.error("storage class specifier in a type name"));
@@ -1011,6 +1040,33 @@ impl Parser {
             }
             Ok(StorageSpecs { class, thread_local })
         };
+        let wrap_atomic = |b: ParsedBase| {
+            if atomic_qual {
+                ParsedBase::AtomicQual { quals: Quals::NONE, base: Box::new(b) }
+            } else {
+                b
+            }
+        };
+        if let Some(spec) = atomic_spec {
+            if enumeration.is_some()
+                || record.is_some()
+                || typedef_name.is_some()
+                || base.is_some()
+                || signed.is_some()
+                || short
+                || longs > 0
+            {
+                return Err(self.error("two base types in one specifier run"));
+            }
+            if has_auto {
+                if storage.is_some() || thread_local {
+                    return Err(self.error("multiple storage classes in one declaration"));
+                }
+                storage = Some(StorageClass::Auto);
+            }
+            let base = wrap_atomic(ParsedBase::AtomicSpec { quals: Quals::NONE, spec });
+            return Ok((check_tl(storage)?, func_specs, base, quals, attrs, aligns));
+        }
         if let Some(spec) = enumeration {
             if record.is_some()
                 || typedef_name.is_some()
@@ -1027,7 +1083,7 @@ impl Parser {
                 }
                 storage = Some(StorageClass::Auto);
             }
-            let base = ParsedBase::Enum { quals: Quals::NONE, spec };
+            let base = wrap_atomic(ParsedBase::Enum { quals: Quals::NONE, spec });
             return Ok((check_tl(storage)?, func_specs, base, quals, attrs, aligns));
         }
         if let Some(spec) = record {
@@ -1040,7 +1096,7 @@ impl Parser {
                 }
                 storage = Some(StorageClass::Auto);
             }
-            let base = ParsedBase::Record { quals: Quals::NONE, spec };
+            let base = wrap_atomic(ParsedBase::Record { quals: Quals::NONE, spec });
             return Ok((check_tl(storage)?, func_specs, base, quals, attrs, aligns));
         }
 
@@ -1053,14 +1109,9 @@ impl Parser {
             if has_auto {
                 return Err(self.error("`auto` cannot combine with a typedef name"));
             }
-            return Ok((
-                check_tl(storage)?,
-                func_specs,
-                ParsedBase::Typedef(typedef_name.unwrap(), quals),
-                quals,
-                attrs,
-                aligns,
-            ));
+            let td_quals = if atomic_qual { Quals::NONE } else { quals };
+            let base = wrap_atomic(ParsedBase::Typedef(typedef_name.unwrap(), td_quals));
+            return Ok((check_tl(storage)?, func_specs, base, quals, attrs, aligns));
         }
 
         // Validate the combination and canonicalize. `signed` is the default
@@ -1074,14 +1125,12 @@ impl Parser {
                 if storage == Some(StorageClass::Typedef) {
                     return Err(self.error("multiple storage classes in one declaration"));
                 }
-                return Ok((
-                    check_tl(storage)?,
-                    func_specs,
-                    ParsedBase::Auto(quals),
-                    quals,
-                    attrs,
-                    aligns,
-                ));
+                let base = wrap_atomic(ParsedBase::Auto(if atomic_qual {
+                    Quals::NONE
+                } else {
+                    quals
+                }));
+                return Ok((check_tl(storage)?, func_specs, base, quals, attrs, aligns));
             }
             return Err(self.error("expected a type specifier"));
         }
@@ -1124,7 +1173,7 @@ impl Parser {
         Ok((
             storage,
             func_specs,
-            ParsedBase::Type(ty),
+            wrap_atomic(ParsedBase::Type(ty)),
             quals,
             attrs,
             aligns,
@@ -1357,7 +1406,7 @@ impl Parser {
         // declarator is a level of its own only when no `*` already counted
         // one: `(*(*p))` nests as deep as `**p`.
         let base = self.depth;
-        let mut ptrs: Vec<(Quals, Vec<Attr>)> = Vec::new();
+        let mut ptrs: Vec<(Quals, bool, Vec<Attr>)> = Vec::new();
         // Attributes before a `*` (`int (__attribute__((x)) *)p`, in a
         // named or abstract declarator alike) ride with that pointer.
         let mut pending_attrs: Vec<Attr> = Vec::new();
@@ -1368,10 +1417,10 @@ impl Parser {
             }
             self.deepen("declarator", 1)?;
             self.consume(1);
-            let quals = self.parse_quals();
+            let (quals, atomic) = self.parse_ptr_quals();
             let mut pattrs = std::mem::take(&mut pending_attrs);
             pattrs.extend(self.parse_attrs()?);
-            ptrs.push((quals, pattrs));
+            ptrs.push((quals, atomic, pattrs));
         }
         self.reject_tbd_syntax()?;
         // Attributes between the `*`s/name and the declarator proper
@@ -1380,7 +1429,7 @@ impl Parser {
         let mut trailing: Vec<Attr> = Vec::new();
         if !pending_attrs.is_empty() {
             match ptrs.last_mut() {
-                Some((_, pattrs)) => pattrs.extend(pending_attrs),
+                Some((_, _, pattrs)) => pattrs.extend(pending_attrs),
                 None => trailing.extend(pending_attrs),
             }
         }
@@ -1436,15 +1485,13 @@ impl Parser {
                 // type qualifiers and at most one `static`, in either order
                 // (gcc and clang accept `static` after the qualifiers too);
                 // sema decides where this is legal (6.7.6.3p7)
-                if self.at(TokenKind::Kw(Kw::_Atomic)) {
-                    return Err(
-                        self.error("`_Atomic` in an array declarator is not yet supported (TBD)")
-                    );
-                }
                 let mut quals = Quals::NONE;
+                let mut atomic = false;
                 let mut is_static = false;
                 loop {
-                    quals |= self.parse_quals();
+                    let (q, a) = self.parse_ptr_quals();
+                    quals |= q;
+                    atomic |= a;
                     if !is_static && self.at(TokenKind::Kw(Kw::_static)) {
                         is_static = true;
                         self.consume(1);
@@ -1473,6 +1520,7 @@ impl Parser {
                     size,
                     star,
                     quals,
+                    atomic,
                     is_static,
                     attrs: after,
                     span: self.spanned(lo),
@@ -1498,25 +1546,31 @@ impl Parser {
         // The `*` nearest the name is outermost, so the stars, written
         // left-to-right, become derivations right-to-left: in
         // `*const *volatile p` the volatile pointer is `p` itself.
-        derived.extend(ptrs.into_iter().rev().map(|(q, a)| Derived::Ptr(q, a)));
+        derived.extend(
+            ptrs.into_iter()
+                .rev()
+                .map(|(q, atomic, a)| Derived::Ptr(q, atomic, a)),
+        );
         self.depth = base;
         Ok((name, derived, trailing))
     }
 
-    /// A run of type qualifiers after a `*` (6.7.4): any of
-    /// `const`/`volatile`/`restrict`, in any order, repeated.
-    fn parse_quals(&mut self) -> Quals {
+    /// A run of type qualifiers after a `*` or inside `[...]` (6.7.4): any of
+    /// `const`/`volatile`/`restrict`/`_Atomic`, in any order, repeated.
+    fn parse_ptr_quals(&mut self) -> (Quals, bool) {
         let mut quals = Quals::NONE;
+        let mut atomic = false;
         loop {
             match self.peek().map(|t| &t.kind) {
                 Ok(TokenKind::Kw(Kw::_const)) => quals |= Quals::CONST,
                 Ok(TokenKind::Kw(Kw::volatile)) => quals |= Quals::VOLATILE,
                 Ok(TokenKind::Kw(Kw::restrict)) => quals |= Quals::RESTRICT,
+                Ok(TokenKind::Kw(Kw::_Atomic)) => atomic = true,
                 _ => break,
             }
             self.consume(1);
         }
-        quals
+        (quals, atomic)
     }
 
     /// Does a `(` here open a parenthesized declarator rather than a
@@ -2780,6 +2834,8 @@ fn qualified_base(quals: Quals, base: ParsedBase) -> ParsedBase {
         ParsedBase::Type(ty) => ParsedBase::Type(CType::qualified(quals, ty)),
         ParsedBase::Record { spec, .. } => ParsedBase::Record { quals, spec },
         ParsedBase::Enum { spec, .. } => ParsedBase::Enum { quals, spec },
+        ParsedBase::AtomicSpec { spec, .. } => ParsedBase::AtomicSpec { quals, spec },
+        ParsedBase::AtomicQual { base, .. } => ParsedBase::AtomicQual { quals, base },
         ParsedBase::Auto(_) => ParsedBase::Auto(quals),
     }
 }

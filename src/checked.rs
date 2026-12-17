@@ -1149,6 +1149,7 @@ pub enum StmtKind {
 pub struct Place {
     kind: PlaceKind,
     volatile: bool,
+    atomic: bool,
 }
 
 #[derive(Debug)]
@@ -1168,7 +1169,7 @@ pub enum PlaceKind {
 
 impl Place {
     fn new(kind: PlaceKind) -> Self {
-        Self { kind, volatile: false }
+        Self { kind, volatile: false, atomic: false }
     }
 
     pub(crate) fn local(obj: ObjId) -> Self {
@@ -1193,6 +1194,14 @@ impl Place {
 
     pub fn volatile(&self) -> bool {
         self.volatile
+    }
+
+    pub(crate) fn set_atomic(&mut self, atomic: bool) {
+        self.atomic = atomic;
+    }
+
+    pub fn atomic(&self) -> bool {
+        self.atomic
     }
 
     pub fn bits(&self) -> Option<BitField> {
