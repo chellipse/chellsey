@@ -128,3 +128,25 @@ int main(void) { f++; return 0; }
 // error: left operand of compound assignment is not assignable
 int f(void) { return 0; }
 int main(void) { f += 1; return 0; }
+// ---
+// error: conflicting declaration of `f`
+// std: c17
+int f();
+int f(char c) { return c; }
+int main(void) { return f(1); }
+// ---
+// error: incompatible types assigning `int (*)(float)` to `int (*)()`
+// std: c17
+int h(float x) { return (int)x; }
+int main(void) { int (*p)() = h; return p(1); }
+// ---
+// error: incompatible types assigning `int (*)(int, ...)` to `int (*)()`
+// std: c17
+int vf(int n, ...) { return n; }
+int main(void) { int (*p)() = vf; return p(1); }
+// ---
+// error: `f` takes 2 argument(s), but 1 given
+// std: c17
+int f();
+int f(int a, int b);
+int main(void) { return f(1); }

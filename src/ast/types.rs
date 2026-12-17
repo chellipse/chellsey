@@ -1708,6 +1708,57 @@ mod tests {
     }
 
     #[test]
+    fn unprototyped_function_types_composite_with_the_prototype() {
+        let unproto = FuncTy {
+            ret: CType::INT,
+            params: Vec::new(),
+            varargs: false,
+            prototyped: false,
+        };
+        let proto = |params: Vec<CType>, varargs: bool| FuncTy {
+            ret: CType::INT,
+            params,
+            varargs,
+            prototyped: true,
+        };
+        let int_ty = CType::Int(IntTy::Int);
+        // promotion-unchanged parameters: the prototype is the composite,
+        // in either order
+        let p = proto(
+            vec![int_ty.clone(), CType::Ptr(Box::new(CType::INT))],
+            false,
+        );
+        assert_eq!(unproto.composite(&p), Some(p.clone()));
+        assert_eq!(p.composite(&unproto), Some(p));
+        // `char`/`float` parameters change under promotion: incompatible
+        assert_eq!(
+            unproto.composite(&proto(vec![CType::Int(IntTy::Char)], false)),
+            None
+        );
+        assert_eq!(unproto.composite(&proto(vec![CType::Float], false)), None);
+        // an ellipsis on the prototype: incompatible
+        assert_eq!(unproto.composite(&proto(vec![int_ty.clone()], true)), None);
+        // two unprototyped types composite to an unprototyped type
+        assert_eq!(unproto.composite(&unproto), Some(unproto.clone()));
+        // a K&R designator (declared parameters, no prototype flag)
+        // composites with the prototype its declared types promote to
+        let kr = FuncTy {
+            ret: CType::INT,
+            params: vec![CType::Int(IntTy::Char), CType::Float],
+            varargs: false,
+            prototyped: false,
+        };
+        let p2 = proto(vec![CType::Int(IntTy::Int), CType::Double], false);
+        assert_eq!(kr.composite(&p2), Some(p2));
+        // display distinguishes `()` from `(void)`
+        assert_eq!(CType::Func(Box::new(unproto)).to_string(), "int ()");
+        assert_eq!(
+            CType::Func(Box::new(proto(vec![], false))).to_string(),
+            "int (void)"
+        );
+    }
+
+    #[test]
     fn qualifiers_attach_per_level_and_combine_by_union() {
         let q = CType::qualified;
         let c_int = q(Quals::CONST, CType::INT);

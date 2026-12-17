@@ -2991,7 +2991,9 @@ impl Sema {
             name: item.name.clone(),
             params: sig.params.iter().map(param).collect(),
             varargs: sig.varargs,
-            empty_parens: false,
+            // a typedef'd `()` type declares without a prototype, exactly
+            // as the declarator that named it did
+            empty_parens: !sig.prototyped && sig.params.is_empty(),
             kr_names: Vec::new(),
             kr_decls: Vec::new(),
             storage: item.storage,
