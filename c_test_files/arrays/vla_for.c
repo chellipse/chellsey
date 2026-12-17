@@ -25,18 +25,14 @@ static long two_vlas_and_step(int n, int m) {
     return total;
 }
 
+// Storage that was not released would overrun the stack; whether the
+// address repeats is unspecified, so it is not observed.
 static int reuse_across_outer_loop(int iters, int n) {
-    unsigned long first = 0;
-    int same = 1;
     long sum = 0;
     for (int outer = 0; outer < iters; outer++) {
         for (char buf[n], i = 0; i < 4; i++) {
             buf[0] = (char)(outer + i);
             buf[n - 1] = (char)(outer ^ i);
-            if (outer == 0 && i == 0)
-                first = (unsigned long)buf;
-            if (i == 0)
-                same &= (unsigned long)buf == first;
             int inner[n + 1];
             inner[n] = buf[0] + buf[n - 1];
             sum += inner[n];
@@ -46,7 +42,7 @@ static int reuse_across_outer_loop(int iters, int n) {
                 break;
         }
     }
-    return same && sum != 0;
+    return sum != 0;
 }
 
 static long goto_out_and_inner_label(int n) {
@@ -84,7 +80,7 @@ static long matrix_for(int n, int m) {
 int main(void) {
     printf("basic %ld\n", basic_for(8));
     printf("two %ld\n", two_vlas_and_step(5, 4));
-    printf("reuse %d\n", reuse_across_outer_loop(50000, 32));
+    printf("reuse %d\n", reuse_across_outer_loop(50000, 320));
     printf("goto %ld\n", goto_out_and_inner_label(6));
     printf("matrix %ld\n", matrix_for(3, 4));
     return 0;

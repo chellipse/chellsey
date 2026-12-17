@@ -41,22 +41,19 @@ static struct Pair agg_result(int n) {
     });
 }
 
+// Storage that was not released would overrun the stack; whether the
+// address repeats is unspecified, so it is not observed.
 static int loop_reuse_and_void(int iters, int n) {
-    unsigned long first = 0;
-    int same = 1;
     long acc = 0;
     for (int k = 0; k < iters; k++) {
         ({
             char tmp[n];
             tmp[0] = (char)k;
             tmp[n - 1] = (char)(k ^ 5);
-            if (k == 0)
-                first = (unsigned long)tmp;
-            same &= (unsigned long)tmp == first;
             acc += tmp[0] + tmp[n - 1];
         });
     }
-    return same && acc != 0;
+    return acc != 0;
 }
 
 static long exits_and_bound(int n) {
@@ -112,7 +109,7 @@ int main(void) {
     printf("scalar %ld\n", scalar_and_nested(6));
     struct Pair p = agg_result(5);
     printf("agg %d %ld\n", p.a, p.b);
-    printf("reuse %d\n", loop_reuse_and_void(50000, 48));
+    printf("reuse %d\n", loop_reuse_and_void(50000, 480));
     printf("exits %ld\n", exits_and_bound(4));
     return 0;
 }

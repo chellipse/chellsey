@@ -35,37 +35,29 @@ static long bound_once(int n) {
     return s * 10 + n;
 }
 
+// Storage that was not released each iteration would overrun the stack;
+// whether the address repeats is unspecified, so it is not observed.
 static int loop_reuses(int iters, int n) {
-    unsigned long first = 0;
-    int same = 1;
     long sum = 0;
     for (int k = 0; k < iters; k++) {
         char buf[n];
         buf[0] = (char)k;
         buf[n - 1] = (char)(k >> 3);
         sum += buf[0] + buf[n - 1];
-        if (k == 0)
-            first = (unsigned long)buf;
-        same &= (unsigned long)buf == first;
         if (k % 5 == 3)
             continue;
         if (k == iters - 2)
             break;
     }
-    return same && sum != 0;
+    return sum != 0;
 }
 
 static long goto_back(int n) {
     long s = 0;
     int round = 0;
-    unsigned long first = 0;
-    int same = 1;
 again:;
     {
         long v[n];
-        if (round == 0)
-            first = (unsigned long)v;
-        same &= (unsigned long)v == first;
         for (int i = 0; i < n; i++)
             v[i] = i + round;
         for (int i = 0; i < n; i++)
@@ -77,7 +69,7 @@ again:;
         s = -1;
     }
 out:
-    return same ? s : -s;
+    return s;
 }
 
 static int nested(int n) {
@@ -169,7 +161,7 @@ static int in_switch(int k, int n) {
 int main(void) {
     printf("squares %ld\n", squares(10));
     printf("bound_once %ld\n", bound_once(6));
-    printf("loop_reuses %d\n", loop_reuses(100000, 40));
+    printf("loop_reuses %d\n", loop_reuses(100000, 400));
     printf("goto_back %ld\n", goto_back(20));
     printf("nested %d\n", nested(4));
     printf("with_calls %ld\n", with_calls(9));
