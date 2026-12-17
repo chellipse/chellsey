@@ -1372,7 +1372,7 @@ impl<'a> FnGen<'a> {
         }));
     }
 
-    // `for (i; c; s) S` => `block { i; loop L { if !c break L; block B { S }; s } }`
+    // `for (i; c; s) S` => `block { i; loop L { if !c break L; block B { S }; s }; release }`
     #[allow(clippy::too_many_arguments)]
     fn lower_for(
         &mut self,
@@ -1384,6 +1384,7 @@ impl<'a> FnGen<'a> {
         body: &Stmt,
         span: &Span,
     ) {
+        let live = self.vla_live.len();
         let mut oi = Vec::new();
         match init {
             Some(ForInit::Decls(decls)) => self.declare_locals(&mut oi, decls),
@@ -1409,6 +1410,8 @@ impl<'a> FnGen<'a> {
             kind: RegionKind::Loop { body: li },
             span: span.clone(),
         }));
+        self.release_vlas(&mut oi, live, span);
+        self.vla_live.truncate(live);
 
         let outer_id = self.new_region_id();
         items.push(Item::Region(Region {

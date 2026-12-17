@@ -5345,14 +5345,6 @@ impl Sema {
                             }
                         }
                         let locals = this.declare_locals(func, decls, aligns)?;
-                        if let Some(vla) =
-                            locals.iter().find(|d| matches!(d.kind(), checked::LocalKind::Vla { .. }))
-                        {
-                            return Err(vla.span.clone().into_error(anyhow!(
-                                "a variable length array in a `for` declaration is not \
-                                 yet supported (TBD)"
-                            )));
-                        }
                         if locals.is_empty() {
                             None
                         } else {

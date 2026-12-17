@@ -136,8 +136,11 @@ int main(void) { int n = 4; static int a[n]; return a[0]; }
 // error: array size is not an integer constant expression
 int main(void) { int n = 4; struct s { int a[n]; } v; return v.a[0]; }
 // ---
-// tbd: a variable length array in a `for` declaration is not yet supported (TBD)
-int main(void) { int n = 4; for (int a[n]; ; ) return 0; }
+// error: jump into the scope of an identifier with variably modified type
+int main(void) { int n = 4; goto inside; for (int a[n], i = 0; i < n; i++) { inside: return (int)sizeof a; } return 0; }
+// ---
+// error: switch jumps into the scope of an identifier with variably modified type
+int main(void) { int n = 4; switch (n) { for (int a[n], i = 0; i < n; i++) { case 4: return (int)sizeof a; } } return 0; }
 // ---
 // tbd: a variable length array in a statement expression is not yet supported (TBD)
 int main(void) { int n = 4; return ({ int a[n]; a[0] = 0; a[0]; }); }
