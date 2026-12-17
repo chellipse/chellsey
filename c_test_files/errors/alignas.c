@@ -58,8 +58,8 @@ int main(void) { _Alignas(int[]) int x = 0; return x; }
 // error: invalid application of `alignas` to a function type
 int main(void) { _Alignas(int(void)) int x = 0; return x; }
 // ---
-// tbd: over-aligned local objects (> 4096 bytes) are not yet supported (TBD)
-int main(void) { _Alignas(8192) int x = 0; return x; }
+// error: requested alignment 536870912 of a local object exceeds maximum 268435456
+int main(void) { _Alignas(536870912) int x = 0; return x; }
 // ---
 // error: requested alignment 2 is less than natural alignment 8 of the object
 _Alignas(2) long x = 1;

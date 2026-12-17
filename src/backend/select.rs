@@ -36,8 +36,9 @@ type Result<T> = std::result::Result<T, Error>;
 // Single source of truth for SSA spill-slot width and scratch registers used
 // by instruction selection.
 const SPILL_WIDTH: ScalarWidth = ScalarWidth::B8;
-// Maximum supported stack realignment for over-aligned local objects.
-const MAX_LOCAL_ALIGN: usize = 4096;
+// Maximum stack realignment for over-aligned local objects: gcc's limit
+// (2^28). The prologue's `and rsp, -align` realigns for any of them.
+const MAX_LOCAL_ALIGN: usize = 1 << 28;
 
 #[derive(Debug, Clone, Copy)]
 pub enum LocalLoc {
@@ -246,7 +247,10 @@ impl FrameLayout {
             if align > MAX_LOCAL_ALIGN {
                 return Err(diag(
                     &func.span,
-                    "over-aligned local objects (> 4096 bytes) are not yet supported (TBD)",
+                    &format!(
+                        "requested alignment {align} of a local object exceeds maximum \
+                         {MAX_LOCAL_ALIGN}"
+                    ),
                 ));
             }
             if align > frame_align {
