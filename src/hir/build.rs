@@ -283,7 +283,8 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
     if offset >= 16 {
         return;
     }
-    match ty.unqual_top() {
+    // an `_Atomic` object classifies as its plain type, as in gcc
+    match ty.unatomic() {
         CType::Record(r) => {
             for m in &r.0.def().expect("by-value records are complete").members {
                 let Some(bits) = m.bits else {
@@ -2511,6 +2512,34 @@ impl<'a> FnGen<'a> {
                 let (re, im) = self.complex_arith(items, *op, real, l, r, span);
                 (re, im.expect("a complex operand keeps an imaginary part"))
             }
+            ComplexKind::Update { lhs, op, comp, rhs, yield_val } if lhs.atomic() => {
+                let (c, d) = self.complex_operand(items, rhs, *comp);
+                let place = self.place(items, lhs, span);
+                let addr = self.place_addr(items, &place, span);
+                let saved: Vec<_> = [Some(c), d].into_iter().flatten().collect();
+                let (op, comp) = (*op, *comp);
+                let layout = complex_layout(real);
+                let step = |this: &mut Self, body: &mut Vec<Item>, exp, des, rhs: &[Value]| {
+                    let (a, b) = this.complex_parts(body, exp, real, false, span);
+                    let l = (
+                        this.convert(body, a, real, comp, span),
+                        Some(this.convert(body, b, real, comp, span)),
+                    );
+                    let r = (rhs[0], rhs.get(1).copied());
+                    let (re, im) = this.complex_arith(body, op, comp, l, r, span);
+                    let re = this.convert(body, re, comp, real, span);
+                    let im = im.expect("a complex place keeps an imaginary part");
+                    let im = this.convert(body, im, comp, real, span);
+                    this.store_complex(body, des, (re, im), real, false, span);
+                };
+                let (exp, des) =
+                    self.atomic_buf_update(items, addr, layout, &saved, comp, step, span);
+                let from = match yield_val {
+                    UpdateYield::Old => exp,
+                    UpdateYield::New => des,
+                };
+                self.complex_parts(items, from, real, false, span)
+            }
             // as `lower_update` orders a scalar one: the rhs first, then
             // the place, read once and written once
             ComplexKind::Update { lhs, op, comp, rhs, yield_val } => {
@@ -3055,7 +3084,32 @@ impl<'a> FnGen<'a> {
         let operand = match op {
             UpdateOp::Int { rhs, .. } | UpdateOp::Float { rhs, .. } => self.val(items, rhs),
             UpdateOp::PtrStep { index, .. } => self.val(items, index),
-            UpdateOp::Complex { .. } => unreachable!("sema rejects complex atomic updates"),
+            // a complex rhs: the real part of the complex result converts
+            // back, as `lower_update` has it
+            UpdateOp::Complex { op, comp, rhs } => {
+                let (c, d) = self.complex_value(items, rhs, *comp);
+                let place = self.place(items, lhs, span);
+                let addr = self.place_addr(items, &place, span);
+                let saved = [c, d.expect("a complex value")];
+                let (op, comp) = (*op, *comp);
+                let mty = ty.machine_ty();
+                let step = |this: &mut Self, body: &mut Vec<Item>, exp, des, rhs: &[Value]| {
+                    let cur = this.load_ptr_typed(body, exp, ty, span);
+                    let cur = (this.convert(body, cur, ty, comp, span), None);
+                    let r = (rhs[0], Some(rhs[1]));
+                    let (re, _) = this.complex_arith(body, op, comp, cur, r, span);
+                    let next = this.convert(body, re, comp, ty, span);
+                    this.store_ptr_raw(body, des, next, mty, span);
+                };
+                let layout = Self::scalar_layout(ty);
+                let (exp, des) =
+                    self.atomic_buf_update(items, addr, layout, &saved, comp, step, span);
+                let from = match yield_val {
+                    UpdateYield::Old => exp,
+                    UpdateYield::New => des,
+                };
+                return self.load_ptr_typed(items, from, ty, span);
+            }
         };
         let place = self.place(items, lhs, span);
         let addr = self.place_addr(items, &place, span);
@@ -3108,7 +3162,7 @@ impl<'a> FnGen<'a> {
         let op_ty = match op {
             UpdateOp::Int { rhs, .. } | UpdateOp::Float { rhs, .. } => rhs.ty(),
             UpdateOp::PtrStep { index, .. } => index.ty(),
-            UpdateOp::Complex { .. } => unreachable!("sema rejects complex atomic updates"),
+            UpdateOp::Complex { .. } => unreachable!("a complex update returned above"),
         };
         if !lock_free_size(ty.machine_ty().size()) {
             return self
@@ -3270,6 +3324,152 @@ impl<'a> FnGen<'a> {
             span: span.clone(),
         }));
         Value::Temp(self.load(items, res_slot, ty, span))
+    }
+
+    // A SeqCst update of the `layout`-sized atomic object at `addr` that
+    // computes on whole values in buffers (a complex object, or a real one
+    // with a complex right operand): a compare-exchange loop on the
+    // object's bytes, inline for a lock-free size and through libatomic
+    // otherwise. The right operand's values `saved` (of type `saved_ty`)
+    // stay in locals across the loop; `step` reads the expected value at
+    // `exp` and writes the new one to `des`. Yields both buffers'
+    // addresses: once the exchange succeeds, the old value and the new.
+    #[allow(clippy::too_many_arguments)]
+    fn atomic_buf_update(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        layout: Layout,
+        saved: &[Value],
+        saved_ty: ScalarTy,
+        step: impl FnOnce(&mut Self, &mut Vec<Item>, Value, Value, &[Value]),
+        span: &Span,
+    ) -> (Value, Value) {
+        let size = layout.size as usize;
+        let lock_free = lock_free_size(size);
+        let buf = match lock_free {
+            true => Layout { size: layout.size, align: layout.size },
+            false => layout,
+        };
+        let addr_slot = self.new_local(Type::Ptr, false);
+        self.store(items, addr_slot, addr, Type::Ptr, span);
+        let mty = saved_ty.machine_ty();
+        let saved_slots: Vec<_> = saved
+            .iter()
+            .map(|&v| {
+                let slot = self.new_local(mty, false);
+                self.store(items, slot, v, mty, span);
+                slot
+            })
+            .collect();
+        let exp_slot = self.new_local(agg_storage_ty(buf), false);
+        let des_slot = self.new_local(agg_storage_ty(buf), false);
+        let exp = self.place_addr(items, &HirPlace::Slot(exp_slot), span);
+        let seq = atomic_order_arg(AtomicOrder::SeqCst);
+        let int_ty = lock_free.then(|| int_ty_for_size(size));
+        match int_ty {
+            Some(int_ty) => {
+                let bits = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::AtomicLoad {
+                        dst: bits,
+                        addr,
+                        ty: int_ty,
+                        signed: false,
+                        order: AtomicOrder::Relaxed,
+                    },
+                    span,
+                );
+                self.store_ptr_raw(items, exp, Value::Temp(bits), int_ty, span);
+            }
+            None => {
+                self.libatomic_call(items, LibAtomicFn::Load, size, &[addr, exp, seq], span);
+            }
+        }
+
+        let loop_id = self.new_region_id();
+        let mut body = Vec::new();
+        let l_addr = Value::Temp(self.load(&mut body, addr_slot, ScalarTy::Ptr, span));
+        let l_saved: Vec<_> = saved_slots
+            .iter()
+            .map(|&slot| Value::Temp(self.load(&mut body, slot, saved_ty, span)))
+            .collect();
+        let exp = self.place_addr(&mut body, &HirPlace::Slot(exp_slot), span);
+        let des = self.place_addr(&mut body, &HirPlace::Slot(des_slot), span);
+        step(self, &mut body, exp, des, &l_saved);
+        let mut els_items = Vec::new();
+        let ok = match int_ty {
+            Some(int_ty) => {
+                let e = self.load_ptr_raw(&mut body, exp, int_ty, span);
+                let d = self.load_ptr_raw(&mut body, des, int_ty, span);
+                let obs = self.new_temp();
+                self.emit(
+                    &mut body,
+                    InstKind::AtomicCmpXchg {
+                        dst: obs,
+                        addr: l_addr,
+                        expected: e,
+                        desired: d,
+                        ty: int_ty,
+                        signed: false,
+                        success: AtomicOrder::SeqCst,
+                        failure: AtomicOrder::Relaxed,
+                    },
+                    span,
+                );
+                let ok = self.new_temp();
+                self.emit(
+                    &mut body,
+                    InstKind::ICmp {
+                        dst: ok,
+                        pred: IPred::Eq,
+                        lhs: Value::Temp(obs),
+                        rhs: e,
+                        ty: int_ty,
+                    },
+                    span,
+                );
+                self.store_ptr_raw(&mut els_items, exp, Value::Temp(obs), int_ty, span);
+                Value::Temp(ok)
+            }
+            // libatomic refreshes the expected buffer on failure
+            None => {
+                let args = [l_addr, exp, des, seq, seq];
+                let f = LibAtomicFn::CompareExchange;
+                self.libatomic_call(&mut body, f, size, &args, span)
+                    .expect("bool result")
+            }
+        };
+        let if_id = self.new_region_id();
+        body.push(Item::Region(Region {
+            id: if_id,
+            kind: RegionKind::If { cond: ok, then: vec![Item::Break(loop_id)], els: els_items },
+            span: span.clone(),
+        }));
+        items.push(Item::Region(Region {
+            id: loop_id,
+            kind: RegionKind::Loop { body },
+            span: span.clone(),
+        }));
+        let exp = self.place_addr(items, &HirPlace::Slot(exp_slot), span);
+        let des = self.place_addr(items, &HirPlace::Slot(des_slot), span);
+        (exp, des)
+    }
+
+    // the scalar of type `ty` at `addr`, extended as its type is
+    fn load_ptr_typed(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        let dst = self.new_temp();
+        let signed = ty.is_signed();
+        let kind = InstKind::LoadPtr { dst, addr, ty: ty.machine_ty(), signed, volatile: false };
+        self.emit(items, kind, span);
+        Value::Temp(dst)
     }
 
     fn lower_cond(

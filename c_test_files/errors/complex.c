@@ -103,14 +103,29 @@ int main(void) { _Complex int z = 1; return __real__ z - 1; }
 // tbd: imaginary integer constants (suffix `i`) are not yet supported (TBD)
 int main(void) { return __imag__ 3i != 3; }
 // ---
-// tbd: `_Atomic` complex types are not yet supported (TBD)
-int main(void) { _Atomic double _Complex z = 1; return z != 1; }
+// error: invalid operands to binary `<`
+_Atomic double _Complex z = 1;
+int main(void) { return z < 1; }
 // ---
-// tbd: `_Atomic` complex types are not yet supported (TBD)
-int main(void) { _Atomic(float _Complex) z = 1; return z != 1; }
+// error: invalid operands to `%=`
+int main(void) { _Atomic(float _Complex) z = 1; z %= 2; return 0; }
 // ---
-// tbd: compound assignment of a complex value to an atomic object is not yet supported (TBD)
-int main(void) { _Atomic double d = 1; d += 1.0i; return d != 2; }
+// error: invalid operands to `&=`
+int main(void) { _Atomic long double _Complex z = 1; z &= 1; return 0; }
 // ---
-// tbd: on a complex object is not yet supported (TBD)
-int main(void) { double _Complex z = 1, w; __atomic_load(&z, &w, 0); return w != 1; }
+// error: assignment of read-only lvalue of type `const _Atomic float _Complex`
+const _Atomic float _Complex c = 1;
+int main(void) { c += 1; return 0; }
+// ---
+// error: invalid operand type `double _Complex` for `__atomic_fetch_add`
+_Atomic double _Complex z;
+int main(void) { return __atomic_fetch_add(&z, 1, 0) != 0; }
+// ---
+// error: invalid operand type `float _Complex` for `__sync_fetch_and_add`
+float _Complex z;
+int main(void) { return __sync_fetch_and_add(&z, 1) != 0; }
+// ---
+// error: `_Atomic`-qualified array type
+typedef double _Complex A[2];
+_Atomic A a;
+int main(void) { return 0; }

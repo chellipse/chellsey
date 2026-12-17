@@ -777,9 +777,9 @@ impl CType {
     }
 
     /// The corresponding real type of a complex type (6.2.5p11), if this
-    /// is one.
+    /// is one, `_Atomic` or not (as `record` sees through it).
     pub fn complex_real(&self) -> Option<&CType> {
-        match self.unqual_top() {
+        match self.unatomic() {
             CType::Complex(real) => Some(real),
             _ => None,
         }

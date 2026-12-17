@@ -841,7 +841,7 @@ impl PlaceTy {
     }
 
     fn atomic(&self) -> bool {
-        matches!(self, Self::Scalar(ty) | Self::Record(ty) if ty.is_atomic())
+        matches!(self, Self::Scalar(ty) | Self::Record(ty) | Self::Complex(ty) if ty.is_atomic())
     }
 
     fn into_ctype(self) -> CType {
@@ -1951,8 +1951,9 @@ impl Sema {
                     "storage size of `{name}` isn't known (incomplete type `{ty}`)"
                 ))),
             },
+            // an `_Atomic` one is aligned to its size (when that is 8 or 16)
             complex @ CType::Complex(_) => {
-                let layout = complex.layout().expect("complex types are complete");
+                let layout = ty.layout().expect("complex types are complete");
                 Ok((ty, ObjectTy::Record { ty: complex, layout }))
             }
             CType::Enum(e) if e.0.underlying().is_none() => Err(span.clone().into_error(anyhow!(
@@ -5708,7 +5709,8 @@ impl Sema {
     // `lhs op= rhs`, `++lhs`, `lhs--`, ... where the place or `rhs` is
     // complex (6.5.16.2p3): the update computes in the complex type of the
     // two sides' common real type, and stores the result converted to the
-    // place's type.
+    // place's type. An `_Atomic` place updates in a compare-exchange loop,
+    // as an atomic float does.
     fn build_complex_update(
         &mut self,
         target: CheckedPlace,
@@ -5732,11 +5734,6 @@ impl Sema {
                 rhs.ctype()
             )));
         };
-        if target.place.atomic() {
-            return Err(span.into_error(anyhow!(
-                "compound assignment of a complex value to an atomic object is not yet supported (TBD)"
-            )));
-        }
         let place_real = value_ty.complex_real().map(scalar_ty_of);
         let place_sty = place_real.unwrap_or_else(|| scalar_ty_of(&value_ty));
         let comp = float_common(place_sty, rhs.real_sty());
@@ -7641,11 +7638,6 @@ impl Sema {
         if matches!(pointee.unatomic(), CType::Array(..) | CType::Func(_)) {
             return Err(span.into_error(anyhow!("invalid pointer target `{pointee}` in `{name}`")));
         }
-        if pointee.is_complex() {
-            return Err(span.into_error(anyhow!(
-                "`{name}` on a complex object is not yet supported (TBD)"
-            )));
-        }
         let Some(layout) = pointee.layout() else {
             return Err(span.into_error(anyhow!(
                 "pointer to incomplete type `{pointee}` in `{name}`"
@@ -7756,7 +7748,13 @@ impl Sema {
                     self.check_atomic_ptr(it.next().unwrap(), name, false)?;
                 let (order, se) = self.check_atomic_order(it.next().unwrap(), name)?;
                 let val_ty = pointee.unatomic().clone();
-                if val_ty.record().is_some() {
+                // structures and (beyond gcc, as <stdatomic.h> needs them)
+                // complex values too; a complex value has its plain layout
+                if val_ty.is_agg_value() {
+                    let layout = match val_ty.is_complex() {
+                        true => layout_of(&val_ty),
+                        false => layout,
+                    };
                     agg_res(
                         AggExpr::atomic_load(ptr, layout, order, span.clone()),
                         val_ty,
@@ -7785,7 +7783,7 @@ impl Sema {
                 let val_arg = it.next().unwrap();
                 let val_ty = pointee.unatomic().clone();
                 let (order, se) = self.check_atomic_order(it.next().unwrap(), name)?;
-                let expr = if val_ty.record().is_some() {
+                let expr = if val_ty.is_agg_value() {
                     VoidExpr::atomic_store_agg(
                         ptr,
                         self.check_agg(val_arg, &val_ty)?,
@@ -7815,7 +7813,7 @@ impl Sema {
                 let val_arg = it.next().unwrap();
                 let val_ty = pointee.unatomic().clone();
                 let (order, se) = self.check_atomic_order(it.next().unwrap(), name)?;
-                if val_ty.record().is_some() {
+                if val_ty.is_agg_value() {
                     let agg = self.check_agg(val_arg, &val_ty)?;
                     agg_res(
                         AggExpr::atomic_xchg(ptr, agg, order, span.clone()),
@@ -7851,7 +7849,7 @@ impl Sema {
                 let des_arg = it.next().unwrap();
                 let val_ty = pointee.unatomic().clone();
                 let desired = if name == "__atomic_compare_exchange_n" {
-                    if val_ty.record().is_some() {
+                    if val_ty.is_agg_value() {
                         AtomicDesired::Agg(Box::new(self.check_agg(des_arg, &val_ty)?))
                     } else {
                         let v = convert_assign(&val_ty, self.check_val(des_arg)?)?.val;
@@ -10239,9 +10237,15 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
             )))
         }
         // a structure's value is its object's contents; reading it needs a
-        // complete type (6.3.2.1p2); a complex one is read the same way
+        // complete type (6.3.2.1p2); a complex one is read the same way, its
+        // value laid out as the plain complex type (an `_Atomic` one's
+        // object may be more aligned)
         PlaceTy::Record(ty) | PlaceTy::Complex(ty) => {
-            let Some(layout) = ty.layout() else {
+            let layout = match ty.is_complex() {
+                true => ty.unatomic().layout(),
+                false => ty.layout(),
+            };
+            let Some(layout) = layout else {
                 return Err(span.into_error(anyhow!("invalid use of incomplete type `{ty}`")));
             };
             Ok(CheckedOptVal::Agg(CheckedAgg {
@@ -10918,9 +10922,6 @@ fn check_atomic_target(inner: &CType, span: &Span) -> Result<()> {
         CType::Func(_) => Err(span
             .clone()
             .into_error(anyhow!("`_Atomic`-qualified function type"))),
-        CType::Complex(_) => Err(span.clone().into_error(anyhow!(
-            "`_Atomic` complex types are not yet supported (TBD)"
-        ))),
         _ => Ok(()),
     }
 }

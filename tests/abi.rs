@@ -2626,3 +2626,158 @@ int main(void) {
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
 }
+
+// `_Atomic` complex objects (8 bytes lock-free, 16 and 32 through
+// libatomic) shared by a gcc-built and a chellsey-built object, as the
+// test above shares structures: each side reads what the other stored,
+// and a thread running each side's compound assignments (complex and real
+// places, `++`) and compare-exchange loops loses no update and sees no
+// torn value (an imaginary part always the negated real part). Atomic
+// complex parameters, and records with atomic members, pass by value as
+// their plain types do, in both directions.
+#[test]
+fn atomic_complex_objects_are_shared_with_gcc_across_threads() {
+    let scratch = Scratch::new();
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    let common = |prefix: &str, other: &str, storage: &str| {
+        format!(
+            r#"
+#include <complex.h>
+#include <stdatomic.h>
+#include <stddef.h>
+struct H {{ _Atomic float _Complex z; _Atomic float w; }};
+struct D {{ _Atomic double d; long k; }};
+{storage}_Atomic float _Complex gf;
+{storage}_Atomic double _Complex gd;
+{storage}_Atomic long double _Complex gl;
+{storage}_Atomic(double _Complex) gn;
+{storage}_Atomic long double gr;
+
+void {prefix}store(double x) {{
+    gf = x - x * I;
+    atomic_store(&gd, x - x * I);
+    gl = x - x * I;
+    gn = x + 7 * I;
+    gr = x;
+}}
+
+long {prefix}check(void) {{
+    float _Complex f = atomic_load(&gf);
+    double _Complex d = gd;
+    long double _Complex l = gl;
+    double _Complex n = atomic_load(&gn);
+    if (cimagf(f) != -crealf(f) || cimag(d) != -creal(d) || cimagl(l) != -creall(l)
+        || cimag(n) != 7)
+        return -1;
+    return (long)(crealf(f) + creal(d) + creall(l) + creal(n) + gr);
+}}
+
+void *{prefix}worker(void *arg) {{
+    (void)arg;
+    for (int i = 0; i < 20000; i++) {{
+        gf += 1 - I;
+        gl += 1.0L - 1.0L * I;
+        gn++;
+        gr += 1 + 2 * I;
+        double _Complex cd = gd, nd;
+        do {{
+            if (cimag(cd) != -creal(cd)) return "torn16";
+            nd = cd + (1 - I);
+        }} while (!atomic_compare_exchange_weak(&gd, &cd, nd));
+        long double _Complex cl = atomic_load(&gl), nl;
+        do {{
+            if (cimagl(cl) != -creall(cl)) return "torn32";
+            nl = cl + (1 - I);
+        }} while (!atomic_compare_exchange_strong(&gl, &cl, nl));
+        float _Complex cf = gf;
+        if (cimagf(cf) != -crealf(cf)) return "torn8";
+    }}
+    return NULL;
+}}
+
+double {prefix}take(_Atomic float _Complex f, _Atomic double _Complex d,
+                    _Atomic long double _Complex l, struct H h, struct D e) {{
+    f *= 2;
+    float _Complex hz = h.z;
+    return crealf(f) + cimagf(f) + creal(d) + 10 * cimag(d) + creall(l)
+        + 100 * cimagl(l) + crealf(hz) + cimagf(hz) + h.w + e.d + e.k;
+}}
+
+double {other}take(_Atomic float _Complex f, _Atomic double _Complex d,
+                   _Atomic long double _Complex l, struct H h, struct D e);
+
+double {prefix}call(void) {{
+    struct H h = {{ 1 + 2 * I, 3 }};
+    struct D e = {{ 4, 5 }};
+    return {other}take(gf, gd, gl, h, e);
+}}
+"#
+        )
+    };
+    fs::write(&chellsey_src, common("ch_", "gcc_", "")).unwrap();
+    let main = r#"
+#include <pthread.h>
+#include <stdio.h>
+void ch_store(double x);
+long ch_check(void);
+void *ch_worker(void *arg);
+double ch_call(void);
+
+int main(void) {
+    ch_store(5);
+    printf("%ld\n", gcc_check());
+    gcc_store(7);
+    printf("%ld\n", ch_check());
+    printf("%g %g\n", ch_call(), gcc_call());
+    gcc_store(0);
+    pthread_t a, b;
+    pthread_create(&a, NULL, ch_worker, NULL);
+    pthread_create(&b, NULL, gcc_worker, NULL);
+    void *ra, *rb;
+    pthread_join(a, &ra);
+    pthread_join(b, &rb);
+    printf("%s %s %ld %ld\n", ra ? (char *)ra : "ok", rb ? (char *)rb : "ok",
+           ch_check(), gcc_check());
+    return 0;
+}
+"#;
+    fs::write(&driver_src, common("gcc_", "ch_", "extern ") + main).unwrap();
+
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg("-O2")
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args([
+                "-fuse-ld=mold",
+                "-O2",
+                "-std=c17",
+                "-pthread",
+                "-Wl,-z,noexecstack",
+            ])
+            .arg(&driver_src)
+            .arg(input)
+            .args(["-latomic", "-o"])
+            .arg(output));
+    }
+
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(
+        String::from_utf8_lossy(&expected.stdout),
+        "25\n35\n-741 -741\nok ok 240000 240000\n"
+    );
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}
