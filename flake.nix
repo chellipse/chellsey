@@ -263,8 +263,11 @@
                 ln -s ${chellsey-fuzz}/bin/chellsey ${fuzz-gen}/bin/fuzz-gen ${pkgs.rsync}/bin/rsync $out/bin/
                 makeWrapper ${pkgs.bash}/bin/bash $out/bin/chellsey-fuzz-overnight \
                   --add-flags $share/fuzz/overnight.sh ${wrapArgs}
-                makeWrapper ${pkgs.python3}/bin/python3 $out/bin/chellsey-fuzz \
-                  --add-flags $share/fuzz/fuzz.py ${wrapArgs}
+                # politely: lowest CPU priority, idle I/O (-t: carry on if
+                # the class cannot be set); overnight.sh does this itself
+                makeWrapper ${pkgs.coreutils}/bin/nice $out/bin/chellsey-fuzz \
+                  --add-flags "-n 19 ${pkgs.util-linux}/bin/ionice -c3 -t ${pkgs.python3}/bin/python3 $share/fuzz/fuzz.py" \
+                  ${wrapArgs}
               '';
         in
         {

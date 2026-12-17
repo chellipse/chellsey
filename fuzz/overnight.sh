@@ -26,7 +26,8 @@
 # top of that each tool caps its own children: fuzz.py runs every chellsey
 # and every binary under a 4 GiB address-space limit, and the generator runs
 # under `ulimit -v` of the same size. --jobs defaults to half the CPUs,
-# capped so that jobs x 1.5 GiB < mem-max.
+# capped so that jobs x 1.5 GiB < mem-max. Everything runs under
+# `nice -n 19` and, where available, `ionice -c3`, so a desktop stays usable.
 #
 # Safe to Ctrl-C or SIGTERM (the current slice stops its children and saves
 # its state; the rotation then ends with the summary) and to re-run: the
@@ -51,6 +52,16 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SELF="$ROOT/fuzz/overnight.sh"
 KIT=${CHELLSEY_FUZZ_KIT:-}
+
+# The whole tree runs politely, so the machine stays usable: lowest CPU
+# priority, and idle-class I/O where ionice exists (-t: run anyway if the
+# class cannot be set). Children inherit both.
+if [ "${CHELLSEY_FUZZ_NICED:-}" != 1 ]; then
+    export CHELLSEY_FUZZ_NICED=1
+    polite=(nice -n 19)
+    command -v ionice >/dev/null && polite+=(ionice -c3 -t)
+    exec "${polite[@]}" bash "$SELF" "$@"
+fi
 
 hours=8
 jobs=

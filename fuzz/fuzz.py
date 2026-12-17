@@ -1491,6 +1491,8 @@ def main() -> int:
     p.add_argument("--check", action="store_true", help="then run each: PASS once its bug is fixed")
     p.add_argument("-j", "--jobs", type=int, default=jobs)
     a = ap.parse_args()
+    if a.cmd in ("sweep", "crash", "csmith", "reduce"):  # heavy: yield the CPU to everything else
+        os.nice(max(0, 19 - os.nice(0)))
     if unknown := [n for n in getattr(a, "names", []) if n not in CORPORA]:
         ap.error(f"unknown corpus {unknown[0]!r} (have {', '.join(CORPORA)})")
 
