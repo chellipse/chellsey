@@ -2157,4 +2157,55 @@ mod tests {
              br bb1(%5, %7)\nbb3:\n    ret %9\n}\n"
         );
     }
+
+    // Atomic ops and fences are opaque side-effecting barriers: the default
+    // pipeline neither promotes an atomic slot, folds/removes an unused
+    // atomic read/RMW/fence, nor forwards loads across one.
+    #[test]
+    fn default_pipeline_preserves_atomics_and_slots() {
+        let mut f = Builder::new(&[], Some(AbiParam::i64()));
+        let s = f.slot(Type::I64);
+        f.inst(InstKind::SlotAddr { dst: RegId(0), slot: s });
+        f.inst(InstKind::AtomicStore {
+            addr: r(0),
+            val: Value::Const(7),
+            ty: Type::I64,
+            order: AtomicOrder::SeqCst,
+        });
+        f.inst(InstKind::AtomicLoad {
+            dst: RegId(1),
+            addr: r(0),
+            ty: Type::I64,
+            signed: true,
+            order: AtomicOrder::Acquire,
+        });
+        f.inst(InstKind::AtomicRmw {
+            dst: Some(RegId(2)),
+            op: AtomicRmwOp::Add,
+            addr: r(0),
+            val: Value::Const(1),
+            ty: Type::I64,
+            signed: true,
+            order: AtomicOrder::SeqCst,
+        });
+        f.inst(InstKind::AtomicFence { order: AtomicOrder::SeqCst, signal: false });
+        f.inst(InstKind::AtomicCmpXchg {
+            dst: RegId(3),
+            addr: r(0),
+            expected: Value::Const(8),
+            desired: Value::Const(9),
+            ty: Type::I64,
+            signed: true,
+            success: AtomicOrder::SeqCst,
+            failure: AtomicOrder::Acquire,
+        });
+        f.ret(Some(Value::Const(0)));
+        let out = passes_text(f.finish(), &[Pass::Default]);
+        assert!(out.contains("$0: i64"), "{out}");
+        assert!(out.contains("atomic_store seq_cst"), "{out}");
+        assert!(out.contains("atomic_load acquire"), "{out}");
+        assert!(out.contains("atomic_add seq_cst"), "{out}");
+        assert!(out.contains("atomic_fence seq_cst"), "{out}");
+        assert!(out.contains("atomic_cmpxchg seq_cst/acquire"), "{out}");
+    }
 }

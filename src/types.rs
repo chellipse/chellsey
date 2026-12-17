@@ -775,6 +775,54 @@ pub enum Effect {
     Opaque,
 }
 
+/// Memory ordering for atomic operations and fences (C17 7.17.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+pub enum AtomicOrder {
+    Relaxed,
+    Consume,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+}
+
+impl fmt::Display for AtomicOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Relaxed => "relaxed",
+            Self::Consume => "consume",
+            Self::Acquire => "acquire",
+            Self::Release => "release",
+            Self::AcqRel => "acq_rel",
+            Self::SeqCst => "seq_cst",
+        })
+    }
+}
+
+/// Read-modify-write operations supported on 1/2/4/8-byte atomic scalars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+pub enum AtomicRmwOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+}
+
+impl fmt::Display for AtomicRmwOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Add => "add",
+            Self::Sub => "sub",
+            Self::And => "and",
+            Self::Or => "or",
+            Self::Xor => "xor",
+        })
+    }
+}
+
 /// Undefined-behaviour assumptions carried by an integer op (ME-5 design
 /// update, HIR-UB-1). Reserved from day one so `-fwrapv` etc. can suppress a
 /// flag *at generation time*; unused (all `false`) in v1.

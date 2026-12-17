@@ -350,6 +350,39 @@ impl Checker<'_> {
                 self.define(*dst, ValShape::of_type(*ty)?)
             }
             InstKind::LoadPtr { dst, ty, .. } => self.define(*dst, ValShape::of_type(*ty)?),
+            InstKind::AtomicLoad { dst, addr, ty, .. } => {
+                check_atomic_ty(*ty)?;
+                self.check_value_shape(addr, Type::Ptr, "atomic_load address")?;
+                self.define(*dst, ValShape::of_type(*ty)?)
+            }
+            InstKind::AtomicStore { addr, val, ty, .. } => {
+                check_atomic_ty(*ty)?;
+                self.check_value_shape(addr, Type::Ptr, "atomic_store address")?;
+                self.check_value_shape(val, *ty, "atomic_store value")
+            }
+            InstKind::AtomicXchg { dst, addr, val, ty, .. } => {
+                check_atomic_ty(*ty)?;
+                self.check_value_shape(addr, Type::Ptr, "atomic_xchg address")?;
+                self.check_value_shape(val, *ty, "atomic_xchg value")?;
+                self.define(*dst, ValShape::of_type(*ty)?)
+            }
+            InstKind::AtomicCmpXchg { dst, addr, expected, desired, ty, .. } => {
+                check_atomic_ty(*ty)?;
+                self.check_value_shape(addr, Type::Ptr, "atomic_cmpxchg address")?;
+                self.check_value_shape(expected, *ty, "atomic_cmpxchg expected")?;
+                self.check_value_shape(desired, *ty, "atomic_cmpxchg desired")?;
+                self.define(*dst, ValShape::of_type(*ty)?)
+            }
+            InstKind::AtomicRmw { dst, addr, val, ty, .. } => {
+                check_atomic_ty(*ty)?;
+                self.check_value_shape(addr, Type::Ptr, "atomic_rmw address")?;
+                self.check_value_shape(val, *ty, "atomic_rmw value")?;
+                match dst {
+                    Some(dst) => self.define(*dst, ValShape::of_type(*ty)?),
+                    None => Ok(()),
+                }
+            }
+            InstKind::AtomicFence { .. } => Ok(()),
             InstKind::Trap => Ok(()),
             InstKind::VaStart { ap } => {
                 if !self.decl.sig.variadic {
@@ -540,14 +573,20 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::FNeg { val, .. }
         | InstKind::StoreLocal { val, .. }
         | InstKind::LoadPtr { addr: val, .. }
+        | InstKind::AtomicLoad { addr: val, .. }
         | InstKind::VaStart { ap: val }
         | InstKind::VaArg { ap: val, .. } => vec![val],
-        InstKind::StorePtr { addr, val, .. } => vec![addr, val],
+        InstKind::StorePtr { addr, val, .. }
+        | InstKind::AtomicStore { addr, val, .. }
+        | InstKind::AtomicXchg { addr, val, .. }
+        | InstKind::AtomicRmw { addr, val, .. } => vec![addr, val],
+        InstKind::AtomicCmpXchg { addr, expected, desired, .. } => vec![addr, expected, desired],
         InstKind::Copy { dst, src, .. } => vec![dst, src],
         InstKind::LoadLocal { .. }
         | InstKind::AddrLocal { .. }
         | InstKind::FuncAddr { .. }
         | InstKind::Trap
+        | InstKind::AtomicFence { .. }
         | InstKind::AddrGlobal { .. } => vec![],
         InstKind::Call { callee, args, .. } => match callee {
             Callee::Direct(..) => args.iter().collect(),
@@ -573,11 +612,25 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::AddrGlobal { .. }
         | InstKind::LoadPtr { .. }
         | InstKind::StorePtr { .. }
+        | InstKind::AtomicLoad { .. }
+        | InstKind::AtomicStore { .. }
+        | InstKind::AtomicXchg { .. }
+        | InstKind::AtomicCmpXchg { .. }
+        | InstKind::AtomicRmw { .. }
+        | InstKind::AtomicFence { .. }
         | InstKind::Copy { .. }
         | InstKind::VaStart { .. }
         | InstKind::VaArg { .. }
         | InstKind::Trap
         | InstKind::Call { .. } => None,
+    }
+}
+
+fn check_atomic_ty(ty: Type) -> Result<(), String> {
+    if matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr) {
+        Ok(())
+    } else {
+        Err(format!("invalid atomic scalar type {ty}"))
     }
 }
 

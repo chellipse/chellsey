@@ -403,6 +403,59 @@ impl Elab {
             }
             hir::InstKind::VaStart { ap } => InstKind::VaStart { ap: value(ap) },
             hir::InstKind::Trap => InstKind::Trap,
+            hir::InstKind::AtomicLoad { dst, addr, ty, signed, order } => InstKind::AtomicLoad {
+                dst: RegId(dst.0),
+                addr: value(addr),
+                ty: *ty,
+                signed: *signed,
+                order: *order,
+            },
+            hir::InstKind::AtomicStore { addr, val, ty, order } => {
+                InstKind::AtomicStore { addr: value(addr), val: value(val), ty: *ty, order: *order }
+            }
+            hir::InstKind::AtomicXchg { dst, addr, val, ty, signed, order } => {
+                InstKind::AtomicXchg {
+                    dst: RegId(dst.0),
+                    addr: value(addr),
+                    val: value(val),
+                    ty: *ty,
+                    signed: *signed,
+                    order: *order,
+                }
+            }
+            hir::InstKind::AtomicCmpXchg {
+                dst,
+                addr,
+                expected,
+                desired,
+                ty,
+                signed,
+                success,
+                failure,
+            } => InstKind::AtomicCmpXchg {
+                dst: RegId(dst.0),
+                addr: value(addr),
+                expected: value(expected),
+                desired: value(desired),
+                ty: *ty,
+                signed: *signed,
+                success: *success,
+                failure: *failure,
+            },
+            hir::InstKind::AtomicRmw { dst, op, addr, val, ty, signed, order } => {
+                InstKind::AtomicRmw {
+                    dst: dst.map(|d| RegId(d.0)),
+                    op: *op,
+                    addr: value(addr),
+                    val: value(val),
+                    ty: *ty,
+                    signed: *signed,
+                    order: *order,
+                }
+            }
+            hir::InstKind::AtomicFence { order, signal } => {
+                InstKind::AtomicFence { order: *order, signal: *signal }
+            }
             hir::InstKind::VaArg { dst, ap, param } => {
                 InstKind::VaArg { dst: RegId(dst.0), ap: value(ap), param: *param }
             }

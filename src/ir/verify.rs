@@ -393,7 +393,24 @@ fn verify_inst_contract(
             }
             Ok(None)
         }
-        InstKind::Trap => Ok(None),
+        InstKind::Trap | InstKind::AtomicFence { .. } => Ok(None),
+        InstKind::AtomicLoad { dst, ty, .. }
+        | InstKind::AtomicXchg { dst, ty, .. }
+        | InstKind::AtomicCmpXchg { dst, ty, .. } => {
+            check_atomic_ty(*ty)?;
+            Ok(Some((*dst, ValShape::of_type(*ty)?)))
+        }
+        InstKind::AtomicStore { ty, .. } => {
+            check_atomic_ty(*ty)?;
+            Ok(None)
+        }
+        InstKind::AtomicRmw { dst, ty, .. } => {
+            check_atomic_ty(*ty)?;
+            match dst {
+                Some(dst) => Ok(Some((*dst, ValShape::of_type(*ty)?))),
+                None => Ok(None),
+            }
+        }
         InstKind::VaStart { .. } => {
             if !decls[func.id].sig.variadic {
                 return Err(format!("va_start in non-variadic @{}", decls[func.id].name));
@@ -443,6 +460,14 @@ fn verify_inst_contract(
     }
 }
 
+fn check_atomic_ty(ty: Type) -> Result<(), String> {
+    if matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr) {
+        Ok(())
+    } else {
+        Err(format!("invalid atomic scalar type {ty}"))
+    }
+}
+
 fn verify_inst_operands(
     decls: &IdTable<FuncId, FuncDecl>,
     kind: &InstKind,
@@ -480,7 +505,21 @@ fn verify_inst_operands(
             check_int_ptr_value(dst, def_shape, "copy destination")?;
             check_int_ptr_value(src, def_shape, "copy source")
         }
-        InstKind::Trap => Ok(()),
+        InstKind::Trap | InstKind::AtomicFence { .. } => Ok(()),
+        InstKind::AtomicLoad { addr, .. } => {
+            check_int_ptr_value(addr, def_shape, "atomic_load address")
+        }
+        InstKind::AtomicStore { addr, val, .. }
+        | InstKind::AtomicXchg { addr, val, .. }
+        | InstKind::AtomicRmw { addr, val, .. } => {
+            check_int_ptr_value(addr, def_shape, "atomic address")?;
+            check_int_ptr_value(val, def_shape, "atomic value")
+        }
+        InstKind::AtomicCmpXchg { addr, expected, desired, .. } => {
+            check_int_ptr_value(addr, def_shape, "atomic_cmpxchg address")?;
+            check_int_ptr_value(expected, def_shape, "atomic_cmpxchg expected")?;
+            check_int_ptr_value(desired, def_shape, "atomic_cmpxchg desired")
+        }
         InstKind::VaStart { ap } | InstKind::VaArg { ap, .. } => {
             check_int_ptr_value(ap, def_shape, "va_list operand")
         }

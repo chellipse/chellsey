@@ -333,7 +333,7 @@ impl LoadElim {
     // What a block may write: its stores and copies, its volatile reads,
     // and whether it calls (or otherwise writes all a call may reach).
     fn summary(&mut self, insts: &[Inst]) -> Summary {
-        let mut summary = Summary { writes: Vec::new(), clobbers: false };
+        let mut summary = Summary { writes: Vec::new(), clobbers: false, barrier: false };
         for inst in insts {
             self.define_addr(&inst.kind);
             let write = match inst.kind {
@@ -357,6 +357,15 @@ impl LoadElim {
                     summary.clobbers = true;
                     continue;
                 }
+                InstKind::AtomicLoad { .. }
+                | InstKind::AtomicStore { .. }
+                | InstKind::AtomicXchg { .. }
+                | InstKind::AtomicCmpXchg { .. }
+                | InstKind::AtomicRmw { .. }
+                | InstKind::AtomicFence { .. } => {
+                    summary.barrier = true;
+                    continue;
+                }
                 InstKind::Load { .. }
                 | InstKind::IBin { .. }
                 | InstKind::ICmp { .. }
@@ -374,6 +383,10 @@ impl LoadElim {
     }
 
     fn apply(&self, summary: &Summary, facts: &mut Vec<Fact>) {
+        if summary.barrier {
+            facts.clear();
+            return;
+        }
         if summary.clobbers {
             facts.retain(|f| self.prov.private(f.at.obj));
         }
@@ -447,6 +460,15 @@ impl LoadElim {
                 facts.retain(|f| self.prov.private(f.at.obj));
                 return false;
             }
+            InstKind::AtomicLoad { .. }
+            | InstKind::AtomicStore { .. }
+            | InstKind::AtomicXchg { .. }
+            | InstKind::AtomicCmpXchg { .. }
+            | InstKind::AtomicRmw { .. }
+            | InstKind::AtomicFence { .. } => {
+                facts.clear();
+                return false;
+            }
             InstKind::IBin { .. }
             | InstKind::ICmp { .. }
             | InstKind::FBin { .. }
@@ -478,6 +500,7 @@ impl LoadElim {
 struct Summary {
     writes: Vec<Access>,
     clobbers: bool,
+    barrier: bool,
 }
 
 // The CFG walk behind `LoadElim::entry`: each block's summary, and which
@@ -870,5 +893,41 @@ mod tests {
         );
         assert_eq!(loop_reload(&|f| st(f, r(1), Value::Const(1), Type::I64)), 0);
         assert_eq!(loop_reload(&|f| call(f, 9, r(0), r(1))), 0);
+    }
+
+    // Atomic operations and fences are memory barriers: never forward a load
+    // across one (same block, dominating block, or loop back-edge).
+    #[test]
+    fn atomics_block_forwarding_in_block_diamond_and_loop() {
+        let mut f = func();
+        ld(&mut f, 2, r(0), Type::I64);
+        f.inst(InstKind::AtomicFence { order: AtomicOrder::SeqCst, signal: false });
+        ld(&mut f, 3, r(0), Type::I64);
+        f.ret(Some(r(3)));
+        assert_eq!(run(f.finish()).0, 0);
+
+        assert_eq!(
+            diamond(&|f| {
+                f.inst(InstKind::AtomicStore {
+                    addr: r(1),
+                    val: Value::Const(1),
+                    ty: Type::I64,
+                    order: AtomicOrder::Release,
+                });
+            }),
+            2
+        );
+        assert_eq!(
+            loop_reload(&|f| {
+                f.inst(InstKind::AtomicLoad {
+                    dst: RegId(9),
+                    addr: r(1),
+                    ty: Type::I64,
+                    signed: false,
+                    order: AtomicOrder::Acquire,
+                });
+            }),
+            0
+        );
     }
 }

@@ -19,9 +19,9 @@ use crate::diagnostic::Span;
 // cross-stage (`src/types.rs`); re-exported so this module stays the one-stop
 // import for HIR consumers.
 pub use crate::types::{
-    AbiParam, CastKind, DataReloc, Effect, F80, FBinOp, FPred, FpMode, FuncDecl, FuncId,
-    GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable, LabelId, Linkage, NarrowInt,
-    Signature, Signedness, Type, UbFlags,
+    AbiParam, AtomicOrder, AtomicRmwOp, CastKind, DataReloc, Effect, F80, FBinOp, FPred, FpMode,
+    FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable, LabelId,
+    Linkage, NarrowInt, Signature, Signedness, Type, UbFlags,
 };
 
 /// A single-assignment temporary, `%n`.
@@ -72,10 +72,15 @@ impl Inst {
             | InstKind::FuncAddr { dst, .. }
             | InstKind::AddrGlobal { dst, .. }
             | InstKind::LoadPtr { dst, .. }
+            | InstKind::AtomicLoad { dst, .. }
+            | InstKind::AtomicXchg { dst, .. }
+            | InstKind::AtomicCmpXchg { dst, .. }
             | InstKind::VaArg { dst, .. } => Some(*dst),
-            InstKind::Call { dst, .. } => *dst,
+            InstKind::Call { dst, .. } | InstKind::AtomicRmw { dst, .. } => *dst,
             InstKind::StoreLocal { .. }
             | InstKind::StorePtr { .. }
+            | InstKind::AtomicStore { .. }
+            | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::Trap
             | InstKind::VaStart { .. } => None,
@@ -106,7 +111,15 @@ impl InstKind {
             }
             // reads `src` as well, but the write is what orders it
             InstKind::Copy { .. } => Effect::Write,
-            InstKind::Call { .. } | InstKind::VaArg { .. } | InstKind::Trap => Effect::Opaque,
+            InstKind::Call { .. }
+            | InstKind::VaArg { .. }
+            | InstKind::Trap
+            | InstKind::AtomicLoad { .. }
+            | InstKind::AtomicStore { .. }
+            | InstKind::AtomicXchg { .. }
+            | InstKind::AtomicCmpXchg { .. }
+            | InstKind::AtomicRmw { .. }
+            | InstKind::AtomicFence { .. } => Effect::Opaque,
         }
     }
 }
@@ -245,6 +258,62 @@ pub enum InstKind {
     },
     // `trap` — `__builtin_unreachable`/`__builtin_trap` (ud2)
     Trap,
+    // Atomic 1/2/4/8-byte scalar memory operations and fences (C17 7.17).
+    // Allowed types are `I8`, `I16`, `I32`, `I64`, `Ptr`.
+    #[allow(dead_code)]
+    AtomicLoad {
+        dst: TempId,
+        addr: Value,
+        ty: Type,
+        signed: bool,
+        order: AtomicOrder,
+    },
+    #[allow(dead_code)]
+    AtomicStore {
+        addr: Value,
+        val: Value,
+        ty: Type,
+        order: AtomicOrder,
+    },
+    #[allow(dead_code)]
+    AtomicXchg {
+        dst: TempId,
+        addr: Value,
+        val: Value,
+        ty: Type,
+        signed: bool,
+        order: AtomicOrder,
+    },
+    // Returns the observed previous value at `[addr]`; equality with
+    // `expected` decides success.
+    #[allow(dead_code)]
+    AtomicCmpXchg {
+        dst: TempId,
+        addr: Value,
+        expected: Value,
+        desired: Value,
+        ty: Type,
+        signed: bool,
+        success: AtomicOrder,
+        failure: AtomicOrder,
+    },
+    // Atomic read-modify-write; `dst = Some` fetches the previous value,
+    // `dst = None` discards it (allowing `lock <op>` without a CAS loop).
+    #[allow(dead_code)]
+    AtomicRmw {
+        dst: Option<TempId>,
+        op: AtomicRmwOp,
+        addr: Value,
+        val: Value,
+        ty: Type,
+        signed: bool,
+        order: AtomicOrder,
+    },
+    #[allow(dead_code)]
+    AtomicFence {
+        order: AtomicOrder,
+        signal: bool,
+    },
     // `%dst = va_arg <param> [ap]` — fetch the next variadic argument, of
     // the ABI type `param` (never narrower than `int`), through the tag at
     // `ap` and advance it. A scalar's value is canonical as after `LoadPtr`;
@@ -582,6 +651,35 @@ fn fmt_inst(
         },
         InstKind::VaStart { ap } => write!(f, "va_start [{ap}]"),
         InstKind::Trap => write!(f, "trap"),
+        InstKind::AtomicLoad { dst, addr, ty, signed, order } => {
+            let ext = ext_label(*ty, *signed);
+            write!(f, "{dst} = atomic_load {order} {ext}{ty} [{addr}]")
+        }
+        InstKind::AtomicStore { addr, val, ty, order } => {
+            write!(f, "atomic_store {order} {ty} {val}, [{addr}]")
+        }
+        InstKind::AtomicXchg { dst, addr, val, ty, signed, order } => {
+            let ext = ext_label(*ty, *signed);
+            write!(f, "{dst} = atomic_xchg {order} {ext}{ty} [{addr}], {val}")
+        }
+        InstKind::AtomicCmpXchg { dst, addr, expected, desired, ty, signed, success, failure } => {
+            let ext = ext_label(*ty, *signed);
+            write!(
+                f,
+                "{dst} = atomic_cmpxchg {success}/{failure} {ext}{ty} [{addr}], {expected}, {desired}"
+            )
+        }
+        InstKind::AtomicRmw { dst, op, addr, val, ty, signed, order } => {
+            if let Some(dst) = dst {
+                write!(f, "{dst} = ")?;
+            }
+            let ext = ext_label(*ty, *signed);
+            write!(f, "atomic_{op} {order} {ext}{ty} [{addr}], {val}")
+        }
+        InstKind::AtomicFence { order, signal } => {
+            let kind = if *signal { "signal_fence" } else { "fence" };
+            write!(f, "atomic_{kind} {order}")
+        }
         InstKind::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
         InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
             let v = if *volatile { "volatile " } else { "" };
@@ -646,5 +744,15 @@ fn fmt_inst(
                 }
             }
         }
+    }
+}
+
+fn ext_label(ty: Type, signed: bool) -> &'static str {
+    if ty.size() == 8 {
+        ""
+    } else if signed {
+        "sext "
+    } else {
+        "zext "
     }
 }

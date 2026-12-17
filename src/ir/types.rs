@@ -5,9 +5,9 @@ use crate::diagnostic::Span;
 // cross-stage (`src/types.rs`); re-exported so this module stays the one-stop
 // import for IR consumers.
 pub use crate::types::{
-    AbiParam, CastKind, DataReloc, Effect, F80, FBinOp, FPred, FpMode, FuncDecl, FuncId,
-    GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable, Linkage, NarrowInt, Signature,
-    Signedness, Type, UbFlags,
+    AbiParam, AtomicOrder, AtomicRmwOp, CastKind, DataReloc, Effect, F80, FBinOp, FPred, FpMode,
+    FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable, Linkage,
+    NarrowInt, Signature, Signedness, Type, UbFlags,
 };
 
 /// An SSA register identity (`%{n}`) within one function.
@@ -69,10 +69,15 @@ impl Inst {
             | InstKind::FuncAddr { dst, .. }
             | InstKind::GlobalAddr { dst, .. }
             | InstKind::LoadPtr { dst, .. }
+            | InstKind::AtomicLoad { dst, .. }
+            | InstKind::AtomicXchg { dst, .. }
+            | InstKind::AtomicCmpXchg { dst, .. }
             | InstKind::VaArg { dst, .. } => Some(*dst),
-            InstKind::Call { dst, .. } => *dst,
+            InstKind::Call { dst, .. } | InstKind::AtomicRmw { dst, .. } => *dst,
             InstKind::Store { .. }
             | InstKind::StorePtr { .. }
+            | InstKind::AtomicStore { .. }
+            | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::Trap
             | InstKind::VaStart { .. } => None,
@@ -87,27 +92,35 @@ impl InstKind {
     /// The operands this instruction reads, in operand order (an indirect
     /// callee before its arguments).
     pub fn uses(&self) -> impl Iterator<Item = &Value> {
-        let (fixed, rest): ([Option<&Value>; 2], &[Value]) = match self {
+        let (fixed, rest): ([Option<&Value>; 3], &[Value]) = match self {
             InstKind::IBin { lhs, rhs, .. }
             | InstKind::ICmp { lhs, rhs, .. }
             | InstKind::FBin { lhs, rhs, .. }
-            | InstKind::FCmp { lhs, rhs, .. } => ([Some(lhs), Some(rhs)], &[]),
+            | InstKind::FCmp { lhs, rhs, .. } => ([Some(lhs), Some(rhs), None], &[]),
             InstKind::Convert { val, .. }
             | InstKind::FNeg { val, .. }
             | InstKind::Store { val, .. }
             | InstKind::LoadPtr { addr: val, .. }
+            | InstKind::AtomicLoad { addr: val, .. }
             | InstKind::VaStart { ap: val }
-            | InstKind::VaArg { ap: val, .. } => ([Some(val), None], &[]),
-            InstKind::StorePtr { addr, val, .. } => ([Some(addr), Some(val)], &[]),
-            InstKind::Copy { dst, src, .. } => ([Some(dst), Some(src)], &[]),
+            | InstKind::VaArg { ap: val, .. } => ([Some(val), None, None], &[]),
+            InstKind::StorePtr { addr, val, .. }
+            | InstKind::AtomicStore { addr, val, .. }
+            | InstKind::AtomicXchg { addr, val, .. }
+            | InstKind::AtomicRmw { addr, val, .. } => ([Some(addr), Some(val), None], &[]),
+            InstKind::AtomicCmpXchg { addr, expected, desired, .. } => {
+                ([Some(addr), Some(expected), Some(desired)], &[])
+            }
+            InstKind::Copy { dst, src, .. } => ([Some(dst), Some(src), None], &[]),
             InstKind::Load { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
             | InstKind::GlobalAddr { .. }
-            | InstKind::Trap => ([None, None], &[]),
-            InstKind::Call { callee: Callee::Direct(..), args, .. } => ([None, None], args),
+            | InstKind::AtomicFence { .. }
+            | InstKind::Trap => ([None, None, None], &[]),
+            InstKind::Call { callee: Callee::Direct(..), args, .. } => ([None, None, None], args),
             InstKind::Call { callee: Callee::Indirect { ptr, .. }, args, .. } => {
-                ([Some(ptr), None], args)
+                ([Some(ptr), None, None], args)
             }
         };
         fixed.into_iter().flatten().chain(rest)
@@ -116,27 +129,35 @@ impl InstKind {
     /// `uses`, for rewriting operands in place.
     #[allow(dead_code)]
     pub fn uses_mut(&mut self) -> impl Iterator<Item = &mut Value> {
-        let (fixed, rest): ([Option<&mut Value>; 2], &mut [Value]) = match self {
+        let (fixed, rest): ([Option<&mut Value>; 3], &mut [Value]) = match self {
             InstKind::IBin { lhs, rhs, .. }
             | InstKind::ICmp { lhs, rhs, .. }
             | InstKind::FBin { lhs, rhs, .. }
-            | InstKind::FCmp { lhs, rhs, .. } => ([Some(lhs), Some(rhs)], &mut []),
+            | InstKind::FCmp { lhs, rhs, .. } => ([Some(lhs), Some(rhs), None], &mut []),
             InstKind::Convert { val, .. }
             | InstKind::FNeg { val, .. }
             | InstKind::Store { val, .. }
             | InstKind::LoadPtr { addr: val, .. }
+            | InstKind::AtomicLoad { addr: val, .. }
             | InstKind::VaStart { ap: val }
-            | InstKind::VaArg { ap: val, .. } => ([Some(val), None], &mut []),
-            InstKind::StorePtr { addr, val, .. } => ([Some(addr), Some(val)], &mut []),
-            InstKind::Copy { dst, src, .. } => ([Some(dst), Some(src)], &mut []),
+            | InstKind::VaArg { ap: val, .. } => ([Some(val), None, None], &mut []),
+            InstKind::StorePtr { addr, val, .. }
+            | InstKind::AtomicStore { addr, val, .. }
+            | InstKind::AtomicXchg { addr, val, .. }
+            | InstKind::AtomicRmw { addr, val, .. } => ([Some(addr), Some(val), None], &mut []),
+            InstKind::AtomicCmpXchg { addr, expected, desired, .. } => {
+                ([Some(addr), Some(expected), Some(desired)], &mut [])
+            }
+            InstKind::Copy { dst, src, .. } => ([Some(dst), Some(src), None], &mut []),
             InstKind::Load { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
             | InstKind::GlobalAddr { .. }
-            | InstKind::Trap => ([None, None], &mut []),
-            InstKind::Call { callee: Callee::Direct(..), args, .. } => ([None, None], args),
+            | InstKind::AtomicFence { .. }
+            | InstKind::Trap => ([None, None, None], &mut []),
+            InstKind::Call { callee: Callee::Direct(..), args, .. } => ([None, None, None], args),
             InstKind::Call { callee: Callee::Indirect { ptr, .. }, args, .. } => {
-                ([Some(ptr), None], args)
+                ([Some(ptr), None, None], args)
             }
         };
         fixed.into_iter().flatten().chain(rest)
@@ -159,6 +180,12 @@ impl InstKind {
             | InstKind::GlobalAddr { .. }
             | InstKind::LoadPtr { .. }
             | InstKind::StorePtr { .. }
+            | InstKind::AtomicLoad { .. }
+            | InstKind::AtomicStore { .. }
+            | InstKind::AtomicXchg { .. }
+            | InstKind::AtomicCmpXchg { .. }
+            | InstKind::AtomicRmw { .. }
+            | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. }
             | InstKind::VaArg { .. }
@@ -184,6 +211,12 @@ impl InstKind {
             | InstKind::GlobalAddr { .. }
             | InstKind::LoadPtr { .. }
             | InstKind::StorePtr { .. }
+            | InstKind::AtomicLoad { .. }
+            | InstKind::AtomicStore { .. }
+            | InstKind::AtomicXchg { .. }
+            | InstKind::AtomicCmpXchg { .. }
+            | InstKind::AtomicRmw { .. }
+            | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. }
             | InstKind::VaArg { .. }
@@ -207,10 +240,15 @@ impl InstKind {
             | InstKind::FuncAddr { dst, .. }
             | InstKind::GlobalAddr { dst, .. }
             | InstKind::LoadPtr { dst, .. }
+            | InstKind::AtomicLoad { dst, .. }
+            | InstKind::AtomicXchg { dst, .. }
+            | InstKind::AtomicCmpXchg { dst, .. }
             | InstKind::VaArg { dst, .. } => Some(dst),
-            InstKind::Call { dst, .. } => dst.as_mut(),
+            InstKind::Call { dst, .. } | InstKind::AtomicRmw { dst, .. } => dst.as_mut(),
             InstKind::Store { .. }
             | InstKind::StorePtr { .. }
+            | InstKind::AtomicStore { .. }
+            | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::Trap
             | InstKind::VaStart { .. } => None,
@@ -230,7 +268,12 @@ impl InstKind {
             | InstKind::FBin { ty, .. }
             | InstKind::FNeg { ty, .. }
             | InstKind::Load { ty, .. }
-            | InstKind::LoadPtr { ty, .. } => Some(*ty),
+            | InstKind::LoadPtr { ty, .. }
+            | InstKind::AtomicLoad { ty, .. }
+            | InstKind::AtomicXchg { ty, .. }
+            | InstKind::AtomicCmpXchg { ty, .. } => Some(*ty),
+            InstKind::AtomicRmw { dst: Some(_), ty, .. } => Some(*ty),
+            InstKind::AtomicRmw { dst: None, .. } => None,
             InstKind::ICmp { .. } | InstKind::FCmp { .. } => Some(Type::I32),
             InstKind::Convert { kind, .. } => Some(match kind {
                 CastKind::Sext8 | CastKind::Zext8 => Type::I8,
@@ -253,6 +296,8 @@ impl InstKind {
             InstKind::VaArg { param, .. } => Some(agg_as_ptr(param.ty())),
             InstKind::Store { .. }
             | InstKind::StorePtr { .. }
+            | InstKind::AtomicStore { .. }
+            | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. }
             | InstKind::Trap => None,
@@ -283,7 +328,15 @@ impl InstKind {
             | InstKind::StorePtr { .. }
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. } => Effect::Write,
-            InstKind::Call { .. } | InstKind::VaArg { .. } | InstKind::Trap => Effect::Opaque,
+            InstKind::Call { .. }
+            | InstKind::VaArg { .. }
+            | InstKind::Trap
+            | InstKind::AtomicLoad { .. }
+            | InstKind::AtomicStore { .. }
+            | InstKind::AtomicXchg { .. }
+            | InstKind::AtomicCmpXchg { .. }
+            | InstKind::AtomicRmw { .. }
+            | InstKind::AtomicFence { .. } => Effect::Opaque,
         }
     }
 }
@@ -414,6 +467,51 @@ pub enum InstKind {
     },
     // `trap` — `__builtin_unreachable`/`__builtin_trap` (ud2)
     Trap,
+    // Atomic 1/2/4/8-byte scalar memory operations and fences.
+    AtomicLoad {
+        dst: RegId,
+        addr: Value,
+        ty: Type,
+        signed: bool,
+        order: AtomicOrder,
+    },
+    AtomicStore {
+        addr: Value,
+        val: Value,
+        ty: Type,
+        order: AtomicOrder,
+    },
+    AtomicXchg {
+        dst: RegId,
+        addr: Value,
+        val: Value,
+        ty: Type,
+        signed: bool,
+        order: AtomicOrder,
+    },
+    AtomicCmpXchg {
+        dst: RegId,
+        addr: Value,
+        expected: Value,
+        desired: Value,
+        ty: Type,
+        signed: bool,
+        success: AtomicOrder,
+        failure: AtomicOrder,
+    },
+    AtomicRmw {
+        dst: Option<RegId>,
+        op: AtomicRmwOp,
+        addr: Value,
+        val: Value,
+        ty: Type,
+        signed: bool,
+        order: AtomicOrder,
+    },
+    AtomicFence {
+        order: AtomicOrder,
+        signal: bool,
+    },
     VaArg {
         dst: RegId,
         ap: Value,
@@ -816,6 +914,35 @@ fn fmt_inst(
         InstKind::Copy { dst, src, size } => write!(f, "copy {size}, [{dst}], [{src}]"),
         InstKind::VaStart { ap } => write!(f, "va_start [{ap}]"),
         InstKind::Trap => write!(f, "trap"),
+        InstKind::AtomicLoad { dst, addr, ty, signed, order } => {
+            let ext = ext_label(*ty, *signed);
+            write!(f, "{dst} = atomic_load {order} {ext}{ty} [{addr}]")
+        }
+        InstKind::AtomicStore { addr, val, ty, order } => {
+            write!(f, "atomic_store {order} {ty} {val}, [{addr}]")
+        }
+        InstKind::AtomicXchg { dst, addr, val, ty, signed, order } => {
+            let ext = ext_label(*ty, *signed);
+            write!(f, "{dst} = atomic_xchg {order} {ext}{ty} [{addr}], {val}")
+        }
+        InstKind::AtomicCmpXchg { dst, addr, expected, desired, ty, signed, success, failure } => {
+            let ext = ext_label(*ty, *signed);
+            write!(
+                f,
+                "{dst} = atomic_cmpxchg {success}/{failure} {ext}{ty} [{addr}], {expected}, {desired}"
+            )
+        }
+        InstKind::AtomicRmw { dst, op, addr, val, ty, signed, order } => {
+            if let Some(dst) = dst {
+                write!(f, "{dst} = ")?;
+            }
+            let ext = ext_label(*ty, *signed);
+            write!(f, "atomic_{op} {order} {ext}{ty} [{addr}], {val}")
+        }
+        InstKind::AtomicFence { order, signal } => {
+            let kind = if *signal { "signal_fence" } else { "fence" };
+            write!(f, "atomic_{kind} {order}")
+        }
         InstKind::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
         InstKind::Call { dst, callee, args, varargs } => {
             if let Some(dst) = dst {
@@ -861,6 +988,16 @@ fn fmt_inst(
                 }
             }
         }
+    }
+}
+
+fn ext_label(ty: Type, signed: bool) -> &'static str {
+    if ty.size() == 8 {
+        ""
+    } else if signed {
+        "sext "
+    } else {
+        "zext "
     }
 }
 

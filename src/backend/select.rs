@@ -932,6 +932,12 @@ fn vcfg_supported_inst(kind: &InstKind) -> bool {
         // same TransportPlan (stage/outgoing) whatever the argument kinds.
         InstKind::Call { .. } => true,
         InstKind::VaStart { .. } | InstKind::VaArg { .. } => true,
+        InstKind::AtomicLoad { .. }
+        | InstKind::AtomicStore { .. }
+        | InstKind::AtomicXchg { .. }
+        | InstKind::AtomicCmpXchg { .. }
+        | InstKind::AtomicRmw { .. }
+        | InstKind::AtomicFence { .. } => false,
     }
 }
 
@@ -1068,6 +1074,12 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                     VInstKind::VaArg { dst: vdst(*dst, &classes), ap: operand(ap)?, param: *param }
                 }
                 InstKind::Trap => VInstKind::Trap,
+                InstKind::AtomicLoad { .. }
+                | InstKind::AtomicStore { .. }
+                | InstKind::AtomicXchg { .. }
+                | InstKind::AtomicCmpXchg { .. }
+                | InstKind::AtomicRmw { .. }
+                | InstKind::AtomicFence { .. } => return None,
             };
             insts.push(VInst { kind, span: inst.span.clone() });
         }
