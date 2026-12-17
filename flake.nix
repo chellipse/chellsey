@@ -123,9 +123,15 @@
               tree-crasher-c
               pkgs.git
               pkgs.coreutils # timeout(1) in the crash-fuzzing harness
+              pkgs.csmith # random-program differential campaign (BSD)
+              pkgs.util-linux # prlimit(1): the campaign's per-child memory caps
             ]
             // {
               CHELLSEY_FUZZ_SHELL = "1";
+              # csmith.h and the safe-math headers its programs #include.
+              # The second reference is REFCLANG (unwrapped, from shellAttrs),
+              # so no cc-wrapper hardening such as -fwrapv reaches it.
+              CSMITH_INCLUDE = "${pkgs.csmith}/include";
             }
           );
           # fuzz/gen: the Haskell random C program generator (see

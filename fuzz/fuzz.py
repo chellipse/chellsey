@@ -10,6 +10,39 @@
                              interestingness check; a corpus file yields a recipe
   derive ORIG REDUCED        compute an edit recipe turning ORIG into REDUCED
   materialize [RECIPE...]    rebuild recipes into fuzz/cache/materialized/ (--check runs them)
+  csmith [--count N] [--minutes M] [-j J] [--reduce] [--self-test]
+                             Csmith differential campaign; findings in fuzz/findings/csmith/
+
+Csmith campaign. Each seed's program must first be a clean reference: gcc -O0
+and clang -O0 agree on its exit status and stdout (Csmith prints a checksum)
+within --run-timeout, and gcc -O1's UBSan+ASan build reports nothing and
+agrees too; otherwise it is discarded (counted by reason). chellsey then
+compiles, links and runs it under every flag set (--flags, repeatable), each
+judged ok / wrong-output / compile-crash / compile-reject / compile-timeout /
+run-crash / run-timeout. A failing seed lands in
+fuzz/findings/csmith/<verdict>/<signature>/<seed>/ (prog.c, csmith.txt,
+command.txt to reproduce, reference.txt, verdicts.txt, chellsey-<flags>.txt,
+summary.txt): crashes and rejects by message, wrong output, run crashes and
+timeouts by which flag sets fail (`wrong-output/O2+passes`, `.../all`). Only
+--keep seeds per bucket are written; the rest are counted.
+
+  fuzz.py csmith --self-test          fake compilers prove each verdict is seen
+  fuzz.py csmith --minutes 60 -j 6    resumes where the last run stopped
+  fuzz.py csmith --seed 5000 --count 300 --binary path/to/chellsey
+  fuzz.py csmith --count 0 --reduce   C-Vise each bucket's first seed (once), into
+                                      its reduced.c; with fuzzing, after it
+
+fuzz/findings/csmith/state.json holds the resume point and running totals
+(--reset starts over, deleting the csmith findings), summary.json the totals
+and every bucket with a reproducer path. Ctrl-C (or SIGTERM) kills the seeds
+in flight, saves the state and prints the summary; those seeds are redone
+next time. Memory: every chellsey and every binary runs under prlimit
+--as=--mem-gib (4 GiB), the sanitized screen under ASan's hard_rss_limit_mb
+instead (it cannot take an address-space cap), and every child has a timeout.
+
+Overnight: `fuzz/overnight.sh --hours 8` rotates this campaign with `crash`
+and fuzz/gen's generator inside one memory-capped systemd scope; see its
+header.
 
 run_tests.py only sees c_test_files/, so recipes run here instead:
 `fuzz.py materialize --check` prints PASS/FAIL per recipe (PASS once its bug
@@ -36,18 +69,22 @@ provides cvise, tree-crasher-c and run.py's REFCC/REFCC_FLAGS.
 
 import argparse
 import concurrent.futures
+import dataclasses
 import difflib
 import hashlib
+import itertools
 import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,6 +97,7 @@ RECIPES = FUZZ / "recipes"
 RUN_PY = ROOT / "run.py"
 BIN = ROOT / "target" / "fuzz" / "chellsey"
 COMPILE_TIMEOUT = 10  # seconds per chellsey/gcc compile, as run.py's STAGE_TIMEOUT
+MEM_LIMIT = 4 << 30  # bytes of address space a chellsey or a binary it built may take
 
 if os.environ.get("CHELLSEY_FUZZ_SHELL") != "1":
     me = Path(__file__).resolve()
@@ -442,10 +480,12 @@ def crash(minutes, jobs, ignore):
         d.mkdir(parents=True, exist_ok=True)
     # re-file earlier findings against this build: fixed bugs drop out, and
     # a refined signature regroups them
-    for i, old in enumerate(sorted(FINDINGS.glob("*/input.c"))):
+    # (only its own <hash>/ directories: fuzz/findings/csmith/ and the rest stay)
+    ours = [d for d in FINDINGS.iterdir() if d.is_dir() and re.fullmatch(r"[0-9a-f]{12}", d.name)]
+    for i, old in enumerate(sorted(d / "input.c" for d in ours if (d / "input.c").is_file())):
         os.replace(old, raw / f"tree-crasher-old{i}.out")
         os.utime(raw / f"tree-crasher-old{i}.out", (0, 0))
-    for old in FINDINGS.iterdir():
+    for old in ours:
         if old.is_dir():
             for f in old.iterdir():
                 f.unlink()
@@ -518,23 +558,31 @@ def interesting(mode, src: Path, target) -> bool:
         return gcc_ok(src, [*std_flags(std), *iso, "-fsyntax-only"])
     # miscompile: no uninitialized reads and no UB (which run.py's sanitizer
     # screen turns into exits 7/8), and still differing from gcc
+    if not ub_guard(src, std_flags(std)):
+        return False
+    env = {**os.environ, "CC_BIN": str(BIN)}
+    return run([sys.executable, RUN_PY, src], 300, env=env)[0] == 5
+
+
+def ub_guard(src: Path, flags, run_timeout=5) -> bool:
+    """The static half of a miscompile reduction's UB screen: gcc -O2 finds
+    no uninitialized read, missing return or out-of-bounds access, and the
+    program behaves the same whether its locals start zeroed or patterned.
+    Reductions need it on top of the sanitizers, which miss such reads."""
     checks = ["-Wall", "-Werror=uninitialized", "-Werror=maybe-uninitialized",
               "-Werror=return-type", "-Werror=sequence-point", "-Werror=array-bounds",
               "-Werror=aggressive-loop-optimizations"]
-    if not gcc_ok(src, [*std_flags(std), "-O2", *checks, "-c", "-o", "/dev/null"]):
+    if not gcc_ok(src, [*flags, "-O2", *checks, "-c", "-o", "/dev/null"]):
         return False
     with tempfile.TemporaryDirectory() as tmp:
         seen = set()
         for init in ("zero", "pattern"):
             exe = Path(tmp) / init
-            if not gcc_ok(src, [*std_flags(std), "-fuse-ld=mold", "-O0",
+            if not gcc_ok(src, [*flags, "-fuse-ld=mold", "-O0",
                                 f"-ftrivial-auto-var-init={init}", "-o", exe]):
                 return False
-            seen.add(run([exe], 5)[:3])
-        if len(seen) != 1:  # the program reads something uninitialized
-            return False
-    env = {**os.environ, "CC_BIN": str(BIN)}
-    return run([sys.executable, RUN_PY, src], 300, env=env)[0] == 5
+            seen.add(run(["prlimit", f"--as={MEM_LIMIT}", "--", exe], run_timeout)[:3])
+        return len(seen) == 1  # else the program reads something uninitialized
 
 
 def reduce(file: Path, mode, name, jobs):
@@ -681,6 +729,662 @@ def materialize(paths, out: Path, check: bool, jobs: int):
     return 0 if all(results) else 1
 
 
+# -- csmith differential campaign --------------------------------------------
+
+CSMITH = FINDINGS / "csmith"
+CSMITH_INCLUDE = os.environ.get("CSMITH_INCLUDE", "")
+REFCLANG = os.environ.get("REFCLANG", "")
+REFCLANG_FLAGS = shlex.split(os.environ.get("REFCLANG_FLAGS", ""))
+FLAG_SETS = ("-O0", "-O2", "--passes=default --regalloc-stress=spill-all",
+             "--regalloc-stress=restricted3", "--regalloc-stress=shuffle:42 --passes=default",
+             "--virtual-cfg")
+# Csmith option profiles, used in turn by seed (seed % len). Its defaults
+# leave out everything chellsey lacks (__int128 is off; packed structs and
+# the rest compile) except one thing: chellsey rejects a pointer conversion
+# between signed and unsigned pointees (`int *` = `unsigned int *`), which
+# gcc only warns about: 135 of seeds 1-200 with pointers on (measured
+# 2026-12-17), 0 of 200 with --no-pointers. So half the seeds go without
+# pointers, and the other half keep testing pointer code.
+CSMITH_PROFILES = ((), ("--no-pointers",))
+# as run.py links: libm (csmith's float wrappers call fabs, which gcc inlines
+# and chellsey may not) and libatomic, both only as needed
+LINK_LIBS = ("-Wl,--push-state,--as-needed", "-lm", "-latomic", "-Wl,--pop-state")
+OUTPUT_LIMIT = 64 << 20  # bytes a child may write (RLIMIT_FSIZE): its stdout/stderr go to files
+SANITIZER_REPORT = re.compile(r"^\S+:\d+:\d+: runtime error: |^==\d+==ERROR: \w+Sanitizer", re.M)
+LIVE = set()  # children in flight, so a signal can kill them
+LIVE_LOCK = threading.Lock()
+STOP = threading.Event()
+
+
+class Interrupted(Exception):
+    """The campaign is stopping: a signal arrived while a seed was in flight."""
+
+
+def kill(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def limited(cmd, timeout, tmp: Path, mem=MEM_LIMIT, env=None):
+    """(returncode, stdout, stderr, seconds) of `cmd` under prlimit: at most
+    `mem` bytes of address space (None for a sanitized binary, which needs
+    terabytes of shadow), at most OUTPUT_LIMIT bytes of output (to files in
+    `tmp`), and `timeout` seconds; returncode is None on a timeout (the whole
+    process group is killed) and negative for a signal. prlimit(1), not
+    preexec_fn, which is unsafe with worker threads."""
+    caps = [f"--fsize={OUTPUT_LIMIT}"] + ([f"--as={mem}"] if mem else [])
+    if STOP.is_set():
+        raise Interrupted
+    fo, out_path = tempfile.mkstemp(dir=tmp, prefix="out-")
+    fe, err_path = tempfile.mkstemp(dir=tmp, prefix="err-")
+    start = time.monotonic()
+    try:
+        p = subprocess.Popen(["prlimit", *caps, "--", *map(str, cmd)], stdin=subprocess.DEVNULL,
+                             stdout=fo, stderr=fe, start_new_session=True, env=env)
+    finally:
+        os.close(fo)
+        os.close(fe)
+    with LIVE_LOCK:
+        LIVE.add(p)
+    if STOP.is_set():
+        kill(p)
+    try:
+        code = p.wait(timeout)
+    except subprocess.TimeoutExpired:
+        kill(p)
+        p.wait()
+        code = None
+    finally:
+        with LIVE_LOCK:
+            LIVE.discard(p)
+    secs = time.monotonic() - start
+    out, err = Path(out_path).read_bytes(), Path(err_path).read_bytes()
+    os.unlink(out_path)
+    os.unlink(err_path)
+    if STOP.is_set():
+        raise Interrupted
+    return code, out, err, secs
+
+
+@dataclass(frozen=True)
+class Campaign:
+    bin: str
+    flag_sets: tuple = FLAG_SETS
+    csmith_profiles: tuple = CSMITH_PROFILES
+    mem: int = MEM_LIMIT
+    compile_timeout: float = 60  # per chellsey compile and link
+    ref_timeout: float = 120  # per reference build (the sanitized -O1 one is the slow one)
+    run_timeout: float = 5  # per reference run; slower programs are discarded
+    run_factor: float = 20  # chellsey's binaries get this multiple of the reference's time,
+    run_floor: float = 10  # but never less than this
+
+
+def flag_label(flags: str) -> str:
+    """A flag set's short name, for bucket names: `passes,spill-all`."""
+    parts = []
+    for t in shlex.split(flags):
+        t = t.lstrip("-").removeprefix("regalloc-stress=")
+        parts.append("passes" if t == "passes=default" else t.replace("=", ":"))
+    return re.sub(r"[^\w.:,-]", "_", ",".join(parts)) or "plain"
+
+
+def slug(sig: str) -> str:
+    """A signature as a directory name: readable, and unique by its hash."""
+    return re.sub(r"[^\w.,:+-]+", "_", sig).strip("_")[:72] + "-" + sha256(sig.encode())[:8]
+
+
+def csmith_version() -> str:
+    return subprocess.run(["csmith", "--version"], stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+def reference(c: Campaign, src: Path, tmp: Path):
+    """The reference behaviour of one program, {exit, stdout, secs, ...}, if
+    gcc -O0 and clang -O0 agree on it in time and gcc -O1's UBSan+ASan build
+    reports nothing and behaves the same; else why the program is discarded."""
+    common = ["-std=gnu23", "-w", "-I", CSMITH_INCLUDE, "-fuse-ld=mold", src, *LINK_LIBS]
+    builds = [("gcc", [REFCC, *REFCC_FLAGS, *common, "-O0"]),
+              ("clang", [REFCLANG, *REFCLANG_FLAGS, *common, "-O0"]),
+              ("screen", [REFCC, *REFCC_FLAGS, *common, "-O1", "-fsanitize=undefined,address",
+                          "-fno-sanitize-recover=all"])]
+    runs = {}
+    for name, cmd in builds:  # each run right after its build: a slow program costs one build
+        code = limited([*cmd, "-o", tmp / f"ref-{name}"], c.ref_timeout, tmp, c.mem)[0]
+        if code != 0:
+            return "ref-build-timeout" if code is None else "ref-build-failed"
+        if name == "screen":
+            break
+        code, out, _, secs = limited([tmp / f"ref-{name}"], c.run_timeout, tmp, c.mem)
+        if code is None:
+            return "ref-timeout"
+        if code < 0:
+            return "ref-crash"
+        runs[name] = (code, out, secs)
+    if runs["gcc"][:2] != runs["clang"][:2]:
+        return "ref-disagree: gcc %s %r, clang %s %r" % (
+            runs["gcc"][0], runs["gcc"][1][:60], runs["clang"][0], runs["clang"][1][:60])
+    # ASan reserves terabytes of address space, so instead of RLIMIT_AS its
+    # own RSS cap (and the timeout) bound the screen; options as run.py's
+    env = {k: v for k, v in os.environ.items() if not k.endswith("SAN_OPTIONS")}
+    env["ASAN_OPTIONS"] = f"detect_leaks=0:hard_rss_limit_mb={c.mem >> 20}"
+    code, out, err, _ = limited([tmp / "ref-screen"], 4 * c.run_timeout, tmp, None, env)
+    text = err.decode(errors="replace")
+    if code is None:
+        return "screen-timeout"
+    if "rss limit exhausted" in text:
+        return "screen-oom"
+    if m := SANITIZER_REPORT.search(text):
+        return "ub-screen: " + text[m.start():].split("\n", 1)[0][:200]
+    if (code, out) != runs["gcc"][:2]:
+        return "screen-differs"
+    return {"exit": code, "stdout": out, "secs": max(runs["gcc"][2], runs["clang"][2]),
+            "gcc_secs": runs["gcc"][2], "clang_secs": runs["clang"][2]}
+
+
+def chellsey_case(c: Campaign, src: Path, tmp: Path, flags: str, ref) -> dict:
+    """Compile, link and run `src` with chellsey under one flag set; its
+    verdict against the reference, with what a finding needs to show."""
+    d = Path(tempfile.mkdtemp(dir=tmp, prefix="ch-"))
+    obj, exe = d / "prog.o", d / "prog"
+    names = {str(src): "prog.c", str(obj): "prog.o", str(exe): "./prog"}
+    compile_cmd = [c.bin, *shlex.split(flags), "-w", "-I", CSMITH_INCLUDE, src, "-o", obj]
+    link_cmd = [REFCC, *REFCC_FLAGS, "-fuse-ld=mold", "-z", "noexecstack", obj, *LINK_LIBS, "-o", exe]
+    shown = [shlex.join(names.get(str(a), str(a)) for a in cmd) for cmd in (compile_cmd, link_cmd)]
+    rec = {"flags": flags, "label": flag_label(flags), "verdict": "ok", "signature": "",
+           "commands": shown}
+
+    def done(v, sig=""):
+        rec.update(verdict=v, signature=sig)
+        return rec
+
+    code, _, err, secs = limited(compile_cmd, c.compile_timeout, tmp, c.mem)
+    rec["compile_secs"] = round(secs, 2)
+    rec["compile_stderr"] = ANSI.sub("", err[:65536].decode(errors="replace"))
+    kind, msg = verdict(code, err)
+    if kind == "timeout":
+        return done("compile-timeout")
+    if code and "memory allocation of" in rec["compile_stderr"]:
+        return done("compile-crash", f"out of memory (address space capped at {c.mem >> 20} MiB)")
+    if kind == "crash":
+        return done("compile-crash", msg)
+    if kind in ("tbd", "reject"):  # every type name masked: one rule, one bucket
+        return done("compile-reject", re.sub(r"`[^`]*`", "`_`", msg))
+    if not obj.is_file():
+        return done("compile-crash", "exit 0 without an object")
+    if ref is None:  # compile only (a reduction's quick check of a compile bucket)
+        return rec
+    code, _, err, _ = limited(link_cmd, c.compile_timeout, tmp, c.mem)
+    if code != 0:
+        lines = ANSI.sub("", err.decode(errors="replace")).strip().splitlines() or ["?"]
+        return done("compile-crash", "link failed: " + norm(next((ln for ln in lines if "error" in ln), lines[0])))
+    limit = max(c.run_floor, c.run_factor * ref["secs"])
+    code, out, _, secs = limited([exe], limit, tmp, c.mem)
+    rec.update(exit=code, stdout=out[:65536].decode(errors="replace"), run_secs=round(secs, 2),
+               run_limit=round(limit, 1))
+    if code is None:
+        return done("run-timeout")
+    if code < 0:
+        try:
+            return done("run-crash", signal.Signals(-code).name)
+        except ValueError:
+            return done("run-crash", f"signal {-code}")
+    if code != ref["exit"] or out != ref["stdout"]:
+        return done("wrong-output")
+    return rec
+
+
+def seed_buckets(results, flag_sets) -> dict:
+    """The buckets one seed's failing flag sets fall into: crashes and
+    rejects by their signature, everything else by which flag sets fail."""
+    groups = {}
+    for r in results:
+        if r["verdict"] != "ok":
+            groups.setdefault((r["verdict"], r["signature"]), []).append(r["label"])
+    out = {}
+    for (v, sig), labels in groups.items():
+        which = "all" if len(labels) == len(flag_sets) > 1 else "+".join(labels)
+        name = slug(sig) if v in ("compile-crash", "compile-reject") else (
+            f"{sig}@{which}" if v == "run-crash" else which)
+        out[f"{v}/{name}"] = {"verdict": v, "signature": sig or which, "labels": labels}
+    return out
+
+
+def csmith_seed(c: Campaign, seed: int, mutate=None) -> dict:
+    """Generate, screen and test one seed, in a temp dir of its own that is
+    gone afterwards. `mutate` edits the program first (for --self-test)."""
+    tmp = Path(tempfile.mkdtemp(prefix=f"chellsey-csmith-{seed}-"))
+    try:
+        src = tmp / "prog.c"
+        profile = c.csmith_profiles[seed % len(c.csmith_profiles)]
+        gen = ["csmith", "--seed", str(seed), *profile, "-o"]
+        if limited([*gen, src], 120, tmp, c.mem)[0] != 0 or not src.is_file():
+            return {"seed": seed, "status": "discard", "reason": "csmith-failed"}
+        if mutate:
+            src.write_text(mutate(src.read_text()))
+        ref = reference(c, src, tmp)
+        if isinstance(ref, str):
+            reason, _, detail = ref.partition(": ")
+            return {"seed": seed, "status": "discard", "reason": reason, "detail": detail}
+        results = [chellsey_case(c, src, tmp, f, ref) for f in c.flag_sets]
+        buckets = seed_buckets(results, c.flag_sets)
+        return {"seed": seed, "status": "finding" if buckets else "ok",
+                "csmith": shlex.join([*gen, "prog.c"]), "program": src.read_bytes() if buckets else b"",
+                "ref": ref, "results": results, "buckets": buckets}
+    except Interrupted:
+        return {"seed": seed, "status": "interrupted"}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def write_finding(d: Path, res, key, bucket, c: Campaign, meta):
+    d.mkdir(parents=True, exist_ok=True)
+    ref = res["ref"]
+    (d / "prog.c").write_bytes(res["program"])
+    (d / "csmith.txt").write_text(f"{meta['csmith']}\n$ {res['csmith']}\n")
+    (d / "reference.txt").write_text(
+        f"gcc -O0 ({ref['gcc_secs']:.2f}s) and clang -O0 ({ref['clang_secs']:.2f}s) agree; "
+        f"gcc -O1 UBSan+ASan screen clean\nexit {ref['exit']}\nstdout:\n"
+        + ref["stdout"].decode(errors="replace"))
+    verdicts, cmds = [], [
+        "# in this directory, inside `nix develop .#fuzz` (which sets REFCC/REFCC_FLAGS):"]
+    for r in res["results"]:
+        verdicts.append(f"{r['label']:24} {r['verdict']} {r['signature']}".rstrip())
+        if r["verdict"] == "ok":
+            continue
+        compile_cmd, link_cmd = r["commands"]
+        cmds += ["", f"# {r['label']}: {r['verdict']} {r['signature']}".rstrip(), compile_cmd,
+                 link_cmd.replace(shlex.join([REFCC, *REFCC_FLAGS]), '"$REFCC" $REFCC_FLAGS'),
+                 f"( ulimit -v {c.mem >> 10}; timeout {r.get('run_limit', c.run_floor)} ./prog; echo exit $? )"]
+        body = [f"$ {compile_cmd}", f"compile: {r['compile_secs']}s", r["compile_stderr"]]
+        if "exit" in r:
+            body += [f"run: exit {r['exit']} after {r['run_secs']}s (limit {r['run_limit']}s)",
+                     "stdout:", r["stdout"]]
+        (d / f"chellsey-{r['label']}.txt").write_text("\n".join(body) + "\n")
+    (d / "verdicts.txt").write_text("\n".join(verdicts) + "\n")
+    (d / "command.txt").write_text("\n".join(cmds) + "\n")
+    (d / "summary.txt").write_text(
+        f"seed {res['seed']}: {key} [{', '.join(bucket['labels'])}] {bucket['signature']}\n")
+
+
+def disk_ok(min_free_gb) -> bool:
+    paths = [CSMITH if CSMITH.is_dir() else FUZZ, Path(tempfile.gettempdir())]
+    return all(shutil.disk_usage(p).free >= min_free_gb * 2**30 for p in paths)
+
+
+def load_state():
+    p = CSMITH / "state.json"
+    if p.is_file():
+        return json.loads(p.read_text())
+    return {"next_seed": 1, "done": [], "seeds": 0, "ok": 0, "findings": 0, "discarded": {},
+            "buckets": {}, "seconds": 0.0, "runs": []}
+
+
+def save_state(state, c: Campaign, meta):
+    def put(name, data):
+        tmp = CSMITH / f".{name}.tmp"
+        tmp.write_text(json.dumps(data, indent=1))
+        os.replace(tmp, CSMITH / name)
+    put("state.json", state)
+    put("summary.json", {
+        "seeds": state["seeds"], "ok": state["ok"], "seeds_with_findings": state["findings"],
+        "discarded": state["discarded"], "discard_examples": state.get("discard_examples", {}),
+        "seeds_per_minute": round(60 * state["seeds"] / max(state["seconds"], 1), 2),
+        "buckets": {k: {**b, "reproducer": str(CSMITH / k / str(b["kept"][0])) if b["kept"] else None}
+                    for k, b in sorted(state["buckets"].items(), key=lambda kv: -kv[1]["count"])},
+        "next_seed": state["next_seed"], "csmith": meta["csmith"],
+        "csmith_profiles": [shlex.join(p) for p in c.csmith_profiles],
+        "flag_sets": list(c.flag_sets), "chellsey": c.bin, "chellsey_sha256": meta["sha256"],
+        "runs": state["runs"]})
+
+
+def status_line(state, run_seeds, run_secs) -> str:
+    disc = state["discarded"]
+    finds = ", ".join(f"{k} {b['count']}" for k, b in
+                      sorted(state["buckets"].items(), key=lambda kv: -kv[1]["count"]))
+    return (f"[{time.strftime('%H:%M:%S')}] seeds {state['seeds']} "
+            f"({60 * run_seeds / max(run_secs, 1):.1f}/min) | discarded {sum(disc.values())}"
+            + (f" ({', '.join(f'{k} {v}' for k, v in sorted(disc.items()))})" if disc else "")
+            + f" | ok {state['ok']} | findings: {finds or 'none'}")
+
+
+def csmith_preflight():
+    missing = [what for what, ok in (
+        ("csmith", shutil.which("csmith")), ("prlimit", shutil.which("prlimit")),
+        ("CSMITH_INCLUDE/csmith.h", CSMITH_INCLUDE and (Path(CSMITH_INCLUDE) / "csmith.h").is_file()),
+        ("REFCLANG", REFCLANG)) if not ok]
+    if missing:
+        sys.exit(f"missing {', '.join(missing)}: re-enter `nix develop .#fuzz` (flake.nix changed?)")
+
+
+def csmith_campaign(a) -> int:
+    if a.status:
+        state = load_state()
+        report(state, state["seeds"], state["seconds"])
+        return 0
+    csmith_preflight()
+    binary = str(a.binary.resolve()) if a.binary else (build() and str(BIN))
+    if a.self_test:
+        return csmith_self_test(binary)
+    if a.reset and CSMITH.is_dir():
+        shutil.rmtree(CSMITH)
+    CSMITH.mkdir(parents=True, exist_ok=True)
+    if not disk_ok(a.min_free_gb):
+        sys.exit(f"less than {a.min_free_gb} GiB free under {CSMITH} or {tempfile.gettempdir()}: not starting")
+    profiles = tuple(tuple(shlex.split(o)) for o in a.csmith_opts) if a.csmith_opts else CSMITH_PROFILES
+    c = Campaign(binary, tuple(a.flags or FLAG_SETS), profiles,
+                 mem=a.mem_gib << 30, compile_timeout=a.compile_timeout,
+                 ref_timeout=max(a.compile_timeout, 120), run_timeout=a.run_timeout)
+    meta = {"csmith": "; ".join(csmith_version().splitlines()),
+            "sha256": sha256(Path(binary).read_bytes())}
+    state = load_state()
+    if a.seed is not None and a.seed > state["next_seed"]:  # skip ahead: the resume point moves too
+        state["next_seed"] = a.seed
+        state["done"] = [s for s in state["done"] if s > a.seed]
+    start = state["next_seed"] if a.seed is None else a.seed
+    done_before = set(state["done"])
+    seeds = (s for s in itertools.count(start) if s not in done_before)
+    if a.count is not None:
+        seeds = itertools.islice(seeds, a.count)
+    shown = [shlex.join(p) or "(defaults)" for p in c.csmith_profiles]
+    run = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "first_seed": start, "seeds": 0,
+           "chellsey_sha256": meta["sha256"], "csmith_profiles": shown,
+           "flag_sets": list(c.flag_sets), "jobs": a.jobs}
+    state["runs"].append(run)
+    print(f"csmith campaign: seeds from {start}, {a.jobs} jobs, {meta['csmith']}, "
+          f"options by seed: {' / '.join(shown)}\n  chellsey {binary} under: "
+          + " | ".join(c.flag_sets), flush=True)
+
+    def on_signal(signum, _frame):
+        if not STOP.is_set():
+            print(f"\n{signal.Signals(signum).name}: stopping; killing in-flight children", flush=True)
+        STOP.set()
+        for p in list(LIVE):  # no lock: workers hold it, and list() of a set is atomic
+            kill(p)
+
+    handlers = {s: signal.signal(s, on_signal) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    deadline = time.monotonic() + a.minutes * 60 if a.minutes is not None else None
+    t0 = tick = last_status = time.monotonic()
+    completed, low_disk = set(done_before), False
+    try:
+        with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
+            inflight, exhausted = {}, False
+            while True:
+                stopping = STOP.is_set() or low_disk or deadline and time.monotonic() >= deadline
+                while not stopping and not exhausted and len(inflight) < 2 * a.jobs:
+                    s = next(seeds, None)
+                    if s is None:
+                        exhausted = True
+                    else:
+                        inflight[pool.submit(csmith_seed, c, s)] = s
+                if not inflight:
+                    break
+                finished, _ = concurrent.futures.wait(
+                    inflight, timeout=1, return_when=concurrent.futures.FIRST_COMPLETED)
+                for f in finished:
+                    s = inflight.pop(f)
+                    try:
+                        res = f.result()
+                    except Exception:  # a harness bug: count it, show it, carry on
+                        traceback.print_exc()
+                        res = {"seed": s, "status": "discard", "reason": "harness-error"}
+                    if res["status"] == "interrupted":
+                        continue  # not done: a resumed campaign redoes it
+                    completed.add(s)
+                    run["seeds"] += 1
+                    for key in record(state, res, c, meta, a.keep):
+                        print(f"  new bucket {key} (seed {s})", flush=True)
+                now = time.monotonic()
+                if now - last_status >= a.status_minutes * 60:
+                    last_status = now
+                    low_disk = not disk_ok(a.min_free_gb)
+                    if low_disk:
+                        print(f"less than {a.min_free_gb} GiB free: stopping", flush=True)
+                    state["seconds"] += now - tick
+                    tick = now
+                    advance(state, completed)
+                    save_state(state, c, meta)
+                    print(status_line(state, run["seeds"], now - t0), flush=True)
+    finally:
+        for s, h in handlers.items():
+            signal.signal(s, h)
+        now = time.monotonic()
+        state["seconds"] += now - tick
+        advance(state, completed)
+        save_state(state, c, meta)
+    report(state, run["seeds"], now - t0)
+    if a.reduce and not STOP.is_set():
+        # every bucket not tried yet, this run's or earlier ones (so `--count
+        # 0 --reduce` reduces without fuzzing), likeliest miscompiles first
+        rank = ["wrong-output", "run-crash", "compile-crash", "run-timeout", "compile-timeout"]
+        for key, b in sorted(state["buckets"].items(), key=lambda kv: (
+                rank.index(kv[1]["verdict"]) if kv[1]["verdict"] in rank else len(rank))):
+            if b["kept"] and not b.get("reduce_tried") and not STOP.is_set():
+                csmith_reduce(c, key, b["kept"][0], b["labels"], a.reduce_minutes, a.jobs)
+                b["reduce_tried"] = True
+                save_state(state, c, meta)
+    return 0
+
+
+def report(state, run_seeds, run_secs):
+    print(status_line(state, run_seeds, run_secs))
+    for key, b in sorted(state["buckets"].items(), key=lambda kv: -kv[1]["count"]):
+        where = CSMITH / key / str(b["kept"][0]) if b["kept"] else "(none kept)"
+        print(f"  {b['count']:6}x {key}\n          {where}")
+    print(f"summary: {CSMITH / 'summary.json'}; next seed {state['next_seed']}")
+
+
+def advance(state, completed):
+    """Move the resume point past every seed finished in a row; seeds done
+    beyond a gap (still in flight when the campaign stopped) are remembered."""
+    nxt = state["next_seed"]
+    done = {s for s in completed if s >= nxt}
+    while nxt in done:
+        done.remove(nxt)
+        nxt += 1
+    state["next_seed"], state["done"] = nxt, sorted(done)
+
+
+def record(state, res, c: Campaign, meta, keep) -> list:
+    """Count one seed's result; file it under each of its buckets, at most
+    `keep` seeds per bucket. Returns the buckets it is the first of."""
+    state["seeds"] += 1
+    if res["status"] == "discard":
+        state["discarded"][res["reason"]] = state["discarded"].get(res["reason"], 0) + 1
+        examples = state.setdefault("discard_examples", {}).setdefault(res["reason"], [])
+        if len(examples) < keep:  # a few seeds per reason, to check the screen's judgement
+            examples.append(f"{res['seed']}: {res.get('detail', '')}".rstrip(": "))
+        return []
+    if res["status"] == "ok":
+        state["ok"] += 1
+        return []
+    state["findings"] += 1
+    new = []
+    for key, b in res["buckets"].items():
+        entry = state["buckets"].setdefault(key, {**b, "count": 0, "kept": []})
+        entry["count"] += 1
+        if entry["count"] == 1:
+            new.append(key)
+        if len(entry["kept"]) < keep:
+            write_finding(CSMITH / key / str(res["seed"]), res, key, b, c, meta)
+            entry["kept"].append(res["seed"])
+    return new
+
+
+def csmith_check(t, src: Path) -> bool:
+    """C-Vise's interestingness check for a csmith bucket: the candidate is
+    still a clean reference (gcc and clang agree, the sanitizers and
+    ub_guard find nothing) and still falls into the same bucket."""
+    c = Campaign(**{**t["campaign"], "flag_sets": tuple(t["campaign"]["flag_sets"]),
+                    "csmith_profiles": tuple(map(tuple, t["campaign"]["csmith_profiles"]))})
+    v = t["key"].split("/", 1)[0]
+    labels = set(t["labels"])
+    first = next(f for f in c.flag_sets if flag_label(f) in labels)
+    tmp = Path(tempfile.mkdtemp(prefix="chellsey-csmith-check-"))
+    try:
+        # fail fast: most candidates lose the bug, which the bucket's first
+        # flag set against plain gcc -O0 shows before the full screen runs
+        quick = None
+        if not v.startswith("compile-"):
+            exe = tmp / "quick"
+            if limited([REFCC, *REFCC_FLAGS, "-std=gnu23", "-w", "-I", CSMITH_INCLUDE, "-fuse-ld=mold",
+                        src, *LINK_LIBS, "-O0", "-o", exe], c.ref_timeout, tmp, c.mem)[0] != 0:
+                return False
+            code, out, _, secs = limited([exe], c.run_timeout, tmp, c.mem)
+            if code is None:
+                return False
+            quick = {"exit": code, "stdout": out, "secs": secs}
+        if chellsey_case(c, src, tmp, first, quick)["verdict"] != v:
+            return False
+        if not ub_guard(src, ["-std=gnu23", "-I", CSMITH_INCLUDE]):
+            return False
+        ref = reference(c, src, tmp)
+        if isinstance(ref, str):
+            return False
+        # the bucket's own flag sets first; a crash or reject bucket is named
+        # by its signature alone, the others by exactly which flag sets
+        # fail, which takes all of them
+        order = sorted(c.flag_sets, key=lambda f: flag_label(f) not in labels)
+        results = []
+        for f in order:
+            if v in ("compile-crash", "compile-reject") and flag_label(f) not in labels:
+                break
+            r = chellsey_case(c, src, tmp, f, ref)
+            if r["label"] in labels and r["verdict"] != v:
+                return False
+            results.append(r)
+        return t["key"] in seed_buckets(results, c.flag_sets)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def csmith_reduce(c: Campaign, key, seed, labels, minutes, jobs):
+    """C-Vise a bucket's first seed for at most `minutes` into reduced.c."""
+    d = CSMITH / key / str(seed)
+    work = CACHE / "reduce" / f"csmith-{seed}-{key.replace('/', '-')}"[:120]
+    if work.is_dir():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    cfile = work / "prog.c"
+    cfile.write_bytes((d / "prog.c").read_bytes())
+    target = {"mode": "csmith", "key": key, "labels": labels,
+              "campaign": dataclasses.asdict(c)}
+    (work / "target.json").write_text(json.dumps(target))
+    print(f"reducing {key} (seed {seed}, at most {minutes} min) in {work}", flush=True)
+    if not csmith_check(target, cfile):
+        print("  not reproducible under the reduction's stricter UB guard (ub_guard); skipped", flush=True)
+        return
+    script = work / "interesting.sh"
+    script.write_text("#!/bin/sh\nexec python3 " + shlex.join(
+        [str(Path(__file__).resolve()), "check", str(work / "target.json"), cfile.name]) + "\n")
+    script.chmod(0o755)
+    with (work / "cvise.log").open("wb") as log:
+        p = subprocess.Popen(["cvise", "--n", str(jobs), str(script), cfile.name], cwd=work,
+                             stdout=log, stderr=log, start_new_session=True)
+        try:
+            p.wait(minutes * 60)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:  # also on Ctrl-C: C-Vise runs in a session of its own
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGTERM)  # C-Vise keeps the best variant so far in place
+                try:
+                    p.wait(30)
+                except subprocess.TimeoutExpired:
+                    kill(p)
+                    p.wait()
+    if csmith_check(target, cfile):
+        (d / "reduced.c").write_bytes(cfile.read_bytes())
+        print(f"  {d / 'reduced.c'}: {(d / 'prog.c').stat().st_size} -> {cfile.stat().st_size} bytes")
+    else:
+        print(f"  C-Vise left no interesting variant; see {work / 'cvise.log'}")
+
+
+# The self-test's fake compilers: each wraps the real chellsey (REAL) and
+# breaks one thing, so every verdict class is shown to be detected.
+FAKE = r'''#!{python}
+import mmap, os, sys, time
+REAL, MODE = {real!r}, {mode!r}
+MAIN = "int main (int argc, char* argv[])\n{{"
+args = sys.argv[1:]
+src = next(i for i, a in enumerate(args) if a.endswith(".c"))
+
+def rewrite(old, new):
+    text = open(args[src]).read()
+    assert old in text, old
+    args[src] = args[src][:-2] + "-fake.c"
+    open(args[src], "w").write(text.replace(old, new, 1))
+
+if MODE == "miscompile" and "-O2" in args:  # flip a constant, at -O2 only
+    rewrite("crc32_context ^ 0xFFFFFFFFUL", "crc32_context ^ 0xFFFFFFFEUL")
+elif MODE == "crash":
+    sys.stderr.write("thread 'main' panicked at src/fake.rs:12:5:\nfake assertion failed at node 1234\n")
+    sys.exit(101)
+elif MODE == "hang":
+    time.sleep(3600)
+elif MODE == "reject":
+    sys.stderr.write("error: fake rejection of `g_42` in func_7\n")
+    sys.exit(1)
+elif MODE == "oom":  # untouched pages: harmless even if the cap were missing
+    try:
+        mmap.mmap(-1, 8 << 30)
+    except OSError:
+        sys.stderr.write("memory allocation of 8589934592 bytes failed\n")
+        os.abort()
+    sys.stderr.write("error: mapped 8 GiB: no address-space cap\n")
+    sys.exit(1)
+elif MODE == "segv":
+    rewrite(MAIN, MAIN + " *(volatile int *)0 = 0;")
+elif MODE == "loop":
+    rewrite(MAIN, MAIN + " for (;;) {{}}")
+os.execv(REAL, [REAL, *args])
+'''
+
+# a signed overflow gcc and clang both wrap at -O0 (so they agree) and whose
+# volatile store keeps it alive at -O1: only the sanitizer screen can see it
+UB_INJECTION = " { volatile int one = 1, x = 2147483647; x += one; }"
+
+
+def csmith_self_test(binary) -> int:
+    """Show every verdict class is detected: fake compilers wrapping the
+    real one on a program it passes, and a program with injected UB."""
+    real = Campaign(binary, ("-O0", "-O2"), compile_timeout=20, run_floor=3)
+    base = next((s for s in range(1, 40) if csmith_seed(real, s)["status"] == "ok"), None)
+    if base is None:
+        print("FAIL: no csmith seed in 1..39 passes with the real chellsey to start from")
+        return 1
+    print(f"base program: csmith seed {base}, kept and passed by {binary} at -O0 and -O2")
+    main = "int main (int argc, char* argv[])\n{"
+    cases = [("control", None, None, "ok"),
+             ("miscompile", "miscompile", None, r"wrong-output/O2"),
+             ("crash", "crash", None, r"compile-crash/panic_at_src_fake\.rs:12:5:_fake_assertion.*"),
+             ("hang", "hang", None, r"compile-timeout/all"),
+             ("reject", "reject", None, r"compile-reject/fake_rejection_of.*"),
+             ("oom", "oom", None, r"compile-crash/out_of_memory.*"),
+             ("segv", "segv", None, r"run-crash/SIGSEGV@all"),
+             ("loop", "loop", None, r"run-timeout/all"),
+             ("ub", None, lambda t: t.replace(main, main + UB_INJECTION, 1), r"discard:ub-screen")]
+    failed = 0
+    with tempfile.TemporaryDirectory(prefix="chellsey-csmith-selftest-") as tmp:
+        for name, mode, mutate, want in cases:
+            c = real
+            if mode:
+                fake = Path(tmp) / f"fake-{mode}"
+                fake.write_text(FAKE.format(python=sys.executable, real=binary, mode=mode))
+                fake.chmod(0o755)
+                c = dataclasses.replace(real, bin=str(fake), compile_timeout=5 if mode == "hang" else 20)
+            t = time.monotonic()
+            res = csmith_seed(c, base, mutate)
+            got = ([f"discard:{res['reason']}"] if res["status"] == "discard"
+                   else sorted(res.get("buckets", {})) or ["ok"])
+            ok = any(re.fullmatch(want, g) for g in got)
+            failed += not ok
+            print(f"{'PASS' if ok else 'FAIL'} {name:10} want {want:42} got {', '.join(got)} "
+                  f"({time.monotonic() - t:.1f}s)", flush=True)
+    print("self-test " + ("passed" if not failed else f"FAILED ({failed} cases)"))
+    return 1 if failed else 0
+
+
 # -- command line ------------------------------------------------------------
 
 def main() -> int:
@@ -703,6 +1407,36 @@ def main() -> int:
     p.add_argument("--mode", required=True, choices=["crash", "miscompile", "rejects-valid"])
     p.add_argument("--name")
     p.add_argument("-j", "--jobs", type=int, default=jobs)
+    p = sub.add_parser("csmith", help="Csmith differential campaign (see the module docstring)")
+    p.add_argument("--seed", type=int, help="first seed (default: resume where the last run stopped)")
+    p.add_argument("--count", type=int, help="stop after this many seeds")
+    p.add_argument("--minutes", type=float, help="stop after this long (in-flight seeds finish)")
+    p.add_argument("-j", "--jobs", type=int, default=max(1, jobs // 2))
+    p.add_argument("--binary", type=Path, help="chellsey to test (default: build the fuzz profile)")
+    p.add_argument("--flags", action="append", metavar="FLAGS",
+                   help="a chellsey flag set, repeatable, as --flags='-O2 --virtual-cfg' (default: "
+                        + " | ".join(FLAG_SETS) + ")")
+    p.add_argument("--csmith-opts", action="append", metavar="OPTS",
+                   help="a csmith option profile, repeatable, used in turn by seed, as "
+                        "--csmith-opts=--no-pointers (default: "
+                        + " / ".join(shlex.join(p) or "(defaults)" for p in CSMITH_PROFILES) + ")")
+    p.add_argument("--keep", type=int, default=5, help="seeds kept per bucket (the rest are counted)")
+    p.add_argument("--mem-gib", type=int, default=MEM_LIMIT >> 30,
+                   help="address-space cap per chellsey and per binary")
+    p.add_argument("--compile-timeout", type=float, default=60, help="seconds per chellsey compile")
+    p.add_argument("--run-timeout", type=float, default=5,
+                   help="seconds per reference run; slower programs are discarded (chellsey's "
+                        "binaries get 20x the reference's time, at least 10s)")
+    p.add_argument("--status-minutes", type=float, default=3)
+    p.add_argument("--min-free-gb", type=float, default=5,
+                   help="refuse to start (and stop) below this much free disk")
+    p.add_argument("--reduce", action="store_true",
+                   help="afterwards, C-Vise the first seed of each bucket not tried yet")
+    p.add_argument("--reduce-minutes", type=float, default=20, help="time limit per reduction")
+    p.add_argument("--reset", action="store_true",
+                   help=f"delete {CSMITH.relative_to(ROOT)} (state and findings) first")
+    p.add_argument("--self-test", action="store_true", help="show each verdict class is detected")
+    p.add_argument("--status", action="store_true", help="print the totals and buckets so far; run nothing")
     p = sub.add_parser("check", help="(internal) C-Vise interestingness check")
     p.add_argument("target", type=Path)
     p.add_argument("file", type=Path)
@@ -733,8 +1467,12 @@ def main() -> int:
         crash(a.minutes, a.jobs, a.ignore)
     elif a.cmd == "reduce":
         reduce(a.file, a.mode, a.name, a.jobs)
+    elif a.cmd == "csmith":
+        return csmith_campaign(a)
     elif a.cmd == "check":
         t = json.loads(a.target.read_text())
+        if t["mode"] == "csmith":
+            return 0 if csmith_check(t, a.file) else 1
         return 0 if interesting(t["mode"], a.file, t["target"]) else 1
     elif a.cmd == "derive":
         case = find_case(a.original)
