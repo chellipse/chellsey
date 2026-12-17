@@ -1991,3 +1991,137 @@ int main(void) {
         assert_eq!(actual.stderr, expected.stderr, "mode {mode}");
     }
 }
+
+// psABI §3.2.3: an aggregate whose second eightbyte is only padding has a
+// NO_CLASS eightbyte, which takes no register: the aggregate travels in
+// its first eightbyte's register alone, in registers, on the stack once
+// they run out (16-aligned), as a return value, nested in a larger
+// aggregate (over two eightbytes: memory) and through `...`.
+#[test]
+fn sysv_padded_eightbyte_aggregates_match_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    let unit = |me: &str, other: &str| {
+        r#"
+#include <stdarg.h>
+int printf(const char *fmt, ...);
+struct pc { _Alignas(16) char c; };
+struct pf { _Alignas(16) float f; };
+struct pl { _Alignas(16) long l; };
+struct ps { _Alignas(16) short a; short b; };
+union pu { _Alignas(16) int i; float f; };
+struct wrap { struct pc in; };
+struct two { struct pc a; struct pl b; };
+
+long OTHER_regs(int a, struct pc x, int b, struct pf y, double c, struct pl z, struct ps w, long d);
+long OTHER_stack(long a, long b, long c, long d, long e, struct pc x, long f, struct pl y,
+                 struct ps z, double g, struct pf w);
+struct pc OTHER_ret_pc(int);
+struct pf OTHER_ret_pf(float);
+struct pl OTHER_ret_pl(long);
+struct ps OTHER_ret_ps(short, short);
+union pu OTHER_ret_pu(int);
+struct wrap OTHER_ret_wrap(char);
+struct two OTHER_ret_two(char, long);
+long OTHER_nested(struct wrap w, struct two t, int tail);
+double OTHER_take(const char *kinds, ...);
+
+long ME_regs(int a, struct pc x, int b, struct pf y, double c, struct pl z, struct ps w, long d) {
+    return a + 3 * x.c + 5 * b + (long)(7 * y.f) + (long)(11 * c) + 13 * z.l + 17 * w.a
+           + 19 * w.b + 23 * d;
+}
+long ME_stack(long a, long b, long c, long d, long e, struct pc x, long f, struct pl y,
+              struct ps z, double g, struct pf w) {
+    return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * x.c + 7 * f + 8 * y.l + 9 * z.a + 10 * z.b
+           + (long)(11 * g) + (long)(12 * w.f);
+}
+struct pc ME_ret_pc(int v) { struct pc r = { (char)v }; return r; }
+struct pf ME_ret_pf(float v) { struct pf r = { v * 2 }; return r; }
+struct pl ME_ret_pl(long v) { struct pl r = { v - 1 }; return r; }
+struct ps ME_ret_ps(short a, short b) { struct ps r = { a, b }; return r; }
+union pu ME_ret_pu(int v) { union pu r; r.i = v; return r; }
+struct wrap ME_ret_wrap(char c) { struct wrap r = { { c } }; return r; }
+struct two ME_ret_two(char c, long l) { struct two r = { { c }, { l } }; return r; }
+long ME_nested(struct wrap w, struct two t, int tail) {
+    return w.in.c + 3 * t.a.c + 5 * t.b.l + 7 * tail;
+}
+double ME_take(const char *kinds, ...) {
+    va_list ap;
+    va_start(ap, kinds);
+    double s = 0;
+    for (int k = 0; kinds[k]; k++) {
+        s *= 3;
+        switch (kinds[k]) {
+        case 'c': s += va_arg(ap, struct pc).c; break;
+        case 'f': s += va_arg(ap, struct pf).f; break;
+        case 'l': s += va_arg(ap, struct pl).l; break;
+        case 's': { struct ps v = va_arg(ap, struct ps); s += v.a - v.b; break; }
+        case 't': { struct two v = va_arg(ap, struct two); s += v.a.c + v.b.l; break; }
+        case 'n': s += va_arg(ap, int); break;
+        default: s += va_arg(ap, double); break;
+        }
+    }
+    va_end(ap);
+    return s;
+}
+
+void ME_calls(void) {
+    struct pc c = { 9 };
+    struct pf f = { 1.5f };
+    struct pl l = { 1000 };
+    struct ps s = { -3, 4 };
+    struct wrap w = { { 6 } };
+    struct two t = { { 2 }, { 300 } };
+    printf("%ld\n", OTHER_regs(1, c, 2, f, 0.5, l, s, 40));
+    printf("%ld\n", OTHER_stack(1, 2, 3, 4, 5, c, 6, l, s, 2.5, f));
+    printf("%d %.2f %ld\n", OTHER_ret_pc(-7).c, OTHER_ret_pf(1.25f).f, OTHER_ret_pl(5).l);
+    struct ps rs = OTHER_ret_ps(-8, 9);
+    printf("%d %d %d\n", rs.a, rs.b, OTHER_ret_pu(123456).i);
+    struct two rt = OTHER_ret_two(5, -77);
+    printf("%d %d %ld\n", OTHER_ret_wrap(33).in.c, rt.a.c, rt.b.l);
+    printf("%ld\n", OTHER_nested(w, t, 8));
+    printf("%.2f\n", OTHER_take("cnflsgt", c, 4, f, l, s, 0.25, t));
+    printf("%.2f\n", OTHER_take("nnnnnncclgff", 1, 2, 3, 4, 5, 6, c, c, l, 7.5, f, f));
+}
+"#
+        .replace("ME_", me)
+        .replace("OTHER_", other)
+    };
+    fs::write(&chellsey_src, unit("ch_", "gcc_")).unwrap();
+    let main = "void ch_calls(void);\nint main(void) {\n    gcc_calls();\n    ch_calls();\n}\n";
+    let driver = unit("gcc_", "ch_") + main;
+    fs::write(&driver_src, driver).unwrap();
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    let include = run(Command::new(&cc).arg("-print-file-name=include")).stdout;
+    let include = String::from_utf8(include).unwrap();
+    for (mode, opt) in [("O0", "-O0"), ("O2", "-O2")] {
+        run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .arg(opt)
+            .arg("-isystem")
+            .arg(include.trim())
+            .arg(&chellsey_src)
+            .arg("-o")
+            .arg(&object));
+        for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+            run(Command::new(&cc)
+                .args(flags.split_whitespace())
+                .args(["-fuse-ld=mold", "-O2", "-std=c17", "-Wl,-z,noexecstack"])
+                .arg(&driver_src)
+                .arg(input)
+                .arg("-o")
+                .arg(output));
+        }
+        let expected = run(&mut Command::new(&reference));
+        let actual = run(&mut Command::new(&ours));
+        assert_eq!(actual.stdout, expected.stdout, "mode {mode}");
+        assert_eq!(actual.stderr, expected.stderr, "mode {mode}");
+    }
+}

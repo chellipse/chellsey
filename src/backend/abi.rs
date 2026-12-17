@@ -518,8 +518,12 @@ impl SysV64 {
     // else SSE if a `float`/`double` one does. A `long double` makes its two
     // eightbytes X87 and X87UP, and merging X87 with anything else gives
     // MEMORY, so only an aggregate that is exactly one `long double` stays
-    // `X87`. An eightbyte holding none of them is TBD (`None`): only
-    // explicit alignment could pad one.
+    // `X87`. A second eightbyte holding none of them (only padding, as
+    // `struct { _Alignas(16) char c; }` has) stays NO_CLASS and travels in
+    // no register: the aggregate passes and returns in the first
+    // eightbyte's register alone, as gcc and clang do. A NO_CLASS first
+    // eightbyte needs a zero-size leading member, which C17 cannot
+    // declare; it stays TBD (`None`).
     pub fn classify_agg(param: AbiParam) -> Option<AggClass> {
         let size = param.ty().size();
         if size > 16 {
@@ -545,7 +549,7 @@ impl SysV64 {
             }
         };
         let lo = class(0)?;
-        let hi = if size > 8 { Some(class(1)?) } else { None };
+        let hi = if size > 8 { class(1) } else { None };
         Some(AggClass::Regs(lo, hi))
     }
 
@@ -1133,6 +1137,39 @@ mod tests {
                 16
             ),
             Err(PlanError::OverlappingStackSlots)
+        );
+
+        // `struct { _Alignas(16) char c; }` (INTEGER, NO_CLASS) and its
+        // `float` twin (SSE, NO_CLASS): one register each, so the next
+        // argument of the class takes the next register
+        let pc = AbiParam::agg(16, 16, AggBytes { int: 0x0001, ..AggBytes::NONE });
+        let pf = AbiParam::agg(16, 16, AggBytes { float: 0x000f, ..AggBytes::NONE });
+        assert_eq!(
+            SysV64::classify_agg(pc),
+            Some(AggClass::Regs(EightbyteClass::Integer, None))
+        );
+        assert_eq!(
+            SysV64::classify_agg(pf),
+            Some(AggClass::Regs(EightbyteClass::Sse, None))
+        );
+        let sig = Signature {
+            params: vec![pc, AbiParam::i64(), pf, AbiParam::wide(Type::F64).unwrap()],
+            ret: Some(pc),
+            variadic: false,
+        };
+        let plan = SysV64.classify(&sig).unwrap();
+        assert_eq!(
+            plan.args(),
+            &[
+                ArgLoc::AggReg { lo: Eightbyte::Int(Reg::Rdi), hi: None, size: 16 },
+                ArgLoc::Reg { reg: Reg::Rsi, pass: ScalarPass::Wide },
+                ArgLoc::AggReg { lo: Eightbyte::Sse(Xmm::X0), hi: None, size: 16 },
+                ArgLoc::Xmm { reg: Xmm::X1, width: FloatWidth::F64 },
+            ]
+        );
+        assert_eq!(
+            plan.ret(),
+            RetLoc::AggReg { lo: Eightbyte::Int(Reg::Rax), hi: None, size: 16 }
         );
 
         // `struct { long double }` (X87, X87UP): memory as an argument,
