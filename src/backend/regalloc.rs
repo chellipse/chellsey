@@ -819,9 +819,6 @@ pub struct ScanOpts {
     // untouched until their last load (the load then moves directly
     // from the argument register): (slot, argument location)
     pub precolored: Vec<(SlotId, AllocLoc)>,
-    // natural-loop nesting depth per block (index = block); missing
-    // blocks count as depth 0
-    pub loop_depth: Vec<u32>,
 }
 
 impl ScanOpts {
@@ -835,7 +832,6 @@ impl ScanOpts {
             shuffle_seed: None,
             folds: FoldPlan::empty(),
             precolored: vec![],
-            loop_depth: vec![],
         }
     }
 
@@ -848,7 +844,6 @@ impl ScanOpts {
             shuffle_seed: None,
             folds: FoldPlan::empty(),
             precolored: vec![],
-            loop_depth: vec![],
         }
     }
 
@@ -861,7 +856,6 @@ impl ScanOpts {
             shuffle_seed: None,
             folds: FoldPlan::empty(),
             precolored: vec![],
-            loop_depth: vec![],
         }
     }
 
@@ -873,7 +867,6 @@ impl ScanOpts {
             shuffle_seed: None,
             folds: FoldPlan::empty(),
             precolored: vec![],
-            loop_depth: vec![],
         }
     }
 }
@@ -986,19 +979,189 @@ impl FoldPlan {
 }
 
 pub fn vintervals(vfunc: &VFunc, folds: &FoldPlan) -> Vec<VInterval> {
-    vintervals_pc(vfunc, folds, &[], &[])
+    vintervals_pc(vfunc, folds, &[], &block_freqs(vfunc))
 }
 
-// Execution-frequency estimate of a block at loop depth `depth`.
-fn depth_freq(depth: u32) -> f64 {
-    10f64.powi(depth.min(6) as i32)
+// One natural loop for the frequency estimate: its body, the loop whose
+// body holds its header, how many edges leave it, and how often one
+// iteration of the parent (or one function call) enters it.
+struct FreqLoop {
+    members: Vec<bool>,
+    parent: Option<usize>,
+    exits: usize,
+    entry: f64,
+}
+
+// Static execution-frequency estimate per block, for spill weights. A
+// natural loop runs 10 iterations per entry. Within one iteration (and
+// in the function body outside loops) a block's edges split its
+// frequency evenly, and the exits of an inner loop share what entered
+// it. A block's estimate is its reach within one iteration of its
+// innermost loop, times 10 and the loop's own entry reach for every
+// enclosing loop. (A bare 10^depth ranks a rarely entered inner loop
+// above the hot path of the loop around it: longest_match's byte-compare
+// loop runs on ~6% of the outer iterations.) Unreachable blocks get 0.
+fn block_freqs(vfunc: &VFunc) -> Vec<f64> {
+    let n = vfunc.blocks.len();
+    let succs: Vec<Vec<usize>> = vfunc
+        .blocks
+        .iter()
+        .map(|b| b.term.edges().map(|bb| bb.0 as usize).collect())
+        .collect();
+    let order = vrpo(&succs);
+    if order.is_empty() {
+        return vec![0.0; n];
+    }
+    let mut rpo_num = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        rpo_num[b] = i;
+    }
+    let mut preds = vec![Vec::new(); n];
+    for (b, ss) in succs.iter().enumerate() {
+        if rpo_num[b] != usize::MAX {
+            for &s in ss {
+                preds[s].push(b);
+            }
+        }
+    }
+    // dominators (Cooper, Harvey and Kennedy, over reverse postorder)
+    let mut idom = vec![usize::MAX; n];
+    idom[order[0]] = order[0];
+    let intersect = |idom: &[usize], mut a: usize, mut b: usize| {
+        while a != b {
+            while rpo_num[a] > rpo_num[b] {
+                a = idom[a];
+            }
+            while rpo_num[b] > rpo_num[a] {
+                b = idom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &order[1..] {
+            let mut new = usize::MAX;
+            for &p in &preds[b] {
+                if idom[p] != usize::MAX {
+                    new = if new == usize::MAX {
+                        p
+                    } else {
+                        intersect(&idom, new, p)
+                    };
+                }
+            }
+            if new != idom[b] {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    let dominates = |h: usize, mut x: usize| loop {
+        if x == h {
+            return true;
+        }
+        if idom[x] == x {
+            return false;
+        }
+        x = idom[x];
+    };
+    // natural loops, headers in reverse postorder so an inner loop's
+    // members overwrite its outer loop's in `innermost`
+    let mut loops: Vec<FreqLoop> = Vec::new();
+    let mut header_of: Vec<Option<usize>> = vec![None; n];
+    let mut innermost: Vec<Option<usize>> = vec![None; n];
+    for &h in &order {
+        // only a retreating edge can be a back edge
+        let latches: Vec<usize> = preds[h]
+            .iter()
+            .copied()
+            .filter(|&p| rpo_num[p] >= rpo_num[h] && dominates(h, p))
+            .collect();
+        if latches.is_empty() {
+            continue;
+        }
+        let mut members = vec![false; n];
+        members[h] = true;
+        let mut stack = latches;
+        while let Some(b) = stack.pop() {
+            if !members[b] {
+                members[b] = true;
+                stack.extend(preds[b].iter().copied());
+            }
+        }
+        let exits = (0..n)
+            .filter(|&b| members[b])
+            .map(|b| succs[b].iter().filter(|&&s| !members[s]).count())
+            .sum::<usize>()
+            .max(1);
+        let l = loops.len();
+        loops.push(FreqLoop { members, parent: innermost[h], exits, entry: 0.0 });
+        header_of[h] = Some(l);
+        for b in 0..n {
+            if loops[l].members[b] {
+                innermost[b] = Some(l);
+            }
+        }
+    }
+    // reach of each block within one iteration of its innermost loop
+    // (a header: of its parent), in reverse postorder
+    let mut reach = vec![0.0f64; n];
+    for &b in &order {
+        let region = match header_of[b] {
+            Some(l) => loops[l].parent,
+            None => innermost[b],
+        };
+        let mut inc = if b == order[0] { 1.0 } else { 0.0 };
+        for &p in &preds[b] {
+            if header_of[b].is_some_and(|l| loops[l].members[p]) {
+                continue; // back edge
+            }
+            let share = reach[p] / succs[p].len() as f64;
+            if innermost[p] == region {
+                inc += share;
+                continue;
+            }
+            // leaving a loop nested in `region`: its exits share its entry
+            let mut l = innermost[p];
+            while let Some(x) = l {
+                if loops[x].parent == region {
+                    break;
+                }
+                l = loops[x].parent;
+            }
+            inc += match l {
+                Some(x) => loops[x].entry / loops[x].exits as f64,
+                None => share, // irreducible entry: no dominating header
+            };
+        }
+        match header_of[b] {
+            Some(l) => {
+                loops[l].entry = inc;
+                reach[b] = 1.0;
+            }
+            None => reach[b] = inc,
+        }
+    }
+    (0..n)
+        .map(|b| {
+            let mut f = reach[b];
+            let mut l = innermost[b];
+            while let Some(x) = l {
+                f *= 10.0 * loops[x].entry;
+                l = loops[x].parent;
+            }
+            f
+        })
+        .collect()
 }
 
 fn vintervals_pc(
     vfunc: &VFunc,
     folds: &FoldPlan,
     precolored: &[(SlotId, AllocLoc)],
-    loop_depth: &[u32],
+    freqs: &[f64],
 ) -> Vec<VInterval> {
     let successors: Vec<Vec<_>> = vfunc
         .blocks
@@ -1093,7 +1256,7 @@ fn vintervals_pc(
         let block = &vfunc.blocks[b];
         let p0 = entry_point[b];
         let pt = p0 + block.insts.len() + 1;
-        let f = depth_freq(loop_depth.get(b).copied().unwrap_or(0));
+        let f = freqs[b];
         let mut count = |reg: VReg| *freq.entry(reg).or_insert(0.0) += f;
         for (ii, inst) in block.insts.iter().enumerate() {
             let p = p0 + 1 + ii;
@@ -1369,7 +1532,8 @@ fn pack_spill_slots(
 // interference-check formulation tolerates. Spilled intervals are packed
 // by span overlap afterwards, per size class.
 pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
-    let intervals = vintervals_pc(vfunc, &opts.folds, &opts.precolored, &opts.loop_depth);
+    let freqs = block_freqs(vfunc);
+    let intervals = vintervals_pc(vfunc, &opts.folds, &opts.precolored, &freqs);
     // cheap coalescing hints: a parameter prefers its argument's register;
     // a two-address result prefers its left operand's register
     let mut hints: HashMap<VReg, VReg> = HashMap::new();
@@ -1527,7 +1691,7 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
         .collect();
     let mut edge_pairs: Vec<(f64, usize, usize)> = Vec::new();
     for (b, block) in vfunc.blocks.iter().enumerate() {
-        let f = depth_freq(opts.loop_depth.get(b).copied().unwrap_or(0));
+        let f = freqs[b];
         for edge in block.term.edge_refs() {
             let params = &vfunc.blocks[edge.block.0 as usize].params;
             for (arg, param) in edge.args.iter().zip(params) {
@@ -2372,6 +2536,40 @@ mod tests {
     }
 
     #[test]
+    fn guarded_inner_loop_is_estimated_colder_than_its_outer_loop_path() {
+        // bb1: outer header, branches to the latch bb4 or to bb2; bb2
+        // branches to bb4 or into the inner loop bb3; bb4 loops to bb1 or
+        // leaves for bb5
+        let r = |n| VOperand::Reg(vr(n));
+        let edge = |b| VEdge { block: BlockId(b), args: vec![] };
+        let block = |id, term| VBlock { id: BlockId(id), params: vec![], insts: vec![], term };
+        let cond = |t, e| VTerm::CondBr { cond: r(0), then_bb: edge(t), else_bb: edge(e) };
+        let f = vfn(vec![
+            VBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![ibin(vr(0), VOperand::Const(1))],
+                term: VTerm::Br(edge(1)),
+            },
+            block(1, cond(4, 2)),
+            block(2, cond(4, 3)),
+            block(3, cond(3, 4)),
+            block(4, cond(1, 5)),
+            block(5, VTerm::Ret(None)),
+        ]);
+        let fr = block_freqs(&f);
+        // one outer iteration reaches bb2 half the time and enters the
+        // inner loop a quarter of the time (x10 iterations): 0.25 * 10 * 10
+        assert_eq!(fr[1], 10.0);
+        assert_eq!(fr[2], 5.0);
+        assert_eq!(fr[3], 25.0);
+        assert_eq!(fr[4], 10.0);
+        assert_eq!(fr[5], 1.0);
+        // 10^depth would have put bb3 at 100, ten times the outer header
+        assert!(fr[3] < 100.0);
+    }
+
+    #[test]
     fn loop_depth_weights_spill_the_cold_value_not_the_loop_temporary() {
         // v0 is defined before a loop and read three times after it; the
         // loop body's temporaries need a register while v0 and the loop
@@ -2404,13 +2602,9 @@ mod tests {
                 term: VTerm::Ret(Some(r(7))),
             },
         ]);
-        // without depths v0's four touches outweigh v1's two
-        let flat = linear_scan(&f, &ScanOpts::restricted());
-        let flat_ok = matches!(flat.locs[&vr(1)], AllocLoc::Spill(_))
-            && matches!(flat.locs[&vr(0)], AllocLoc::Gpr(_));
-        assert!(flat_ok, "{:?}", flat.locs);
-        let opts = ScanOpts { loop_depth: vec![0, 1, 0], ..ScanOpts::restricted() };
-        let a = linear_scan(&f, &opts);
+        // without frequencies v0's four touches would outweigh v1's two
+        assert_eq!(block_freqs(&f), vec![1.0, 10.0, 1.0]);
+        let a = linear_scan(&f, &ScanOpts::restricted());
         assert!(matches!(a.locs[&vr(0)], AllocLoc::Spill(_)), "{:?}", a.locs);
         for n in [1, 2, 3] {
             assert!(matches!(a.locs[&vr(n)], AllocLoc::Gpr(_)), "{:?}", a.locs);
@@ -2505,8 +2699,7 @@ mod tests {
                 term: VTerm::Ret(Some(VOperand::Const(0))),
             },
         ]);
-        let opts = ScanOpts { loop_depth: vec![0, 1, 0], ..ScanOpts::spill_all() };
-        let a = linear_scan(&f, &opts);
+        let a = linear_scan(&f, &ScanOpts::spill_all());
         let l1 = a.locs[&vr(1)];
         assert!(matches!(l1, AllocLoc::Spill(_)), "{l1:?}");
         assert_eq!(a.locs[&vr(0)], l1);
