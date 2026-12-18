@@ -3,10 +3,12 @@
 # build the fuzz kit itself, run it there, and fetch the findings later.
 #
 #   fuzz/remote.sh HOST push   [--dirty]
-#   fuzz/remote.sh HOST start  [--hours H] [--jobs J] [--mem-max 10G] [--force-systemd]
+#   fuzz/remote.sh HOST start  [--hours H] [--jobs J] [--mem-max 10G] [--force]
+#                              [--no-mem-cap | --force-systemd]
 #   fuzz/remote.sh HOST status
 #   fuzz/remote.sh HOST stop
 #   fuzz/remote.sh HOST pull
+#   fuzz/remote.sh HOST linger
 #
 # Common options: --dir REMOTE_DIR (default chellsey-fuzz, relative to the
 # remote home), --dry-run (print every command and remote script, run
@@ -31,14 +33,24 @@
 #   changes, unless --dirty (then the working-tree contents travel, and the
 #   revision says `-dirty`). If HOST lacks rsync, nix provides one.
 # start: start the kit's overnight driver with --out REMOTE_DIR/out,
-#   detached so it outlives the ssh session: as the systemd user service
-#   `chellsey-fuzz` with MemoryMax, MemorySwapMax=0 and KillMode=mixed (stop
-#   sends SIGTERM to the driver, which stops its current slice and writes
-#   its summary) when HOST's user manager lingers (`loginctl enable-linger
-#   USER`: without it the manager, and the run, end at logout), else with
-#   setsid/nohup and a warning (no total memory cap then). --force-systemd
-#   uses the service even without lingering. Refuses while a run is active.
-# status: whether a run is active, its last summary line, the log's tail.
+#   detached so it outlives the ssh session, and never without a total
+#   memory cap by accident: as the systemd user service `chellsey-fuzz`
+#   with MemoryMax=--mem-max, MemorySwapMax=0 and KillMode=mixed (stop sends
+#   SIGTERM to the driver, which stops its current slice and writes its
+#   summary). That needs HOST's user manager to linger (else it, and the
+#   run, end at logout): run `linger` once. Without lingering, start
+#   refuses, unless --no-mem-cap accepts a setsid/nohup run with no total
+#   cap, whose jobs are then capped so that jobs x 4 GiB (the per-process
+#   address-space cap) stays within 75% of HOST's RAM; or --force-systemd
+#   uses the service anyway (it dies at logout). --mem-max (default 10G)
+#   above 80% of HOST's RAM is refused unless --force. Jobs default to half
+#   HOST's CPUs, capped so jobs x 1.5 GiB < mem-max. Refuses while a run is
+#   active. The caps go to REMOTE_DIR/run.conf.
+# linger: `loginctl enable-linger` for the ssh user on HOST (may need an
+#   administrator; then it prints the command to run there).
+# status: whether a run is active, its caps (total, per-process, jobs; the
+#   service's MemoryCurrent/MemoryPeak), HOST's MemAvailable, the last
+#   summary line and the log's tail.
 # stop: SIGTERM and wait for the summary (up to 10 minutes, then SIGKILL).
 # pull: rsync REMOTE_DIR/out's SUMMARY.txt and findings, and the log, into
 #   fuzz/findings/remote/HOST/ (gitignored); the cache stays on HOST.
@@ -61,23 +73,30 @@ HOST=$1
 shift
 cmd=
 hours= jobs= mem_max=10G dir=chellsey-fuzz
-dry= local= dirty= force_systemd=
+dry= local= dirty= force_systemd= no_mem_cap= force=
 while [ $# -gt 0 ]; do
     case "$1" in
-        push|start|status|stop|pull) cmd=$1; shift ;;
+        push|start|status|stop|pull|linger) cmd=$1; shift ;;
         --hours) hours=$2; shift 2 ;;
         --jobs|-j) jobs=$2; shift 2 ;;
         --mem-max) mem_max=$2; shift 2 ;;
         --dir) dir=$2; shift 2 ;;
         --dirty) dirty=1; shift ;;
         --force-systemd) force_systemd=1; shift ;;
+        --no-mem-cap) no_mem_cap=1; shift ;;
+        --force) force=1; shift ;;
         --dry-run) dry=1; shift ;;
         --local) local=1; shift ;;
         -h|--help) usage ;;
         *) die "unknown argument $1 (see --help)" ;;
     esac
 done
-[ -n "$cmd" ] || die "which step? push, start, status, stop or pull (see --help)"
+[ -n "$cmd" ] || die "which step? push, start, status, stop, pull or linger (see --help)"
+case "$mem_max" in
+    *[Gg]) mem_mib=$(( ${mem_max%[Gg]} * 1024 )) ;;
+    *[Mm]) mem_mib=${mem_max%[Mm]} ;;
+    *) die "--mem-max wants e.g. 10G or 8000M" ;;
+esac
 
 # -- transport ------------------------------------------------------------------
 # A local command, echoed first; --dry-run only echoes it.
@@ -169,47 +188,124 @@ if command -v systemctl >/dev/null && systemctl --user is-active --quiet '$UNIT'
 elif [ -f "$dir/run.pid" ] && kill -0 "$(cat "$dir/run.pid")" 2>/dev/null; then how=pid
 fi'
 
-start() {
-    local args=()
-    [ -n "$hours" ] && args+=(--hours "$hours")
-    [ -n "$jobs" ] && args+=(--jobs "$jobs")
-    args+=(--mem-max "$mem_max")
-    rsh "$ACTIVE
-kit=\"\$dir/kit/bin/chellsey-fuzz-overnight\"
-[ -x \"\$kit\" ] || { echo \"no kit in \$dir: run push first\" >&2; exit 1; }
-[ -z \"\$how\" ] || { echo \"a run is already active ($UNIT, \$how): status or stop it first\" >&2; exit 3; }
-mkdir -p \"\$dir/out\"
-echo \"== start \$(date '+%Y-%m-%d %H:%M')\" >>\"\$dir/log\"
-args=(--out \"\$dir/out\" $(printf '%q ' "${args[@]}"))
-linger=\$(loginctl show-user \"\$(id -un)\" -p Linger --value 2>/dev/null || true)
-if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1 &&
-    { [ \"\$linger\" = yes ] || [ -n $(q "$force_systemd") ]; }; then
-    [ \"\$linger\" = yes ] || echo \"WARNING: this user's systemd manager does not linger, so the run ends\" \\
-        \"at logout; \\\`loginctl enable-linger \$(id -un)\\\` keeps it\" >&2
-    systemctl --user reset-failed $UNIT 2>/dev/null
-    systemd-run --user --unit $UNIT --collect --quiet \\
-        -p MemoryMax=$(q "$mem_max") -p MemorySwapMax=0 -p KillMode=mixed -p TimeoutStopSec=600 \\
-        -p StandardOutput=append:\"\$dir/log\" -p StandardError=append:\"\$dir/log\" \\
-        --setenv=CHELLSEY_OVERNIGHT_SCOPE=1 \"\$kit\" \"\${args[@]}\" || exit 1
-    echo \"started: systemd user service $UNIT (MemoryMax=$mem_max), log \$dir/log, summary \$dir/out/SUMMARY.txt\"
-else
-    echo \"WARNING: no lingering systemd user manager (\\\`loginctl enable-linger \$(id -un)\\\` would\" \\
-        \"give one that survives logout): starting with setsid/nohup, without a total memory cap\" \\
-        \"(the per-process caps still apply)\" >&2
-    CHELLSEY_OVERNIGHT_SCOPE=1 setsid nohup \"\$kit\" \"\${args[@]}\" >>\"\$dir/log\" 2>&1 </dev/null &
-    echo \$! >\"\$dir/run.pid\"
-    echo \"started: pid \$(cat \"\$dir/run.pid\"), log \$dir/log, summary \$dir/out/SUMMARY.txt\"
-fi"
+# this script's settings, as assignments for a remote script to start with
+remote_vars() {
+    printf '%s=%q\n' UNIT "$UNIT" host "$HOST" hours "$hours" jobs "$jobs" mem_max "$mem_max" \
+        mem_mib "$mem_mib" force_systemd "$force_systemd" no_mem_cap "$no_mem_cap" force "$force"
 }
 
-status() {
-    rsh "$ACTIVE
-case \"\$how\" in
-    systemd) echo \"active: systemd user service $UNIT\"
-             systemctl --user show $UNIT -p MemoryCurrent -p MemoryPeak -p MemoryMax 2>/dev/null | tr '\n' ' '; echo ;;
-    pid) echo \"active: pid \$(cat \"\$dir/run.pid\")\" ;;
-    *) echo 'not running' ;;
+# The memory policy: a run never starts without a total memory cap by
+# accident. The cap is the systemd service's MemoryMax (no swap), which only
+# a lingering user manager keeps alive past logout; without one, start
+# refuses unless --no-mem-cap, and then caps the jobs from RAM instead.
+START='
+kit="$dir/kit/bin/chellsey-fuzz-overnight"
+[ -x "$kit" ] || { echo "no kit in $dir: run push first" >&2; exit 1; }
+[ -z "$how" ] || { echo "a run is already active ($UNIT, $how): status or stop it first" >&2; exit 3; }
+user=$(id -un)
+mem_kb=$(awk "/^MemTotal:/ { print \$2 }" /proc/meminfo)
+if [ $(( mem_mib * 1024 )) -gt $(( mem_kb * 8 / 10 )) ] && [ -z "$force" ]; then
+    echo "refusing: --mem-max $mem_max is more than 80% of this machine'"'"'s $(( mem_kb / 1024 )) MiB of RAM;" \
+        "pick a lower one, or pass --force" >&2
+    exit 4
+fi
+linger=$(loginctl show-user "$user" -p Linger --value 2>/dev/null || true)
+service=
+if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1 &&
+    { [ "$linger" = yes ] || [ -n "$force_systemd" ]; }; then
+    service=1
+fi
+# jobs: overnight.sh'"'"'s default unless given (half the CPUs, jobs x 1.5 GiB < mem-max)
+if [ -z "$jobs" ]; then
+    jobs=$(( $(nproc) / 2 )) cap=$(( (mem_mib * 2 - 1) / 3072 ))
+    [ "$jobs" -gt "$cap" ] && jobs=$cap
+fi
+if [ -z "$service" ]; then
+    if [ -z "$no_mem_cap" ]; then
+        echo "refusing to start: $user'"'"'s systemd user manager on $(hostname) does not linger, so a run" \
+            "under it (the only way to cap its total memory) would end at logout. Either:" >&2
+        echo "  - enable lingering once: fuzz/remote.sh $host linger (or on $(hostname):" \
+            "loginctl enable-linger $user); runs then get MemoryMax=$mem_max, no swap, and survive logout" >&2
+        echo "  - or run without a total memory cap: start --no-mem-cap (jobs are then capped from RAM)" >&2
+        exit 4
+    fi
+    cap=$(( mem_kb * 3 / 4 / 4194304 ))  # jobs x 4 GiB (the per-process cap) within 75% of RAM
+    [ "$cap" -ge 1 ] || cap=1
+    if [ "$jobs" -gt "$cap" ]; then
+        echo "--no-mem-cap: $jobs jobs x 4 GiB would pass 75% of $(( mem_kb / 1024 )) MiB of RAM; running $cap" >&2
+        jobs=$cap
+    fi
+fi
+[ "$jobs" -ge 1 ] || jobs=1
+mkdir -p "$dir/out"
+args=(--out "$dir/out" --jobs "$jobs" --mem-max "$mem_max")
+[ -n "$hours" ] && args+=(--hours "$hours")
+echo "== start $(date "+%Y-%m-%d %H:%M")" >>"$dir/log"
+if [ -n "$service" ]; then
+    [ "$linger" = yes ] || echo "WARNING (--force-systemd): no lingering, so the run ends at logout" >&2
+    systemctl --user reset-failed "$UNIT" 2>/dev/null
+    systemd-run --user --unit "$UNIT" --collect --quiet \
+        -p MemoryMax="$mem_max" -p MemorySwapMax=0 -p KillMode=mixed -p TimeoutStopSec=600 \
+        -p StandardOutput=append:"$dir/log" -p StandardError=append:"$dir/log" \
+        --setenv=CHELLSEY_OVERNIGHT_SCOPE=1 "$kit" "${args[@]}" || exit 1
+    rm -f "$dir/run.pid"
+    mode="systemd user service $UNIT" total="MemoryMax=$mem_max, no swap"
+else
+    echo "WARNING (--no-mem-cap): setsid/nohup, without a total memory cap" >&2
+    CHELLSEY_OVERNIGHT_SCOPE=1 setsid nohup "$kit" "${args[@]}" >>"$dir/log" 2>&1 </dev/null &
+    echo $! >"$dir/run.pid"
+    mode="pid $(cat "$dir/run.pid") (setsid/nohup)" total="none (--no-mem-cap)"
+fi
+printf "mode: %s\ntotal cap: %s\nper-process cap: 4 GiB address space (each chellsey and each binary it builds)\njobs: %s\nstarted: %s\n" \
+    "$mode" "$total" "$jobs" "$(date "+%Y-%m-%d %H:%M")" >"$dir/run.conf"
+echo "started: log $dir/log, summary $dir/out/SUMMARY.txt"
+cat "$dir/run.conf"
+'
+
+start() {
+    rsh "$(remote_vars)
+$ACTIVE
+$START"
+}
+
+LINGER='
+user=$(id -un)
+if out=$(loginctl enable-linger "$user" 2>&1); then
+    echo "lingering for $user on $(hostname): $(loginctl show-user "$user" -p Linger --value)"
+else
+    echo "loginctl enable-linger failed: $out" >&2
+    echo "run it on $(hostname) as an administrator: sudo loginctl enable-linger $user" >&2
+    exit 1
+fi
+'
+
+linger() {
+    rsh "$LINGER"
+}
+
+STATUS='
+case "$how" in
+    systemd) echo "active: systemd user service $UNIT" ;;
+    pid) echo "active: pid $(cat "$dir/run.pid")" ;;
+    *) echo "not running" ;;
 esac
+if [ -f "$dir/run.conf" ]; then
+    [ -n "$how" ] && echo "caps:" || echo "caps of the last run:"
+    sed "s/^/  /" "$dir/run.conf"
+else
+    echo "caps: no run started yet"
+fi
+if [ "$how" = systemd ]; then
+    systemctl --user show "$UNIT" -p MemoryMax -p MemoryCurrent -p MemoryPeak 2>/dev/null |
+        awk -F= "{ printf \"  %s: %s\n\", \$1, \$2 ~ /^[0-9]+\$/ ? int(\$2 / 1048576) \" MiB\" : \$2 }"
+fi
+awk "/^MemTotal:|^MemAvailable:/ { printf \"  machine %s %d MiB\n\", \$1, \$2 / 1024 }" /proc/meminfo
+'
+
+status() {
+    rsh "$(remote_vars)
+$ACTIVE
+$STATUS
 [ -f \"\$dir/src/PUSHED_REV\" ] && echo \"pushed: \$(cat \"\$dir/src/PUSHED_REV\")\"
 [ -f \"\$dir/out/SUMMARY.txt\" ] && head -n 3 \"\$dir/out/SUMMARY.txt\"
 [ -f \"\$dir/log\" ] || { echo \"no log yet in \$dir\"; exit 0; }
