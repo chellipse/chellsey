@@ -93,6 +93,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$cmd" ] || die "which step? push, start, status, stop, pull or linger (see --help)"
 case "$mem_max" in
+    *[!0-9GgMm]*|[!0-9]*|*[GgMm]?*) die "--mem-max wants a whole number of G or M, e.g. 10G or 8000M" ;;
     *[Gg]) mem_mib=$(( ${mem_max%[Gg]} * 1024 )) ;;
     *[Mm]) mem_mib=${mem_max%[Mm]} ;;
     *) die "--mem-max wants e.g. 10G or 8000M" ;;
