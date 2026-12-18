@@ -758,19 +758,15 @@ FLAG_SETS = ("-O0", "-O2", "--passes=default --regalloc-stress=spill-all",
              "--regalloc-stress=restricted3", "--regalloc-stress=shuffle:42 --passes=default",
              "--virtual-cfg")
 # Csmith option profiles, used in turn by seed (seed % len), each Csmith's
-# defaults (__int128 is already off) minus what chellsey lacks:
-# - packed structs: Csmith packs them with `#pragma pack(1)`, which chellsey
-#   ignores for now, so every such program lays its structs out differently
-#   from gcc and lands in wrong-output/all, where it would hide real
-#   all-modes miscompiles (seed 95). Drop --no-packed-struct once chellsey
-#   implements `#pragma pack`.
+# defaults (__int128 is already off; packed structs, `#pragma pack(1)`, on)
+# minus what chellsey lacks:
 # - pointers, in half the seeds: chellsey rejects a pointer conversion
 #   between signed and unsigned pointees (`int *` = `unsigned int *`), which
 #   gcc only warns about: 135 of seeds 1-200 with pointers on (measured
 #   2026-12-17), 0 of 200 with --no-pointers. The other half keep testing
 #   pointer code.
 # --csmith-opts (repeatable, one profile each) replaces these.
-CSMITH_PROFILES = (("--no-packed-struct",), ("--no-packed-struct", "--no-pointers"))
+CSMITH_PROFILES = ((), ("--no-pointers",))
 # as run.py links: libm (csmith's float wrappers call fabs, which gcc inlines
 # and chellsey may not) and libatomic, both only as needed
 LINK_LIBS = ("-Wl,--push-state,--as-needed", "-lm", "-latomic", "-Wl,--pop-state")
