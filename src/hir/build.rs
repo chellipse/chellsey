@@ -273,7 +273,33 @@ fn record_param(ty: &CType, layout: Layout) -> AbiParam {
     agg_bytes(ty, 0, &mut bytes);
     // a `long double _Complex` itself is class COMPLEX_X87 (psABI §3.2.3)
     bytes.complex_x87 = ty.complex_real() == Some(&CType::LongDouble);
+    bytes.unaligned = unaligned_member(ty, 0);
     AbiParam::agg(layout.size as usize, layout.align as usize, bytes)
+}
+
+/// Does an object of type `ty` at byte `offset` of an aggregate hold a
+/// scalar off its natural alignment, as a packed member can (psABI §3.2.3:
+/// such an aggregate is class MEMORY)? As gcc judges it: a scalar by its
+/// size (`long double` by 16, a complex one by its part's), an array by
+/// its first element, and bit-fields never.
+fn unaligned_member(ty: &CType, offset: u64) -> bool {
+    match ty.unatomic() {
+        CType::Record(r) => {
+            r.0.def()
+                .expect("by-value records are complete")
+                .members
+                .iter()
+                .any(|m| m.bits.is_none() && unaligned_member(&m.ty, offset + m.offset))
+        }
+        // a flexible array member is no part of the value
+        CType::Array(_, None) => false,
+        CType::Array(elem, Some(_)) => unaligned_member(elem, offset),
+        CType::Complex(real) => unaligned_member(real, offset),
+        scalar => {
+            let size = scalar.layout().expect("members are complete").size;
+            !offset.is_multiple_of(size)
+        }
+    }
 }
 
 /// Mark which of the first 16 bytes of an object of type `ty` at byte
@@ -837,10 +863,23 @@ impl<'a> FnGen<'a> {
         volatile: bool,
         span: &Span,
     ) -> Value {
-        let dst = self.new_temp();
-        let kind = InstKind::LoadPtr { dst, addr, ty: bits.unit, signed: false, volatile };
-        self.emit(items, kind, span);
-        Value::Temp(dst)
+        let mut unit = None;
+        for (at, ty) in bits.pieces() {
+            let addr = self.offset_addr(items, addr, at, span);
+            let dst = self.new_temp();
+            let kind = InstKind::LoadPtr { dst, addr, ty, signed: false, volatile };
+            self.emit(items, kind, span);
+            let piece = Value::Temp(dst);
+            unit = Some(match unit {
+                None => piece,
+                Some(low) => {
+                    let shift = Value::Const(8 * at as i64);
+                    let high = self.ibin64(items, IBinOp::Shl, piece, shift, span);
+                    self.ibin64(items, IBinOp::Or, low, high, span)
+                }
+            });
+        }
+        unit.expect("a bit-field's unit has a byte")
     }
 
     /// A bit-field's value: its unit loaded, the field's bits moved to the
@@ -883,7 +922,7 @@ impl<'a> FnGen<'a> {
         volatile: bool,
         span: &Span,
     ) -> Value {
-        let unit_bits = bits.unit.size() as u32 * 8;
+        let unit_bits = u32::from(bits.size) * 8;
         let merged = if bits.width == unit_bits {
             val
         } else {
@@ -896,8 +935,17 @@ impl<'a> FnGen<'a> {
             let placed = self.ibin64(items, IBinOp::Shl, field, shift, span);
             self.ibin64(items, IBinOp::Or, cleared, placed, span)
         };
-        let kind = InstKind::StorePtr { addr, val: merged, ty: bits.unit, volatile };
-        self.emit(items, kind, span);
+        for (at, ty) in bits.pieces() {
+            let piece_addr = self.offset_addr(items, addr, at, span);
+            let shift = Value::Const(8 * at as i64);
+            let piece = if at == 0 {
+                merged
+            } else {
+                self.ibin64(items, IBinOp::LShr, merged, shift, span)
+            };
+            let kind = InstKind::StorePtr { addr: piece_addr, val: piece, ty, volatile };
+            self.emit(items, kind, span);
+        }
         self.extend_bits(items, val, bits, span)
     }
 

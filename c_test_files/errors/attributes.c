@@ -43,8 +43,17 @@ int main(void) { return f(); }
 __attribute__((aligned(16))) int f(void) { return 0; }
 int main(void) { return f(); }
 // ---
-// tbd: `packed` attribute is not yet supported (TBD)
-int main(void) { __attribute__((packed)) int x = 0; return x; }
+// tbd: `packed` attribute on an enumeration is not yet supported (TBD)
+enum __attribute__((packed)) e { A, B };
+int main(void) { return sizeof(enum e); }
+// ---
+// tbd: `packed` attribute on an enumeration is not yet supported (TBD)
+enum e { A, B } __attribute__((packed)) x;
+int main(void) { return sizeof x; }
+// ---
+// tbd: `packed` attribute on an enumeration is not yet supported (TBD)
+enum e { A, B } __attribute__((packed));
+int main(void) { return sizeof(enum e); }
 // ---
 // tbd: `section` attribute is not yet supported (TBD)
 __attribute__((section(".text"))) int f(void) { return 0; }

@@ -328,19 +328,38 @@ impl Type {
 
 /// Where a bit-field member lives (N3220 6.7.3.2p11, psABI §3.1.2): the
 /// `width` bits starting `shift` bits above the least significant bit of a
-/// naturally aligned little-endian access `unit` (`I8`..`I64`) at the
-/// member's byte offset, read sign- or zero-extended per `signed`. The unit
-/// is the smallest aligned one holding all the bits, never wider than the
-/// declared type, so a store rewrites no byte outside that type's unit.
+/// little-endian access unit of `size` bytes (1 to 8) at the member's byte
+/// offset, read sign- or zero-extended per `signed`. The unit is the
+/// smallest naturally aligned power-of-two one holding all the bits, never
+/// wider than the declared type, so a store rewrites no byte outside that
+/// type's unit — except for a packed bit-field whose aligned unit would
+/// reach past the end of its record: its unit is exactly the bytes it
+/// spans, unaligned, and of any size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitField {
-    pub unit: Type,
+    pub size: u8,
     pub shift: u32,
     pub width: u32,
     pub signed: bool,
 }
 
 impl BitField {
+    /// The accesses that make up the unit, low bytes first: one for a
+    /// power-of-two size, else the power-of-two pieces of its bytes, each
+    /// as its byte offset within the unit and its type.
+    pub fn pieces(self) -> impl Iterator<Item = (u64, Type)> {
+        let mut at = 0u64;
+        [Type::I64, Type::I32, Type::I16, Type::I8]
+            .into_iter()
+            .filter_map(move |ty| {
+                let size = ty.size() as u64;
+                (u64::from(self.size) - at >= size).then(|| {
+                    at += size;
+                    (at - size, ty)
+                })
+            })
+    }
+
     /// The field's value bits, right-aligned.
     pub fn mask(self) -> u64 {
         u64::MAX >> (64 - self.width)
@@ -1087,17 +1106,20 @@ pub struct AbiParam {
 /// byte: the layout facts the psABI's eightbyte classification (§3.2.3)
 /// merges. Bytes beyond 16 are irrelevant to it. `complex_x87` marks a
 /// `long double _Complex` value itself (class COMPLEX_X87), which a
-/// structure merely containing one never is.
+/// structure merely containing one never is. `unaligned` marks an aggregate
+/// with a scalar member off its natural alignment (a packed one), which
+/// makes the whole aggregate class MEMORY.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct AggBytes {
     pub int: u16,
     pub float: u16,
     pub x87: u16,
     pub complex_x87: bool,
+    pub unaligned: bool,
 }
 
 impl AggBytes {
-    pub const NONE: Self = Self { int: 0, float: 0, x87: 0, complex_x87: false };
+    pub const NONE: Self = Self { int: 0, float: 0, x87: 0, complex_x87: false, unaligned: false };
 }
 
 impl AbiParam {

@@ -2274,6 +2274,159 @@ void ME_calls(void) {
     }
 }
 
+// Packed records by value: a member off its natural alignment makes even a
+// small record class MEMORY, while a packed record whose members all
+// happen to sit aligned (or are bit-fields) still travels in registers; an
+// array member is judged by its first element only, as gcc does.
+#[test]
+fn packed_struct_abi_matches_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    let unit = |me: &str, other: &str| {
+        r#"
+#include <stdarg.h>
+int printf(const char *fmt, ...);
+struct __attribute__((packed)) cs { char c; short s; };
+struct __attribute__((packed)) sc { short s; char c; };
+struct __attribute__((packed)) cd { char c; double d; };
+struct __attribute__((packed)) ff { float a, b; };
+struct __attribute__((packed)) ici { int a; char b; int c; };
+struct __attribute__((packed, aligned(4))) ci4 { char c; int i; };
+struct __attribute__((packed)) cbf { char c; int x : 20; unsigned y : 12; };
+struct __attribute__((packed)) five { int i; char c; };
+struct two5 { struct five a[2]; };
+struct __attribute__((packed)) ld { long double x; };
+union __attribute__((packed)) cu { char c[3]; short s; };
+struct holder { char c; struct cs in __attribute__((packed)); };
+
+long OTHER_regs(int a, struct cs x, struct sc y, double b, struct cd z, struct ff w,
+                struct ici v, long c);
+long OTHER_more(struct ci4 a, struct cbf b, struct two5 c, int d, union cu e, struct holder f);
+struct cs OTHER_ret_cs(int);
+struct sc OTHER_ret_sc(int);
+struct cd OTHER_ret_cd(double);
+struct ff OTHER_ret_ff(float);
+struct ici OTHER_ret_ici(int);
+struct ci4 OTHER_ret_ci4(int);
+struct cbf OTHER_ret_cbf(int);
+struct two5 OTHER_ret_two5(int);
+struct ld OTHER_ret_ld(long double);
+double OTHER_take(const char *kinds, ...);
+
+long ME_regs(int a, struct cs x, struct sc y, double b, struct cd z, struct ff w,
+             struct ici v, long c) {
+    return a + 3 * x.c + 5 * x.s + 7 * y.s + 11 * y.c + (long)(13 * b) + 17 * z.c
+           + (long)(19 * z.d) + (long)(23 * w.a) + (long)(29 * w.b) + 31 * v.a + 37 * v.b
+           + 41 * v.c + 43 * c;
+}
+long ME_more(struct ci4 a, struct cbf b, struct two5 c, int d, union cu e, struct holder f) {
+    return a.c + 3 * a.i + 5 * b.c + 7 * b.x + 11 * b.y + 13 * c.a[0].i + 17 * c.a[0].c
+           + 19 * c.a[1].i + 23 * c.a[1].c + 29 * d + 31 * e.s + 37 * f.c + 41 * f.in.c
+           + 43 * f.in.s;
+}
+struct cs ME_ret_cs(int v) { struct cs r = { (char)v, (short)(v * 100) }; return r; }
+struct sc ME_ret_sc(int v) { struct sc r = { (short)(v * 100), (char)v }; return r; }
+struct cd ME_ret_cd(double v) { struct cd r = { 'd', v * 2 }; return r; }
+struct ff ME_ret_ff(float v) { struct ff r = { v, -v }; return r; }
+struct ici ME_ret_ici(int v) { struct ici r = { v, (char)(v + 1), v * 3 }; return r; }
+struct ci4 ME_ret_ci4(int v) { struct ci4 r = { (char)v, v * 7 }; return r; }
+struct cbf ME_ret_cbf(int v) { struct cbf r = { (char)v, v * 1000, (unsigned)v }; return r; }
+struct two5 ME_ret_two5(int v) { struct two5 r = { { { v, 'a' }, { -v, 'b' } } }; return r; }
+struct ld ME_ret_ld(long double v) { struct ld r = { v / 4 }; return r; }
+double ME_take(const char *kinds, ...) {
+    va_list ap;
+    va_start(ap, kinds);
+    double s = 0;
+    for (int k = 0; kinds[k]; k++) {
+        s *= 3;
+        switch (kinds[k]) {
+        case 'c': { struct cs v = va_arg(ap, struct cs); s += v.c + v.s; break; }
+        case 's': { struct sc v = va_arg(ap, struct sc); s += v.s - v.c; break; }
+        case 'd': { struct cd v = va_arg(ap, struct cd); s += v.c + v.d; break; }
+        case 'f': { struct ff v = va_arg(ap, struct ff); s += v.a - v.b; break; }
+        case 'i': { struct ici v = va_arg(ap, struct ici); s += v.a + v.b + v.c; break; }
+        case 'b': { struct cbf v = va_arg(ap, struct cbf); s += v.c + v.x + v.y; break; }
+        case 'n': s += va_arg(ap, int); break;
+        default: s += va_arg(ap, double); break;
+        }
+    }
+    va_end(ap);
+    return s;
+}
+
+void ME_calls(void) {
+    struct cs x = { 3, -4 };
+    struct sc y = { 500, 6 };
+    struct cd z = { 7, 0.5 };
+    struct ff w = { 1.5f, 2.5f };
+    struct ici v = { -9, 10, 11 };
+    struct ci4 a = { 12, -13 };
+    struct cbf b = { 14, -15, 16 };
+    struct two5 c = { { { 17, 18 }, { 19, 20 } } };
+    union cu e;
+    e.s = 21;
+    struct holder f = { 22, { 23, 24 } };
+    printf("%ld\n", OTHER_regs(1, x, y, 2.0, z, w, v, 3));
+    printf("%ld\n", OTHER_more(a, b, c, 25, e, f));
+    struct cs rcs = OTHER_ret_cs(5);
+    struct sc rsc = OTHER_ret_sc(6);
+    struct cd rcd = OTHER_ret_cd(1.25);
+    struct ff rff = OTHER_ret_ff(3.5f);
+    printf("%d %d %d %d %d %.2f %.2f %.2f\n", rcs.c, rcs.s, rsc.s, rsc.c, rcd.c, rcd.d,
+           rff.a, rff.b);
+    struct ici rici = OTHER_ret_ici(7);
+    struct ci4 rci4 = OTHER_ret_ci4(8);
+    struct cbf rcbf = OTHER_ret_cbf(9);
+    struct two5 rtwo = OTHER_ret_two5(10);
+    printf("%d %d %d %d %d %d %d %u %d %d %d %d\n", rici.a, rici.b, rici.c, rci4.c, rci4.i,
+           rcbf.c, rcbf.x, rcbf.y, rtwo.a[0].i, rtwo.a[0].c, rtwo.a[1].i, rtwo.a[1].c);
+    printf("%.3Lf\n", OTHER_ret_ld(3.0L).x);
+    printf("%.2f\n", OTHER_take("csdfibn", x, y, z, w, v, b, 4));
+    printf("%.2f\n", OTHER_take("nnnnnnccddff", 1, 2, 3, 4, 5, 6, x, x, z, z, w, w));
+}
+"#
+        .replace("ME_", me)
+        .replace("OTHER_", other)
+    };
+    fs::write(&chellsey_src, unit("ch_", "gcc_")).unwrap();
+    let main = "void ch_calls(void);\nint main(void) {\n    gcc_calls();\n    ch_calls();\n}\n";
+    let driver = unit("gcc_", "ch_") + main;
+    fs::write(&driver_src, driver).unwrap();
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    let include = run(Command::new(&cc).arg("-print-file-name=include")).stdout;
+    let include = String::from_utf8(include).unwrap();
+    for (mode, opt) in [("O0", "-O0"), ("O2", "-O2")] {
+        run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .arg(opt)
+            .arg("-isystem")
+            .arg(include.trim())
+            .arg(&chellsey_src)
+            .arg("-o")
+            .arg(&object));
+        for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+            run(Command::new(&cc)
+                .args(flags.split_whitespace())
+                .args(["-fuse-ld=mold", "-O2", "-std=gnu17", "-Wl,-z,noexecstack"])
+                .arg(&driver_src)
+                .arg(input)
+                .arg("-o")
+                .arg(output));
+        }
+        let expected = run(&mut Command::new(&reference));
+        let actual = run(&mut Command::new(&ours));
+        assert_eq!(actual.stdout, expected.stdout, "mode {mode}");
+        assert_eq!(actual.stderr, expected.stderr, "mode {mode}");
+    }
+}
+
 #[test]
 fn overaligned_struct_abi_matches_gcc_in_both_directions() {
     let scratch = Scratch::new();

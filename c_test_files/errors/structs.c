@@ -224,16 +224,8 @@ int main(void) { return f(); }
 struct p { };
 int main(void) { return 0; }
 // ---
-// tbd: `packed` attribute is not yet supported (TBD)
-struct __attribute__((packed)) p { char c; int i; };
-int main(void) { return 0; }
-// ---
-// tbd: `packed` attribute is not yet supported (TBD)
-struct p { char c; int i; } __attribute__((packed));
-int main(void) { return 0; }
-// ---
-// tbd: `packed` attribute is not yet supported (TBD)
-struct [[gnu::packed]] p { char c; int i; };
+// tbd: packed bit-field `b` spanning nine bytes is not yet supported (TBD)
+struct __attribute__((packed)) p { int a : 7; long b : 60; char c; };
 int main(void) { return 0; }
 // ---
 // error: excess elements in struct initializer

@@ -22,7 +22,7 @@ use crate::diagnostic::{DiagOptions, Error, Span, Warning};
 use crate::types::{
     AtomicOrder, BitField, DataReloc, DeclId, F80, FBinOp, FPred, FuncId, FxHashMap, FxHashSet,
     GlobalId, GlobalInit, IBinOp, IPred, Id, IdTable, LabelId, LangMode, Linkage, LoopId, ObjId,
-    RelocTarget, Std, StrEnc, SwitchId, Type,
+    RelocTarget, Std, StrEnc, SwitchId,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -1096,6 +1096,7 @@ impl Sema {
                 ExtDeclKind::EnumDecl(spec, attrs) => {
                     self.check_attrs(&attrs)?;
                     self.reject_aligned_attrs(&attrs)?;
+                    reject_packed_enum(&attrs)?;
                     let enumeration = self.resolve_enum(&spec, true)?;
                     self.apply_mode_attrs(CType::Enum(enumeration), &attrs)?;
                 }
@@ -1854,6 +1855,10 @@ impl Sema {
     // return type, cast target) through the typed validators below.
     fn resolve_type(&mut self, parsed: ParsedType, span: &Span) -> Result<CType> {
         self.check_attrs(&parsed.attrs)?;
+        // `enum E { ... } __attribute__((packed)) e;` packs the enumeration
+        if matches!(parsed.base, ParsedBase::Enum { .. }) {
+            reject_packed_enum(&parsed.attrs)?;
+        }
         let mut ty = self.resolve_base(parsed.base, span)?;
         for d in parsed.derived.into_iter().rev() {
             ty = match d {
@@ -2227,6 +2232,12 @@ impl Sema {
         }
         self.check_attrs(&spec.attrs)?;
         let spec_align = merge_opt_align(self.resolve_aligned_attrs(&spec.attrs)?, extra_align);
+        // `packed` on a declaration without the body has no effect (as in
+        // gcc, which ignores it silently there)
+        let req = RecordLayoutReq {
+            align: spec_align,
+            packed: Self::has_gnu_attr(&spec.attrs, "packed"),
+        };
         let span = &spec.span;
         let c23 = self.mode.std >= Std::C23;
         let new = |tag: Option<String>| RecordRef(Rc::new(Record::new(spec.kind, tag, c23)));
@@ -2238,7 +2249,7 @@ impl Sema {
             None => {
                 let record = new(None);
                 if let Some(members) = &spec.members {
-                    self.define_record(&record, members.take(), spec_align, span)?;
+                    self.define_record(&record, members.take(), &req, span)?;
                 }
                 record
             }
@@ -2258,12 +2269,12 @@ impl Sema {
                 };
                 if let Some(members) = &spec.members {
                     if record.0.def().is_none() {
-                        self.define_record(&record, members.take(), spec_align, span)?;
+                        self.define_record(&record, members.take(), &req, span)?;
                     } else {
                         // C23 lets a tag be redefined with the same content,
                         // which denotes the same type (6.7.3.4p1, 6.2.7p1)
                         let again = new(Some(tag.clone()));
-                        self.define_record(&again, members.take(), spec_align, span)?;
+                        self.define_record(&again, members.take(), &req, span)?;
                         if self.mode.std < Std::C23 || !same_content(&record, &again) {
                             return Err(span
                                 .clone()
@@ -2299,6 +2310,7 @@ impl Sema {
         }
         self.check_attrs(&spec.attrs)?;
         self.reject_aligned_attrs(&spec.attrs)?;
+        reject_packed_enum(&spec.attrs)?;
         let span = &spec.span;
         let new = |tag: Option<String>| {
             EnumRef(Rc::new(Enum::new(
@@ -2565,7 +2577,7 @@ impl Sema {
         &mut self,
         record: &RecordRef,
         decls: Vec<MemberDecl>,
-        record_align: Option<(u64, Span)>,
+        req: &RecordLayoutReq,
         span: &Span,
     ) -> Result<()> {
         if self.defining.contains(record) {
@@ -2574,20 +2586,31 @@ impl Sema {
                 .into_error(anyhow!("nested redefinition of `{record}`")));
         }
         self.defining.push(record.clone());
-        let result = self.lay_out_record(record, decls, record_align, span);
+        let result = self.lay_out_record(record, decls, req, span);
         self.defining.pop();
         result
     }
 
+    // gcc's layout (x86-64, `PCC_BITFIELD_TYPE_MATTERS`): a member is
+    // aligned for its type, raised by its own `_Alignas`/`aligned`; packed
+    // (the record's `packed` attribute or its own), only by those, from a
+    // byte. A packed bit-field may straddle units of its type, which an
+    // ordinary one never does. A named bit-field aligns the record for its
+    // type (a packed one by a byte), an unnamed one not at all; a
+    // zero-width one starts the next member at a boundary of its type
+    // whatever the packing.
     fn lay_out_record(
         &mut self,
         record: &RecordRef,
         decls: Vec<MemberDecl>,
-        record_align: Option<(u64, Span)>,
+        req: &RecordLayoutReq,
         span: &Span,
     ) -> Result<()> {
         let union = record.0.kind == RecordKind::Union;
         let mut members: Vec<Member> = Vec::new();
+        // each bit-field's member index and first bit: its access unit is
+        // settled once the record's size is known
+        let mut bit_fields: Vec<(usize, u64)> = Vec::new();
         // the size so far in bits: a structure's next member starts there
         // (rounded up to a byte boundary unless it is a bit-field); wide
         // enough that no object size overflows it
@@ -2618,6 +2641,9 @@ impl Sema {
                 self.resolve_aligned_attrs(&ty.attrs)?,
                 self.resolve_aligned_attrs(&attrs)?,
             );
+            let packed = req.packed
+                || Self::has_gnu_attr(&ty.attrs, "packed")
+                || Self::has_gnu_attr(&attrs, "packed");
             let ty = self.resolve_type_in(VlaCtx::Constant, ty, &span)?;
             let ty = self.apply_mode_attrs(ty, &attrs)?;
             if ty.is_vm() {
@@ -2662,39 +2688,46 @@ impl Sema {
                     return Err(err(format!("duplicate member `{n}`")));
                 }
                 let unit = ty.layout().expect("bit-field types are complete integers");
-                let unit_bits = u128::from(unit.size * 8);
+                let (unit_bits, type_align) =
+                    (u128::from(unit.size * 8), u128::from(unit.align * 8));
+                let user_bits = attr_align.as_ref().map(|(a, _)| u128::from(*a) * 8);
                 if width == 0 {
-                    // the next member starts in a fresh unit of the type;
-                    // the record's alignment is unaffected (psABI §3.1.2)
+                    // the next member starts at a boundary of the type,
+                    // packed or not; the record's alignment is unaffected
+                    // (psABI §3.1.2)
                     if !union {
-                        size_bits = size_bits.next_multiple_of(unit_bits);
+                        let boundary = type_align.max(user_bits.unwrap_or(0));
+                        size_bits = size_bits.next_multiple_of(boundary);
                     }
                     continue;
                 }
-                // a bit-field never straddles a unit of its type; an `aligned`
-                // attribute starts it at the requested byte boundary and raises
-                // the record's alignment.
-                let start = if union {
+                // an `aligned` attribute starts it at the requested byte
+                // boundary; and unless packed, a bit-field never spans more
+                // alignment units of its type than the type has
+                let mut start = if union {
                     0
-                } else if let Some((req, _)) = &attr_align {
-                    size_bits.next_multiple_of(u128::from(*req) * 8)
-                } else if size_bits / unit_bits != (size_bits + u128::from(width) - 1) / unit_bits {
-                    size_bits.next_multiple_of(unit_bits)
                 } else {
-                    size_bits
+                    size_bits.next_multiple_of(user_bits.unwrap_or(1))
                 };
+                let span_units =
+                    |at: u128| (at % type_align + u128::from(width)).div_ceil(type_align);
+                if !union && !packed && span_units(start) > unit_bits / type_align {
+                    start = start.next_multiple_of(type_align);
+                }
                 size_bits = size_bits.max(start + u128::from(width));
                 if name.is_some() {
-                    align = align.max(unit.align);
-                }
-                if let Some((req, _)) = &attr_align {
-                    align = align.max(*req);
+                    let type_align = if packed { 1 } else { unit.align };
+                    align = align
+                        .max(type_align)
+                        .max(attr_align.as_ref().map_or(1, |a| a.0));
                 }
                 if size_bits.div_ceil(8) > u128::from(MAX_OBJECT_SIZE) {
                     return Err(err(format!("`{record}` is too large")));
                 }
-                let (offset, bits) = place_bit_field(start as u64, width, &ty);
-                members.push(Member { name, ty, offset, bits: Some(bits), align: None });
+                bit_fields.push((members.len(), start as u64));
+                let signed = ty.int().is_some_and(IntTy::is_signed);
+                let bits = BitField { size: 0, shift: 0, width, signed };
+                members.push(Member { name, ty, offset: 0, bits: Some(bits), align: None });
                 continue;
             }
             if name.is_none() && !anonymous {
@@ -2735,6 +2768,7 @@ impl Sema {
             if !supported_object(&ty) {
                 return Err(err(format!("`{ty}` members are not yet supported (TBD)")));
             }
+            let natural_align = layout.align;
             if let Some((req_align, align_span)) = &member_align {
                 if *req_align > MAX_OBJECT_SIZE {
                     return Err(align_span
@@ -2747,11 +2781,17 @@ impl Sema {
                         layout.align
                     )));
                 }
-                layout.align = *req_align;
             }
-            if let Some((req_align, _)) = &attr_align {
-                layout.align = layout.align.max(*req_align);
-            }
+            // packing supersedes the type's alignment, even one the type
+            // itself requests, but not the member's own request (which may
+            // then even lower it)
+            let user_align = merge_opt_align(member_align.clone(), attr_align.clone()).map(|a| a.0);
+            layout.align = match user_align {
+                Some(a) if packed => a,
+                Some(a) => layout.align.max(a),
+                None if packed => 1,
+                None => layout.align,
+            };
             let mut names = Vec::new();
             match &name {
                 Some(n) => names.push(n.clone()),
@@ -2774,14 +2814,12 @@ impl Sema {
             if size_bits.div_ceil(8) > u128::from(MAX_OBJECT_SIZE) {
                 return Err(err(format!("`{record}` is too large")));
             }
-            let member_explicit_align =
-                (member_align.is_some() || attr_align.is_some()).then_some(layout.align);
             members.push(Member {
                 name,
                 ty,
                 offset: offset as u64,
                 bits: None,
-                align: member_explicit_align,
+                align: (layout.align != natural_align).then_some(layout.align),
             });
         }
         if members.iter().all(Member::is_unnamed_bit_field) {
@@ -2789,14 +2827,26 @@ impl Sema {
                 "structures or unions without named members are not yet supported (TBD)"
             )));
         }
-        if let Some((req_align, _)) = record_align {
-            align = align.max(req_align);
+        if let Some((req_align, _)) = &req.align {
+            align = align.max(*req_align);
         }
         let size = size_bits.div_ceil(8) as u64;
         let padded = size
             .checked_next_multiple_of(align)
             .filter(|&s| s <= MAX_OBJECT_SIZE)
             .ok_or_else(|| span.clone().into_error(anyhow!("`{record}` is too large")))?;
+        for (index, start) in bit_fields {
+            let m = &mut members[index];
+            let width = m.bits.expect("a bit-field").width;
+            let Some((offset, bits)) = place_bit_field(start, width, &m.ty, padded) else {
+                let shown = m.name.as_deref().unwrap_or("<anonymous>");
+                return Err(span.clone().into_error(anyhow!(
+                    "packed bit-field `{shown}` spanning nine bytes is not yet supported (TBD)"
+                )));
+            };
+            m.offset = offset;
+            m.bits = Some(bits);
+        }
         let layout = Layout { size: padded, align };
         record
             .0
@@ -5149,8 +5199,7 @@ impl Sema {
         let converted = checked.const_val.convert(from_ty, ScalarTy::Int(switch_ty));
         let converted = match (converted, narrow) {
             (ConstVal::Known(v), Some(n)) => ConstVal::Known(
-                BitField { unit: Type::I64, shift: 0, width: n.width, signed: n.signed }
-                    .truncate(v),
+                BitField { size: 8, shift: 0, width: n.width, signed: n.signed }.truncate(v),
             ),
             (other, _) => other,
         };
@@ -9785,7 +9834,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "no_icf"
             | "no_reorder"
             | "optimize"
-            | "packed"
             | "regparm"
             | "retain"
             | "section"
@@ -10927,6 +10975,27 @@ fn qualify_typedef(quals: Quals, ty: CType) -> CType {
     }
 }
 
+// gcc's `packed` enumeration takes the smallest integer type holding its
+// values (as `-fshort-enums` makes every one).
+fn reject_packed_enum(attrs: &[ast::Attr]) -> Result<()> {
+    match attrs
+        .iter()
+        .find(|a| Sema::has_gnu_attr(std::slice::from_ref(a), "packed"))
+    {
+        Some(attr) => Err(attr.span.clone().into_error(anyhow!(
+            "`packed` attribute on an enumeration is not yet supported (TBD)"
+        ))),
+        None => Ok(()),
+    }
+}
+
+// What a record definition asks of its layout beyond its members: an
+// alignment (`aligned`, on the specifier or its declaration) and packing.
+struct RecordLayoutReq {
+    align: Option<(u64, Span)>,
+    packed: bool,
+}
+
 fn merge_opt_align(a: Option<(u64, Span)>, b: Option<(u64, Span)>) -> Option<(u64, Span)> {
     match (a, b) {
         (Some((x, xs)), Some((y, ys))) => Some(if y >= x { (y, ys) } else { (x, xs) }),
@@ -11159,25 +11228,26 @@ fn same_content(a: &RecordRef, b: &RecordRef) -> bool {
 }
 
 // The access unit of a bit-field of declared type `ty` occupying `width`
-// bits from bit `start` of its record: the smallest naturally aligned
-// power-of-two unit holding them all — at most a unit of the type, which
-// holds them since a bit-field never straddles one.
-fn place_bit_field(start: u64, width: u32, ty: &CType) -> (u64, BitField) {
+// bits from bit `start` of a record of `size` bytes: the smallest
+// naturally aligned power-of-two unit holding them all — at most a unit of
+// the type, which holds them unless the bit-field is packed — if that lies
+// within the record, else exactly the bytes they span. `None` when those
+// are more than eight.
+fn place_bit_field(start: u64, width: u32, ty: &CType, size: u64) -> Option<(u64, BitField)> {
     let (first, last) = (start / 8, (start + u64::from(width) - 1) / 8);
-    let size = [1, 2, 4, 8]
+    let aligned = [1, 2, 4, 8]
         .into_iter()
         .find(|s| first / s == last / s)
-        .expect("a bit-field lies within one aligned eightbyte");
-    let unit = match size {
-        1 => Type::I8,
-        2 => Type::I16,
-        4 => Type::I32,
-        _ => Type::I64,
+        .map(|s| (first / s * s, s))
+        .filter(|&(at, s)| at + s <= size);
+    let (offset, bytes) = match aligned {
+        Some(unit) => unit,
+        None if last - first < 8 => (first, last - first + 1),
+        None => return None,
     };
-    let offset = first / size * size;
     let signed = ty.int().is_some_and(IntTy::is_signed);
     let shift = (start - offset * 8) as u32;
-    (offset, BitField { unit, shift, width, signed })
+    Some((offset, BitField { size: bytes as u8, shift, width, signed }))
 }
 
 // The precision of a bit-field's declared integer type: its width, or one
@@ -11348,7 +11418,7 @@ fn wrap_wide(v: CheckedVal, w: &WideBits) -> CheckedVal {
     };
     if let ConstVal::Known(x) = v.const_val {
         let bits = BitField {
-            unit: Type::I64,
+            size: 8,
             shift: 0,
             width: w.narrow.width,
             signed: w.narrow.signed,
@@ -11963,7 +12033,7 @@ fn static_image(
             };
             let field = bits.mask() << bits.shift;
             let placed = ((raw as u64) << bits.shift) & field;
-            for i in 0..bits.unit.size() as u64 {
+            for i in 0..u64::from(bits.size) {
                 let m = (field >> (8 * i)) as u8;
                 if m == 0 {
                     continue;

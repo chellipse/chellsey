@@ -537,13 +537,14 @@ impl SysV64 {
     // no register: the aggregate passes and returns in the first
     // eightbyte's register alone, as gcc and clang do. A NO_CLASS first
     // eightbyte needs a zero-size leading member, which C17 cannot
-    // declare; it stays TBD (`None`).
+    // declare; it stays TBD (`None`). An aggregate with an unaligned
+    // member is MEMORY whatever its size.
     pub fn classify_agg(param: AbiParam) -> Option<AggClass> {
         let size = param.ty().size();
-        if size > 16 {
+        let bytes = param.agg_bytes();
+        if size > 16 || bytes.unaligned {
             return Some(AggClass::Memory);
         }
-        let bytes = param.agg_bytes();
         if bytes.x87 != 0 {
             let lone = bytes.x87 == 0xffff && bytes.int == 0 && bytes.float == 0;
             return Some(if lone {
