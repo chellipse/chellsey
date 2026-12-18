@@ -882,6 +882,56 @@ impl<'a> FnGen<'a> {
         unit.expect("a bit-field's unit has a byte")
     }
 
+    // A nine-byte unit (a packed bit-field's, starting mid-byte and
+    // ending past the eighth byte): its first eight bytes and its ninth.
+    fn load_nine(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        volatile: bool,
+        span: &Span,
+    ) -> (Value, Value) {
+        let mut load = |this: &mut Self, at: u64, ty: Type| {
+            let addr = this.offset_addr(items, addr, at, span);
+            let dst = this.new_temp();
+            let kind = InstKind::LoadPtr { dst, addr, ty, signed: false, volatile };
+            this.emit(items, kind, span);
+            Value::Temp(dst)
+        };
+        (load(self, 0, Type::I64), load(self, 8, Type::I8))
+    }
+
+    /// Store into a bit-field with a nine-byte unit: the low `64 - shift`
+    /// bits of `val` into the top of the first eight bytes, the rest into
+    /// the bottom of the ninth.
+    fn write_nine(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        val: Value,
+        bits: BitField,
+        volatile: bool,
+        span: &Span,
+    ) {
+        let (lo, hi) = self.load_nine(items, addr, volatile, span);
+        let keep = Value::Const(((1u64 << bits.shift) - 1) as i64);
+        let shift = Value::Const(i64::from(bits.shift));
+        let kept = self.ibin64(items, IBinOp::And, lo, keep, span);
+        let placed = self.ibin64(items, IBinOp::Shl, val, shift, span);
+        let lo = self.ibin64(items, IBinOp::Or, kept, placed, span);
+        let high_mask = (1i64 << (bits.shift + bits.width - 64)) - 1;
+        let kept = self.ibin64(items, IBinOp::And, hi, Value::Const(!high_mask), span);
+        let rest = Value::Const(i64::from(64 - bits.shift));
+        let high = self.ibin64(items, IBinOp::LShr, val, rest, span);
+        let high = self.ibin64(items, IBinOp::And, high, Value::Const(high_mask), span);
+        let hi = self.ibin64(items, IBinOp::Or, kept, high, span);
+        for (at, ty, val) in [(0, Type::I64, lo), (8, Type::I8, hi)] {
+            let addr = self.offset_addr(items, addr, at, span);
+            let kind = InstKind::StorePtr { addr, val, ty, volatile };
+            self.emit(items, kind, span);
+        }
+    }
+
     /// A bit-field's value: its unit loaded, the field's bits moved to the
     /// top and shifted back down, sign- or zero-extending them.
     fn read_bits(
@@ -892,8 +942,27 @@ impl<'a> FnGen<'a> {
         volatile: bool,
         span: &Span,
     ) -> Value {
-        let unit = self.load_unit(items, addr, bits, volatile, span);
-        let top = 64 - bits.shift - bits.width;
+        let (unit, shift) = if bits.size == 9 {
+            // the field's bits from the first eight bytes, then the ninth's
+            // above them: the field now starts at bit 0
+            let (lo, hi) = self.load_nine(items, addr, volatile, span);
+            let rest = Value::Const(i64::from(64 - bits.shift));
+            let low = self.ibin64(
+                items,
+                IBinOp::LShr,
+                lo,
+                Value::Const(i64::from(bits.shift)),
+                span,
+            );
+            let high = self.ibin64(items, IBinOp::Shl, hi, rest, span);
+            (self.ibin64(items, IBinOp::Or, low, high, span), 0)
+        } else {
+            (
+                self.load_unit(items, addr, bits, volatile, span),
+                bits.shift,
+            )
+        };
+        let top = 64 - shift - bits.width;
         let high = if top == 0 {
             unit
         } else {
@@ -922,6 +991,10 @@ impl<'a> FnGen<'a> {
         volatile: bool,
         span: &Span,
     ) -> Value {
+        if bits.size == 9 {
+            self.write_nine(items, addr, val, bits, volatile, span);
+            return self.extend_bits(items, val, bits, span);
+        }
         let unit_bits = u32::from(bits.size) * 8;
         let merged = if bits.width == unit_bits {
             val

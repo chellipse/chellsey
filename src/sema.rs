@@ -2852,12 +2852,7 @@ impl Sema {
         for (index, start) in bit_fields {
             let m = &mut members[index];
             let width = m.bits.expect("a bit-field").width;
-            let Some((offset, bits)) = place_bit_field(start, width, &m.ty, padded) else {
-                let shown = m.name.as_deref().unwrap_or("<anonymous>");
-                return Err(span.clone().into_error(anyhow!(
-                    "packed bit-field `{shown}` spanning nine bytes is not yet supported (TBD)"
-                )));
-            };
+            let (offset, bits) = place_bit_field(start, width, &m.ty, padded);
             m.offset = offset;
             m.bits = Some(bits);
         }
@@ -11247,23 +11242,18 @@ fn same_content(a: &RecordRef, b: &RecordRef) -> bool {
 // bits from bit `start` of a record of `size` bytes: the smallest
 // naturally aligned power-of-two unit holding them all — at most a unit of
 // the type, which holds them unless the bit-field is packed — if that lies
-// within the record, else exactly the bytes they span. `None` when those
-// are more than eight.
-fn place_bit_field(start: u64, width: u32, ty: &CType, size: u64) -> Option<(u64, BitField)> {
+// within the record, else exactly the bytes they span (as many as nine).
+fn place_bit_field(start: u64, width: u32, ty: &CType, size: u64) -> (u64, BitField) {
     let (first, last) = (start / 8, (start + u64::from(width) - 1) / 8);
-    let aligned = [1, 2, 4, 8]
+    let (offset, bytes) = [1, 2, 4, 8]
         .into_iter()
         .find(|s| first / s == last / s)
         .map(|s| (first / s * s, s))
-        .filter(|&(at, s)| at + s <= size);
-    let (offset, bytes) = match aligned {
-        Some(unit) => unit,
-        None if last - first < 8 => (first, last - first + 1),
-        None => return None,
-    };
+        .filter(|&(at, s)| at + s <= size)
+        .unwrap_or((first, last - first + 1));
     let signed = ty.int().is_some_and(IntTy::is_signed);
     let shift = (start - offset * 8) as u32;
-    Some((offset, BitField { size: bytes as u8, shift, width, signed }))
+    (offset, BitField { size: bytes as u8, shift, width, signed })
 }
 
 // The precision of a bit-field's declared integer type: its width, or one
@@ -12047,8 +12037,9 @@ fn static_image(
             let Some(StaticConst::Int(raw)) = static_const(v, statics) else {
                 return Err(not_constant(v.span()));
             };
-            let field = bits.mask() << bits.shift;
-            let placed = ((raw as u64) << bits.shift) & field;
+            // a unit may be nine bytes
+            let field = u128::from(bits.mask()) << bits.shift;
+            let placed = (u128::from(raw as u64) << bits.shift) & field;
             for i in 0..u64::from(bits.size) {
                 let m = (field >> (8 * i)) as u8;
                 if m == 0 {

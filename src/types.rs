@@ -328,13 +328,13 @@ impl Type {
 
 /// Where a bit-field member lives (N3220 6.7.3.2p11, psABI §3.1.2): the
 /// `width` bits starting `shift` bits above the least significant bit of a
-/// little-endian access unit of `size` bytes (1 to 8) at the member's byte
-/// offset, read sign- or zero-extended per `signed`. The unit is the
-/// smallest naturally aligned power-of-two one holding all the bits, never
-/// wider than the declared type, so a store rewrites no byte outside that
-/// type's unit — except for a packed bit-field whose aligned unit would
-/// reach past the end of its record: its unit is exactly the bytes it
-/// spans, unaligned, and of any size.
+/// little-endian access unit of `size` bytes at the member's byte offset,
+/// read sign- or zero-extended per `signed`. The unit is the smallest
+/// naturally aligned power-of-two one holding all the bits, never wider
+/// than the declared type, so a store rewrites no byte outside that type's
+/// unit — except for a packed bit-field with no such unit inside its
+/// record: its unit is exactly the bytes it spans, unaligned, of any size
+/// up to nine (a 64-bit field from mid-byte).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitField {
     pub size: u8,
