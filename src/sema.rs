@@ -2646,9 +2646,14 @@ impl Sema {
                 self.resolve_aligned_attrs(&ty.attrs)?,
                 self.resolve_aligned_attrs(&attrs)?,
             );
+            // GNU attributes ending a function declarator (`int (*f)(void)
+            // __attribute__((packed))`) are the member's too
             let packed = req.packed
                 || Self::has_gnu_attr(&ty.attrs, "packed")
-                || Self::has_gnu_attr(&attrs, "packed");
+                || Self::has_gnu_attr(&attrs, "packed")
+                || ty.derived.iter().any(|d| {
+                    matches!(d, Derived::Func { attrs, .. } if Self::has_gnu_attr(attrs, "packed"))
+                });
             let ty = self.resolve_type_in(VlaCtx::Constant, ty, &span)?;
             let ty = self.apply_mode_attrs(ty, &attrs)?;
             if ty.is_vm() {

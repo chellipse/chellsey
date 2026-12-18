@@ -1583,8 +1583,13 @@ impl Parser {
                     Some(self.parse_assign()?)
                 };
                 self.consume_expect(TokenKind::Punct(Punct::RBracket))?;
+                // a standard attribute after `]` appertains to the array
+                // type (6.7.6.2p1); a GNU one, as in gcc, to the declared
+                // entity, like those after the name (taken above)
                 let mut after = dim_attrs;
-                after.extend(self.parse_attrs()?);
+                while self.at_c23_attr_start() {
+                    after.extend(self.parse_c23_attr_seq()?);
+                }
                 derived.push(Derived::Array(ArrayDim {
                     size,
                     star,

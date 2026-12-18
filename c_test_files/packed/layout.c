@@ -4,7 +4,8 @@
    over-aligned, but keeps an alignment requested on the member itself
    (which may then even be below the natural one); the record's own
    `aligned` still raises the record's alignment and pads its size.
-   `packed` before the `struct` keyword does nothing. Bit-fields: see bitfields.c and the dumps below
+   `packed` before the `struct` keyword does nothing; after a member's
+   array or function declarator, GNU attributes are the member's. Bit-fields: see bitfields.c and the dumps below
    (each field set to all ones in a zeroed object; every byte dumped holds
    some field's bits). */
 int printf(const char *, ...);
@@ -59,7 +60,9 @@ struct A27 { char c; __attribute__((packed)) int i, j; };
 struct A28 { char c; struct { char d; int i; } __attribute__((packed)) in; };
 struct A29 { char c; struct __attribute__((packed)) { char d; int i; }; };
 struct __attribute__((packed)) A30 { char c; int a[]; };
-
+struct A31 { char c; int a[2] __attribute__((packed)); int b[2][3] __attribute__((packed)), d; };
+struct A32 { char c; int (*f)(void) __attribute__((packed)); };
+struct A33 { char c; int a[2] __attribute__((aligned(16))); };
 struct __attribute__((packed)) B1 { char c; int a : 3; int b : 30; };
 struct __attribute__((packed)) B2 { char a : 7; char b : 3; short s : 9; };
 struct B3 { char a : 7; char b : 3 __attribute__((packed)); };
@@ -103,7 +106,9 @@ int main(void) {
     SIZE(struct A29); OFF(struct A29, i);
     SIZE(struct A30);
     printf("  struct A30.a at %zu\n", __builtin_offsetof(struct A30, a));
-
+    SIZE(struct A31); OFF(struct A31, a); OFF(struct A31, b); OFF(struct A31, d);
+    SIZE(struct A32); OFF(struct A32, f);
+    SIZE(struct A33); OFF(struct A33, a);
     SIZE(struct B1); BITS(struct B1, a); BITS(struct B1, b);
     SIZE(struct B2); BITS(struct B2, a); BITS(struct B2, b); BITS(struct B2, s);
     SIZE(struct B3); BITS(struct B3, a); BITS(struct B3, b);
