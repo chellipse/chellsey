@@ -1266,6 +1266,8 @@ pub struct RecordSpec {
     pub members: Option<RefCell<Vec<MemberDecl>>>,
     // attributes between the keyword and the tag (6.7.3.2p1)
     pub attrs: Vec<Attr>,
+    // the `#pragma pack` alignment in force at the body's `}`
+    pub pack: Option<u64>,
     pub span: Span,
 }
 

@@ -15,7 +15,8 @@ use std::{
 use anyhow::{Result, anyhow};
 
 use super::{
-    CharEnc, HideSet, LexMode, LogicalSource, PPKind, PPToken, Punct, TokenizedSource,
+    CharEnc, HideSet, LexMode, LogicalSource, PPKind, PPToken, Punct, Token, TokenKind,
+    TokenizedSource,
     directive::{self, ExpansionLoc as _},
     lex_pp_token,
 };
@@ -854,6 +855,10 @@ pub struct Preprocessor<'a> {
     // `-E` only: what the printer needs besides the tokens, keyed by the
     // output index it precedes. `None` on the compile path.
     events: Option<Vec<(usize, PrintEvent<'a>)>>,
+    // The compile path only: gcc's `#pragma pack` state, which the
+    // compiler proper (not the preprocessor) obeys, so `-E` leaves the
+    // pragma to print and judges none of it.
+    pack: Option<PackPragmas>,
     // gcc's include search chain: the `-iquote` directories, then from
     // `angle_start` on those `<...>` names search (`-I`, `-isystem`, the
     // standard directory, `-idirafter`).
@@ -904,6 +909,36 @@ impl MacroOption {
     }
 }
 
+/// Translation phase 4's result on the compile path: the pp-tokens, the
+/// root file's end, and each `#pragma pack` change as the output index it
+/// takes effect at and the maximum member alignment from there on (`None`:
+/// natural alignment).
+#[derive(Debug)]
+pub struct PPOutput {
+    pub tokens: Vec<PPToken>,
+    pub eof: Span,
+    pub pack: Vec<(usize, Option<u64>)>,
+}
+
+// gcc's `#pragma pack` state: the alignment in force, and the pushed ones
+// with their optional identifiers, each restoring the value in force when
+// it was pushed.
+#[derive(Default)]
+struct PackPragmas {
+    current: Option<u64>,
+    stack: Vec<(Option<String>, Option<u64>)>,
+    changes: Vec<(usize, Option<u64>)>,
+}
+
+// One well-formed `#pragma pack`: `pack(n)` and `pack()` (n = 0) set the
+// alignment; `pack(push[, id][, n])` saves it first, `pack(pop[, id])`
+// restores a saved one.
+enum PackAction {
+    Set(Option<u64>),
+    Push(Option<String>, Option<Option<u64>>),
+    Pop(Option<String>, Span),
+}
+
 // A header name operand, without its delimiters.
 struct HeaderName {
     name: String,
@@ -952,6 +987,7 @@ impl<'a> Preprocessor<'a> {
             once_files: HashSet::new(),
             include_guards: HashMap::new(),
             events: None,
+            pack: None,
             // The standard directories for `<...>` names: the built-in
             // freestanding headers, then the cwd, then the system tier.
             // `with_options` splices the user's `-I`/`-isystem` ahead of
@@ -996,14 +1032,18 @@ impl<'a> Preprocessor<'a> {
     }
 
     /// Preprocess `path` and everything it includes into one pp-token stream.
-    /// The span is the root file's end, for diagnostics at end of input.
-    pub fn process(mut self, path: impl AsRef<Path>) -> Result<(Vec<PPToken>, Span)> {
+    /// The span is the root file's end, for diagnostics at end of input;
+    /// the packing changes are each `#pragma pack`'s new maximum member
+    /// alignment, from the output index it precedes on.
+    pub fn process(mut self, path: impl AsRef<Path>) -> Result<PPOutput> {
         let src = self.load_root(path)?;
         let eof = self.sm.eof_span(src);
         let mut out = Vec::new();
+        self.pack = Some(PackPragmas::default());
         self.run_forced_includes(&mut out)?;
         self.run_file(src, 0, &mut out)?;
-        Ok((out, eof))
+        let pack = self.pack.take().unwrap_or_default().changes;
+        Ok(PPOutput { tokens: out, eof, pack })
     }
 
     /// `-E`: preprocess `path` and print the result as C source text, with
@@ -1208,7 +1248,7 @@ impl<'a> Preprocessor<'a> {
                             directive::undef(&mut self.macros, name, rest)?;
                         }
                         Directive::Pragma { name, rest } => {
-                            let consumed = self.pragma(src, name, rest)?;
+                            let consumed = self.pragma(src, rest, out.len())?;
                             if !consumed && let Some(events) = &mut self.events {
                                 let line = presumed.line(&name.span);
                                 let tokens = rest.to_vec();
@@ -1281,9 +1321,10 @@ impl<'a> Preprocessor<'a> {
         }
     }
 
-    // Execute a `#pragma` (or `_Pragma` payload). Returns `true` if the
-    // pragma was consumed by the preprocessor (and must not be emitted in `-E`).
-    fn pragma(&mut self, current_src: SourceId, _name: &PPToken, rest: &[PPToken]) -> Result<bool> {
+    // Execute a `#pragma` (or `_Pragma` payload) met before output index
+    // `at`. Returns `true` if the pragma was consumed by the preprocessor
+    // (and must not be emitted in `-E`).
+    fn pragma(&mut self, current_src: SourceId, rest: &[PPToken], at: usize) -> Result<bool> {
         let Some(first) = rest.first().filter(|t| t.kind == PPKind::Ident) else {
             return Ok(false);
         };
@@ -1295,6 +1336,14 @@ impl<'a> Preprocessor<'a> {
             "push_macro" | "pop_macro" => {
                 self.pragma_macro_stack(first, &rest[1..])?;
                 return Ok(true);
+            }
+            "pack" => {
+                if let Some(mut pack) = self.pack.take() {
+                    let result = self.pragma_pack(&mut pack, first, &rest[1..], at);
+                    self.pack = Some(pack);
+                    result?;
+                }
+                return Ok(false);
             }
             "STDC" => {}
             // N3220 6.10.8: unknown non-STDC pragmas have no effect.
@@ -1353,6 +1402,147 @@ impl<'a> Preprocessor<'a> {
         Ok(())
     }
 
+    // gcc's `#pragma pack`, whose operands (on x86-64 Linux) are not
+    // macro-expanded. As in gcc, a malformed or invalid one is a warning
+    // and otherwise ignored, and so is a `pop` with nothing pushed. The
+    // state in force where a record's definition ends caps its members'
+    // alignment: the parser reads it off the changes recorded here.
+    fn pragma_pack(
+        &self,
+        pack: &mut PackPragmas,
+        name: &PPToken,
+        args: &[PPToken],
+        at: usize,
+    ) -> Result<()> {
+        let Some(action) = self.parse_pragma_pack(name, args)? else {
+            return Ok(());
+        };
+        match action {
+            PackAction::Set(align) => pack.current = align,
+            PackAction::Push(id, align) => {
+                pack.stack.push((id, pack.current));
+                if let Some(align) = align {
+                    pack.current = align;
+                }
+            }
+            PackAction::Pop(id, span) => {
+                if pack.stack.is_empty() {
+                    let msg =
+                        "`#pragma pack (pop)` encountered without matching `#pragma pack (push)`";
+                    return self.warn(&span, msg.into());
+                }
+                // popping to an identifier drops everything pushed after it;
+                // an unknown one pops just the last push
+                if let Some(id) = id {
+                    let found = pack
+                        .stack
+                        .iter()
+                        .rposition(|(i, _)| i.as_ref() == Some(&id));
+                    match found {
+                        Some(pos) => pack.stack.truncate(pos + 1),
+                        None => self.warn(
+                            &span,
+                            format!(
+                                "`#pragma pack(pop, {id})` encountered without matching \
+                                 `#pragma pack(push, {id})`"
+                            ),
+                        )?,
+                    }
+                }
+                pack.current = pack.stack.pop().expect("a push to pop").1;
+            }
+        }
+        pack.changes.push((at, pack.current));
+        Ok(())
+    }
+
+    fn parse_pragma_pack(&self, name: &PPToken, args: &[PPToken]) -> Result<Option<PackAction>> {
+        let ignored = |at: &PPToken, msg: &str| {
+            self.warn(&at.span, format!("{msg} - ignored"))
+                .map(|()| None)
+        };
+        if !args.first().is_some_and(|t| t.is_punct(Punct::LParen)) {
+            return ignored(name, "missing `(` after `#pragma pack`");
+        }
+        let mut i = 2;
+        let (action, malformed) = match args.get(1) {
+            Some(t) if t.is_punct(Punct::RParen) => {
+                i = 1;
+                (PackAction::Set(None), "malformed `#pragma pack`")
+            }
+            Some(t) if t.kind == PPKind::PPNumber => match self.pack_alignment(t)? {
+                Some(align) => (PackAction::Set(align), "malformed `#pragma pack`"),
+                None => return Ok(None),
+            },
+            Some(t) if t.kind == PPKind::Ident && matches!(t.text.as_str(), "push" | "pop") => {
+                let push = t.text == "push";
+                let malformed = if push {
+                    "malformed `#pragma pack(push[, id][, <n>])`"
+                } else {
+                    "malformed `#pragma pack(pop[, id])`"
+                };
+                // `, id` and (pushing) `, n`, each at most once, in any order
+                let (mut id, mut align) = (None, None);
+                while args.get(i).is_some_and(|t| t.is_punct(Punct::Comma)) {
+                    match args.get(i + 1) {
+                        Some(t) if t.kind == PPKind::Ident && id.is_none() => {
+                            id = Some(t.text.clone());
+                        }
+                        Some(t) if t.kind == PPKind::PPNumber && push && align.is_none() => {
+                            match self.pack_alignment(t)? {
+                                Some(a) => align = Some(a),
+                                None => return Ok(None),
+                            }
+                        }
+                        _ => return ignored(name, malformed),
+                    }
+                    i += 2;
+                }
+                let action = if push {
+                    PackAction::Push(id, align)
+                } else {
+                    PackAction::Pop(id, name.span.clone())
+                };
+                (action, malformed)
+            }
+            Some(t) if t.kind == PPKind::Ident => {
+                return ignored(
+                    t,
+                    &format!("unknown action `{}` for `#pragma pack`", t.text),
+                );
+            }
+            _ => return ignored(name, "malformed `#pragma pack`"),
+        };
+        if !args.get(i).is_some_and(|t| t.is_punct(Punct::RParen)) {
+            return ignored(name, malformed);
+        }
+        if let Some(junk) = args.get(i + 1) {
+            self.warn(&junk.span, "junk at end of `#pragma pack`".into())?;
+        }
+        Ok(Some(action))
+    }
+
+    // A `#pragma pack` alignment: `Some(None)` for 0 (natural alignment),
+    // `None` once warned about an invalid one. gcc reads the constant as
+    // an `int`, keeping its low 32 bits.
+    fn pack_alignment(&self, tok: &PPToken) -> Result<Option<Option<u64>>> {
+        let Ok(Token { kind: TokenKind::IntConst { value, .. }, .. }) = tok.promote(self.mode)
+        else {
+            self.warn(
+                &tok.span,
+                "invalid constant in `#pragma pack` - ignored".into(),
+            )?;
+            return Ok(None);
+        };
+        let value = value as u32;
+        if !matches!(value, 0 | 1 | 2 | 4 | 8 | 16) {
+            let msg = format!("alignment must be a small power of two, not {value}");
+            self.warn(&tok.span, msg)?;
+            return Ok(None);
+        }
+        Ok(Some((value != 0).then_some(u64::from(value))))
+    }
+
     // N3220 6.10.9: execute a `_Pragma` operator met in text: destringize its
     // operand and process the result as the tokens of a `#pragma` line. Under
     // `-E`, a pragma the preprocessor does not consume prints on its own line.
@@ -1377,7 +1567,7 @@ impl<'a> Preprocessor<'a> {
         for tok in &mut rest {
             tok.span = op.string.span.clone();
         }
-        let consumed = self.pragma(current_src, &op.op, &rest)?;
+        let consumed = self.pragma(current_src, &rest, at)?;
         if !consumed && let Some(events) = &mut self.events {
             let line = presumed.line(&op.op.span);
             events.push((
@@ -3088,9 +3278,10 @@ __LINE__
             .unwrap();
 
             let sm = SourceManager::new();
-            let (toks, _) = Preprocessor::new(&sm, LangMode::default())
+            let toks = Preprocessor::new(&sm, LangMode::default())
                 .process(&outer)
-                .unwrap();
+                .unwrap()
+                .tokens;
             let inner_lit = quote_file_name(&fs::canonicalize(&inner).unwrap());
             assert_eq!(
                 texts(&toks),
@@ -3364,9 +3555,10 @@ attr0
             );
             fs::write(&main, src).unwrap();
             let sm = SourceManager::new();
-            let (toks, _) = Preprocessor::new(&sm, LangMode::default())
+            let toks = Preprocessor::new(&sm, LangMode::default())
                 .process(&main)
-                .unwrap();
+                .unwrap()
+                .tokens;
             assert_eq!(
                 texts(&toks),
                 [
@@ -3404,24 +3596,27 @@ attr0
             fs::write(&big_bin, vec![b'A'; 2 * 1024 * 1024]).unwrap();
             let emb_empty = dir.join("emb_empty.c");
             fs::write(&emb_empty, "#embed \"empty.bin\" if_empty(42)\n").unwrap();
-            let (toks, _) = Preprocessor::new(&sm, LangMode::default())
+            let toks = Preprocessor::new(&sm, LangMode::default())
                 .process(&emb_empty)
-                .unwrap();
+                .unwrap()
+                .tokens;
             assert_eq!(texts(&toks), ["42"]);
 
             let emb_big = dir.join("emb_big.c");
             fs::write(&emb_big, "#embed \"big.bin\"\n").unwrap();
-            let (toks, _) = Preprocessor::new(&sm, LangMode::default())
+            let toks = Preprocessor::new(&sm, LangMode::default())
                 .process(&emb_big)
-                .unwrap();
+                .unwrap()
+                .tokens;
             assert_eq!(toks.len(), 2 * 2 * 1024 * 1024 - 1);
 
             // Lone CR directives and no final newline.
             let cr = dir.join("cr.c");
             fs::write(&cr, "#define X 7\rX").unwrap();
-            let (toks, _) = Preprocessor::new(&sm, LangMode::default())
+            let toks = Preprocessor::new(&sm, LangMode::default())
                 .process(&cr)
-                .unwrap();
+                .unwrap()
+                .tokens;
             assert_eq!(texts(&toks), ["7"]);
         });
 
@@ -3800,9 +3995,10 @@ STR(a  +  "b\n") L"s\x41" '\'' u8"x" éx x+++++y
             .unwrap();
 
             let sm = SourceManager::new();
-            let (toks, _) = Preprocessor::new(&sm, LangMode::default())
+            let toks = Preprocessor::new(&sm, LangMode::default())
                 .process(&main)
-                .unwrap();
+                .unwrap()
+                .tokens;
             let m_lit = quote_file_name(&main);
             let g_lit = quote_file_name(&fs::canonicalize(&guarded).unwrap());
             let u_lit = quote_file_name(&fs::canonicalize(&unguarded).unwrap());

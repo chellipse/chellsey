@@ -2277,7 +2277,8 @@ void ME_calls(void) {
 // Packed records by value: a member off its natural alignment makes even a
 // small record class MEMORY, while a packed record whose members all
 // happen to sit aligned (or are bit-fields) still travels in registers; an
-// array member is judged by its first element only, as gcc does.
+// array member is judged by its first element only, as gcc does. Records
+// under `#pragma pack` likewise, by where their members land.
 #[test]
 fn packed_struct_abi_matches_gcc_in_both_directions() {
     let scratch = Scratch::new();
@@ -2304,6 +2305,10 @@ struct two5 { struct five a[2]; };
 struct __attribute__((packed)) ld { long double x; };
 union __attribute__((packed)) cu { char c[3]; short s; };
 struct holder { char c; struct cs in __attribute__((packed)); };
+#pragma pack(push, 2)
+struct p2i { char c; int i; };
+struct p2s { char c; short s; long l; };
+#pragma pack(pop)
 
 long OTHER_regs(int a, struct cs x, struct sc y, double b, struct cd z, struct ff w,
                 struct ici v, long c);
@@ -2317,6 +2322,7 @@ struct ci4 OTHER_ret_ci4(int);
 struct cbf OTHER_ret_cbf(int);
 struct two5 OTHER_ret_two5(int);
 struct ld OTHER_ret_ld(long double);
+struct p2i OTHER_pragma(struct p2i a, struct p2s b, int c);
 double OTHER_take(const char *kinds, ...);
 
 long ME_regs(int a, struct cs x, struct sc y, double b, struct cd z, struct ff w,
@@ -2339,6 +2345,10 @@ struct ci4 ME_ret_ci4(int v) { struct ci4 r = { (char)v, v * 7 }; return r; }
 struct cbf ME_ret_cbf(int v) { struct cbf r = { (char)v, v * 1000, (unsigned)v }; return r; }
 struct two5 ME_ret_two5(int v) { struct two5 r = { { { v, 'a' }, { -v, 'b' } } }; return r; }
 struct ld ME_ret_ld(long double v) { struct ld r = { v / 4 }; return r; }
+struct p2i ME_pragma(struct p2i a, struct p2s b, int c) {
+    struct p2i r = { (char)(a.c + b.c), a.i * 3 + b.s * 5 + (int)b.l * 7 + c };
+    return r;
+}
 double ME_take(const char *kinds, ...) {
     va_list ap;
     va_start(ap, kinds);
@@ -2387,6 +2397,10 @@ void ME_calls(void) {
     printf("%d %d %d %d %d %d %d %u %d %d %d %d\n", rici.a, rici.b, rici.c, rci4.c, rci4.i,
            rcbf.c, rcbf.x, rcbf.y, rtwo.a[0].i, rtwo.a[0].c, rtwo.a[1].i, rtwo.a[1].c);
     printf("%.3Lf\n", OTHER_ret_ld(3.0L).x);
+    struct p2i pi = { 1, 2 };
+    struct p2s ps = { 3, 4, 5 };
+    struct p2i rp = OTHER_pragma(pi, ps, 6);
+    printf("%d %d\n", rp.c, rp.i);
     printf("%.2f\n", OTHER_take("csdfibn", x, y, z, w, v, b, 4));
     printf("%.2f\n", OTHER_take("nnnnnnccddff", 1, 2, 3, 4, 5, 6, x, x, z, z, w, w));
 }

@@ -2237,6 +2237,7 @@ impl Sema {
         let req = RecordLayoutReq {
             align: spec_align,
             packed: Self::has_gnu_attr(&spec.attrs, "packed"),
+            pack: spec.pack,
         };
         let span = &spec.span;
         let c23 = self.mode.std >= Std::C23;
@@ -2598,7 +2599,11 @@ impl Sema {
     // ordinary one never does. A named bit-field aligns the record for its
     // type (a packed one by a byte), an unnamed one not at all; a
     // zero-width one starts the next member at a boundary of its type
-    // whatever the packing.
+    // whatever the packing. `#pragma pack(n)` then caps every alignment
+    // but the record's own `aligned` and a zero-width bit-field's, even
+    // `_Alignas`; under it bit-fields straddle units as packed ones do,
+    // and a named one aligns the record for its type capped at n — even
+    // when packed.
     fn lay_out_record(
         &mut self,
         record: &RecordRef,
@@ -2704,6 +2709,7 @@ impl Sema {
                 // an `aligned` attribute starts it at the requested byte
                 // boundary; and unless packed, a bit-field never spans more
                 // alignment units of its type than the type has
+                let user_bits = user_bits.map(|b| req.pack.map_or(b, |p| b.min(u128::from(p) * 8)));
                 let mut start = if union {
                     0
                 } else {
@@ -2711,15 +2717,20 @@ impl Sema {
                 };
                 let span_units =
                     |at: u128| (at % type_align + u128::from(width)).div_ceil(type_align);
-                if !union && !packed && span_units(start) > unit_bits / type_align {
+                let straddles = packed || req.pack.is_some();
+                if !union && !straddles && span_units(start) > unit_bits / type_align {
                     start = start.next_multiple_of(type_align);
                 }
                 size_bits = size_bits.max(start + u128::from(width));
                 if name.is_some() {
-                    let type_align = if packed { 1 } else { unit.align };
+                    let type_align = match req.pack {
+                        Some(p) => unit.align.min(p),
+                        None if packed => 1,
+                        None => unit.align,
+                    };
                     align = align
                         .max(type_align)
-                        .max(attr_align.as_ref().map_or(1, |a| a.0));
+                        .max(user_bits.map_or(1, |b| (b / 8) as u64));
                 }
                 if size_bits.div_ceil(8) > u128::from(MAX_OBJECT_SIZE) {
                     return Err(err(format!("`{record}` is too large")));
@@ -2792,6 +2803,9 @@ impl Sema {
                 None if packed => 1,
                 None => layout.align,
             };
+            if let Some(cap) = req.pack {
+                layout.align = layout.align.min(cap);
+            }
             let mut names = Vec::new();
             match &name {
                 Some(n) => names.push(n.clone()),
@@ -10990,10 +11004,12 @@ fn reject_packed_enum(attrs: &[ast::Attr]) -> Result<()> {
 }
 
 // What a record definition asks of its layout beyond its members: an
-// alignment (`aligned`, on the specifier or its declaration) and packing.
+// alignment (`aligned`, on the specifier or its declaration), packing,
+// and the `#pragma pack` cap on its members' alignment.
 struct RecordLayoutReq {
     align: Option<(u64, Span)>,
     packed: bool,
+    pack: Option<u64>,
 }
 
 fn merge_opt_align(a: Option<(u64, Span)>, b: Option<(u64, Span)>) -> Option<(u64, Span)> {

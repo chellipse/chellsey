@@ -44,10 +44,14 @@ const HEX: &[char] = &[
 const VA_ARGS: &str = "__VA_ARGS__";
 const VA_OPT: &str = "__VA_OPT__";
 
+/// The tokens of a translation unit, its end, and its `#pragma pack`
+/// changes: from the token index of each on, the maximum alignment of a
+/// member of a record whose definition ends there (`None`: natural).
 #[derive(Debug)]
 pub struct TokenStream {
     pub tokens: Vec<Token>,
     pub eof: Span,
+    pub pack: Vec<(usize, Option<u64>)>,
 }
 
 pub struct Lexer<'a> {
@@ -73,9 +77,13 @@ impl<'a> Lexer<'a> {
 
     pub fn lex(self, path: impl AsRef<Path>) -> Result<TokenStream> {
         // translation phases 1–4 live in the `Preprocessor`
-        let (tokens, eof) = self.preprocessor().process(path)?;
-
-        Ok(TokenStream { tokens: promote_all(tokens, self.mode)?, eof })
+        let out = self.preprocessor().process(path)?;
+        let pack = promoted_positions(&out.tokens, out.pack);
+        Ok(TokenStream {
+            tokens: promote_all(out.tokens, self.mode)?,
+            eof: out.eof,
+            pack,
+        })
     }
 
     /// `-E`: phases 1–4 only, printed as C source text; `line_markers` off
@@ -88,6 +96,25 @@ impl<'a> Lexer<'a> {
     pub fn dump_macros(self, path: impl AsRef<Path>) -> Result<String> {
         self.preprocessor().dump_macros(path)
     }
+}
+
+/// Carry positions in the pp-token stream (each with its payload) over to
+/// the token stream `promote_all` makes of it, where a run of adjacent
+/// string literals is one token.
+fn promoted_positions<T>(tokens: &[PPToken], at: Vec<(usize, T)>) -> Vec<(usize, T)> {
+    let mut joined = 0;
+    let mut at = at.into_iter().peekable();
+    let mut out = Vec::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        while let Some((_, v)) = at.next_if(|(pos, _)| *pos <= i) {
+            out.push((i - joined, v));
+        }
+        if i > 0 && tok.kind == PPKind::StrLit && tokens[i - 1].kind == PPKind::StrLit {
+            joined += 1;
+        }
+    }
+    out.extend(at.map(|(_, v)| (tokens.len() - joined, v)));
+    out
 }
 
 /// Phases 5–7: promote each preprocessing token into a real token, and
@@ -604,6 +631,15 @@ mod tests {
             .tokenize(LangMode::default())
             .unwrap()
             .into_tokens()
+    }
+
+    // a `#pragma pack` position past joined string literals moves back by
+    // the joins; one at the end stays at the end
+    #[test]
+    fn pragma_positions_follow_string_literal_joins() {
+        let toks = tokenize(r#"a "b" "c" "d" e"#);
+        let at = promoted_positions(&toks, vec![(0, 'x'), (1, 'y'), (4, 'z'), (5, 'w')]);
+        assert_eq!(at, vec![(0, 'x'), (1, 'y'), (2, 'z'), (3, 'w')]);
     }
 
     /// `span` and `hs` are ignored by `PPToken`'s `PartialEq`, so use dummies.

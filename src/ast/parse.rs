@@ -20,6 +20,8 @@ pub struct Parser {
     tokens: Vec<Token>,
     cursor: usize,
     eof: Span,
+    // `#pragma pack` changes by token index (see `TokenStream`)
+    pack: Vec<(usize, Option<u64>)>,
     // nesting levels open at the cursor, bounded by MAX_NESTING_DEPTH
     depth: usize,
     // The lexer hack (6.7.2p3, 6.2.1): one scope stack mirroring the scopes
@@ -52,6 +54,7 @@ impl Parser {
         Self {
             tokens: stream.tokens,
             eof: stream.eof,
+            pack: stream.pack,
             cursor: 0,
             depth: 0,
             // the predeclared `__builtin_va_list` typedef (see sema)
@@ -1262,6 +1265,12 @@ impl Parser {
         } else {
             None
         };
+        // as in gcc, the state at the closing `}` (just consumed) governs
+        // the whole body, whatever changed it between the members
+        let pack = match self.pack.partition_point(|&(at, _)| at < self.cursor) {
+            0 => None,
+            n => self.pack[n - 1].1,
+        };
         // GNU attributes immediately following `}` of a record definition
         // appertain to the record type itself (e.g. `struct S { ... }
         // __attribute__((aligned(16))) v;`).
@@ -1278,6 +1287,7 @@ impl Parser {
             tag,
             members,
             attrs,
+            pack,
             span: self.spanned(lo),
         }))
     }
