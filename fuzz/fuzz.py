@@ -816,13 +816,38 @@ FLAG_SETS = ("-O0", "-O2", "--passes=default --regalloc-stress=spill-all",
 # Csmith option profiles, used in turn by seed (seed % len), each Csmith's
 # defaults (__int128 is already off; packed structs, `#pragma pack(1)`, on)
 # minus what chellsey lacks:
-# - pointers, in half the seeds: chellsey rejects a pointer conversion
-#   between signed and unsigned pointees (`int *` = `unsigned int *`), which
-#   gcc only warns about: 135 of seeds 1-200 with pointers on (measured
-#   2026-12-17), 0 of 200 with --no-pointers. The other half keep testing
-#   pointer code.
+# - pointers, in a third of the seeds: chellsey rejected a pointer
+#   conversion between signed and unsigned pointees (`int *` = `unsigned
+#   int *`), which gcc only warns about: 135 of seeds 1-200 with pointers on
+#   (measured 2026-12-17), 0 of 200 with --no-pointers. (None of seeds
+#   1-310 was rejected on 2026-12-18's main, so this may be obsolete.)
+# - floating point, in a third of the seeds (`--float`: float and double
+#   variables and arithmetic, hashed by their bytes, so -0.0 and +0.0
+#   differ). For the references to agree with each other and with what
+#   chellsey must do (SSE2 scalar arithmetic, every operation rounded to its
+#   type, FLT_EVAL_METHOD 0), they are built with REF_FP/GCC_FP below.
+#   Without pointers: with them, csmith 2.4 --float assigns `float *` to
+#   `int32_t *`, a constraint violation gcc rejects (3 of seeds 1-6 even
+#   with CRC_BYTES' cast, measured 2026-12-18), so such seeds only cost a
+#   discarded reference.
 # --csmith-opts (repeatable, one profile each) replaces these.
-CSMITH_PROFILES = ((), ("--no-pointers",))
+CSMITH_PROFILES = ((), ("--no-pointers",), ("--float", "--no-pointers"))
+# Floating point as ISO C without FP_CONTRACT and x86-64's psABI have it: no
+# a*b+c fused into one rounding (by default gcc fuses any it finds and
+# clang those within one expression, wherever the target has FMA, as
+# -march=native would give; off spells out what chellsey must match), and
+# no excess precision (gcc's standard mode; SSE2 has none anyway).
+REF_FP = ("-ffp-contract=off",)
+GCC_FP = ("-fexcess-precision=standard",)
+# csmith hashes a float or double by its bytes, passing `&g` to csmith.h's
+# transparent_crc_bytes(char *, ...) without a cast: a constraint violation
+# that gcc 14+ (and chellsey) reject, in all but 40 of --float seeds 1-300
+# (2026-12-18). The cast makes every program valid C, for every compiler.
+CRC_BYTES = re.compile(r"\btransparent_crc_bytes\s*\(\s*&")
+CRC_BYTES_CAST = "transparent_crc_bytes((char *)&"
+# the screen's sanitizers; float-cast-overflow (a float converted to an
+# integer type that cannot hold it, UB) is not part of `undefined`
+SCREEN_SANITIZE = ("-fsanitize=undefined,float-cast-overflow,address", "-fno-sanitize-recover=all")
 # as run.py links: libm (csmith's float wrappers call fabs, which gcc inlines
 # and chellsey may not) and libatomic, both only as needed
 LINK_LIBS = ("-Wl,--push-state,--as-needed", "-lm", "-latomic", "-Wl,--pop-state")
@@ -933,16 +958,19 @@ def reference(c: Campaign, src: Path, tmp: Path):
     """The reference behaviour of one program, {exit, stdout, secs, ...}, if
     gcc -O0 and clang -O0 agree on it in time and gcc -O1's UBSan+ASan build
     reports nothing and behaves the same; else why the program is discarded."""
-    common = ["-std=gnu23", "-w", "-I", CSMITH_INCLUDE, "-fuse-ld=mold", src, *LINK_LIBS]
-    builds = [("gcc", [REFCC, *REFCC_FLAGS, *common, "-O0"]),
+    common = ["-std=gnu23", "-w", "-I", CSMITH_INCLUDE, "-fuse-ld=mold", *REF_FP, src, *LINK_LIBS]
+    builds = [("gcc", [REFCC, *REFCC_FLAGS, *common, *GCC_FP, "-O0"]),
               ("clang", [REFCLANG, *REFCLANG_FLAGS, *common, "-O0"]),
-              ("screen", [REFCC, *REFCC_FLAGS, *common, "-O1", "-fsanitize=undefined,address",
-                          "-fno-sanitize-recover=all"])]
+              ("screen", [REFCC, *REFCC_FLAGS, *common, *GCC_FP, "-O1", *SCREEN_SANITIZE])]
     runs = {}
     for name, cmd in builds:  # each run right after its build: a slow program costs one build
-        code = limited([*cmd, "-o", tmp / f"ref-{name}"], c.ref_timeout, tmp, c.mem)[0]
+        code, _, err, _ = limited([*cmd, "-o", tmp / f"ref-{name}"], c.ref_timeout, tmp, c.mem)
+        if code is None:
+            return "ref-build-timeout"
         if code != 0:
-            return "ref-build-timeout" if code is None else "ref-build-failed"
+            lines = ANSI.sub("", err.decode(errors="replace")).splitlines()
+            first = next((ln for ln in lines if "error" in ln), lines[0] if lines else "?")
+            return f"ref-build-failed: {name}: {first.replace(f'{src}:', '')[:160]}"
         if name == "screen":
             break
         code, out, _, secs = limited([tmp / f"ref-{name}"], c.run_timeout, tmp, c.mem)
@@ -1056,6 +1084,7 @@ def csmith_seed(c: Campaign, seed: int, mutate=None) -> dict:
         gen = ["csmith", "--seed", str(seed), *profile, "-o"]
         if limited([*gen, src], 120, tmp, c.mem)[0] != 0 or not src.is_file():
             return {"seed": seed, "status": "discard", "reason": "csmith-failed"}
+        src.write_text(CRC_BYTES.sub(CRC_BYTES_CAST, src.read_text()))
         if mutate:
             src.write_text(mutate(src.read_text()))
         ref = reference(c, src, tmp)
@@ -1079,7 +1108,9 @@ def write_finding(d: Path, res, key, bucket, c: Campaign, meta):
     d.mkdir(parents=True, exist_ok=True)
     ref = res["ref"]
     (d / "prog.c").write_bytes(res["program"])
-    (d / "csmith.txt").write_text(f"{meta['csmith']}\n$ {res['csmith']}\n")
+    (d / "csmith.txt").write_text(f"{meta['csmith']}\n$ {res['csmith']}\n"
+                                  "then every `transparent_crc_bytes(&x` became "
+                                  "`transparent_crc_bytes((char *)&x` (see CRC_BYTES in fuzz.py)\n")
     (d / "reference.txt").write_text(
         f"gcc -O0 ({ref['gcc_secs']:.2f}s) and clang -O0 ({ref['clang_secs']:.2f}s) agree; "
         f"gcc -O1 UBSan+ASan screen clean\nexit {ref['exit']}\nstdout:\n"
@@ -1327,7 +1358,8 @@ def csmith_check(t, src: Path) -> bool:
         if not v.startswith("compile-"):
             exe = tmp / "quick"
             if limited([REFCC, *REFCC_FLAGS, "-std=gnu23", "-w", "-I", CSMITH_INCLUDE, "-fuse-ld=mold",
-                        src, *LINK_LIBS, "-O0", "-o", exe], c.ref_timeout, tmp, c.mem)[0] != 0:
+                        *REF_FP, *GCC_FP, src, *LINK_LIBS, "-O0", "-o", exe],
+                       c.ref_timeout, tmp, c.mem)[0] != 0:
                 return False
             code, out, _, secs = limited([exe], c.run_timeout, tmp, c.mem)
             if code is None:
