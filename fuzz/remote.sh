@@ -3,7 +3,7 @@
 # build the fuzz kit itself, run it there, and fetch the findings later.
 #
 #   fuzz/remote.sh HOST push   [--dirty]
-#   fuzz/remote.sh HOST start  [--hours H] [--jobs J] [--mem-max 10G] [--force]
+#   fuzz/remote.sh HOST start  [--hours H] [--jobs J] [--mem-max 10G] [--disk-max 5G] [--force]
 #                              [--no-mem-cap | --force-systemd]
 #   fuzz/remote.sh HOST status
 #   fuzz/remote.sh HOST stop
@@ -45,13 +45,16 @@
 #   address-space cap) stays within 75% of HOST's RAM; or --force-systemd
 #   uses the service anyway (it dies at logout). --mem-max (default 10G)
 #   above 80% of HOST's RAM is refused unless --force. Jobs default to half
-#   HOST's CPUs, capped so jobs x 1.5 GiB < mem-max. Refuses while a run is
-#   active. The caps go to REMOTE_DIR/run.conf.
+#   HOST's CPUs, capped so jobs x 1.5 GiB < mem-max. --disk-max (default
+#   overnight.sh's, 5G) stops the run once out/ holds more. Refuses while a
+#   run is active. The caps go to REMOTE_DIR/run.conf. A log grown past
+#   64 MiB is moved to log.old first (one generation).
 # linger: `loginctl enable-linger` for the ssh user on HOST (may need an
 #   administrator; then it prints the command to run there).
 # status: whether a run is active, its caps (total, per-process, jobs; the
-#   service's MemoryCurrent/MemoryPeak), HOST's MemAvailable, the last
-#   summary line and the log's tail.
+#   service's MemoryCurrent/MemoryPeak), HOST's MemAvailable, how much out/
+#   holds and its filesystem's free space, the last summary line and the
+#   log's tail.
 # stop: SIGTERM and wait for the summary (up to 10 minutes, then SIGKILL).
 # pull: rsync REMOTE_DIR/out's SUMMARY.txt and findings, and the log, into
 #   fuzz/findings/remote/HOST/ (gitignored); the cache stays on HOST.
@@ -73,7 +76,7 @@ case "$1" in -h|--help) usage ;; esac
 HOST=$1
 shift
 cmd=
-hours= jobs= mem_max=10G dir=chellsey-fuzz
+hours= jobs= mem_max=10G disk_max= dir=chellsey-fuzz
 dry= local= dirty= force_systemd= no_mem_cap= force=
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -81,6 +84,7 @@ while [ $# -gt 0 ]; do
         --hours) hours=$2; shift 2 ;;
         --jobs|-j) jobs=$2; shift 2 ;;
         --mem-max) mem_max=$2; shift 2 ;;
+        --disk-max) disk_max=$2; shift 2 ;;
         --dir) dir=$2; shift 2 ;;
         --dirty) dirty=1; shift ;;
         --force-systemd) force_systemd=1; shift ;;
@@ -98,6 +102,10 @@ case "$mem_max" in
     *[Gg]) mem_mib=$(( ${mem_max%[Gg]} * 1024 )) ;;
     *[Mm]) mem_mib=${mem_max%[Mm]} ;;
     *) die "--mem-max wants e.g. 10G or 8000M" ;;
+esac
+case "$disk_max" in
+    "") ;;
+    *[!0-9GgMm]*|[!0-9]*|*[GgMm]?*|*[0-9]) die "--disk-max wants a whole number of G or M, e.g. 5G or 800M" ;;
 esac
 
 # -- transport ------------------------------------------------------------------
@@ -193,7 +201,8 @@ fi'
 # this script's settings, as assignments for a remote script to start with
 remote_vars() {
     printf '%s=%q\n' UNIT "$UNIT" host "$HOST" hours "$hours" jobs "$jobs" mem_max "$mem_max" \
-        mem_mib "$mem_mib" force_systemd "$force_systemd" no_mem_cap "$no_mem_cap" force "$force"
+        mem_mib "$mem_mib" disk_max "$disk_max" force_systemd "$force_systemd" no_mem_cap "$no_mem_cap" \
+        force "$force"
 }
 
 # The memory policy: a run never starts without a total memory cap by
@@ -242,6 +251,10 @@ fi
 mkdir -p "$dir/out"
 args=(--out "$dir/out" --jobs "$jobs" --mem-max "$mem_max")
 [ -n "$hours" ] && args+=(--hours "$hours")
+[ -n "$disk_max" ] && args+=(--disk-max "$disk_max")
+if [ -f "$dir/log" ] && [ "$(stat -c %s "$dir/log")" -gt $(( 64 << 20 )) ]; then
+    mv -f "$dir/log" "$dir/log.old"
+fi
 echo "== start $(date "+%Y-%m-%d %H:%M")" >>"$dir/log"
 if [ -n "$service" ]; then
     [ "$linger" = yes ] || echo "WARNING (--force-systemd): no lingering, so the run ends at logout" >&2
@@ -261,8 +274,8 @@ else
     echo $! >"$dir/run.pid"
     mode="pid $(cat "$dir/run.pid") (setsid/nohup)" total="none (--no-mem-cap)"
 fi
-printf "mode: %s\ntotal cap: %s\nper-process cap: 4 GiB address space (each chellsey and each binary it builds)\njobs: %s\nstarted: %s\n" \
-    "$mode" "$total" "$jobs" "$(date "+%Y-%m-%d %H:%M")" >"$dir/run.conf"
+printf "mode: %s\ntotal cap: %s\nper-process cap: 4 GiB address space (each chellsey and each binary it builds)\ndisk cap: %s in out/\njobs: %s\nstarted: %s\n" \
+    "$mode" "$total" "${disk_max:-5G}" "$jobs" "$(date "+%Y-%m-%d %H:%M")" >"$dir/run.conf"
 echo "started: log $dir/log, summary $dir/out/SUMMARY.txt"
 cat "$dir/run.conf"
 '
@@ -305,6 +318,12 @@ if [ "$how" = systemd ]; then
         awk -F= "{ printf \"  %s: %s\n\", \$1, \$2 ~ /^[0-9]+\$/ ? int(\$2 / 1048576) \" MiB\" : \$2 }"
 fi
 awk "/^MemTotal:|^MemAvailable:/ { printf \"  machine %s %d MiB\n\", \$1, \$2 / 1024 }" /proc/meminfo
+if [ -d "$dir/out" ]; then
+    echo "disk: out holds $(du -sh "$dir/out" 2>/dev/null | cut -f 1);" \
+        "$(df -Ph "$dir/out" | awk "NR == 2 { print \$4 \" free of \" \$2 \" on \" \$6 }")"
+else
+    echo "disk: no out directory yet; $(df -Ph "$dir" | awk "NR == 2 { print \$4 \" free of \" \$2 \" on \" \$6 }")"
+fi
 '
 
 status() {

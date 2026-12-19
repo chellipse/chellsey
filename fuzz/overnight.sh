@@ -2,7 +2,7 @@
 # Unattended fuzzing: one command for a night on a spare machine.
 #
 #   fuzz/overnight.sh [--hours H] [--jobs J] [--mem-max 10G] [--cycle-minutes 60]
-#                     [--out DIR]
+#                     [--disk-max 5G] [--out DIR]
 #   fuzz/overnight.sh --self-test
 #
 # In a checkout it builds chellsey's fuzz profile and fuzz/gen's generator;
@@ -37,7 +37,16 @@
 # left running in the scope (a tool killed by the OOM killer orphans its
 # children); then the next slice starts. Three slices in a row that fail in
 # less than half their time end the run, with the reason in SUMMARY.txt,
-# rather than spinning. `--self-test` shows the cap fires and is contained:
+# rather than spinning. Disk: the out directory (in a checkout fuzz/findings
+# and fuzz/cache) is measured after every slice too, and the run stops, with
+# a line in SUMMARY.txt, once it holds more than --disk-max (default 5G) or
+# its filesystem has less than 1 GiB free. What it holds stays bounded on
+# its own: csmith keeps 5 reproducers per bucket and tree-crasher one per
+# signature (both count the rest), fuzz-gen's findings are tidied after each
+# slice to 5 seeds per bucket without binaries (`fuzz.py gen-findings`),
+# temp files live in <cache>/tmp/<pid> and go at exit (or, after a kill, at
+# the next start), and only the newest 10 run logs are kept.
+# `--self-test` shows the memory cap fires and is contained:
 # in a 256 MiB scope of its own, a child touching up to 1 GiB is OOM-killed
 # while the driver records it and runs the next slice (it skips where user
 # systemd scopes are unavailable).
@@ -80,6 +89,7 @@ hours=8
 jobs=
 mem_max=10G
 cycle_minutes=60
+disk_max=5G
 self_test=
 args=("$@")
 while [ $# -gt 0 ]; do
@@ -89,6 +99,7 @@ while [ $# -gt 0 ]; do
         --jobs|-j) jobs=$2; shift 2 ;;
         --mem-max) mem_max=$2; shift 2 ;;
         --cycle-minutes) cycle_minutes=$2; shift 2 ;;
+        --disk-max) disk_max=$2; shift 2 ;;
         --out) mkdir -p "$2" && CHELLSEY_FUZZ_OUT=$(cd "$2" && pwd); export CHELLSEY_FUZZ_OUT; shift 2 ;;
         -h|--help) sed -n '2,/^$/s/^# \{0,1\}//p' "$SELF"; exit 0 ;;
         *) echo "overnight.sh: unknown argument $1 (see --help)" >&2; exit 2 ;;
@@ -102,11 +113,17 @@ else
 fi
 OUT="$FINDINGS/overnight"
 
-case "$mem_max" in
-    *[Gg]) mem_mib=$(( ${mem_max%[Gg]} * 1024 )) ;;
-    *[Mm]) mem_mib=${mem_max%[Mm]} ;;
-    *) echo "overnight.sh: --mem-max wants e.g. 10G or 8000M" >&2; exit 2 ;;
-esac
+mib() {  # 10G or 8000M in MiB, else empty
+    case "$1" in
+        *[!0-9GgMm]*|[!0-9]*|*[GgMm]?*) ;;
+        *[Gg]) echo $(( ${1%[Gg]} * 1024 )) ;;
+        *[Mm]) echo "${1%[Mm]}" ;;
+    esac
+}
+mem_mib=$(mib "$mem_max")
+[ -n "$mem_mib" ] || { echo "overnight.sh: --mem-max wants e.g. 10G or 8000M" >&2; exit 2; }
+disk_mib=$(mib "$disk_max")
+[ -n "$disk_mib" ] || { echo "overnight.sh: --disk-max wants e.g. 5G or 800M" >&2; exit 2; }
 if [ -z "$jobs" ]; then
     jobs=$(( $(nproc) / 2 ))
     cap=$(( (mem_mib * 2 - 1) / 3072 ))  # largest J with J * 1.5 GiB < mem-max
@@ -166,7 +183,25 @@ take_baseline() {
     while read -r pid; do baseline+=" $pid"; done <"$CG/cgroup.procs"
     baseline+=" "
 }
-# After each slice: note OOM kills, kill its leftovers, and stop the run
+# The disk the run's state takes (MiB), and what its filesystem has free;
+# past --disk-max, or under 1 GiB free, the run stops after this slice.
+if [ -n "${CHELLSEY_FUZZ_OUT:-}" ]; then
+    out_dirs=("$CHELLSEY_FUZZ_OUT")
+else
+    out_dirs=("$FINDINGS" "$ROOT/fuzz/cache")
+fi
+disk_used= disk_free=
+disk_check() {
+    disk_used=$(du -smc "${out_dirs[@]}" 2>/dev/null | tail -n 1 | cut -f 1)
+    disk_free=$(df -Pm "${out_dirs[0]}" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    if [ "${disk_used:-0}" -gt "$disk_mib" ]; then
+        stop=1 stop_reason="stopped: the out directory holds $disk_used MiB, more than --disk-max $disk_max"
+    elif [ -n "$disk_free" ] && [ "$disk_free" -lt 1024 ]; then
+        stop=1 stop_reason="stopped: only $disk_free MiB left free on the out directory's filesystem"
+    fi
+    [ -z "$stop_reason" ] || echo "overnight: $stop_reason"
+}
+# After each slice: note OOM kills, kill its leftovers, check the disk, and stop the run
 # after three slices in a row that failed in less than half their time
 # (`ok` lists the exit codes that are no failure).
 after_slice() {
@@ -189,6 +224,7 @@ after_slice() {
             kill -KILL $strays 2>/dev/null
         fi
     fi
+    [ -n "$self_test" ] || disk_check
     case " $ok " in *" $code "*) quick_fails=0; return ;; esac
     if [ -z "$stop" ] && [ $(( $(date +%s) - t0 )) -lt $(( secs / 2 )) ]; then
         quick_fails=$(( quick_fails + 1 ))
@@ -291,6 +327,8 @@ if [ "${CHELLSEY_OVERNIGHT_SCOPE:-}" != 1 ]; then
 fi
 
 mkdir -p "$OUT"
+# the newest 9 earlier run logs stay, with this run's
+ls -1t "$OUT"/run-*.log 2>/dev/null | tail -n +10 | while read -r old; do rm -f -- "$old"; done
 log="$OUT/run-$(date +%Y%m%d-%H%M%S).log"
 # tee runs in a session of its own, out of Ctrl-C's reach (bash's `trap ''`
 # does not carry SIGINT into a process substitution), so the summary after
@@ -337,9 +375,8 @@ GEN_SEEDS="$OUT/gen-seeds.txt"  # one line per slice: start count date seconds e
 sec_csmith=0 sec_crash=0 sec_gen=0
 tool() { "$@" 2>&1 | grep -v '^evaluation warning'; }  # nix develop's eval noise
 write_summary() {
-    local state=$1 now reports
+    local state=$1 now
     now=$(date +%s)
-    reports=$(find "$FINDINGS/gen" -name 'report-*.txt' 2>/dev/null | sort)
     # paths relative to SUMMARY.txt's directory, so they still hold in a
     # copy pulled elsewhere (fuzz/remote.sh pull)
     {
@@ -350,6 +387,8 @@ write_summary() {
         echo "fuzz-gen:     $(awk '{ n += $2 } END { print n + 0 }' "$GEN_SEEDS" 2>/dev/null || echo 0) seeds" \
             "(ranges in $GEN_SEEDS)"
         echo "log:          $log"
+        echo "disk:         ${disk_used:-?} MiB in the out directory (--disk-max $disk_max)," \
+            "${disk_free:-?} MiB free on its filesystem"
         if [ -z "$CG" ]; then
             echo "OOM kills:    unknown (no cgroup v2 memory.events here)"
         else
@@ -364,20 +403,21 @@ write_summary() {
         echo "== tree-crasher: one line per crash signature"
         tool "${PY[@]}" crash --status
         echo
-        echo "== fuzz-gen: $(printf '%s' "$reports" | grep -c . || true) failing seeds"
-        for r in $reports; do
-            echo "  $(dirname "$r"): $(head -n 1 "$r")"
-        done
+        echo "== fuzz-gen: one line per bucket, with a seed's directory (its report-*.txt)"
+        tool "${PY[@]}" gen-findings  # also tidies: between slices only
     } | sed "s|${SUMMARY%/*}/||g" >"$SUMMARY.tmp" && mv "$SUMMARY.tmp" "$SUMMARY"
 }
+disk_check  # a run already past the disk cap does not start
 write_summary "running (fetching corpora)"
 
-echo "== corpora (tree-crasher's seeds)"
 take_baseline
-t=$(date +%s)
-slice 1800 0 "${PY[@]}" corpora ||
-    echo "overnight: could not fetch the corpora (offline?); tree-crasher seeds from c_test_files only"
-after_slice corpora 1800 0 "$t"
+if [ -z "$stop" ]; then
+    echo "== corpora (tree-crasher's seeds)"
+    t=$(date +%s)
+    slice 1800 0 "${PY[@]}" corpora ||
+        echo "overnight: could not fetch the corpora (offline?); tree-crasher seeds from c_test_files only"
+    after_slice corpora 1800 0 "$t"
+fi
 
 # the hours count from here, after the builds and the fetch
 total=$(awk -v h="$hours" 'BEGIN { printf "%d", h * 3600 }')
@@ -426,7 +466,8 @@ while [ -z "$stop" ]; do
     echo "== fuzz.py csmith (${cs}s)"
     t=$(date +%s)
     slice "$cs" 300 "${PY[@]}" csmith \
-        --minutes "$(awk -v s="$cs" 'BEGIN { print s / 60 }')" -j "$jobs" --binary "$CHELLSEY"
+        --minutes "$(awk -v s="$cs" 'BEGIN { print s / 60 }')" -j "$jobs" --binary "$CHELLSEY" \
+        --min-free-gb 1  # the driver's own disk check decides when to stop
     after_slice csmith "$cs" $? "$t"
     sec_csmith=$(( sec_csmith + $(date +%s) - t ))
     write_summary "running (cycle $cycle)"

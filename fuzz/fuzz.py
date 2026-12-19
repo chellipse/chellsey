@@ -12,6 +12,11 @@
   materialize [RECIPE...]    rebuild recipes into fuzz/cache/materialized/ (--check runs them)
   csmith [--count N] [--minutes M] [-j J] [--reduce] [--self-test]
                              Csmith differential campaign; findings in fuzz/findings/csmith/
+  gen-findings [--keep N]    tidy fuzz-gen's findings in fuzz/findings/gen/ (at most N
+                             seeds per bucket, no binaries) and list them by bucket
+
+Temp files (this script's and its children's) live in fuzz/cache/tmp/<pid>/,
+removed at exit; a run killed before that leaves them only until the next.
 
 Csmith campaign. Each seed's program must first be a clean reference: gcc -O0
 and clang -O0 agree on its exit status and stdout (Csmith prints a checksum)
@@ -81,6 +86,7 @@ the kit's wrappers default it to $PWD/chellsey-fuzz-out.
 """
 
 import argparse
+import atexit
 import concurrent.futures
 import dataclasses
 import difflib
@@ -114,6 +120,7 @@ FINDINGS = OUT / "findings" if OUT else FUZZ / "findings"
 RECIPES = FUZZ / "recipes"
 RUN_PY = ROOT / "run.py"
 BIN = Path(os.environ["CHELLSEY_BIN"]) if KIT else ROOT / "target" / "fuzz" / "chellsey"
+TMP = CACHE / "tmp"  # every temp file of this script and its children, in TMP/<pid>/
 COMPILE_TIMEOUT = 10  # seconds per chellsey/gcc compile, as run.py's STAGE_TIMEOUT
 MEM_LIMIT = 4 << 30  # bytes of address space a chellsey or a binary it built may take
 
@@ -165,6 +172,32 @@ def run(cmd, timeout, **kw):
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def private_tmp():
+    """Point tempfile, and every child through TMPDIR, at TMP/<pid>, removed
+    at exit, once the directories of earlier runs that died without
+    cleaning up (an OOM kill skips every `finally`) are gone. So a seed's
+    binaries, a compiler's temp files and tree-crasher's candidates stay in
+    the out directory, and a kill leaks them only until the next start."""
+    TMP.mkdir(parents=True, exist_ok=True)
+    for d in TMP.iterdir():
+        if d.name.isdigit() and not alive(int(d.name)):
+            shutil.rmtree(d, ignore_errors=True)
+    mine = TMP / str(os.getpid())
+    mine.mkdir(exist_ok=True)
+    tempfile.tempdir = os.environ["TMPDIR"] = str(mine)
+    atexit.register(shutil.rmtree, mine, True)
 
 
 def build() -> str:
@@ -1455,6 +1488,67 @@ def csmith_self_test(binary) -> int:
     return 1 if failed else 0
 
 
+# -- fuzz-gen's findings -----------------------------------------------------
+
+GEN = FINDINGS / "gen"  # fuzz-gen --out, as overnight.sh runs it: <slice>/<seed>/
+
+
+def gen_bucket(d: Path) -> str | None:
+    """A failing fuzz-gen seed's bucket: compiler and verdict, and for a
+    crash or rejection its message, masked as norm() does; None for a seed
+    with neither report nor generator error (interrupted mid-seed)."""
+    if (d / "generator-error.txt").is_file():
+        return "generator generator-error"
+    report = next(iter(sorted(d.glob("report-*.txt"))), None)
+    if report is None:
+        return None
+    fields = dict(ln.split(": ", 1) for ln in report.read_text(errors="replace").splitlines()
+                  if ": " in ln)
+    key = f"{fields.get('compiler', '?')} {fields.get('verdict', '?')}"
+    if fields.get("verdict") in ("crash", "rejects-valid"):
+        key += ": " + norm(fields.get("actual", "").split(" | references:")[0])[:100]
+    return key
+
+
+def gen_findings(keep: int):
+    """Tidy fuzz-gen's output, then list it by bucket. Only between its
+    runs (overnight.sh calls it after each slice): the directories of
+    seeds a slice's end interrupted are removed, a failing seed keeps its
+    sources and reports but not its binaries, and at most `keep` seeds per
+    bucket are kept, the rest only counted (in GEN/buckets.json)."""
+    path = GEN / "buckets.json"
+    buckets = json.loads(path.read_text()) if path.is_file() else {}
+    known = {d for b in buckets.values() for d in b["kept"]}
+    for d in sorted(GEN.glob("chellsey-seed*/*")):
+        rel = d.relative_to(GEN).as_posix()
+        if not d.is_dir() or not d.name.isdigit() or rel in known:
+            continue
+        key = gen_bucket(d)
+        if key is None:
+            shutil.rmtree(d, ignore_errors=True)
+            continue
+        b = buckets.setdefault(key, {"count": 0, "kept": []})
+        b["count"] += 1
+        if len(b["kept"]) < keep:
+            b["kept"].append(rel)
+            for f in d.iterdir():
+                if f.is_file() and f.suffix not in (".c", ".txt", ".expected"):
+                    f.unlink()
+        else:
+            shutil.rmtree(d, ignore_errors=True)
+    for root in GEN.glob("chellsey-seed*"):  # a killed run's, left empty
+        if root.is_dir() and not any(root.iterdir()):
+            root.rmdir()
+    if buckets:
+        tmp = GEN / ".buckets.json.tmp"
+        tmp.write_text(json.dumps(buckets, indent=1))
+        os.replace(tmp, path)
+    total = sum(b["count"] for b in buckets.values())
+    print(f"{total} failing seeds in {len(buckets)} buckets (at most {keep} kept per bucket)")
+    for key, b in sorted(buckets.items(), key=lambda kv: -kv[1]["count"]):
+        print(f"{b['count']:6}x {key}\n        {GEN / b['kept'][0]}")
+
+
 # -- command line ------------------------------------------------------------
 
 def main() -> int:
@@ -1508,6 +1602,8 @@ def main() -> int:
                    help=f"delete {CSMITH} (state and findings) first")
     p.add_argument("--self-test", action="store_true", help="show each verdict class is detected")
     p.add_argument("--status", action="store_true", help="print the totals and buckets so far; run nothing")
+    p = sub.add_parser("gen-findings", help="tidy fuzz-gen's findings (between its runs) and list them")
+    p.add_argument("--keep", type=int, default=5, help="seeds kept per bucket (the rest are counted)")
     p = sub.add_parser("check", help="(internal) C-Vise interestingness check")
     p.add_argument("target", type=Path)
     p.add_argument("file", type=Path)
@@ -1530,6 +1626,7 @@ def main() -> int:
         os.nice(max(0, 19 - os.nice(0)))
     if unknown := [n for n in getattr(a, "names", []) if n not in CORPORA]:
         ap.error(f"unknown corpus {unknown[0]!r} (have {', '.join(CORPORA)})")
+    private_tmp()
 
     if a.cmd == "corpora":
         for n in a.names or CORPORA:
@@ -1557,6 +1654,8 @@ def main() -> int:
             return 130
     elif a.cmd == "reduce":
         reduce(a.file, a.mode, a.name, a.jobs)
+    elif a.cmd == "gen-findings":
+        gen_findings(a.keep)
     elif a.cmd == "csmith":
         return csmith_campaign(a)
     elif a.cmd == "check":
