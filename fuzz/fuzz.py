@@ -37,9 +37,12 @@ fuzz/findings/csmith/state.json holds the resume point and running totals
 (--reset starts over, deleting the csmith findings), summary.json the totals
 and every bucket with a reproducer path. Ctrl-C (or SIGTERM) kills the seeds
 in flight, saves the state and prints the summary; those seeds are redone
-next time. Memory: every chellsey and every binary runs under prlimit
---as=--mem-gib (4 GiB), the sanitized screen under ASan's hard_rss_limit_mb
-instead (it cannot take an address-space cap), and every child has a timeout.
+next time. Memory: every compiler (csmith, gcc, clang, chellsey) and every
+binary runs under prlimit --as=--mem-gib (4 GiB), the sanitized screen under
+ASan's hard_rss_limit_mb instead (it cannot take an address-space cap), C-Vise
+under a soft one its checks lift for that screen, and every child has a
+timeout. A child SIGKILLed by someone else (the OOM killer at an enclosing
+scope's MemoryMax) discards its seed as `oom-killed` instead of filing a crash.
 
 Overnight: `fuzz/overnight.sh --hours 8` rotates this campaign with `crash`
 and fuzz/gen's generator inside one memory-capped systemd scope; see its
@@ -86,6 +89,7 @@ import itertools
 import json
 import os
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -189,7 +193,20 @@ def header_std(text: str):
 
 
 def gcc_ok(src, flags) -> bool:
-    return run([REFCC, *REFCC_FLAGS, *flags, src], COMPILE_TIMEOUT)[0] == 0
+    return run(["prlimit", f"--as={MEM_LIMIT}", "--", REFCC, *REFCC_FLAGS, *flags, src],
+               COMPILE_TIMEOUT)[0] == 0
+
+
+def hard_as() -> str:
+    hard = resource.getrlimit(resource.RLIMIT_AS)[1]
+    return "unlimited" if hard == resource.RLIM_INFINITY else str(hard)
+
+
+def soft_as(limit) -> str:
+    """prlimit's --as for a soft address-space cap of `limit` bytes that a
+    descendant may raise again (to the hard limit): for a tool whose
+    children include a sanitized binary, which cannot run under the cap."""
+    return f"--as={limit}:{hard_as()}"
 
 
 # -- what chellsey said ------------------------------------------------------
@@ -478,6 +495,9 @@ def harvest(raw: Path, ignore=None):
             sib.unlink(missing_ok=True)
         if kind not in ("crash", "timeout") or ignore and re.search(ignore, sig):
             continue
+        if sig == f"signal {signal.SIGKILL.value}":  # the OOM killer's (a timeout is "timeout")
+            print(f"harvest: chellsey was SIGKILLed (OOM?) on {f.name}; not filed", flush=True)
+            continue
         entry = index.setdefault(sig, {"dir": sha256(sig.encode())[:12], "hits": 0, "size": None})
         entry["hits"] += 1
         d = FINDINGS / entry["dir"]
@@ -540,6 +560,9 @@ def fuzz_for(minutes, jobs, ignore, work: Path, raw: Path):
     if ignore:
         cmd[1:1] = ["--uninteresting-stderr", ignore]
     print("$ " + shlex.join(cmd), flush=True)
+    # tree-crasher itself measured ~230 MiB of address space at 2 jobs; the
+    # harness's ulimit -v caps each chellsey it runs anyway
+    cmd = ["prlimit", f"--as={MEM_LIMIT}", "--", *cmd]
     with (work / "tree-crasher.log").open("wb") as log:
         p = subprocess.Popen(cmd, cwd=raw, stdout=log, stderr=log, start_new_session=True)
         deadline = time.time() + minutes * 60
@@ -781,6 +804,13 @@ class Interrupted(Exception):
     """The campaign is stopping: a signal arrived while a seed was in flight."""
 
 
+class OomKilled(Exception):
+    """A child died of a SIGKILL this script did not send: the kernel's OOM
+    killer, at the enclosing scope's MemoryMax (the address-space cap makes
+    allocations fail instead, which aborts). Not the program's fault, so the
+    seed is discarded as `oom-killed` rather than filed as a crash."""
+
+
 def kill(p):
     try:
         os.killpg(p.pid, signal.SIGKILL)
@@ -791,11 +821,12 @@ def kill(p):
 def limited(cmd, timeout, tmp: Path, mem=MEM_LIMIT, env=None):
     """(returncode, stdout, stderr, seconds) of `cmd` under prlimit: at most
     `mem` bytes of address space (None for a sanitized binary, which needs
-    terabytes of shadow), at most OUTPUT_LIMIT bytes of output (to files in
-    `tmp`), and `timeout` seconds; returncode is None on a timeout (the whole
-    process group is killed) and negative for a signal. prlimit(1), not
-    preexec_fn, which is unsafe with worker threads."""
-    caps = [f"--fsize={OUTPUT_LIMIT}"] + ([f"--as={mem}"] if mem else [])
+    terabytes of shadow: then any inherited soft cap is lifted), at most
+    OUTPUT_LIMIT bytes of output (to files in `tmp`), and `timeout` seconds;
+    returncode is None on a timeout (the whole process group is killed) and
+    negative for a signal. A SIGKILL from elsewhere raises OomKilled.
+    prlimit(1), not preexec_fn, which is unsafe with worker threads."""
+    caps = [f"--fsize={OUTPUT_LIMIT}", f"--as={mem}" if mem else f"--as={hard_as()}"]
     if STOP.is_set():
         raise Interrupted
     fo, out_path = tempfile.mkstemp(dir=tmp, prefix="out-")
@@ -829,6 +860,8 @@ def limited(cmd, timeout, tmp: Path, mem=MEM_LIMIT, env=None):
     os.unlink(err_path)
     if STOP.is_set():
         raise Interrupted
+    if code == -signal.SIGKILL:
+        raise OomKilled(Path(str(cmd[0])).name)
     return code, out, err, secs
 
 
@@ -1003,6 +1036,8 @@ def csmith_seed(c: Campaign, seed: int, mutate=None) -> dict:
                 "ref": ref, "results": results, "buckets": buckets}
     except Interrupted:
         return {"seed": seed, "status": "interrupted"}
+    except OomKilled as e:
+        return {"seed": seed, "status": "discard", "reason": "oom-killed", "detail": f"{e} (SIGKILL)"}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1285,6 +1320,8 @@ def csmith_check(t, src: Path) -> bool:
                 return False
             results.append(r)
         return t["key"] in seed_buckets(results, c.flag_sets)
+    except OomKilled:  # says nothing about the candidate
+        return False
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1309,9 +1346,11 @@ def csmith_reduce(c: Campaign, key, seed, labels, minutes, jobs):
     script.write_text("#!/bin/sh\nexec python3 " + shlex.join(
         [str(Path(__file__).resolve()), "check", str(work / "target.json"), cfile.name]) + "\n")
     script.chmod(0o755)
+    # a soft address-space cap: the checks it runs lift it again for the
+    # sanitized screen (see limited), and cap everything else themselves
     with (work / "cvise.log").open("wb") as log:
-        p = subprocess.Popen(["cvise", "--n", str(jobs), str(script), cfile.name], cwd=work,
-                             stdout=log, stderr=log, start_new_session=True)
+        p = subprocess.Popen(["prlimit", soft_as(c.mem), "--", "cvise", "--n", str(jobs), str(script),
+                              cfile.name], cwd=work, stdout=log, stderr=log, start_new_session=True)
         try:
             p.wait(minutes * 60)
         except subprocess.TimeoutExpired:

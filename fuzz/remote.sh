@@ -35,7 +35,8 @@
 # start: start the kit's overnight driver with --out REMOTE_DIR/out,
 #   detached so it outlives the ssh session, and never without a total
 #   memory cap by accident: as the systemd user service `chellsey-fuzz`
-#   with MemoryMax=--mem-max, MemorySwapMax=0 and KillMode=mixed (stop sends
+#   with MemoryMax=--mem-max, MemorySwapMax=0, OOMPolicy=continue (an OOM
+#   kill inside ends only that process) and KillMode=mixed (stop sends
 #   SIGTERM to the driver, which stops its current slice and writes its
 #   summary). That needs HOST's user manager to linger (else it, and the
 #   run, end at logout): run `linger` once. Without lingering, start
@@ -245,8 +246,11 @@ echo "== start $(date "+%Y-%m-%d %H:%M")" >>"$dir/log"
 if [ -n "$service" ]; then
     [ "$linger" = yes ] || echo "WARNING (--force-systemd): no lingering, so the run ends at logout" >&2
     systemctl --user reset-failed "$UNIT" 2>/dev/null
+    # OOMPolicy=continue: an OOM kill inside must not stop the service (the
+    # default, stop, would end the run); the driver notes it and carries on
     systemd-run --user --unit "$UNIT" --collect --quiet \
-        -p MemoryMax="$mem_max" -p MemorySwapMax=0 -p KillMode=mixed -p TimeoutStopSec=600 \
+        -p MemoryMax="$mem_max" -p MemorySwapMax=0 -p OOMPolicy=continue \
+        -p KillMode=mixed -p TimeoutStopSec=600 \
         -p StandardOutput=append:"$dir/log" -p StandardError=append:"$dir/log" \
         --setenv=CHELLSEY_OVERNIGHT_SCOPE=1 "$kit" "${args[@]}" || exit 1
     rm -f "$dir/run.pid"
