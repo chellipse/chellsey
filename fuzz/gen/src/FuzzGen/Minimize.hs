@@ -1,29 +1,26 @@
 -- | Greedy test-case reduction. Given a predicate that recompiles and reruns
 -- a program and says whether it still shows the failure, shrink first the
--- list of printed expressions, then unused locals, then the expression
--- tree (a node becomes one of its operands, cast back to the node's type,
--- or a constant of its value). Every candidate must still type-check and
--- evaluate without UB under the interpreter, so a reduced case is as
--- trustworthy as the original.
+-- statement list (dropping statements, flattening branches, reducing loop
+-- trip counts), then unused locals, then expression trees. Every candidate
+-- must still type-check and evaluate without UB under the interpreter, so a
+-- reduced case is as trustworthy as the original.
 module FuzzGen.Minimize
   ( minimizeProgram
   )
 where
 
-import Data.Either (fromRight)
 import Data.IORef
 import Data.List (nub)
 import FuzzGen.Build
 import FuzzGen.CType
 import FuzzGen.Expr
-import FuzzGen.Interp
 import FuzzGen.Program
 
 -- | @minimizeProgram t budget stillFails line prog@: @line@ is the first
 -- printed line that went wrong, if known. @budget@ bounds the number of
 -- predicate calls (each is a compile and a run).
 minimizeProgram :: Target -> Int -> (Program -> IO Bool) -> Maybe Int -> Program -> IO Program
-minimizeProgram t budget stillFails line prog0 = do
+minimizeProgram t budget stillFails _line prog0 = do
   calls <- newIORef (0 :: Int)
   let check p
         | not (valid p) = pure False
@@ -32,20 +29,10 @@ minimizeProgram t budget stillFails line prog0 = do
             if n >= budget
               then pure False
               else modifyIORef' calls (+ 1) >> stillFails p
-  -- 1. one expression, if the failing line is known
-  p1 <- case line of
-    Just j | j < length (progExprs prog0) -> do
-      let single = prog0 {progExprs = [progExprs prog0 !! j]}
-      ok <- check single
-      pure (if ok then single else prog0)
-    _ -> pure prog0
-  -- 2. drop expressions one at a time
-  p2 <- dropExprs check p1
-  -- 3. drop unused locals, 4. shrink the expression trees, then drop the
-  -- locals the shrinking made unused
-  p3 <- pruneVars check p2
-  p4 <- shrinkTrees t check p3
-  pruneVars check p4
+  p1 <- shrinkStmts check prog0
+  p2 <- pruneVars check p1
+  p3 <- shrinkTrees t check p2
+  pruneVars check p3
   where
     valid p = case (checkProgram t p, expectedLines t p) of
       (Right (), Right _) -> True
@@ -53,53 +40,75 @@ minimizeProgram t budget stillFails line prog0 = do
 
 pruneVars :: (Program -> IO Bool) -> Program -> IO Program
 pruneVars check p = do
-  let used = nub (concatMap varsOf (progExprs p))
+  let used = nub (concatMap stmtVars (progStmts p))
       pruned = p {progVars = [v | v <- progVars p, vdName v `elem` used]}
-  if length (progVars pruned) == length (progVars p)
-    then pure p
+  p' <-
+    if length (progVars pruned) == length (progVars p)
+      then pure p
+      else do
+        ok <- check pruned
+        pure (if ok then pruned else p)
+  let plain = p' {progVars = [v {vdOpaque = False} | v <- progVars p']}
+  if plain == p'
+    then pure p'
     else do
-      ok <- check pruned
-      pure (if ok then pruned else p)
+      ok <- check plain
+      pure (if ok then plain else p')
 
-dropExprs :: (Program -> IO Bool) -> Program -> IO Program
-dropExprs check = go 0
+shrinkStmts :: (Program -> IO Bool) -> Program -> IO Program
+shrinkStmts check = loop
   where
-    go i p
-      | length (progExprs p) <= 1 || i >= length (progExprs p) = pure p
-      | otherwise = do
-          let es = progExprs p
-              cand = p {progExprs = take i es ++ drop (i + 1) es}
-          ok <- check cand
-          if ok then go i cand else go (i + 1) p
+    loop p = do
+      r <- firstM check [p {progStmts = ss'} | ss' <- stmtCands (progStmts p)]
+      maybe (pure p) loop r
+    stmtCands ss =
+      [take i ss ++ drop (i + 1) ss | length ss > 1, i <- [0 .. length ss - 1]]
+        ++ [take i ss ++ repl ++ drop (i + 1) ss | (i, s) <- zip [0 ..] ss, repl <- simplifyStmt s]
+    simplifyStmt = \case
+      SIf c ts es ->
+        [ts | not (null ts)]
+          ++ [es | not (null es)]
+          ++ [[SIf c ts' es] | ts' <- dropOne ts]
+          ++ [[SIf c ts es'] | es' <- dropOne es]
+      SFor iv n body ->
+        [[SFor iv 1 body] | n > 1]
+          ++ [[SFor iv (n - 1) body] | n > 2]
+          ++ [[SFor iv n b'] | b' <- dropOne body]
+      _ -> []
+    dropOne xs = [take i xs ++ drop (i + 1) xs | length xs > 1, i <- [0 .. length xs - 1]]
 
 shrinkTrees :: Target -> (Program -> IO Bool) -> Program -> IO Program
 shrinkTrees t check = loop
   where
     loop p = do
-      r <- firstM check (candidates p)
+      r <- firstM check [p {progStmts = ss'} | ss' <- mapStmtExprs (shrinkExpr t) (progStmts p)]
       maybe (pure p) loop r
-    candidates p =
-      [ p {progExprs = take i es ++ [e'] ++ drop (i + 1) es}
-      | let es = progExprs p
-      , (i, e) <- zip [0 ..] es
-      , e' <- shrinkExpr t p e
-      ]
+
+mapStmtExprs :: (Expr -> [Expr]) -> [Stmt] -> [[Stmt]]
+mapStmtExprs f ss =
+  [take i ss ++ [s'] ++ drop (i + 1) ss | (i, s) <- zip [0 ..] ss, s' <- oneStmt s]
+  where
+    oneStmt = \case
+      SPrint e -> [SPrint e' | e' <- f e]
+      SAssign x e -> [SAssign x e' | e' <- f e]
+      SIf c ts es ->
+        [SIf c' ts es | c' <- f c]
+          ++ [SIf c ts' es | ts' <- mapStmtExprs f ts]
+          ++ [SIf c ts es' | es' <- mapStmtExprs f es]
+      SFor iv n body -> [SFor iv n b' | b' <- mapStmtExprs f body]
 
 -- | Smaller replacements for one node of an expression, largest cuts first.
-shrinkExpr :: Target -> Program -> Expr -> [Expr]
-shrinkExpr t p e =
+shrinkExpr :: Target -> Expr -> [Expr]
+shrinkExpr t e =
   [ modifyAt path (const r) e
   | (path, n) <- universe e
   , r <- replacements n
   , exprSize r < exprSize n
   ]
   where
-    tenv = typeEnvOf (progVars p)
-    venv = fromRight mempty (valueEnvOf t (progVars p))
     replacements n = case decay (exprType n) of
       TInt k ->
         [adapt k d | (_ : _, d) <- universe n, isInt d]
-          ++ [constExpr t k v | Right v <- [eval t tenv venv n]]
           ++ [constExpr t k 0]
       _ -> []
     isInt c = case decay (exprType c) of
