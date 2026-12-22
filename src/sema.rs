@@ -2966,7 +2966,7 @@ impl Sema {
                 if *ty.unqual_top() == CType::Void {
                     return Err(p.span.into_error(anyhow!("parameter has `void` type")));
                 }
-                if matches!(ty.unqual_top(), CType::Enum(e) if e.0.underlying().is_none()) {
+                if matches!(ty.unatomic(), CType::Enum(e) if e.0.underlying().is_none()) {
                     return Err(p
                         .span
                         .into_error(anyhow!("parameter has incomplete type `{ty}`")));
@@ -10261,6 +10261,11 @@ fn resolve_cast_target(ty: CType, span: &Span) -> Result<CastTarget> {
             .clone()
             .into_error(anyhow!("conversion to non-scalar type `{ty}` requested")));
     }
+    if matches!(ty.unatomic(), CType::Enum(e) if e.0.underlying().is_none()) {
+        return Err(span
+            .clone()
+            .into_error(anyhow!("conversion to incomplete type `{ty}`")));
+    }
     match into_supported_scalar(ty) {
         Ok(scalar) => Ok(CastTarget::Scalar(scalar)),
         Err(ty) => Err(span
@@ -10312,6 +10317,9 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
             )))
         }
         PlaceTy::Scalar(scalar) => {
+            if matches!(scalar.unatomic(), CType::Enum(e) if e.0.underlying().is_none()) {
+                return Err(span.into_error(anyhow!("invalid use of incomplete type `{scalar}`")));
+            }
             let bits = place.bits();
             let val = wrap_val(
                 prelude,
@@ -12184,7 +12192,8 @@ fn check_modifiable(lv: &CheckedPlace) -> Result<CType> {
             .into_error(anyhow!("invalid use of void expression"))),
         // `check_place` turns designators away before an update reaches here
         PlaceTy::Func(_) => unreachable!("a function designator is not an lvalue"),
-        // a modifiable lvalue is neither an array nor const-qualified (6.3.2.1p1)
+        // a modifiable lvalue is neither an array, incomplete, nor
+        // const-qualified (6.3.2.1p1)
         PlaceTy::Scalar(scalar) | PlaceTy::Complex(scalar)
             if scalar.quals().contains(Quals::CONST) =>
         {
@@ -12192,6 +12201,12 @@ fn check_modifiable(lv: &CheckedPlace) -> Result<CType> {
                 .span
                 .clone()
                 .into_error(anyhow!("assignment of read-only lvalue of type `{scalar}`")))
+        }
+        PlaceTy::Scalar(scalar) if matches!(scalar.unatomic(), CType::Enum(e) if e.0.underlying().is_none()) => {
+            Err(lv
+                .span
+                .clone()
+                .into_error(anyhow!("invalid use of incomplete type `{scalar}`")))
         }
         PlaceTy::Scalar(scalar) | PlaceTy::Complex(scalar) => Ok(scalar.clone()),
         // nor, for a structure or union, complete with a `const` member at

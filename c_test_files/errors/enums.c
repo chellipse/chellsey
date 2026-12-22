@@ -159,3 +159,73 @@ enum Neg { A = -1 };
 int f(enum Neg e);
 int f(unsigned int e);
 int main(void) { return 0; }
+// ---
+// error: invalid use of incomplete type `enum Big`
+enum bar;
+enum Big foo;
+void bar(void) { switch (foo) { } }
+int main(void) { return 0; }
+// ---
+// error: invalid use of incomplete type `enum Big`
+enum Big;
+extern enum Big foo;
+void f(void) { switch (foo) { } }
+int main(void) { return 0; }
+// ---
+// error: invalid use of incomplete type `enum Big`
+enum Big;
+void f(enum Big *p) { switch (*p) { } }
+int main(void) { return 0; }
+// ---
+// error: invalid use of incomplete type `enum Big`
+enum Big;
+extern enum Big foo;
+int f(void) { return foo + 1; }
+int main(void) { return 0; }
+// ---
+// error: invalid use of incomplete type `enum Big`
+enum Big;
+extern enum Big foo;
+int f(void) { return -foo; }
+int main(void) { return 0; }
+// ---
+// error: invalid use of incomplete type `enum Big`
+enum Big;
+extern enum Big foo;
+int f(void) { if (foo) return 1; return 0; }
+int main(void) { return 0; }
+// ---
+// error: invalid use of incomplete type `enum Big`
+enum Big;
+extern enum Big foo;
+int f(void) { return foo ? 1 : 2; }
+int main(void) { return 0; }
+// ---
+// error: invalid use of incomplete type `enum Big`
+enum Big;
+extern enum Big foo;
+int f(void) { return (int)foo; }
+int main(void) { return 0; }
+// ---
+// error: conversion to incomplete type `enum Big`
+enum Big;
+int f(void) { (void)(enum Big)0; return 0; }
+int main(void) { return 0; }
+// ---
+// error: invalid use of incomplete type `enum Big`
+enum Big;
+extern enum Big foo;
+void f(void) { foo = 1; }
+int main(void) { return 0; }
+// ---
+// error: invalid use of incomplete type `enum Big`
+enum Big;
+extern enum Big foo;
+void f(void) { foo += 1.0i; }
+int main(void) { return 0; }
+// ---
+// error: invalid use of incomplete type `_Atomic enum Big`
+enum Big;
+extern _Atomic enum Big foo;
+void f(void) { switch (foo) { } }
+int main(void) { return 0; }
