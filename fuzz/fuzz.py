@@ -760,12 +760,20 @@ def write_recipe(recipe, path: Path):
     print(f"wrote {path}")
 
 
-def original_of(source) -> bytes:
-    """The pinned upstream file: from the corpus cache, else downloaded."""
+def cached_original(source) -> Path | None:
     for name, c in CORPORA.items():
         local = CACHE / "corpora" / name / source["path"]
         if c.url == source["repo"] and c.commit == source["commit"] and local.is_file():
-            return local.read_bytes()
+            return local
+    return None
+
+
+def original_of(source, cached_only=False) -> bytes:
+    """The pinned upstream file: from the corpus cache, else downloaded."""
+    if local := cached_original(source):
+        return local.read_bytes()
+    if cached_only:
+        raise FileNotFoundError(source["path"])
     cached = CACHE / "files" / source["sha256"]
     if not cached.is_file():
         owner_repo = source["repo"].removeprefix("https://github.com/")
@@ -777,13 +785,26 @@ def original_of(source) -> bytes:
     return cached.read_bytes()
 
 
-def materialize(paths, out: Path, check: bool, jobs: int):
+def materialize(paths, out: Path, check: bool, jobs: int, cached_only=False):
+    recipes = [json.loads(Path(p).read_text()) for p in paths or sorted(RECIPES.glob("*.json"))]
+    if cached_only:
+        for name, corpus in CORPORA.items():
+            repo = CACHE / "corpora" / name
+            if not (repo / ".git").exists() or subprocess.run(
+                ["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True,
+            ).stdout.strip() != corpus.commit:
+                print(f"pinned corpus {name} missing from {CACHE / 'corpora'}; use --fetch")
+                return 3
+        for recipe in recipes:
+            if cached_original(recipe["source"]) is None:
+                print(f"cached corpus file missing for {recipe['name']}; use --fetch")
+                return 3
+
     out.mkdir(parents=True, exist_ok=True)
     built = []
-    for p in paths or sorted(RECIPES.glob("*.json")):
-        recipe = json.loads(Path(p).read_text())
+    for recipe in recipes:
         dest = out / f"{recipe['name']}.c"
-        dest.write_bytes(apply(recipe, original_of(recipe["source"])))
+        dest.write_bytes(apply(recipe, original_of(recipe["source"], cached_only)))
         built.append((recipe, dest))
         print(f"materialized {dest}")
     if not check:
@@ -1652,6 +1673,8 @@ def main() -> int:
     p.add_argument("recipes", nargs="*", type=Path)
     p.add_argument("--out", type=Path, default=CACHE / "materialized")
     p.add_argument("--check", action="store_true", help="then run each: PASS once its bug is fixed")
+    p.add_argument("--cached-only", action="store_true",
+                   help="exit 3 if pinned corpora or recipe sources are missing from the cache")
     p.add_argument("-j", "--jobs", type=int, default=jobs)
     a = ap.parse_args()
     if a.cmd in ("sweep", "crash", "csmith", "reduce"):  # heavy: yield the CPU to everything else
@@ -1716,7 +1739,7 @@ def main() -> int:
         assert apply(recipe, orig) == a.reduced.read_bytes()
         write_recipe(recipe, a.output or RECIPES / f"{name}.json")
     elif a.cmd == "materialize":
-        return materialize(a.recipes, a.out, a.check, a.jobs)
+        return materialize(a.recipes, a.out, a.check, a.jobs, a.cached_only)
     return 0
 
 

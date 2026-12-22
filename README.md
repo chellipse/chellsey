@@ -52,6 +52,10 @@ gcc/clang are exactly the ones `flake.lock` pins:
   mode and fails if chellsey disagrees with both references on a non-`tbd/`
   unit. The full report is uploaded as a workflow artifact.
 
+Run `./gate.py` for the local CI checks. It enters Nix as needed and defaults to four jobs.
+Fuzz recipes require cached pinned corpora (`--fetch` populates the cache).
+Use `--matrix` for the push-to-main matrix and `--o2` for a second C suite run with `-O2`.
+
 The rule for a new test when a bug is found, so it stays fixed:
 
 - If you can write the reproducer fresh, in your own words, add a
