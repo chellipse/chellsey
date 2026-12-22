@@ -171,7 +171,7 @@ esac
 oom_kills() {
     [ -n "$CG" ] && awk '$1 == "oom_kill" { n = $2 } END { print n + 0 }' "$CG/memory.events" || echo 0
 }
-oom_seen=$(oom_kills) oom_lines= quick_fails=0
+oom_seen=$(oom_kills) oom_lines= slice_fails= quick_fails=0
 oom_base=$oom_seen
 # the processes in the cgroup before the first slice: this driver and its
 # tee (read with builtins, so no reader of its own shows up in the list)
@@ -228,7 +228,10 @@ after_slice() {
     case " $ok " in *" $code "*) quick_fails=0; return ;; esac
     if [ -z "$stop" ] && [ $(( $(date +%s) - t0 )) -lt $(( secs / 2 )) ]; then
         quick_fails=$(( quick_fails + 1 ))
-        echo "overnight: the $name slice failed (exit $code) after $(( $(date +%s) - t0 ))s of ${secs}s"
+        local fline
+        fline="$(date '+%Y-%m-%d %H:%M') ${cycle:+cycle $cycle }$name: failed (exit $code) after $(( $(date +%s) - t0 ))s of ${secs}s"
+        echo "overnight: $fline"
+        slice_fails+="  $fline"$'\n'
         if [ "$quick_fails" -ge 3 ]; then
             stop=1 stop_reason="stopped: three slices in a row failed early (last: $name, exit $code); see the log"
         fi
@@ -396,6 +399,10 @@ write_summary() {
                 "(the run carries on with the next slice)"
             printf '%s' "$oom_lines"
         fi
+        if [ -n "$slice_fails" ]; then
+            echo "slice errors:"
+            printf '%s' "$slice_fails"
+        fi
         echo
         echo "== csmith: the line below counts seeds; one line per bucket, with a reproducer"
         tool "${PY[@]}" csmith --status
@@ -408,6 +415,15 @@ write_summary() {
     } | sed "s|${SUMMARY%/*}/||g" >"$SUMMARY.tmp" && mv "$SUMMARY.tmp" "$SUMMARY"
 }
 disk_check  # a run already past the disk cap does not start
+if [ -z "$stop" ]; then
+    echo "== preflight"
+    if ! "${PY[@]}" csmith --preflight; then
+        stop_reason="stopped: reference toolchain preflight failed; see the log"
+        echo "overnight: $stop_reason"
+        write_summary "$stop_reason"
+        exit 1
+    fi
+fi
 write_summary "running (fetching corpora)"
 
 take_baseline

@@ -188,6 +188,12 @@ echo \"\$nix \$(command -v rsync || echo no-rsync)\"")
 rm -rf \"\$dir/src\" && mv \"\$dir/src.new\" \"\$dir/src\" || exit 1
 echo \"building the kit on $HOST (nix build path:\$dir/src#fuzz-kit)\" >&2
 $(q "$rnix") $NIX_FLAGS build \"path:\$dir/src#fuzz-kit\" -o \"\$dir/kit\" --print-out-paths || exit 1
+echo \"checking the kit's reference toolchain on $HOST\" >&2
+probe_out=\$(mktemp -d)
+env -i PATH=/nonexistent CHELLSEY_FUZZ_OUT=\"\$probe_out\" \"\$dir/kit/bin/chellsey-fuzz\" csmith --preflight
+probe_rc=\$?
+rm -rf \"\$probe_out\"
+[ \"\$probe_rc\" -eq 0 ] || exit \"\$probe_rc\"
 echo \"kit: \$dir/kit, chellsey $rev\"" || die "the build on $HOST failed"
 }
 

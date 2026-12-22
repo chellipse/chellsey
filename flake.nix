@@ -86,6 +86,9 @@
               "-L${pkgs.glibc}/lib"
               "-I${pkgs.glibc.dev}/include"
               "-L${pkgs.gcc-unwrapped.lib}/lib" # libgcc_s.so
+              # unwrapped binutils for `as`: without -B, gcc falls back to
+              # PATH, which lacks `as` in the fuzz kit on hosts without /usr/bin/as.
+              "-B${pkgs.binutils-unwrapped}/bin"
               # -fuse-ld=mold resolves ld.mold via -B, not PATH — so the
               # *unwrapped* mold links, not nixpkgs' bintools-wrapper (which
               # injects relro/bindnow hardening and auto-rpaths).

@@ -1199,13 +1199,49 @@ def status_line(state, run_seeds, run_secs) -> str:
             + f" | ok {state['ok']} | findings: {finds or 'none'}")
 
 
-def csmith_preflight():
+REF_PROBE = """#include "csmith.h"
+int main(void) {
+    crc32_gentab();
+    transparent_crc(1, "probe", 0);
+    platform_main_end(crc32_context ^ 0xFFFFFFFFUL, 0);
+    return 0;
+}
+"""
+# Abort a campaign if this many seeds in a row fail to build the reference,
+# rather than spinning through the whole slice discarding every seed.
+REF_BUILD_FAIL_STREAK = 20
+
+
+def check_reference_toolchain(mem=MEM_LIMIT) -> str | None:
+    """Smoke-test all three reference builds (gcc -O0, clang -O0, gcc -O1
+    UBSan+ASan) on a trivial Csmith program; return None on success or an
+    error string explaining what failed."""
+    probe_campaign = Campaign("", (), (), mem=mem, compile_timeout=30, ref_timeout=60, run_timeout=5)
+    with tempfile.TemporaryDirectory(prefix="chellsey-ref-probe-") as d:
+        tmp = Path(d)
+        src = tmp / "probe.c"
+        src.write_text(REF_PROBE)
+        try:
+            ref = reference(probe_campaign, src, tmp)
+        except OomKilled as e:
+            return f"oom-killed: {e} (SIGKILL)"
+    if isinstance(ref, str):
+        return ref
+    if ref["exit"] != 0 or b"checksum =" not in ref["stdout"]:
+        return f"unexpected probe output: exit={ref['exit']} stdout={ref['stdout']!r}"
+    return None
+
+
+def csmith_preflight(mem=MEM_LIMIT):
     missing = [what for what, ok in (
         ("csmith", shutil.which("csmith")), ("prlimit", shutil.which("prlimit")),
         ("CSMITH_INCLUDE/csmith.h", CSMITH_INCLUDE and (Path(CSMITH_INCLUDE) / "csmith.h").is_file()),
-        ("REFCLANG", REFCLANG)) if not ok]
+        ("REFCC", REFCC and shutil.which(REFCC)),
+        ("REFCLANG", REFCLANG and shutil.which(REFCLANG))) if not ok]
     if missing:
         sys.exit(f"missing {', '.join(missing)}: re-enter `nix develop .#fuzz` (flake.nix changed?)")
+    if err := check_reference_toolchain(mem):
+        sys.exit(f"reference toolchain preflight failed: {err}")
 
 
 def csmith_campaign(a) -> int:
@@ -1213,7 +1249,10 @@ def csmith_campaign(a) -> int:
         state = load_state()
         report(state, state["seeds"], state["seconds"])
         return 0
-    csmith_preflight()
+    csmith_preflight(a.mem_gib << 30)
+    if a.preflight:
+        print("csmith preflight ok: gcc -O0, clang -O0 and gcc -O1 UBSan+ASan reference builds work")
+        return 0
     binary = str(a.binary.resolve()) if a.binary else (build() and str(BIN))
     if a.self_test:
         return csmith_self_test(binary)
@@ -1257,11 +1296,13 @@ def csmith_campaign(a) -> int:
     deadline = time.monotonic() + a.minutes * 60 if a.minutes is not None else None
     t0 = tick = last_status = time.monotonic()
     completed, low_disk = set(done_before), False
+    ref_fail_streak, ref_abort = 0, None
     try:
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
             inflight, exhausted = {}, False
             while True:
-                stopping = STOP.is_set() or low_disk or deadline and time.monotonic() >= deadline
+                stopping = (STOP.is_set() or low_disk or ref_abort is not None
+                            or deadline and time.monotonic() >= deadline)
                 while not stopping and not exhausted and len(inflight) < 2 * a.jobs:
                     s = next(seeds, None)
                     if s is None:
@@ -1285,6 +1326,18 @@ def csmith_campaign(a) -> int:
                     run["seeds"] += 1
                     for key in record(state, res, c, meta, a.keep):
                         print(f"  new bucket {key} (seed {s})", flush=True)
+                    if res["status"] == "discard" and res["reason"] == "ref-build-failed":
+                        ref_fail_streak += 1
+                        if ref_fail_streak >= REF_BUILD_FAIL_STREAK and ref_abort is None:
+                            detail = res.get("detail") or "ref-build-failed"
+                            ref_abort = (f"aborting after {ref_fail_streak} consecutive reference "
+                                         f"build failures (last: {detail})")
+                            print(f"csmith campaign: {ref_abort}", file=sys.stderr, flush=True)
+                            STOP.set()
+                            for p in list(LIVE):
+                                kill(p)
+                    else:
+                        ref_fail_streak = 0
                 now = time.monotonic()
                 if now - last_status >= a.status_minutes * 60:
                     last_status = now
@@ -1314,7 +1367,7 @@ def csmith_campaign(a) -> int:
                 csmith_reduce(c, key, b["kept"][0], b["labels"], a.reduce_minutes, a.jobs)
                 b["reduce_tried"] = True
                 save_state(state, c, meta)
-    return 0
+    return 1 if ref_abort is not None else 0
 
 
 def report(state, run_seeds, run_secs):
@@ -1537,6 +1590,43 @@ def csmith_self_test(binary) -> int:
             failed += not ok
             print(f"{'PASS' if ok else 'FAIL'} {name:10} want {want:42} got {', '.join(got)} "
                   f"({time.monotonic() - t:.1f}s)", flush=True)
+        # Reference toolchain isolation & early broken-reference detection:
+        # (1) with only prlimit on PATH (no host /usr/bin/as), all three reference builds still work;
+        # (2) a broken REFCC (missing `as`) is caught immediately by check_reference_toolchain().
+        global REFCC
+        if Path(REFCC).is_absolute() and Path(REFCLANG).is_absolute():
+            t = time.monotonic()
+            min_bin = Path(tmp) / "min-bin"
+            min_bin.mkdir()
+            (min_bin / "prlimit").symlink_to(shutil.which("prlimit"))
+            old_path = os.environ.get("PATH")
+            os.environ["PATH"] = str(min_bin)
+            try:
+                err = check_reference_toolchain()
+            finally:
+                if old_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = old_path
+            ok = err is None
+            failed += not ok
+            print(f"{'PASS' if ok else 'FAIL'} {'ref-nopath':10} want {'ok':42} got {err or 'ok'} "
+                  f"({time.monotonic() - t:.1f}s)", flush=True)
+        t = time.monotonic()
+        broken_cc = Path(tmp) / "broken-gcc"
+        broken_cc.write_text("#!/bin/sh\necho \"gcc: fatal error: cannot execute 'as': "
+                             "posix_spawnp: No such file or directory\" >&2\nexit 1\n")
+        broken_cc.chmod(0o755)
+        old_refcc = REFCC
+        REFCC = str(broken_cc)
+        try:
+            err = check_reference_toolchain()
+        finally:
+            REFCC = old_refcc
+        ok = bool(err and err.startswith("ref-build-failed: gcc:"))
+        failed += not ok
+        print(f"{'PASS' if ok else 'FAIL'} {'ref-broken':10} want {'ref-build-failed: gcc:.*':42} "
+              f"got {err or 'ok'} ({time.monotonic() - t:.1f}s)", flush=True)
     print("self-test " + ("passed" if not failed else f"FAILED ({failed} cases)"))
     return 1 if failed else 0
 
@@ -1653,6 +1743,8 @@ def main() -> int:
     p.add_argument("--reduce-minutes", type=float, default=20, help="time limit per reduction")
     p.add_argument("--reset", action="store_true",
                    help=f"delete {CSMITH} (state and findings) first")
+    p.add_argument("--preflight", action="store_true",
+                   help="verify csmith and the reference builds work, then exit")
     p.add_argument("--self-test", action="store_true", help="show each verdict class is detected")
     p.add_argument("--status", action="store_true", help="print the totals and buckets so far; run nothing")
     p = sub.add_parser("gen-findings", help="tidy fuzz-gen's findings (between its runs) and list them")
