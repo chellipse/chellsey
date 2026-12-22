@@ -2975,7 +2975,21 @@ impl<'a> FnGen<'a> {
         span: &Span,
     ) -> Value {
         let buf = self.atomic_buf(items, Self::scalar_layout(ty), span);
-        self.store_ptr_raw(items, buf, val, ty.machine_ty(), span);
+        if let Value::F80Const(x) = val {
+            // GCC at -O2 passes a constant long double to libatomic as a
+            // significand word and a zero-extended sign/exponent word.
+            self.store_ptr_raw(items, buf, Value::Const(x.mant as i64), Type::I64, span);
+            let high = self.offset_addr(items, buf, 8, span);
+            self.store_ptr_raw(
+                items,
+                high,
+                Value::Const(i64::from(x.sign_exp)),
+                Type::I64,
+                span,
+            );
+        } else {
+            self.store_ptr_raw(items, buf, val, ty.machine_ty(), span);
+        }
         buf
     }
 

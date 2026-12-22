@@ -20,7 +20,6 @@ get this matrix:
 Not yet in c11/c17:
 
 - floating-point exception flags across atomic compound assignment
-- padding of `_Atomic long double` in compare-exchange
 
 We currently only support `x86-64`, however I would like to support
 `AArch64` as well. For `x64` the blessed path performance-wise will
