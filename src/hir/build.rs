@@ -317,6 +317,9 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
                     agg_bytes(&m.ty, offset + m.offset, bytes);
                     continue;
                 };
+                if offset + m.offset >= 16 {
+                    continue;
+                }
                 // a bit-field, named or not, makes the bytes holding its
                 // bits integer ones (as gcc classifies them)
                 let first = (offset + m.offset) * 8 + u64::from(bits.shift);
@@ -329,7 +332,13 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
         CType::Array(elem, n) => {
             let size = elem.layout().expect("array elements are complete").size;
             for i in 0..n.unwrap_or(0) {
-                agg_bytes(elem, offset + i * size, bytes);
+                let Some(at) = i.checked_mul(size).and_then(|d| offset.checked_add(d)) else {
+                    break;
+                };
+                if at >= 16 {
+                    break;
+                }
+                agg_bytes(elem, at, bytes);
             }
         }
         // classified as its two parts (psABI §3.2.3: `struct { T re, im; }`)

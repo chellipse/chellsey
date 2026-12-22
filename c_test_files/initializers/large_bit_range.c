@@ -51,6 +51,29 @@ static int near_ptrdiff_max(void) {
         == 9223372036854774784ULL;
 }
 
+struct __attribute__((packed)) packed_high_bf {
+    char big[2305843009213693951ULL];
+    char a : 7;
+    char b : 2;
+};
+
+struct high_bf {
+    char big[1ULL << 62];
+    int bf : 1;
+};
+
+/* Prototype taking a > 2^61-byte struct with a trailing bit-field exercises
+   ABI classification (`agg_bytes`) without materializing the object. */
+void take_high_bf(struct high_bf s);
+
+static int packed_bitfield_straddling_u64_bits(void) {
+    return sizeof((struct packed_high_bf){ .a = 3, .b = 1 }) == 2305843009213693953ULL;
+}
+
+static int bitfield_past_2_to_62_bytes(void) {
+    return sizeof((struct high_bf){ .bf = 1 }) == (1ULL << 62) + 4;
+}
+
 int main(void) {
     if (!below_u64_bit_limit()) return 1;
     if (!at_u64_bit_limit()) return 2;
@@ -61,5 +84,7 @@ int main(void) {
     if (!unknown_bound_completion()) return 7;
     if (!union_clear_range()) return 8;
     if (!near_ptrdiff_max()) return 9;
+    if (!packed_bitfield_straddling_u64_bits()) return 10;
+    if (!bitfield_past_2_to_62_bytes()) return 11;
     return 0;
 }

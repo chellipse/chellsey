@@ -2615,7 +2615,7 @@ impl Sema {
         let mut members: Vec<Member> = Vec::new();
         // each bit-field's member index and first bit: its access unit is
         // settled once the record's size is known
-        let mut bit_fields: Vec<(usize, u64)> = Vec::new();
+        let mut bit_fields: Vec<(usize, u128)> = Vec::new();
         // the size so far in bits: a structure's next member starts there
         // (rounded up to a byte boundary unless it is a bit-field); wide
         // enough that no object size overflows it
@@ -2740,7 +2740,7 @@ impl Sema {
                 if size_bits.div_ceil(8) > u128::from(MAX_OBJECT_SIZE) {
                     return Err(err(format!("`{record}` is too large")));
                 }
-                bit_fields.push((members.len(), start as u64));
+                bit_fields.push((members.len(), start));
                 let signed = ty.int().is_some_and(IntTy::is_signed);
                 let bits = BitField { size: 0, shift: 0, width, signed };
                 members.push(Member { name, ty, offset: 0, bits: Some(bits), align: None });
@@ -11249,8 +11249,9 @@ fn same_content(a: &RecordRef, b: &RecordRef) -> bool {
 // naturally aligned power-of-two unit holding them all — at most a unit of
 // the type, which holds them unless the bit-field is packed — if that lies
 // within the record, else exactly the bytes they span (as many as nine).
-fn place_bit_field(start: u64, width: u32, ty: &CType, size: u64) -> (u64, BitField) {
-    let (first, last) = (start / 8, (start + u64::from(width) - 1) / 8);
+fn place_bit_field(start: u128, width: u32, ty: &CType, size: u64) -> (u64, BitField) {
+    let first = (start / 8) as u64;
+    let last = ((start + u128::from(width) - 1) / 8) as u64;
     let (offset, bytes) = [1, 2, 4, 8]
         .into_iter()
         .find(|s| first / s == last / s)
@@ -11258,7 +11259,7 @@ fn place_bit_field(start: u64, width: u32, ty: &CType, size: u64) -> (u64, BitFi
         .filter(|&(at, s)| at + s <= size)
         .unwrap_or((first, last - first + 1));
     let signed = ty.int().is_some_and(IntTy::is_signed);
-    let shift = (start - offset * 8) as u32;
+    let shift = (start - u128::from(offset) * 8) as u32;
     (offset, BitField { size: bytes as u8, shift, width, signed })
 }
 
@@ -13764,5 +13765,46 @@ mod tests {
         let bug_a_size = 1_729_382_256_910_270_464u64 * 4;
         clear_range(&mut stores, 0, bug_a_size);
         assert!(stores.is_empty());
+    }
+
+    #[test]
+    fn bit_field_placement_handles_bit_offsets_past_u64_max() {
+        // Bit offset straddling u64::MAX: byte (2^61 - 1), bit 7, width 2
+        // spans bits [2^64 - 1, 2^64 + 1).
+        let boundary_byte = (1u64 << 61) - 1;
+        let (off, bits) = place_bit_field(
+            u128::from(boundary_byte) * 8 + 7,
+            2,
+            &CType::Int(IntTy::UChar),
+            boundary_byte + 2,
+        );
+        assert_eq!(off, boundary_byte);
+        assert_eq!(bits.size, 2);
+        assert_eq!(bits.shift, 7);
+        assert_eq!(bits.width, 2);
+
+        // Record layout past 2^62 bytes keeps the true bit-field byte offset
+        // instead of truncating `start` to `u64`.
+        let program = analyze(
+            "struct __attribute__((packed)) S {\n\
+                 char big[2305843009213693951ULL];\n\
+                 char a : 7;\n\
+                 char b : 2;\n\
+             };\n\
+             struct T {\n\
+                 char big[1ULL << 62];\n\
+                 int bf : 1;\n\
+             };\n\
+             struct S s;\n\
+             struct T t;\n\
+             int main(void) { return 0; }",
+        )
+        .unwrap();
+        let statics = program.info().statics();
+        let (_, t) = statics.iter().find(|(_, o)| o.symbol() == "t").unwrap();
+        assert_eq!(
+            t.layout(),
+            Some(Layout { size: (1u64 << 62) + 4, align: 4 })
+        );
     }
 }
