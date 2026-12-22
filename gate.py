@@ -39,6 +39,8 @@ def main():
     parser.add_argument("--fetch", action="store_true", help="fetch pinned fuzz corpora")
     parser.add_argument("--matrix", action="store_true", help="run the CI compiler matrix")
     parser.add_argument("--o2", action="store_true", help="rerun the C suite with -O2")
+    parser.add_argument("--no-ref-cache", action="store_true",
+                        help="rebuild every gcc reference, as CI does (default: use target/ref-cache)")
     args = parser.parse_args()
 
     os.chdir(ROOT)
@@ -51,7 +53,7 @@ def main():
     env = dict(os.environ, CARGO_BUILD_JOBS=str(args.jobs), RUST_TEST_THREADS=str(args.jobs),
                CARGO_TARGET_DIR=str(ROOT / "target"), RUSTC_WRAPPER="", NO_COLOR="1",
                CARGO_TERM_COLOR="never", CC_BIN=str(ROOT / "target" / "debug" / crate))
-    suite_env = dict(env, NO_REF_CACHE="1")
+    suite_env = dict(env, NO_REF_CACHE="1") if args.no_ref_cache else env
     jobs = ["-j", str(args.jobs)]
     suite = ["./run_tests.py", *jobs]
     fuzz = ["python3", "fuzz/fuzz.py"]
