@@ -68,6 +68,7 @@ pub enum Kw {
     #[strum(serialize = "return")]
     _return,
     short,
+    #[strum(serialize = "signed", serialize = "__signed", serialize = "__signed__")]
     signed,
     sizeof,
     #[strum(serialize = "static")]
