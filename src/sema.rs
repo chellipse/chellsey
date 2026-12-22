@@ -8709,7 +8709,7 @@ impl Sema {
             if idx == selected_idx {
                 selected = Some(expr);
             } else if check_err.is_none()
-                && let Err(e) = self.check_maybe_void(expr)
+                && let Err(e) = self.check_unselected_generic(expr)
             {
                 check_err = Some(e);
             }
@@ -8719,6 +8719,56 @@ impl Sema {
             return Err(e);
         }
         Ok(selected.expect("selected_idx in bounds"))
+    }
+
+    /// Validate an unselected `_Generic` association without performing
+    /// top-level lvalue conversion or array/function decay: an association
+    /// may denote an lvalue of incomplete type (e.g. `extern enum E x;`) or
+    /// a `register` array without converting it.
+    fn check_unselected_generic(&mut self, expr: Expr) -> Result<()> {
+        let span = expr.span;
+        match expr.kind {
+            ExprKind::Generic { ctrl, ctrl_span, assocs } => {
+                let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
+                self.check_unselected_generic(selected)
+            }
+            ExprKind::Ident { name } => match self.func_name_ty(&name, &span)? {
+                Some(_) => Ok(()),
+                None => match self.scopes.lookup(&name) {
+                    None => Err(span.into_error(anyhow!("use of undeclared identifier `{name}`"))),
+                    Some(ScopeEntry::Typedef(_)) => {
+                        Err(span.into_error(anyhow!("`{name}` is a typedef name, not an object")))
+                    }
+                    Some(ScopeEntry::AutoSelf) => Err(span.into_error(anyhow!(
+                        "cannot use `auto` object `{name}` in its own initializer"
+                    ))),
+                    Some(
+                        ScopeEntry::Func { .. }
+                        | ScopeEntry::Obj(_)
+                        | ScopeEntry::ProtoParam(_)
+                        | ScopeEntry::Enum { .. }
+                        | ScopeEntry::Static { .. },
+                    ) => Ok(()),
+                },
+            },
+            ExprKind::Deref { expr: inner } => {
+                self.check_deref(*inner, span)?;
+                Ok(())
+            }
+            ExprKind::Member { expr: inner, name, arrow } => {
+                self.check_member(*inner, &name, arrow, span)?;
+                Ok(())
+            }
+            ExprKind::StrLit { .. } => Ok(()),
+            ExprKind::CompoundLit(ty, storage, init) => {
+                self.check_compound_place(ty, storage, *init, span)?;
+                Ok(())
+            }
+            kind => {
+                self.check_maybe_void(Expr { kind, span })?;
+                Ok(())
+            }
+        }
     }
 
     // A call names its function directly when the callee is a function's

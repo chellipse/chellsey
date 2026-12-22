@@ -229,3 +229,21 @@ enum Big;
 extern _Atomic enum Big foo;
 void f(void) { switch (foo) { } }
 int main(void) { return 0; }
+// ---
+// error: invalid application of `sizeof` to incomplete type `enum Big`
+enum Big;
+extern enum Big foo;
+int n = sizeof foo;
+int main(void) { return n; }
+// ---
+// error: invalid use of incomplete type `enum Big`
+enum Big;
+extern enum Big foo;
+int f(void) { return _Generic(0, int: 1, default: foo + 1); }
+int main(void) { return 0; }
+// ---
+// error: invalid use of incomplete type `enum Big`
+enum Big;
+extern enum Big foo;
+int f(void) { return _Generic(0, int: foo, default: 1); }
+int main(void) { return 0; }
