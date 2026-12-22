@@ -15,3 +15,17 @@ int main(void) { return 0; }
 // ---
 // error: storage size of `s` isn't known
 int main(void) { static struct S s = {}; return 0; }
+// ---
+// error: storage size of `ap4` isn't known
+_Atomic struct Pair4 ap4 = { 11, 22 };
+// ---
+// error: storage size of `u` isn't known
+_Atomic union U u = { 1 };
+// ---
+// error: storage size of `s` isn't known
+int main(void) { static _Atomic struct S s = { 1 }; return 0; }
+// ---
+// error: storage size of `x` isn't known
+struct S;
+extern _Atomic struct S x = { 1 };
+int main(void) { return 0; }

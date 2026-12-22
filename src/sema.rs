@@ -5055,7 +5055,7 @@ impl Sema {
         // before `static_initializer` runs. An unknown-bound array is
         // exempt: its initializer completes the bound (6.7.10p25).
         if init.is_some() {
-            match ty.unqual_top() {
+            match ty.unatomic() {
                 CType::Record(_) if ty.layout().is_none() => {
                     return Err(span.clone().into_error(anyhow!(
                         "storage size of `{name}` isn't known (incomplete type `{ty}`)"
@@ -11511,7 +11511,7 @@ fn string_literal_type(value: &[u8], enc: StrEnc, mode: LangMode) -> CType {
 /// supported subset. An unknown-bound array is fine until it must be
 /// defined (`define_static_obj` checks completeness then).
 fn check_static_type(ty: &CType, name: &str, span: &Span) -> Result<()> {
-    if *ty.unqual_top() == CType::Void {
+    if *ty.unatomic() == CType::Void {
         return Err(span
             .clone()
             .into_error(anyhow!("variable `{name}` declared `void`")));

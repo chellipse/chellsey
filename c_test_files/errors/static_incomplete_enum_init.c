@@ -9,3 +9,10 @@ enum E e = 65;
 // error: incomplete type `enum E`
 enum E e = {65};
 int main(void) { return 0; }
+// ---
+// error: incomplete type `_Atomic enum E`
+_Atomic enum E e = 65;
+// ---
+// error: incomplete type `_Atomic enum E`
+_Atomic enum E e = {65};
+int main(void) { return 0; }
