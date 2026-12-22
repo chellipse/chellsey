@@ -80,7 +80,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p ci-logs
-          nix develop --command env RUSTC_WRAPPER= NO_COLOR=1 ./run_tests.py --failed-only 2>&1 | tee ci-logs/run_tests.log
+          nix develop --command env RUSTC_WRAPPER= NO_COLOR=1 NO_REF_CACHE=1 ./run_tests.py --failed-only 2>&1 | tee ci-logs/run_tests.log
 
       # Preprocessor output diffed token-for-token against gcc -E -P.
       # --fail-on-unexpected-skip makes a rejection outside errors//tbd/ a
@@ -185,7 +185,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p ci-logs
-          nix develop --command env RUSTC_WRAPPER= NO_COLOR=1 ./run_tests.py --matrix --fail-on-alone 2>&1 | tee ci-logs/matrix.log
+          nix develop --command env RUSTC_WRAPPER= NO_COLOR=1 NO_REF_CACHE=1 ./run_tests.py --matrix --fail-on-alone 2>&1 | tee ci-logs/matrix.log
 
       - name: Upload matrix report
         if: always()

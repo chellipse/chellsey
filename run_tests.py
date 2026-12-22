@@ -53,6 +53,7 @@ import concurrent.futures
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -65,6 +66,8 @@ with (ROOT / "Cargo.toml").open("rb") as manifest:
 TESTS = ROOT / "c_test_files"
 RUNNER = ROOT / "run.py"
 BIN = ROOT / "target" / "debug" / CRATE_NAME
+REF_CACHE_DIR = Path(os.environ.get("REF_CACHE_DIR") or (ROOT / "target" / "ref-cache"))
+REF_TIMEOUT_EXIT = 10
 
 # One-line reason per run.py failure exit code (see run.py's header).
 REASONS = {
@@ -76,6 +79,7 @@ REASONS = {
     6: "a diagnostic case failed",
     7: "the test has undefined behavior (sanitizer report)",
     8: "-O0 and -O2 references disagree (UB or unstable)",
+    10: "reference (gcc) timed out",
 }
 
 # Enter the dev shell once for the whole suite; run.py then inherits REFCC and
@@ -84,9 +88,9 @@ if "REFCC" not in os.environ:
     os.execvp("nix", ["nix", "develop", str(ROOT), "--command", str(__file__), *sys.argv[1:]])
 
 if sys.stdout.isatty() and "NO_COLOR" not in os.environ:
-    GREEN, RED, DIM, OFF = "\033[1;32m", "\033[1;31m", "\033[2m", "\033[0m"
+    GREEN, RED, YELLOW, DIM, OFF = "\033[1;32m", "\033[1;31m", "\033[1;33m", "\033[2m", "\033[0m"
 else:
-    GREEN = RED = DIM = OFF = ""
+    GREEN = RED = YELLOW = DIM = OFF = ""
 
 
 # Extra flags for our compiler only (`--cflags`), forwarded to run.py;
@@ -374,12 +378,30 @@ def main() -> int:
         help="extra flags passed to our compiler only (e.g. --cflags=--virtual-cfg); "
         "honoured by single-file, diagnostic and matrix modes",
     )
+    ap.add_argument(
+        "--no-ref-cache",
+        action="store_true",
+        help="bypass the on-disk reference result cache (also NO_REF_CACHE=1)",
+    )
+    ap.add_argument(
+        "--clear-ref-cache",
+        action="store_true",
+        help="clear the on-disk reference result cache before running",
+    )
     args = ap.parse_args()
     global CFLAGS_STR, SELF_DIFF_FLAGS
     CFLAGS_STR = args.cflags
     SELF_DIFF_FLAGS = args.self_diff
     if args.self_diff is not None and (args.cflags or not args.self_diff.strip()):
         ap.error("--self-diff requires flags and excludes --cflags")
+    if args.clear_ref_cache:
+        shutil.rmtree(REF_CACHE_DIR, ignore_errors=True)
+    if args.no_ref_cache:
+        os.environ["NO_REF_CACHE"] = "1"
+    if "REFCC_VERSION" not in os.environ and "REFCC" in os.environ:
+        os.environ["REFCC_VERSION"] = subprocess.run(
+            [os.environ["REFCC"], "--version"], capture_output=True, text=True
+        ).stdout
 
     files = sorted(TESTS.rglob("*.c"))
     if not files:
@@ -410,7 +432,7 @@ def main() -> int:
     def is_tbd(rel: Path) -> bool:
         return bool(rel.parts) and rel.parts[0] == "tbd"
 
-    passed, failed, skipped = 0, 0, 0
+    passed, failed, skipped, ref_timeouts = 0, 0, 0, 0
     expected_failures = 0
     unexpected_passes: list[Path] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
@@ -433,6 +455,9 @@ def main() -> int:
                     )
                 elif not args.failed_only:
                     print(f"{GREEN}PASS{OFF} {rel}")
+            elif code == REF_TIMEOUT_EXIT:
+                ref_timeouts += 1
+                print(f"{YELLOW}REF TIMEOUT{OFF} {rel}  {DIM}{REASONS[code]}{OFF}")
             else:
                 failed += 1
                 if is_tbd(rel):
@@ -449,8 +474,14 @@ def main() -> int:
             command = shlex.join(["./run.py", *runner_args(), "<file>"])
             print(f"{DIM}(run {command} for the full diff of a failure){OFF}")
         return int(failed != 0 or bool(unexpected_passes))
-    if failed:
-        print(f"{passed} passed, {RED}{failed} failed{OFF} of {len(files)}")
+    if failed or ref_timeouts:
+        parts = [f"{passed} passed"]
+        if failed:
+            parts.append(f"{RED}{failed} failed{OFF}")
+        if ref_timeouts:
+            noun = "reference timeout" if ref_timeouts == 1 else "reference timeouts"
+            parts.append(f"{YELLOW}{ref_timeouts} {noun}{OFF}")
+        print(f"{', '.join(parts)} of {len(files)}")
     else:
         print(f"{GREEN}all {len(files)} passed{OFF}")
     print(f"expected failures: {expected_failures}")

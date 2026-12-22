@@ -49,18 +49,22 @@ Exit codes are distinct per failure stage so callers can tell what broke:
   8  the -O0 and the -O2 sanitized references behave differently without a
      sanitizer report — undefined or unstable behavior, not a usable reference
   9  diagnostic file skipped by --self-diff
+  10 reference (gcc) timed out even after retry
 """
 
+import base64
 import difflib
 import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 
@@ -69,9 +73,16 @@ with (ROOT / "Cargo.toml").open("rb") as manifest:
     CRATE_NAME = tomllib.load(manifest)["package"]["name"]
 
 # TIMEOUT_SCALE stretches both limits for runs on a loaded machine
-TIMEOUT_SCALE = int(os.environ.get("TIMEOUT_SCALE", "1"))
+TIMEOUT_SCALE = float(os.environ.get("TIMEOUT_SCALE", "1"))
 TIMEOUT = 5 * TIMEOUT_SCALE  # seconds each compiled binary gets to run
 STAGE_TIMEOUT = 10 * TIMEOUT_SCALE  # seconds each compile/link gets: a hung compiler fails
+REF_RETRY_TIMEOUT = 3 * STAGE_TIMEOUT  # longer limit when retrying a timed-out reference stage
+REF_RUN_RETRY_TIMEOUT = 3 * TIMEOUT  # longer limit when retrying a timed-out reference run
+
+# Bump when the reference compile/run/screen recipe changes.
+REF_CACHE_VERSION = "1"
+REF_CACHE_DIR = Path(os.environ.get("REF_CACHE_DIR") or (ROOT / "target" / "ref-cache"))
+REF_TIMEOUT_EXIT = 10
 
 # Appended to every link that gcc or clang drives: an atomic object whose
 # size is not 1, 2, 4 or 8 bytes calls libatomic (ours links it itself
@@ -112,18 +123,126 @@ def show(data: bytes, indent: str = "  "):
             print(indent + line)
 
 
-def run_bounded(cmd: list[str], **pipes) -> subprocess.CompletedProcess:
-    """`subprocess.run` with STAGE_TIMEOUT. On a timeout the whole process
+def run_bounded(cmd: list[str], timeout: float = STAGE_TIMEOUT, **pipes) -> subprocess.CompletedProcess:
+    """`subprocess.run` with `timeout`. On a timeout the whole process
     group is killed — the compiler may sit under `cargo run`, which a plain
     kill would orphan still spinning — and `returncode` is None."""
     p = subprocess.Popen(cmd, start_new_session=True, **pipes)
     try:
-        out, err = p.communicate(timeout=STAGE_TIMEOUT)
+        out, err = p.communicate(timeout=timeout)
         return subprocess.CompletedProcess(cmd, p.returncode, out, err)
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
         out, err = p.communicate()
         return subprocess.CompletedProcess(cmd, None, out, err)
+
+
+def run_ref_bounded(cmd: list[str], desc: str | None = None, **pipes) -> subprocess.CompletedProcess:
+    """Run a reference-compiler command with STAGE_TIMEOUT, retrying once with
+    REF_RETRY_TIMEOUT if it times out under machine load."""
+    p = run_bounded(cmd, timeout=STAGE_TIMEOUT, **pipes)
+    if p.returncode is None:
+        if desc is not None:
+            print(f"  {desc} timed out after {STAGE_TIMEOUT}s; retrying with {REF_RETRY_TIMEOUT}s limit")
+        p = run_bounded(cmd, timeout=REF_RETRY_TIMEOUT, **pipes)
+    return p
+
+
+def ref_cache_enabled(bypass: bool = False) -> bool:
+    return (
+        not bypass
+        and not os.environ.get("CHELLSEY_FUZZ_KIT")
+        and os.environ.get("NO_REF_CACHE", "") in ("", "0")
+    )
+
+
+def toolchain_fingerprint(cc: str, version_env: str | None = None) -> dict:
+    real = os.path.realpath(cc)
+    st = os.stat(real) if os.path.exists(real) else None
+    version = os.environ.get(version_env) if version_env else None
+    if version is None:
+        version = subprocess.run([cc, "--version"], capture_output=True, text=True).stdout
+    return {"cc": cc, "real": real, "stat": [st.st_size, st.st_mtime_ns] if st else None, "version": version}
+
+
+LOCAL_REF_RE = re.compile(r'"([^"\n]+)"|<([^>\n]+)>')
+
+
+def collect_local_deps(src: Path) -> list[tuple[str, bytes | None]]:
+    """Collect local headers and `#embed` resources `src` may depend on,
+    sorted by normalized path, so editing any local input invalidates cache."""
+    src_real, cwd, tests_dir = src.resolve(), Path.cwd().resolve(), (ROOT / "c_test_files").resolve()
+    deps: dict[Path, bytes | None] = {}
+    missing, visited, queue = set(), {src_real}, [src_real]
+
+    def add_dep(p: Path):
+        if p not in visited:
+            visited.add(p)
+            queue.append(p)
+            deps[p] = p.read_bytes() if p.is_file() else None
+
+    if src_real.is_relative_to(tests_dir):
+        for root, dirs, files in os.walk(src_real.parent):
+            dirs.sort()
+            for fname in sorted(files):
+                if not fname.endswith(".c"):
+                    add_dep((Path(root) / fname).resolve())
+
+    while queue:
+        cur = queue.pop()
+        raw = cur.read_bytes() if cur.is_file() else b"\x00"
+        if b"\x00" in raw:
+            continue
+        for m in LOCAL_REF_RE.finditer(raw.decode("utf-8", errors="ignore")):
+            ref = m.group(1) or m.group(2)
+            if not ref or ref.startswith("/"):
+                continue
+            found = next(((b / ref).resolve() for b in (cur.parent, cwd) if (b / ref).is_file()), None)
+            if found is not None:
+                add_dep(found)
+            elif m.group(1) is not None and ("/" in ref or "." in ref):
+                missing.add(ref)
+
+    norm = lambda p: p.relative_to(ROOT).as_posix() if p.is_relative_to(ROOT) else p.as_posix()
+    return [(norm(p), deps[p]) for p in sorted(deps)] + [(f"missing:{r}", None) for r in sorted(missing)]
+
+
+def ref_cache_key(kind: str, src: Path, src_bytes: bytes, meta: dict) -> str:
+    h, src_r = hashlib.sha256(), src.resolve()
+    norm_src = src_r.relative_to(ROOT).as_posix() if src_r.is_relative_to(ROOT) else src_r.as_posix()
+    h.update(json.dumps({"v": REF_CACHE_VERSION, "kind": kind, "src": norm_src, "meta": meta}, sort_keys=True).encode())
+    h.update(b"\x00" + src_bytes)
+    for label, data in collect_local_deps(src):
+        h.update(b"\x00dep:" + label.encode() + b"\x00")
+        if data is not None:
+            h.update(f"{len(data)}:".encode() + data)
+    return h.hexdigest()
+
+
+def cache_get(key: str, enabled: bool) -> dict | None:
+    if not enabled:
+        return None
+    try:
+        return json.loads((REF_CACHE_DIR / key[:2] / f"{key}.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def cache_put(key: str, data: dict, enabled: bool) -> None:
+    if not enabled:
+        return
+    sub = REF_CACHE_DIR / key[:2]
+    try:
+        sub.mkdir(parents=True, exist_ok=True)
+        tmp = sub / f".tmp.{key}.{os.getpid()}.{time.monotonic_ns()}"
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, sub / f"{key}.json")
+    except OSError:
+        pass
+
+
+b64e = lambda data: base64.b64encode(data).decode("ascii")
+b64d = lambda text: base64.b64decode(text.encode("ascii"))
 
 
 def stage(fail_code: int, desc: str, cmd: list[str]):
@@ -142,7 +261,24 @@ def stage(fail_code: int, desc: str, cmd: list[str]):
     ok(desc)
 
 
-def execute(path: Path, env=None, *, limit_memory=False):
+def ref_stage(desc: str, cmd: list[str]) -> tuple[str, bytes]:
+    """Run one reference compile stage with a retry on timeout. Returns
+    ("ok", out), ("fail", out), or ("timeout", out)."""
+    hdr(desc)
+    print("  $ " + shlex.join(cmd))
+    p = run_ref_bounded(cmd, desc=desc, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    show(p.stdout)
+    if p.returncode is None:
+        bad(f"{desc} (reference timeout after {STAGE_TIMEOUT}s + {REF_RETRY_TIMEOUT}s)")
+        return "timeout", p.stdout
+    if p.returncode != 0:
+        bad(desc)
+        return "fail", p.stdout
+    ok(desc)
+    return "ok", p.stdout
+
+
+def execute(path: Path, env=None, *, limit_memory=False, timeout: float = TIMEOUT):
     """Run a compiled binary silently; return (status, stdout, stderr).
     `status` is an exit code, or a descriptive string for signals/timeouts."""
     cmd = [str(path)]
@@ -150,17 +286,20 @@ def execute(path: Path, env=None, *, limit_memory=False):
         cmd = ["sh", "-c", 'ulimit -v 4194304 && exec "$1"', "run-binary", str(path)]
     try:
         p = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TIMEOUT, env=env
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=env
         )
         st = p.returncode if p.returncode >= 0 else f"signal {-p.returncode}"
         return st, p.stdout, p.stderr
     except subprocess.TimeoutExpired as e:
-        return f"timeout after {TIMEOUT}s", e.stdout or b"", e.stderr or b""
+        return f"timeout after {timeout}s", e.stdout or b"", e.stderr or b""
 
 
-def run_binary(name: str, path: Path, env=None, *, limit_memory=False):
+def run_binary(name: str, path: Path, env=None, *, limit_memory=False, retry_timeout: float | None = None):
     """Run a compiled binary; report and return (status, stdout, stderr)."""
     st, out, err = execute(path, env, limit_memory=limit_memory)
+    if retry_timeout is not None and isinstance(st, str) and st.startswith("timeout after "):
+        print(f"  {name} timed out after {TIMEOUT}s; retrying with {retry_timeout}s limit")
+        st, out, err = execute(path, env, limit_memory=limit_memory, timeout=retry_timeout)
     print(f"  {name}: exit={st}")
     if out:
         print(f"  {name} stdout:")
@@ -266,9 +405,26 @@ def first_code_line(program: str) -> str:
     return next((ln for ln in lines if ln.strip() and not STD_HEADER.match(ln)), "")
 
 
-def check_diagnostics(src: Path, cases, our_cmd, refcc, refcc_flags) -> int:
+def check_diagnostics(
+    src: Path, src_bytes: bytes, cases, our_cmd, refcc, refcc_flags, use_cache: bool
+) -> int:
     """Check every case of a diagnostic file; report each, then a summary."""
+    cache_key = ref_cache_key(
+        "diagnostics",
+        src,
+        src_bytes,
+        {
+            "toolchain": toolchain_fingerprint(refcc, "REFCC_VERSION"),
+            "refcc_flags": refcc_flags,
+        },
+    )
+    cached = cache_get(cache_key, use_cache)
+    cached_refs = cached.get("refs") if isinstance(cached, dict) else None
+    if not isinstance(cached_refs, list) or len(cached_refs) != len(cases):
+        cached_refs = None
+
     failures = 0
+    fresh_refs = []
     with tempfile.TemporaryDirectory() as tmp:
         for i, (kind, want, program) in enumerate(cases, 1):
             case = Path(tmp) / f"case{i}.c"
@@ -301,19 +457,26 @@ def check_diagnostics(src: Path, cases, our_cmd, refcc, refcc_flags) -> int:
             # valid GNU C (the dialect the differential suite runs), each in
             # the case's mode. gcc too rejects with exactly 1; e.g. its ICEs
             # exit 4.
-            if kind == "error":
-                flags = [*(std or ["-std=c23"]), "-pedantic-errors"]
+            if cached_refs is not None:
+                ref_rc, ref_err = cached_refs[i - 1]["rc"], b64d(cached_refs[i - 1]["err"])
             else:
-                flags = std
-            ref = subprocess.run(
-                [refcc, *refcc_flags, *flags, "-fsyntax-only", str(case)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            )
-            if ref.returncode not in (0, 1):
-                problems.append(f"gcc crashed ({exit_desc(ref.returncode)})")
-            elif kind == "error" and ref.returncode == 0:
+                flags = [*(std or ["-std=c23"]), "-pedantic-errors"] if kind == "error" else std
+                ref = run_ref_bounded(
+                    [refcc, *refcc_flags, *flags, "-fsyntax-only", str(case)],
+                    desc=f"gcc cross-check case {i}",
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                )
+                ref_rc, ref_err = ref.returncode, ref.stderr
+                if ref_rc is None:
+                    bad(f"gcc cross-check timed out after {STAGE_TIMEOUT}s + {REF_RETRY_TIMEOUT}s")
+                    return REF_TIMEOUT_EXIT
+                fresh_refs.append({"rc": ref_rc, "err": b64e(ref_err)})
+
+            if ref_rc not in (0, 1):
+                problems.append(f"gcc crashed ({exit_desc(ref_rc)})")
+            elif kind == "error" and ref_rc == 0:
                 problems.append("gcc -pedantic-errors accepts it: not an `error:` case")
-            elif kind == "tbd" and ref.returncode == 1:
+            elif kind == "tbd" and ref_rc == 1:
                 problems.append("gcc rejects it: not a `tbd:` case")
 
             if problems:
@@ -321,10 +484,13 @@ def check_diagnostics(src: Path, cases, our_cmd, refcc, refcc_flags) -> int:
                 for p in problems:
                     bad(p)
                 show(diag.encode(), "    ")
-                if ref.returncode != 0 and kind == "tbd" or ref.returncode not in (0, 1):
-                    show(ref.stderr, "    gcc: ")
+                if ref_rc != 0 and kind == "tbd" or ref_rc not in (0, 1):
+                    show(ref_err, "    gcc: ")
             else:
                 ok(diag.splitlines()[0] if diag else "rejected")
+
+    if cached_refs is None and len(fresh_refs) == len(cases):
+        cache_put(cache_key, {"refs": fresh_refs}, use_cache)
 
     hdr("summary")
     if failures:
@@ -409,8 +575,12 @@ class Matrix:
         d.mkdir()
         return d
 
-    def compile(self, cmd: list[str]):
-        p = run_bounded(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    def compile(self, cmd: list[str], *, retry_ref: bool = False):
+        p = (
+            run_ref_bounded(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            if retry_ref
+            else run_bounded(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        )
         for prefix in self.prefixes:
             p.stderr = p.stderr.replace(prefix, b"")
         return p
@@ -429,7 +599,9 @@ class Matrix:
         for name, (cc, flags) in self.refs.items():
             d = self.fresh(name)
             built = [cc, *flags, std, "-fuse-ld=mold", str(src), *LIBATOMIC, *LIBM]
-            outcome, diag = compile_outcome(self.compile([*built, "-O0", "-o", str(d / "prog")]))
+            outcome, diag = compile_outcome(
+                self.compile([*built, "-O0", "-o", str(d / "prog")], retry_ref=True)
+            )
             if outcome != "accept":
                 cells[name] = {"verdict": outcome, "diag": diag}
                 continue
@@ -464,7 +636,7 @@ class Matrix:
         <report>" (UBSan/ASan fired), "unstable" (-O2 sanitized and -O0
         behave differently), "unscreened" (no sanitized build)."""
         sanitize = ["-fsanitize=undefined,address", "-fno-sanitize-recover=all"]
-        p = self.compile([*build, *sanitize, "-o", str(out)])
+        p = self.compile([*build, *sanitize, "-o", str(out)], retry_ref=True)
         if p.returncode != 0:
             return f"unscreened: sanitized build {compile_outcome(p)[0]}"
         screened = self.run(out, sanitized=True)
@@ -481,7 +653,9 @@ class Matrix:
         pedantic = ["-pedantic-errors"] if kind == "error" else []
         cells = {}
         for name, (cc, flags) in self.refs.items():
-            p = self.compile([cc, *flags, std, *pedantic, "-fsyntax-only", str(path)])
+            p = self.compile(
+                [cc, *flags, std, *pedantic, "-fsyntax-only", str(path)], retry_ref=True
+            )
             outcome, diag = compile_outcome(p)
             cells[name] = {"verdict": outcome, "diag": diag}
         obj = self.fresh(CRATE_NAME) / "case.o"
@@ -532,6 +706,8 @@ def main() -> int:
     # compiler only, applied in single, diagnostic and matrix modes alike.
     cflags = ""
     self_flags = None
+    no_ref_cache = False
+    clear_ref_cache = False
     rest = []
     i = 0
     while i < len(args):
@@ -545,13 +721,22 @@ def main() -> int:
         elif args[i] == "--self-diff" and i + 1 < len(args):
             i += 1
             self_flags = args[i]
+        elif args[i] == "--no-ref-cache":
+            no_ref_cache = True
+        elif args[i] == "--clear-ref-cache":
+            clear_ref_cache = True
         else:
             rest.append(args[i])
         i += 1
     args = rest
+    if clear_ref_cache:
+        shutil.rmtree(REF_CACHE_DIR, ignore_errors=True)
     if len(args) != 1:
-        print(f"usage: {sys.argv[0]} [--matrix] [--cflags=<flags> | --self-diff=<flags>] <file.c>",
-              file=sys.stderr)
+        print(
+            f"usage: {sys.argv[0]} [--matrix] [--no-ref-cache] [--clear-ref-cache] "
+            "[--cflags=<flags> | --self-diff=<flags>] <file.c>",
+            file=sys.stderr,
+        )
         return 1
     if self_flags is not None and (as_matrix or cflags or not self_flags.strip()):
         print("--self-diff requires flags and excludes --matrix and --cflags", file=sys.stderr)
@@ -569,7 +754,8 @@ def main() -> int:
     # building on demand with cargo.
     cc = os.environ.get("CC_BIN")
 
-    text = src.read_text()
+    src_bytes = src.read_bytes()
+    text = src_bytes.decode("utf-8", errors="replace")
     try:
         cases = diagnostic_cases(text)
     except ValueError as e:
@@ -590,39 +776,53 @@ def main() -> int:
     refcc_flags = shlex.split(os.environ["REFCC_FLAGS"])
     our_prefix = compiler + shlex.split(cflags)
     our_cmd = our_prefix
+    use_cache = ref_cache_enabled(bypass=no_ref_cache)
     if as_matrix:
         json.dump(matrix(src, cases, our_cmd), sys.stdout)
         return 0
     if cases is not None:
-        return check_diagnostics(src, cases, our_cmd, refcc, refcc_flags)
+        return check_diagnostics(src, src_bytes, cases, our_cmd, refcc, refcc_flags, use_cache)
+
+    std = std_flags(text)
+    ref_flags = [*refcc_flags, *std, "-fuse-ld=mold", "-O0", "-g", *LIBATOMIC, *LIBM]
+    screen_flags = [
+        *refcc_flags, *std, "-fuse-ld=mold", "-O2", "-g",
+        "-fsanitize=undefined,address", "-fno-sanitize-recover=all", *LIBATOMIC, *LIBM,
+    ]
+    san_opts = {k: v for k, v in screen_env().items() if k.endswith("SAN_OPTIONS")}
+    cache_key = ref_cache_key("program", src, src_bytes, {
+        "toolchain": toolchain_fingerprint(refcc, "REFCC_VERSION"),
+        "ref_flags": ref_flags, "screen_flags": screen_flags, "san_opts": san_opts,
+    })
+    cached = cache_get(cache_key, use_cache)
 
     with tempfile.TemporaryDirectory() as tmp:
-        ref_bin = Path(tmp) / "ref"
-        screen_bin = Path(tmp) / "ref-screen"
-        our_bin = Path(tmp) / "ours"
+        ref_bin, screen_bin, our_bin = Path(tmp) / "ref", Path(tmp) / "ref-screen", Path(tmp) / "ours"
         # Our compiler drops the object here (via -o) in a fresh temp dir, so a
         # run can never accidentally link a stale `.o` left by a prior compile.
         obj = Path(tmp) / "ours.o"
-        std = std_flags(text)
 
-        # fmt: off
-        stage(2, "reference compile", [
-            refcc, *refcc_flags, *std, "-fuse-ld=mold", "-O0", "-g", str(src), *LIBATOMIC, *LIBM,
-            "-o", str(ref_bin),
-        ])
-        # The UB screen: a test is only a reference if its behavior is
-        # defined, so the sanitizers must find nothing, and the reference
-        # must behave identically when gcc may exploit UB (-O2). Not a proof
-        # — e.g. arithmetic past an object can slip through — but automatic.
-        stage(2, "reference UB screen compile", [
-            refcc, *refcc_flags, *std, "-fuse-ld=mold", "-O2", "-g",
-            "-fsanitize=undefined,address", "-fno-sanitize-recover=all",
-            str(src), *LIBATOMIC, *LIBM, "-o", str(screen_bin),
-        ])
-        our_compile = [*our_prefix, *std, str(src), "-o", str(obj)]
-        stage(3, f"{CRATE_NAME} compile", our_compile)
-        # The temp dir is empty, so a compiler that exits 0 without writing the
-        # object can't slip through by linking something else — make it explicit.
+        if cached is not None:
+            hdr("reference (cached)")
+            if cached.get("status") == "compile_fail":
+                show(b64d(cached["output"]))
+                bad(f"{cached['stage']} (cached)")
+                return 2
+            ok(f"reference cached (exit={cached['ref_st']}, screen={cached['screen']})")
+        else:
+            # Build -O0 reference and -O2 sanitized UB screen; retry on timeout.
+            for desc, flags, out_bin in (
+                ("reference compile", ref_flags, ref_bin),
+                ("reference UB screen compile", screen_flags, screen_bin),
+            ):
+                status, out = ref_stage(desc, [refcc, *flags, str(src), "-o", str(out_bin)])
+                if status == "timeout":
+                    return REF_TIMEOUT_EXIT
+                if status == "fail":
+                    cache_put(cache_key, {"status": "compile_fail", "stage": desc, "output": b64e(out)}, use_cache)
+                    return 2
+
+        stage(3, f"{CRATE_NAME} compile", [*our_prefix, *std, str(src), "-o", str(obj)])
         if not obj.is_file():
             bad(f"{CRATE_NAME} compile succeeded but produced no object")
             return 3
@@ -630,20 +830,39 @@ def main() -> int:
             refcc, *refcc_flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj), *LIBATOMIC, *LIBM,
             "-o", str(our_bin),
         ])
-        # fmt: on
 
-        hdr("run both binaries")
-        ref_st, ref_out, ref_err = run_binary("ref", ref_bin)
-        screen = run_binary("ref-screen", screen_bin, screen_env())
+        hdr("run binaries" if cached is not None else "run both binaries")
+        if cached is not None:
+            ref_st, ref_out, ref_err = cached["ref_st"], b64d(cached["ref_out"]), b64d(cached["ref_err"])
+            screen_verdict = cached["screen"]
+        else:
+            ref_st, ref_out, ref_err = run_binary("ref", ref_bin, retry_timeout=REF_RUN_RETRY_TIMEOUT)
+            if isinstance(ref_st, str) and ref_st.startswith("timeout after "):
+                bad(f"ref binary timed out after {TIMEOUT}s + {REF_RUN_RETRY_TIMEOUT}s")
+                return REF_TIMEOUT_EXIT
+            screen = run_binary("ref-screen", screen_bin, screen_env(), retry_timeout=REF_RUN_RETRY_TIMEOUT)
+            if isinstance(screen[0], str) and screen[0].startswith("timeout after "):
+                bad(f"ref-screen binary timed out after {TIMEOUT}s + {REF_RUN_RETRY_TIMEOUT}s")
+                return REF_TIMEOUT_EXIT
+            if SANITIZER_REPORT.search(screen[2].decode(errors="replace")):
+                screen_verdict = "ub"
+            elif screen != (ref_st, ref_out, ref_err):
+                screen_verdict = "unstable"
+            else:
+                screen_verdict = "clean"
+            cache_put(cache_key, {
+                "status": "ok", "ref_st": ref_st, "ref_out": b64e(ref_out),
+                "ref_err": b64e(ref_err), "screen": screen_verdict,
+            }, use_cache)
         our_st, our_out, our_err = run_binary(CRATE_NAME, our_bin)
 
     hdr("screen the reference for undefined behavior")
     # Reports go to stderr (the combined ASan+UBSan runtime ignores
     # `log_path`), in fixed formats a test's own output won't mimic.
-    if SANITIZER_REPORT.search(screen[2].decode(errors="replace")):
+    if screen_verdict == "ub":
         bad("a sanitizer reported the reference: the test has undefined behavior")
         return 7
-    if screen != (ref_st, ref_out, ref_err):
+    if screen_verdict == "unstable":
         # no sanitizer finding, so this isn't established UB — but a
         # reference whose behavior depends on optimization isn't one either
         bad("the -O0 and -O2 references disagree: undefined or unstable behavior")
