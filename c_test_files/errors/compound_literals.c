@@ -33,6 +33,20 @@ int main(void) { return x; }
 // error: initializer element is not constant
 int main(void) { static int *p = (int[]){1}; return p[0]; }
 // ---
+// error: initializer element is not constant
+short cl = (_Atomic int){ 77 };
+int main(void) { return cl; }
+// ---
+// error: initializer element is not constant
+int main(void) { static short cl = (_Atomic int){ 77 }; return cl; }
+// ---
+// error: initializer element is not constant
+short cl = (int){ 77 };
+int main(void) { return cl; }
+// ---
+// error: initializer element is not constant
+int main(void) { int n = 1; int x = (static int){ n }; return x; }
+// ---
 // error: assignment of read-only lvalue
 int main(void) { (const int){1} = 2; return 0; }
 // ---

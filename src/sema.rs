@@ -4223,36 +4223,19 @@ impl Sema {
             Some(_) => false,
             None => self.current_func.is_none() || self.in_static_init,
         };
-        if static_storage && bounds.is_empty() {
-            let flatten = match (ty.unqual_top(), cty.unqual_top()) {
-                (CType::Record(_), CType::Record(_)) => {
-                    ty.without_top_quals().compatible(&cty.without_top_quals())
+        if self.in_static_init && static_storage && bounds.is_empty() {
+            let flatten = match (ty.unatomic(), cty.unatomic()) {
+                (CType::Record(_), CType::Record(_))
+                | (CType::Array(..), CType::Array(..))
+                | (CType::Complex(_), CType::Complex(_)) => {
+                    ty.unatomic().compatible(cty.unatomic())
                 }
-                (CType::Array(..), CType::Array(..)) => {
-                    ty.without_top_quals().compatible(&cty.without_top_quals())
+                _ if into_supported_scalar(ty.clone()).is_ok()
+                    && into_supported_scalar(cty.clone()).is_ok() =>
+                {
+                    ty.unatomic().compatible(cty.unatomic())
                 }
-                _ => {
-                    let placeholder = |s: CType| {
-                        let sty = scalar_ty_of(&s);
-                        let val = match sty {
-                            ScalarTy::Int(i) => ValExpr::int_lit(0, i, span.clone()),
-                            ScalarTy::Ptr => ValExpr::convert(
-                                ValExpr::int_lit(0, IntTy::Int, span.clone()),
-                                ScalarTy::Ptr,
-                                span.clone(),
-                            ),
-                            f => ValExpr::float_lit(0.0, f, span.clone()),
-                        };
-                        CheckedVal::from_scalar(val, s, ConstVal::NotIce)
-                    };
-                    match (
-                        into_supported_scalar(ty.clone()).ok(),
-                        into_supported_scalar(cty.clone()).ok(),
-                    ) {
-                        (Some(dst), Some(src)) => convert_assign(&dst, placeholder(src)).is_ok(),
-                        _ => false,
-                    }
-                }
+                _ => false,
             };
             if flatten {
                 let Initializer::List { items, span: list_span } = *init else {
