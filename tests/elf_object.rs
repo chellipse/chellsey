@@ -40,6 +40,7 @@ struct ElfSection<'a> {
     name: &'a str,
     sh_type: u32,
     sh_flags: u64,
+    sh_size: u64,
     sh_link: u32,
     data: &'a [u8],
 }
@@ -49,6 +50,7 @@ struct ElfSymbol<'a> {
     st_info: u8,
     st_other: u8,
     st_shndx: u16,
+    st_value: u64,
     st_size: u64,
 }
 
@@ -87,6 +89,7 @@ fn parse_elf64<'a>(bytes: &'a [u8]) -> (Vec<ElfSection<'a>>, Vec<ElfSymbol<'a>>)
             name: cstr(shstrtab, sh_name),
             sh_type: u32_le(bytes, base + 4),
             sh_flags: u64_le(bytes, base + 8),
+            sh_size: u64_le(bytes, base + 32),
             sh_link: u32_le(bytes, base + 40),
             data: sh_slice(idx),
         });
@@ -107,6 +110,7 @@ fn parse_elf64<'a>(bytes: &'a [u8]) -> (Vec<ElfSection<'a>>, Vec<ElfSymbol<'a>>)
             st_info: entry[4],
             st_other: entry[5],
             st_shndx: u16_le(entry, 6),
+            st_value: u64_le(entry, 8),
             st_size: u64_le(entry, 16),
         });
     }
@@ -510,5 +514,135 @@ int read_all(void) {
             .iter()
             .any(|(s, t, a)| s == "ext_tls" && *t == elf::R_X86_64_GOTTPOFF && *a == -4),
         "missing R_X86_64_GOTTPOFF - 4 for `ext_tls` in {relocs:?}"
+    );
+}
+
+#[test]
+fn sparse_and_zero_globals_match_section_placement_and_padding() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "{}-sparse-data-{}-{nonce}",
+        env!("CARGO_PKG_NAME"),
+        std::process::id()
+    )));
+    fs::create_dir(&scratch.0).unwrap();
+
+    let src = scratch.0.join("sparse.c");
+    let obj_path = scratch.0.join("sparse.o");
+    fs::write(
+        &src,
+        r#"
+extern int ext_sym;
+const int ro_zero[128];
+int rw_zero[4096];
+char sparse_str[2][64] = { "1234", };
+int sparse_holes[64] = { [0] = 0x11223344, [32] = 0x55667788, [63] = 0x77665544 };
+int *sparse_ptrs[32] = { [0] = &ext_sym, [16] = &ext_sym + 2 };
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .args(["--dump=asm", "-c"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .expect("run chellsey");
+    assert!(
+        out.status.success(),
+        "chellsey failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let asm = String::from_utf8(out.stdout).unwrap();
+    assert!(asm.contains(".section .rodata\n"), "{asm}");
+    assert!(asm.contains("ro_zero:\n    .zero 512\n"), "{asm}");
+    assert!(asm.contains("rw_zero:\n    .zero 16384\n"), "{asm}");
+    assert!(asm.contains("    .zero 124\n"), "{asm}");
+
+    let bytes = fs::read(&obj_path).unwrap();
+    // 16 KiB `.bss` must stay NOBITS and not inflate the object file.
+    assert!(
+        bytes.len() < 4096,
+        "object file unexpectedly large ({} bytes)",
+        bytes.len()
+    );
+    let (sections, symbols) = parse_elf64(&bytes);
+    let sec = |name: &str| {
+        sections
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing `{name}` section"))
+    };
+    let sym = |name: &str| {
+        symbols
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing `{name}` symbol"))
+    };
+
+    let rodata = sec(".rodata");
+    assert_eq!(rodata.sh_type, elf::SHT_PROGBITS);
+    assert_eq!(rodata.sh_flags, u64::from(elf::SHF_ALLOC));
+    let ro = sym("ro_zero");
+    assert_eq!(ro.st_shndx, rodata.index);
+    assert_eq!(ro.st_size, 512);
+    let ro_slice = &rodata.data[ro.st_value as usize..ro.st_value as usize + 512];
+    assert!(ro_slice.iter().all(|&b| b == 0));
+
+    let bss = sec(".bss");
+    assert_eq!(bss.sh_type, elf::SHT_NOBITS);
+    assert_eq!(bss.sh_flags, u64::from(elf::SHF_ALLOC | elf::SHF_WRITE));
+    assert_eq!(bss.sh_size, 16384);
+    let rw = sym("rw_zero");
+    assert_eq!(rw.st_shndx, bss.index);
+    assert_eq!(rw.st_size, 16384);
+
+    let data = sec(".data");
+    assert_eq!(data.sh_type, elf::SHT_PROGBITS);
+    assert_eq!(data.sh_flags, u64::from(elf::SHF_ALLOC | elf::SHF_WRITE));
+
+    let s = sym("sparse_str");
+    assert_eq!(s.st_shndx, data.index);
+    assert_eq!(s.st_size, 128);
+    let s_bytes = &data.data[s.st_value as usize..s.st_value as usize + 128];
+    assert_eq!(&s_bytes[..4], b"1234");
+    assert!(s_bytes[4..].iter().all(|&b| b == 0));
+
+    let h = sym("sparse_holes");
+    assert_eq!(h.st_shndx, data.index);
+    assert_eq!(h.st_size, 256);
+    let h_bytes = &data.data[h.st_value as usize..h.st_value as usize + 256];
+    assert_eq!(u32_le(h_bytes, 0), 0x1122_3344);
+    assert!(h_bytes[4..128].iter().all(|&b| b == 0));
+    assert_eq!(u32_le(h_bytes, 128), 0x5566_7788);
+    assert!(h_bytes[132..252].iter().all(|&b| b == 0));
+    assert_eq!(u32_le(h_bytes, 252), 0x7766_5544);
+
+    let p = sym("sparse_ptrs");
+    assert_eq!(p.st_shndx, data.index);
+    assert_eq!(p.st_size, 256);
+    let p_bytes = &data.data[p.st_value as usize..p.st_value as usize + 256];
+    assert!(p_bytes.iter().all(|&b| b == 0));
+
+    let rela = sec(".rela.data");
+    let mut relocs: Vec<(u64, String, u32, i64)> = Vec::new();
+    for entry in rela.data.chunks_exact(24) {
+        let r_offset = u64_le(entry, 0);
+        let r_info = u64_le(entry, 8);
+        let sym_idx = (r_info >> 32) as usize;
+        let r_type = (r_info & 0xffff_ffff) as u32;
+        let r_addend = u64_le(entry, 16) as i64;
+        relocs.push((r_offset, symbols[sym_idx].name.to_owned(), r_type, r_addend));
+    }
+    assert_eq!(
+        relocs,
+        vec![
+            (p.st_value, "ext_sym".to_owned(), elf::R_X86_64_64, 0),
+            (p.st_value + 128, "ext_sym".to_owned(), elf::R_X86_64_64, 8),
+        ]
     );
 }
