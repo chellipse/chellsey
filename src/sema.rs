@@ -1224,6 +1224,9 @@ impl Sema {
             }
         }
         self.finish_tentative()?;
+        for (&id, qfunc) in &self.qual_funcs {
+            self.info.func_mut(id).set_ty(erase_func_ty(qfunc));
+        }
         self.assign_deferred_symbols()?;
         Ok(Program::new(std::mem::take(&mut self.info), funcs))
     }
@@ -2989,11 +2992,8 @@ impl Sema {
                 if *ty.unqual_top() == CType::Void {
                     return Err(p.span.into_error(anyhow!("parameter has `void` type")));
                 }
-                if matches!(ty.unatomic(), CType::Enum(e) if e.0.underlying().is_none()) {
-                    return Err(p
-                        .span
-                        .into_error(anyhow!("parameter has incomplete type `{ty}`")));
-                }
+                let incomplete_enum =
+                    matches!(ty.unatomic(), CType::Enum(e) if e.0.underlying().is_none());
                 let (scalar_cty, obj_ty, scalar) = if ty.is_agg_value() {
                     // A declaration may name a record that is still
                     // incomplete (6.7.6.3p12); a definition requires it
@@ -3002,6 +3002,13 @@ impl Sema {
                     let layout = ty.layout().unwrap_or(Layout { size: 0, align: 1 });
                     let obj_ty = ObjectTy::Record { ty: ty.without_top_quals(), layout };
                     (ty, obj_ty, ParamTy::Record(layout))
+                } else if incomplete_enum {
+                    // A prototype may likewise name a forward-declared enum
+                    // (including `_Atomic enum E`); definitions and calls
+                    // require it complete (`check_complete_signature`,
+                    // `finish_call`), so this placeholder is never laid out.
+                    let obj_ty = ObjectTy::Scalar(ScalarCType::Int(IntTy::Int));
+                    (ty, obj_ty, ParamTy::Scalar(ScalarTy::Int(IntTy::Int)))
                 } else {
                     let scalar_cty = match into_supported_scalar(ty.clone()) {
                         Ok(s) => s,
@@ -3039,7 +3046,7 @@ impl Sema {
                     let record = matches!(scalar, ParamTy::Record(_));
                     let promoted_quals =
                         CType::qualified(scalar_cty.quals(), promoted_param_ty(&compat_ty));
-                    let arrival_ty = if record {
+                    let arrival_ty = if record || incomplete_enum {
                         obj_ty
                     } else {
                         ObjectTy::Scalar(erase_scalar(&promoted_quals))
@@ -3048,7 +3055,7 @@ impl Sema {
                         .info
                         .insert_proto_param(None, arrival_ty, p.span.clone());
                     this.qual_decls.insert(decl, promoted_quals.clone());
-                    let arrival = if record {
+                    let arrival = if record || incomplete_enum {
                         scalar
                     } else {
                         ParamTy::Scalar(scalar_ty_of(&promoted_quals))
@@ -8929,9 +8936,9 @@ impl Sema {
         span: Span,
     ) -> Result<CheckedOptVal> {
         let params = &sig.params;
-        // a record a declaration left incomplete must be complete at the
-        // call (6.5.2.2p1 for the result, p4's conversion for arguments)
-        if sig.ret.record().is_some() && sig.ret.layout().is_none() {
+        // a record or enum a declaration left incomplete must be complete at
+        // the call (6.5.2.2p1 for the result, p4's conversion for arguments)
+        if *sig.ret.unatomic() != CType::Void && sig.ret.layout().is_none() {
             return Err(span.into_error(anyhow!(
                 "calling {what} with incomplete return type `{}`",
                 sig.ret
@@ -8940,7 +8947,7 @@ impl Sema {
         if let Some((i, p)) = params
             .iter()
             .enumerate()
-            .find(|(_, p)| p.record().is_some() && p.layout().is_none())
+            .find(|(_, p)| p.layout().is_none())
         {
             return Err(span.into_error(anyhow!(
                 "parameter {} of {what} has incomplete type `{p}`",
@@ -10422,11 +10429,10 @@ fn check_main_signature(ty: &CheckedFuncTy, varargs: bool, span: &Span) -> Resul
 }
 
 // A function definition's (adjusted) parameter types and its return type
-// shall be complete object types (6.9.1p3, p7): a record that a mere
+// shall be complete object types (6.9.1p3, p7): a record or enum that a mere
 // declaration may leave incomplete must be complete by the definition.
 fn check_complete_signature(ret: Option<&CType>, params: &[CType], span: &Span) -> Result<()> {
     if let Some(ret) = ret
-        && ret.record().is_some()
         && ret.layout().is_none()
     {
         return Err(span
@@ -10434,7 +10440,7 @@ fn check_complete_signature(ret: Option<&CType>, params: &[CType], span: &Span) 
             .into_error(anyhow!("return type `{ret}` is an incomplete type")));
     }
     for (i, p) in params.iter().enumerate() {
-        if p.record().is_some() && p.layout().is_none() {
+        if p.layout().is_none() {
             return Err(span
                 .clone()
                 .into_error(anyhow!("parameter {} has incomplete type `{p}`", i + 1)));
@@ -10443,14 +10449,14 @@ fn check_complete_signature(ret: Option<&CType>, params: &[CType], span: &Span) 
     Ok(())
 }
 
-// A declared function's return type. A structure or union may still be
-// incomplete here (6.7.6.3p12): the definition and every call need it
+// A declared function's return type. A structure, union, or enum may still
+// be incomplete here (6.7.6.3p12): the definition and every call need it
 // complete, and check that.
 fn resolve_return_type(ty: CType, span: &Span) -> Result<Option<CType>> {
     if *ty.unatomic() == CType::Void {
         return Ok(None);
     }
-    if ty.is_agg_value() {
+    if ty.is_agg_value() || matches!(ty.unatomic(), CType::Enum(_)) {
         return Ok(Some(ty.without_top_quals()));
     }
     match into_supported_scalar(ty) {
@@ -11351,7 +11357,10 @@ fn erase_scalar(ty: &CType) -> ScalarCType {
 fn erase_sig(sig: &FuncTy) -> CheckedFuncTy {
     let erase = |ty: &CType| match ty.is_agg_value() {
         true => ValueTy::Record(ty.without_top_quals()),
-        false => ValueTy::Scalar(erase_scalar(ty)),
+        false => ValueTy::Scalar(match ty.unatomic() {
+            CType::Enum(e) if e.0.underlying().is_none() => ScalarCType::Int(IntTy::Int),
+            _ => erase_scalar(ty),
+        }),
     };
     let ret = match sig.ret.unatomic() {
         CType::Void => None,
@@ -11433,6 +11442,7 @@ fn supported_pointee(ty: &CType) -> bool {
         CType::Func(sig) => {
             *sig.ret.unatomic() == CType::Void
                 || sig.ret.is_agg_value()
+                || matches!(sig.ret.unatomic(), CType::Enum(_))
                 || into_supported_scalar(sig.ret.clone()).is_ok()
         }
         _ => supported_object(ty),

@@ -247,3 +247,31 @@ enum Big;
 extern enum Big foo;
 int f(void) { return _Generic(0, int: foo, default: 1); }
 int main(void) { return 0; }
+// ---
+// error: parameter 1 has incomplete type `enum E`
+enum E;
+void f(enum E e) { (void)e; }
+int main(void) { return 0; }
+// ---
+// error: parameter 1 has incomplete type `_Atomic enum E`
+enum E;
+void f(_Atomic enum E e) { (void)e; }
+int main(void) { return 0; }
+// ---
+// error: parameter 1 of `f` has incomplete type `_Atomic enum E`
+enum E;
+void f(_Atomic enum E);
+void g(void) { f(0); }
+int main(void) { return 0; }
+// ---
+// error: return type `_Atomic enum E` is an incomplete type
+enum E;
+_Atomic enum E f(void) { return 0; }
+int main(void) { return 0; }
+// ---
+// error: conflicting declaration of `f`
+enum E;
+void f(_Atomic enum E);
+enum E { A = 1 };
+void f(enum E e) { (void)e; }
+int main(void) { return 0; }
