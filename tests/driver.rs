@@ -170,6 +170,44 @@ int f(volatile int p, int q) {
 }
 
 #[test]
+fn optimization_levels_select_predefined_macros() {
+    let scratch = Scratch::new("opt-macros");
+    scratch.write("empty.c", "");
+    for (flags, expected) in [
+        (&[][..], Some("#define __NO_INLINE__ 1")),
+        (&["-O0"][..], Some("#define __NO_INLINE__ 1")),
+        (&["-O00"][..], Some("#define __NO_INLINE__ 1")),
+        (&["-O"][..], None),
+        (&["-O1"][..], None),
+        (&["-O2"][..], None),
+        (&["-O3"][..], None),
+        (&["-O4"][..], None),
+        (&["-Og"][..], None),
+        (&["-Os"][..], Some("#define __OPTIMIZE_SIZE__ 1")),
+        (&["-Oz"][..], Some("#define __OPTIMIZE_SIZE__ 1")),
+        (&["-Os", "-O2"][..], None),
+        (&["-Oz", "-O0"][..], Some("#define __NO_INLINE__ 1")),
+        (&["-O0", "-Os"][..], Some("#define __OPTIMIZE_SIZE__ 1")),
+        (&["-U__NO_INLINE__"][..], None),
+        (&["-U__OPTIMIZE_SIZE__", "-Os"][..], None),
+    ] {
+        let mut args = vec!["-dM", "-E", "empty.c"];
+        args.extend_from_slice(flags);
+        let dump = String::from_utf8(chellsey(&scratch.0, &args).stdout).unwrap();
+        let macros: Vec<_> = dump
+            .lines()
+            .filter(|line| {
+                matches!(
+                    line.split_whitespace().nth(1),
+                    Some("__NO_INLINE__" | "__OPTIMIZE__" | "__OPTIMIZE_SIZE__")
+                )
+            })
+            .collect();
+        assert_eq!(macros, expected.as_slice(), "{flags:?}");
+    }
+}
+
+#[test]
 fn dumps_returns_twice_for_attributes_and_resolved_symbols() {
     let scratch = Scratch::new("returns-twice");
     scratch.write(

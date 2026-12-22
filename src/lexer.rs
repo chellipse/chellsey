@@ -9,7 +9,7 @@ mod directive;
 mod preprocess;
 mod token;
 
-pub use preprocess::{MacroOption, PPOptions};
+pub use preprocess::{MacroOption, OptimizationLevel, PPOptions};
 pub use token::*;
 
 use crate::diagnostic::{SourceId, SourceManager, Span};

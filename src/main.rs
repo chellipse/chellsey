@@ -17,7 +17,7 @@ pub mod sema;
 pub mod types;
 
 use diagnostic::{DiagOptions, SourceManager};
-use lexer::{MacroOption, PPOptions};
+use lexer::{MacroOption, OptimizationLevel, PPOptions};
 use types::LangMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -131,6 +131,7 @@ struct DriverScan {
     // Per positional input, whether `-x c` was in force for it.
     forced_c: Vec<bool>,
     pthread: bool,
+    optimization: OptimizationLevel,
     default_visibility: types::Visibility,
     diag: DiagOptions,
 }
@@ -266,6 +267,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         link_items: Vec::new(),
         forced_c: Vec::new(),
         pthread: false,
+        optimization: OptimizationLevel::default(),
         default_visibility: types::Visibility::Default,
         diag: DiagOptions::default(),
     };
@@ -279,7 +281,6 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
     // `-O<level>`: the last one wins; any nonzero level (or bare `-O`,
     // gcc's `-O1`) selects the default pass pipeline at the end of the
     // scan unless `--passes` was given explicitly.
-    let mut opt_passes = false;
     while let Some(arg) = iter.next() {
         let text = arg.to_str().map(|s| s.to_owned());
         let s = text.as_deref().unwrap_or("");
@@ -403,7 +404,12 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
                     .chars()
                     .all(|c| c.is_ascii_digit() || matches!(c, 's' | 'g' | 'z')))
         {
-            opt_passes = s == "-O" || !s[2..].chars().all(|c| c == '0');
+            scan.optimization = match s {
+                "-Os" | "-Oz" => OptimizationLevel::Size,
+                "-O" => OptimizationLevel::Enabled,
+                _ if s[2..].chars().all(|c| c == '0') => OptimizationLevel::Disabled,
+                _ => OptimizationLevel::Enabled,
+            };
             continue;
         }
         match s {
@@ -528,7 +534,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         let t = a.to_string_lossy();
         t == "--passes" || t.starts_with("--passes=")
     });
-    if opt_passes && !explicit_passes {
+    if scan.optimization != OptimizationLevel::Disabled && !explicit_passes {
         scan.args.push("--passes=default".into());
     }
     scan
@@ -536,10 +542,18 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
 
 fn run() {
     let scan = scan_driver_args(std::env::args_os().collect());
-    let DriverScan { args, link_items, forced_c, pthread, default_visibility, diag } = scan;
+    let DriverScan {
+        args,
+        link_items,
+        forced_c,
+        pthread,
+        optimization,
+        default_visibility,
+        diag,
+    } = scan;
     let matches = Cli::command().get_matches_from(args);
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    let mut options = pp_options(&cli, &matches, diag);
+    let mut options = pp_options(&cli, &matches, optimization, diag);
     if pthread
         && !options.macros.iter().any(|m| match m {
             MacroOption::Define(d) => d == "_REENTRANT" || d.starts_with("_REENTRANT="),
@@ -727,7 +741,12 @@ fn run() {
     }
 }
 
-fn pp_options(cli: &Cli, matches: &clap::ArgMatches, diag: DiagOptions) -> PPOptions {
+fn pp_options(
+    cli: &Cli,
+    matches: &clap::ArgMatches,
+    optimization: OptimizationLevel,
+    diag: DiagOptions,
+) -> PPOptions {
     // `-D` and `-U` interleave: order them by command-line position.
     let mut macros: Vec<(usize, MacroOption)> = Vec::new();
     for (id, make) in [
@@ -748,6 +767,7 @@ fn pp_options(cli: &Cli, matches: &clap::ArgMatches, diag: DiagOptions) -> PPOpt
         idirafter: cli.idirafter.clone(),
         macros: macros.into_iter().map(|(_, m)| m).collect(),
         forced_includes: cli.include_file.clone(),
+        optimization,
         diag,
     }
 }

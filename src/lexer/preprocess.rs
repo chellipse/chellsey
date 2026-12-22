@@ -836,6 +836,7 @@ impl directive::ExpansionLoc for PresumedLocation<'_> {
 pub struct Preprocessor<'a> {
     sm: &'a SourceManager,
     mode: LangMode,
+    optimization: OptimizationLevel,
     diag: crate::diagnostic::DiagOptions,
     // N3220 6.10.3: included definitions remain visible in the includer.
     macros: directive::Macros,
@@ -875,8 +876,8 @@ pub struct Preprocessor<'a> {
     root_anchor: Option<SourceId>,
 }
 
-/// Preprocessor settings from the command line, as gcc's: include search
-/// directories by option, and `-D`/`-U` in command-line order.
+/// Preprocessor settings from the command line, including search directories,
+/// optimization level, and `-D`/`-U` in command-line order.
 #[derive(Debug, Clone, Default)]
 pub struct PPOptions {
     pub iquote: Vec<PathBuf>,
@@ -887,7 +888,16 @@ pub struct PPOptions {
     // `-include file`: files processed, as if by `#include "file"`, before
     // the main source (gcc's forced includes), in command-line order.
     pub forced_includes: Vec<PathBuf>,
+    pub optimization: OptimizationLevel,
     pub diag: crate::diagnostic::DiagOptions,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OptimizationLevel {
+    #[default]
+    Disabled,
+    Enabled,
+    Size,
 }
 
 #[derive(Debug, Clone)]
@@ -990,6 +1000,7 @@ impl<'a> Preprocessor<'a> {
         Self {
             sm,
             mode,
+            optimization: OptimizationLevel::default(),
             diag: crate::diagnostic::DiagOptions::default(),
             macros,
             macro_stacks: HashMap::new(),
@@ -1028,6 +1039,7 @@ impl<'a> Preprocessor<'a> {
         self.angle_start = options.iquote.len();
         self.command_line = options.macros.clone();
         self.forced_includes = options.forced_includes.clone();
+        self.optimization = options.optimization;
         self.diag = options.diag;
         self
     }
@@ -1115,6 +1127,13 @@ impl<'a> Preprocessor<'a> {
         if self.mode.std >= Std::C23 {
             builtin.push_str("#define __CHAR8_TYPE__ unsigned char\n");
         }
+        // __OPTIMIZE__ enables glibc extern inline definitions that require
+        // GNU inline semantics, which are still unsupported.
+        builtin.push_str(match self.optimization {
+            OptimizationLevel::Disabled => "#define __NO_INLINE__ 1\n",
+            OptimizationLevel::Enabled => "",
+            OptimizationLevel::Size => "#define __OPTIMIZE_SIZE__ 1\n",
+        });
         let builtin_src = self.sm.add_source(&builtin, PathBuf::from("<built-in>"));
         self.root_anchor = Some(builtin_src);
         self.run_file(builtin_src, 0, &mut Vec::new())?;
