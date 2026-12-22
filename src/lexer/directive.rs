@@ -968,6 +968,7 @@ impl ArgLookup<ParamIdx> for FixedArgs {
 struct VarArgs {
     fixed: Vec<ArgSlot>,
     va: ArgSlot,
+    va_omitted: bool,
 }
 
 impl ArgLookup<VaParam> for VarArgs {
@@ -1056,15 +1057,8 @@ fn collect_fixed_args(
 /// 6.10.5p4 allows omitting the variable arguments (and their leading comma);
 /// 6.10.5p12 merges all trailing arguments *with their original commas*.
 fn collect_var_args(inner: &[PPToken], fixed_count: usize, name_tok: &PPToken) -> Result<VarArgs> {
-    if inner.is_empty() {
-        return match fixed_count {
-            0 => Ok(VarArgs { fixed: Vec::new(), va: ArgSlot::new(Vec::new()) }),
-            1 => Ok(VarArgs {
-                fixed: vec![ArgSlot::new(Vec::new())],
-                va: ArgSlot::new(Vec::new()),
-            }),
-            _ => Err(too_few_args(name_tok, fixed_count, 0)),
-        };
+    if inner.is_empty() && fixed_count > 1 {
+        return Err(too_few_args(name_tok, fixed_count, 0));
     }
 
     let mut slices = ArgSlices::new(inner);
@@ -1075,8 +1069,10 @@ fn collect_var_args(inner: &[PPToken], fixed_count: usize, name_tok: &PPToken) -
         };
         fixed.push(ArgSlot::new(arg.to_vec()));
     }
-    let va = ArgSlot::new(slices.remainder().unwrap_or(&[]).to_vec());
-    Ok(VarArgs { fixed, va })
+    let remainder = slices.remainder();
+    let va_omitted = remainder.is_none() || inner.is_empty();
+    let va = ArgSlot::new(remainder.unwrap_or(&[]).to_vec());
+    Ok(VarArgs { fixed, va, va_omitted })
 }
 
 fn too_few_args(name_tok: &PPToken, expected: usize, got: usize) -> anyhow::Error {
@@ -1110,6 +1106,7 @@ fn eval_items<A: VaPaste>(
     items: &[Item<A>],
     call_span: &Span,
     mode: LangMode,
+    swallow_va_comma: bool,
     eval_atom: &mut impl FnMut(&A, EvalMode) -> Result<TokenSeq>,
 ) -> Result<TokenSeq> {
     let mut out = TokenSeq::default();
@@ -1122,14 +1119,13 @@ fn eval_items<A: VaPaste>(
                 for (op_span, rhs_atom) in std::iter::once(&chain.second).chain(&chain.rest) {
                     let rhs_is_va = rhs_atom.is_va_param();
                     let rhs = eval_atom(rhs_atom, EvalMode::Paste)?;
-                    // The GNU `, ## __VA_ARGS__` extension: an empty
-                    // variadic argument swallows the comma; a non-empty
-                    // one keeps it and is not pasted onto it.
+                    // GNU `, ## __VA_ARGS__` deletes the comma for omitted
+                    // arguments and otherwise leaves the tokens unpasted.
                     if rhs_is_va && acc.tokens.len() == 1 && acc.tokens[0].is_punct(Punct::Comma) {
-                        if rhs.tokens.is_empty() {
+                        if swallow_va_comma {
                             acc = TokenSeq::default();
                             swallowed_comma = true;
-                        } else {
+                        } else if !rhs.tokens.is_empty() {
                             acc.tokens.extend(rhs.tokens);
                             acc.trailing_ws = rhs.trailing_ws;
                         }
@@ -1218,7 +1214,7 @@ fn eval_va_opt(
     {
         return Ok(TokenSeq::default());
     }
-    eval_items(body, call_span, loc.mode(), &mut |a, mode| {
+    eval_items(body, call_span, loc.mode(), false, &mut |a, mode| {
         eval_base_atom(a, mode, args, macros, loc, depth, call_span)
     })
 }
@@ -1670,11 +1666,12 @@ impl<'a> Expander<'a> {
             }
             MacroBody::User { kind: UserKind::Object(body), .. } => {
                 let hs = name_tok.hs.with(&name_tok.text);
-                let produced = eval_items(body, &call_span, self.loc.mode(), &mut |t, _| {
-                    let mut tok = t.clone();
-                    tok.span = call_span.clone();
-                    Ok(TokenSeq::single(tok))
-                })?;
+                let produced =
+                    eval_items(body, &call_span, self.loc.mode(), false, &mut |t, _| {
+                        let mut tok = t.clone();
+                        tok.span = call_span.clone();
+                        Ok(TokenSeq::single(tok))
+                    })?;
                 (hs, produced)
             }
             MacroBody::User { kind: UserKind::Function(func), .. } => {
@@ -1685,7 +1682,7 @@ impl<'a> Expander<'a> {
                 let produced = match func {
                     FuncKind::Fixed { params, body } => {
                         let mut args = collect_fixed_args(call.inner, params.len(), &name_tok)?;
-                        eval_items(body, &call_span, self.loc.mode(), &mut |a, mode| {
+                        eval_items(body, &call_span, self.loc.mode(), false, &mut |a, mode| {
                             eval_base_atom(
                                 a, mode, &mut args, macros, self.loc, self.depth, &call_span,
                             )
@@ -1694,7 +1691,12 @@ impl<'a> Expander<'a> {
                     FuncKind::Variadic { fixed_params, body, .. } => {
                         let mut args =
                             collect_var_args(&call.inner, fixed_params.len(), &name_tok)?;
-                        eval_items(body, &call_span, self.loc.mode(), &mut |a, mode| {
+                        let mode = self.loc.mode();
+                        // With only a variadic parameter, ISO modes count `()`
+                        // as one empty argument for comma pasting.
+                        let swallow_va_comma =
+                            args.va_omitted && (mode.gnu || !fixed_params.is_empty());
+                        eval_items(body, &call_span, mode, swallow_va_comma, &mut |a, mode| {
                             eval_var_atom(
                                 a, mode, &mut args, macros, self.loc, self.depth, &call_span,
                             )
