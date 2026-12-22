@@ -1546,7 +1546,13 @@ impl Parser {
                 self.consume_expect(TokenKind::Punct(Punct::LParen))?;
                 let label = match self.peek()?.kind.clone() {
                     TokenKind::StrLit { value, enc: StrEnc::Plain } => {
-                        String::from_utf8_lossy(&value).into_owned()
+                        // GCC treats the asm label as a NUL-terminated C string,
+                        // taking everything up to the first NUL byte.
+                        let bytes = match value.iter().position(|&b| b == 0) {
+                            Some(nul) => &value[..nul],
+                            None => &value[..],
+                        };
+                        String::from_utf8_lossy(bytes).into_owned()
                     }
                     _ => return Err(self.error("expected a string literal in asm label")),
                 };

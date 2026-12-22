@@ -147,10 +147,16 @@ int f(int a, int b);
 int main(void) { return f(1); }
 // ---
 // tbd: asm label cannot be empty
-/* GCC accepts an empty GNU asm label under -fsyntax-only and only fails in
-   the assembler, while Clang rejects it directly; run.py has no clang-only
-   rejection header, so `tbd:` matches GCC's -fsyntax-only acceptance. */
+/* GCC accepts an empty GNU asm label under -fsyntax-only (and even under -c
+   for an unused extern declaration, only failing in the assembler once a
+   symbol is actually emitted), while Clang rejects it directly; run.py has no
+   clang-only rejection header, so `tbd:` matches GCC's -fsyntax-only
+   acceptance. */
 int f __asm__("");
+int main(void) { return 0; }
+// ---
+// tbd: asm label cannot be empty
+int x __asm__("\0extra") = 3;
 int main(void) { return 0; }
 // ---
 // tbd: asm label cannot be empty
