@@ -275,3 +275,8 @@ void f(_Atomic enum E);
 enum E { A = 1 };
 void f(enum E e) { (void)e; }
 int main(void) { return 0; }
+// ---
+// error: storage size of `e` isn't known
+enum E;
+void f(void) { static _Atomic enum E e; }
+int main(void) { return 0; }

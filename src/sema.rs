@@ -5035,7 +5035,7 @@ impl Sema {
                 // internal linkage its type must be complete (p3)
                 if file_scope && storage != Some(StorageClass::Extern) {
                     if linkage == Linkage::Internal && visible_ty.layout().is_none() {
-                        return Err(err(format!("array size missing in `{name}`")));
+                        return Err(incomplete_static_error(&visible_ty, &name, &span));
                     }
                     if !defined && !self.tentative.contains(&id) {
                         self.tentative.push(id);
@@ -5218,9 +5218,7 @@ impl Sema {
             Some(init) => self.static_initializer(ty, init, name)?,
         };
         let Some(layout) = ty.layout() else {
-            return Err(span
-                .clone()
-                .into_error(anyhow!("array size missing in `{name}`")));
+            return Err(incomplete_static_error(&ty, name, span));
         };
         let layout = self.aligned_layout(id, layout, span)?;
         let array = matches!(ty.unqual_top(), CType::Array(..));
@@ -11426,6 +11424,20 @@ fn check_atomic_target(inner: &CType, span: &Span) -> Result<()> {
             .clone()
             .into_error(anyhow!("`_Atomic`-qualified function type"))),
         _ => Ok(()),
+    }
+}
+
+/// Diagnose a static-storage object whose type is still incomplete when its
+/// storage must be allocated: an unsized array lacks a bound, while any other
+/// incomplete type (record, enum, or `_Atomic` thereof) has unknown storage size.
+fn incomplete_static_error(ty: &CType, name: &str, span: &Span) -> Error {
+    match ty.unatomic() {
+        CType::Array(_, None) => span
+            .clone()
+            .into_error(anyhow!("array size missing in `{name}`")),
+        _ => span.clone().into_error(anyhow!(
+            "storage size of `{name}` isn't known (incomplete type `{ty}`)"
+        )),
     }
 }
 

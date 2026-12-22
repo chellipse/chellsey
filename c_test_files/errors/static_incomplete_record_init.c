@@ -29,3 +29,23 @@ int main(void) { static _Atomic struct S s = { 1 }; return 0; }
 struct S;
 extern _Atomic struct S x = { 1 };
 int main(void) { return 0; }
+// ---
+// error: storage size of `s` isn't known
+struct S;
+void f(void) { static _Atomic struct S s; }
+int main(void) { return 0; }
+// ---
+// error: storage size of `s` isn't known
+struct S;
+void f(void) { static struct S s; }
+int main(void) { return 0; }
+// ---
+// error: storage size of `s` isn't known
+struct S;
+static _Atomic struct S s;
+int main(void) { return 0; }
+// ---
+// error: storage size of `u` isn't known
+union U;
+void f(void) { static _Atomic union U u; }
+int main(void) { return 0; }
