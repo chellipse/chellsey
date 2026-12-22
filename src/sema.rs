@@ -4265,11 +4265,9 @@ impl Sema {
                 "compound literal has variable length array type `{cty}`"
             )));
         }
-        let static_storage = match storage.class {
-            Some(StorageClass::Static) => true,
-            Some(_) => false,
-            None => self.current_func.is_none() || self.static_init != StaticInit::None,
-        };
+        let (cl_static, _) = self.compound_literal_storage(storage, &span)?;
+        let static_storage = cl_static
+            || (storage == StorageSpecs::default() && self.static_init != StaticInit::None);
         if self.static_init != StaticInit::None && static_storage && bounds.is_empty() {
             if let (CType::Array(elem, Some(len)), CType::Array(celem, clen)) =
                 (ty.unatomic(), cty.unatomic())
@@ -4663,10 +4661,8 @@ impl Sema {
                     "compound literal has variable length array type `{cty}`"
                 )));
             }
-            let static_storage = match storage.class {
-                Some(StorageClass::Static) | None => true,
-                Some(_) => false,
-            };
+            let (cl_static, _) = self.compound_literal_storage(storage, &span)?;
+            let static_storage = cl_static || storage == StorageSpecs::default();
             let value = if static_storage
                 && bounds.is_empty()
                 && (into_supported_scalar(cty.clone()).is_ok() || cty.is_complex())
@@ -5386,10 +5382,8 @@ impl Sema {
                 "compound literal has variable length array type `{cty}`"
             )));
         }
-        let static_storage = match storage.class {
-            Some(StorageClass::Static) | None => true,
-            Some(_) => false,
-        };
+        let (cl_static, _) = self.compound_literal_storage(storage, span)?;
+        let static_storage = cl_static || storage == StorageSpecs::default();
         let CType::Array(celem, clen) = cty.unqual_top() else {
             return Err(span
                 .clone()
@@ -6610,6 +6604,40 @@ impl Sema {
         Ok(place)
     }
 
+    /// Validate a compound literal's storage-class specifiers (C23 6.5.2.5)
+    /// and return `(static_storage, thread_local)` for the literal object itself.
+    fn compound_literal_storage(&self, storage: StorageSpecs, span: &Span) -> Result<(bool, bool)> {
+        if storage == StorageSpecs::default() {
+            Ok((self.current_func.is_none(), false))
+        } else if storage.class == Some(StorageClass::Constexpr) {
+            Err(span.clone().into_error(anyhow!(
+                "`constexpr` compound literals are not yet supported (TBD)"
+            )))
+        } else if storage.class.is_none() && storage.thread_local && self.current_func.is_some() {
+            // `_Thread_local` alone cannot override the implicit `auto` of
+            // a block-scope literal, as gcc diagnoses it
+            Err(span.clone().into_error(anyhow!(
+                "compound literal implicitly auto and declared `_Thread_local`"
+            )))
+        } else if self.mode.std < Std::C23 {
+            let what = match storage.class {
+                Some(class) => class.name(),
+                None => "thread_local",
+            };
+            Err(span
+                .clone()
+                .into_error(anyhow!("`{what}` compound literal requires C23")))
+        } else {
+            match storage.class {
+                Some(StorageClass::Static) | None => Ok((true, storage.thread_local)),
+                Some(class) => Err(span.clone().into_error(anyhow!(
+                    "storage class `{}` is not allowed on a compound literal",
+                    class.name()
+                ))),
+            }
+        }
+    }
+
     // Build a compound literal's object from its resolved type and braced
     // initializer: automatic storage inside a function body, static
     // storage outside one (6.5.2.5p6), or as a C23 storage-class specifier
@@ -6622,38 +6650,7 @@ impl Sema {
         init: Initializer,
         span: &Span,
     ) -> Result<CheckedPlace> {
-        let (static_storage, thread_local) = if storage == StorageSpecs::default() {
-            (self.current_func.is_none(), false)
-        } else if storage.class == Some(StorageClass::Constexpr) {
-            return Err(span.clone().into_error(anyhow!(
-                "`constexpr` compound literals are not yet supported (TBD)"
-            )));
-        } else if storage.class.is_none() && storage.thread_local && self.current_func.is_some() {
-            // `_Thread_local` alone cannot override the implicit `auto` of
-            // a block-scope literal, as gcc diagnoses it
-            return Err(span.clone().into_error(anyhow!(
-                "compound literal implicitly auto and declared `_Thread_local`"
-            )));
-        } else if self.mode.std < Std::C23 {
-            let what = match storage.class {
-                Some(class) => class.name(),
-                None => "thread_local",
-            };
-            return Err(span
-                .clone()
-                .into_error(anyhow!("`{what}` compound literal requires C23")));
-        } else {
-            match storage.class {
-                Some(StorageClass::Static) => (true, storage.thread_local),
-                None => (true, storage.thread_local),
-                Some(class) => {
-                    return Err(span.clone().into_error(anyhow!(
-                        "storage class `{}` is not allowed on a compound literal",
-                        class.name()
-                    )));
-                }
-            }
-        };
+        let (static_storage, thread_local) = self.compound_literal_storage(storage, span)?;
         match ty.unatomic() {
             CType::Void => {
                 return Err(span

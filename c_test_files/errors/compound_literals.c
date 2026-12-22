@@ -79,5 +79,27 @@ int main(void) { int *p = (static int[]){1}; return p[0]; }
 // error: compound literal implicitly auto and declared `_Thread_local`
 int main(void) { int *p = (thread_local int[]){1}; return p[0]; }
 // ---
+// error: compound literal implicitly auto and declared `_Thread_local`
+void f(void) { static int x = (thread_local int){1}; (void)x; }
+int main(void) { f(); return 0; }
+// ---
+// error: compound literal implicitly auto and declared `_Thread_local`
+void f(void) { static short x = {(thread_local int){1}}; (void)x; }
+int main(void) { f(); return 0; }
+// ---
+// error: compound literal implicitly auto and declared `_Thread_local`
+struct B { int x:2; };
+void f(void) { static struct B b = {(thread_local int){1}}; (void)b; }
+int main(void) { f(); return 0; }
+// ---
+// error: compound literal implicitly auto and declared `_Thread_local`
+void f(void) { static int a[] = (thread_local int[2]){1, 2}; (void)a; }
+int main(void) { f(); return 0; }
+// ---
+// error: `static` compound literal requires C23
+// std: c17
+void f(void) { static int x = (static int){1}; (void)x; }
+int main(void) { f(); return 0; }
+// ---
 // tbd: `constexpr` compound literals are not yet supported (TBD)
 int main(void) { return (constexpr int){0}; }
