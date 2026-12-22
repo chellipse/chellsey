@@ -52,6 +52,8 @@ data Env = Env
   { envTarget :: Target
   , envConfig :: GenConfig
   , envVars :: [(String, CType)]
+  , envMutable :: [(String, IntKind)]
+  , envAllowEffects :: Bool
   , envFuncs :: [(String, FuncSig)]
   , envDepth :: Int
   , envCallBudget :: Int
@@ -59,6 +61,16 @@ data Env = Env
 
 deeper :: Env -> Env
 deeper env = env {envDepth = envDepth env - 1}
+
+noEffects :: Env -> Env
+noEffects env = env {envAllowEffects = False}
+
+excludeVars :: [String] -> Env -> Env
+excludeVars ws env =
+  env
+    { envVars = filter ((`notElem` ws) . fst) (envVars env)
+    , envMutable = filter ((`notElem` ws) . fst) (envMutable env)
+    }
 
 -- | An expression whose value type (after array decay) is the given type.
 genExpr :: Env -> CType -> Gen Expr
@@ -86,21 +98,25 @@ genInt env k
     ptrs = if cfgPointers (envConfig env) then pointerTypes env else []
     matchingFuncs = [(f, sig) | (f, sig) <- envFuncs env, fsRet sig == ty]
     canCall = envCallBudget env > 0 && not (null (envFuncs env))
+    eff = envAllowEffects env
+    mutK = [x | (x, k') <- envMutable env, k' == k]
     productions =
       [ (3, leafInt env k)
       , (2, castFrom sub k)
-      , (1, Expr ty <$> (Comma <$> (genKind >>= genInt sub) <*> genInt sub k))
+      , (if eff then 3 else 1, Expr ty <$> (Comma <$> (genKind >>= genInt sub) <*> genInt sub k))
+      , (if eff && not (null mutK) then 3 else 0, genIncDec mutK k)
+      , (if eff && not (null mutK) then 4 else 0, genCompound sub mutK k)
       , (if canCall && not (null matchingFuncs) then 5 else 0, genCall sub matchingFuncs)
       , (if canCall && null matchingFuncs then 2 else 0, genCastCall sub k (envFuncs env))
       , (if promoted then 2 else 0, genUnary sub k)
       , (if promoted then 2 else 0, genShift sub k)
       , (if null pairs then 0 else 6, genArith sub k pairs)
-      , (if null pairs then 0 else 2, genCond sub k pairs)
+      , (if null pairs then 0 else if eff then 3 else 2, genCond sub k pairs)
       , (if k == KInt then 3 else 0, genCompare sub)
-      , (if k == KInt then 1 else 0, genLogical sub)
+      , (if k == KInt then if eff then 3 else 1 else 0, genLogical sub)
       , (if k == KInt then 1 else 0, node . Unary LogNot <$> (genKind >>= genInt sub))
       , (if k == KULong then 1 else 0, node . SizeofType <$> genTypeName 2)
-      , (if k == KULong then 1 else 0, node . SizeofExpr <$> (genKind >>= genInt sub))
+      , (if k == KULong then 1 else 0, node . SizeofExpr <$> (genKind >>= genInt (noEffects sub)))
       , (if k == KLong && not (null ptrs) then 2 else 0, genPtrDiff sub ptrs)
       , (if k == KInt && not (null ptrs) then 2 else 0, genPtrTest sub ptrs)
       , (if k == KULong && not (null ptrs) then 1 else 0, genSizeofPtr sub ptrs)
@@ -111,8 +127,10 @@ leafInt env k = frequency (filter ((> 0) . fst) choices)
   where
     t = envTarget env
     vars = [Expr ty (Var x) | (x, ty@(TInt k')) <- envVars env, k' == k]
+    mutK = [x | (x, k') <- envMutable env, k' == k]
     choices =
       [ (if null vars then 0 else 3, elements vars)
+      , (if envAllowEffects env && not (null mutK) then 1 else 0, genIncDec mutK k)
       , (if isLiteralKind k then 2 else 0, genLiteral env k)
       , (if isLiteralKind k then 0 else 1, castLiteral)
       ]
@@ -125,6 +143,46 @@ leafInt env k = frequency (filter ((> 0) . fst) choices)
       tn <- genSpelling k
       pure (Expr (TInt k) (Cast (TypeName tn (TInt k)) e))
 
+genIncDec :: [String] -> IntKind -> Gen Expr
+genIncDec mutK k =
+  Expr (TInt k) <$> (IncDec <$> elements [Pre, Post] <*> elements [Inc, Dec] <*> elements mutK)
+
+genCompound :: Env -> [String] -> IntKind -> Gen Expr
+genCompound env mutK k = do
+  let t = envTarget env
+      pureEnv = noEffects env
+      pl = promote t k
+  x <- elements mutK
+  op <- elements [Add, Sub, Mul, Div, Mod, Shl, Shr, BitAnd, BitXor, BitOr]
+  rhs <-
+    if isShiftOp op
+      then
+        frequency
+          [ (3, choose (0, toInteger (intBits t pl) - 1) >>= genLiteralOfValue pureEnv KInt)
+          , (2, genKind >>= genInt pureEnv)
+          ]
+      else genKind >>= genInt pureEnv
+  pure (Expr (TInt k) (CompoundAssign x op rhs))
+
+-- | Generate two unsequenced operands safely: at most one operand may
+-- contain side effects, and the other operand is pure and cannot read any
+-- variable written by the side-effecting operand.
+genUnseqPair :: Env -> (Env -> Gen Expr) -> (Env -> Gen Expr) -> Gen (Expr, Expr)
+genUnseqPair env gA gB
+  | not (envAllowEffects env) = (,) <$> gA (noEffects env) <*> gB (noEffects env)
+  | otherwise = do
+      side <- frequency [(2, pure (0 :: Int)), (1, pure 1), (1, pure 2)]
+      case side of
+        1 -> do
+          a <- gA env
+          b <- gB (noEffects (excludeVars (writesOf a) env))
+          pure (a, b)
+        2 -> do
+          b <- gB env
+          a <- gA (noEffects (excludeVars (writesOf b) env))
+          pure (a, b)
+        _ -> (,) <$> gA (noEffects env) <*> gB (noEffects env)
+
 castFrom :: Env -> IntKind -> Gen Expr
 castFrom env k = do
   a <- genKind >>= genInt env
@@ -136,13 +194,26 @@ genCall env fs = do
   (f, FuncSig ret ps) <- elements fs
   let argDepth = if length ps > 4 then min (envDepth env) 1 else min (envDepth env) 2
       argEnv = env {envDepth = argDepth, envCallBudget = envCallBudget env - 1}
-  args <- mapM (genArg argEnv) ps
+  args <- genArgs argEnv ps
   pure (Expr ret (Call f args))
   where
     genArg aenv (TInt pk) = do
       ak <- frequency [(1, pure pk), (1, genKind)]
       genInt aenv ak
     genArg _ ty = error ("genCall: non-integer param " ++ show ty)
+    genArgs _ [] = pure []
+    genArgs aenv ps
+      | not (envAllowEffects aenv) = mapM (genArg (noEffects aenv)) ps
+      | otherwise = do
+          effIdx <- frequency [(2, pure (-1)), (1, choose (0, length ps - 1))]
+          if effIdx < 0
+            then mapM (genArg (noEffects aenv)) ps
+            else do
+              effArg <- genArg aenv (ps !! effIdx)
+              let otherEnv = noEffects (excludeVars (writesOf effArg) aenv)
+              mapM
+                (\(i, pty) -> if i == effIdx then pure effArg else genArg otherEnv pty)
+                (zip [0 ..] ps)
 
 genCastCall :: Env -> IntKind -> [(String, FuncSig)] -> Gen Expr
 genCastCall env k fs = do
@@ -165,12 +236,12 @@ genShift env k = do
   let t = envTarget env
   op <- elements [Shl, Shr]
   lk <- elements [a | a <- allKinds, promote t a == k]
-  l <- genInt env lk
-  r <-
-    frequency
-      [ (3, choose (0, toInteger (intBits t k) - 1) >>= genLiteralOfValue env KInt)
-      , (2, genKind >>= genInt env)
-      ]
+  let genR e =
+        frequency
+          [ (3, choose (0, toInteger (intBits t k) - 1) >>= genLiteralOfValue e KInt)
+          , (2, genKind >>= genInt e)
+          ]
+  (l, r) <- genUnseqPair env (`genInt` lk) genR
   pure (Expr (TInt k) (Binary op l r))
 
 -- | Arithmetic and bitwise operators yield the usual arithmetic conversion
@@ -179,7 +250,11 @@ genArith :: Env -> IntKind -> [(IntKind, IntKind)] -> Gen Expr
 genArith env k pairs = do
   op <- elements [Mul, Div, Mod, Add, Sub, BitAnd, BitXor, BitOr]
   (a, b) <- elements pairs
-  Expr (TInt k) <$> (Binary op <$> genInt env a <*> genInt env b)
+  (l, r) <-
+    if op `elem` [Div, Mod]
+      then (,) <$> genInt (noEffects env) a <*> genInt (noEffects env) b
+      else genUnseqPair env (`genInt` a) (`genInt` b)
+  pure (Expr (TInt k) (Binary op l r))
 
 genCond :: Env -> IntKind -> [(IntKind, IntKind)] -> Gen Expr
 genCond env k pairs = do
@@ -190,7 +265,8 @@ genCond env k pairs = do
 genCompare :: Env -> Gen Expr
 genCompare env = do
   op <- elements [Lt, Gt, Le, Ge, Eq, Ne]
-  Expr (TInt KInt) <$> (Binary op <$> (genKind >>= genInt env) <*> (genKind >>= genInt env))
+  (l, r) <- genUnseqPair env (\e -> genKind >>= genInt e) (\e -> genKind >>= genInt e)
+  pure (Expr (TInt KInt) (Binary op l r))
 
 genLogical :: Env -> Gen Expr
 genLogical env = do

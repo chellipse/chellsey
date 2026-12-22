@@ -52,23 +52,51 @@ level1 t valueOf kind (Expr ty node) = case (kind, node) of
   (DivOverflow, Binary op a b) | op `elem` [Div, Mod] -> Just (Expr ty (Binary Sub a b))
   (_, Binary op a b) | kind `elem` [ShiftCountNegative, ShiftCountTooLarge] -> do
     TInt pl <- Just ty
-    (vb, kb) <- valueOf b
-    let pr = promote t kb
-        n = convertTo t pr vb
-        r = n `mod` toInteger (intBits t pl)
-        amount = abs (n - r)
-        ok = [k | k <- [pr, KLong, KLLong, KULLong], inRange t k amount]
-    k <- case ok of
-      k : _ -> Just k
-      [] -> Nothing
-    let b' = binary t (if n > r then Sub else Add) b (constExpr t k amount)
+    b' <- adjustShiftCount t valueOf pl b
     pure (Expr ty (Binary op a b'))
   (_, Binary Shl a b) | kind `elem` [ShiftOfNegative, ShiftOverflow] -> Just (Expr ty (Binary Shr a b))
+  (SignedOverflow, IncDec fix Inc x) -> Just (Expr ty (IncDec fix Dec x))
+  (SignedOverflow, IncDec fix Dec x) -> Just (Expr ty (IncDec fix Inc x))
+  (SignedOverflow, CompoundAssign x Add a) -> Just (Expr ty (CompoundAssign x Sub a))
+  (SignedOverflow, CompoundAssign x Sub a) -> Just (Expr ty (CompoundAssign x Add a))
+  (SignedOverflow, CompoundAssign x Mul a) -> do
+    TInt kx <- Just ty
+    (vx, _) <- valueOf (Expr ty (Var x))
+    (va, ka) <- valueOf a
+    let c = usualArith t kx ka
+        lx = convertTo t c vx
+        ly = convertTo t c va
+    pure $
+      if ly /= 0 && not (lx == kindMin t c && ly == -1)
+        then Expr ty (CompoundAssign x Div a)
+        else Expr ty (CompoundAssign x Sub a)
+  (DivByZero, CompoundAssign x op a) | op `elem` [Div, Mod] -> Just (Expr ty (CompoundAssign x Mul a))
+  (DivOverflow, CompoundAssign x op a) | op `elem` [Div, Mod] -> Just (Expr ty (CompoundAssign x Sub a))
+  (_, CompoundAssign x op a) | isShiftOp op && kind `elem` [ShiftCountNegative, ShiftCountTooLarge] -> do
+    TInt kx <- Just ty
+    a' <- adjustShiftCount t valueOf (promote t kx) a
+    pure (Expr ty (CompoundAssign x op a'))
+  (_, CompoundAssign x Shl a)
+    | kind `elem` [ShiftOfNegative, ShiftOverflow] ->
+        Just (Expr ty (CompoundAssign x Shr a))
   _ -> Nothing
+
+adjustShiftCount :: Target -> (Expr -> Maybe (Integer, IntKind)) -> IntKind -> Expr -> Maybe Expr
+adjustShiftCount t valueOf pl b = do
+  (vb, kb) <- valueOf b
+  let pr = promote t kb
+      n = convertTo t pr vb
+      r = n `mod` toInteger (intBits t pl)
+      amount = abs (n - r)
+      ok = [k | k <- [pr, KLong, KLLong, KULLong], inRange t k amount]
+  k <- case ok of
+    k : _ -> Just k
+    [] -> Nothing
+  pure (binary t (if n > r then Sub else Add) b (constExpr t k amount))
 
 -- | The unconditionally safe form of a node, whatever its operand values.
 level2 :: Target -> Expr -> Maybe Expr
-level2 t (Expr ty node) = case (ty, node) of
+level2 t e@(Expr ty node) = case (ty, node) of
   -- (T)((unsigned T)a OP (unsigned T)b): unsigned arithmetic wraps, and the
   -- conversion back is gcc's modular one.
   (TInt c, Binary op a b)
@@ -77,7 +105,12 @@ level2 t (Expr ty node) = case (ty, node) of
          in Just (castExpr c (binary t op (castExpr u a) (castExpr u b)))
   (TInt p, Unary Neg a)
     | isSigned t p -> Just (castExpr p (unary t Neg (castExpr (unsignedOf p) a)))
-  (TInt c, Binary op a b) | op `elem` [Div, Mod] -> Just (guardedDivision t c op a b)
+  (TInt c, Binary op a b)
+    | op `elem` [Div, Mod] ->
+        Just $
+          if hasSideEffect a || hasSideEffect b
+            then Expr ty (Binary BitXor a b)
+            else guardedDivision t c op a b
   -- The count is masked to [0, W-1]; a signed left shift goes through the
   -- unsigned type.
   (TInt pl, Binary op a b) | isShiftOp op -> do
@@ -86,6 +119,32 @@ level2 t (Expr ty node) = case (ty, node) of
       if op == Shl && isSigned t pl
         then castExpr pl (binary t Shl (castExpr (unsignedOf pl) a) n)
         else Expr ty (Binary op a n)
+  -- Guard signed ++/-- against overflowing at MAX/MIN.
+  (TInt k, IncDec _ op x)
+    | isSigned t k && promote t k == k ->
+        let bound = if op == Inc then kindMax t k else kindMin t k
+            vx = Expr ty (Var x)
+         in Just (cond t (binary t Eq vx (constExpr t k bound)) vx e)
+  (TInt kx, CompoundAssign x op a) ->
+    let vx = Expr ty (Var x)
+        c = usualArith t kx (valueKind a)
+        pl = promote t kx
+     in case op of
+          _
+            | op `elem` [Add, Sub, Mul] && isSigned t c ->
+                let u = unsignedOf c
+                 in Just (Expr ty (Assign x (castExpr c (binary t op (castExpr u vx) (castExpr u a)))))
+          _
+            | op `elem` [Div, Mod] ->
+                Just (Expr ty (Assign x (guardedDivision t c op vx a)))
+          _
+            | isShiftOp op ->
+                let n = binary t BitAnd a (lit t KInt (toInteger (intBits t pl) - 1))
+                 in Just $
+                      if op == Shl && isSigned t pl
+                        then Expr ty (Assign x (castExpr pl (binary t Shl (castExpr (unsignedOf pl) vx) n)))
+                        else Expr ty (CompoundAssign x op n)
+          _ -> Nothing
   _ -> Nothing
 
 -- | @b == 0 ? a : (a == MIN && b == -1) ? a : a OP b@, with both operands

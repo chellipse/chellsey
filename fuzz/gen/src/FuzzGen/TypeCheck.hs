@@ -10,14 +10,17 @@ module FuzzGen.TypeCheck
   , inferTypeWith
   , checkAnnotations
   , checkAnnotationsWith
+  , checkSequencing
   , checkTypeName
   , baseKindOf
   )
 where
 
-import Control.Monad (unless, when, zipWithM_)
+import Control.Monad (forM_, unless, when, zipWithM_)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set (Set)
+import Data.Set qualified as Set
 import FuzzGen.CType
 import FuzzGen.Expr
 import FuzzGen.Literal
@@ -84,6 +87,29 @@ infer t fenv env path (Expr _ node) = case node of
           case (ta, pty) of
             (TInt _, TInt _) -> Right ()
             _ -> bad ("call to " ++ f ++ " arg " ++ show i ++ ": cannot pass " ++ show ta ++ " to " ++ show pty)
+  IncDec _ _ x -> case Map.lookup x env of
+    Just (TInt k) -> Right (TInt k)
+    Just ty -> bad ("++/-- on non-integer " ++ x ++ " of type " ++ show ty)
+    Nothing -> bad ("unbound variable " ++ x)
+  Assign x a -> do
+    kx <- case Map.lookup x env of
+      Just (TInt k) -> Right k
+      Just ty -> bad ("assignment to non-integer " ++ x ++ " of type " ++ show ty)
+      Nothing -> bad ("unbound variable " ++ x)
+    ta <- operand 0 a
+    case ta of
+      TInt _ -> Right (TInt kx)
+      _ -> bad ("assignment of non-integer " ++ show ta ++ " to " ++ x)
+  CompoundAssign x op a -> do
+    unless (isCompoundOp op) (bad ("invalid compound assignment op " ++ binOpSymbol op))
+    kx <- case Map.lookup x env of
+      Just (TInt k) -> Right k
+      Just ty -> bad ("compound assignment to non-integer " ++ x ++ " of type " ++ show ty)
+      Nothing -> bad ("unbound variable " ++ x)
+    ta <- operand 0 a
+    case ta of
+      TInt _ -> Right (TInt kx)
+      _ -> bad ("compound assignment of non-integer " ++ show ta ++ " to " ++ x)
   where
     bad msg = Left (TypeError path msg)
     operand i e = decay <$> infer t fenv env (path ++ [i]) e
@@ -135,3 +161,51 @@ checkAnnotationsWith t fenv env = go []
       unless (ty == exprType e) $
         Left (TypeError path ("annotated " ++ show (exprType e) ++ " but is " ++ show ty))
       zipWithM_ (\i c -> go (path ++ [i]) c) [0 ..] (children e)
+
+-- | Conservative C17 6.5p2 sequencing check: returns the sets of variables
+-- potentially read and written by @e@, rejecting unsequenced modifications
+-- and unsequenced reads of modified variables.
+checkSequencing :: Expr -> Either String (Set String, Set String)
+checkSequencing (Expr _ node) = case node of
+  Var x -> Right (Set.singleton x, Set.empty)
+  Lit _ -> Right (Set.empty, Set.empty)
+  SizeofType _ -> Right (Set.empty, Set.empty)
+  SizeofExpr a
+    | hasSideEffect a -> Left "side effect inside sizeof operand"
+    | otherwise -> Right (Set.empty, Set.empty)
+  IncDec _ _ x -> Right (Set.singleton x, Set.singleton x)
+  Assign x a -> do
+    (ra, wa) <- checkSequencing a
+    unless (Set.null wa) (Left ("nested side effect in rhs of assignment to " ++ x))
+    Right (ra, Set.singleton x)
+  CompoundAssign x _ a -> do
+    (ra, wa) <- checkSequencing a
+    unless (Set.null wa) (Left ("nested side effect in rhs of compound assignment to " ++ x))
+    Right (Set.insert x ra, Set.singleton x)
+  Unary _ a -> checkSequencing a
+  Cast _ a -> checkSequencing a
+  Comma a b -> seqTwo a b
+  Binary op a b | isLogicalOp op -> seqTwo a b
+  Cond c a b -> do
+    (rc, wc) <- checkSequencing c
+    (ra, wa) <- checkSequencing a
+    (rb, wb) <- checkSequencing b
+    Right (Set.unions [rc, ra, rb], Set.unions [wc, wa, wb])
+  Binary _ a b -> checkUnseq [a, b]
+  Call _ args -> checkUnseq args
+  where
+    seqTwo a b = do
+      (ra, wa) <- checkSequencing a
+      (rb, wb) <- checkSequencing b
+      Right (Set.union ra rb, Set.union wa wb)
+    checkUnseq es = do
+      rws <- mapM checkSequencing es
+      let active = [w | (_, w) <- rws, not (Set.null w)]
+      when (length active > 1) (Left "multiple unsequenced side-effecting operands")
+      forM_ (zip [0 :: Int ..] rws) $ \(i, (_, wi)) ->
+        unless (Set.null wi) $
+          forM_ (zip [0 :: Int ..] rws) $ \(j, (rj, wj)) ->
+            when (i /= j) $ do
+              unless (Set.disjoint wi rj) (Left "unsequenced read and modification of same variable")
+              unless (Set.disjoint wi wj) (Left "unsequenced modifications of same variable")
+      Right (Set.unions (map fst rws), Set.unions (map snd rws))

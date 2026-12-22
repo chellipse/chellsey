@@ -30,12 +30,16 @@ renderExpr = renderDoc . prettyExpr
 precedence :: Expr -> Int
 precedence (Expr _ n) = case n of
   Comma _ _ -> 0
+  Assign _ _ -> 1
+  CompoundAssign {} -> 1
   Cond {} -> 2
   Binary op _ _ -> binaryPrecedence op
   Cast _ _ -> 13
   Unary _ _ -> 14
+  IncDec Pre _ _ -> 14
   SizeofType _ -> 14
   SizeofExpr _ -> 14
+  IncDec Post _ _ -> 15
   Call _ _ -> 15
   Var _ -> 15
   Lit _ -> 15
@@ -87,9 +91,14 @@ raw (Expr _ node) = case node of
     | precedence a >= 14 -> "sizeof" <+> prettyExprAt 14 a
     | otherwise -> "sizeof" <> parens (prettyExpr a)
   Call f args -> pretty f <> parens (hsep (punctuate "," (map (prettyExprAt 1) args)))
+  IncDec Pre op x -> pretty (incOpSymbol op) <> pretty x
+  IncDec Post op x -> pretty x <> pretty (incOpSymbol op)
+  Assign x a -> pretty x <+> "=" <+> prettyExprAt 1 a
+  CompoundAssign x op a -> pretty x <+> pretty (binOpSymbol op ++ "=") <+> prettyExprAt 1 a
   where
     spaceIfSame op = \case
       Expr _ (Unary op2 _) | op == op2 && op `elem` [Neg, Plus] -> " "
+      Expr _ (IncDec Pre io _) | (op, io) `elem` [(Neg, Dec), (Plus, Inc)] -> " "
       _ -> mempty
 
 typeNameDoc :: TypeName -> Doc ann

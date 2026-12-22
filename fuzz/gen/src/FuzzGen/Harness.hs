@@ -382,6 +382,10 @@ nodeLabel (Expr _ n) = case n of
   SizeofType _ -> "sizeof(type)"
   SizeofExpr _ -> "sizeof-expr"
   Call _ _ -> "call"
+  IncDec Pre op _ -> "pre" ++ incOpSymbol op
+  IncDec Post op _ -> "post" ++ incOpSymbol op
+  Assign _ _ -> "="
+  CompoundAssign _ op _ -> binOpSymbol op ++ "="
 
 -- | Before trusting "zero UBSan reports", show that each sanitized build
 -- does report a known signed overflow.

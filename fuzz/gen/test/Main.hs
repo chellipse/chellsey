@@ -29,6 +29,7 @@ main = do
   mapM_ (uncurry check) modelFacts
   mapM_ (uncurry check) literalFacts
   mapM_ (uncurry check) funcFacts
+  mapM_ (uncurry check) effectFacts
   mapM_ (uncurry check) exhaustiveLevel2
   prop "generated programs type-check and are UB-free after repair" prop_programsSound
   prop "generated constants spell the intended value and type" prop_literals
@@ -190,9 +191,29 @@ funcFacts =
         []
         [SPrint (Expr (TInt KInt) (Call "f_8" [lit t64 KInt i | i <- [1 .. 8]]))]
 
+effectFacts :: [(String, Bool)]
+effectFacts =
+  [ ("narrow signed char += truncates", evalEff (CompoundAssign "sc" Add (lit t64 KInt 100)) == Right (-56, -56))
+  , ("postfix ++ returns old and updates", evalEff (IncDec Post Inc "sc") == Right (100, 101))
+  , ("short-circuit && skips rhs side effect", evalShort (Binary LogAnd (lit t64 KInt 0) preInc) == Right (0, 100))
+  , ("unsequenced x + x++ rejected", isLeft (checkSequencing (binary t64 Add vSc postInc)))
+  , ("sequenced (x++, x + 1) accepted", isRight (checkSequencing seqComma))
+  ]
+  where
+    te = Map.fromList [("sc", TInt KSChar)]
+    ve = Map.fromList [("sc", 100)]
+    vSc = Expr (TInt KSChar) (Var "sc")
+    preInc = Expr (TInt KSChar) (IncDec Pre Inc "sc")
+    postInc = Expr (TInt KSChar) (IncDec Post Inc "sc")
+    seqComma = Expr (TInt KInt) (Comma postInc (binary t64 Add vSc (lit t64 KInt 1)))
+    isLeft = either (const True) (const False)
+    isRight = either (const False) (const True)
+    evalEff n = (\(v, _, ve') -> (v, ve' Map.! "sc")) <$> evalStateWith t64 Map.empty te ve (Expr (TInt KSChar) n)
+    evalShort n = (\(v, _, ve') -> (v, ve' Map.! "sc")) <$> evalStateWith t64 Map.empty te ve (Expr (TInt KInt) n)
+
 prop_literals :: Property
 prop_literals = forAll (elements [KInt, KUInt, KLong, KULong, KLLong, KULLong]) $ \k ->
-  let env = Env t64 defaultConfig [] [] 0 0
+  let env = Env t64 defaultConfig [] [] False [] 0 0
       gen = do
         x <- genValueIn 0 (kindMax t64 k)
         l <- genLiteralOfValue env k x

@@ -155,6 +155,7 @@ shrinkExpr t e =
     replacements n = case decay (exprType n) of
       TInt k ->
         [adapt k d | (_ : _, d) <- universe n, isInt d]
+          ++ [Expr (TInt k) (Var x) | IncDec _ _ x <- [exprNode n]]
           ++ [constExpr t k 0]
       _ -> []
     isInt c = case decay (exprType c) of

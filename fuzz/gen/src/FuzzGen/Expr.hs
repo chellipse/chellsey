@@ -8,6 +8,8 @@
 module FuzzGen.Expr
   ( UnOp (..)
   , BinOp (..)
+  , Fixity (..)
+  , IncOp (..)
   , TypeName (..)
   , Expr (..)
   , Node (..)
@@ -26,10 +28,13 @@ module FuzzGen.Expr
   , universe
   , exprSize
   , varsOf
+  , writesOf
+  , hasSideEffect
   , callsOf
   , funcSig
   , stmtExprs
   , stmtVars
+  , stmtWrites
   , stmtLoopVars
   , stmtCalls
   , subexprAtStmts
@@ -38,11 +43,13 @@ module FuzzGen.Expr
   , modifyAtFunc
   , unOpSymbol
   , binOpSymbol
+  , incOpSymbol
   , isArithOp
   , isShiftOp
   , isComparisonOp
   , isBitwiseOp
   , isLogicalOp
+  , isCompoundOp
   , typeName
   )
 where
@@ -51,6 +58,12 @@ import Data.List (nub)
 import FuzzGen.CType
 
 data UnOp = Neg | Plus | BitNot | LogNot
+  deriving (Eq, Show, Enum, Bounded)
+
+data Fixity = Pre | Post
+  deriving (Eq, Show, Enum, Bounded)
+
+data IncOp = Inc | Dec
   deriving (Eq, Show, Enum, Bounded)
 
 data BinOp
@@ -93,6 +106,9 @@ data Node
   | SizeofType TypeName
   | SizeofExpr Expr
   | Call String [Expr]
+  | IncDec Fixity IncOp String
+  | Assign String Expr
+  | CompoundAssign String BinOp Expr
   deriving (Eq, Show)
 
 data VarDecl = VarDecl
@@ -160,6 +176,9 @@ children (Expr _ n) = case n of
   SizeofType _ -> []
   SizeofExpr a -> [a]
   Call _ args -> args
+  IncDec {} -> []
+  Assign _ a -> [a]
+  CompoundAssign _ _ a -> [a]
 
 -- | Replace the children (same count, same order as 'children').
 withChildren :: Expr -> [Expr] -> Expr
@@ -171,6 +190,8 @@ withChildren e@(Expr ty n) cs = case (n, cs) of
   (Comma _ _, [a, b]) -> Expr ty (Comma a b)
   (SizeofExpr _, [a]) -> Expr ty (SizeofExpr a)
   (Call f old, args) | length old == length args -> Expr ty (Call f args)
+  (Assign x _, [a]) -> Expr ty (Assign x a)
+  (CompoundAssign x op _, [a]) -> Expr ty (CompoundAssign x op a)
   (_, []) -> e
   _ -> error "withChildren: arity mismatch"
 
@@ -192,10 +213,39 @@ universe = go []
     go p e = (reverse p, e) : concat [go (i : p) c | (i, c) <- zip [0 ..] (children e)]
 
 exprSize :: Expr -> Int
-exprSize e = 1 + sum (map exprSize (children e))
+exprSize e@(Expr _ n) = base + sum (map exprSize (children e))
+  where
+    base = case n of
+      IncDec {} -> 2
+      _ -> 1
 
 varsOf :: Expr -> [String]
-varsOf e = nub [v | (_, Expr _ (Var v)) <- universe e]
+varsOf e =
+  nub
+    [ v
+    | (_, Expr _ n) <- universe e
+    , v <- case n of
+        Var x -> [x]
+        IncDec _ _ x -> [x]
+        Assign x _ -> [x]
+        CompoundAssign x _ _ -> [x]
+        _ -> []
+    ]
+
+writesOf :: Expr -> [String]
+writesOf e =
+  nub
+    [ v
+    | (_, Expr _ n) <- universe e
+    , v <- case n of
+        IncDec _ _ x -> [x]
+        Assign x _ -> [x]
+        CompoundAssign x _ _ -> [x]
+        _ -> []
+    ]
+
+hasSideEffect :: Expr -> Bool
+hasSideEffect = not . null . writesOf
 
 callsOf :: Expr -> [String]
 callsOf e = nub [f | (_, Expr _ (Call f _)) <- universe e]
@@ -214,6 +264,15 @@ stmtVars = nub . go
       SPrint e -> varsOf e
       SAssign x e -> x : varsOf e
       SIf c ts es -> varsOf c ++ concatMap go ts ++ concatMap go es
+      SFor iv _ body -> concatMap (filter (/= iv) . go) body
+
+stmtWrites :: Stmt -> [String]
+stmtWrites = nub . go
+  where
+    go = \case
+      SPrint e -> writesOf e
+      SAssign x e -> x : writesOf e
+      SIf c ts es -> writesOf c ++ concatMap go ts ++ concatMap go es
       SFor iv _ body -> concatMap (filter (/= iv) . go) body
 
 stmtLoopVars :: Stmt -> [String]
@@ -290,12 +349,18 @@ binOpSymbol = \case
   LogAnd -> "&&"
   LogOr -> "||"
 
-isArithOp, isShiftOp, isComparisonOp, isBitwiseOp, isLogicalOp :: BinOp -> Bool
+incOpSymbol :: IncOp -> String
+incOpSymbol = \case
+  Inc -> "++"
+  Dec -> "--"
+
+isArithOp, isShiftOp, isComparisonOp, isBitwiseOp, isLogicalOp, isCompoundOp :: BinOp -> Bool
 isArithOp = (`elem` [Mul, Div, Mod, Add, Sub])
 isShiftOp = (`elem` [Shl, Shr])
 isComparisonOp = (`elem` [Lt, Gt, Le, Ge, Eq, Ne])
 isBitwiseOp = (`elem` [BitAnd, BitXor, BitOr])
 isLogicalOp = (`elem` [LogAnd, LogOr])
+isCompoundOp = (`elem` [Add, Sub, Mul, Div, Mod, Shl, Shr, BitAnd, BitXor, BitOr])
 
 -- | A type name with the canonical spelling of its base kind.
 typeName :: CType -> TypeName
