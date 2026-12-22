@@ -145,3 +145,27 @@ int main(void) { int (*p)() = vf; return p(1); }
 int f();
 int f(int a, int b);
 int main(void) { return f(1); }
+// ---
+// tbd: asm label cannot be empty
+/* GCC accepts an empty GNU asm label under -fsyntax-only and only fails in
+   the assembler, while Clang rejects it directly; run.py has no clang-only
+   rejection header, so `tbd:` matches GCC's -fsyntax-only acceptance. */
+int f __asm__("");
+int main(void) { return 0; }
+// ---
+// tbd: asm label cannot be empty
+extern int f(void) __asm__("");
+int main(void) { return 0; }
+// ---
+// tbd: asm label cannot be empty
+int main(void) { static int x __asm__(""); return x; }
+// ---
+// tbd: asm label cannot be empty
+int main(void) { extern int x __asm__(""); return x; }
+// ---
+// tbd: asm label cannot be empty
+int main(void) { extern int f(void) __asm__(""); return f(); }
+// ---
+// tbd: asm label cannot be empty
+int f __asm__("" "");
+int main(void) { return 0; }

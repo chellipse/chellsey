@@ -1533,6 +1533,9 @@ impl Parser {
                     }
                     _ => return Err(self.error("expected a string literal in asm label")),
                 };
+                if label.is_empty() {
+                    return Err(self.error("asm label cannot be empty"));
+                }
                 self.consume(1);
                 self.consume_expect(TokenKind::Punct(Punct::RParen))?;
                 self.pending_asm = Some(label);

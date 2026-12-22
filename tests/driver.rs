@@ -401,6 +401,53 @@ fn duplicate_asm_label_is_a_clean_error() {
     }
 }
 
+// An empty GNU asm label is a clean span-carrying diagnostic for both
+// variables and functions at file and block scope, never an IR verifier ICE.
+#[test]
+fn empty_asm_label_is_a_clean_error() {
+    for (name, text) in [
+        ("file_var", "int f __asm__(\"\");\n"),
+        ("file_func", "extern int f(void) __asm__(\"\");\n"),
+        (
+            "block_static_var",
+            "int main(void) { static int x __asm__(\"\"); return x; }\n",
+        ),
+        (
+            "block_extern_var",
+            "int main(void) { extern int x __asm__(\"\"); return x; }\n",
+        ),
+        (
+            "block_func",
+            "int main(void) { extern int f(void) __asm__(\"\"); return f(); }\n",
+        ),
+        ("concat_empty", "int f __asm__(\"\" \"\");\n"),
+    ] {
+        let s = Scratch::new(name);
+        s.write("m.c", text);
+        let output = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(["m.c", "-o", "case.o"])
+            .output()
+            .expect("execute compiler");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "case {name} status={:?}: {stderr}",
+            output.status
+        );
+        assert!(
+            stderr.contains("asm label cannot be empty"),
+            "case {name}: {stderr}"
+        );
+        assert!(
+            stderr.contains("m.c:1:"),
+            "case {name} missing span: {stderr}"
+        );
+        assert!(!stderr.contains("internal"), "case {name}: {stderr}");
+    }
+}
+
 #[test]
 fn multi_tu_extern_thread_local_works_across_threads() {
     let s = Scratch::new("tls-multi-tu");

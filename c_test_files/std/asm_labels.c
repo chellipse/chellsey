@@ -9,8 +9,17 @@ int g(void) {
 }
 int y = 3;
 
+static int block_scope(void) {
+    extern int bf(void) __asm__("g");
+    extern int bx __asm__("y");
+    if (bf() != 5) return 1;
+    if (bx != 3) return 2;
+    return 0;
+}
+
 int main(void) {
     if (f() != 5) return 1;
     if (x != 3) return 2;
+    if (block_scope() != 0) return 3;
     return 0;
 }
