@@ -28,6 +28,7 @@ main = do
         unless (isSuccess r) (putStrLn (output r))
   mapM_ (uncurry check) modelFacts
   mapM_ (uncurry check) literalFacts
+  mapM_ (uncurry check) funcFacts
   mapM_ (uncurry check) exhaustiveLevel2
   prop "generated programs type-check and are UB-free after repair" prop_programsSound
   prop "generated constants spell the intended value and type" prop_literals
@@ -161,9 +162,37 @@ prop_programsSound = forAllBlind (genProgram t64 defaultConfig {cfgExprs = 10}) 
           , counterexample "probes" (checkProbeProgram t64 (grProbe gr) === Right ())
           ]
 
+funcFacts :: [(String, Bool)]
+funcFacts =
+  [ ("narrow return truncates signed char", expectedLines t64 narrowProg == Right [18446744073709551560])
+  , ("8-arg helper function sums all args", expectedLines t64 wideProg == Right [36])
+  ]
+  where
+    fnNarrow =
+      FuncDef
+        "f_sc"
+        (typeName (TInt KSChar))
+        [("p0", typeName (TInt KInt))]
+        []
+        []
+        (Expr (TInt KInt) (Var "p0"))
+    narrowProg =
+      Program
+        [fnNarrow]
+        []
+        [SPrint (Expr (TInt KSChar) (Call "f_sc" [lit t64 KInt 200]))]
+    p8 = [("p" ++ show i, typeName (TInt KInt)) | i <- [0 .. 7 :: Int]]
+    sumExpr = foldl1 (binary t64 Add) [Expr (TInt KInt) (Var p) | (p, _) <- p8]
+    fnWide = FuncDef "f_8" (typeName (TInt KInt)) p8 [] [] sumExpr
+    wideProg =
+      Program
+        [fnWide]
+        []
+        [SPrint (Expr (TInt KInt) (Call "f_8" [lit t64 KInt i | i <- [1 .. 8]]))]
+
 prop_literals :: Property
 prop_literals = forAll (elements [KInt, KUInt, KLong, KULong, KLLong, KULLong]) $ \k ->
-  let env = Env t64 defaultConfig [] 0
+  let env = Env t64 defaultConfig [] [] 0 0
       gen = do
         x <- genValueIn 0 (kindMax t64 k)
         l <- genLiteralOfValue env k x

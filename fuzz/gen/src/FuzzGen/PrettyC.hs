@@ -36,6 +36,7 @@ precedence (Expr _ n) = case n of
   Unary _ _ -> 14
   SizeofType _ -> 14
   SizeofExpr _ -> 14
+  Call _ _ -> 15
   Var _ -> 15
   Lit _ -> 15
 
@@ -85,6 +86,7 @@ raw (Expr _ node) = case node of
   SizeofExpr a
     | precedence a >= 14 -> "sizeof" <+> prettyExprAt 14 a
     | otherwise -> "sizeof" <> parens (prettyExpr a)
+  Call f args -> pretty f <> parens (hsep (punctuate "," (map (prettyExprAt 1) args)))
   where
     spaceIfSame op = \case
       Expr _ (Unary op2 _) | op == op2 && op `elem` [Neg, Plus] -> " "

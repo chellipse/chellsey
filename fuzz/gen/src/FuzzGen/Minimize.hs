@@ -11,6 +11,7 @@ where
 
 import Data.IORef
 import Data.List (nub)
+import Data.Maybe (fromMaybe)
 import FuzzGen.Build
 import FuzzGen.CType
 import FuzzGen.Expr
@@ -30,13 +31,55 @@ minimizeProgram t budget stillFails _line prog0 = do
               then pure False
               else modifyIORef' calls (+ 1) >> stillFails p
   p1 <- shrinkStmts check prog0
-  p2 <- pruneVars check p1
-  p3 <- shrinkTrees t check p2
-  pruneVars check p3
+  p2 <- pruneFuncs check p1
+  p3 <- pruneVars check p2
+  p4 <- shrinkTrees t check p3
+  p5 <- pruneFuncs check p4
+  p6 <- shrinkFuncs t check p5
+  pruneVars check p6
   where
     valid p = case (checkProgram t p, expectedLines t p) of
       (Right (), Right _) -> True
       _ -> False
+
+pruneFuncs :: (Program -> IO Bool) -> Program -> IO Program
+pruneFuncs check p = do
+  let live = reachable (concatMap stmtCalls (progStmts p))
+      pruned = p {progFuncs = [f | f <- progFuncs p, fnName f `elem` live]}
+  if length (progFuncs pruned) == length (progFuncs p)
+    then pure p
+    else do
+      ok <- check pruned
+      pure (if ok then pruned else p)
+  where
+    fmap' = [(fnName f, nub (callsOf (fnReturn f) ++ concatMap stmtCalls (fnBody f))) | f <- progFuncs p]
+    reachable = go []
+      where
+        go seen [] = seen
+        go seen (x : xs)
+          | x `elem` seen = go seen xs
+          | otherwise = go (x : seen) (fromMaybe [] (lookup x fmap') ++ xs)
+
+shrinkFuncs :: Target -> (Program -> IO Bool) -> Program -> IO Program
+shrinkFuncs t check = loop
+  where
+    loop p = do
+      r <- firstM check [p {progFuncs = fs'} | fs' <- funcCands (progFuncs p)]
+      maybe (pure p) loop r
+    funcCands fs =
+      [take i fs ++ [f'] ++ drop (i + 1) fs | (i, f) <- zip [0 ..] fs, f' <- oneFunc f]
+    oneFunc fn =
+      [fn {fnBody = []} | not (null (fnBody fn))]
+        ++ [fn {fnBody = ss'} | ss' <- stmtCands True (fnBody fn)]
+        ++ pruneFuncVars fn
+        ++ [fn {fnBody = ss'} | ss' <- mapStmtExprs (shrinkExpr t) (fnBody fn)]
+        ++ [fn {fnReturn = r'} | r' <- shrinkExpr t (fnReturn fn)]
+    pruneFuncVars fn =
+      let used = nub (varsOf (fnReturn fn) ++ concatMap stmtVars (fnBody fn))
+          vs' = [v | v <- fnVars fn, vdName v `elem` used]
+          plain = [v {vdOpaque = False} | v <- fnVars fn]
+       in [fn {fnVars = vs'} | length vs' < length (fnVars fn)]
+            ++ [fn {fnVars = plain} | plain /= fnVars fn]
 
 pruneVars :: (Program -> IO Bool) -> Program -> IO Program
 pruneVars check p = do
@@ -59,11 +102,14 @@ shrinkStmts :: (Program -> IO Bool) -> Program -> IO Program
 shrinkStmts check = loop
   where
     loop p = do
-      r <- firstM check [p {progStmts = ss'} | ss' <- stmtCands (progStmts p)]
+      r <- firstM check [p {progStmts = ss'} | ss' <- stmtCands False (progStmts p)]
       maybe (pure p) loop r
-    stmtCands ss =
-      [take i ss ++ drop (i + 1) ss | length ss > 1, i <- [0 .. length ss - 1]]
-        ++ [take i ss ++ repl ++ drop (i + 1) ss | (i, s) <- zip [0 ..] ss, repl <- simplifyStmt s]
+
+stmtCands :: Bool -> [Stmt] -> [[Stmt]]
+stmtCands allowEmpty ss =
+  [take i ss ++ drop (i + 1) ss | allowEmpty || length ss > 1, i <- [0 .. length ss - 1]]
+    ++ [take i ss ++ repl ++ drop (i + 1) ss | (i, s) <- zip [0 ..] ss, repl <- simplifyStmt s]
+  where
     simplifyStmt = \case
       SIf c ts es ->
         [ts | not (null ts)]

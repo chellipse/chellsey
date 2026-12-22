@@ -11,6 +11,13 @@ module FuzzGen.Expr
   , TypeName (..)
   , Expr (..)
   , Node (..)
+  , VarDecl (..)
+  , Stmt (..)
+  , FuncSig (..)
+  , FuncDef (..)
+  , StmtPath (..)
+  , StmtSub (..)
+  , FuncLoc (..)
   , Path
   , children
   , withChildren
@@ -19,6 +26,16 @@ module FuzzGen.Expr
   , universe
   , exprSize
   , varsOf
+  , callsOf
+  , funcSig
+  , stmtExprs
+  , stmtVars
+  , stmtLoopVars
+  , stmtCalls
+  , subexprAtStmts
+  , modifyAtStmts
+  , subexprAtFunc
+  , modifyAtFunc
   , unOpSymbol
   , binOpSymbol
   , isArithOp
@@ -75,7 +92,58 @@ data Node
   | Comma Expr Expr
   | SizeofType TypeName
   | SizeofExpr Expr
+  | Call String [Expr]
   deriving (Eq, Show)
+
+data VarDecl = VarDecl
+  { vdName :: String
+  , vdTypeName :: TypeName
+  , vdInit :: Maybe Expr
+  , vdOpaque :: Bool
+  }
+  deriving (Eq, Show)
+
+data Stmt
+  = SPrint Expr
+  | SAssign String Expr
+  | SIf Expr [Stmt] [Stmt]
+  | SFor String Int [Stmt]
+  deriving (Eq, Show)
+
+data FuncSig = FuncSig
+  { fsRet :: CType
+  , fsParams :: [CType]
+  }
+  deriving (Eq, Show)
+
+data FuncDef = FuncDef
+  { fnName :: String
+  , fnRet :: TypeName
+  , fnParams :: [(String, TypeName)]
+  , fnVars :: [VarDecl]
+  , fnBody :: [Stmt]
+  , fnReturn :: Expr
+  }
+  deriving (Eq, Show)
+
+data StmtPath = AtStmt Int StmtSub
+  deriving (Eq, Show)
+
+data StmtSub
+  = SubExpr
+  | SubCond
+  | SubThen StmtPath
+  | SubElse StmtPath
+  | SubLoop StmtPath
+  deriving (Eq, Show)
+
+data FuncLoc
+  = LocReturn
+  | LocBody StmtPath
+  deriving (Eq, Show)
+
+funcSig :: FuncDef -> FuncSig
+funcSig fn = FuncSig (tnType (fnRet fn)) [tnType tn | (_, tn) <- fnParams fn]
 
 -- | A node's position: child indices from the root, in 'children' order.
 type Path = [Int]
@@ -91,6 +159,7 @@ children (Expr _ n) = case n of
   Comma a b -> [a, b]
   SizeofType _ -> []
   SizeofExpr a -> [a]
+  Call _ args -> args
 
 -- | Replace the children (same count, same order as 'children').
 withChildren :: Expr -> [Expr] -> Expr
@@ -101,6 +170,7 @@ withChildren e@(Expr ty n) cs = case (n, cs) of
   (Cast tn _, [a]) -> Expr ty (Cast tn a)
   (Comma _ _, [a, b]) -> Expr ty (Comma a b)
   (SizeofExpr _, [a]) -> Expr ty (SizeofExpr a)
+  (Call f old, args) | length old == length args -> Expr ty (Call f args)
   (_, []) -> e
   _ -> error "withChildren: arity mismatch"
 
@@ -126,6 +196,71 @@ exprSize e = 1 + sum (map exprSize (children e))
 
 varsOf :: Expr -> [String]
 varsOf e = nub [v | (_, Expr _ (Var v)) <- universe e]
+
+callsOf :: Expr -> [String]
+callsOf e = nub [f | (_, Expr _ (Call f _)) <- universe e]
+
+stmtExprs :: Stmt -> [Expr]
+stmtExprs = \case
+  SPrint e -> [e]
+  SAssign _ e -> [e]
+  SIf c ts es -> c : concatMap stmtExprs ts ++ concatMap stmtExprs es
+  SFor _ _ body -> concatMap stmtExprs body
+
+stmtVars :: Stmt -> [String]
+stmtVars = nub . go
+  where
+    go = \case
+      SPrint e -> varsOf e
+      SAssign x e -> x : varsOf e
+      SIf c ts es -> varsOf c ++ concatMap go ts ++ concatMap go es
+      SFor iv _ body -> concatMap (filter (/= iv) . go) body
+
+stmtLoopVars :: Stmt -> [String]
+stmtLoopVars = \case
+  SIf _ ts es -> concatMap stmtLoopVars ts ++ concatMap stmtLoopVars es
+  SFor iv _ body -> iv : concatMap stmtLoopVars body
+  _ -> []
+
+stmtCalls :: Stmt -> [String]
+stmtCalls = nub . concatMap callsOf . stmtExprs
+
+subexprAtStmts :: StmtPath -> [Stmt] -> Maybe Expr
+subexprAtStmts (AtStmt i sub) ss = case drop i ss of
+  s : _ -> case (sub, s) of
+    (SubExpr, SPrint e) -> Just e
+    (SubExpr, SAssign _ e) -> Just e
+    (SubCond, SIf c _ _) -> Just c
+    (SubThen p, SIf _ ts _) -> subexprAtStmts p ts
+    (SubElse p, SIf _ _ es) -> subexprAtStmts p es
+    (SubLoop p, SFor _ _ body) -> subexprAtStmts p body
+    _ -> Nothing
+  [] -> Nothing
+
+modifyAtStmts :: StmtPath -> (Expr -> Expr) -> [Stmt] -> [Stmt]
+modifyAtStmts (AtStmt i sub) f ss =
+  [if j == i then go s else s | (j, s) <- zip [0 ..] ss]
+  where
+    go = \case
+      SPrint e | SubExpr <- sub -> SPrint (f e)
+      SAssign x e | SubExpr <- sub -> SAssign x (f e)
+      SIf c ts es -> case sub of
+        SubCond -> SIf (f c) ts es
+        SubThen p -> SIf c (modifyAtStmts p f ts) es
+        SubElse p -> SIf c ts (modifyAtStmts p f es)
+        _ -> SIf c ts es
+      SFor iv n body | SubLoop p <- sub -> SFor iv n (modifyAtStmts p f body)
+      s -> s
+
+subexprAtFunc :: FuncLoc -> Path -> FuncDef -> Maybe Expr
+subexprAtFunc loc path fn = case loc of
+  LocReturn -> subexprAt path (fnReturn fn)
+  LocBody sp -> subexprAt path =<< subexprAtStmts sp (fnBody fn)
+
+modifyAtFunc :: FuncLoc -> Path -> (Expr -> Expr) -> FuncDef -> FuncDef
+modifyAtFunc loc path f fn = case loc of
+  LocReturn -> fn {fnReturn = modifyAt path f (fnReturn fn)}
+  LocBody sp -> fn {fnBody = modifyAtStmts sp (modifyAt path f) (fnBody fn)}
 
 unOpSymbol :: UnOp -> String
 unOpSymbol = \case

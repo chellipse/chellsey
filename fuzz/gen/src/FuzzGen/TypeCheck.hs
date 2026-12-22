@@ -4,9 +4,12 @@
 -- assertion on every generated program.
 module FuzzGen.TypeCheck
   ( TypeEnv
+  , FuncEnv
   , TypeError (..)
   , inferType
+  , inferTypeWith
   , checkAnnotations
+  , checkAnnotationsWith
   , checkTypeName
   , baseKindOf
   )
@@ -21,16 +24,21 @@ import FuzzGen.Literal
 
 type TypeEnv = Map String CType
 
+type FuncEnv = Map String FuncSig
+
 data TypeError = TypeError {tePath :: Path, teMessage :: String}
   deriving (Eq, Show)
 
 -- | The type of an expression as written (before array-to-pointer
 -- conversion), computed without reading any 'exprType'.
 inferType :: Target -> TypeEnv -> Expr -> Either TypeError CType
-inferType t env = infer t env []
+inferType t = inferTypeWith t Map.empty
 
-infer :: Target -> TypeEnv -> Path -> Expr -> Either TypeError CType
-infer t env path (Expr _ node) = case node of
+inferTypeWith :: Target -> FuncEnv -> TypeEnv -> Expr -> Either TypeError CType
+inferTypeWith t fenv env = infer t fenv env []
+
+infer :: Target -> FuncEnv -> TypeEnv -> Path -> Expr -> Either TypeError CType
+infer t fenv env path (Expr _ node) = case node of
   Var x -> maybe (bad ("unbound variable " ++ x)) Right (Map.lookup x env)
   Lit s -> case literalTypeOf t s of
     Just (_, k) -> Right (TInt k)
@@ -62,10 +70,23 @@ infer t env path (Expr _ node) = case node of
       _ -> bad ("cast from " ++ show ta ++ " to " ++ show (tnType tn))
   Comma a b -> operand 0 a >> operand 1 b
   SizeofType tn -> either bad (const (Right sizeT)) (checkTypeName tn)
-  SizeofExpr a -> infer t env (path ++ [0]) a >> Right sizeT
+  SizeofExpr a -> infer t fenv env (path ++ [0]) a >> Right sizeT
+  Call f args -> case Map.lookup f fenv of
+    Nothing -> bad ("unbound function " ++ f)
+    Just (FuncSig ret ps) -> do
+      when (length args /= length ps) $
+        bad ("call to " ++ f ++ ": expected " ++ show (length ps) ++ " args, got " ++ show (length args))
+      zipWithM_ checkArg [0 ..] (zip args ps)
+      Right ret
+      where
+        checkArg i (a, pty) = do
+          ta <- operand i a
+          case (ta, pty) of
+            (TInt _, TInt _) -> Right ()
+            _ -> bad ("call to " ++ f ++ " arg " ++ show i ++ ": cannot pass " ++ show ta ++ " to " ++ show pty)
   where
     bad msg = Left (TypeError path msg)
-    operand i e = decay <$> infer t env (path ++ [i]) e
+    operand i e = decay <$> infer t fenv env (path ++ [i]) e
     sizeT = TInt KULong
     isScalar = \case
       TInt _ -> True
@@ -104,10 +125,13 @@ baseKindOf = \case
 
 -- | Check every node's annotation against the inferred type.
 checkAnnotations :: Target -> TypeEnv -> Expr -> Either TypeError ()
-checkAnnotations t env = go []
+checkAnnotations t = checkAnnotationsWith t Map.empty
+
+checkAnnotationsWith :: Target -> FuncEnv -> TypeEnv -> Expr -> Either TypeError ()
+checkAnnotationsWith t fenv env = go []
   where
     go path e = do
-      ty <- infer t env path e
+      ty <- infer t fenv env path e
       unless (ty == exprType e) $
         Left (TypeError path ("annotated " ++ show (exprType e) ++ " but is " ++ show ty))
       zipWithM_ (\i c -> go (path ++ [i]) c) [0 ..] (children e)

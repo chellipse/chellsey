@@ -15,6 +15,8 @@ module FuzzGen.Repair
   , level1
   , level2
   , repairExpr
+  , repairExprWith
+  , repairFuncNode
   )
 where
 
@@ -104,6 +106,14 @@ guardedDivision t c op a b =
         (binary t Eq a' (constExpr t c (kindMin t c)))
         (binary t Eq b' (constExpr t c (-1)))
 
+-- | Apply level-2 repair to a node inside a helper function in 'FuncMap'.
+repairFuncNode :: Target -> FuncMap -> String -> FuncLoc -> Path -> UBKind -> Either String FuncMap
+repairFuncNode t fenv fname loc path kind = case Map.lookup fname fenv of
+  Nothing -> Left ("repair: unknown function " ++ fname)
+  Just fn -> case level2 t =<< subexprAtFunc loc path fn of
+    Just n' -> Right (Map.insert fname (modifyAtFunc loc path (const n') fn) fenv)
+    Nothing -> Left ("no level-2 repair in " ++ fname ++ " for " ++ show kind ++ " at " ++ show (loc, path))
+
 -- | Repair until the expression evaluates without UB. Each UB at a node
 -- escalates that node's level; with probability @skip@ a repair goes
 -- straight to level 2 (so the calibration exercises those forms too).
@@ -114,21 +124,40 @@ repairExpr ::
   Double ->
   Expr ->
   Gen (Either String (Expr, [RepairEvent]))
-repairExpr t tenv venv skip = go (0 :: Int) Map.empty []
+repairExpr t tenv venv skip e =
+  fmap (\(e', _, evs) -> (e', evs)) <$> repairExprWith t Map.empty tenv venv skip e
+
+repairExprWith ::
+  Target ->
+  FuncMap ->
+  TypeEnv ->
+  ValueEnv ->
+  Double ->
+  Expr ->
+  Gen (Either String (Expr, FuncMap, [RepairEvent]))
+repairExprWith t fenv0 tenv venv skip = go (0 :: Int) Map.empty [] fenv0
   where
-    valueOf x = either (const Nothing) Just (evalTyped t tenv venv x)
-    go iter attempts events e
-      | iter > 200 = pure (Left "UB repair did not converge")
-      | otherwise = case eval t tenv venv e of
-          Right _ -> pure (Right (e, reverse events))
+    go iter attempts events fenv e
+      | iter > 300 = pure (Left "UB repair did not converge")
+      | otherwise = case evalWith t fenv tenv venv e of
+          Right _ -> pure (Right (e, fenv, reverse events))
           Left (Unsupported p msg) -> pure (Left ("interpreter: " ++ msg ++ " at " ++ show p))
+          Left (UBInFunc fname loc p kind) -> case repairFuncNode t fenv fname loc p kind of
+            Right fenv' -> go (iter + 1) attempts (RepairEvent 2 kind : events) fenv' e
+            Left err -> pure (Left err)
           Left (UB p kind) -> do
             roll <- choose (0, 1)
-            let tries = Map.findWithDefault (0 :: Int) p attempts
+            let valueOf x = either (const Nothing) Just (evalTypedWith t fenv tenv venv x)
+                tries = Map.findWithDefault (0 :: Int) p attempts
                 firstTry = tries == 0 && roll >= skip
                 l1 = if firstTry then level1 t valueOf kind =<< subexprAt p e else Nothing
                 next lvl n' =
-                  go (iter + 1) (Map.insertWith (+) p 1 attempts) (RepairEvent lvl kind : events) (modifyAt p (const n') e)
+                  go
+                    (iter + 1)
+                    (Map.insertWith (+) p 1 attempts)
+                    (RepairEvent lvl kind : events)
+                    fenv
+                    (modifyAt p (const n') e)
             case (l1, level2 t =<< subexprAt p e) of
               (Just n', _) -> next 1 n'
               (Nothing, Just n') -> next 2 n'

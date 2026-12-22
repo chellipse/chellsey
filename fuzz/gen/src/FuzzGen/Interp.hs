@@ -12,13 +12,20 @@
 -- order is unobservable and only short-circuiting matters.
 module FuzzGen.Interp
   ( ValueEnv
+  , FuncMap
   , UBKind (..)
   , Fault (..)
+  , valueEnvOf
   , eval
+  , evalWith
   , evalTyped
+  , evalTypedWith
+  , evalStmtsWith
   )
 where
 
+import Control.Monad (foldM, when)
+import Data.Bifunctor (first)
 import Data.Bits (shiftR, xor, (.&.), (.|.))
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -28,6 +35,8 @@ import FuzzGen.Literal
 import FuzzGen.TypeCheck
 
 type ValueEnv = Map String Integer
+
+type FuncMap = Map String FuncDef
 
 data UBKind
   = SignedOverflow
@@ -41,17 +50,38 @@ data UBKind
 
 data Fault
   = UB Path UBKind
+  | UBInFunc String FuncLoc Path UBKind
   | Unsupported Path String
   deriving (Eq, Show)
 
+-- | Variable values: each initializer evaluated and converted to the
+-- variable's type (6.7.10, as by assignment).
+valueEnvOf :: Target -> [VarDecl] -> Either String ValueEnv
+valueEnvOf t vs = Map.fromList . concat <$> mapM one vs
+  where
+    one (VarDecl x (TypeName _ (TInt k)) (Just e) _) = case eval t Map.empty Map.empty e of
+      Right v -> Right [(x, convertTo t k v)]
+      Left f -> Left ("initializer of " ++ x ++ ": " ++ show f)
+    one _ = Right []
+
 -- | The value of an integer expression, in range of its type.
 eval :: Target -> TypeEnv -> ValueEnv -> Expr -> Either Fault Integer
-eval t tenv venv e = fst <$> evalTyped t tenv venv e
+eval t = evalWith t Map.empty
+
+evalWith :: Target -> FuncMap -> TypeEnv -> ValueEnv -> Expr -> Either Fault Integer
+evalWith t fenv tenv venv e = fst <$> evalTypedWith t fenv tenv venv e
 
 -- | The value and its integer kind.
 evalTyped :: Target -> TypeEnv -> ValueEnv -> Expr -> Either Fault (Integer, IntKind)
-evalTyped t tenv venv = ev []
+evalTyped t = evalTypedWith t Map.empty
+
+evalTypedWith :: Target -> FuncMap -> TypeEnv -> ValueEnv -> Expr -> Either Fault (Integer, IntKind)
+evalTypedWith t = evalTypedFuel t 64
+
+evalTypedFuel :: Target -> Int -> FuncMap -> TypeEnv -> ValueEnv -> Expr -> Either Fault (Integer, IntKind)
+evalTypedFuel t fuel fenv tenv venv = ev []
   where
+    fsigs = Map.map funcSig fenv
     ev :: Path -> Expr -> Either Fault (Integer, IntKind)
     ev path (Expr _ node) = case node of
       Var x -> case (Map.lookup x tenv, Map.lookup x venv) of
@@ -94,14 +124,20 @@ evalTyped t tenv venv = ev []
           ty -> unsupported ("cast to " ++ show ty)
       Comma a b -> ev (path ++ [0]) a >> ev (path ++ [1]) b
       SizeofType tn -> Right (sizeOf t (tnType tn), KULong)
-      SizeofExpr a -> case inferType t tenv a of
+      SizeofExpr a -> case inferTypeWith t fsigs tenv a of
         Right ty -> Right (sizeOf t ty, KULong)
         Left err -> unsupported (teMessage err)
+      Call fname args -> do
+        when (fuel <= 0) (unsupported ("call depth limit exceeded at " ++ fname))
+        fn <- maybe (unsupported ("unbound function " ++ fname)) Right (Map.lookup fname fenv)
+        when (length args /= length (fnParams fn)) (unsupported ("arity mismatch in call to " ++ fname))
+        argVals <- mapM (\(i, a) -> fst <$> ev (path ++ [i]) a) (zip [0 ..] args)
+        evalFunc t (fuel - 1) fenv fn argVals
       where
         unsupported msg = Left (Unsupported path msg)
         ub kind = Left (UB path kind)
         truth b = (if b then 1 else 0, KInt)
-        staticKind i x = case decay <$> inferType t tenv x of
+        staticKind i x = case decay <$> inferTypeWith t fsigs tenv x of
           Right (TInt k) -> Right k
           _ -> Left (Unsupported (path ++ [i]) "non-integer ?: arm")
         -- A signed result must be representable (6.5p5); unsigned wraps.
@@ -152,3 +188,76 @@ evalTyped t tenv venv = ev []
           Ge -> x >= y
           Eq -> x == y
           _ -> x /= y
+
+evalFunc :: Target -> Int -> FuncMap -> FuncDef -> [Integer] -> Either Fault (Integer, IntKind)
+evalFunc t fuel fenv fn argVals = do
+  let paramEnv = [(p, tnType tn) | (p, tn) <- fnParams fn]
+      varEnv = [(vdName v, tnType (vdTypeName v)) | v <- fnVars fn]
+      tenv' = Map.fromList (paramEnv ++ varEnv)
+      paramVals = Map.fromList [(p, convertTo t k v) | ((p, TypeName _ (TInt k)), v) <- zip (fnParams fn) argVals]
+  initVals <- either (Left . Unsupported []) Right (valueEnvOf t (fnVars fn))
+  let venv0 = Map.union initVals paramVals
+  (venv1, _) <- evalStmtsFuel t fuel fenv tenv' venv0 (Just (fnName fn)) (fnBody fn)
+  (rv, _) <-
+    first (wrapRet (fnName fn)) $
+      evalTypedFuel t fuel fenv tenv' venv1 (fnReturn fn)
+  case tnType (fnRet fn) of
+    TInt rk -> Right (convertTo t rk rv, rk)
+    ty -> Left (Unsupported [] ("non-integer return type " ++ show ty))
+  where
+    wrapRet name = \case
+      UB p k -> UBInFunc name LocReturn p k
+      err -> err
+
+evalStmtsWith ::
+  Target ->
+  FuncMap ->
+  TypeEnv ->
+  ValueEnv ->
+  [Stmt] ->
+  Either String (ValueEnv, [Integer])
+evalStmtsWith t fenv tenv venv ss =
+  first show (evalStmtsFuel t 64 fenv tenv venv Nothing ss)
+
+evalStmtsFuel ::
+  Target ->
+  Int ->
+  FuncMap ->
+  TypeEnv ->
+  ValueEnv ->
+  Maybe String ->
+  [Stmt] ->
+  Either Fault (ValueEnv, [Integer])
+evalStmtsFuel t fuel fenv tenv venv0 mfn ss0 = go [] venv0 (zip [0 ..] ss0)
+  where
+    wrapS f = \case
+      UBInFunc fn (LocBody sp) p k | Just fn == mfn -> UBInFunc fn (LocBody (f sp)) p k
+      err -> err
+    wrapE sp = \case
+      UB p k -> maybe (UB p k) (\fn -> UBInFunc fn (LocBody sp) p k) mfn
+      err -> err
+    evalE sp te ve e = first (wrapE sp) (evalTypedFuel t fuel fenv te ve e)
+    go acc venv [] = Right (venv, reverse acc)
+    go acc venv ((i, s) : ss) = case s of
+      SPrint e -> do
+        (v, _) <- evalE (AtStmt i SubExpr) tenv venv e
+        go (convertTo t KULLong v : acc) venv ss
+      SAssign x e -> case Map.lookup x tenv of
+        Just (TInt k) -> do
+          (v, _) <- evalE (AtStmt i SubExpr) tenv venv e
+          go acc (Map.insert x (convertTo t k v) venv) ss
+        _ -> Left (Unsupported [] ("assignment to non-integer " ++ x))
+      SIf c ts es -> do
+        (vc, _) <- evalE (AtStmt i SubCond) tenv venv c
+        let (branch, mkSub) = if vc /= 0 then (ts, SubThen) else (es, SubElse)
+        (venv', out) <- first (wrapS (AtStmt i . mkSub)) (evalStmtsFuel t fuel fenv tenv venv mfn branch)
+        go (reverse out ++ acc) venv' ss
+      SFor iv n body -> do
+        let tenv' = Map.insert iv (TInt KInt) tenv
+            step (v0, o0) iter = do
+              (v1, o1) <-
+                first (wrapS (AtStmt i . SubLoop)) $
+                  evalStmtsFuel t fuel fenv tenv' (Map.insert iv (toInteger iter) v0) mfn body
+              Right (Map.delete iv v1, reverse o1 ++ o0)
+        (venv', acc') <- foldM step (venv, acc) [0 .. n - 1]
+        go acc' venv' ss

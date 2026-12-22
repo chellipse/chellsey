@@ -52,7 +52,9 @@ data Env = Env
   { envTarget :: Target
   , envConfig :: GenConfig
   , envVars :: [(String, CType)]
+  , envFuncs :: [(String, FuncSig)]
   , envDepth :: Int
+  , envCallBudget :: Int
   }
 
 deeper :: Env -> Env
@@ -82,10 +84,14 @@ genInt env k
     promoted = promote t k == k
     pairs = [(a, b) | a <- allKinds, b <- allKinds, usualArith t a b == k]
     ptrs = if cfgPointers (envConfig env) then pointerTypes env else []
+    matchingFuncs = [(f, sig) | (f, sig) <- envFuncs env, fsRet sig == ty]
+    canCall = envCallBudget env > 0 && not (null (envFuncs env))
     productions =
       [ (3, leafInt env k)
       , (2, castFrom sub k)
       , (1, Expr ty <$> (Comma <$> (genKind >>= genInt sub) <*> genInt sub k))
+      , (if canCall && not (null matchingFuncs) then 5 else 0, genCall sub matchingFuncs)
+      , (if canCall && null matchingFuncs then 2 else 0, genCastCall sub k (envFuncs env))
       , (if promoted then 2 else 0, genUnary sub k)
       , (if promoted then 2 else 0, genShift sub k)
       , (if null pairs then 0 else 6, genArith sub k pairs)
@@ -124,6 +130,25 @@ castFrom env k = do
   a <- genKind >>= genInt env
   tn <- genSpelling k
   pure (Expr (TInt k) (Cast (TypeName tn (TInt k)) a))
+
+genCall :: Env -> [(String, FuncSig)] -> Gen Expr
+genCall env fs = do
+  (f, FuncSig ret ps) <- elements fs
+  let argDepth = if length ps > 4 then min (envDepth env) 1 else min (envDepth env) 2
+      argEnv = env {envDepth = argDepth, envCallBudget = envCallBudget env - 1}
+  args <- mapM (genArg argEnv) ps
+  pure (Expr ret (Call f args))
+  where
+    genArg aenv (TInt pk) = do
+      ak <- frequency [(1, pure pk), (1, genKind)]
+      genInt aenv ak
+    genArg _ ty = error ("genCall: non-integer param " ++ show ty)
+
+genCastCall :: Env -> IntKind -> [(String, FuncSig)] -> Gen Expr
+genCastCall env k fs = do
+  c <- genCall env fs
+  tn <- genSpelling k
+  pure (Expr (TInt k) (Cast (TypeName tn (TInt k)) c))
 
 -- | -, + and ~ yield the promoted operand type.
 genUnary :: Env -> IntKind -> Gen Expr

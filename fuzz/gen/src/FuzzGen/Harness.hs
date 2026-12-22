@@ -381,6 +381,7 @@ nodeLabel (Expr _ n) = case n of
   Comma _ _ -> "comma"
   SizeofType _ -> "sizeof(type)"
   SizeofExpr _ -> "sizeof-expr"
+  Call _ _ -> "call"
 
 -- | Before trusting "zero UBSan reports", show that each sanitized build
 -- does report a known signed overflow.
@@ -427,11 +428,11 @@ testSeed tc opts compilers root say seed = do
       pure
         emptyStats
           { stPrograms = 1
-          , stExprs = length (progExprs prog)
+          , stExprs = length (allProgExprs prog)
           , stProbes = if optMode opts == Calibrate then length (probeExprs (grProbe gr)) else 0
           , stRuns = Map.fromList [(ccName c, 1) | c <- compilers]
           , stRepairs = Map.fromListWith (+) [((reLevel r, reKind r), 1) | r <- grRepairs gr]
-          , stNodes = Map.fromListWith (+) [(nodeLabel n, 1) | e <- progExprs prog, (_, n) <- universe e]
+          , stNodes = Map.fromListWith (+) [(nodeLabel n, 1) | e <- allProgExprs prog, (_, n) <- universe e]
           , stFindings = allFindings
           }
   where
