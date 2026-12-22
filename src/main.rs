@@ -964,8 +964,8 @@ fn compile(
     }
 
     let encoded = backend::encode(machine);
-    let obj = backend::emit_object(&encoded)?;
-    std::fs::write(out, obj)?;
+    let file = std::fs::File::create(out)?;
+    backend::write_object(&encoded, file)?;
 
     Ok(Some(libatomic))
 }

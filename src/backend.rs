@@ -15,5 +15,5 @@ pub use machine::{
     DataRelocRecord, DataSection, EncodedData, EncodedFunc, EncodedProgram, InstSink, MFunc, MInst,
     MProgram, Reloc, RelocKind, encode_program as encode, render_asm,
 };
-pub use object::emit_object;
+pub use object::{emit_object, write_object};
 pub use select::{FrameLayout, select_program as select};

@@ -2,292 +2,641 @@
 //! relocation records without consulting IR or selecting instructions.
 
 use std::collections::HashMap;
+use std::io;
 
-use object::write::{
-    Object, Relocation, SectionId, StandardSection, Symbol, SymbolId, SymbolSection,
-};
-use object::{
-    Architecture, BinaryFormat, Endianness, RelocationEncoding, RelocationFlags, RelocationKind,
-    SectionFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope, elf,
-};
+use object::write::elf::{FileHeader, Rel, SectionHeader, SectionIndex, Sym, SymbolIndex, Writer};
+use object::write::{StringId, WritableBuffer};
+use object::{Endianness, elf};
 
 use super::machine::{DataSection, EncodedFunc, EncodedProgram, FrameEvent, Reg, RelocKind};
 use crate::types::{DataChunk, Linkage};
 
-fn append_chunks(obj: &mut Object<'_>, sec: SectionId, chunks: &[DataChunk], align: u64) -> u64 {
-    const ZEROS: [u8; 65536] = [0; 65536];
-    let mut base = None;
-    let mut next_align = align;
-    for chunk in chunks {
-        match chunk {
-            DataChunk::Bytes(bytes) => {
-                let off = obj.append_section_data(sec, bytes, next_align);
-                base.get_or_insert(off);
-                next_align = 1;
-            }
-            &DataChunk::Zero(mut n) => {
-                while n > 0 {
-                    let k = n.min(ZEROS.len());
-                    let off = obj.append_section_data(sec, &ZEROS[..k], next_align);
-                    base.get_or_insert(off);
-                    next_align = 1;
-                    n -= k;
-                }
-            }
-        }
-    }
-    base.unwrap_or_else(|| obj.append_section_data(sec, &[], align))
+/// Streaming `WritableBuffer` backed by an `io::Write` that writes zero runs
+/// from a fixed stack/static buffer without allocating the object image.
+struct StreamBuf<W> {
+    writer: W,
+    len: usize,
+    err: Option<io::Error>,
 }
 
-fn symbol_scope(linkage: Linkage) -> SymbolScope {
-    match linkage {
-        // External-linkage symbols must be GLOBAL DEFAULT (`Dynamic`), not
-        // `Linkage` which `object` writes as STV_HIDDEN.
-        Linkage::External => SymbolScope::Dynamic,
-        Linkage::Internal => SymbolScope::Compilation,
+impl<W: io::Write> StreamBuf<W> {
+    fn new(writer: W) -> Self {
+        Self { writer, len: 0, err: None }
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        if let Some(err) = self.err {
+            return Err(err);
+        }
+        self.writer.flush()
+    }
+}
+
+impl<W: io::Write> WritableBuffer for StreamBuf<W> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn reserve(&mut self, _size: usize) -> Result<(), ()> {
+        Ok(())
+    }
+
+    fn resize(&mut self, new_len: usize) {
+        const ZERO_BUF: [u8; 65536] = [0; 65536];
+        debug_assert!(self.len <= new_len);
+        let mut remaining = new_len - self.len;
+        while remaining > 0 {
+            let chunk = remaining.min(ZERO_BUF.len());
+            self.write_bytes(&ZERO_BUF[..chunk]);
+            remaining -= chunk;
+        }
+    }
+
+    fn write_bytes(&mut self, val: &[u8]) {
+        if self.err.is_none()
+            && let Err(e) = self.writer.write_all(val)
+        {
+            self.err = Some(e);
+        }
+        self.len += val.len();
+    }
+}
+
+fn align_up(val: u64, align: u64) -> u64 {
+    let align = align.max(1);
+    debug_assert!(align.is_power_of_two());
+    (val + align - 1) & !(align - 1)
+}
+
+fn def_bind(linkage: Linkage, weak: bool) -> u8 {
+    if weak {
+        elf::STB_WEAK
+    } else if linkage == Linkage::Internal {
+        elf::STB_LOCAL
+    } else {
+        elf::STB_GLOBAL
+    }
+}
+
+struct PendingReloc {
+    offset: u64,
+    sym_slot: usize,
+    r_type: u32,
+    addend: i64,
+}
+
+struct PendingSym<'a> {
+    name: Option<&'a str>,
+    section: Option<usize>,
+    st_bind: u8,
+    st_type: u8,
+    st_value: u64,
+    st_size: u64,
+}
+
+enum SectionBody {
+    Text,
+    NoteGnuStack,
+    EhFrame(Vec<u8>),
+    Data { items: Vec<(usize, u64)>, jump_tables: Vec<(u64, u64)> },
+    Nobits,
+}
+
+struct PendingSection {
+    name: &'static [u8],
+    rela_name: &'static [u8],
+    sh_type: u32,
+    sh_flags: u64,
+    align: u64,
+    size: u64,
+    body: SectionBody,
+    relocs: Vec<PendingReloc>,
+    index: SectionIndex,
+    offset: usize,
+    name_id: Option<StringId>,
+    rela_name_id: Option<StringId>,
+    rela_offset: usize,
+}
+
+impl PendingSection {
+    fn new(
+        name: &'static [u8],
+        rela_name: &'static [u8],
+        sh_type: u32,
+        sh_flags: u64,
+        align: u64,
+        body: SectionBody,
+    ) -> Self {
+        Self {
+            name,
+            rela_name,
+            sh_type,
+            sh_flags,
+            align,
+            size: 0,
+            body,
+            relocs: Vec::new(),
+            index: SectionIndex(0),
+            offset: 0,
+            name_id: None,
+            rela_name_id: None,
+            rela_offset: 0,
+        }
+    }
+
+    fn is_nobits(&self) -> bool {
+        matches!(self.body, SectionBody::Nobits)
     }
 }
 
 pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
-    let mut obj = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
-    let text = obj.section_id(StandardSection::Text);
-    // Mark the object as not requiring an executable stack (empty SHT_PROGBITS
-    // section with zero flags, matching `.section .note.GNU-stack,"",@progbits`).
-    obj.add_section(
-        Vec::new(),
-        b".note.GNU-stack".to_vec(),
-        SectionKind::Metadata,
-    );
+    let mut out = Vec::new();
+    write_object_buf(encoded, &mut out)?;
+    Ok(out)
+}
 
-    // Pass 1: place every function and defined data object so intra-TU
-    // relocations find their target symbol in pass 2.
-    let mut sym_of: HashMap<&str, SymbolId> = HashMap::new();
+pub fn write_object<W: io::Write>(encoded: &EncodedProgram, out: W) -> anyhow::Result<()> {
+    let mut buf = StreamBuf::new(io::BufWriter::with_capacity(64 * 1024, out));
+    write_object_buf(encoded, &mut buf)?;
+    buf.finish()?;
+    Ok(())
+}
+
+fn write_object_buf<'a>(
+    encoded: &'a EncodedProgram,
+    buffer: &mut dyn WritableBuffer,
+) -> anyhow::Result<()> {
+    let mut sections: Vec<PendingSection> = vec![
+        PendingSection::new(
+            b".text",
+            b".rela.text",
+            elf::SHT_PROGBITS,
+            u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR),
+            1,
+            SectionBody::Text,
+        ),
+        // Mark the object as not requiring an executable stack (empty
+        // SHT_PROGBITS section with zero flags, matching
+        // `.section .note.GNU-stack,"",@progbits`).
+        PendingSection::new(
+            b".note.GNU-stack",
+            b"",
+            elf::SHT_PROGBITS,
+            0,
+            1,
+            SectionBody::NoteGnuStack,
+        ),
+    ];
+    let text_sec = 0usize;
+
+    // Pass 1: lay out functions and defined data objects and collect symbols
+    // so intra-TU relocations resolve in pass 2.
+    let mut symbols: Vec<PendingSym<'_>> = Vec::new();
+    let mut sym_of: HashMap<&str, usize> = HashMap::new();
     let mut func_bases: Vec<u64> = Vec::with_capacity(encoded.funcs.len());
     for func in &encoded.funcs {
         if sym_of.contains_key(func.name.as_str()) {
             anyhow::bail!("duplicate defined symbol `{}`", func.name);
         }
-        let base = obj.append_section_data(text, &func.bytes, 16);
-        let sym = obj.add_symbol(Symbol {
-            name: func.name.as_bytes().to_vec(),
-            value: base,
-            size: func.bytes.len() as u64,
-            kind: SymbolKind::Text,
-            scope: symbol_scope(func.linkage),
-            weak: func.weak,
-            section: SymbolSection::Section(text),
-            flags: SymbolFlags::None,
+        let text = &mut sections[text_sec];
+        let base = align_up(text.size, 16);
+        text.align = text.align.max(16);
+        text.size = base + func.bytes.len() as u64;
+        let slot = symbols.len();
+        symbols.push(PendingSym {
+            name: Some(&func.name),
+            section: Some(text_sec),
+            st_bind: def_bind(func.linkage, func.weak),
+            st_type: elf::STT_FUNC,
+            st_value: base,
+            st_size: func.bytes.len() as u64,
         });
-        sym_of.insert(&func.name, sym);
+        sym_of.insert(&func.name, slot);
         func_bases.push(base);
     }
-    emit_eh_frame(&mut obj, text, &encoded.funcs, &func_bases)?;
 
-    let mut data_sec: Option<SectionId> = None;
-    let mut rodata_sec: Option<SectionId> = None;
-    let mut bss_sec: Option<SectionId> = None;
-    let mut tdata_sec: Option<SectionId> = None;
-    let mut tbss_sec: Option<SectionId> = None;
-    let mut data_places: Vec<(SectionId, u64)> = Vec::with_capacity(encoded.data.len());
-    for item in &encoded.data {
+    let eh_info = build_eh_frame(&encoded.funcs, &func_bases)?;
+    let (eh_sec, eh_locs) = match eh_info {
+        Some((eh_bytes, locs)) => {
+            let idx = sections.len();
+            let mut sec = PendingSection::new(
+                b".eh_frame",
+                b".rela.eh_frame",
+                elf::SHT_X86_64_UNWIND,
+                u64::from(elf::SHF_ALLOC),
+                8,
+                SectionBody::EhFrame(eh_bytes),
+            );
+            sec.size = match &sec.body {
+                SectionBody::EhFrame(b) => b.len() as u64,
+                _ => 0,
+            };
+            sections.push(sec);
+            (Some(idx), locs)
+        }
+        None => (None, Vec::new()),
+    };
+
+    let mut data_secs: [Option<usize>; 5] = [None; 5];
+    let ensure_data_sec = |kind: DataSection,
+                           slots: &mut [Option<usize>; 5],
+                           sections: &mut Vec<PendingSection>|
+     -> usize {
+        *slots[kind as usize].get_or_insert_with(|| {
+            let alloc = u64::from(elf::SHF_ALLOC);
+            let rw = u64::from(elf::SHF_ALLOC | elf::SHF_WRITE);
+            let tls = rw | u64::from(elf::SHF_TLS);
+            let data_body = || SectionBody::Data { items: Vec::new(), jump_tables: Vec::new() };
+            let (name, rela, sh_type, sh_flags, body) = match kind {
+                DataSection::Data => (
+                    &b".data"[..],
+                    &b".rela.data"[..],
+                    elf::SHT_PROGBITS,
+                    rw,
+                    data_body(),
+                ),
+                DataSection::Rodata => (
+                    &b".rodata"[..],
+                    &b".rela.rodata"[..],
+                    elf::SHT_PROGBITS,
+                    alloc,
+                    data_body(),
+                ),
+                DataSection::Bss => (
+                    &b".bss"[..],
+                    &b""[..],
+                    elf::SHT_NOBITS,
+                    rw,
+                    SectionBody::Nobits,
+                ),
+                DataSection::Tdata => (
+                    &b".tdata"[..],
+                    &b".rela.tdata"[..],
+                    elf::SHT_PROGBITS,
+                    tls,
+                    data_body(),
+                ),
+                DataSection::Tbss => (
+                    &b".tbss"[..],
+                    &b""[..],
+                    elf::SHT_NOBITS,
+                    tls,
+                    SectionBody::Nobits,
+                ),
+            };
+            let pos = sections.len();
+            sections.push(PendingSection::new(name, rela, sh_type, sh_flags, 1, body));
+            pos
+        })
+    };
+
+    let mut data_places: Vec<(usize, u64)> = Vec::with_capacity(encoded.data.len());
+    for (item_idx, item) in encoded.data.iter().enumerate() {
         if sym_of.contains_key(item.name.as_str()) {
             anyhow::bail!("duplicate defined symbol `{}`", item.name);
         }
         let align = item.align as u64;
-        let (sec, base, kind) = match item.section {
-            DataSection::Data => {
-                let sec = *data_sec.get_or_insert_with(|| obj.section_id(StandardSection::Data));
-                (
-                    sec,
-                    append_chunks(&mut obj, sec, &item.chunks, align),
-                    SymbolKind::Data,
-                )
-            }
-            DataSection::Rodata => {
-                let sec = *rodata_sec
-                    .get_or_insert_with(|| obj.section_id(StandardSection::ReadOnlyData));
-                (
-                    sec,
-                    append_chunks(&mut obj, sec, &item.chunks, align),
-                    SymbolKind::Data,
-                )
-            }
-            DataSection::Bss => {
-                let sec = *bss_sec
-                    .get_or_insert_with(|| obj.section_id(StandardSection::UninitializedData));
-                (
-                    sec,
-                    obj.append_section_bss(sec, item.size as u64, align),
-                    SymbolKind::Data,
-                )
-            }
-            DataSection::Tdata => {
-                let sec = *tdata_sec.get_or_insert_with(|| obj.section_id(StandardSection::Tls));
-                (
-                    sec,
-                    append_chunks(&mut obj, sec, &item.chunks, align),
-                    SymbolKind::Tls,
-                )
-            }
-            DataSection::Tbss => {
-                let sec = *tbss_sec
-                    .get_or_insert_with(|| obj.section_id(StandardSection::UninitializedTls));
-                (
-                    sec,
-                    obj.append_section_bss(sec, item.size as u64, align),
-                    SymbolKind::Tls,
-                )
-            }
+        let sec_slot = ensure_data_sec(item.section, &mut data_secs, &mut sections);
+        let st_type = match item.section {
+            DataSection::Tdata | DataSection::Tbss => elf::STT_TLS,
+            _ => elf::STT_OBJECT,
         };
-        let sym = obj.add_symbol(Symbol {
-            name: item.name.as_bytes().to_vec(),
-            value: base,
-            size: item.size as u64,
-            kind,
-            scope: symbol_scope(item.linkage),
-            weak: item.weak,
-            section: SymbolSection::Section(sec),
-            flags: SymbolFlags::None,
+        let sec = &mut sections[sec_slot];
+        let base = align_up(sec.size, align);
+        sec.align = sec.align.max(align);
+        sec.size = base + item.size as u64;
+        if let SectionBody::Data { items, .. } = &mut sec.body {
+            items.push((item_idx, base));
+        }
+        let slot = symbols.len();
+        symbols.push(PendingSym {
+            name: Some(&item.name),
+            section: Some(sec_slot),
+            st_bind: def_bind(item.linkage, item.weak),
+            st_type,
+            st_value: base,
+            st_size: item.size as u64,
         });
-        sym_of.insert(&item.name, sym);
-        data_places.push((sec, base));
+        sym_of.insert(&item.name, slot);
+        data_places.push((sec_slot, base));
     }
 
-    // Pass 2: emit relocations for functions and initialized data.
-    for (func, base) in encoded.funcs.iter().zip(func_bases) {
+    // Lazily create STT_SECTION symbols only for sections referenced by relocs.
+    let mut text_sec_sym: Option<usize> = None;
+    let mut rodata_sec_sym: Option<usize> = None;
+    let get_sec_sym = |slot: &mut Option<usize>, sec_idx: usize, syms: &mut Vec<PendingSym<'_>>| {
+        *slot.get_or_insert_with(|| {
+            let s = syms.len();
+            syms.push(PendingSym {
+                name: None,
+                section: Some(sec_idx),
+                st_bind: elf::STB_LOCAL,
+                st_type: elf::STT_SECTION,
+                st_value: 0,
+                st_size: 0,
+            });
+            s
+        })
+    };
+
+    if let Some(eh_idx) = eh_sec {
+        let code_sym = get_sec_sym(&mut text_sec_sym, text_sec, &mut symbols);
+        for (offset, addend) in eh_locs {
+            // S + A - P points from the field itself to the function's first byte.
+            sections[eh_idx].relocs.push(PendingReloc {
+                offset,
+                sym_slot: code_sym,
+                r_type: elf::R_X86_64_PC32,
+                addend,
+            });
+        }
+    }
+
+    let undef_sym = |name: &'a str,
+                     st_type: u8,
+                     sym_of: &mut HashMap<&'a str, usize>,
+                     symbols: &mut Vec<PendingSym<'a>>|
+     -> usize {
+        *sym_of.entry(name).or_insert_with(|| {
+            let weak = encoded.weak_undefined.iter().any(|n| n == name);
+            let slot = symbols.len();
+            symbols.push(PendingSym {
+                name: Some(name),
+                section: None,
+                st_bind: if weak { elf::STB_WEAK } else { elf::STB_GLOBAL },
+                st_type,
+                st_value: 0,
+                st_size: 0,
+            });
+            slot
+        })
+    };
+
+    // Pass 2: emit relocations for functions, jump tables, and initialized data.
+    for (func, func_base) in encoded.funcs.iter().zip(func_bases.iter().copied()) {
         if !func.jump_tables.is_empty() {
-            let rodata =
-                *rodata_sec.get_or_insert_with(|| obj.section_id(StandardSection::ReadOnlyData));
-            emit_jump_tables(&mut obj, text, rodata, func, base)?;
+            let rodata = ensure_data_sec(DataSection::Rodata, &mut data_secs, &mut sections);
+            let code_sym = get_sec_sym(&mut text_sec_sym, text_sec, &mut symbols);
+            let data_sym = get_sec_sym(&mut rodata_sec_sym, rodata, &mut symbols);
+            for table in &func.jump_tables {
+                let len = 4 * table.targets.len() as u64;
+                let base = {
+                    let sec = &mut sections[rodata];
+                    let base = align_up(sec.size, 4);
+                    sec.align = sec.align.max(4);
+                    sec.size = base + len;
+                    if let SectionBody::Data { jump_tables, .. } = &mut sec.body {
+                        jump_tables.push((base, len));
+                    }
+                    base
+                };
+                sections[text_sec].relocs.push(PendingReloc {
+                    offset: func_base + table.displacement as u64,
+                    sym_slot: data_sym,
+                    r_type: elf::R_X86_64_PC32,
+                    addend: base as i64 - 4,
+                });
+                for (i, &target) in table.targets.iter().enumerate() {
+                    let entry = i as u64 * 4;
+                    // PC32 subtracts the entry address. Add its offset in the table
+                    // so every entry measures from the same table base.
+                    sections[rodata].relocs.push(PendingReloc {
+                        offset: base + entry,
+                        sym_slot: code_sym,
+                        r_type: elf::R_X86_64_PC32,
+                        addend: (func_base + target as u64 + entry) as i64,
+                    });
+                }
+            }
         }
         for reloc in &func.relocs {
             // a GOT load names a function or a data object alike, so its
             // undefined symbol is untyped (STT_NOTYPE), as gcc emits them
-            let undef_kind = match reloc.kind {
-                RelocKind::PltRel32 => SymbolKind::Text,
-                RelocKind::PcRel32 => SymbolKind::Data,
-                RelocKind::GotPcRelX => SymbolKind::Unknown,
-                RelocKind::Tpoff32 | RelocKind::GotTpoff => SymbolKind::Tls,
+            let undef_type = match reloc.kind {
+                RelocKind::PltRel32 => elf::STT_FUNC,
+                RelocKind::PcRel32 => elf::STT_OBJECT,
+                RelocKind::GotPcRelX => elf::STT_NOTYPE,
+                RelocKind::Tpoff32 | RelocKind::GotTpoff => elf::STT_TLS,
             };
-            let target = *sym_of.entry(reloc.symbol.as_str()).or_insert_with(|| {
-                obj.add_symbol(Symbol {
-                    name: reloc.symbol.as_bytes().to_vec(),
-                    value: 0,
-                    size: 0,
-                    kind: undef_kind,
-                    scope: SymbolScope::Dynamic,
-                    weak: encoded
-                        .weak_undefined
-                        .iter()
-                        .any(|n| n == reloc.symbol.as_str()),
-                    section: SymbolSection::Undefined,
-                    flags: SymbolFlags::None,
-                })
+            let target = undef_sym(&reloc.symbol, undef_type, &mut sym_of, &mut symbols);
+            let r_type = match reloc.kind {
+                RelocKind::PltRel32 => elf::R_X86_64_PLT32,
+                RelocKind::PcRel32 => elf::R_X86_64_PC32,
+                RelocKind::GotPcRelX => elf::R_X86_64_REX_GOTPCRELX,
+                RelocKind::Tpoff32 => elf::R_X86_64_TPOFF32,
+                RelocKind::GotTpoff => elf::R_X86_64_GOTTPOFF,
+            };
+            sections[text_sec].relocs.push(PendingReloc {
+                offset: func_base + reloc.offset as u64,
+                sym_slot: target,
+                r_type,
+                addend: reloc.addend,
             });
-            let generic = |kind| RelocationFlags::Generic {
-                kind,
-                encoding: RelocationEncoding::Generic,
-                size: 32,
-            };
-            let flags = match reloc.kind {
-                RelocKind::PltRel32 => generic(RelocationKind::PltRelative),
-                RelocKind::PcRel32 => generic(RelocationKind::Relative),
-                RelocKind::GotPcRelX => {
-                    RelocationFlags::Elf { r_type: object::elf::R_X86_64_REX_GOTPCRELX }
-                }
-                RelocKind::Tpoff32 => {
-                    RelocationFlags::Elf { r_type: object::elf::R_X86_64_TPOFF32 }
-                }
-                RelocKind::GotTpoff => {
-                    RelocationFlags::Elf { r_type: object::elf::R_X86_64_GOTTPOFF }
-                }
-            };
-            obj.add_relocation(
-                text,
-                Relocation {
-                    offset: base + reloc.offset as u64,
-                    symbol: target,
-                    addend: reloc.addend,
-                    flags,
-                },
-            )?;
         }
     }
 
-    for (item, (sec, base)) in encoded.data.iter().zip(data_places) {
+    for (item, (sec_slot, base)) in encoded.data.iter().zip(data_places) {
         for reloc in &item.relocs {
             // an undefined object or function alike: untyped, as gcc emits it
-            let target = *sym_of.entry(reloc.symbol.as_str()).or_insert_with(|| {
-                obj.add_symbol(Symbol {
-                    name: reloc.symbol.as_bytes().to_vec(),
-                    value: 0,
-                    size: 0,
-                    kind: SymbolKind::Unknown,
-                    scope: SymbolScope::Dynamic,
-                    weak: encoded
-                        .weak_undefined
-                        .iter()
-                        .any(|n| n == reloc.symbol.as_str()),
-                    section: SymbolSection::Undefined,
-                    flags: SymbolFlags::None,
-                })
+            let target = undef_sym(&reloc.symbol, elf::STT_NOTYPE, &mut sym_of, &mut symbols);
+            sections[sec_slot].relocs.push(PendingReloc {
+                offset: base + reloc.offset as u64,
+                sym_slot: target,
+                r_type: elf::R_X86_64_64,
+                addend: reloc.addend,
             });
-            obj.add_relocation(
-                sec,
-                Relocation {
-                    offset: base + reloc.offset as u64,
-                    symbol: target,
-                    addend: reloc.addend,
-                    flags: RelocationFlags::Generic {
-                        kind: RelocationKind::Absolute,
-                        encoding: RelocationEncoding::Generic,
-                        size: 64,
+        }
+    }
+
+    // Phase 1 of ELF writer: reserve indices, string table entries, and file offsets.
+    let mut writer = Writer::new(Endianness::Little, true, buffer);
+    writer.reserve_file_header();
+    for sec in &mut sections {
+        sec.index = writer.reserve_section_index();
+        sec.offset = if sec.is_nobits() {
+            writer.reserve(0, 1)
+        } else {
+            writer.reserve(sec.size as usize, sec.align as usize)
+        };
+        sec.name_id = Some(writer.add_section_name(sec.name));
+        if !sec.relocs.is_empty() {
+            writer.reserve_section_index();
+            sec.rela_name_id = Some(writer.add_section_name(sec.rela_name));
+        }
+    }
+
+    let mut sym_indices: Vec<SymbolIndex> = vec![SymbolIndex(0); symbols.len()];
+    let mut sym_name_ids: Vec<Option<StringId>> = vec![None; symbols.len()];
+    writer.reserve_null_symbol_index();
+    for (i, sym) in symbols.iter().enumerate() {
+        if sym.st_bind == elf::STB_LOCAL {
+            sym_indices[i] = writer.reserve_symbol_index(sym.section.map(|s| sections[s].index));
+        }
+    }
+    let symtab_num_local = writer.symbol_count();
+    for (i, sym) in symbols.iter().enumerate() {
+        if sym.st_bind != elf::STB_LOCAL {
+            sym_indices[i] = writer.reserve_symbol_index(sym.section.map(|s| sections[s].index));
+        }
+    }
+    for (i, sym) in symbols.iter().enumerate() {
+        if let Some(name) = sym.name
+            && !name.is_empty()
+        {
+            sym_name_ids[i] = Some(writer.add_string(name.as_bytes()));
+        }
+    }
+
+    writer.reserve_symtab_section_index();
+    writer.reserve_symtab();
+    if writer.symtab_shndx_needed() {
+        writer.reserve_symtab_shndx_section_index();
+    }
+    writer.reserve_symtab_shndx();
+    writer.reserve_strtab_section_index();
+    writer.reserve_strtab();
+
+    for sec in &mut sections {
+        if !sec.relocs.is_empty() {
+            sec.rela_offset = writer.reserve_relocations(sec.relocs.len(), true);
+        }
+    }
+
+    writer.reserve_shstrtab_section_index();
+    writer.reserve_shstrtab();
+    writer.reserve_section_headers();
+
+    // Phase 2 of ELF writer: stream headers, section payloads, symbols, and relocations.
+    writer
+        .write_file_header(&FileHeader {
+            os_abi: elf::ELFOSABI_NONE,
+            abi_version: 0,
+            e_type: elf::ET_REL,
+            e_machine: elf::EM_X86_64,
+            e_entry: 0,
+            e_flags: 0,
+        })
+        .map_err(|e| anyhow::anyhow!("ELF header write failed: {e}"))?;
+
+    for sec in &sections {
+        if !sec.is_nobits() {
+            writer.write_align(sec.align as usize);
+        }
+        debug_assert_eq!(sec.offset, writer.len());
+        match &sec.body {
+            SectionBody::Text => {
+                for (func, &base) in encoded.funcs.iter().zip(&func_bases) {
+                    writer.pad_until(sec.offset + base as usize);
+                    writer.write(&func.bytes);
+                }
+            }
+            SectionBody::NoteGnuStack | SectionBody::Nobits => {}
+            SectionBody::EhFrame(bytes) => writer.write(bytes),
+            SectionBody::Data { items, jump_tables } => {
+                for &(item_idx, base) in items {
+                    writer.pad_until(sec.offset + base as usize);
+                    for chunk in &encoded.data[item_idx].chunks {
+                        match chunk {
+                            DataChunk::Bytes(bytes) => writer.write(bytes),
+                            DataChunk::Zero(n) => {
+                                let target = writer.len() + *n;
+                                writer.pad_until(target);
+                            }
+                        }
+                    }
+                }
+                for &(base, len) in jump_tables {
+                    writer.pad_until(sec.offset + (base + len) as usize);
+                }
+            }
+        }
+        let written = if sec.is_nobits() {
+            0
+        } else {
+            sec.size as usize
+        };
+        debug_assert_eq!(writer.len(), sec.offset + written);
+    }
+
+    writer.write_null_symbol();
+    let emit_sym = |writer: &mut Writer<'_>, i: usize, sym: &PendingSym<'_>| {
+        let (st_shndx, section) = match sym.section {
+            Some(s) => (0, Some(sections[s].index)),
+            None => (elf::SHN_UNDEF, None),
+        };
+        writer.write_symbol(&Sym {
+            name: sym_name_ids[i],
+            section,
+            st_info: (sym.st_bind << 4) | sym.st_type,
+            st_other: elf::STV_DEFAULT,
+            st_shndx,
+            st_value: sym.st_value,
+            st_size: sym.st_size,
+        });
+    };
+    for (i, sym) in symbols.iter().enumerate() {
+        if sym.st_bind == elf::STB_LOCAL {
+            emit_sym(&mut writer, i, sym);
+        }
+    }
+    for (i, sym) in symbols.iter().enumerate() {
+        if sym.st_bind != elf::STB_LOCAL {
+            emit_sym(&mut writer, i, sym);
+        }
+    }
+    writer.write_symtab_shndx();
+    writer.write_strtab();
+
+    for sec in &sections {
+        if !sec.relocs.is_empty() {
+            writer.write_align_relocation();
+            debug_assert_eq!(sec.rela_offset, writer.len());
+            for reloc in &sec.relocs {
+                writer.write_relocation(
+                    true,
+                    &Rel {
+                        r_offset: reloc.offset,
+                        r_sym: sym_indices[reloc.sym_slot].0,
+                        r_type: reloc.r_type,
+                        r_addend: reloc.addend,
                     },
-                },
-            )?;
+                );
+            }
         }
     }
 
-    obj.write()
-        .map_err(|e| anyhow::anyhow!("object write failed: {e}"))
-}
-
-fn emit_jump_tables(
-    obj: &mut Object<'_>,
-    text: SectionId,
-    rodata: SectionId,
-    func: &EncodedFunc,
-    func_base: u64,
-) -> anyhow::Result<()> {
-    let code = obj.section_symbol(text);
-    let data = obj.section_symbol(rodata);
-    let flags = RelocationFlags::Elf { r_type: elf::R_X86_64_PC32 };
-    for table in &func.jump_tables {
-        let base = obj.append_section_data(rodata, &vec![0; 4 * table.targets.len()], 4);
-        obj.add_relocation(
-            text,
-            Relocation {
-                offset: func_base + table.displacement as u64,
-                symbol: data,
-                addend: base as i64 - 4,
-                flags,
-            },
-        )?;
-        for (i, &target) in table.targets.iter().enumerate() {
-            let entry = i as u64 * 4;
-            // PC32 subtracts the entry address. Add its offset in the table
-            // so every entry measures from the same table base.
-            obj.add_relocation(
-                rodata,
-                Relocation {
-                    offset: base + entry,
-                    symbol: code,
-                    addend: (func_base + target as u64 + entry) as i64,
-                    flags,
-                },
-            )?;
+    writer.write_shstrtab();
+    writer.write_null_section_header();
+    let symtab_index = writer.symtab_index();
+    for sec in &sections {
+        writer.write_section_header(&SectionHeader {
+            name: sec.name_id,
+            sh_type: sec.sh_type,
+            sh_flags: sec.sh_flags,
+            sh_addr: 0,
+            sh_offset: sec.offset as u64,
+            sh_size: sec.size,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: sec.align,
+            sh_entsize: 0,
+        });
+        if !sec.relocs.is_empty() {
+            writer.write_relocation_section_header(
+                sec.rela_name_id.unwrap(),
+                sec.index,
+                symtab_index,
+                sec.rela_offset,
+                sec.relocs.len(),
+                true,
+            );
         }
     }
+    writer.write_symtab_section_header(symtab_num_local);
+    writer.write_symtab_shndx_section_header();
+    writer.write_strtab_section_header();
+    writer.write_shstrtab_section_header();
+    debug_assert_eq!(writer.reserved_len(), writer.len());
     Ok(())
 }
 
@@ -359,14 +708,12 @@ fn finish_cfi_record(bytes: &mut Vec<u8>, start: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn emit_eh_frame(
-    obj: &mut Object<'_>,
-    text: SectionId,
+fn build_eh_frame(
     funcs: &[EncodedFunc],
     func_bases: &[u64],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<(Vec<u8>, Vec<(u64, i64)>)>> {
     if funcs.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut bytes = vec![
         0, 0, 0, 0, // length
@@ -392,27 +739,7 @@ fn emit_eh_frame(
         frame_cfi(&mut bytes, func)?;
         finish_cfi_record(&mut bytes, start)?;
     }
-    let section = obj.add_section(
-        Vec::new(),
-        b".eh_frame".to_vec(),
-        SectionKind::Elf(elf::SHT_X86_64_UNWIND),
-    );
-    obj.section_mut(section).flags = SectionFlags::Elf { sh_flags: elf::SHF_ALLOC as u64 };
-    obj.set_section_data(section, bytes, 8);
-    let text_symbol = obj.section_symbol(text);
-    for (offset, addend) in locations {
-        // S + A - P points from the field itself to the function's first byte.
-        obj.add_relocation(
-            section,
-            Relocation {
-                offset,
-                symbol: text_symbol,
-                addend,
-                flags: RelocationFlags::Elf { r_type: elf::R_X86_64_PC32 },
-            },
-        )?;
-    }
-    Ok(())
+    Ok(Some((bytes, locations)))
 }
 
 #[cfg(test)]
