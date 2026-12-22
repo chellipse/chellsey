@@ -1,0 +1,37 @@
+---
+source: tests/elf_snapshots.rs
+expression: render_elf(& bytes)
+---
+sections:
+  .text type=PROGBITS flags=ALLOC|EXECINSTR size=426 align=16
+  .rela.text type=RELA flags=INFO_LINK size=192 align=8
+  .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
+  .eh_frame type=X86_64_UNWIND flags=ALLOC size=120 align=8
+  .rela.eh_frame type=RELA flags=INFO_LINK size=48 align=8
+  .tdata type=PROGBITS flags=WRITE|ALLOC|TLS size=12 align=4
+  .tbss type=NOBITS flags=WRITE|ALLOC|TLS size=8 align=4
+  .symtab type=SYMTAB flags=NONE size=216 align=8
+  .strtab type=STRTAB flags=NONE size=45 align=1
+  .shstrtab type=STRTAB flags=NONE size=82 align=1
+
+symbols:
+  step LOCAL FUNC DEFAULT .text value=0x0 size=57
+  s_init LOCAL TLS DEFAULT .tdata value=0x4 size=4
+  s_zero LOCAL TLS DEFAULT .tbss value=0x4 size=4
+  acc.0 LOCAL TLS DEFAULT .tdata value=0x8 size=4
+  .text LOCAL SECTION DEFAULT .text value=0x0 size=0
+  main GLOBAL FUNC DEFAULT .text value=0x40 size=362
+  g_init GLOBAL TLS DEFAULT .tdata value=0x0 size=4
+  g_zero GLOBAL TLS DEFAULT .tbss value=0x0 size=4
+
+relocations:
+  .text+0x10 R_X86_64_TPOFF32 acc.0 +0
+  .text+0x2d R_X86_64_TPOFF32 acc.0 +0
+  .text+0x57 R_X86_64_TPOFF32 g_init +0
+  .text+0x80 R_X86_64_TPOFF32 g_zero +0
+  .text+0xc6 R_X86_64_TPOFF32 s_init +0
+  .text+0x10d R_X86_64_TPOFF32 s_zero +0
+  .text+0x145 R_X86_64_PLT32 step -4
+  .text+0x166 R_X86_64_PLT32 step -4
+  .eh_frame+0x20 R_X86_64_PC32 .text +0
+  .eh_frame+0x48 R_X86_64_PC32 .text +64

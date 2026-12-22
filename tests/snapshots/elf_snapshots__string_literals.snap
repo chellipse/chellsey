@@ -1,0 +1,42 @@
+---
+source: tests/elf_snapshots.rs
+expression: render_elf(& bytes)
+---
+sections:
+  .text type=PROGBITS flags=ALLOC|EXECINSTR size=312 align=16
+  .rela.text type=RELA flags=INFO_LINK size=240 align=8
+  .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
+  .eh_frame type=X86_64_UNWIND flags=ALLOC size=120 align=8
+  .rela.eh_frame type=RELA flags=INFO_LINK size=24 align=8
+  .data type=PROGBITS flags=WRITE|ALLOC size=24 align=8
+  .rela.data type=RELA flags=INFO_LINK size=48 align=8
+  .rodata type=PROGBITS flags=ALLOC size=27 align=1
+  .symtab type=SYMTAB flags=NONE size=240 align=8
+  .strtab type=STRTAB flags=NONE size=46 align=1
+  .shstrtab type=STRTAB flags=NONE size=88 align=1
+
+symbols:
+  .Lstr.0 LOCAL OBJECT DEFAULT .rodata value=0x0 size=7
+  .Lstr.1 LOCAL OBJECT DEFAULT .rodata value=0x7 size=5
+  .Lstr.2 LOCAL OBJECT DEFAULT .rodata value=0xc size=15
+  .text LOCAL SECTION DEFAULT .text value=0x0 size=0
+  main GLOBAL FUNC DEFAULT .text value=0x0 size=312
+  z GLOBAL OBJECT DEFAULT .data value=0x0 size=4
+  w GLOBAL OBJECT DEFAULT .data value=0x4 size=4
+  same1 GLOBAL OBJECT DEFAULT .data value=0x8 size=8
+  same2 GLOBAL OBJECT DEFAULT .data value=0x10 size=8
+
+relocations:
+  .text+0xe R_X86_64_PC32 z -4
+  .text+0x2b R_X86_64_PC32 w -4
+  .text+0x48 R_X86_64_PC32 same1 -4
+  .text+0x52 R_X86_64_PC32 same2 -4
+  .text+0x6e R_X86_64_PC32 .Lstr.2 -4
+  .text+0x75 R_X86_64_PC32 same1 -4
+  .text+0x91 R_X86_64_PC32 .Lstr.0 -4
+  .text+0x9c R_X86_64_PC32 .Lstr.0 -4
+  .text+0xce R_X86_64_PC32 same1 -4
+  .text+0xf2 R_X86_64_PC32 same2 -4
+  .eh_frame+0x20 R_X86_64_PC32 .text +0
+  .data+0x8 R_X86_64_64 .Lstr.2 +0
+  .data+0x10 R_X86_64_64 .Lstr.2 +0

@@ -1,0 +1,234 @@
+//! Deterministic `insta` snapshots of ELF64 relocatable objects emitted by
+//! `src/backend/object.rs`, parsed directly via the `object` crate's read API.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use object::read::elf::{ElfFile64, FileHeader as _, Rela as _, SectionHeader as _, Sym as _};
+use object::{LittleEndian, SectionIndex, SymbolIndex, elf};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn compile_to_object(rel_c_path: &str) -> Vec<u8> {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "{}-elf-snap-{}-{n}",
+        env!("CARGO_PKG_NAME"),
+        std::process::id()
+    )));
+    fs::create_dir(&scratch.0).unwrap();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_c_path);
+    let obj = scratch.0.join("out.o");
+    let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .args(["-c"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .expect("run chellsey");
+    assert!(
+        out.status.success(),
+        "chellsey failed on {rel_c_path}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::read(obj).unwrap()
+}
+
+fn sh_type(ty: u32) -> String {
+    match ty {
+        elf::SHT_PROGBITS => "PROGBITS".into(),
+        elf::SHT_SYMTAB => "SYMTAB".into(),
+        elf::SHT_STRTAB => "STRTAB".into(),
+        elf::SHT_RELA => "RELA".into(),
+        elf::SHT_NOBITS => "NOBITS".into(),
+        elf::SHT_X86_64_UNWIND => "X86_64_UNWIND".into(),
+        elf::SHT_SYMTAB_SHNDX => "SYMTAB_SHNDX".into(),
+        other => format!("0x{other:x}"),
+    }
+}
+
+fn sh_flags(flags: u64) -> String {
+    let bits = [
+        (u64::from(elf::SHF_WRITE), "WRITE"),
+        (u64::from(elf::SHF_ALLOC), "ALLOC"),
+        (u64::from(elf::SHF_EXECINSTR), "EXECINSTR"),
+        (u64::from(elf::SHF_MERGE), "MERGE"),
+        (u64::from(elf::SHF_STRINGS), "STRINGS"),
+        (u64::from(elf::SHF_INFO_LINK), "INFO_LINK"),
+        (u64::from(elf::SHF_TLS), "TLS"),
+    ];
+    let mut parts: Vec<String> = bits
+        .iter()
+        .filter_map(|&(b, name)| (flags & b != 0).then(|| name.to_owned()))
+        .collect();
+    let rem = flags & !bits.iter().fold(0, |acc, &(b, _)| acc | b);
+    if rem != 0 {
+        parts.push(format!("0x{rem:x}"));
+    }
+    if parts.is_empty() {
+        "NONE".into()
+    } else {
+        parts.join("|")
+    }
+}
+
+fn reloc_type(ty: u32) -> String {
+    match ty {
+        elf::R_X86_64_64 => "R_X86_64_64".into(),
+        elf::R_X86_64_PC32 => "R_X86_64_PC32".into(),
+        elf::R_X86_64_PLT32 => "R_X86_64_PLT32".into(),
+        elf::R_X86_64_GOTTPOFF => "R_X86_64_GOTTPOFF".into(),
+        elf::R_X86_64_TPOFF32 => "R_X86_64_TPOFF32".into(),
+        elf::R_X86_64_REX_GOTPCRELX => "R_X86_64_REX_GOTPCRELX".into(),
+        other => format!("R_X86_64_{other}"),
+    }
+}
+
+fn render_elf(bytes: &[u8]) -> String {
+    let e = LittleEndian;
+    let file = ElfFile64::<LittleEndian>::parse(bytes).expect("parse ELF64 object");
+    assert_eq!(file.elf_header().e_type(e), elf::ET_REL);
+    assert_eq!(file.elf_header().e_machine(e), elf::EM_X86_64);
+
+    let sections = file.elf_section_table();
+    let sec_name = |idx: usize| -> String {
+        let sh = sections.section(SectionIndex(idx)).unwrap();
+        String::from_utf8(sections.section_name(e, sh).unwrap().to_vec()).unwrap()
+    };
+
+    let mut out = String::from("sections:\n");
+    for (idx, sh) in sections.iter().enumerate() {
+        if idx == 0 {
+            assert_eq!(sh.sh_type(e), elf::SHT_NULL);
+            continue;
+        }
+        let name = String::from_utf8(sections.section_name(e, sh).unwrap().to_vec()).unwrap();
+        writeln!(
+            out,
+            "  {name} type={} flags={} size={} align={}",
+            sh_type(sh.sh_type(e)),
+            sh_flags(sh.sh_flags(e)),
+            sh.sh_size(e),
+            sh.sh_addralign(e),
+        )
+        .unwrap();
+    }
+
+    let symtab = file.elf_symbol_table();
+    let strtab = symtab.strings();
+    let sym_label = |idx: usize| -> String {
+        let sym = symtab.symbol(SymbolIndex(idx)).unwrap();
+        let name = String::from_utf8(sym.name(e, strtab).unwrap().to_vec()).unwrap();
+        if !name.is_empty() {
+            name
+        } else if sym.st_type() == elf::STT_SECTION {
+            symtab
+                .symbol_section(e, sym, SymbolIndex(idx))
+                .unwrap()
+                .map_or_else(|| "<sec?>".into(), |s| sec_name(s.0))
+        } else {
+            "<unnamed>".into()
+        }
+    };
+
+    out.push_str("\nsymbols:\n");
+    for (idx, sym) in symtab.symbols().iter().enumerate() {
+        if idx == 0 {
+            assert_eq!(sym.st_shndx(e), elf::SHN_UNDEF);
+            continue;
+        }
+        let bind = match sym.st_bind() {
+            elf::STB_LOCAL => "LOCAL",
+            elf::STB_GLOBAL => "GLOBAL",
+            elf::STB_WEAK => "WEAK",
+            _ => "OTHER",
+        };
+        let ty = match sym.st_type() {
+            elf::STT_NOTYPE => "NOTYPE",
+            elf::STT_OBJECT => "OBJECT",
+            elf::STT_FUNC => "FUNC",
+            elf::STT_SECTION => "SECTION",
+            elf::STT_FILE => "FILE",
+            elf::STT_TLS => "TLS",
+            _ => "OTHER",
+        };
+        let vis = match sym.st_visibility() {
+            elf::STV_DEFAULT => "DEFAULT",
+            elf::STV_INTERNAL => "INTERNAL",
+            elf::STV_HIDDEN => "HIDDEN",
+            elf::STV_PROTECTED => "PROTECTED",
+            _ => "OTHER",
+        };
+        let shndx = sym.st_shndx(e);
+        let section = match shndx {
+            elf::SHN_UNDEF => "UNDEF".into(),
+            elf::SHN_ABS => "ABS".into(),
+            elf::SHN_COMMON => "COMMON".into(),
+            _ => symtab
+                .symbol_section(e, sym, SymbolIndex(idx))
+                .unwrap()
+                .map_or_else(|| format!("SHN({shndx})"), |s| sec_name(s.0)),
+        };
+        writeln!(
+            out,
+            "  {} {bind} {ty} {vis} {section} value={:#x} size={}",
+            sym_label(idx),
+            sym.st_value(e),
+            sym.st_size(e),
+        )
+        .unwrap();
+    }
+
+    out.push_str("\nrelocations:\n");
+    for sh in sections.iter().filter(|s| s.sh_type(e) == elf::SHT_RELA) {
+        let target = sec_name(sh.sh_info(e) as usize);
+        let (relas, _) = sh.rela(e, bytes).unwrap().unwrap();
+        for r in relas {
+            let sym = sym_label(r.r_sym(e, false) as usize);
+            writeln!(
+                out,
+                "  {target}+{:#x} {} {sym} {:+}",
+                r.r_offset(e),
+                reloc_type(r.r_type(e, false)),
+                r.r_addend(e),
+            )
+            .unwrap();
+        }
+    }
+    out
+}
+
+macro_rules! elf_snapshot {
+    ($name:ident, $path:literal) => {
+        #[test]
+        fn $name() {
+            let bytes = compile_to_object($path);
+            insta::assert_snapshot!(render_elf(&bytes));
+        }
+    };
+}
+
+elf_snapshot!(switch_jump_tables, "c_test_files/switch/table_clusters.c");
+elf_snapshot!(weak_symbols, "c_test_files/attributes/weak.c");
+elf_snapshot!(thread_local, "c_test_files/thread_local/gnu_thread.c");
+elf_snapshot!(
+    static_aggregates_relocs,
+    "c_test_files/storage/static_function_pointers.c"
+);
+elf_snapshot!(string_literals, "c_test_files/strings/interned_literals.c");
+elf_snapshot!(
+    large_zero_static,
+    "c_test_files/storage/large_zero_static.c"
+);
+elf_snapshot!(floats, "c_test_files/float/unary_and_signed_zero.c");
