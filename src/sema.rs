@@ -7636,7 +7636,7 @@ impl Sema {
         Some(match name {
             "__builtin_bswap16" => (UShort, "__bswapsi2", UInt, UInt, "bswap16"),
             "__builtin_bswap32" => (UInt, "__bswapsi2", UInt, UInt, "bswap32"),
-            "__builtin_bswap64" => (ULongLong, "__bswapdi2", ULongLong, ULongLong, "bswap64"),
+            "__builtin_bswap64" => (ULong, "__bswapdi2", ULong, ULong, "bswap64"),
             "__builtin_clz" => (UInt, "__clzdi2", ULongLong, Int, "clz32"),
             "__builtin_clzl" => (ULong, "__clzdi2", ULongLong, Int, "clz64"),
             "__builtin_clzll" => (ULongLong, "__clzdi2", ULongLong, Int, "clz64"),
@@ -7704,7 +7704,7 @@ impl Sema {
         let ret_ty = match kind {
             "bswap16" => IntTy::UShort,
             "bswap32" => IntTy::UInt,
-            "bswap64" => IntTy::ULongLong,
+            "bswap64" => IntTy::ULong,
             _ => IntTy::Int,
         };
         if let Some(v) = folded
@@ -7787,15 +7787,20 @@ impl Sema {
                 arity(2, &args)?;
                 let mut args = args.into_iter();
                 let value = self.check_val(args.next().unwrap())?;
-                let _ = self.check_val(args.next().unwrap())?;
+                let expected = self.check_val(args.next().unwrap())?;
+                let value = self.convert_assign(&CType::Int(IntTy::Long), value)?;
+                let _ = self.convert_assign(&CType::Int(IntTy::Long), expected)?;
                 Ok(CheckedOptVal::Val(value))
             }
             "__builtin_expect_with_probability" => {
                 arity(3, &args)?;
                 let mut args = args.into_iter();
                 let value = self.check_val(args.next().unwrap())?;
-                let _ = self.check_val(args.next().unwrap())?;
-                let _ = self.check_val(args.next().unwrap())?;
+                let expected = self.check_val(args.next().unwrap())?;
+                let prob = self.check_val(args.next().unwrap())?;
+                let value = self.convert_assign(&CType::Int(IntTy::Long), value)?;
+                let _ = self.convert_assign(&CType::Int(IntTy::Long), expected)?;
+                let _ = self.convert_assign(&CType::Double, prob)?;
                 Ok(CheckedOptVal::Val(value))
             }
             "__builtin_unreachable" | "__builtin_trap" => {
