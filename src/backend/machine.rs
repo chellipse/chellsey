@@ -685,6 +685,12 @@ pub enum MInst {
     // store / load the x87 control word (rounding control lives there)
     Fnstcw { addr: Mem },
     Fldcw { addr: Mem },
+    Fnstenv { addr: Mem },
+    Fldenv { addr: Mem },
+    FnstswAx,
+    Fnclex,
+    Stmxcsr { addr: Mem },
+    Ldmxcsr { addr: Mem },
 }
 
 /// Zero-byte unwind anchors. An event after an instruction takes effect at
@@ -1523,6 +1529,20 @@ impl InstSink for Encoder {
             }
             MInst::Fnstcw { addr } => self.x87_mem(0xD9, 7, addr),
             MInst::Fldcw { addr } => self.x87_mem(0xD9, 5, addr),
+            MInst::Fnstenv { addr } => self.x87_mem(0xD9, 6, addr),
+            MInst::Fldenv { addr } => self.x87_mem(0xD9, 4, addr),
+            MInst::FnstswAx => self.out.extend_from_slice(&[0xDF, 0xE0]),
+            MInst::Fnclex => self.out.extend_from_slice(&[0xDB, 0xE2]),
+            MInst::Stmxcsr { addr } | MInst::Ldmxcsr { addr } => {
+                let ext = if matches!(inst, MInst::Stmxcsr { .. }) {
+                    3
+                } else {
+                    2
+                };
+                self.rex_mem(false, ext, addr, false);
+                self.out.extend_from_slice(&[0x0F, 0xAE]);
+                self.mem(ext, addr);
+            }
             MInst::FArithP { op } => self.out.extend_from_slice(&[0xDE, op.x87_popping().0]),
             MInst::Fchs => self.out.extend_from_slice(&[0xD9, 0xE0]),
             MInst::Fcomip => self.out.extend_from_slice(&[0xDF, 0xF1]),
@@ -1922,6 +1942,20 @@ impl InstSink for AsmRenderer {
             }
             MInst::Fldcw { addr } => {
                 let _ = write!(self.out, "fldcw word ptr {addr}");
+            }
+            MInst::Fnstenv { addr } => {
+                let _ = write!(self.out, "fnstenv {addr}");
+            }
+            MInst::Fldenv { addr } => {
+                let _ = write!(self.out, "fldenv {addr}");
+            }
+            MInst::FnstswAx => self.out.push_str("fnstsw ax"),
+            MInst::Fnclex => self.out.push_str("fnclex"),
+            MInst::Stmxcsr { addr } => {
+                let _ = write!(self.out, "stmxcsr dword ptr {addr}");
+            }
+            MInst::Ldmxcsr { addr } => {
+                let _ = write!(self.out, "ldmxcsr dword ptr {addr}");
             }
             MInst::FArithP { op } => {
                 let _ = write!(self.out, "{} st(1), st", op.x87_popping().1);
@@ -2877,7 +2911,12 @@ mod tests {
             }
             insts.push(MInst::Fnstcw { addr });
             insts.push(MInst::Fldcw { addr });
+            insts.push(MInst::Fnstenv { addr });
+            insts.push(MInst::Fldenv { addr });
+            insts.push(MInst::Stmxcsr { addr });
+            insts.push(MInst::Ldmxcsr { addr });
         }
+        insts.extend([MInst::FnstswAx, MInst::Fnclex]);
         for op in [FAluOp::Add, FAluOp::Sub, FAluOp::Mul, FAluOp::Div] {
             insts.push(MInst::FArithP { op });
         }

@@ -582,8 +582,7 @@ fn run() {
     let mut object_paths: Vec<Option<PathBuf>> = vec![None; cli.input.len()];
     let mut stdin_files: Vec<PathBuf> = Vec::new();
     let mut failed = false;
-    // Whether an object compiled here calls libatomic (an atomic object
-    // whose size is not 1, 2, 4 or 8 bytes); the link then needs it.
+    // Whether an object compiled here calls a libatomic runtime helper.
     let mut libatomic = false;
     if !link && !diag.inhibit_warnings {
         for item in &link_items {

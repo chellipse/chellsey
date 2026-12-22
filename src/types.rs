@@ -794,6 +794,27 @@ pub enum FpMode {
     Strict,
 }
 
+/// Compiler-generated floating-point environment operations. They flow as
+/// calls so the restore can use libatomic's exception-raising routine.
+#[derive(Clone, Copy)]
+pub enum AtomicFenv {
+    Hold,
+    Clear,
+    Update,
+}
+
+impl AtomicFenv {
+    pub const ALL: [Self; 3] = [Self::Hold, Self::Clear, Self::Update];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hold => "__chellsey_atomic_fenv_hold",
+            Self::Clear => "__chellsey_atomic_fenv_clear",
+            Self::Update => "__chellsey_atomic_fenv_update",
+        }
+    }
+}
+
 /// How an instruction interacts with the world beyond its result — the one
 /// classification passes consult, shared by HIR and the BB IR
 /// (hir_design.org §8). `Pure` operations may be deleted when unused, moved

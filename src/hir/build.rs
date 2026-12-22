@@ -21,7 +21,7 @@ use crate::checked::{
     VoidExpr, VoidExprKind, complex_layout,
 };
 use crate::diagnostic::Span;
-use crate::types::{AggBytes, BitField, Id};
+use crate::types::{AggBytes, AtomicFenv, BitField, Id};
 use crate::types::{LoopId, ObjId, SwitchId};
 use std::cell::RefCell;
 
@@ -97,9 +97,9 @@ pub fn build(mut program: checked::Program) -> Program {
 }
 
 // The functions generated code calls without a declaration in the
-// program: libatomic's generic entry points and libgcc's complex
-// arithmetic helpers. Each takes the next id after sema's functions when
-// it is first called.
+// program: libatomic's generic entry points, libgcc's complex arithmetic
+// helpers and the backend's floating-point environment operations. Each
+// takes the next id after sema's functions when it is first called.
 struct Runtime {
     base: usize,
     used: RefCell<Vec<FuncDecl>>,
@@ -216,7 +216,8 @@ impl Program {
         self.decls.iter().any(|(_, d)| {
             d.linkage == Linkage::External
                 && (LibAtomicFn::ALL.iter().any(|f| f.name() == d.name)
-                    || d.name == "__atomic_is_lock_free")
+                    || d.name == "__atomic_is_lock_free"
+                    || d.name == AtomicFenv::Update.name())
         })
     }
 }
@@ -2915,6 +2916,26 @@ impl<'a> FnGen<'a> {
         dst.map(Value::Temp)
     }
 
+    fn atomic_fenv(&mut self, items: &mut Vec<Item>, op: AtomicFenv, env: Value, span: &Span) {
+        let sig = Signature { params: vec![AbiParam::ptr()], ret: None, variadic: false };
+        let id = self.runtime.id(external_decl(op.name(), sig.clone()));
+        let callee = Callee::Direct(id, sig);
+        self.emit(
+            items,
+            InstKind::Call { dst: None, callee, args: vec![env], varargs: Vec::new() },
+            span,
+        );
+    }
+
+    // Save the caller's environment and mask traps while trying the update.
+    // The backend saves the 28-byte x87 environment and two MXCSR words.
+    fn hold_atomic_fenv(&mut self, items: &mut Vec<Item>, span: &Span) -> Value {
+        let slot = self.new_local(Type::Agg { size: 36, align: 4 }, false);
+        let env = self.place_addr(items, &HirPlace::Slot(slot), span);
+        self.atomic_fenv(items, AtomicFenv::Hold, env, span);
+        env
+    }
+
     // libgcc's complex `*` or `/` of `a+bi` and `c+di`: the address of
     // the storage its result returns in
     fn libgcc_complex_call(
@@ -3367,6 +3388,7 @@ impl<'a> FnGen<'a> {
             span,
         );
         self.store(items, exp_slot, Value::Temp(init_exp), int_ty, span);
+        let env = matches!(op, UpdateOp::Float { .. }).then(|| self.hold_atomic_fenv(items, span));
 
         let loop_id = self.new_region_id();
         let mut body = Vec::new();
@@ -3412,6 +3434,9 @@ impl<'a> FnGen<'a> {
         then_items.push(Item::Break(loop_id));
         let mut els_items = Vec::new();
         self.store(&mut els_items, exp_slot, Value::Temp(obs), int_ty, span);
+        if let Some(env) = env {
+            self.atomic_fenv(&mut els_items, AtomicFenv::Clear, env, span);
+        }
         let if_id = self.new_region_id();
         body.push(Item::Region(Region {
             id: if_id,
@@ -3423,6 +3448,9 @@ impl<'a> FnGen<'a> {
             kind: RegionKind::Loop { body },
             span: span.clone(),
         }));
+        if let Some(env) = env {
+            self.atomic_fenv(items, AtomicFenv::Update, env, span);
+        }
         Value::Temp(self.load(items, res_slot, ty, span))
     }
 
@@ -3455,6 +3483,7 @@ impl<'a> FnGen<'a> {
         let exp = self.place_addr(items, &HirPlace::Slot(exp_slot), span);
         let seq = atomic_order_arg(AtomicOrder::SeqCst);
         self.libatomic_call(items, LibAtomicFn::Load, size, &[addr, exp, seq], span);
+        let env = self.hold_atomic_fenv(items, span);
 
         let loop_id = self.new_region_id();
         let mut body = Vec::new();
@@ -3476,10 +3505,12 @@ impl<'a> FnGen<'a> {
         };
         self.store(&mut then_items, res_slot, out_val, mty, span);
         then_items.push(Item::Break(loop_id));
+        let mut els_items = Vec::new();
+        self.atomic_fenv(&mut els_items, AtomicFenv::Clear, env, span);
         let if_id = self.new_region_id();
         body.push(Item::Region(Region {
             id: if_id,
-            kind: RegionKind::If { cond: ok, then: then_items, els: Vec::new() },
+            kind: RegionKind::If { cond: ok, then: then_items, els: els_items },
             span: span.clone(),
         }));
         items.push(Item::Region(Region {
@@ -3487,6 +3518,7 @@ impl<'a> FnGen<'a> {
             kind: RegionKind::Loop { body },
             span: span.clone(),
         }));
+        self.atomic_fenv(items, AtomicFenv::Update, env, span);
         Value::Temp(self.load(items, res_slot, ty, span))
     }
 
@@ -3551,6 +3583,7 @@ impl<'a> FnGen<'a> {
                 self.libatomic_call(items, LibAtomicFn::Load, size, &[addr, exp, seq], span);
             }
         }
+        let env = self.hold_atomic_fenv(items, span);
 
         let loop_id = self.new_region_id();
         let mut body = Vec::new();
@@ -3605,6 +3638,7 @@ impl<'a> FnGen<'a> {
                     .expect("bool result")
             }
         };
+        self.atomic_fenv(&mut els_items, AtomicFenv::Clear, env, span);
         let if_id = self.new_region_id();
         body.push(Item::Region(Region {
             id: if_id,
@@ -3616,6 +3650,7 @@ impl<'a> FnGen<'a> {
             kind: RegionKind::Loop { body },
             span: span.clone(),
         }));
+        self.atomic_fenv(items, AtomicFenv::Update, env, span);
         let exp = self.place_addr(items, &HirPlace::Slot(exp_slot), span);
         let des = self.place_addr(items, &HirPlace::Slot(des_slot), span);
         (exp, des)

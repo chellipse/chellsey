@@ -17,10 +17,6 @@ get this matrix:
 | 17 | ✅  | ❌  |
 | 23 | ❌  | ❌  |
 
-Not yet in c11/c17:
-
-- floating-point exception flags across atomic compound assignment
-
 We currently only support `x86-64`, however I would like to support
 `AArch64` as well. For `x64` the blessed path performance-wise will
 probably be `x86-64-v3`.

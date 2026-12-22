@@ -30,6 +30,7 @@ use crate::ir::{
     FBinOp, FPred, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdTable,
     InstKind, RegId, Signature, Signedness, SlotId, Terminator, Type, Value,
 };
+use crate::types::AtomicFenv;
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -2260,6 +2261,45 @@ impl VFuncSel<'_> {
         Ok(())
     }
 
+    // The call ABI places the environment pointer in rdi and already
+    // accounts for the clobbers of libatomic's exception-raising helper.
+    fn atomic_fenv(&self, op: AtomicFenv, code: &mut Vec<MInst>) {
+        let x87 = Mem::Indirect(Reg::Rdi);
+        let mxcsr_saved = Mem::BaseDisp { base: Reg::Rdi, disp: 28 };
+        let mxcsr_work = Mem::BaseDisp { base: Reg::Rdi, disp: 32 };
+        let word = LoadMode::Narrow { width: NarrowWidth::B4, ext: Extend::Zero };
+        const EXCEPTIONS: i32 = 0x3f;
+        const MASKS: i32 = EXCEPTIONS << 7;
+        match op {
+            AtomicFenv::Hold => {
+                // fnstenv saves x87 state and masks its traps.
+                code.push(MInst::Fnstenv { addr: x87 });
+                code.push(MInst::Fnclex);
+                code.push(MInst::Stmxcsr { addr: mxcsr_saved });
+                code.push(MInst::Load { dst: Reg::Rax, addr: mxcsr_saved, mode: word });
+                code.push(MInst::AluImm32 { op: AluOp::Or, dst: Reg::Rax, imm: MASKS });
+                code.push(MInst::AluImm32 { op: AluOp::And, dst: Reg::Rax, imm: !EXCEPTIONS });
+                code.push(MInst::Store { addr: mxcsr_work, src: Reg::Rax, width: ScalarWidth::B4 });
+                code.push(MInst::Ldmxcsr { addr: mxcsr_work });
+            }
+            AtomicFenv::Clear => {
+                code.push(MInst::Fnclex);
+                code.push(MInst::Ldmxcsr { addr: mxcsr_work });
+            }
+            AtomicFenv::Update => {
+                code.push(MInst::FnstswAx);
+                code.push(MInst::Stmxcsr { addr: mxcsr_work });
+                code.push(MInst::Load { dst: Reg::Rdx, addr: mxcsr_work, mode: word });
+                code.push(MInst::Fldenv { addr: x87 });
+                code.push(MInst::Ldmxcsr { addr: mxcsr_saved });
+                code.push(MInst::Alu { op: AluOp::Or, dst: Reg::Rax, src: Reg::Rdx });
+                code.push(MInst::AluImm32 { op: AluOp::And, dst: Reg::Rax, imm: EXCEPTIONS });
+                code.push(MInst::MovRR { dst: Reg::Rdi, src: Reg::Rax });
+                code.push(MInst::Call { callee: "__atomic_feraiseexcept".into() });
+            }
+        }
+    }
+
     // Pop st(0) into `dst`, truncated toward zero via the control word
     // (legacy `fistp_trunc` template).
     fn fistp_trunc(&self, dst: Mem, code: &mut Vec<MInst>) -> Result<()> {
@@ -3725,7 +3765,12 @@ impl VFuncSel<'_> {
                 }
                 match callee {
                     VCalflee::Direct(id, _) => {
-                        code.push(MInst::Call { callee: self.decls[*id].name.clone() });
+                        let name = &self.decls[*id].name;
+                        if let Some(op) = AtomicFenv::ALL.into_iter().find(|op| op.name() == name) {
+                            self.atomic_fenv(op, code);
+                        } else {
+                            code.push(MInst::Call { callee: name.clone() });
+                        }
                     }
                     VCalflee::Indirect { ptr, .. } => {
                         let target = match indirect_target {
