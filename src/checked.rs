@@ -296,6 +296,7 @@ impl CheckedFuncTy {
 pub struct FuncSig {
     decl: DeclId,
     name: String,
+    pub(crate) asm_label: Option<String>,
     ty: CheckedFuncTy,
     linkage: Linkage,
     defined: bool,
@@ -333,6 +334,10 @@ impl FuncSig {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn symbol(&self) -> &str {
+        self.asm_label.as_deref().unwrap_or(&self.name)
     }
 
     pub fn ty(&self) -> &CheckedFuncTy {
@@ -622,6 +627,7 @@ impl ProgramInfo {
         let pushed = self.funcs.push(FuncSig {
             decl: decl_id,
             name,
+            asm_label: None,
             ty,
             linkage,
             defined,

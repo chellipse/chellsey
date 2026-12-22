@@ -935,7 +935,7 @@ pub struct Sema {
     info: ProgramInfo,
     unevaluated: bool,
     scopes: OrdinaryScopes,
-    // External-linkage function entities across the translation unit
+    // Function entities across the translation unit by C identifier
     // (N3220 6.2.2p5, 6.2.7p2): every declaration of a name denotes one
     // `FuncId`, even across disjoint block scopes.
     extern_funcs: FxHashMap<String, FuncId>,
@@ -1286,7 +1286,7 @@ impl Sema {
             self.deferred_symbols.iter().map(|(id, _)| *id).collect();
         let mut taken: FxHashSet<String> = FxHashSet::default();
         for func in self.info.funcs().values() {
-            taken.insert(func.name().to_owned());
+            taken.insert(func.symbol().to_owned());
         }
         for (id, obj) in self.info.statics().iter() {
             if !deferred.contains(&id) {
@@ -1305,12 +1305,14 @@ impl Sema {
             }
         }
         let mut seen: FxHashSet<&str> = FxHashSet::default();
+        let mut definitions = FxHashSet::default();
         for func in self.info.funcs().values() {
-            if !seen.insert(func.name()) {
-                return Err(func.span().clone().into_error(anyhow!(
-                    "symbol `{}` conflicts with an earlier declaration",
-                    func.name()
-                )));
+            seen.insert(func.symbol());
+            if func.defined() && !definitions.insert(func.symbol()) {
+                return Err(func
+                    .span()
+                    .clone()
+                    .into_error(anyhow!("redefinition of symbol `{}`", func.symbol())));
             }
         }
         for (_, obj) in self.info.statics().iter() {
@@ -1753,10 +1755,6 @@ impl Sema {
         if name == "main" && defined {
             check_main_signature(&erase_func_ty(&ty), header.varargs, span)?;
         }
-        // An asm label identifies the entity by its symbol: a later plain
-        // declaration of the label's name is the same entity (as gcc's
-        // redirect declarations rely on)
-        let entity_key = header.asm_label.clone().unwrap_or_else(|| name.clone());
         // objects and functions with linkage share one name space of
         // entities (6.2.2p2), so an object entity of the name conflicts
         if matches!(
@@ -1768,8 +1766,7 @@ impl Sema {
                     | ScopeEntry::Enum { .. }
                     | ScopeEntry::Static { .. }
             )
-        ) || self.linked_objs.contains_key(&entity_key)
-            || self.block_asm_symbols.contains_key(&entity_key)
+        ) || self.linked_objs.contains_key(&name)
         {
             return Err(span
                 .clone()
@@ -1788,17 +1785,15 @@ impl Sema {
                 .into_error(anyhow!("weak declaration of `{name}` must be public")));
         }
 
-        let (func_id, visible_ty) = match self.extern_funcs.get(&entity_key).copied() {
+        let (func_id, visible_ty) = match self.extern_funcs.get(&name).copied() {
             None => {
                 let linkage = if is_static {
                     Linkage::Internal
                 } else {
                     Linkage::External
                 };
-                // an asm label renames the symbol, not the declared name
-                let entity_name = header.asm_label.clone().unwrap_or_else(|| name.clone());
                 let (_, func_id) = self.info.insert_func(
-                    entity_name,
+                    name.clone(),
                     erase_func_ty(&ty),
                     linkage,
                     defined,
@@ -1807,7 +1802,7 @@ impl Sema {
                     weak,
                     span.clone(),
                 );
-                self.extern_funcs.insert(entity_key.clone(), func_id);
+                self.extern_funcs.insert(name.clone(), func_id);
                 self.qual_funcs.insert(func_id, ty.clone());
                 (func_id, ty)
             }
@@ -1858,7 +1853,19 @@ impl Sema {
                 (func_id, visible_ty)
             }
         };
-        self.info.func_mut(func_id).returns_twice |= is_returns_twice_symbol(&entity_key)
+        if let Some(label) = header.asm_label {
+            let func = self.info.func_mut(func_id);
+            match &func.asm_label {
+                None => func.asm_label = Some(label),
+                Some(prev) if *prev != label => self.warn(
+                    span.clone(),
+                    "asm declaration ignored due to conflict with previous rename",
+                ),
+                Some(_) => {}
+            }
+        }
+        let func = self.info.func_mut(func_id);
+        func.returns_twice |= is_returns_twice_symbol(func.symbol())
             || Self::has_gnu_attr(&header.attrs, "returns_twice")
             || Self::has_gnu_attr(&header.func_attrs, "returns_twice");
         // `always_inline` / `noinline` (either spelling: the parser
@@ -4977,7 +4984,6 @@ impl Sema {
             let symbol = match &asm_label {
                 Some(label)
                     if self.block_asm_symbols.contains_key(label)
-                        || self.extern_funcs.contains_key(label)
                         || self.linked_objs.contains_key(label) =>
                 {
                     return Err(err(format!(
@@ -5040,10 +5046,9 @@ impl Sema {
         if !file_scope && init.is_some() {
             return Err(err(format!("`{name}` has both `extern` and initializer")));
         }
-        // an asm label identifies the entity by its symbol, as for
-        // functions in `declare_func`
+        // Linked object declarations are tracked by their symbol.
         let entity_key = asm_label.clone().unwrap_or_else(|| name.clone());
-        if self.extern_funcs.contains_key(&entity_key) {
+        if self.extern_funcs.contains_key(&name) {
             return Err(err(format!("conflicting declaration of `{name}`")));
         }
         let entity = self.linked_objs.get(&entity_key).copied();

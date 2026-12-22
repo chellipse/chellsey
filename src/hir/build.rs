@@ -21,9 +21,10 @@ use crate::checked::{
     VoidExpr, VoidExprKind, complex_layout,
 };
 use crate::diagnostic::Span;
-use crate::types::{AggBytes, AtomicFenv, BitField, Id};
+use crate::types::{AggBytes, AtomicFenv, BitField, FxHashMap, Id, RelocTarget};
 use crate::types::{LoopId, ObjId, SwitchId};
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 
 /// A lowered place: where a read loads from and a write stores to. `Mem`
 /// holds an already-evaluated pointer, so a read-modify-write (`*p += n`,
@@ -35,11 +36,18 @@ enum HirPlace {
     Bits(Value, BitField),
 }
 
-pub fn build(mut program: checked::Program) -> Program {
+// C identifiers can share an asm symbol. Keep one declaration per symbol in
+// HIR, taking the signature from its definition when present. Each call
+// already carries the signature of the C identifier used to make it.
+fn function_symbols(
+    funcs: &IdTable<FuncId, checked::FuncSig>,
+) -> (IdTable<FuncId, FuncDecl>, IdTable<FuncId, FuncId>) {
     let mut decls = IdTable::new();
-    for (id, sig) in program.info().funcs().iter() {
-        let pushed = decls.push(FuncDecl {
-            name: sig.name().to_owned(),
+    let mut ids = IdTable::new();
+    let mut symbols = FxHashMap::default();
+    for (id, sig) in funcs.iter() {
+        let decl = || FuncDecl {
+            name: sig.symbol().to_owned(),
             sig: lower_sig(sig.ty()),
             linkage: sig.linkage(),
             weak: sig.weak(),
@@ -48,9 +56,41 @@ pub fn build(mut program: checked::Program) -> Program {
             always_inline: sig.always_inline,
             no_inline: sig.no_inline,
             inline_only: sig.inline_only(),
-        });
+        };
+        let symbol_id = match symbols.entry(sig.symbol()) {
+            Entry::Vacant(entry) => {
+                let symbol_id = decls.push(decl());
+                entry.insert((symbol_id, sig.visibility_explicit()));
+                symbol_id
+            }
+            Entry::Occupied(mut entry) => {
+                let (symbol_id, visibility_explicit) = entry.get_mut();
+                let symbol = &mut decls[*symbol_id];
+                let weak = symbol.weak || sig.weak();
+                let returns_twice = symbol.returns_twice || sig.returns_twice;
+                let visibility = symbol.visibility;
+                if sig.defined() {
+                    *symbol = decl();
+                }
+                symbol.weak = weak;
+                symbol.returns_twice = returns_twice;
+                if *visibility_explicit {
+                    symbol.visibility = visibility;
+                } else if sig.visibility_explicit() {
+                    symbol.visibility = sig.visibility();
+                    *visibility_explicit = true;
+                }
+                *symbol_id
+            }
+        };
+        let pushed = ids.push(symbol_id);
         debug_assert_eq!(pushed, id);
     }
+    (decls, ids)
+}
+
+pub fn build(mut program: checked::Program) -> Program {
+    let (mut decls, func_symbols) = function_symbols(program.info().funcs());
     // Static objects keep their `GlobalId`s; an undefined `extern` object of
     // unknown layout is only a symbol reference, so its size is moot.
     let mut globals = IdTable::new();
@@ -64,6 +104,14 @@ pub fn build(mut program: checked::Program) -> Program {
         } else {
             layout.align
         };
+        let mut init = obj.take_init();
+        if let Some(GlobalInit::Data { relocs, .. }) = &mut init {
+            for reloc in relocs {
+                if let RelocTarget::Func(func) = &mut reloc.target {
+                    *func = func_symbols[*func];
+                }
+            }
+        }
         let pushed = globals.push(GlobalDecl {
             name: obj.symbol().to_owned(),
             linkage: obj.linkage(),
@@ -73,7 +121,7 @@ pub fn build(mut program: checked::Program) -> Program {
             align: align as usize,
             readonly: obj.readonly(),
             thread_local: obj.thread_local(),
-            init: obj.take_init(),
+            init,
         });
         debug_assert_eq!(pushed, id);
     }
@@ -86,7 +134,7 @@ pub fn build(mut program: checked::Program) -> Program {
     let funcs = program
         .funcs()
         .iter()
-        .map(|f| function(&decls, &runtime, program.info().labels(), f))
+        .map(|f| function(&decls, &func_symbols, &runtime, program.info().labels(), f))
         .collect();
     // the runtime functions take the ids handed out as they were first
     // called, and only those are declared
@@ -370,12 +418,14 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
 
 fn function(
     decls: &IdTable<FuncId, FuncDecl>,
+    func_symbols: &IdTable<FuncId, FuncId>,
     runtime: &Runtime,
     labels: &IdTable<LabelId, LabelInfo>,
     func: &checked::Function,
 ) -> Function {
-    let decl = &decls[func.id()];
-    let mut g = FnGen::new(decls, runtime, labels);
+    let id = func_symbols[func.id()];
+    let decl = &decls[id];
+    let mut g = FnGen::new(decls, func_symbols, runtime, labels);
 
     // Parameters occupy the leading locals in declaration order, including unnamed ones.
     for p in func.params() {
@@ -414,17 +464,13 @@ fn function(
         span: func.body_span.clone(),
     };
 
-    Function {
-        id: func.id(),
-        locals: g.locals,
-        temps: g.next_temp,
-        body: root,
-    }
+    Function { id, locals: g.locals, temps: g.next_temp, body: root }
 }
 
 struct FnGen<'a> {
     fenv_access: bool,
     decls: &'a IdTable<FuncId, FuncDecl>,
+    func_symbols: &'a IdTable<FuncId, FuncId>,
     runtime: &'a Runtime,
     labels: &'a IdTable<LabelId, LabelInfo>,
     locals: Vec<LocalDecl>,
@@ -447,12 +493,14 @@ struct FnGen<'a> {
 impl<'a> FnGen<'a> {
     fn new(
         decls: &'a IdTable<FuncId, FuncDecl>,
+        func_symbols: &'a IdTable<FuncId, FuncId>,
         runtime: &'a Runtime,
         labels: &'a IdTable<LabelId, LabelInfo>,
     ) -> Self {
         Self {
             fenv_access: false,
             decls,
+            func_symbols,
             runtime,
             labels,
             locals: Vec::new(),
@@ -1967,7 +2015,9 @@ impl<'a> FnGen<'a> {
         span: &Span,
     ) {
         let callee = match callee {
-            checked::Callee::Direct(id, ty) => Callee::Direct(*id, lower_sig(ty)),
+            checked::Callee::Direct(id, ty) => {
+                Callee::Direct(self.func_symbols[*id], lower_sig(ty))
+            }
             checked::Callee::Indirect { ptr, ty } => {
                 Callee::Indirect { ptr: self.val(items, ptr), sig: lower_sig(ty) }
             }
@@ -2059,7 +2109,8 @@ impl<'a> FnGen<'a> {
             }
             ValExprKind::FuncAddr(func) => {
                 let dst = self.new_temp();
-                self.emit(items, InstKind::FuncAddr { dst, func: *func }, span);
+                let func = self.func_symbols[*func];
+                self.emit(items, InstKind::FuncAddr { dst, func }, span);
                 Value::Temp(dst)
             }
             ValExprKind::Convert(expr) => {
