@@ -50,6 +50,13 @@ commands =
               <> showDefault
               <> help "chellsey binary (the default is this checkout's debug build, seen from fuzz/gen)"
           )
+        <*> many
+          ( strOption
+              ( long "flags"
+                  <> metavar "FLAGS"
+                  <> help "chellsey flag set to test (repeatable; defaults to -O0, -O2, -O2 spill-all, restricted3)"
+              )
+          )
 
 printCmd :: Parser Command
 printCmd =

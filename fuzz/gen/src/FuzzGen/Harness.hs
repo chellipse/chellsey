@@ -10,6 +10,7 @@ module FuzzGen.Harness
   , loadToolchain
   , RunOptions (..)
   , Mode (..)
+  , defaultChellseyFlags
   , runCampaign
   , generateSeed
   )
@@ -73,8 +74,16 @@ loadToolchain = do
       pure (Toolchain cc (words fl) clangPath clangArgs (("NIX_HARDENING_ENABLE", "") : clean))
     _ -> die "REFCC/REFCC_FLAGS are unset: run inside `nix develop .#fuzzgen`"
 
-data Mode = Calibrate | Chellsey FilePath
+data Mode = Calibrate | Chellsey FilePath [String]
   deriving (Eq, Show)
+
+defaultChellseyFlags :: [String]
+defaultChellseyFlags =
+  [ "-O0"
+  , "-O2"
+  , "-O2 --regalloc-stress=spill-all"
+  , "--regalloc-stress=restricted3"
+  ]
 
 data RunOptions = RunOptions
   { optMode :: Mode
@@ -139,14 +148,29 @@ sanitize :: Bool -> [String]
 sanitize on = if on then ["-fsanitize=undefined", "-fno-sanitize-recover=all"] else []
 
 -- | chellsey compiles to an object; the reference gcc links it, as run.py does.
-chellsey :: Toolchain -> FilePath -> Compiler
-chellsey tc cc = Compiler "chellsey" $ \src exe -> do
+chellsey :: Toolchain -> FilePath -> String -> Compiler
+chellsey tc cc flags = Compiler name $ \src exe -> do
   let obj = exe <.> "o"
-  r <- buildWith tc cc ["-std=c23", src, "-o", obj]
+  r <- buildWith tc cc (words flags ++ ["-std=c23", src, "-o", obj])
   case r of
     Left err -> pure (Left err)
     Right () ->
       buildWith tc (tcRefcc tc) $ tcRefccFlags tc ++ ["-fuse-ld=mold", "-z", "noexecstack", obj, "-o", exe]
+  where
+    name = case flagLabel flags of
+      "" -> "chellsey"
+      lbl -> "chellsey-" ++ lbl
+
+flagLabel :: String -> String
+flagLabel = intercalate "_" . map clean . words
+  where
+    clean tok =
+      let s = dropWhile (== '-') tok
+          s' = fromMaybe s (stripPrefix' "regalloc-stress=" s)
+       in map (\c -> if c `elem` ("/:=" :: String) then '-' else c) s'
+    stripPrefix' p str
+      | p `isPrefixOf` str = Just (drop (length p) str)
+      | otherwise = Nothing
 
 buildAndRun :: Toolchain -> Compiler -> FilePath -> FilePath -> IO Outcome
 buildAndRun tc c src exe = do
@@ -250,14 +274,16 @@ runCampaign :: Toolchain -> RunOptions -> IO Bool
 runCampaign tc opts = do
   let tag = case optMode opts of
         Calibrate -> "calibrate"
-        Chellsey _ -> "chellsey"
+        Chellsey _ _ -> "chellsey"
       root = optOut opts </> (tag ++ "-seed" ++ show (optSeed opts) ++ "-n" ++ show (optCount opts))
       compilers = case optMode opts of
         Calibrate ->
           [gcc tc "-O0" True]
             ++ [clang tc "-O0" True | optClang opts]
             ++ [gcc tc "-O2" False | optGccO2 opts]
-        Chellsey cc -> [chellsey tc cc]
+        Chellsey cc fs ->
+          let flagSets = if null fs then defaultChellseyFlags else fs
+           in map (chellsey tc cc) flagSets
   createDirectoryIfMissing True root
   when (optMode opts == Calibrate) (sanitizerCanary tc root compilers)
   stats <- newIORef emptyStats
@@ -319,7 +345,7 @@ merge a b =
 summary :: RunOptions -> [Compiler] -> Stats -> Double -> String
 summary opts compilers s secs =
   unlines $
-    [ "== " ++ (case optMode opts of Calibrate -> "calibration"; Chellsey cc -> "chellsey run (" ++ cc ++ ")")
+    [ "== " ++ (case optMode opts of Calibrate -> "calibration"; Chellsey cc _ -> "chellsey run (" ++ cc ++ ")")
     , "seeds " ++ show (optSeed opts) ++ " .. " ++ show (optSeed opts + optCount opts - 1)
     , "programs:     " ++ show (stPrograms s)
     , "expressions:  " ++ show (stExprs s) ++ " (each checked by every compiler)"
@@ -440,7 +466,7 @@ investigate tc opts c dir seed prog v = do
   writeFile (dir </> ("min-" ++ ccName c ++ ".expected")) exp'
   final <- buildAndRun tc c minSrc (dir </> "min")
   confirmation <- case optMode opts of
-    Chellsey _ -> do
+    Chellsey _ _ -> do
       refs <- forM [gcc tc "-O0" True, clang tc "-O0" True] $ \r -> do
         o <- buildAndRun tc r minSrc (dir </> ccName r)
         pure (ccName r ++ " " ++ verdictTag (judge exp' o))
