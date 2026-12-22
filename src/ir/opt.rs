@@ -528,7 +528,7 @@ fn transfer(kind: &InstKind, lat: &[Lat]) -> Lat {
             op.eval(*ty, a, b).map(Scalar::Float)
         }
         (InstKind::FCmp { pred, ty, .. }, &[Scalar::Float(a), Scalar::Float(b)])
-            if *ty != Type::F80 =>
+            if *ty != Type::F80 && !(pred.signaling() && (a.is_nan() || b.is_nan())) =>
         {
             Some(Scalar::Int(i64::from(pred.eval(a, b))))
         }
@@ -1727,6 +1727,27 @@ mod tests {
         ] {
             assert!(text.contains(kept), "{kept} in {text}");
         }
+    }
+
+    // The signaling comparison must execute even when its result is dead.
+    // Its quiet counterpart can still fold to false.
+    #[test]
+    fn signaling_nan_comparison_survives_folding_and_dce() {
+        let mut f = Builder::new(&[], Some(AbiParam::i64()));
+        let cmp = |dst, pred| InstKind::FCmp {
+            dst: RegId(dst),
+            pred,
+            lhs: Value::FConst(1.0),
+            rhs: Value::FConst(f64::NAN),
+            ty: Type::F64,
+            mode: FpMode::Strict,
+        };
+        f.inst(cmp(0, FPred::OLt))
+            .inst(cmp(1, FPred::QLt))
+            .ret(Some(r(1)));
+        let text = passes_text(f.finish(), &DEFAULT_PIPELINE);
+        assert!(text.contains("fcmp olt"), "{text}");
+        assert!(text.contains("ret 0"), "{text}");
     }
 
     // A switch on a constant becomes a branch along the matching case's

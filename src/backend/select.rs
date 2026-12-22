@@ -2334,7 +2334,7 @@ impl VFuncSel<'_> {
         let (big, done) = (self.new_label(), self.new_label());
         code.push(MInst::MovImm { dst: Reg::Rax, imm: width.bits(9223372036854775808.0) });
         code.push(MInst::MovqToXmm { dst: Xmm::X1, src: Reg::Rax });
-        code.push(MInst::Ucomi { width, a: Xmm::X0, b: Xmm::X1 });
+        code.push(MInst::Comi { width, a: Xmm::X0, b: Xmm::X1, signaling: false });
         code.push(MInst::JmpCc { cc: Cc::Ae, target: big });
         code.push(MInst::CvtFToInt { width, dst: Reg::Rax, src: Xmm::X0 });
         code.push(MInst::Jmp(done));
@@ -3417,7 +3417,11 @@ impl VFuncSel<'_> {
                 let (a, b) = if swap { (rhs, lhs) } else { (lhs, rhs) };
                 self.fld_operand(b, Type::F80, code)?;
                 self.fld_operand(a, Type::F80, code)?;
-                code.push(MInst::Fucomip);
+                code.push(if pred.signaling() {
+                    MInst::Fcomip
+                } else {
+                    MInst::Fucomip
+                });
                 code.push(MInst::FPop);
                 let rt = match self.loc_of(*dst) {
                     super::regalloc::AllocLoc::Gpr(r) => r,
@@ -3883,7 +3887,7 @@ impl VFuncSel<'_> {
         Ok(())
     }
 
-    // `ucomis*` for `lhs <pred> rhs` over register-resident operands in
+    // Compare `lhs <pred> rhs` over register-resident operands in
     // place (lhs staged in xmm0, rhs in xmm1 otherwise); returns the
     // condition the (possibly swapped) flags test.
     fn float_compare(
@@ -3898,7 +3902,7 @@ impl VFuncSel<'_> {
         let lhs_x = self.operand_xmm(lhs, width, Xmm::X0, code)?;
         let (swap, cc) = fcmp_flags(pred);
         let (a, b) = if swap { (rhs_x, lhs_x) } else { (lhs_x, rhs_x) };
-        code.push(MInst::Ucomi { width, a, b });
+        code.push(MInst::Comi { width, a, b, signaling: pred.signaling() });
         Ok(cc)
     }
 
@@ -3931,7 +3935,7 @@ impl VFuncSel<'_> {
 
     // Fused float compare-branch, preserving the setcc path's semantics
     // exactly: ordered predicates are one cc on the (possibly swapped)
-    // ucomi flags; OEq also requires ordered (not PF), UNe is its dual.
+    // compare flags; OEq also requires ordered (not PF), UNe is its dual.
     fn fused_float_branch(
         &self,
         pred: FPred,
@@ -4579,13 +4583,13 @@ fn extend_of(kind: CastKind) -> (NarrowWidth, Extend) {
 }
 
 // Whether an `fcmp` compares its operands swapped, and the condition that
-// reads the result from an unordered-aware compare (`ucomis*`/`fucomip`).
+// reads the result from either a quiet or a signaling comparison.
 fn fcmp_flags(pred: FPred) -> (bool, Cc) {
     match pred {
-        FPred::OGt => (false, Cc::A),
-        FPred::OGe => (false, Cc::Ae),
-        FPred::OLt => (true, Cc::A),
-        FPred::OLe => (true, Cc::Ae),
+        FPred::OGt | FPred::QGt => (false, Cc::A),
+        FPred::OGe | FPred::QGe => (false, Cc::Ae),
+        FPred::OLt | FPred::QLt => (true, Cc::A),
+        FPred::OLe | FPred::QLe => (true, Cc::Ae),
         FPred::OEq => (false, Cc::E),
         FPred::UNe => (false, Cc::Ne),
         FPred::ONe => (false, Cc::Ne),
@@ -6596,6 +6600,10 @@ mod tests {
                 FPred::OLe,
                 FPred::OGt,
                 FPred::OGe,
+                FPred::QLt,
+                FPred::QLe,
+                FPred::QGt,
+                FPred::QGe,
                 FPred::ONe,
                 FPred::Uno,
             ];

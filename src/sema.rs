@@ -7472,10 +7472,8 @@ impl Sema {
             // arithmetic conversions to a floating common type (an integer
             // operand converts to the other's floating type, as for the
             // relational operators); at least one operand must be floating,
-            // as gcc and clang require. The comparison is the unordered
-            // (quiet) one the backend already selects for every floating
-            // comparison, so a quiet NaN operand raises no FE_INVALID: the
-            // ordered predicates are false when unordered, `islessgreater`
+            // as gcc and clang require. Use quiet predicates even for the
+            // four relations that also have signaling operators. `islessgreater`
             // is ordered-and-unequal (`ONe`) and `isunordered` is `Uno`.
             "__builtin_isgreater"
             | "__builtin_isgreaterequal"
@@ -7498,10 +7496,10 @@ impl Sema {
                     )));
                 }
                 let pred = match name {
-                    "__builtin_isgreater" => FPred::OGt,
-                    "__builtin_isgreaterequal" => FPred::OGe,
-                    "__builtin_isless" => FPred::OLt,
-                    "__builtin_islessequal" => FPred::OLe,
+                    "__builtin_isgreater" => FPred::QGt,
+                    "__builtin_isgreaterequal" => FPred::QGe,
+                    "__builtin_isless" => FPred::QLt,
+                    "__builtin_islessequal" => FPred::QLe,
                     "__builtin_islessgreater" => FPred::ONe,
                     _ => FPred::Uno,
                 };
@@ -11597,10 +11595,12 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
             let holds = match pred {
                 FPred::UNe => order != Some(Ordering::Equal),
                 FPred::OEq => order == Some(Ordering::Equal),
-                FPred::OLt => order == Some(Ordering::Less),
-                FPred::OLe => matches!(order, Some(Ordering::Less | Ordering::Equal)),
-                FPred::OGt => order == Some(Ordering::Greater),
-                FPred::OGe => matches!(order, Some(Ordering::Greater | Ordering::Equal)),
+                FPred::OLt | FPred::QLt => order == Some(Ordering::Less),
+                FPred::OLe | FPred::QLe => matches!(order, Some(Ordering::Less | Ordering::Equal)),
+                FPred::OGt | FPred::QGt => order == Some(Ordering::Greater),
+                FPred::OGe | FPred::QGe => {
+                    matches!(order, Some(Ordering::Greater | Ordering::Equal))
+                }
                 FPred::ONe => matches!(order, Some(Ordering::Less | Ordering::Greater)),
                 FPred::Uno => order.is_none(),
             };
@@ -11619,16 +11619,7 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
         }
         ValExprKind::FloatCmp { pred, lhs, rhs } => {
             let (l, r) = (float(lhs)?, float(rhs)?);
-            let holds = match pred {
-                FPred::OEq => l == r,
-                FPred::UNe => l != r,
-                FPred::OLt => l < r,
-                FPred::OLe => l <= r,
-                FPred::OGt => l > r,
-                FPred::OGe => l >= r,
-                FPred::ONe => l < r || l > r,
-                FPred::Uno => l.is_nan() || r.is_nan(),
-            };
+            let holds = pred.eval(l, r);
             Some(StaticConst::Int(holds as i64))
         }
         ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => static_place(place, statics),
@@ -12673,7 +12664,7 @@ mod tests {
     }
 
     #[test]
-    fn quiet_comparison_builtins_lower_to_unordered_predicates() {
+    fn quiet_comparison_builtins_lower_to_quiet_predicates() {
         // The six `<math.h>` quiet comparisons are floating comparisons
         // under the usual arithmetic conversions (an integer operand
         // converts to the floating common type); `islessgreater` is the
@@ -12704,10 +12695,10 @@ mod tests {
         assert_eq!(
             preds,
             [
-                FPred::OGt,
-                FPred::OGe,
-                FPred::OLt,
-                FPred::OLe,
+                FPred::QGt,
+                FPred::QGe,
+                FPred::QLt,
+                FPred::QLe,
                 FPred::ONe,
                 FPred::Uno,
             ]

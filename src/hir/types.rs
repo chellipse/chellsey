@@ -99,6 +99,7 @@ impl InstKind {
                 op: IBinOp::SDiv | IBinOp::UDiv | IBinOp::SRem | IBinOp::URem,
                 ..
             } => Effect::MayTrap,
+            InstKind::FCmp { pred, .. } if pred.signaling() => Effect::MayTrap,
             InstKind::IBin { .. }
             | InstKind::ICmp { .. }
             | InstKind::FBin { .. }

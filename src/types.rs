@@ -758,6 +758,8 @@ pub enum FBinOp {
 /// the ordered `O*` predicates are false when either operand is NaN, `UNe`
 /// (C's `!=`) is true, `ONe` is the ordered `!=` and `Uno` is true exactly
 /// when either operand is NaN (the `<math.h>` quiet comparisons, 7.12.14).
+/// `Q*` predicates have the same truth tables as their ordered relational
+/// counterparts, but leave FE_INVALID clear on a quiet NaN (7.12.14).
 /// Result of an `fcmp` is a 0/1 `int`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FPred {
@@ -767,6 +769,10 @@ pub enum FPred {
     OLe,
     OGt,
     OGe,
+    QLt,
+    QLe,
+    QGt,
+    QGe,
     ONe,
     Uno,
 }
@@ -785,8 +791,8 @@ pub enum FpMode {
 /// classification passes consult, shared by HIR and the BB IR
 /// (hir_design.org §8). `Pure` operations may be deleted when unused, moved
 /// or duplicated. `MayTrap` ones compute a pure result but can fault
-/// (integer division and remainder), so they are never deleted or hoisted
-/// past a condition. `Read`/`Write` touch memory; `Opaque` ones (calls,
+/// (integer division, remainder and signaling FP comparisons), so they
+/// stay in place unless proven safe. `Read`/`Write` touch memory. `Opaque` ones (calls,
 /// `va_arg`, traps) may do anything and never move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -1053,15 +1059,20 @@ impl FBinOp {
 }
 
 impl FPred {
+    /// C relational operators signal invalid on any NaN (Annex F.9.3).
+    pub fn signaling(self) -> bool {
+        matches!(self, Self::OLt | Self::OLe | Self::OGt | Self::OGe)
+    }
+
     /// The comparison of two floats; a NaN compares unordered.
     pub fn eval(self, a: f64, b: f64) -> bool {
         match self {
             FPred::OEq => a == b,
             FPred::UNe => a != b,
-            FPred::OLt => a < b,
-            FPred::OLe => a <= b,
-            FPred::OGt => a > b,
-            FPred::OGe => a >= b,
+            FPred::OLt | FPred::QLt => a < b,
+            FPred::OLe | FPred::QLe => a <= b,
+            FPred::OGt | FPred::QGt => a > b,
+            FPred::OGe | FPred::QGe => a >= b,
             FPred::ONe => a < b || a > b,
             FPred::Uno => a.is_nan() || b.is_nan(),
         }
@@ -1456,6 +1467,10 @@ impl fmt::Display for FPred {
             FPred::OLe => "ole",
             FPred::OGt => "ogt",
             FPred::OGe => "oge",
+            FPred::QLt => "qlt",
+            FPred::QLe => "qle",
+            FPred::QGt => "qgt",
+            FPred::QGe => "qge",
             FPred::ONe => "one",
             FPred::Uno => "uno",
         })

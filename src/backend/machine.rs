@@ -540,7 +540,7 @@ pub enum Cc {
     Ae,
     Be,
     A,
-    // parity: `ucomis*` sets PF exactly when the comparison is unordered (NaN)
+    // parity: floating comparisons set PF exactly when unordered (NaN)
     P,
     Np,
 }
@@ -643,8 +643,8 @@ pub enum MInst {
     MovqToXmm { dst: Xmm, src: Reg },
     MovqFromXmm { dst: Reg, src: Xmm },
     FAlu { op: FAluOp, width: FloatWidth, dst: Xmm, src: Xmm },
-    // `ucomiss`/`ucomisd a, b`: ZF/PF/CF from an unordered-aware compare
-    Ucomi { width: FloatWidth, a: Xmm, b: Xmm },
+    // `comis*` signals on any NaN, `ucomis*` only on a signaling NaN.
+    Comi { width: FloatWidth, a: Xmm, b: Xmm, signaling: bool },
     // `cvtsi2ss`/`cvtsi2sd xmm, r64` (signed 64-bit source)
     CvtIntToF { width: FloatWidth, dst: Xmm, src: Reg },
     // `cvttss2si`/`cvttsd2si r64, xmm` (truncating, 64-bit result)
@@ -677,7 +677,8 @@ pub enum MInst {
     // `f<op>p st(1), st`: st(1) = st(1) op st(0), pop
     FArithP { op: FAluOp },
     Fchs,
-    // `fucomip st, st(1)`: ZF/PF/CF as `ucomis*` sets them, then pop
+    // Compare st with st(1), set ZF/PF/CF as for Comi, then pop.
+    Fcomip,
     Fucomip,
     // `fstp st(0)`: discard the top of the register stack
     FPop,
@@ -1466,12 +1467,13 @@ impl InstSink for Encoder {
                 self.out.extend_from_slice(&[0x0F, op.encoding().0]);
                 self.modrm(0b11, dst.code(), src.code());
             }
-            MInst::Ucomi { width, a, b } => {
+            MInst::Comi { width, a, b, signaling } => {
                 if width == FloatWidth::F64 {
                     self.b(0x66);
                 }
                 self.rex(false, a.code(), b.code(), false);
-                self.out.extend_from_slice(&[0x0F, 0x2E]);
+                self.out
+                    .extend_from_slice(&[0x0F, if signaling { 0x2F } else { 0x2E }]);
                 self.modrm(0b11, a.code(), b.code());
             }
             MInst::CvtIntToF { width, dst, src } => {
@@ -1515,6 +1517,7 @@ impl InstSink for Encoder {
             MInst::Fldcw { addr } => self.x87_mem(0xD9, 5, addr),
             MInst::FArithP { op } => self.out.extend_from_slice(&[0xDE, op.x87_popping().0]),
             MInst::Fchs => self.out.extend_from_slice(&[0xD9, 0xE0]),
+            MInst::Fcomip => self.out.extend_from_slice(&[0xDF, 0xF1]),
             MInst::Fucomip => self.out.extend_from_slice(&[0xDF, 0xE9]),
             MInst::FPop => self.out.extend_from_slice(&[0xDD, 0xD8]),
         }
@@ -1874,8 +1877,9 @@ impl InstSink for AsmRenderer {
                 let (op, sfx) = (op.encoding().1, sse_prefix(*width).1);
                 let _ = write!(self.out, "{op}{sfx} {dst}, {src}");
             }
-            MInst::Ucomi { width, a, b } => {
-                let _ = write!(self.out, "ucomi{} {a}, {b}", sse_prefix(*width).1);
+            MInst::Comi { width, a, b, signaling } => {
+                let op = if *signaling { "comi" } else { "ucomi" };
+                let _ = write!(self.out, "{op}{} {a}, {b}", sse_prefix(*width).1);
             }
             MInst::CvtIntToF { width, dst, src } => {
                 let sfx = sse_prefix(*width).1;
@@ -1913,6 +1917,7 @@ impl InstSink for AsmRenderer {
                 let _ = write!(self.out, "{} st(1), st", op.x87_popping().1);
             }
             MInst::Fchs => self.out.push_str("fchs"),
+            MInst::Fcomip => self.out.push_str("fcomip st, st(1)"),
             MInst::Fucomip => self.out.push_str("fucomip st, st(1)"),
             MInst::FPop => self.out.push_str("fstp st(0)"),
         }
@@ -2749,7 +2754,9 @@ mod tests {
                     for op in [FAluOp::Add, FAluOp::Sub, FAluOp::Mul, FAluOp::Div] {
                         insts.push(MInst::FAlu { op, width, dst: x, src: y });
                     }
-                    insts.push(MInst::Ucomi { width, a: x, b: y });
+                    for signaling in [false, true] {
+                        insts.push(MInst::Comi { width, a: x, b: y, signaling });
+                    }
                     insts.push(MInst::CvtFToF { to: width, dst: x, src: y });
                 }
             }
@@ -2765,7 +2772,7 @@ mod tests {
         for op in [FAluOp::Add, FAluOp::Sub, FAluOp::Mul, FAluOp::Div] {
             insts.push(MInst::FArithP { op });
         }
-        insts.extend([MInst::Fchs, MInst::Fucomip, MInst::FPop]);
+        insts.extend([MInst::Fchs, MInst::Fcomip, MInst::Fucomip, MInst::FPop]);
         for &cc in &all_ccs {
             insts.push(MInst::JmpCc { cc, target: LabelId(1) });
         }

@@ -325,8 +325,8 @@ impl InstKind {
         }
     }
 
-    /// The instruction's effect class (`Effect`): integer division and
-    /// remainder may trap, so they are not `Pure`.
+    /// The instruction's effect class. Signaling comparisons can raise
+    /// FE_INVALID even if the result is unused.
     #[allow(dead_code)]
     pub fn effect(&self) -> Effect {
         match self {
@@ -334,6 +334,7 @@ impl InstKind {
                 op: IBinOp::SDiv | IBinOp::UDiv | IBinOp::SRem | IBinOp::URem,
                 ..
             } => Effect::MayTrap,
+            InstKind::FCmp { pred, .. } if pred.signaling() => Effect::MayTrap,
             InstKind::IBin { .. }
             | InstKind::ICmp { .. }
             | InstKind::FBin { .. }
