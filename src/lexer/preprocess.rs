@@ -859,6 +859,7 @@ pub struct Preprocessor<'a> {
     // compiler proper (not the preprocessor) obeys, so `-E` leaves the
     // pragma to print and judges none of it.
     pack: Option<PackPragmas>,
+    fenv_access: Vec<(usize, bool, Span)>,
     // gcc's include search chain: the `-iquote` directories, then from
     // `angle_start` on those `<...>` names search (`-I`, `-isystem`, the
     // standard directory, `-idirafter`).
@@ -918,6 +919,7 @@ pub struct PPOutput {
     pub tokens: Vec<PPToken>,
     pub eof: Span,
     pub pack: Vec<(usize, Option<u64>)>,
+    pub fenv_access: Vec<(usize, bool, Span)>,
 }
 
 // gcc's `#pragma pack` state: the alignment in force, and the pushed ones
@@ -988,6 +990,7 @@ impl<'a> Preprocessor<'a> {
             include_guards: HashMap::new(),
             events: None,
             pack: None,
+            fenv_access: Vec::new(),
             // The standard directories for `<...>` names: the built-in
             // freestanding headers, then the cwd, then the system tier.
             // `with_options` splices the user's `-I`/`-isystem` ahead of
@@ -1043,7 +1046,7 @@ impl<'a> Preprocessor<'a> {
         self.run_forced_includes(&mut out)?;
         self.run_file(src, 0, &mut out)?;
         let pack = self.pack.take().unwrap_or_default().changes;
-        Ok(PPOutput { tokens: out, eof, pack })
+        Ok(PPOutput { tokens: out, eof, pack, fenv_access: self.fenv_access })
     }
 
     /// `-E`: preprocess `path` and print the result as C source text, with
@@ -1345,14 +1348,20 @@ impl<'a> Preprocessor<'a> {
                 }
                 return Ok(false);
             }
-            "STDC" => {}
-            // N3220 6.10.8: unknown non-STDC pragmas have no effect.
-            _ => return Ok(false),
+            "STDC" => {
+                if let [_, name, setting] = rest
+                    && name.text == "FENV_ACCESS"
+                    && let Some(enabled) = match setting.text.as_str() {
+                        "ON" => Some(true),
+                        "OFF" | "DEFAULT" => Some(false),
+                        _ => None,
+                    }
+                {
+                    self.fenv_access.push((at, enabled, first.span.clone()));
+                }
+            }
+            _ => {}
         }
-        // `#pragma STDC` controls (FP_CONTRACT, FENV_ACCESS, ...) have no
-        // effect here, and gcc silently ignores even malformed or unknown
-        // STDC pragmas, so every STDC pragma is accepted and ignored.
-        let _ = rest;
         Ok(false)
     }
 

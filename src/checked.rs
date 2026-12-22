@@ -1026,6 +1026,10 @@ impl Stmt {
         Self { kind: StmtKind::Compound(stmts), span }
     }
 
+    pub(crate) fn fenv_access(enabled: bool, span: Span) -> Self {
+        Self { kind: StmtKind::FenvAccess(enabled), span }
+    }
+
     pub(crate) fn decls(decls: Vec<LocalDecl>, span: Span) -> Self {
         Self { kind: StmtKind::Decls(decls), span }
     }
@@ -1117,6 +1121,7 @@ impl Stmt {
 #[derive(Debug)]
 pub enum StmtKind {
     Compound(Vec<Stmt>),
+    FenvAccess(bool),
     Decls(Vec<LocalDecl>),
     Expr(VoidExpr),
     Return(Option<ValExpr>),

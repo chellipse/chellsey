@@ -4806,7 +4806,7 @@ mod tests {
     }
 
     fn vinst(kind: InstKind) -> Inst {
-        Inst { kind, span: span() }
+        Inst { fenv_access: false, kind, span: span() }
     }
 
     fn int_blocks() -> Vec<Block> {
@@ -5331,6 +5331,7 @@ mod tests {
                 let dst = RegId(i);
                 let lhs = std::mem::replace(&mut value, Value::Reg(dst));
                 Inst {
+                    fenv_access: false,
                     kind: InstKind::IBin {
                         dst,
                         op: IBinOp::Add,
@@ -5344,6 +5345,7 @@ mod tests {
             })
             .collect();
         insts.push(Inst {
+            fenv_access: false,
             kind: InstKind::Call {
                 dst: None,
                 callee: Callee::Direct(checkpoint, checkpoint_sig),
@@ -5439,6 +5441,7 @@ mod tests {
         };
         let calls = vec![
             Inst {
+                fenv_access: false,
                 kind: InstKind::Call {
                     dst: None,
                     callee: Callee::Direct(ext7_id, decls[ext7_id].sig.clone()),
@@ -5448,6 +5451,7 @@ mod tests {
                 span: span(),
             },
             Inst {
+                fenv_access: false,
                 kind: InstKind::Call {
                     dst: None,
                     callee: Callee::Direct(ext9_id, decls[ext9_id].sig.clone()),
@@ -5522,6 +5526,7 @@ mod tests {
             inline_only: false,
         });
         let call = Inst {
+            fenv_access: false,
             kind: InstKind::Call {
                 dst: None,
                 callee: Callee::Direct(ext7_id, decls[ext7_id].sig.clone()),
@@ -5591,6 +5596,7 @@ mod tests {
                 params: vec![],
                 id: BlockId(0),
                 insts: vec![Inst {
+                    fenv_access: false,
                     kind: InstKind::Call {
                         dst: None,
                         callee: Callee::Direct(narrow_id, decls[narrow_id].sig.clone()),
@@ -5663,6 +5669,7 @@ mod tests {
             inline_only: false,
         });
         let call = Inst {
+            fenv_access: false,
             kind: InstKind::Call {
                 dst: Some(RegId(0)),
                 callee: Callee::Direct(narrow_id, decls[narrow_id].sig.clone()),
@@ -5773,6 +5780,7 @@ mod tests {
                 id: BlockId(0),
                 insts: vec![
                     Inst {
+                        fenv_access: false,
                         kind: InstKind::Call {
                             dst: Some(RegId(0)),
                             callee: Callee::Direct(ext_a, decls[ext_a].sig.clone()),
@@ -5782,6 +5790,7 @@ mod tests {
                         span: span(),
                     },
                     Inst {
+                        fenv_access: false,
                         kind: InstKind::Call {
                             dst: None,
                             callee: Callee::Direct(ext_b, decls[ext_b].sig.clone()),
@@ -5791,6 +5800,7 @@ mod tests {
                         span: span(),
                     },
                     Inst {
+                        fenv_access: false,
                         kind: InstKind::Call {
                             dst: Some(RegId(1)),
                             callee: Callee::Direct(ext_a, decls[ext_a].sig.clone()),
@@ -5877,6 +5887,7 @@ mod tests {
                 params: vec![],
                 id: BlockId(0),
                 insts: vec![Inst {
+                    fenv_access: false,
                     kind: InstKind::IBin {
                         dst: RegId(u32::MAX),
                         op: IBinOp::Add,
@@ -5970,14 +5981,17 @@ mod tests {
                     id: BlockId(0),
                     insts: vec![
                         Inst {
+                            fenv_access: false,
                             kind: InstKind::GlobalAddr { dst: RegId(0), global: g_data },
                             span: span(),
                         },
                         Inst {
+                            fenv_access: false,
                             kind: InstKind::GlobalAddr { dst: RegId(1), global: g_bss },
                             span: span(),
                         },
                         Inst {
+                            fenv_access: false,
                             kind: InstKind::GlobalAddr { dst: RegId(2), global: g_ext },
                             span: span(),
                         },
@@ -6015,6 +6029,7 @@ mod tests {
                     params: vec![],
                     id: BlockId(0),
                     insts: vec![Inst {
+                        fenv_access: false,
                         kind: InstKind::SlotAddr { dst: RegId(0), slot: SlotId(5) },
                         span: span(),
                     }],
@@ -6035,6 +6050,7 @@ mod tests {
                     params: vec![],
                     id: BlockId(0),
                     insts: vec![Inst {
+                        fenv_access: false,
                         kind: InstKind::Call {
                             dst: None,
                             callee: Callee::Direct(
@@ -6109,14 +6125,17 @@ mod tests {
                     id: BlockId(0),
                     insts: vec![
                         Inst {
+                            fenv_access: false,
                             kind: InstKind::GlobalAddr { dst: RegId(0), global: t_init },
                             span: span(),
                         },
                         Inst {
+                            fenv_access: false,
                             kind: InstKind::GlobalAddr { dst: RegId(1), global: t_zero },
                             span: span(),
                         },
                         Inst {
+                            fenv_access: false,
                             kind: InstKind::GlobalAddr { dst: RegId(2), global: t_ext },
                             span: span(),
                         },

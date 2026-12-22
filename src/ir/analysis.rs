@@ -745,7 +745,9 @@ pub(crate) mod build {
 
         pub(crate) fn inst(&mut self, kind: InstKind) -> &mut Self {
             let span = self.func.span.clone();
-            self.func.blocks[self.cur].insts.push(Inst { kind, span });
+            self.func.blocks[self.cur]
+                .insts
+                .push(Inst { fenv_access: false, kind, span });
             self
         }
 

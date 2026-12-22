@@ -419,6 +419,7 @@ fn function(
 }
 
 struct FnGen<'a> {
+    fenv_access: bool,
     decls: &'a IdTable<FuncId, FuncDecl>,
     runtime: &'a Runtime,
     labels: &'a IdTable<LabelId, LabelInfo>,
@@ -446,6 +447,7 @@ impl<'a> FnGen<'a> {
         labels: &'a IdTable<LabelId, LabelInfo>,
     ) -> Self {
         Self {
+            fenv_access: false,
             decls,
             runtime,
             labels,
@@ -499,7 +501,11 @@ impl<'a> FnGen<'a> {
     }
 
     fn emit(&mut self, items: &mut Vec<Item>, kind: InstKind, span: &Span) {
-        items.push(Item::Inst(Inst { kind, span: span.clone() }));
+        items.push(Item::Inst(Inst {
+            kind,
+            span: span.clone(),
+            fenv_access: self.fenv_access,
+        }));
     }
 
     /// Load a sized local into a fresh canonical 64-bit temp.
@@ -764,8 +770,7 @@ impl<'a> FnGen<'a> {
             AggExprKind::StmtExpr { stmts, tail } => {
                 let live = self.vla_live.len();
                 let layout = e.layout();
-                let mut body = self.block_items(stmts);
-                let src = self.agg(&mut body, tail);
+                let (mut body, src) = self.block_with_tail(stmts, |g, body| g.agg(body, tail));
                 let slot = self.new_local(
                     Type::Agg { size: layout.size as usize, align: layout.align as usize },
                     false,
@@ -1149,8 +1154,8 @@ impl<'a> FnGen<'a> {
 
     /// Lower a value conversion between any two scalars: integer/pointer pairs
     /// reduce by `Conv`; a floating side takes a float `CastKind` (N3220
-    /// 6.3.1.4, 6.3.1.5). Constants fold only where Rust's `as` *is* the IEEE
-    /// round-to-nearest conversion the instruction would perform.
+    /// 6.3.1.4, 6.3.1.5). In the default environment constants fold where
+    /// Rust's `as` matches the runtime conversion.
     fn convert(
         &mut self,
         items: &mut Vec<Item>,
@@ -1188,6 +1193,7 @@ impl<'a> FnGen<'a> {
         // an `FConst` at `f80` stands for its exact value, so widening it is
         // free and narrowing it back rounds only the once `as` does
         let folded = match (val, kind) {
+            _ if self.fenv_access => None,
             (Value::Const(c), CastKind::SIToF(Type::F80)) => {
                 return Value::F80Const(F80::from_int(c < 0, c.unsigned_abs()));
             }
@@ -1370,11 +1376,22 @@ impl<'a> FnGen<'a> {
     }
 
     fn block_items(&mut self, stmts: &[Stmt]) -> Vec<Item> {
+        self.block_with_tail(stmts, |_, _| ()).0
+    }
+
+    fn block_with_tail<T>(
+        &mut self,
+        stmts: &[Stmt],
+        tail: impl FnOnce(&mut Self, &mut Vec<Item>) -> T,
+    ) -> (Vec<Item>, T) {
+        let fenv_access = self.fenv_access;
         let mut items = Vec::new();
         for s in stmts {
             self.stmt(&mut items, s);
         }
-        items
+        let result = tail(self, &mut items);
+        self.fenv_access = fenv_access;
+        (items, result)
     }
 
     fn declare_locals(&mut self, items: &mut Vec<Item>, decls: &[CheckedLocalDecl]) {
@@ -1570,6 +1587,7 @@ impl<'a> FnGen<'a> {
     fn stmt(&mut self, items: &mut Vec<Item>, stmt: &Stmt) {
         let span = &stmt.span;
         match stmt.kind() {
+            StmtKind::FenvAccess(enabled) => self.fenv_access = *enabled,
             // leaving the block's end releases its arrays' storage
             StmtKind::Compound(stmts) => {
                 let live = self.vla_live.len();
@@ -2181,8 +2199,7 @@ impl<'a> FnGen<'a> {
             ValExprKind::StmtExpr { stmts, tail } => {
                 let live = self.vla_live.len();
                 let mty = ty.machine_ty();
-                let mut body = self.block_items(stmts);
-                let res = self.val(&mut body, tail);
+                let (mut body, res) = self.block_with_tail(stmts, |g, body| g.val(body, tail));
                 let slot = self.new_local(mty, false);
                 self.store(&mut body, slot, res, mty, span);
                 self.release_vlas(&mut body, live, span);

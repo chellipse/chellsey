@@ -1030,6 +1030,8 @@ pub struct Sema {
     // there flattens into the object's image even at block scope, where
     // its own storage would otherwise be automatic (6.7.10p13)
     in_static_init: bool,
+    fenv_access: bool,
+    checking_constant_p: bool,
     diag: DiagOptions,
     warnings: Vec<Warning>,
 }
@@ -1185,7 +1187,7 @@ impl Sema {
                         }
                     }
                 }
-                ExtDeclKind::FuncDef { header, body } => {
+                ExtDeclKind::FuncDef { header, body, fenv_access } => {
                     if header.storage.class == Some(StorageClass::Typedef) {
                         return Err(
                             span.into_error(anyhow!("a `typedef` cannot define a function"))
@@ -1202,6 +1204,7 @@ impl Sema {
                         (&proto_params, declared),
                         &proto_enums,
                         body,
+                        fenv_access,
                     )?;
                     funcs.push(checked::Function::new(id, params, checked_body, body_span));
                 }
@@ -1293,7 +1296,9 @@ impl Sema {
     fn in_scope<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.scopes.push();
         self.tags.scopes.push(FxHashMap::default());
+        let fenv_access = self.fenv_access;
         let res = f(self);
+        self.fenv_access = fenv_access;
         self.tags.scopes.pop();
         self.scopes.pop();
         res
@@ -1318,10 +1323,12 @@ impl Sema {
         (proto_params, declared): (&[ProtoParam], Vec<ast::Param>),
         proto_enums: &ProtoEnums,
         body: Stmt,
+        fenv_access: bool,
     ) -> Result<(Vec<checked::Param>, Vec<checked::Stmt>, Span)> {
         // Parameters share the body's outermost scope (6.2.1p4), so its items
         // are checked in this scope rather than entering another.
         self.in_scope(|this| {
+            this.fenv_access = fenv_access;
             let (params, kr_entry) = this.promote_def_params(func, proto_params);
             for (name, entry) in &proto_enums.enumerators {
                 this.scopes.bind(name.clone(), entry.clone());
@@ -1360,6 +1367,9 @@ impl Sema {
             this.current_func = Some((func, ret.cloned()));
             let res = (|| {
                 let mut checked = Vec::with_capacity(stmts.len() + 1);
+                if fenv_access {
+                    checked.push(checked::Stmt::fenv_access(true, body_span.clone()));
+                }
                 if !kr_entry.is_empty() {
                     checked.push(checked::Stmt::decls(kr_entry, body_span.clone()));
                 }
@@ -5077,6 +5087,18 @@ impl Sema {
         init: Initializer,
         name: &str,
     ) -> Result<(CType, GlobalInit)> {
+        let previous = std::mem::replace(&mut self.fenv_access, false);
+        let result = self.check_static_initializer(ty, init, name);
+        self.fenv_access = previous;
+        result
+    }
+
+    fn check_static_initializer(
+        &mut self,
+        ty: CType,
+        init: Initializer,
+        name: &str,
+    ) -> Result<(CType, GlobalInit)> {
         let span = init.span().clone();
         let string = matches!(
             &init,
@@ -5295,6 +5317,10 @@ impl Sema {
         let span = stmt.span;
         self.check_attrs(&stmt.attrs)?;
         match stmt.kind {
+            StmtKind::FenvAccess(enabled) => {
+                self.fenv_access = enabled;
+                Ok(checked::Stmt::fenv_access(enabled, span))
+            }
             StmtKind::Compound(stmts) => {
                 // a block opens a scope; its declarations vanish at the `}`
                 let vm_depth = self.vm_live.len();
@@ -5617,6 +5643,10 @@ impl Sema {
     }
 
     // ----- expressions & value categories ----------------------------------
+
+    fn runtime_fenv(&self) -> bool {
+        self.fenv_access && !self.in_static_init && (!self.unevaluated || self.checking_constant_p)
+    }
 
     /// Check an expression whose scalar value is used (N3220 6.3.2.2).
     fn check_unevaluated_val(&mut self, expr: Expr) -> Result<CheckedVal> {
@@ -7275,7 +7305,9 @@ impl Sema {
             "bswap64" => IntTy::ULongLong,
             _ => IntTy::Int,
         };
-        if let Some(v) = folded {
+        if let Some(v) = folded
+            && (!self.runtime_fenv() || matches!(raw.val.kind(), ValExprKind::IntLit(_)))
+        {
             return Ok(CheckedOptVal::Val(CheckedVal::int(
                 ValExpr::int_lit(v, ret_ty, span.clone()),
                 ConstVal::Known(v),
@@ -7326,7 +7358,7 @@ impl Sema {
         };
         Ok(CheckedOptVal::Val(CheckedVal::int(
             result,
-            ConstVal::NotIce,
+            folded.map_or(ConstVal::NotIce, ConstVal::Known),
         )))
     }
 
@@ -7382,7 +7414,9 @@ impl Sema {
                         | ExprKind::Imaginary { .. }
                 );
                 let previous = std::mem::replace(&mut self.unevaluated, true);
+                let previous_probe = std::mem::replace(&mut self.checking_constant_p, true);
                 let checked = self.check_operand(arg);
+                self.checking_constant_p = previous_probe;
                 self.unevaluated = previous;
                 let folds = match checked? {
                     Operand::Real(v) => !matches!(v.const_val, ConstVal::NotIce),
@@ -7505,9 +7539,13 @@ impl Sema {
                 let l = convert_val(l, ty.clone());
                 let r = convert_val(r, ty);
                 let val = ValExpr::float_cmp(pred, l.val, r.val, span.clone());
-                let const_val = match static_const(&val, self.info.statics()) {
-                    Some(StaticConst::Int(v)) => ConstVal::Known(v),
-                    _ => ConstVal::NotIce,
+                let const_val = if self.runtime_fenv() {
+                    ConstVal::NotIce
+                } else {
+                    match static_const(&val, self.info.statics()) {
+                        Some(StaticConst::Int(v)) => ConstVal::Known(v),
+                        _ => ConstVal::NotIce,
+                    }
                 };
                 Ok(CheckedOptVal::Val(CheckedVal::int(val, const_val)))
             }
@@ -7982,7 +8020,9 @@ impl Sema {
                         ConstVal::Known(lf),
                     )));
                 }
-                if let ConstVal::Known(1 | 2 | 4 | 8) = sz.const_val {
+                if let ConstVal::Known(1 | 2 | 4 | 8) = sz.const_val
+                    && (!self.runtime_fenv() || matches!(sz.val.kind(), ValExprKind::IntLit(_)))
+                {
                     let ptr_se = (!matches!(ptr_v.val.kind(), ValExprKind::IntLit(_)))
                         .then(|| VoidExpr::discard(ptr_v.val, span.clone()));
                     return val_res(
@@ -10020,6 +10060,7 @@ fn stmt_mentions(stmt: &Stmt, name: &str) -> bool {
         | StmtKind::TagDecl(_)
         | StmtKind::AttrDecl
         | StmtKind::Return(None)
+        | StmtKind::FenvAccess(_)
         | StmtKind::Empty => false,
     }
 }

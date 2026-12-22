@@ -22,6 +22,8 @@ pub struct Parser {
     eof: Span,
     // `#pragma pack` changes by token index (see `TokenStream`)
     pack: Vec<(usize, Option<u64>)>,
+    fenv_access: std::iter::Peekable<std::vec::IntoIter<(usize, (bool, Span))>>,
+    file_fenv_access: bool,
     // nesting levels open at the cursor, bounded by MAX_NESTING_DEPTH
     depth: usize,
     // The lexer hack (6.7.2p3, 6.2.1): one scope stack mirroring the scopes
@@ -55,6 +57,8 @@ impl Parser {
             tokens: stream.tokens,
             eof: stream.eof,
             pack: stream.pack,
+            fenv_access: stream.fenv_access.into_iter().peekable(),
+            file_fenv_access: false,
             cursor: 0,
             depth: 0,
             // the predeclared `__builtin_va_list` typedef (see sema)
@@ -83,6 +87,9 @@ impl Parser {
         let mut span = first.span.clone();
         let mut decls = Vec::new();
         while self.peek().is_ok() {
+            if let Some((enabled, _)) = self.fenv_pragma() {
+                self.file_fenv_access = enabled;
+            }
             let decl = self.parse_ext_decl()?;
             span = span.union(&decl.span);
             decls.push(decl);
@@ -92,6 +99,16 @@ impl Parser {
 }
 
 impl Parser {
+    fn fenv_pragma(&mut self) -> Option<(bool, Span)> {
+        let mut setting = None;
+        while let Some((at, value)) = self.fenv_access.next_if(|(at, _)| *at <= self.cursor) {
+            if at == self.cursor {
+                setting = Some(value);
+            }
+        }
+        setting
+    }
+
     fn peek(&self) -> Result<&Token> {
         self.tokens
             .get(self.cursor)
@@ -652,7 +669,7 @@ impl Parser {
             let body = self.parse_comp_stmt()?;
             self.pop_scope();
             return Ok(ExtDecl {
-                kind: ExtDeclKind::FuncDef { header, body },
+                kind: ExtDeclKind::FuncDef { header, body, fenv_access: self.file_fenv_access },
                 span: self.spanned(lo),
             });
         }
@@ -2121,8 +2138,12 @@ impl Parser {
         while let Ok(tok) = self.peek()
             && tok.kind != TokenKind::Punct(Punct::RBrace)
         {
+            if let Some((enabled, span)) = self.fenv_pragma() {
+                stmts.push(Stmt { kind: StmtKind::FenvAccess(enabled), attrs: Vec::new(), span });
+            }
             stmts.push(self.parse_block_item()?);
         }
+        self.fenv_pragma();
         self.pop_scope();
         self.consume_expect(TokenKind::Punct(Punct::RBrace))?;
         Ok(Stmt {

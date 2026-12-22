@@ -455,7 +455,9 @@ fn mem2reg(func: &mut Function, params: usize) {
             );
             let kind = InstKind::Load { dst: reg, slot: SlotId(s as u32), ty: slot.ty, signed };
             let span = func.span.clone();
-            func.blocks[0].insts.insert(0, Inst { kind, span });
+            func.blocks[0]
+                .insts
+                .insert(0, Inst { fenv_access: false, kind, span });
         }
     }
     subst.apply(func);
@@ -502,7 +504,11 @@ fn lat_of(v: &Value, lat: &[Lat]) -> Lat {
 // An operation's result from its operands' lattice values, through the one
 // evaluator (`eval`, src/types.rs): an operation `eval` refuses (a trap, a
 // NaN, f80) is no constant, whatever its operands.
-fn transfer(kind: &InstKind, lat: &[Lat]) -> Lat {
+fn transfer(inst: &Inst, lat: &[Lat]) -> Lat {
+    if inst.accesses_fenv() {
+        return Lat::Bottom;
+    }
+    let kind = &inst.kind;
     let operands: Vec<Lat> = kind.uses().map(|v| lat_of(v, lat)).collect();
     if operands.iter().any(|l| matches!(l, Lat::Bottom)) {
         return Lat::Bottom;
@@ -616,7 +622,7 @@ impl Sccp {
 
     fn evaluate(&mut self, inst: &Inst) {
         if let Some(dst) = inst.dst() {
-            let value = transfer(&inst.kind, &self.lat);
+            let value = transfer(inst, &self.lat);
             self.lower(dst, value);
         }
     }
@@ -892,13 +898,14 @@ impl Cmp {
 // reads the inner operand directly, since only the low bits matter; and a
 // 0/1 value tested against 0 or 1 is that value, or its compare negated.
 fn simplify_inst(
-    kind: &InstKind,
+    inst: &Inst,
     sets: &[u8],
     converts: &[Option<(CastKind, Value)>],
     cmps: &[Option<Cmp>],
 ) -> Option<Simpler> {
+    let kind = &inst.kind;
     if kind.uses().all(|v| !matches!(v, Value::Reg(_)))
-        && let Lat::Const(c) = transfer(kind, &[])
+        && let Lat::Const(c) = transfer(inst, &[])
     {
         return Some(Simpler::Value(scalar_value(c)));
     }
@@ -985,15 +992,19 @@ fn simplify_round(func: &mut Function) -> bool {
         if let InstKind::Convert { dst, kind, val } = inst.kind {
             converts[dst.0 as usize] = Some((kind, val));
         }
-        if let Some(dst) = inst.dst() {
+        // Re-testing a comparison must not repeat an exception or move it
+        // past a call that can observe or clear the flags.
+        if let Some(dst) = inst.dst()
+            && !inst.accesses_fenv()
+        {
             cmps[dst.0 as usize] = Cmp::of(&inst.kind);
         }
     }
-    let simpler = |kind: &InstKind| simplify_inst(kind, &sets, &converts, &cmps);
+    let simpler = |inst: &Inst| simplify_inst(inst, &sets, &converts, &cmps);
     let mut subst = Subst::default();
     let mut changed = false;
     for block in &mut func.blocks {
-        block.insts.retain_mut(|inst| match simpler(&inst.kind) {
+        block.insts.retain_mut(|inst| match simpler(inst) {
             Some(Simpler::Value(v)) => {
                 subst.replace(inst.dst().expect("a simplified value has a register"), v);
                 changed = true;
@@ -1066,7 +1077,11 @@ fn simplify_round(func: &mut Function) -> bool {
 // constant divisor cannot trap, and a read of a non-volatile slot. Pointer
 // loads stay (per-access volatile is not carried yet, contract C5), as do
 // every write, call and trap.
-fn removable(kind: &InstKind, slots: &[Slot]) -> bool {
+fn removable(inst: &Inst, slots: &[Slot]) -> bool {
+    if inst.accesses_fenv() {
+        return false;
+    }
+    let kind = &inst.kind;
     match kind.effect() {
         Effect::Pure => true,
         Effect::MayTrap => match kind {
@@ -1105,7 +1120,7 @@ fn dce(func: &mut Function) {
             incoming[edge.block.0 as usize].push(&edge.args);
         }
         for inst in &block.insts {
-            if !removable(&inst.kind, &func.slots) {
+            if !removable(inst, &func.slots) {
                 inst.kind.uses().for_each(|v| mark(v, &mut live, &mut work));
             }
         }
@@ -1136,7 +1151,7 @@ fn dce(func: &mut Function) {
     for block in &mut func.blocks {
         block
             .insts
-            .retain(|inst| !removable(&inst.kind, &slots) || inst.dst().is_some_and(is_live));
+            .retain(|inst| !removable(inst, &slots) || inst.dst().is_some_and(is_live));
     }
     let dead: Vec<Vec<usize>> = func
         .blocks

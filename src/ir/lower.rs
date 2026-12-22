@@ -9,7 +9,6 @@
 use std::collections::HashMap;
 
 use super::types::*;
-use crate::diagnostic::Span;
 use crate::hir;
 
 pub fn lower(prog: hir::Program) -> Program {
@@ -100,12 +99,6 @@ impl Elab {
     fn set_term(&mut self, term: Terminator) {
         self.blocks[self.current].term = term;
         self.terminated = true;
-    }
-
-    fn emit(&mut self, kind: InstKind, span: &Span) {
-        self.blocks[self.current]
-            .insts
-            .push(Inst { kind, span: span.clone() });
     }
 
     /// The exit block of a region, created on first demand.
@@ -259,7 +252,7 @@ impl Elab {
                 self.switch_to(dead);
             }
             match item {
-                hir::Item::Inst(inst) => self.inst(&inst.kind, &inst.span),
+                hir::Item::Inst(inst) => self.inst(inst),
                 hir::Item::Region(region) => self.region(region),
                 hir::Item::Break(rid) => {
                     let exit = self.exit_for(*rid);
@@ -324,8 +317,8 @@ impl Elab {
     // One HIR instruction is one IR instruction: temps are registers, locals
     // are stack slots. BB IR tracks volatility on slots. Per-access flags
     // are still confined to HIR.
-    fn inst(&mut self, kind: &hir::InstKind, span: &Span) {
-        let kind = match kind {
+    fn inst(&mut self, inst: &hir::Inst) {
+        let kind = match &inst.kind {
             hir::InstKind::IBin { dst, op, lhs, rhs, ty, flags } => InstKind::IBin {
                 dst: RegId(dst.0),
                 op: *op,
@@ -472,7 +465,11 @@ impl Elab {
                 varargs: varargs.clone(),
             },
         };
-        self.emit(kind, span);
+        self.blocks[self.current].insts.push(Inst {
+            kind,
+            span: inst.span.clone(),
+            fenv_access: inst.fenv_access,
+        });
     }
 }
 

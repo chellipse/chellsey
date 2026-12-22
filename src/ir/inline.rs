@@ -498,7 +498,8 @@ impl Copier {
                 Type::Agg { size, .. } => self.copy_to(&mut cur.insts, slot, arg, size, &span),
                 ty => {
                     let kind = InstKind::Store { slot, val: arg, ty };
-                    cur.insts.push(Inst { kind, span: span.clone() });
+                    cur.insts
+                        .push(Inst { fenv_access: false, kind, span: span.clone() });
                 }
             }
         }
@@ -515,7 +516,8 @@ impl Copier {
                 self.slots.push(Slot { ty: ret.ty(), volatile: false });
                 agg = Some((slot, ret.ty().size()));
                 let kind = InstKind::SlotAddr { dst, slot };
-                cont.insts.push(Inst { kind, span: span.clone() });
+                cont.insts
+                    .push(Inst { fenv_access: false, kind, span: span.clone() });
             }
             Some((dst, ret)) => cont.params.push(BlockParam { reg: dst, ty: ret.ty() }),
             None => {}
@@ -556,7 +558,7 @@ impl Copier {
             InstKind::SlotAddr { dst: addr, slot },
             InstKind::Copy { dst: Value::Reg(addr), src, size },
         ];
-        insts.extend(kinds.map(|kind| Inst { kind, span: span.clone() }));
+        insts.extend(kinds.map(|kind| Inst { fenv_access: false, kind, span: span.clone() }));
     }
 
     // `v` as a call returning `ret` yields it: a narrow integer re-extended.
@@ -566,7 +568,7 @@ impl Copier {
         };
         let dst = self.fresh();
         let kind = InstKind::Convert { dst, kind, val: v };
-        insts.push(Inst { kind, span: span.clone() });
+        insts.push(Inst { fenv_access: false, kind, span: span.clone() });
         Value::Reg(dst)
     }
 }

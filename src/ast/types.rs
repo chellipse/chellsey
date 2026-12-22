@@ -1449,7 +1449,7 @@ pub enum ExtDeclKind {
     // `[[...]] ;` (N3220 6.7.1)
     AttrDecl(Vec<Attr>),
     // `ret ident(params) { body }` (N3220 6.9.2)
-    FuncDef { header: FuncHeader, body: Stmt },
+    FuncDef { header: FuncHeader, body: Stmt, fenv_access: bool },
     // `specifiers init-declarator-list ;` (N3220 6.7.1, 6.9)
     Decl(Vec<InitDeclarator>, Vec<AlignSpec>),
     // `struct-or-union-specifier ;`: declares or defines only the tag
@@ -1536,6 +1536,7 @@ pub struct Stmt {
 #[derive(Debug, Clone)]
 pub enum StmtKind {
     Compound(Vec<Stmt>),
+    FenvAccess(bool),
     Return(Option<Expr>),
     If {
         cond: Expr,

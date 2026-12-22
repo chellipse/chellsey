@@ -52,6 +52,7 @@ pub struct TokenStream {
     pub tokens: Vec<Token>,
     pub eof: Span,
     pub pack: Vec<(usize, Option<u64>)>,
+    pub fenv_access: Vec<(usize, (bool, Span))>,
 }
 
 pub struct Lexer<'a> {
@@ -79,10 +80,18 @@ impl<'a> Lexer<'a> {
         // translation phases 1–4 live in the `Preprocessor`
         let out = self.preprocessor().process(path)?;
         let pack = promoted_positions(&out.tokens, out.pack);
+        let fenv_access = promoted_positions(
+            &out.tokens,
+            out.fenv_access
+                .into_iter()
+                .map(|(at, on, span)| (at, (on, span)))
+                .collect(),
+        );
         Ok(TokenStream {
             tokens: promote_all(out.tokens, self.mode)?,
             eof: out.eof,
             pack,
+            fenv_access,
         })
     }
 

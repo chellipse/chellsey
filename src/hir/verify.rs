@@ -670,7 +670,7 @@ mod tests {
             ty: Type::I32,
             flags: UbFlags::default(),
         };
-        Item::Inst(Inst { kind, span: span() })
+        Item::Inst(Inst { fenv_access: false, kind, span: span() })
     }
 
     fn block(id: u32, body: Vec<Item>) -> Region {
@@ -722,8 +722,8 @@ mod tests {
         let body = block(
             0,
             vec![
-                Item::Inst(Inst { kind: store, span: span() }),
-                Item::Inst(Inst { kind: load, span: span() }),
+                Item::Inst(Inst { fenv_access: false, kind: store, span: span() }),
+                Item::Inst(Inst { fenv_access: false, kind: load, span: span() }),
                 ibin(1, Value::Temp(TempId(0)), Value::Const(1)),
                 Item::Ret(Some(Value::Temp(TempId(1)))),
             ],
@@ -801,9 +801,9 @@ mod tests {
         let body = block(
             0,
             vec![
-                Item::Inst(Inst { kind: addr, span: span() }),
-                Item::Inst(Inst { kind: store, span: span() }),
-                Item::Inst(Inst { kind: load, span: span() }),
+                Item::Inst(Inst { fenv_access: false, kind: addr, span: span() }),
+                Item::Inst(Inst { fenv_access: false, kind: store, span: span() }),
+                Item::Inst(Inst { fenv_access: false, kind: load, span: span() }),
                 Item::Ret(Some(Value::Temp(TempId(1)))),
             ],
         );
@@ -819,7 +819,14 @@ mod tests {
             signed: true,
             volatile: false,
         };
-        let body = block(0, vec![Item::Inst(Inst { kind: load, span: span() })]);
+        let body = block(
+            0,
+            vec![Item::Inst(Inst {
+                fenv_access: false,
+                kind: load,
+                span: span(),
+            })],
+        );
         assert!(verify(&func(0, body)).is_err());
     }
 
@@ -907,9 +914,9 @@ mod tests {
         let body = block(
             0,
             vec![
-                Item::Inst(Inst { kind: load, span: span() }),
-                Item::Inst(Inst { kind: cmp, span: span() }),
-                Item::Inst(Inst { kind: call, span: span() }),
+                Item::Inst(Inst { fenv_access: false, kind: load, span: span() }),
+                Item::Inst(Inst { fenv_access: false, kind: cmp, span: span() }),
+                Item::Inst(Inst { fenv_access: false, kind: call, span: span() }),
                 Item::Ret(Some(Value::Temp(TempId(2)))),
             ],
         );
@@ -934,6 +941,7 @@ mod tests {
         prog.funcs[0].body = block(
             0,
             vec![Item::Inst(Inst {
+                fenv_access: false,
                 kind: InstKind::Call {
                     dst: None,
                     callee: Callee::Direct(
@@ -991,6 +999,7 @@ mod tests {
                 body: block(
                     0,
                     vec![Item::Inst(Inst {
+                        fenv_access: false,
                         kind: InstKind::Call {
                             dst: Some(TempId(0)),
                             callee: Callee::Direct(ext, decls[ext].sig.clone()),
@@ -1015,6 +1024,7 @@ mod tests {
                 body: block(
                     0,
                     vec![Item::Inst(Inst {
+                        fenv_access: false,
                         kind: InstKind::Call {
                             dst: None,
                             callee: Callee::Direct(ext, decls[ext].sig.clone()),
@@ -1040,6 +1050,7 @@ mod tests {
                     0,
                     vec![
                         Item::Inst(Inst {
+                            fenv_access: false,
                             kind: InstKind::LoadLocal {
                                 dst: TempId(0),
                                 local: LocalId(0),
@@ -1050,6 +1061,7 @@ mod tests {
                             span: span(),
                         }),
                         Item::Inst(Inst {
+                            fenv_access: false,
                             kind: InstKind::Call {
                                 dst: Some(TempId(1)),
                                 callee: Callee::Direct(ext, decls[ext].sig.clone()),
@@ -1075,6 +1087,7 @@ mod tests {
                 body: block(
                     0,
                     vec![Item::Inst(Inst {
+                        fenv_access: false,
                         kind: InstKind::Call {
                             dst: Some(TempId(0)),
                             callee: Callee::Direct(ext, decls[ext].sig.clone()),
@@ -1122,7 +1135,7 @@ mod tests {
     }
 
     fn inst(kind: InstKind) -> Item {
-        Item::Inst(Inst { kind, span: span() })
+        Item::Inst(Inst { fenv_access: false, kind, span: span() })
     }
 
     fn load_local(dst: u32, local: u32, ty: Type) -> Item {

@@ -51,9 +51,20 @@ impl From<Type> for Slot {
 pub struct Inst {
     pub kind: InstKind,
     pub span: Span,
+    pub fenv_access: bool,
 }
 
 impl Inst {
+    /// These operations read the rounding mode or may update exception flags.
+    pub fn accesses_fenv(&self) -> bool {
+        self.fenv_access
+            && match self.kind {
+                InstKind::FBin { .. } | InstKind::FCmp { .. } | InstKind::FNeg { .. } => true,
+                InstKind::Convert { kind, .. } => kind.float_sides() != (None, None),
+                _ => false,
+            }
+    }
+
     /// The SSA register this instruction defines, if any. Lets the backend size
     /// the frame without matching each kind.
     pub fn dst(&self) -> Option<RegId> {

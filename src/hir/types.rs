@@ -54,6 +54,7 @@ pub enum Value {
 pub struct Inst {
     pub kind: InstKind,
     pub span: Span,
+    pub fenv_access: bool,
 }
 
 impl Inst {

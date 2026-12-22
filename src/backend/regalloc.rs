@@ -2309,6 +2309,7 @@ mod tests {
 
     fn def(id: u32, lhs: Value) -> Inst {
         Inst {
+            fenv_access: false,
             kind: InstKind::IBin {
                 dst: RegId(id),
                 op: IBinOp::Add,

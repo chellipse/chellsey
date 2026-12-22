@@ -840,7 +840,7 @@ mod tests {
             ty: Type::I32,
             flags: UbFlags::default(),
         };
-        Inst { kind, span: span() }
+        Inst { fenv_access: false, kind, span: span() }
     }
 
     fn func(slots: Vec<Type>, blocks: Vec<Block>) -> Program {
@@ -1040,10 +1040,12 @@ mod tests {
     fn accepts_slot_load_store() {
         let insts = vec![
             Inst {
+                fenv_access: false,
                 kind: InstKind::Store { slot: SlotId(0), val: Value::Const(7), ty: Type::I32 },
                 span: span(),
             },
             Inst {
+                fenv_access: false,
                 kind: InstKind::Load {
                     dst: RegId(0),
                     slot: SlotId(0),
@@ -1065,6 +1067,7 @@ mod tests {
     #[test]
     fn rejects_out_of_range_slot() {
         let inst = Inst {
+            fenv_access: false,
             kind: InstKind::Store { slot: SlotId(1), val: Value::Const(7), ty: Type::I32 },
             span: span(),
         };
@@ -1411,6 +1414,7 @@ mod tests {
         assert!(verify(&Program { decls, globals: IdTable::new(), funcs: vec![f] }).is_err());
 
         let bad_load = Inst {
+            fenv_access: false,
             kind: InstKind::LoadPtr {
                 dst: RegId(0),
                 addr: Value::Const(0),
@@ -1486,6 +1490,7 @@ mod tests {
                     params: vec![],
                     id: BlockId(0),
                     insts: vec![Inst {
+                        fenv_access: false,
                         kind: InstKind::Call {
                             dst: None,
                             callee: Callee::Direct(
@@ -1515,6 +1520,7 @@ mod tests {
                     params: vec![],
                     id: BlockId(0),
                     insts: vec![Inst {
+                        fenv_access: false,
                         kind: InstKind::Call {
                             dst: Some(RegId(0)),
                             callee: Callee::Direct(ext, decls[ext].sig.clone()),
@@ -1541,6 +1547,7 @@ mod tests {
                     params: vec![],
                     id: BlockId(0),
                     insts: vec![Inst {
+                        fenv_access: false,
                         kind: InstKind::Call {
                             dst: Some(RegId(0)),
                             callee: Callee::Direct(void_ext, decls[void_ext].sig.clone()),
@@ -1568,6 +1575,7 @@ mod tests {
                     id: BlockId(0),
                     insts: vec![
                         Inst {
+                            fenv_access: false,
                             kind: InstKind::Load {
                                 dst: RegId(0),
                                 slot: SlotId(0),
@@ -1577,6 +1585,7 @@ mod tests {
                             span: span(),
                         },
                         Inst {
+                            fenv_access: false,
                             kind: InstKind::Call {
                                 dst: Some(RegId(1)),
                                 callee: Callee::Direct(ext, decls[ext].sig.clone()),
@@ -1606,6 +1615,7 @@ mod tests {
                     params: vec![],
                     id: BlockId(0),
                     insts: vec![Inst {
+                        fenv_access: false,
                         kind: InstKind::Call {
                             dst: Some(RegId(0)),
                             callee: Callee::Direct(ext, decls[ext].sig.clone()),
@@ -1659,7 +1669,7 @@ mod tests {
     }
 
     fn inst(kind: InstKind) -> Inst {
-        Inst { kind, span: span() }
+        Inst { fenv_access: false, kind, span: span() }
     }
 
     fn load(dst: u32, slot: u32, ty: Type) -> Inst {
@@ -2572,6 +2582,7 @@ mod tests {
             params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
+                fenv_access: false,
                 kind: InstKind::Load {
                     dst: RegId(0),
                     slot: SlotId(0),
@@ -2588,6 +2599,7 @@ mod tests {
             params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
+                fenv_access: false,
                 kind: InstKind::Store { slot: SlotId(0), val: Value::Const(1), ty: Type::I32 },
                 span: span(),
             }],
@@ -2600,6 +2612,7 @@ mod tests {
             params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
+                fenv_access: false,
                 kind: InstKind::IBin {
                     dst: RegId(0),
                     op: IBinOp::Add,
@@ -2618,6 +2631,7 @@ mod tests {
             params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
+                fenv_access: false,
                 kind: InstKind::ICmp {
                     dst: RegId(0),
                     pred: IPred::Eq,
@@ -2643,6 +2657,7 @@ mod tests {
             params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
+                fenv_access: false,
                 kind: InstKind::Convert {
                     dst: RegId(0),
                     kind: CastKind::Sext8,
@@ -2658,6 +2673,7 @@ mod tests {
             params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
+                fenv_access: false,
                 kind: InstKind::LoadPtr {
                     dst: RegId(0),
                     addr: Value::FConst(1.0),
@@ -2675,6 +2691,7 @@ mod tests {
             params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
+                fenv_access: false,
                 kind: InstKind::Store { slot: SlotId(0), val: Value::FConst(1.0), ty: Type::I64 },
                 span: span(),
             }],
@@ -2733,6 +2750,7 @@ mod tests {
             params: vec![],
             id: BlockId(0),
             insts: vec![Inst {
+                fenv_access: false,
                 kind: InstKind::Load {
                     dst: RegId(0),
                     slot: SlotId(0),
