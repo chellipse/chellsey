@@ -12,7 +12,32 @@ use object::{
 };
 
 use super::machine::{DataSection, EncodedFunc, EncodedProgram, FrameEvent, Reg, RelocKind};
-use crate::types::Linkage;
+use crate::types::{DataChunk, Linkage};
+
+fn append_chunks(obj: &mut Object<'_>, sec: SectionId, chunks: &[DataChunk], align: u64) -> u64 {
+    const ZEROS: [u8; 65536] = [0; 65536];
+    let mut base = None;
+    let mut next_align = align;
+    for chunk in chunks {
+        match chunk {
+            DataChunk::Bytes(bytes) => {
+                let off = obj.append_section_data(sec, bytes, next_align);
+                base.get_or_insert(off);
+                next_align = 1;
+            }
+            &DataChunk::Zero(mut n) => {
+                while n > 0 {
+                    let k = n.min(ZEROS.len());
+                    let off = obj.append_section_data(sec, &ZEROS[..k], next_align);
+                    base.get_or_insert(off);
+                    next_align = 1;
+                    n -= k;
+                }
+            }
+        }
+    }
+    base.unwrap_or_else(|| obj.append_section_data(sec, &[], align))
+}
 
 fn symbol_scope(linkage: Linkage) -> SymbolScope {
     match linkage {
@@ -74,7 +99,7 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
                 let sec = *data_sec.get_or_insert_with(|| obj.section_id(StandardSection::Data));
                 (
                     sec,
-                    obj.append_section_data(sec, &item.bytes, align),
+                    append_chunks(&mut obj, sec, &item.chunks, align),
                     SymbolKind::Data,
                 )
             }
@@ -83,7 +108,7 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
                     .get_or_insert_with(|| obj.section_id(StandardSection::ReadOnlyData));
                 (
                     sec,
-                    obj.append_section_data(sec, &item.bytes, align),
+                    append_chunks(&mut obj, sec, &item.chunks, align),
                     SymbolKind::Data,
                 )
             }
@@ -100,7 +125,7 @@ pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
                 let sec = *tdata_sec.get_or_insert_with(|| obj.section_id(StandardSection::Tls));
                 (
                     sec,
-                    obj.append_section_data(sec, &item.bytes, align),
+                    append_chunks(&mut obj, sec, &item.chunks, align),
                     SymbolKind::Tls,
                 )
             }
@@ -401,7 +426,7 @@ mod tests {
     #[test]
     fn cfi_uses_real_instruction_offsets_and_keeps_rbp_cfa_after_realigning() {
         let save = FrameOffset::new(-1024);
-        let encoded = encode_program(&MProgram {
+        let encoded = encode_program(MProgram {
             funcs: vec![MFunc {
                 name: "realigned".into(),
                 linkage: Linkage::External,

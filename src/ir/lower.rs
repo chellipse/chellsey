@@ -12,13 +12,9 @@ use super::types::*;
 use crate::diagnostic::Span;
 use crate::hir;
 
-pub fn lower(prog: &hir::Program) -> Program {
+pub fn lower(prog: hir::Program) -> Program {
     let funcs = prog.funcs.iter().map(function).collect();
-    Program {
-        decls: prog.decls.clone(),
-        globals: prog.globals.clone(),
-        funcs,
-    }
+    Program { decls: prog.decls, globals: prog.globals, funcs }
 }
 
 fn function(func: &hir::Function) -> Function {

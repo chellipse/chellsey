@@ -169,6 +169,13 @@ impl<K: Id, V> IdTable<K, V> {
             .map(|(i, v)| (K::from_index(i), v))
     }
 
+    pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = (K, &mut V)> {
+        self.entries
+            .iter_mut()
+            .enumerate()
+            .map(|(i, v)| (K::from_index(i), v))
+    }
+
     pub fn values(&self) -> std::slice::Iter<'_, V> {
         self.entries.iter()
     }
@@ -1277,12 +1284,41 @@ impl fmt::Display for RelocTarget {
     }
 }
 
+/// One piece of an initialized static-storage image, in address order.
+/// Keeps long zero runs compact without materializing their bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataChunk {
+    Bytes(Vec<u8>),
+    Zero(usize),
+}
+
+impl DataChunk {
+    pub fn len(&self) -> usize {
+        match self {
+            DataChunk::Bytes(bytes) => bytes.len(),
+            DataChunk::Zero(n) => *n,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Static-storage initializer payload: zero-filled (`.bss`, or zeroed `.rodata`
-/// when read-only) or explicit bytes with optional 8-byte address relocations.
+/// when read-only) or sparse byte chunks + zero runs with optional 8-byte
+/// address relocations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GlobalInit {
     Zero,
-    Bytes { bytes: Vec<u8>, relocs: Vec<DataReloc> },
+    Data { chunks: Vec<DataChunk>, relocs: Vec<DataReloc> },
+}
+
+impl GlobalInit {
+    /// Wrap a flat byte slice with optional relocations as a single chunk.
+    pub fn bytes(bytes: Vec<u8>, relocs: Vec<DataReloc>) -> Self {
+        GlobalInit::Data { chunks: vec![DataChunk::Bytes(bytes)], relocs }
+    }
 }
 
 /// One static-storage entity (file-scope object, static local, extern object,
@@ -1328,15 +1364,17 @@ pub fn verify_globals(
         if global.size == 0 {
             return Err(format!("defined global @{} has zero size", global.name));
         }
-        let GlobalInit::Bytes { bytes, relocs } = init else {
+        let GlobalInit::Data { chunks, relocs } = init else {
             continue;
         };
-        if bytes.len() != global.size {
+        let byte_len: usize = chunks
+            .iter()
+            .try_fold(0usize, |acc, c| acc.checked_add(c.len()))
+            .ok_or_else(|| format!("global @{} chunk lengths overflow", global.name))?;
+        if byte_len != global.size {
             return Err(format!(
                 "global @{} byte length {} does not match size {}",
-                global.name,
-                bytes.len(),
-                global.size
+                global.name, byte_len, global.size
             ));
         }
         for reloc in relocs {
@@ -1568,8 +1606,9 @@ impl fmt::Display for GlobalDecl {
         match &self.init {
             None => Ok(()),
             Some(GlobalInit::Zero) => f.write_str(" = zero"),
-            Some(GlobalInit::Bytes { bytes, relocs }) => {
-                write!(f, " = bytes[{}]", bytes.len())?;
+            Some(GlobalInit::Data { chunks, relocs }) => {
+                let len: usize = chunks.iter().map(DataChunk::len).sum();
+                write!(f, " = bytes[{len}]")?;
                 if !relocs.is_empty() {
                     write!(f, " (+{} relocs)", relocs.len())?;
                 }

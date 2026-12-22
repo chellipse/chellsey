@@ -115,7 +115,7 @@ fn address_taken(prog: &Program, index: &IdMap<FuncId, usize>) -> Vec<bool> {
         }
     }
     for (_, global) in prog.globals.iter() {
-        if let Some(GlobalInit::Bytes { relocs, .. }) = &global.init {
+        if let Some(GlobalInit::Data { relocs, .. }) = &global.init {
             for reloc in relocs {
                 if let RelocTarget::Func(id) = reloc.target {
                     take(id);
@@ -816,14 +816,14 @@ mod tests {
             align: 8,
             readonly: true,
             thread_local: false,
-            init: Some(GlobalInit::Bytes {
-                bytes: vec![0; 8],
-                relocs: vec![DataReloc {
+            init: Some(GlobalInit::bytes(
+                vec![0; 8],
+                vec![DataReloc {
                     offset: 0,
                     target: RelocTarget::Func(FuncId::from_index(4)),
                     addend: 0,
                 }],
-            }),
+            )),
         });
         let text = inline_text(prog);
         let defined: Vec<&str> = text

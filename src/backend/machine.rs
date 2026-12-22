@@ -11,7 +11,7 @@ use std::num::NonZeroI32;
 
 pub use super::abi::{Extend, FloatWidth, NarrowWidth, ScalarWidth};
 use crate::ir::BlockId;
-use crate::types::{AtomicRmwOp, Linkage, Type};
+use crate::types::{AtomicRmwOp, DataChunk, Linkage, Type};
 
 /// General-purpose value registers. Frame registers rsp and rbp have their
 /// own instruction and address forms.
@@ -754,7 +754,7 @@ pub struct EncodedData {
     pub section: DataSection,
     pub align: usize,
     pub size: usize,
-    pub bytes: Vec<u8>,
+    pub chunks: Vec<DataChunk>,
     pub relocs: Vec<DataRelocRecord>,
 }
 
@@ -1565,7 +1565,7 @@ impl InstSink for Encoder {
     }
 }
 
-pub fn encode_program(program: &MProgram) -> EncodedProgram {
+pub fn encode_program(program: MProgram) -> EncodedProgram {
     let funcs = program
         .funcs
         .iter()
@@ -1573,8 +1573,8 @@ pub fn encode_program(program: &MProgram) -> EncodedProgram {
         .collect();
     EncodedProgram {
         funcs,
-        data: program.data.clone(),
-        weak_undefined: program.weak_undefined.clone(),
+        data: program.data,
+        weak_undefined: program.weak_undefined,
     }
 }
 
@@ -1942,7 +1942,85 @@ pub fn render_asm(program: &MProgram) -> String {
     for (idx, func) in program.funcs.iter().enumerate() {
         out.push_str(&func.consume(AsmRenderer::new(&func.name, idx)));
     }
+    for item in &program.data {
+        render_data_asm(&mut out, item);
+    }
     out
+}
+
+fn render_data_asm(out: &mut String, item: &EncodedData) {
+    use std::fmt::Write;
+    let sec = match item.section {
+        DataSection::Data => ".data",
+        DataSection::Rodata => ".section .rodata",
+        DataSection::Bss => ".bss",
+        DataSection::Tdata => ".section .tdata,\"awT\",@progbits",
+        DataSection::Tbss => ".section .tbss,\"awT\",@nobits",
+    };
+    let _ = writeln!(out, "{sec}");
+    if item.weak {
+        let _ = writeln!(out, ".weak {}", item.name);
+    } else if item.linkage == Linkage::External {
+        let _ = writeln!(out, ".globl {}", item.name);
+    }
+    if item.align > 1 {
+        let _ = writeln!(out, ".balign {}", item.align);
+    }
+    let _ = writeln!(out, ".type {}, @object", item.name);
+    let _ = writeln!(out, ".size {}, {}", item.name, item.size);
+    let _ = writeln!(out, "{}:", item.name);
+    if matches!(item.section, DataSection::Bss | DataSection::Tbss) {
+        let _ = writeln!(out, "    .zero {}", item.size);
+        return;
+    }
+    let mut relocs: Vec<&DataRelocRecord> = item.relocs.iter().collect();
+    relocs.sort_by_key(|r| r.offset);
+    let mut ri = 0usize;
+    let mut off = 0usize;
+    let mut pos = 0usize;
+    let emit_quad = |out: &mut String, r: &DataRelocRecord| {
+        if r.addend == 0 {
+            let _ = writeln!(out, "    .quad {}", r.symbol);
+        } else {
+            let _ = writeln!(out, "    .quad {}{:+}", r.symbol, r.addend);
+        }
+    };
+    let emit_bytes = |out: &mut String, slice: &[u8]| {
+        for line in slice.chunks(16) {
+            out.push_str("    .byte ");
+            for (i, b) in line.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{b}");
+            }
+            out.push('\n');
+        }
+    };
+    for chunk in &item.chunks {
+        let end = off + chunk.len();
+        while pos < end {
+            let next_reloc = relocs.get(ri).filter(|r| r.offset < end);
+            let stop = next_reloc.map_or(end, |r| r.offset);
+            if stop > pos {
+                match chunk {
+                    DataChunk::Zero(_) => {
+                        let _ = writeln!(out, "    .zero {}", stop - pos);
+                    }
+                    DataChunk::Bytes(bytes) => emit_bytes(out, &bytes[pos - off..stop - off]),
+                }
+                pos = stop;
+            }
+            if let Some(r) = next_reloc
+                && r.offset == pos
+            {
+                emit_quad(out, r);
+                ri += 1;
+                pos += 8;
+            }
+        }
+        off = end;
+    }
 }
 
 #[cfg(test)]
@@ -2486,7 +2564,7 @@ mod tests {
         assert!(asm.contains("imul r8, rbx, 1000\n"));
         assert!(asm.contains("mov byte ptr [r13], -1\n"));
 
-        let encoded = encode_program(&prog);
+        let encoded = encode_program(prog);
         assert_eq!(encoded.funcs.len(), 1);
         assert!(!encoded.funcs[0].bytes.is_empty());
         let relocs = &encoded.funcs[0].relocs;
@@ -2534,7 +2612,7 @@ mod tests {
             data: vec![],
             weak_undefined: vec![],
         };
-        let bytes = encode_program(&prog).funcs.pop().unwrap().bytes;
+        let bytes = encode_program(prog).funcs.pop().unwrap().bytes;
         assert_eq!(
             bytes,
             vec![
@@ -2830,12 +2908,12 @@ mod tests {
             data: vec![],
             weak_undefined: vec![],
         };
-        let encoded = encode_program(&prog);
-        let elf = emit_object(&encoded).unwrap();
         let asm = format!(
             ".intel_syntax noprefix\n.text\n.globl exhaust\n{}",
             render_asm(&prog)
         );
+        let encoded = encode_program(prog);
+        let elf = emit_object(&encoded).unwrap();
 
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2930,7 +3008,7 @@ mod tests {
         assert!(asm.contains("mov rcx, qword ptr fs:[0]\n"));
         assert!(asm.contains("mov rax, qword ptr [rip + tls_ext@GOTTPOFF]\n"));
 
-        let encoded = encode_program(&prog).funcs.pop().unwrap();
+        let encoded = encode_program(prog).funcs.pop().unwrap();
         assert_eq!(
             encoded.bytes,
             vec![

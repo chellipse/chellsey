@@ -526,6 +526,10 @@ impl StaticObj {
         self.init.as_ref()
     }
 
+    pub(crate) fn take_init(&mut self) -> Option<GlobalInit> {
+        self.init.take()
+    }
+
     pub fn span(&self) -> &Span {
         &self.span
     }
@@ -560,6 +564,10 @@ impl ProgramInfo {
 
     pub fn statics(&self) -> &IdTable<GlobalId, StaticObj> {
         &self.statics
+    }
+
+    pub(crate) fn statics_mut(&mut self) -> &mut IdTable<GlobalId, StaticObj> {
+        &mut self.statics
     }
 
     pub(crate) fn insert_func(
@@ -654,12 +662,9 @@ impl ProgramInfo {
             .layout
             .expect("a defined static object has a complete type")
             .size;
-        if let GlobalInit::Bytes { bytes, .. } = &init {
-            assert_eq!(
-                bytes.len() as u64,
-                size,
-                "static initializer image must fill the object"
-            );
+        if let GlobalInit::Data { chunks, .. } = &init {
+            let len: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+            assert_eq!(len, size, "static initializer image must fill the object");
         }
         obj.init = Some(init);
     }
@@ -750,6 +755,10 @@ impl Program {
 
     pub fn info(&self) -> &ProgramInfo {
         &self.info
+    }
+
+    pub(crate) fn info_mut(&mut self) -> &mut ProgramInfo {
+        &mut self.info
     }
 
     pub fn funcs(&self) -> &[Function] {

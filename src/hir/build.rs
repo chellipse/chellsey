@@ -35,7 +35,7 @@ enum HirPlace {
     Bits(Value, BitField),
 }
 
-pub fn build(program: &checked::Program) -> Program {
+pub fn build(mut program: checked::Program) -> Program {
     let mut decls = IdTable::new();
     for (id, sig) in program.info().funcs().iter() {
         let pushed = decls.push(FuncDecl {
@@ -53,7 +53,7 @@ pub fn build(program: &checked::Program) -> Program {
     // Static objects keep their `GlobalId`s; an undefined `extern` object of
     // unknown layout is only a symbol reference, so its size is moot.
     let mut globals = IdTable::new();
-    for (id, obj) in program.info().statics().iter() {
+    for (id, obj) in program.info_mut().statics_mut().iter_mut() {
         let layout = obj.layout().unwrap_or(Layout { size: 0, align: 1 });
         // psABI §3.1.2: an array variable of 16+ bytes (static or
         // global) is 16-byte aligned, whatever its element alignment;
@@ -71,7 +71,7 @@ pub fn build(program: &checked::Program) -> Program {
             align: align as usize,
             readonly: obj.readonly(),
             thread_local: obj.thread_local(),
-            init: obj.init().cloned(),
+            init: obj.take_init(),
         });
         debug_assert_eq!(pushed, id);
     }

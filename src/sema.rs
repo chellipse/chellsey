@@ -20,9 +20,9 @@ use crate::checked::{
 };
 use crate::diagnostic::{DiagOptions, Error, Span, Warning};
 use crate::types::{
-    AtomicOrder, BitField, DataReloc, DeclId, F80, FBinOp, FPred, FuncId, FxHashMap, FxHashSet,
-    GlobalId, GlobalInit, IBinOp, IPred, Id, IdTable, LabelId, LangMode, Linkage, LoopId, ObjId,
-    RelocTarget, Std, StrEnc, SwitchId,
+    AtomicOrder, BitField, DataChunk, DataReloc, DeclId, F80, FBinOp, FPred, FuncId, FxHashMap,
+    FxHashSet, GlobalId, GlobalInit, IBinOp, IPred, Id, IdTable, LabelId, LangMode, Linkage,
+    LoopId, ObjId, RelocTarget, Std, StrEnc, SwitchId,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -6198,7 +6198,7 @@ impl Sema {
                 let mut bytes = contents.into_bytes();
                 bytes.push(0);
                 self.info
-                    .define_static(id, GlobalInit::Bytes { bytes, relocs: Vec::new() });
+                    .define_static(id, GlobalInit::bytes(bytes, Vec::new()));
                 self.func_name_strs.insert((func, spelling), id);
                 id
             }
@@ -6307,10 +6307,8 @@ impl Sema {
                 );
                 self.deferred_symbols.push((id, ".Lstr".to_owned()));
                 self.info.set_static_layout(id, ty.layout(), true);
-                self.info.define_static(
-                    id,
-                    GlobalInit::Bytes { bytes: key.1.clone(), relocs: Vec::new() },
-                );
+                self.info
+                    .define_static(id, GlobalInit::bytes(key.1.clone(), Vec::new()));
                 self.string_literals.insert(key, id);
                 id
             }
@@ -12004,10 +12002,9 @@ fn static_image(
     statics: &IdTable<GlobalId, StaticObj>,
     span: &Span,
 ) -> Result<GlobalInit> {
-    // Initialized data is materialized as a full byte image below, so an
-    // object past this size with any nonzero byte or relocation is
-    // rejected rather than allocating its image; an all-zero one never
-    // materializes at all and lands in `.bss` as `Zero`.
+    // Cap the PROGBITS image size of a nonzero-initialized object so a
+    // pathological array cannot blow up the output object file on disk;
+    // an all-zero mutable object lands in `.bss` as `Zero`.
     const MAX_INITIALIZED_SIZE: u64 = 2 * 1024 * 1024 * 1024;
     let not_constant = |span: &Span| {
         span.clone()
@@ -12081,11 +12078,42 @@ fn static_image(
             .clone()
             .into_error(anyhow!("object too large to initialize")));
     }
-    let mut bytes = vec![0; size as usize];
+    // Pack nonzero bytes into chunks separated by compact zero runs so
+    // compiler memory stays proportional to nonzero content, not `size`.
+    const MIN_ZERO_RUN: u64 = 16;
+    let mut chunks: Vec<DataChunk> = Vec::new();
+    let mut cursor: u64 = 0;
     for (at, b) in sparse {
-        bytes[at as usize] = b;
+        let gap = at - cursor;
+        if gap >= MIN_ZERO_RUN {
+            chunks.push(DataChunk::Zero(gap as usize));
+            chunks.push(DataChunk::Bytes(vec![b]));
+        } else {
+            match chunks.last_mut() {
+                Some(DataChunk::Bytes(buf)) => {
+                    buf.resize(buf.len() + gap as usize, 0);
+                    buf.push(b);
+                }
+                _ => {
+                    let mut buf = vec![0; gap as usize + 1];
+                    buf[gap as usize] = b;
+                    chunks.push(DataChunk::Bytes(buf));
+                }
+            }
+        }
+        cursor = at + 1;
     }
-    Ok(GlobalInit::Bytes { bytes, relocs })
+    let tail = size - cursor;
+    if tail > 0 {
+        if tail < MIN_ZERO_RUN
+            && let Some(DataChunk::Bytes(buf)) = chunks.last_mut()
+        {
+            buf.resize(buf.len() + tail as usize, 0);
+        } else {
+            chunks.push(DataChunk::Zero(tail as usize));
+        }
+    }
+    Ok(GlobalInit::Data { chunks, relocs })
 }
 
 // One scalar store of a static image, replacing what earlier stores wrote
@@ -12164,7 +12192,7 @@ fn finish_image(bytes: Vec<u8>, relocs: Vec<DataReloc>) -> GlobalInit {
     if relocs.is_empty() && bytes.iter().all(|&b| b == 0) {
         GlobalInit::Zero
     } else {
-        GlobalInit::Bytes { bytes, relocs }
+        GlobalInit::bytes(bytes, relocs)
     }
 }
 
@@ -12248,7 +12276,7 @@ mod tests {
 
     // The memory accesses of the source's IR, one per line, in order.
     fn ir_accesses(source: &str) -> Vec<String> {
-        let ir = crate::ir::lower(&crate::hir::build(&analyze(source).unwrap()));
+        let ir = crate::ir::lower(crate::hir::build(analyze(source).unwrap()));
         ir.to_string()
             .lines()
             .filter(|l| l.contains("load") || l.contains("store"))
@@ -12316,7 +12344,7 @@ mod tests {
 
     // The stack operations of the source's IR, one per line, in order.
     fn ir_stack_ops(source: &str) -> Vec<String> {
-        let ir = crate::ir::lower(&crate::hir::build(&analyze(source).unwrap()));
+        let ir = crate::ir::lower(crate::hir::build(analyze(source).unwrap()));
         ir.to_string()
             .lines()
             .filter(|l| l.contains("alloca") || l.contains("stack"))
@@ -13448,10 +13476,14 @@ mod tests {
         assert_eq!(func_strs.len(), 3);
         for (_, o) in &func_strs {
             assert!(o.readonly());
-            let Some(GlobalInit::Bytes { bytes, .. }) = o.init() else {
+            let Some(GlobalInit::Data { chunks, .. }) = o.init() else {
                 panic!("expected a byte image");
             };
-            assert!(bytes == b"h\0" || bytes == b"main\0", "{bytes:?}");
+            assert!(
+                chunks == &[DataChunk::Bytes(b"h\0".to_vec())]
+                    || chunks == &[DataChunk::Bytes(b"main\0".to_vec())],
+                "{chunks:?}"
+            );
         }
     }
 
@@ -13481,7 +13513,7 @@ mod tests {
         let (s_id, s) = by_symbol("s");
         assert_eq!(s.linkage(), Linkage::Internal);
         let (_, p) = by_symbol("p");
-        let Some(GlobalInit::Bytes { relocs, .. }) = p.init() else {
+        let Some(GlobalInit::Data { relocs, .. }) = p.init() else {
             panic!("expected an address image");
         };
         let target = RelocTarget::Global(s_id);
@@ -13503,7 +13535,7 @@ mod tests {
         assert!(lit.readonly());
         assert_eq!(
             lit.init(),
-            Some(&GlobalInit::Bytes { bytes: b"hi\0".to_vec(), relocs: vec![] })
+            Some(&GlobalInit::bytes(b"hi\0".to_vec(), vec![]))
         );
     }
 
@@ -13528,16 +13560,64 @@ mod tests {
         assert_eq!(lits.len(), 4);
         assert!(lits.contains(&(
             Some(Layout { size: 8, align: 4 }),
-            Some(&GlobalInit::Bytes { bytes: vec![b'a', 0, 0, 0, 0, 0, 0, 0], relocs: vec![] }),
+            Some(&GlobalInit::bytes(vec![b'a', 0, 0, 0, 0, 0, 0, 0], vec![])),
         )));
         assert!(lits.contains(&(
             Some(Layout { size: 4, align: 2 }),
-            Some(&GlobalInit::Bytes { bytes: vec![b'a', 0, 0, 0], relocs: vec![] }),
+            Some(&GlobalInit::bytes(vec![b'a', 0, 0, 0], vec![])),
         )));
         assert!(lits.contains(&(
             Some(Layout { size: 4, align: 1 }),
-            Some(&GlobalInit::Bytes { bytes: vec![b'a', 0, 0, 0], relocs: vec![] }),
+            Some(&GlobalInit::bytes(vec![b'a', 0, 0, 0], vec![])),
         )));
+    }
+
+    #[test]
+    fn sparse_static_initializers_keep_zero_runs_compact() {
+        let program = analyze(
+            "const int ro[1024];\n\
+             char s[2][4096] = { \"1234\", };\n\
+             int holes[64] = { [8] = 1, [48] = 2 };\n\
+             int *ptrs[64] = { [16] = &holes[1] };",
+        )
+        .unwrap();
+        let by_sym = |name: &str| {
+            program
+                .info()
+                .statics()
+                .iter()
+                .find(|(_, o)| o.symbol() == name)
+                .unwrap()
+                .1
+        };
+        assert_eq!(by_sym("ro").init(), Some(&GlobalInit::Zero));
+        assert_eq!(
+            by_sym("s").init(),
+            Some(&GlobalInit::Data {
+                chunks: vec![DataChunk::Bytes(b"1234".to_vec()), DataChunk::Zero(8188)],
+                relocs: vec![],
+            })
+        );
+        assert_eq!(
+            by_sym("holes").init(),
+            Some(&GlobalInit::Data {
+                chunks: vec![
+                    DataChunk::Zero(32),
+                    DataChunk::Bytes(vec![1]),
+                    DataChunk::Zero(159),
+                    DataChunk::Bytes(vec![2]),
+                    DataChunk::Zero(63),
+                ],
+                relocs: vec![],
+            })
+        );
+        let Some(GlobalInit::Data { chunks, relocs }) = by_sym("ptrs").init() else {
+            panic!("expected sparse pointer image");
+        };
+        assert_eq!(chunks, &[DataChunk::Zero(512)]);
+        assert_eq!(relocs.len(), 1);
+        assert_eq!(relocs[0].offset, 128);
+        assert_eq!(relocs[0].addend, 4);
     }
 
     #[test]

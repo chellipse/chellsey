@@ -26,9 +26,9 @@ use super::regalloc::{
 };
 use crate::diagnostic::{Error, Span};
 use crate::ir::{
-    self, AbiParam, AtomicOrder, AtomicRmwOp, BlockCall, BlockId, Callee, CastKind, F80, FBinOp,
-    FPred, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdTable, InstKind,
-    RegId, Signature, Signedness, SlotId, Terminator, Type, Value,
+    self, AbiParam, AtomicOrder, AtomicRmwOp, BlockCall, BlockId, Callee, CastKind, DataChunk, F80,
+    FBinOp, FPred, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdTable,
+    InstKind, RegId, Signature, Signedness, SlotId, Terminator, Type, Value,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -601,14 +601,36 @@ pub fn select_program_cfg<C: CallConv<Reg = Reg>>(
     abi: &C,
     mode: &CodegenMode,
 ) -> Result<MProgram> {
-    let data = select_data(&program.decls, &program.globals);
     let funcs = program
         .funcs
         .iter()
         .map(|f| select_function(f, &program.decls, &program.globals, abi, mode))
         .collect::<Result<Vec<_>>>()?;
-    // Undefined weak names: weak declarations with no definition here
-    // (a defined weak symbol is in `funcs`/`data` instead).
+    let weak_undefined = collect_weak_undefined(program);
+    let data = select_data(&program.decls, &program.globals);
+    Ok(MProgram { funcs, data, weak_undefined })
+}
+
+/// Like `select_program_cfg`, consuming `program` so initialized global chunks
+/// move straight into `MProgram` without cloning.
+pub fn select_program_owned<C: CallConv<Reg = Reg>>(
+    mut program: ir::Program,
+    abi: &C,
+    mode: &CodegenMode,
+) -> Result<MProgram> {
+    let funcs = program
+        .funcs
+        .iter()
+        .map(|f| select_function(f, &program.decls, &program.globals, abi, mode))
+        .collect::<Result<Vec<_>>>()?;
+    let weak_undefined = collect_weak_undefined(&program);
+    let data = select_data_owned(&program.decls, &mut program.globals);
+    Ok(MProgram { funcs, data, weak_undefined })
+}
+
+// Undefined weak names: weak declarations with no definition here
+// (a defined weak symbol is in `funcs`/`data` instead).
+fn collect_weak_undefined(program: &ir::Program) -> Vec<String> {
     let defined_funcs: std::collections::HashSet<_> = program.funcs.iter().map(|f| f.id).collect();
     let mut weak_undefined: Vec<String> = program
         .decls
@@ -623,59 +645,85 @@ pub fn select_program_cfg<C: CallConv<Reg = Reg>>(
             .filter(|(_, g)| g.weak && g.init.is_none())
             .map(|(_, g)| g.name.clone()),
     );
-    Ok(MProgram { funcs, data, weak_undefined })
+    weak_undefined
+}
+
+fn select_one_data(
+    g: &GlobalDecl,
+    init: GlobalInit,
+    decls: &IdTable<FuncId, FuncDecl>,
+    globals: &IdTable<GlobalId, GlobalDecl>,
+) -> EncodedData {
+    let (section, chunks, relocs) = match init {
+        GlobalInit::Zero if g.thread_local => (DataSection::Tbss, Vec::new(), Vec::new()),
+        GlobalInit::Zero if g.readonly => (
+            DataSection::Rodata,
+            vec![DataChunk::Zero(g.size)],
+            Vec::new(),
+        ),
+        GlobalInit::Zero => (DataSection::Bss, Vec::new(), Vec::new()),
+        GlobalInit::Data { chunks, relocs } => {
+            let relocs: Vec<DataRelocRecord> = relocs
+                .iter()
+                .map(|r| DataRelocRecord {
+                    offset: r.offset,
+                    symbol: r
+                        .target
+                        .symbol(decls, globals)
+                        .expect("verified relocation target")
+                        .to_owned(),
+                    addend: r.addend,
+                })
+                .collect();
+            // PIE links reject dynamic relocations in non-writable `.rodata`;
+            // TLS objects always live in `.tdata` even when `const`.
+            let section = if g.thread_local {
+                DataSection::Tdata
+            } else if g.readonly && relocs.is_empty() {
+                DataSection::Rodata
+            } else {
+                DataSection::Data
+            };
+            (section, chunks, relocs)
+        }
+    };
+    EncodedData {
+        name: g.name.clone(),
+        linkage: g.linkage,
+        weak: g.weak,
+        section,
+        align: g.align,
+        size: g.size,
+        chunks,
+        relocs,
+    }
 }
 
 fn select_data(
     decls: &IdTable<FuncId, FuncDecl>,
     globals: &IdTable<GlobalId, GlobalDecl>,
 ) -> Vec<EncodedData> {
-    let mut out = Vec::new();
-    for (_, g) in globals.iter() {
-        let Some(init) = &g.init else {
-            continue;
-        };
-        let (section, bytes, relocs) = match init {
-            GlobalInit::Zero if g.thread_local => (DataSection::Tbss, Vec::new(), Vec::new()),
-            GlobalInit::Zero if g.readonly => (DataSection::Rodata, vec![0u8; g.size], Vec::new()),
-            GlobalInit::Zero => (DataSection::Bss, Vec::new(), Vec::new()),
-            GlobalInit::Bytes { bytes, relocs } => {
-                let relocs: Vec<DataRelocRecord> = relocs
-                    .iter()
-                    .map(|r| DataRelocRecord {
-                        offset: r.offset,
-                        symbol: r
-                            .target
-                            .symbol(decls, globals)
-                            .expect("verified relocation target")
-                            .to_owned(),
-                        addend: r.addend,
-                    })
-                    .collect();
-                // PIE links reject dynamic relocations in non-writable `.rodata`;
-                // TLS objects always live in `.tdata` even when `const`.
-                let section = if g.thread_local {
-                    DataSection::Tdata
-                } else if g.readonly && relocs.is_empty() {
-                    DataSection::Rodata
-                } else {
-                    DataSection::Data
-                };
-                (section, bytes.clone(), relocs)
-            }
-        };
-        out.push(EncodedData {
-            name: g.name.clone(),
-            linkage: g.linkage,
-            weak: g.weak,
-            section,
-            align: g.align,
-            size: g.size,
-            bytes,
-            relocs,
-        });
-    }
-    out
+    globals
+        .iter()
+        .filter_map(|(_, g)| {
+            let init = g.init.clone()?;
+            Some(select_one_data(g, init, decls, globals))
+        })
+        .collect()
+}
+
+fn select_data_owned(
+    decls: &IdTable<FuncId, FuncDecl>,
+    globals: &mut IdTable<GlobalId, GlobalDecl>,
+) -> Vec<EncodedData> {
+    // Take each global's initializer out first so `globals` can be borrowed
+    // immutably to resolve relocation target names without cloning chunks.
+    let inits: Vec<Option<GlobalInit>> = globals.iter_mut().map(|(_, g)| g.init.take()).collect();
+    globals
+        .iter()
+        .zip(inits)
+        .filter_map(|((_, g), init)| Some(select_one_data(g, init?, decls, globals)))
+        .collect()
 }
 
 fn select_function<C: CallConv<Reg = Reg>>(
@@ -5098,7 +5146,7 @@ mod tests {
         let prog = Program { decls, globals: IdTable::new(), funcs: vec![func] };
         let machine =
             select_program_cfg(&prog, &SysV64, &CodegenMode::VirtualCfg).expect("vcfg selection");
-        let encoded = crate::backend::encode(&machine);
+        let encoded = crate::backend::encode(machine);
         let obj = crate::backend::emit_object(&encoded).expect("object emission");
         let dir = std::env::temp_dir().join(format!("chellsey_vcfg_params_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -5889,7 +5937,7 @@ mod tests {
             align: 4,
             readonly: false,
             thread_local: false,
-            init: Some(GlobalInit::Bytes { bytes: vec![1, 2, 3, 4], relocs: vec![] }),
+            init: Some(GlobalInit::bytes(vec![1, 2, 3, 4], vec![])),
         });
         let g_bss = globals.push(GlobalDecl {
             name: "z".into(),
@@ -6028,7 +6076,7 @@ mod tests {
             align: 4,
             readonly: true,
             thread_local: true,
-            init: Some(GlobalInit::Bytes { bytes: vec![7, 0, 0, 0], relocs: vec![] }),
+            init: Some(GlobalInit::bytes(vec![7, 0, 0, 0], vec![])),
         });
         let t_zero = globals.push(GlobalDecl {
             name: "t_zero".into(),
@@ -6130,7 +6178,7 @@ mod tests {
             CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::default_pools())
         };
         let machine = select_program_cfg(prog, &SysV64, &mode).expect("selects");
-        let elf = crate::backend::emit_object(&crate::backend::encode(&machine)).unwrap();
+        let elf = crate::backend::emit_object(&crate::backend::encode(machine)).unwrap();
         let dir = std::env::temp_dir().join(format!("chellsey-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("ir.o"), elf).unwrap();
@@ -7447,7 +7495,7 @@ int main(void) {
         ] {
             crate::ir::verify(&prog).expect("valid IR");
             let machine = select_program_cfg(&prog, &SysV64, &mode).expect("selects");
-            let elf = crate::backend::emit_object(&crate::backend::encode(&machine)).unwrap();
+            let elf = crate::backend::emit_object(&crate::backend::encode(machine)).unwrap();
             let dir = std::env::temp_dir().join(format!("chellsey-{tag}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("ir.o"), elf).unwrap();

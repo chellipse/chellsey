@@ -19,9 +19,9 @@ use crate::diagnostic::Span;
 // cross-stage (`src/types.rs`); re-exported so this module stays the one-stop
 // import for HIR consumers.
 pub use crate::types::{
-    AbiParam, AtomicOrder, AtomicRmwOp, CastKind, DataReloc, Effect, F80, FBinOp, FPred, FpMode,
-    FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable, LabelId,
-    Linkage, NarrowInt, Signature, Signedness, Type, UbFlags,
+    AbiParam, AtomicOrder, AtomicRmwOp, CastKind, DataChunk, DataReloc, Effect, F80, FBinOp, FPred,
+    FpMode, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable,
+    LabelId, Linkage, NarrowInt, Signature, Signedness, Type, UbFlags,
 };
 
 /// A single-assignment temporary, `%n`.

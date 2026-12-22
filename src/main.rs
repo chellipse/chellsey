@@ -882,7 +882,7 @@ fn compile(
     }
 
     // The frontend's terminal form: fully desugared and explicit (hir_design.org).
-    let hir = hir::build(&checked);
+    let hir = hir::build(checked);
     let libatomic = hir.needs_libatomic();
     if dump(DumpStage::Hir) {
         println!("HIR:\n{hir}\n");
@@ -891,7 +891,7 @@ fn compile(
     // Malformed HIR/IR is a compiler bug, not a user error — surface it loudly.
     hir::verify(&hir).map_err(|e| anyhow::anyhow!("internal compiler error: invalid HIR: {e}"))?;
 
-    let mut ir = ir::lower(&hir);
+    let mut ir = ir::lower(hir);
     if dump(DumpStage::Ir) {
         println!("IR:\n{ir}\n");
     }
@@ -958,12 +958,12 @@ fn compile(
     } else {
         backend::select::CodegenMode::Regalloc(scan_opts)
     };
-    let machine = backend::select::select_program_cfg(&ir, &backend::SysV64, &mode)?;
+    let machine = backend::select::select_program_owned(ir, &backend::SysV64, &mode)?;
     if dump(DumpStage::Asm) {
         println!("ASM:\n{}\n", backend::render_asm(&machine));
     }
 
-    let encoded = backend::encode(&machine);
+    let encoded = backend::encode(machine);
     let obj = backend::emit_object(&encoded)?;
     std::fs::write(out, obj)?;
 
