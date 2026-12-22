@@ -646,3 +646,352 @@ int *sparse_ptrs[32] = { [0] = &ext_sym, [16] = &ext_sym + 2 };
         ]
     );
 }
+
+#[test]
+fn visibility_attribute_pragma_and_flag_set_elf_visibility_and_direct_relocs() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "{}-visibility-{}-{nonce}",
+        env!("CARGO_PKG_NAME"),
+        std::process::id()
+    )));
+    fs::create_dir(&scratch.0).unwrap();
+
+    // 1. Attribute on defined/undefined objects and functions, static ignored,
+    // redeclaration rules, weak hidden, and direct RIP-relative addressing.
+    let src = scratch.0.join("vis.c");
+    let obj_path = scratch.0.join("vis.o");
+    fs::write(
+        &src,
+        r#"
+int def_default __attribute__((visibility("default"))) = 1;
+int def_hidden __attribute__((visibility("hidden"))) = 2;
+int def_protected __attribute__((visibility("protected"))) = 3;
+int def_internal __attribute__((visibility("internal"))) = 4;
+static int stat_ignored __attribute__((visibility("hidden"))) = 5;
+
+extern int ext_default __attribute__((visibility("default")));
+extern int ext_hidden __attribute__((visibility("hidden")));
+extern int ext_protected __attribute__((visibility("protected")));
+extern int ext_internal __attribute__((visibility("internal")));
+extern int ext_weak_hidden __attribute__((weak, visibility("hidden")));
+
+int fn_default(void) __attribute__((visibility("default")));
+int fn_hidden(void) __attribute__((visibility("hidden")));
+int fn_protected(void) __attribute__((visibility("protected")));
+int fn_internal(void) __attribute__((visibility("internal")));
+int fn_weak_hidden(void) __attribute__((weak, visibility("hidden")));
+
+extern int redecl_plain_then_hidden;
+int redecl_plain_then_hidden __attribute__((visibility("hidden"))) = 10;
+
+extern int redecl_hidden_then_plain __attribute__((visibility("hidden")));
+int redecl_hidden_then_plain = 11;
+
+extern int redecl_default_then_hidden __attribute__((visibility("default")));
+int redecl_default_then_hidden __attribute__((visibility("hidden"))) = 12;
+
+__attribute__((visibility("hidden")))
+int fn_def_hidden(void) {
+    return def_default + def_hidden + def_protected + def_internal + stat_ignored
+         + ext_default + ext_hidden + ext_protected + ext_internal
+         + (&ext_weak_hidden ? ext_weak_hidden : 0)
+         + fn_default() + fn_hidden() + fn_protected() + fn_internal()
+         + (fn_weak_hidden ? fn_weak_hidden() : 0)
+         + redecl_plain_then_hidden + redecl_hidden_then_plain + redecl_default_then_hidden;
+}
+
+__attribute__((visibility("protected"))) int fn_def_protected(void) { return 1; }
+__attribute__((visibility("internal"))) int fn_def_internal(void) { return 2; }
+int (*take_fn_hidden(void))(void) { return fn_hidden; }
+int (*take_fn_default(void))(void) { return fn_default; }
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .args(["--dump=asm", "-c"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .expect("run chellsey");
+    assert!(
+        out.status.success(),
+        "chellsey failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let asm = String::from_utf8(out.stdout).unwrap();
+    for line in [
+        ".hidden fn_def_hidden\n",
+        ".protected fn_def_protected\n",
+        ".internal fn_def_internal\n",
+        ".hidden def_hidden\n",
+        ".protected def_protected\n",
+        ".internal def_internal\n",
+        ".hidden ext_hidden\n",
+        ".protected ext_protected\n",
+        ".internal ext_internal\n",
+        ".hidden fn_hidden\n",
+    ] {
+        assert!(asm.contains(line), "missing `{line}` in asm:\n{asm}");
+    }
+
+    let bytes = fs::read(&obj_path).unwrap();
+    let (sections, symbols) = parse_elf64(&bytes);
+    let sym = |name: &str| {
+        symbols
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing symbol `{name}`"))
+    };
+
+    for (name, bind, vis, defined) in [
+        ("def_default", elf::STB_GLOBAL, elf::STV_DEFAULT, true),
+        ("def_hidden", elf::STB_GLOBAL, elf::STV_HIDDEN, true),
+        ("def_protected", elf::STB_GLOBAL, elf::STV_PROTECTED, true),
+        ("def_internal", elf::STB_GLOBAL, elf::STV_INTERNAL, true),
+        ("stat_ignored", elf::STB_LOCAL, elf::STV_DEFAULT, true),
+        ("ext_default", elf::STB_GLOBAL, elf::STV_DEFAULT, false),
+        ("ext_hidden", elf::STB_GLOBAL, elf::STV_HIDDEN, false),
+        ("ext_protected", elf::STB_GLOBAL, elf::STV_PROTECTED, false),
+        ("ext_internal", elf::STB_GLOBAL, elf::STV_INTERNAL, false),
+        ("ext_weak_hidden", elf::STB_WEAK, elf::STV_HIDDEN, false),
+        ("fn_default", elf::STB_GLOBAL, elf::STV_DEFAULT, false),
+        ("fn_hidden", elf::STB_GLOBAL, elf::STV_HIDDEN, false),
+        ("fn_protected", elf::STB_GLOBAL, elf::STV_PROTECTED, false),
+        ("fn_internal", elf::STB_GLOBAL, elf::STV_INTERNAL, false),
+        ("fn_weak_hidden", elf::STB_WEAK, elf::STV_HIDDEN, false),
+        ("fn_def_hidden", elf::STB_GLOBAL, elf::STV_HIDDEN, true),
+        (
+            "fn_def_protected",
+            elf::STB_GLOBAL,
+            elf::STV_PROTECTED,
+            true,
+        ),
+        ("fn_def_internal", elf::STB_GLOBAL, elf::STV_INTERNAL, true),
+        (
+            "redecl_plain_then_hidden",
+            elf::STB_GLOBAL,
+            elf::STV_HIDDEN,
+            true,
+        ),
+        (
+            "redecl_hidden_then_plain",
+            elf::STB_GLOBAL,
+            elf::STV_HIDDEN,
+            true,
+        ),
+        (
+            "redecl_default_then_hidden",
+            elf::STB_GLOBAL,
+            elf::STV_DEFAULT,
+            true,
+        ),
+    ] {
+        let s = sym(name);
+        assert_eq!(s.st_info >> 4, bind, "`{name}` binding mismatch");
+        assert_eq!(s.st_other & 0x3, vis, "`{name}` visibility mismatch");
+        assert_eq!(
+            s.st_shndx != elf::SHN_UNDEF,
+            defined,
+            "`{name}` definedness mismatch"
+        );
+    }
+
+    let rela = sections
+        .iter()
+        .find(|s| s.name == ".rela.text")
+        .expect("missing `.rela.text`");
+    let mut relocs: Vec<(&str, u32)> = Vec::new();
+    for entry in rela.data.chunks_exact(24) {
+        let r_info = u64_le(entry, 8);
+        let sym_idx = (r_info >> 32) as usize;
+        let r_type = (r_info & 0xffff_ffff) as u32;
+        relocs.push((symbols[sym_idx].name, r_type));
+    }
+    // Non-weak hidden/internal external objects and function addresses use
+    // direct RIP-relative relocations (no GOT).
+    for name in ["ext_hidden", "ext_internal", "fn_hidden"] {
+        assert!(
+            relocs
+                .iter()
+                .any(|&(s, t)| s == name && t == elf::R_X86_64_PC32),
+            "expected direct R_X86_64_PC32 for `{name}` in {relocs:?}"
+        );
+        assert!(
+            !relocs
+                .iter()
+                .any(|&(s, t)| s == name && t == elf::R_X86_64_REX_GOTPCRELX),
+            "unexpected GOT reloc for `{name}` in {relocs:?}"
+        );
+    }
+    // Default, protected, and weak undefined hidden symbols still go through GOT.
+    for name in [
+        "ext_default",
+        "ext_protected",
+        "ext_weak_hidden",
+        "fn_default",
+        "fn_weak_hidden",
+    ] {
+        assert!(
+            relocs
+                .iter()
+                .any(|&(s, t)| s == name && t == elf::R_X86_64_REX_GOTPCRELX),
+            "expected GOT reloc for `{name}` in {relocs:?}"
+        );
+    }
+
+    // 2. `#pragma GCC visibility push(...)` / `pop`
+    let psrc = scratch.0.join("pragma.c");
+    let pobj = scratch.0.join("pragma.o");
+    fs::write(
+        &psrc,
+        r#"
+#pragma GCC visibility push(hidden)
+int p_hid = 1;
+extern int p_ext_hid;
+int p_explicit_def __attribute__((visibility("default"))) = 2;
+#pragma GCC visibility push(protected)
+int p_prot = 3;
+#pragma GCC visibility pop
+int p_hid_again = 4;
+#pragma GCC visibility pop
+int p_default = 5;
+int reader(void) { return p_hid + p_ext_hid + p_explicit_def + p_prot + p_hid_again + p_default; }
+"#,
+    )
+    .unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .args(["-c"])
+        .arg(&psrc)
+        .arg("-o")
+        .arg(&pobj)
+        .status()
+        .expect("run chellsey");
+    assert!(status.success());
+    let pbytes = fs::read(&pobj).unwrap();
+    let (_, psyms) = parse_elf64(&pbytes);
+    for (name, vis) in [
+        ("p_hid", elf::STV_HIDDEN),
+        ("p_ext_hid", elf::STV_HIDDEN),
+        ("p_explicit_def", elf::STV_DEFAULT),
+        ("p_prot", elf::STV_PROTECTED),
+        ("p_hid_again", elf::STV_HIDDEN),
+        ("p_default", elf::STV_DEFAULT),
+        ("reader", elf::STV_DEFAULT),
+    ] {
+        let s = psyms
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing pragma symbol `{name}`"));
+        assert_eq!(s.st_other & 0x3, vis, "pragma `{name}` visibility mismatch");
+    }
+
+    // 3. `-fvisibility=hidden`
+    let fsrc = scratch.0.join("fvis.c");
+    let fobj = scratch.0.join("fvis.o");
+    fs::write(
+        &fsrc,
+        r#"
+extern int f_ext_only;
+extern int f_fn_only(void);
+extern int f_decl_then_def;
+int f_decl_then_def = 1;
+extern int f_explicit_def __attribute__((visibility("default")));
+int f_explicit_def = 2;
+int f_tentative;
+int f_fn_def(void) { return f_ext_only + f_fn_only() + f_decl_then_def + f_explicit_def + f_tentative; }
+"#,
+    )
+    .unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .args(["-fvisibility=hidden", "-c"])
+        .arg(&fsrc)
+        .arg("-o")
+        .arg(&fobj)
+        .status()
+        .expect("run chellsey");
+    assert!(status.success());
+    let fbytes = fs::read(&fobj).unwrap();
+    let (_, fsyms) = parse_elf64(&fbytes);
+    for (name, vis) in [
+        ("f_ext_only", elf::STV_DEFAULT),
+        ("f_fn_only", elf::STV_DEFAULT),
+        ("f_decl_then_def", elf::STV_HIDDEN),
+        ("f_explicit_def", elf::STV_DEFAULT),
+        ("f_tentative", elf::STV_HIDDEN),
+        ("f_fn_def", elf::STV_HIDDEN),
+    ] {
+        let s = fsyms
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing -fvisibility symbol `{name}`"));
+        assert_eq!(
+            s.st_other & 0x3,
+            vis,
+            "-fvisibility `{name}` visibility mismatch"
+        );
+    }
+}
+
+#[test]
+fn visibility_hidden_blocks_dlsym_with_rdynamic() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "{}-dlsym-vis-{}-{nonce}",
+        env!("CARGO_PKG_NAME"),
+        std::process::id()
+    )));
+    fs::create_dir(&scratch.0).unwrap();
+
+    let src = scratch.0.join("dlsym.c");
+    let bin = scratch.0.join("dlsym_bin");
+    fs::write(
+        &src,
+        r#"
+#include <dlfcn.h>
+int vis_def = 7;
+int vis_hid __attribute__((visibility("hidden"))) = 8;
+int vis_prot __attribute__((visibility("protected"))) = 9;
+int vis_int __attribute__((visibility("internal"))) = 10;
+int fn_def(void) { return 1; }
+__attribute__((visibility("hidden"))) int fn_hid(void) { return 2; }
+int main(void) {
+    void *h = dlopen(0, RTLD_NOW);
+    if (!h) return 1;
+    if (!dlsym(h, "vis_def")) return 2;
+    if (dlsym(h, "vis_hid") != 0) return 3;
+    if (!dlsym(h, "vis_prot")) return 4;
+    if (dlsym(h, "vis_int") != 0) return 5;
+    if (!dlsym(h, "fn_def")) return 6;
+    if (dlsym(h, "fn_hid") != 0) return 7;
+    if (vis_def + vis_hid + vis_prot + vis_int + fn_def() + fn_hid() != 37) return 8;
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .args(["-std=gnu17", "-rdynamic"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("run chellsey");
+    assert!(
+        out.status.success(),
+        "chellsey failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let run = Command::new(&bin).status().expect("run dlsym_bin");
+    assert_eq!(run.code(), Some(0), "dlsym_bin failed: {run}");
+}

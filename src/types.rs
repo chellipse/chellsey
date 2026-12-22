@@ -1222,6 +1222,45 @@ pub enum Linkage {
     Internal,
 }
 
+/// ELF symbol visibility (`st_other & 0x3`), from GNU `visibility`
+/// attributes, `#pragma GCC visibility push(...)`, or `-fvisibility=...`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    #[default]
+    Default,
+    Hidden,
+    Protected,
+    Internal,
+}
+
+impl Visibility {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "default" => Some(Self::Default),
+            "hidden" => Some(Self::Hidden),
+            "protected" => Some(Self::Protected),
+            "internal" => Some(Self::Internal),
+            _ => None,
+        }
+    }
+
+    pub fn asm_directive(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Hidden => Some(".hidden"),
+            Self::Protected => Some(".protected"),
+            Self::Internal => Some(".internal"),
+        }
+    }
+
+    /// True when the symbol is guaranteed to resolve within the same DSO or
+    /// executable, so non-weak references can use direct RIP-relative
+    /// addressing instead of the GOT.
+    pub fn is_local_to_dso(self) -> bool {
+        matches!(self, Self::Hidden | Self::Internal)
+    }
+}
+
 /// One declared or defined file-scope function in a translation unit,
 /// indexed by `FuncId` (N3220 6.2.7p4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1233,6 +1272,7 @@ pub struct FuncDecl {
     // STB_WEAK: a strong definition elsewhere overrides this one, and an
     // undefined weak reference resolves to zero (GNU `weak` attribute)
     pub weak: bool,
+    pub visibility: Visibility,
     pub returns_twice: bool,
     // GNU `always_inline`: every direct call in this TU is inlined, even
     // at -O0 and whatever the body would cost
@@ -1329,6 +1369,7 @@ pub struct GlobalDecl {
     pub name: String,
     pub linkage: Linkage,
     pub weak: bool,
+    pub visibility: Visibility,
     pub size: usize,
     pub align: usize,
     pub readonly: bool,
@@ -1960,6 +2001,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            visibility: Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,

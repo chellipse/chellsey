@@ -607,8 +607,9 @@ pub fn select_program_cfg<C: CallConv<Reg = Reg>>(
         .map(|f| select_function(f, &program.decls, &program.globals, abi, mode))
         .collect::<Result<Vec<_>>>()?;
     let weak_undefined = collect_weak_undefined(program);
+    let undef_visibility = collect_undef_visibility(program);
     let data = select_data(&program.decls, &program.globals);
-    Ok(MProgram { funcs, data, weak_undefined })
+    Ok(MProgram { funcs, data, weak_undefined, undef_visibility })
 }
 
 /// Like `select_program_cfg`, consuming `program` so initialized global chunks
@@ -624,8 +625,31 @@ pub fn select_program_owned<C: CallConv<Reg = Reg>>(
         .map(|f| select_function(f, &program.decls, &program.globals, abi, mode))
         .collect::<Result<Vec<_>>>()?;
     let weak_undefined = collect_weak_undefined(&program);
+    let undef_visibility = collect_undef_visibility(&program);
     let data = select_data_owned(&program.decls, &mut program.globals);
-    Ok(MProgram { funcs, data, weak_undefined })
+    Ok(MProgram { funcs, data, weak_undefined, undef_visibility })
+}
+
+// Non-default visibilities of undefined external declarations (defined
+// symbols carry their visibility on `MFunc`/`EncodedData`).
+fn collect_undef_visibility(program: &ir::Program) -> Vec<(String, crate::types::Visibility)> {
+    let defined_funcs: std::collections::HashSet<_> = program.funcs.iter().map(|f| f.id).collect();
+    let mut undef: Vec<(String, crate::types::Visibility)> = program
+        .decls
+        .iter()
+        .filter(|(id, decl)| {
+            decl.visibility != crate::types::Visibility::Default && !defined_funcs.contains(id)
+        })
+        .map(|(_, decl)| (decl.name.clone(), decl.visibility))
+        .collect();
+    undef.extend(
+        program
+            .globals
+            .iter()
+            .filter(|(_, g)| g.visibility != crate::types::Visibility::Default && g.init.is_none())
+            .map(|(_, g)| (g.name.clone(), g.visibility)),
+    );
+    undef
 }
 
 // Undefined weak names: weak declarations with no definition here
@@ -691,6 +715,7 @@ fn select_one_data(
         name: g.name.clone(),
         linkage: g.linkage,
         weak: g.weak,
+        visibility: g.visibility,
         section,
         align: g.align,
         size: g.size,
@@ -1852,6 +1877,7 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         name: decl.name.clone(),
         linkage: decl.linkage,
         weak: decl.weak,
+        visibility: decl.visibility,
         insts: sel.select()?,
     })
 }
@@ -3364,8 +3390,13 @@ impl VFuncSel<'_> {
                     AllocLoc::Gpr(r) => r,
                     _ => Reg::Rax,
                 };
-                let sym = self.decls[*func].name.clone();
-                code.push(MInst::LoadGot { dst: rt, sym });
+                let decl = &self.decls[*func];
+                let sym = decl.name.clone();
+                if !decl.weak && decl.visibility.is_local_to_dso() {
+                    code.push(MInst::LeaSymbol { dst: rt, sym });
+                } else {
+                    code.push(MInst::LoadGot { dst: rt, sym });
+                }
                 self.store_result(*dst, rt, code)
             }
             VInstKind::GlobalAddr { dst, global } => {
@@ -3388,7 +3419,7 @@ impl VFuncSel<'_> {
                         code.push(MInst::LoadGotTls { dst: rt, sym });
                         code.push(MInst::Alu { op: AluOp::Add, dst: rt, src: Reg::Rcx });
                     }
-                } else if g.init.is_some() {
+                } else if g.init.is_some() || (!g.weak && g.visibility.is_local_to_dso()) {
                     code.push(MInst::LeaSymbol { dst: rt, sym });
                 } else {
                     code.push(MInst::LoadGot { dst: rt, sym });
@@ -4791,6 +4822,7 @@ mod tests {
             sig,
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5056,6 +5088,7 @@ mod tests {
             sig,
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5187,6 +5220,7 @@ mod tests {
             sig,
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5309,6 +5343,7 @@ mod tests {
             sig: checkpoint_sig.clone(),
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5319,6 +5354,7 @@ mod tests {
             sig: Signature { params: vec![], ret: Some(AbiParam::i64()), variadic: false },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5385,6 +5421,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5399,6 +5436,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5413,6 +5451,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5423,6 +5462,7 @@ mod tests {
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5510,6 +5550,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5520,6 +5561,7 @@ mod tests {
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5561,6 +5603,7 @@ mod tests {
             sig: Signature { params, ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5571,6 +5614,7 @@ mod tests {
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5649,6 +5693,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5663,6 +5708,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5721,6 +5767,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5735,6 +5782,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5757,6 +5805,7 @@ mod tests {
             },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5767,6 +5816,7 @@ mod tests {
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5872,6 +5922,7 @@ mod tests {
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -5944,6 +5995,7 @@ mod tests {
             name: "g".into(),
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             size: 4,
             align: 4,
             readonly: false,
@@ -5964,6 +6016,7 @@ mod tests {
             name: "ext_g".into(),
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             size: 4,
             align: 4,
             readonly: false,
@@ -6078,6 +6131,7 @@ mod tests {
             sig: Signature { params: vec![], ret: None, variadic: false },
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -6088,6 +6142,7 @@ mod tests {
             name: "t_init".into(),
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             size: 4,
             align: 4,
             readonly: true,
@@ -6108,6 +6163,7 @@ mod tests {
             name: "t_ext".into(),
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             size: 4,
             align: 4,
             readonly: false,

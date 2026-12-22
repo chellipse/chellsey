@@ -9,7 +9,7 @@ use object::write::{StringId, WritableBuffer};
 use object::{Endianness, elf};
 
 use super::machine::{DataSection, EncodedFunc, EncodedProgram, FrameEvent, Reg, RelocKind};
-use crate::types::{DataChunk, Linkage};
+use crate::types::{DataChunk, Linkage, Visibility};
 
 /// Streaming `WritableBuffer` backed by an `io::Write` that writes zero runs
 /// from a fixed stack/static buffer without allocating the object image.
@@ -78,6 +78,15 @@ fn def_bind(linkage: Linkage, weak: bool) -> u8 {
     }
 }
 
+fn vis_other(vis: Visibility) -> u8 {
+    match vis {
+        Visibility::Default => elf::STV_DEFAULT,
+        Visibility::Hidden => elf::STV_HIDDEN,
+        Visibility::Protected => elf::STV_PROTECTED,
+        Visibility::Internal => elf::STV_INTERNAL,
+    }
+}
+
 struct PendingReloc {
     offset: u64,
     sym_slot: usize,
@@ -90,6 +99,7 @@ struct PendingSym<'a> {
     section: Option<usize>,
     st_bind: u8,
     st_type: u8,
+    st_other: u8,
     st_value: u64,
     st_size: u64,
 }
@@ -208,6 +218,7 @@ fn write_object_buf<'a>(
             section: Some(text_sec),
             st_bind: def_bind(func.linkage, func.weak),
             st_type: elf::STT_FUNC,
+            st_other: vis_other(func.visibility),
             st_value: base,
             st_size: func.bytes.len() as u64,
         });
@@ -314,6 +325,7 @@ fn write_object_buf<'a>(
             section: Some(sec_slot),
             st_bind: def_bind(item.linkage, item.weak),
             st_type,
+            st_other: vis_other(item.visibility),
             st_value: base,
             st_size: item.size as u64,
         });
@@ -332,6 +344,7 @@ fn write_object_buf<'a>(
                 section: Some(sec_idx),
                 st_bind: elf::STB_LOCAL,
                 st_type: elf::STT_SECTION,
+                st_other: elf::STV_DEFAULT,
                 st_value: 0,
                 st_size: 0,
             });
@@ -359,12 +372,18 @@ fn write_object_buf<'a>(
      -> usize {
         *sym_of.entry(name).or_insert_with(|| {
             let weak = encoded.weak_undefined.iter().any(|n| n == name);
+            let vis = encoded
+                .undef_visibility
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or(Visibility::Default, |(_, v)| *v);
             let slot = symbols.len();
             symbols.push(PendingSym {
                 name: Some(name),
                 section: None,
                 st_bind: if weak { elf::STB_WEAK } else { elf::STB_GLOBAL },
                 st_type,
+                st_other: vis_other(vis),
                 st_value: 0,
                 st_size: 0,
             });
@@ -568,7 +587,7 @@ fn write_object_buf<'a>(
             name: sym_name_ids[i],
             section,
             st_info: (sym.st_bind << 4) | sym.st_type,
-            st_other: elf::STV_DEFAULT,
+            st_other: sym.st_other,
             st_shndx,
             st_value: sym.st_value,
             st_size: sym.st_size,
@@ -758,6 +777,7 @@ mod tests {
                 name: "realigned".into(),
                 linkage: Linkage::External,
                 weak: false,
+                visibility: Visibility::Default,
                 insts: vec![
                     MInst::PushRbp,
                     MInst::FrameEvent(FrameEvent::PushRbp),
@@ -778,6 +798,7 @@ mod tests {
             }],
             data: vec![],
             weak_undefined: vec![],
+            undef_visibility: vec![],
         });
         let func = &encoded.funcs[0];
         let mut bytes = vec![];

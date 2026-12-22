@@ -859,6 +859,7 @@ pub struct Preprocessor<'a> {
     // compiler proper (not the preprocessor) obeys, so `-E` leaves the
     // pragma to print and judges none of it.
     pack: Option<PackPragmas>,
+    visibility: Option<VisibilityPragmas>,
     fenv_access: Vec<(usize, bool, Span)>,
     // gcc's include search chain: the `-iquote` directories, then from
     // `angle_start` on those `<...>` names search (`-I`, `-isystem`, the
@@ -919,7 +920,15 @@ pub struct PPOutput {
     pub tokens: Vec<PPToken>,
     pub eof: Span,
     pub pack: Vec<(usize, Option<u64>)>,
+    pub visibility: Vec<(usize, Option<crate::types::Visibility>)>,
     pub fenv_access: Vec<(usize, bool, Span)>,
+}
+
+// gcc's `#pragma GCC visibility push(...)` / `pop` stack.
+#[derive(Default)]
+struct VisibilityPragmas {
+    stack: Vec<crate::types::Visibility>,
+    changes: Vec<(usize, Option<crate::types::Visibility>)>,
 }
 
 // gcc's `#pragma pack` state: the alignment in force, and the pushed ones
@@ -990,6 +999,7 @@ impl<'a> Preprocessor<'a> {
             include_guards: HashMap::new(),
             events: None,
             pack: None,
+            visibility: None,
             fenv_access: Vec::new(),
             // The standard directories for `<...>` names: the built-in
             // freestanding headers, then the cwd, then the system tier.
@@ -1043,10 +1053,18 @@ impl<'a> Preprocessor<'a> {
         let eof = self.sm.eof_span(src);
         let mut out = Vec::new();
         self.pack = Some(PackPragmas::default());
+        self.visibility = Some(VisibilityPragmas::default());
         self.run_forced_includes(&mut out)?;
         self.run_file(src, 0, &mut out)?;
         let pack = self.pack.take().unwrap_or_default().changes;
-        Ok(PPOutput { tokens: out, eof, pack, fenv_access: self.fenv_access })
+        let visibility = self.visibility.take().unwrap_or_default().changes;
+        Ok(PPOutput {
+            tokens: out,
+            eof,
+            pack,
+            visibility,
+            fenv_access: self.fenv_access,
+        })
     }
 
     /// `-E`: preprocess `path` and print the result as C source text, with
@@ -1348,6 +1366,14 @@ impl<'a> Preprocessor<'a> {
                 }
                 return Ok(false);
             }
+            "GCC" => {
+                if let Some(mut vis) = self.visibility.take() {
+                    let result = self.pragma_gcc_visibility(&mut vis, first, &rest[1..], at);
+                    self.visibility = Some(vis);
+                    result?;
+                }
+                return Ok(false);
+            }
             "STDC" => {
                 if let [_, name, setting] = rest
                     && name.text == "FENV_ACCESS"
@@ -1363,6 +1389,74 @@ impl<'a> Preprocessor<'a> {
             _ => {}
         }
         Ok(false)
+    }
+
+    // gcc's `#pragma GCC visibility push(default|hidden|protected|internal)`
+    // and `#pragma GCC visibility pop`. Malformed forms and unmatched pops
+    // warn and are ignored, as in gcc.
+    fn pragma_gcc_visibility(
+        &self,
+        vis: &mut VisibilityPragmas,
+        first: &PPToken,
+        args: &[PPToken],
+        at: usize,
+    ) -> Result<()> {
+        let Some(sub) = args
+            .first()
+            .filter(|t| t.kind == PPKind::Ident && t.text == "visibility")
+        else {
+            return Ok(());
+        };
+        let rest = &args[1..];
+        match rest {
+            [action] if action.kind == PPKind::Ident && action.text == "pop" => {
+                if vis.stack.pop().is_none() {
+                    self.warn(
+                        &first.span,
+                        "no matching push for `#pragma GCC visibility pop`".into(),
+                    )?;
+                } else {
+                    vis.changes.push((at, vis.stack.last().copied()));
+                }
+            }
+            [action, lparen, arg, rparen]
+                if action.kind == PPKind::Ident
+                    && action.text == "push"
+                    && lparen.is_punct(Punct::LParen)
+                    && arg.kind == PPKind::Ident
+                    && rparen.is_punct(Punct::RParen) =>
+            {
+                if let Some(v) = crate::types::Visibility::parse(&arg.text) {
+                    vis.stack.push(v);
+                    vis.changes.push((at, Some(v)));
+                } else {
+                    self.warn(
+                        &first.span,
+                        "`#pragma GCC visibility push()` must specify `default`, `internal`, \
+                         `hidden` or `protected`"
+                            .into(),
+                    )?;
+                }
+            }
+            [action, ..] if action.kind == PPKind::Ident && action.text == "push" => {
+                self.warn(
+                    &first.span,
+                    "`#pragma GCC visibility push()` must specify `default`, `internal`, \
+                     `hidden` or `protected`"
+                        .into(),
+                )?;
+            }
+            [action, ..] if action.kind == PPKind::Ident && action.text == "pop" => {
+                self.warn(
+                    &action.span,
+                    "extra tokens at end of `#pragma GCC visibility pop`".into(),
+                )?;
+            }
+            _ => {
+                self.warn(&sub.span, "malformed `#pragma GCC visibility`".into())?;
+            }
+        }
+        Ok(())
     }
 
     // gcc's `#pragma push_macro("NAME")` saves the definition of NAME (or

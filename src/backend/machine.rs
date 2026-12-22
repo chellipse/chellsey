@@ -708,6 +708,7 @@ pub struct MFunc {
     pub name: String,
     pub linkage: Linkage,
     pub weak: bool,
+    pub visibility: crate::types::Visibility,
     pub insts: Vec<MInst>,
 }
 
@@ -751,6 +752,7 @@ pub struct EncodedData {
     pub name: String,
     pub linkage: Linkage,
     pub weak: bool,
+    pub visibility: crate::types::Visibility,
     pub section: DataSection,
     pub align: usize,
     pub size: usize,
@@ -767,6 +769,8 @@ pub struct MProgram {
     // references to them must stay weak so the linker resolves a missing
     // definition to zero instead of erroring.
     pub weak_undefined: Vec<String>,
+    // Non-default visibilities of undefined external symbols.
+    pub undef_visibility: Vec<(String, crate::types::Visibility)>,
 }
 
 /// Single consumer interface over a function's selected instruction stream.
@@ -803,6 +807,7 @@ pub struct EncodedFunc {
     pub name: String,
     pub linkage: Linkage,
     pub weak: bool,
+    pub visibility: crate::types::Visibility,
     pub bytes: Vec<u8>,
     pub relocs: Vec<Reloc>,
     pub jump_tables: Vec<EncodedJumpTable>,
@@ -820,6 +825,7 @@ pub struct EncodedProgram {
     pub funcs: Vec<EncodedFunc>,
     pub data: Vec<EncodedData>,
     pub weak_undefined: Vec<String>,
+    pub undef_visibility: Vec<(String, crate::types::Visibility)>,
 }
 
 // ----- byte encoder --------------------------------------------------------
@@ -828,6 +834,7 @@ struct Encoder {
     name: String,
     linkage: Linkage,
     weak: bool,
+    visibility: crate::types::Visibility,
     out: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, LabelId)>,
@@ -837,11 +844,12 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn new(name: &str, linkage: Linkage, weak: bool) -> Self {
+    fn new(name: &str, linkage: Linkage, weak: bool, visibility: crate::types::Visibility) -> Self {
         Self {
             name: name.to_string(),
             linkage,
             weak,
+            visibility,
             out: Vec::new(),
             labels: Vec::new(),
             fixups: Vec::new(),
@@ -1557,6 +1565,7 @@ impl InstSink for Encoder {
             name: self.name,
             linkage: self.linkage,
             weak: self.weak,
+            visibility: self.visibility,
             bytes: self.out,
             relocs: self.relocs,
             jump_tables,
@@ -1569,12 +1578,13 @@ pub fn encode_program(program: MProgram) -> EncodedProgram {
     let funcs = program
         .funcs
         .iter()
-        .map(|f| f.consume(Encoder::new(&f.name, f.linkage, f.weak)))
+        .map(|f| f.consume(Encoder::new(&f.name, f.linkage, f.weak, f.visibility)))
         .collect();
     EncodedProgram {
         funcs,
         data: program.data,
         weak_undefined: program.weak_undefined,
+        undef_visibility: program.undef_visibility,
     }
 }
 
@@ -1938,12 +1948,21 @@ fn float_operand(width: FloatWidth) -> (&'static str, &'static str) {
 }
 
 pub fn render_asm(program: &MProgram) -> String {
+    use std::fmt::Write;
     let mut out = String::new();
     for (idx, func) in program.funcs.iter().enumerate() {
+        if let Some(dir) = func.visibility.asm_directive() {
+            let _ = writeln!(out, "{dir} {}", func.name);
+        }
         out.push_str(&func.consume(AsmRenderer::new(&func.name, idx)));
     }
     for item in &program.data {
         render_data_asm(&mut out, item);
+    }
+    for (name, vis) in &program.undef_visibility {
+        if let Some(dir) = vis.asm_directive() {
+            let _ = writeln!(out, "{dir} {name}");
+        }
     }
     out
 }
@@ -1962,6 +1981,9 @@ fn render_data_asm(out: &mut String, item: &EncodedData) {
         let _ = writeln!(out, ".weak {}", item.name);
     } else if item.linkage == Linkage::External {
         let _ = writeln!(out, ".globl {}", item.name);
+    }
+    if let Some(dir) = item.visibility.asm_directive() {
+        let _ = writeln!(out, "{dir} {}", item.name);
     }
     if item.align > 1 {
         let _ = writeln!(out, ".balign {}", item.align);
@@ -2029,7 +2051,12 @@ mod tests {
     use crate::backend::object::emit_object;
 
     fn check_encoding(inst: MInst, bytes: &[u8], asm: &str) {
-        let mut encoder = Encoder::new("golden", Linkage::External, false);
+        let mut encoder = Encoder::new(
+            "golden",
+            Linkage::External,
+            false,
+            crate::types::Visibility::Default,
+        );
         encoder.emit(&inst);
         assert_eq!(encoder.finish().bytes, bytes, "{asm}");
         let mut renderer = AsmRenderer::new("golden", 0);
@@ -2544,10 +2571,12 @@ mod tests {
                 name: "all_ops".into(),
                 linkage: Linkage::External,
                 weak: false,
+                visibility: crate::types::Visibility::Default,
                 insts,
             }],
             data: vec![],
             weak_undefined: vec![],
+            undef_visibility: vec![],
         };
 
         let asm = render_asm(&prog);
@@ -2607,10 +2636,12 @@ mod tests {
                 name: "stack_ops".into(),
                 linkage: Linkage::External,
                 weak: false,
+                visibility: crate::types::Visibility::Default,
                 insts,
             }],
             data: vec![],
             weak_undefined: vec![],
+            undef_visibility: vec![],
         };
         let bytes = encode_program(prog).funcs.pop().unwrap().bytes;
         assert_eq!(
@@ -2903,10 +2934,12 @@ mod tests {
                 name: "exhaust".into(),
                 linkage: Linkage::External,
                 weak: false,
+                visibility: crate::types::Visibility::Default,
                 insts,
             }],
             data: vec![],
             weak_undefined: vec![],
+            undef_visibility: vec![],
         };
         let asm = format!(
             ".intel_syntax noprefix\n.text\n.globl exhaust\n{}",
@@ -2997,10 +3030,12 @@ mod tests {
                 name: "tls_ops".into(),
                 linkage: Linkage::External,
                 weak: false,
+                visibility: crate::types::Visibility::Default,
                 insts,
             }],
             data: vec![],
             weak_undefined: vec![],
+            undef_visibility: vec![],
         };
         let asm = render_asm(&prog);
         assert!(asm.contains("mov rax, qword ptr fs:[0]\n"));

@@ -54,7 +54,7 @@ use crate::ast::{CType, Conv, IntTy, Layout, PTRDIFF};
 use crate::diagnostic::Span;
 use crate::types::{
     AtomicOrder, BitField, DeclId, F80, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred,
-    IdTable, LabelId, Linkage, LoopId, ObjId, SwitchId, Type,
+    IdTable, LabelId, Linkage, LoopId, ObjId, SwitchId, Type, Visibility,
 };
 
 /// A scalar value type that can flow through a checked expression
@@ -306,6 +306,10 @@ pub struct FuncSig {
     external_decl: bool,
     // any declaration carried GNU `weak`: the entity's symbol is STB_WEAK
     weak: bool,
+    // ELF symbol visibility and whether it came from an explicit attribute or
+    // `#pragma GCC visibility push(...)` (as opposed to `-fvisibility=...`)
+    visibility: Visibility,
+    visibility_explicit: bool,
     pub(crate) returns_twice: bool,
     // GNU `always_inline` / `noinline` from any declaration (sticky, like
     // `weak`); the inliner reads them through HIR's FuncDecl
@@ -361,6 +365,19 @@ impl FuncSig {
 
     pub fn weak(&self) -> bool {
         self.weak
+    }
+
+    pub fn visibility(&self) -> Visibility {
+        self.visibility
+    }
+
+    pub(crate) fn visibility_explicit(&self) -> bool {
+        self.visibility_explicit
+    }
+
+    pub(crate) fn set_visibility(&mut self, visibility: Visibility, explicit: bool) {
+        self.visibility = visibility;
+        self.visibility_explicit = explicit;
     }
 
     // An inline definition of an external function with no external
@@ -485,6 +502,8 @@ pub struct StaticObj {
     thread_local: bool,
     // any declaration carried GNU `weak`: the entity's symbol is STB_WEAK
     weak: bool,
+    visibility: Visibility,
+    visibility_explicit: bool,
     init: Option<GlobalInit>,
     span: Span,
 }
@@ -520,6 +539,19 @@ impl StaticObj {
 
     pub fn weak(&self) -> bool {
         self.weak
+    }
+
+    pub fn visibility(&self) -> Visibility {
+        self.visibility
+    }
+
+    pub(crate) fn visibility_explicit(&self) -> bool {
+        self.visibility_explicit
+    }
+
+    pub(crate) fn set_visibility(&mut self, visibility: Visibility, explicit: bool) {
+        self.visibility = visibility;
+        self.visibility_explicit = explicit;
     }
 
     pub fn init(&self) -> Option<&GlobalInit> {
@@ -596,6 +628,8 @@ impl ProgramInfo {
             inline_definition,
             external_decl,
             weak,
+            visibility: Visibility::Default,
+            visibility_explicit: false,
             returns_twice: false,
             always_inline: false,
             no_inline: false,
@@ -633,6 +667,8 @@ impl ProgramInfo {
             readonly,
             thread_local,
             weak,
+            visibility: Visibility::Default,
+            visibility_explicit: false,
             init: None,
             span,
         });
@@ -642,6 +678,10 @@ impl ProgramInfo {
 
     pub(crate) fn mark_static_weak(&mut self, id: GlobalId) {
         self.statics[id].weak = true;
+    }
+
+    pub(crate) fn static_mut(&mut self, id: GlobalId) -> &mut StaticObj {
+        &mut self.statics[id]
     }
 
     pub(crate) fn rename_static(&mut self, id: GlobalId, symbol: String) {

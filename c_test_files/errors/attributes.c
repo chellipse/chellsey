@@ -128,3 +128,19 @@ int main(void) { return x; }
 // tbd: lowering alignment of an object with `aligned` attribute is not yet supported (TBD)
 int x __attribute__((aligned(2)));
 int main(void) { return x; }
+// ---
+// error: attribute `visibility` argument must be one of
+int x __attribute__((visibility("bogus"))) = 1;
+int main(void) { return x; }
+// ---
+// error: visibility argument not a string
+int x __attribute__((visibility(1))) = 1;
+int main(void) { return x; }
+// ---
+// error: wrong number of arguments specified for `visibility` attribute
+int x __attribute__((visibility())) = 1;
+int main(void) { return x; }
+// ---
+// error: redeclared with different visibility
+int x __attribute__((visibility("hidden"), visibility("default"))) = 1;
+int main(void) { return x; }

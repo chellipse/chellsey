@@ -22,6 +22,7 @@ pub struct Parser {
     eof: Span,
     // `#pragma pack` changes by token index (see `TokenStream`)
     pack: Vec<(usize, Option<u64>)>,
+    visibility: Vec<(usize, Option<crate::types::Visibility>)>,
     fenv_access: std::iter::Peekable<std::vec::IntoIter<(usize, (bool, Span))>>,
     file_fenv_access: bool,
     // nesting levels open at the cursor, bounded by MAX_NESTING_DEPTH
@@ -57,6 +58,7 @@ impl Parser {
             tokens: stream.tokens,
             eof: stream.eof,
             pack: stream.pack,
+            visibility: stream.visibility,
             fenv_access: stream.fenv_access.into_iter().peekable(),
             file_fenv_access: false,
             cursor: 0,
@@ -99,6 +101,13 @@ impl Parser {
 }
 
 impl Parser {
+    fn visibility_at(&self, pos: usize) -> Option<crate::types::Visibility> {
+        match self.visibility.partition_point(|&(at, _)| at <= pos) {
+            0 => None,
+            n => self.visibility[n - 1].1,
+        }
+    }
+
     fn fenv_pragma(&mut self) -> Option<(bool, Span)> {
         let mut setting = None;
         while let Some((at, value)) = self.fenv_access.next_if(|(at, _)| *at <= self.cursor) {
@@ -665,6 +674,7 @@ impl Parser {
                 func_attrs,
                 func_specs,
                 asm_label: self.pending_asm.take(),
+                pragma_visibility: self.visibility_at(lo),
             };
             let body = self.parse_comp_stmt()?;
             self.pop_scope();
@@ -762,6 +772,7 @@ impl Parser {
                 attrs: item_attrs,
                 func_specs,
                 asm_label,
+                pragma_visibility: self.visibility_at(item_lo),
             });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
                 break;

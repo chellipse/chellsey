@@ -131,6 +131,7 @@ struct DriverScan {
     // Per positional input, whether `-x c` was in force for it.
     forced_c: Vec<bool>,
     pthread: bool,
+    default_visibility: types::Visibility,
     diag: DiagOptions,
 }
 
@@ -212,7 +213,6 @@ fn f_flag_ignored(rest: &str) -> bool {
     const PREFIX: &[&str] = &[
         "stack-protector",
         "no-stack-protector",
-        "visibility=",
         "debug-prefix-map=",
         "ffile-prefix-map=",
         "macro-prefix-map=",
@@ -266,6 +266,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         link_items: Vec::new(),
         forced_c: Vec::new(),
         pthread: false,
+        default_visibility: types::Visibility::Default,
         diag: DiagOptions::default(),
     };
     let mut iter = argv.into_iter();
@@ -433,6 +434,16 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
             }
             _ => {}
         }
+        if let Some(val) = s.strip_prefix("-fvisibility=") {
+            match types::Visibility::parse(val) {
+                Some(v) => scan.default_visibility = v,
+                None => scan_error(format!(
+                    "unrecognized visibility value `{val}` \
+                     (expected `default`, `hidden`, `internal`, or `protected`)"
+                )),
+            }
+            continue;
+        }
         if driver_flag_ignored(s) {
             continue;
         }
@@ -525,7 +536,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
 
 fn run() {
     let scan = scan_driver_args(std::env::args_os().collect());
-    let DriverScan { args, link_items, forced_c, pthread, diag } = scan;
+    let DriverScan { args, link_items, forced_c, pthread, default_visibility, diag } = scan;
     let matches = Cli::command().get_matches_from(args);
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let mut options = pp_options(&cli, &matches, diag);
@@ -665,6 +676,7 @@ fn run() {
                 &out,
                 cli.std,
                 diag,
+                default_visibility,
                 &options,
                 &cli.dump,
                 cli.virtual_cfg,
@@ -819,6 +831,7 @@ fn compile(
     out: &Path,
     mode: LangMode,
     diag: DiagOptions,
+    default_visibility: types::Visibility,
     options: &PPOptions,
     dumps: &[DumpStage],
     virtual_cfg: bool,
@@ -865,7 +878,9 @@ fn compile(
 
     // Sema consumes the syntactic AST and returns a checked program; HIR
     // generation accepts nothing else.
-    let mut sema = sema::Sema::new(mode).with_diag(diag);
+    let mut sema = sema::Sema::new(mode)
+        .with_diag(diag)
+        .with_default_visibility(default_visibility);
     let checked = match sema.analyze(ast) {
         Ok(checked) => {
             warnings.extend(sema.take_warnings());

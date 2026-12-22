@@ -1034,6 +1034,7 @@ pub struct Sema {
     static_init: StaticInit,
     fenv_access: bool,
     checking_constant_p: bool,
+    default_visibility: crate::types::Visibility,
     diag: DiagOptions,
     warnings: Vec<Warning>,
 }
@@ -1059,12 +1060,26 @@ impl Sema {
         self
     }
 
+    pub fn with_default_visibility(mut self, visibility: crate::types::Visibility) -> Self {
+        self.default_visibility = visibility;
+        self
+    }
+
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }
 
     pub fn take_warnings(&mut self) -> Vec<Warning> {
         std::mem::take(&mut self.warnings)
+    }
+
+    pub fn warn(&mut self, span: Span, message: impl Into<String>) {
+        self.warnings.push(Warning {
+            span,
+            message: message.into(),
+            pedantic: false,
+            always: false,
+        });
     }
 
     pub fn warn_pedantic(&mut self, span: Span, message: impl Into<String>) {
@@ -1475,6 +1490,58 @@ impl Sema {
         Ok(ty)
     }
 
+    fn is_visibility_attr(attr: &ast::Attr) -> bool {
+        attr.name == "visibility"
+            && (attr.style == ast::AttrStyle::Gnu
+                || matches!(attr.prefix.as_deref(), Some("gnu" | "__gnu__")))
+    }
+
+    fn resolve_visibility_attrs(
+        &self,
+        attrs_a: &[ast::Attr],
+        attrs_b: &[ast::Attr],
+        name: &str,
+    ) -> Result<Option<crate::types::Visibility>> {
+        let mut chosen: Option<crate::types::Visibility> = None;
+        for attr in attrs_a.iter().chain(attrs_b.iter()) {
+            if !Self::is_visibility_attr(attr) {
+                continue;
+            }
+            let vis = match &attr.args {
+                ast::AttrArgs::StringLit(s) => match crate::types::Visibility::parse(s) {
+                    Some(v) => v,
+                    None => {
+                        return Err(attr.span.clone().into_error(anyhow!(
+                            "attribute `visibility` argument must be one of `default`, `hidden`, \
+                             `protected`, or `internal`"
+                        )));
+                    }
+                },
+                ast::AttrArgs::None | ast::AttrArgs::Empty => {
+                    return Err(attr.span.clone().into_error(anyhow!(
+                        "wrong number of arguments specified for `visibility` attribute"
+                    )));
+                }
+                _ => {
+                    return Err(attr
+                        .span
+                        .clone()
+                        .into_error(anyhow!("visibility argument not a string")));
+                }
+            };
+            if let Some(prev) = chosen
+                && prev != vis
+            {
+                return Err(attr
+                    .span
+                    .clone()
+                    .into_error(anyhow!("`{name}` redeclared with different visibility")));
+            }
+            chosen = Some(vis);
+        }
+        Ok(chosen)
+    }
+
     fn is_aligned_attr(attr: &ast::Attr) -> bool {
         attr.name == "aligned"
             && (attr.style == ast::AttrStyle::Gnu
@@ -1804,6 +1871,35 @@ impl Sema {
             || Self::has_gnu_attr(&header.func_attrs, "always_inline");
         func.no_inline |= Self::has_gnu_attr(&header.attrs, "noinline")
             || Self::has_gnu_attr(&header.func_attrs, "noinline");
+        if self.info.funcs()[func_id].linkage() == Linkage::Internal {
+            if Self::has_gnu_attr(&header.attrs, "visibility")
+                || Self::has_gnu_attr(&header.func_attrs, "visibility")
+            {
+                self.warn(span.clone(), "`visibility` attribute ignored");
+            }
+        } else {
+            let attr_vis =
+                self.resolve_visibility_attrs(&header.attrs, &header.func_attrs, &name)?;
+            let decl_vis = attr_vis.or(header.pragma_visibility);
+            let func = self.info.func_mut(func_id);
+            if let Some(vis) = decl_vis {
+                if func.visibility_explicit() {
+                    if func.visibility() != vis {
+                        self.warn(
+                            span.clone(),
+                            format!(
+                                "redeclaration of `{name}` with different visibility \
+                                 (old visibility preserved)"
+                            ),
+                        );
+                    }
+                } else {
+                    func.set_visibility(vis, true);
+                }
+            } else if defined && !func.visibility_explicit() {
+                func.set_visibility(self.default_visibility, false);
+            }
+        }
         self.scopes.bind_func(name, func_id, visible_ty.clone());
         Ok((func_id, visible_ty, proto_params, proto_enums))
     }
@@ -3521,6 +3617,7 @@ impl Sema {
             func_attrs: item.attrs.clone(),
             func_specs: item.func_specs,
             asm_label: item.asm_label.clone(),
+            pragma_visibility: item.pragma_visibility,
         })
     }
 
@@ -4809,13 +4906,20 @@ impl Sema {
             attrs,
             func_specs,
             asm_label,
+            pragma_visibility,
         } = item;
         let StorageSpecs { class: storage, thread_local } = storage;
         let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
         self.check_attrs(&attrs)?;
         check_func_specs(func_specs, "variable", Some(&name), &span)?;
-        // `weak` may ride the specifier run or trail the declarator.
+        // `weak` and `visibility` may ride the specifier run or trail the declarator.
         let spec_weak = Self::has_gnu_attr(&parsed.attrs, "weak");
+        let spec_attrs_for_vis: Vec<ast::Attr> = parsed
+            .attrs
+            .iter()
+            .filter(|a| Self::is_visibility_attr(a))
+            .cloned()
+            .collect();
         let attr_align = merge_opt_align(
             self.resolve_aligned_attrs(&parsed.attrs)?,
             self.resolve_aligned_attrs(&attrs)?,
@@ -4863,6 +4967,9 @@ impl Sema {
             if weak {
                 return Err(err(format!("weak declaration of `{name}` must be public")));
             }
+            if !spec_attrs_for_vis.is_empty() || Self::has_gnu_attr(&attrs, "visibility") {
+                self.warn(span.clone(), "`visibility` attribute ignored");
+            }
             if self.scopes.lookup_current(&name).is_some() {
                 return Err(err(format!("redeclaration of `{name}`")));
             }
@@ -4898,6 +5005,33 @@ impl Sema {
             // in scope from its declarator on, initializer included (6.2.1p7)
             self.scopes.bind_static(name.clone(), id, ty.clone());
             self.note_static_align(id, &explicit_align, &attr_align);
+            if self.info.statics()[id].linkage() == Linkage::Internal {
+                if !spec_attrs_for_vis.is_empty() || Self::has_gnu_attr(&attrs, "visibility") {
+                    self.warn(span.clone(), "`visibility` attribute ignored");
+                }
+            } else {
+                let attr_vis = self.resolve_visibility_attrs(&spec_attrs_for_vis, &attrs, &name)?;
+                let decl_vis = attr_vis.or(pragma_visibility);
+                let is_def = storage != Some(StorageClass::Extern) || init.is_some();
+                let obj = self.info.static_mut(id);
+                if let Some(vis) = decl_vis {
+                    if obj.visibility_explicit() {
+                        if obj.visibility() != vis {
+                            self.warn(
+                                span.clone(),
+                                format!(
+                                    "redeclaration of `{name}` with different visibility \
+                                 (old visibility preserved)"
+                                ),
+                            );
+                        }
+                    } else {
+                        obj.set_visibility(vis, true);
+                    }
+                } else if is_def && !obj.visibility_explicit() {
+                    obj.set_visibility(self.default_visibility, false);
+                }
+            }
             let ty = self.define_static_obj(id, ty, init, &name, &span)?;
             self.scopes.bind_static(name, id, ty);
             return Ok(());
@@ -4994,6 +5128,33 @@ impl Sema {
             }
         };
         self.note_static_align(id, &explicit_align, &attr_align);
+        if self.info.statics()[id].linkage() == Linkage::Internal {
+            if !spec_attrs_for_vis.is_empty() || Self::has_gnu_attr(&attrs, "visibility") {
+                self.warn(span.clone(), "`visibility` attribute ignored");
+            }
+        } else {
+            let attr_vis = self.resolve_visibility_attrs(&spec_attrs_for_vis, &attrs, &name)?;
+            let decl_vis = attr_vis.or(pragma_visibility);
+            let is_def = storage != Some(StorageClass::Extern) || init.is_some();
+            let obj = self.info.static_mut(id);
+            if let Some(vis) = decl_vis {
+                if obj.visibility_explicit() {
+                    if obj.visibility() != vis {
+                        self.warn(
+                            span.clone(),
+                            format!(
+                                "redeclaration of `{name}` with different visibility \
+                                 (old visibility preserved)"
+                            ),
+                        );
+                    }
+                } else {
+                    obj.set_visibility(vis, true);
+                }
+            } else if is_def && !obj.visibility_explicit() {
+                obj.set_visibility(self.default_visibility, false);
+            }
+        }
         // the type in this scope composes only with a visible prior
         // declaration of the entity (6.2.7p4)
         let visible_ty = match visible {
@@ -10457,6 +10618,7 @@ fn split_func_declarator(mut item: InitDeclarator) -> Result<ExtItem> {
             func_attrs,
             func_specs: item.func_specs,
             asm_label: item.asm_label,
+            pragma_visibility: item.pragma_visibility,
         },
         item.span,
     ))

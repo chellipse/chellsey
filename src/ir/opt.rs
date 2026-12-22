@@ -1587,6 +1587,7 @@ mod tests {
             sig,
             linkage: Linkage::External,
             weak: false,
+            visibility: crate::types::Visibility::Default,
             returns_twice: true,
             always_inline: false,
             no_inline: false,

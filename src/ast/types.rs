@@ -1440,6 +1440,8 @@ pub struct FuncHeader {
     // GNU asm label (`name __asm__("alias")`): the symbol the entity is
     // emitted and linked under, where the declared name stays `name`
     pub asm_label: Option<String>,
+    // Active `#pragma GCC visibility push(...)` at the declaration, if any
+    pub pragma_visibility: Option<crate::types::Visibility>,
 }
 
 #[derive(Debug)]
@@ -1482,6 +1484,8 @@ pub struct InitDeclarator {
     pub func_specs: FuncSpecs,
     // GNU asm label after the declarator, when present (see `FuncHeader`)
     pub asm_label: Option<String>,
+    // Active `#pragma GCC visibility push(...)` at the declaration, if any
+    pub pragma_visibility: Option<crate::types::Visibility>,
 }
 
 /// An initializer (N3220 6.7.10): an assignment expression, or a braced list

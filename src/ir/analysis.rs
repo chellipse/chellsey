@@ -806,6 +806,7 @@ pub(crate) mod build {
                 sig: self.sig,
                 linkage: Linkage::External,
                 weak: false,
+                visibility: crate::types::Visibility::Default,
                 returns_twice: false,
                 always_inline: false,
                 no_inline: false,
