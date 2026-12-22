@@ -56,13 +56,21 @@ int main(void) { (int[]){1} = (int[]){2}; return 0; }
 // error: invalid initializer: an array needs a braced list
 int main(void) { int a[2] = (int[]){1, 2}; return a[0]; }
 // ---
-// error: invalid initializer: an array of unknown size needs a braced list
-void f(void) { static const unsigned short a[] = (const unsigned short[]){1}; (void)a; }
-int main(void) { f(); return 0; }
+// error: invalid initializer: array of size 2 initialized from compound literal of size 1
+int a[2] = (int[]){1};
+int main(void) { return a[0]; }
 // ---
-// error: invalid initializer: an array of unknown size needs a braced list
-static const int g[] = (const int[2]){1, 2};
-int main(void) { return g[0]; }
+// error: invalid initializer: array of size 2 initialized from compound literal of size 3
+char s[2] = (char[]){"hi"};
+int main(void) { return s[0]; }
+// ---
+// error: invalid initializer for array `a`
+short a[] = (int[2]){1, 2};
+int main(void) { return a[0]; }
+// ---
+// error: incompatible types assigning `const int **` to `int *`
+int *a[2] = (const int *[2]){0, 0};
+int main(void) { return a[0] != 0; }
 // ---
 // error: `static` compound literal requires C23
 // std: c17

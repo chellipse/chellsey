@@ -4271,10 +4271,49 @@ impl Sema {
             None => self.current_func.is_none() || self.static_init != StaticInit::None,
         };
         if self.static_init != StaticInit::None && static_storage && bounds.is_empty() {
+            if let (CType::Array(elem, Some(len)), CType::Array(celem, clen)) =
+                (ty.unatomic(), cty.unatomic())
+                && unqual_array_elem(elem).compatible(&unqual_array_elem(celem))
+            {
+                match clen {
+                    Some(clen) if clen == len => {
+                        let Initializer::List { items, span: list_span } = *init else {
+                            return Err(span.clone().into_error(anyhow!(
+                                "compound literal requires an initializer list"
+                            )));
+                        };
+                        out.clear_subobject(ty, offset);
+                        self.init_braced_buf(ty, offset, items, &list_span, out)?;
+                        return Ok(());
+                    }
+                    None => {
+                        let Initializer::List { items, span: list_span } = *init else {
+                            return Err(span.clone().into_error(anyhow!(
+                                "compound literal requires an initializer list"
+                            )));
+                        };
+                        let mut tmp = InitBuf::default();
+                        let count =
+                            self.init_braced_buf(&cty, offset, items, &list_span, &mut tmp)?;
+                        if count == 0 {
+                            return Err(span.clone().into_error(anyhow!(
+                                "zero or negative size array `compound literal`"
+                            )));
+                        }
+                        if count == *len {
+                            out.clear_subobject(ty, offset);
+                            out.stores.extend(tmp.stores);
+                            return Ok(());
+                        }
+                        return Err(span.into_error(anyhow!(
+                            "invalid initializer: array of size {len} initialized from compound literal of size {count}"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
             let flatten = match (ty.unatomic(), cty.unatomic()) {
-                (CType::Record(_), CType::Record(_))
-                | (CType::Array(..), CType::Array(..))
-                | (CType::Complex(_), CType::Complex(_)) => {
+                (CType::Record(_), CType::Record(_)) | (CType::Complex(_), CType::Complex(_)) => {
                     ty.unatomic().compatible(cty.unatomic())
                 }
                 _ if into_supported_scalar(ty.clone()).is_ok()
@@ -5264,6 +5303,27 @@ impl Sema {
                                 CType::Array(elem.clone(), Some(len)),
                             ))
                         }
+                        (
+                            CType::Array(elem, None),
+                            Initializer::Expr(Expr {
+                                kind: ExprKind::CompoundLit(parsed, storage, cl_init),
+                                span: cl_span,
+                            }),
+                        ) => {
+                            let len = self.init_unsized_static_array_cl(
+                                elem,
+                                parsed,
+                                storage,
+                                *cl_init,
+                                name,
+                                &cl_span,
+                                &mut stores,
+                            )?;
+                            Ok(CType::qualified(
+                                ty.quals(),
+                                CType::Array(elem.clone(), Some(len)),
+                            ))
+                        }
                         (_, init) => {
                             let mut rest = Vec::new().into_iter().peekable();
                             self.init_sub(&ty, 0, init, &mut rest, &mut stores)?;
@@ -5307,6 +5367,55 @@ impl Sema {
             return Err(span.into_error(anyhow!("initializer element is not constant")));
         };
         Ok((ty, scalar_image(sty, value)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init_unsized_static_array_cl(
+        &mut self,
+        elem: &CType,
+        parsed: ParsedType,
+        storage: StorageSpecs,
+        init: Initializer,
+        name: &str,
+        span: &Span,
+        out: &mut Vec<(u64, InitValue)>,
+    ) -> Result<u64> {
+        let (cty, bounds) = self.resolve_type_name(parsed, span)?;
+        if cty.is_runtime_array() {
+            return Err(span.clone().into_error(anyhow!(
+                "compound literal has variable length array type `{cty}`"
+            )));
+        }
+        let static_storage = match storage.class {
+            Some(StorageClass::Static) | None => true,
+            Some(_) => false,
+        };
+        let CType::Array(celem, clen) = cty.unqual_top() else {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("invalid initializer for array `{name}`")));
+        };
+        if !static_storage
+            || !bounds.is_empty()
+            || !unqual_array_elem(elem).compatible(&unqual_array_elem(celem))
+        {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("invalid initializer for array `{name}`")));
+        }
+        let Initializer::List { items, span: list_span } = init else {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("compound literal requires an initializer list")));
+        };
+        let count = self.init_braced(&cty, 0, items, &list_span, out)?;
+        let len = clen.unwrap_or(count);
+        if len == 0 {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("zero or negative size array `{name}`")));
+        }
+        Ok(len)
     }
 
     fn current_switch_mut(&mut self) -> Option<&mut SwitchAcc> {
@@ -11320,6 +11429,15 @@ fn check_atomic_target(inner: &CType, span: &Span) -> Result<()> {
             .clone()
             .into_error(anyhow!("`_Atomic`-qualified function type"))),
         _ => Ok(()),
+    }
+}
+
+/// Strip qualifiers, alignment overrides, and `_Atomic` from an object type,
+/// reaching through array dimensions to the element type (C23 6.7.4.1p10).
+fn unqual_array_elem(ty: &CType) -> CType {
+    match ty.unatomic() {
+        CType::Array(elem, len) => CType::Array(Box::new(unqual_array_elem(elem)), *len),
+        other => other.clone(),
     }
 }
 
