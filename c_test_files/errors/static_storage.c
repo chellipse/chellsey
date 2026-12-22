@@ -147,3 +147,7 @@ int main(void) { return 0; }
    storage/large_zero_static.c). */
 int a[68414056839] = {1};
 int main(void) { return a[0]; }
+// ---
+// tbd: object too large to initialize
+int x[1729382256910270464] = { 2 };
+int main(void) { return 0; }

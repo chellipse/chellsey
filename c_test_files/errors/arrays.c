@@ -154,3 +154,10 @@ int main(void) { int a[*]; return 0; }
 // error: `[*]` is allowed only in a function prototype
 int f(int n, int a[*]) { return a[0]; }
 int main(void) { return 0; }
+// ---
+// error: size of array is too large
+int x[2305843009213693952] = { 2 };
+int main(void) { return 0; }
+// ---
+// tbd: stack frame too large
+int main(void) { int arr[290402579584647168][3] = {{1, 2, 3}, }; return 0; }

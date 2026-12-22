@@ -837,22 +837,23 @@ pub struct ArrayInit {
 impl ArrayInit {
     /// Validate in-bounds stores over an object of `size` bytes.
     fn new(stores: Vec<(u64, InitValue)>, size: u64) -> Self {
-        let mut ranges: Vec<(u64, u64)> = stores
+        let total_bits = u128::from(size) * 8;
+        let mut ranges: Vec<(u128, u128)> = stores
             .iter()
             .map(|(offset, value)| value.bit_range(*offset))
             .collect();
         assert!(
-            ranges.iter().all(|&(_, end)| end <= size * 8),
+            ranges.iter().all(|&(_, end)| end <= total_bits),
             "initializer stores must lie within the object"
         );
         ranges.sort_unstable();
-        let mut covered = 0;
-        let mut reach = 0;
+        let mut covered = 0u128;
+        let mut reach = 0u128;
         for (start, end) in ranges {
             covered += end.saturating_sub(start.max(reach));
             reach = reach.max(end);
         }
-        Self { stores, zero_fill: covered < size * 8 }
+        Self { stores, zero_fill: covered < total_bits }
     }
 
     pub fn stores(&self) -> &[(u64, InitValue)] {
@@ -877,11 +878,12 @@ pub enum InitValue {
 impl InitValue {
     /// The bits `[start, end)` of the object the store writes when made at
     /// byte `offset`.
-    pub fn bit_range(&self, offset: u64) -> (u64, u64) {
+    pub fn bit_range(&self, offset: u64) -> (u128, u128) {
+        let start = u128::from(offset) * 8;
         let (start, len) = match self {
-            Self::Scalar(v) => (offset * 8, v.ty().machine_ty().size() as u64 * 8),
-            Self::Agg(a) => (offset * 8, a.layout().size * 8),
-            Self::Bits(_, bits) => (offset * 8 + u64::from(bits.shift), u64::from(bits.width)),
+            Self::Scalar(v) => (start, u128::from(v.ty().machine_ty().size() as u64) * 8),
+            Self::Agg(a) => (start, u128::from(a.layout().size) * 8),
+            Self::Bits(_, bits) => (start + u128::from(bits.shift), u128::from(bits.width)),
         };
         (start, start + len)
     }
@@ -2564,5 +2566,38 @@ mod tests {
             Some(init),
             dummy_span(),
         );
+    }
+
+    #[test]
+    fn array_init_bit_ranges_do_not_overflow_past_2_to_61_bytes() {
+        // Object sizes up to `PTRDIFF_MAX` (`i64::MAX`) exceed `u64::MAX / 8`
+        // bytes, so bit offsets and bit lengths must be computed in `u128`.
+        let bug_b_size = 290_402_579_584_647_168u64 * 12;
+        let stores = vec![
+            (0, InitValue::Scalar(ValExpr::int_lit(1, Int, dummy_span()))),
+            (4, InitValue::Scalar(ValExpr::int_lit(2, Int, dummy_span()))),
+            (8, InitValue::Scalar(ValExpr::int_lit(3, Int, dummy_span()))),
+        ];
+        let init = ArrayInit::new(stores, bug_b_size);
+        assert!(init.zero_fill());
+
+        // Designated scalar and bit-field stores at byte offsets >= 2^61 up
+        // to `i64::MAX` bytes.
+        let max_size = i64::MAX as u64;
+        let scalar_off = max_size - 4;
+        let scalar = InitValue::Scalar(ValExpr::int_lit(7, Int, dummy_span()));
+        assert_eq!(
+            scalar.bit_range(scalar_off),
+            (u128::from(scalar_off) * 8, u128::from(max_size) * 8)
+        );
+        let bf_off = 1u64 << 61;
+        let bits = BitField { size: 4, shift: 3, width: 5, signed: false };
+        let bf = InitValue::Bits(ValExpr::int_lit(1, Int, dummy_span()), bits);
+        assert_eq!(
+            bf.bit_range(bf_off),
+            (u128::from(bf_off) * 8 + 3, u128::from(bf_off) * 8 + 8)
+        );
+        let init = ArrayInit::new(vec![(scalar_off, scalar), (bf_off, bf)], max_size);
+        assert!(init.zero_fill());
     }
 }

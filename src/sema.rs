@@ -9941,7 +9941,8 @@ fn type_contains_record(ty: &CType, target_id: usize) -> bool {
 // Drop the stores an initializer of the `size` bytes at `offset` replaces
 // (6.7.10p20): those it overlaps.
 fn clear_range(out: &mut Vec<(u64, InitValue)>, offset: u64, size: u64) {
-    let (start, end) = (offset * 8, (offset + size) * 8);
+    let start = u128::from(offset) * 8;
+    let end = (u128::from(offset) + u128::from(size)) * 8;
     out.retain(|(at, value)| {
         let (from, to) = value.bit_range(*at);
         to <= start || from >= end
@@ -13747,5 +13748,21 @@ mod tests {
                 "unexpected error for `{src}`: {err}"
             );
         }
+    }
+
+    #[test]
+    fn clear_range_handles_objects_past_2_to_61_bytes() {
+        let span = Span { start: 0, end: 0, src: 0 };
+        let make = |v| InitValue::Scalar(ValExpr::int_lit(v, IntTy::Int, span.clone()));
+        let high = 1u64 << 61;
+        let mut stores = vec![(0, make(1)), (high, make(2)), (high + 8, make(3))];
+        clear_range(&mut stores, high, 4);
+        assert_eq!(stores.len(), 2);
+        assert_eq!(stores[0].0, 0);
+        assert_eq!(stores[1].0, high + 8);
+
+        let bug_a_size = 1_729_382_256_910_270_464u64 * 4;
+        clear_range(&mut stores, 0, bug_a_size);
+        assert!(stores.is_empty());
     }
 }
