@@ -1028,12 +1028,25 @@ pub struct Sema {
     variadic_body: bool,
     // checking a static-storage initializer's stores: a compound literal
     // there flattens into the object's image even at block scope, where
-    // its own storage would otherwise be automatic (6.7.10p13)
-    in_static_init: bool,
+    // its own storage would otherwise be automatic (6.7.10p13). Inside
+    // braces, gcc also accepts a constant scalar/complex compound literal
+    // of a different type and converts it as by assignment.
+    static_init: StaticInit,
     fenv_access: bool,
     checking_constant_p: bool,
     diag: DiagOptions,
     warnings: Vec<Warning>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum StaticInit {
+    #[default]
+    None,
+    /// Top-level initializer of a static object, outside any `{ ... }`.
+    TopLevel,
+    /// Inside braces `{ ... }` of a static object's initializer (including
+    /// inside a flattened or static compound literal's own braces).
+    Braced,
 }
 
 impl Sema {
@@ -4063,6 +4076,23 @@ impl Sema {
         span: &Span,
         out: &mut InitBuf,
     ) -> Result<u64> {
+        let previous = self.static_init;
+        if self.static_init == StaticInit::TopLevel {
+            self.static_init = StaticInit::Braced;
+        }
+        let result = self.init_braced_buf_inner(ty, offset, items, span, out);
+        self.static_init = previous;
+        result
+    }
+
+    fn init_braced_buf_inner(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        items: Vec<InitItem>,
+        span: &Span,
+        out: &mut InitBuf,
+    ) -> Result<u64> {
         // An empty list (C23 `{}`) is a GNU extension before C23.
         if items.is_empty() && self.mode.std < Std::C23 {
             self.warn_pedantic(
@@ -4231,9 +4261,9 @@ impl Sema {
         let static_storage = match storage.class {
             Some(StorageClass::Static) => true,
             Some(_) => false,
-            None => self.current_func.is_none() || self.in_static_init,
+            None => self.current_func.is_none() || self.static_init != StaticInit::None,
         };
-        if self.in_static_init && static_storage && bounds.is_empty() {
+        if self.static_init != StaticInit::None && static_storage && bounds.is_empty() {
             let flatten = match (ty.unatomic(), cty.unatomic()) {
                 (CType::Record(_), CType::Record(_))
                 | (CType::Array(..), CType::Array(..))
@@ -4256,6 +4286,15 @@ impl Sema {
                 out.clear_subobject(ty, offset);
                 self.init_braced_buf(ty, offset, items, &list_span, out)?;
                 return Ok(());
+            }
+            // Inside braces of a static initializer, gcc evaluates a constant
+            // scalar or complex compound literal in its own type and converts
+            // the result as by assignment (e.g. `short x = {(int){1}};`).
+            if self.static_init == StaticInit::Braced
+                && (into_supported_scalar(cty.clone()).is_ok() || cty.is_complex())
+            {
+                let value = self.eval_static_cl_value(&cty, *init, &span)?;
+                return self.init_value(ty, offset, value, &span, rest, out);
             }
         }
         let mut place = self.compound_place(cty, storage, *init, &span)?;
@@ -4496,6 +4535,35 @@ impl Sema {
         }
     }
 
+    /// Evaluate a static scalar or complex compound literal in its own type so
+    /// a braced static initializer can convert its value as by assignment.
+    fn eval_static_cl_value(
+        &mut self,
+        cty: &CType,
+        init: Initializer,
+        span: &Span,
+    ) -> Result<CheckedOptVal> {
+        let Initializer::List { items, span: list_span } = init else {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("compound literal requires an initializer list")));
+        };
+        let mut tmp = InitBuf::default();
+        self.init_braced_buf(cty, 0, items, &list_span, &mut tmp)?;
+        let val_ty = cty.unatomic().clone();
+        match tmp.stores.pop() {
+            Some((0, InitValue::Scalar(val))) => Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                val,
+                val_ty,
+                ConstVal::NotIce,
+            ))),
+            Some((0, InitValue::Agg(expr))) if cty.is_complex() => {
+                Ok(CheckedOptVal::Agg(CheckedAgg { expr, ty: val_ty }))
+            }
+            _ => unreachable!("scalar or complex compound literal produces one store"),
+        }
+    }
+
     /// A bit-field from its initializer: one expression, optionally braced
     /// as for any scalar (6.7.10p11), converted as by assignment and stored
     /// into its bits.
@@ -4537,6 +4605,47 @@ impl Sema {
                 }
             }
         };
+        if self.static_init == StaticInit::Braced && matches!(expr.kind, ExprKind::CompoundLit(..))
+        {
+            let span = expr.span.clone();
+            let ExprKind::CompoundLit(parsed, storage, cl_init) = expr.kind else {
+                unreachable!();
+            };
+            let (cty, bounds) = self.resolve_type_name(parsed, &span)?;
+            if cty.is_runtime_array() {
+                return Err(span.into_error(anyhow!(
+                    "compound literal has variable length array type `{cty}`"
+                )));
+            }
+            let static_storage = match storage.class {
+                Some(StorageClass::Static) | None => true,
+                Some(_) => false,
+            };
+            let value = if static_storage
+                && bounds.is_empty()
+                && (into_supported_scalar(cty.clone()).is_ok() || cty.is_complex())
+            {
+                self.eval_static_cl_value(&cty, *cl_init, &span)?
+            } else {
+                let mut place = self.compound_place(cty, storage, *cl_init, &span)?;
+                if !bounds.is_empty() {
+                    let mut prelude = vec![checked::Stmt::decls(bounds, span.clone())];
+                    prelude.append(&mut place.prelude);
+                    place.prelude = prelude;
+                }
+                rvalue_conversion(place)?
+            };
+            let v = match value {
+                CheckedOptVal::Val(v) => v,
+                CheckedOptVal::Agg(a) if a.ty.is_complex() => complex_to_real(a, ty),
+                other => {
+                    return Err(span.into_error(incompatible_assign(&opt_ctype(&other), ty)));
+                }
+            };
+            let value = self.convert_assign(ty, v)?.val;
+            out.push((offset, InitValue::Bits(value, bits)));
+            return Ok(());
+        }
         let value = self.init_scalar(ty, expr)?;
         out.push((offset, InitValue::Bits(value, bits)));
         Ok(())
@@ -5117,40 +5226,46 @@ impl Sema {
             }
             init => {
                 let mut stores = Vec::new();
-                let previous = std::mem::replace(&mut self.in_static_init, true);
-                let ty = match (ty.unqual_top(), init) {
-                    (CType::Array(elem, None), init)
-                        if matches!(
-                            init,
-                            Initializer::List { .. }
-                                | Initializer::Expr(Expr { kind: ExprKind::StrLit { .. }, .. })
-                        ) =>
-                    {
-                        let len = match init {
-                            Initializer::List { items, span } => {
-                                self.init_braced(&ty, 0, items, &span, &mut stores)?
+                let previous = std::mem::replace(&mut self.static_init, StaticInit::TopLevel);
+                let ty = (|| -> Result<CType> {
+                    match (ty.unqual_top(), init) {
+                        (CType::Array(elem, None), init)
+                            if matches!(
+                                init,
+                                Initializer::List { .. }
+                                    | Initializer::Expr(Expr { kind: ExprKind::StrLit { .. }, .. })
+                            ) =>
+                        {
+                            let len = match init {
+                                Initializer::List { items, span } => {
+                                    self.init_braced(&ty, 0, items, &span, &mut stores)?
+                                }
+                                Initializer::Expr(Expr {
+                                    kind: ExprKind::StrLit { value, enc },
+                                    span,
+                                    ..
+                                }) => self.init_string(&ty, 0, &value, enc, &span, &mut stores)?,
+                                Initializer::Expr(_) => unreachable!("only a string flattens"),
+                            };
+                            if len == 0 {
+                                return Err(span
+                                    .clone()
+                                    .into_error(anyhow!("zero or negative size array `{name}`")));
                             }
-                            Initializer::Expr(Expr {
-                                kind: ExprKind::StrLit { value, enc },
-                                span,
-                                ..
-                            }) => self.init_string(&ty, 0, &value, enc, &span, &mut stores)?,
-                            Initializer::Expr(_) => unreachable!("only a string flattens"),
-                        };
-                        if len == 0 {
-                            return Err(
-                                span.into_error(anyhow!("zero or negative size array `{name}`"))
-                            );
+                            Ok(CType::qualified(
+                                ty.quals(),
+                                CType::Array(elem.clone(), Some(len)),
+                            ))
                         }
-                        CType::qualified(ty.quals(), CType::Array(elem.clone(), Some(len)))
+                        (_, init) => {
+                            let mut rest = Vec::new().into_iter().peekable();
+                            self.init_sub(&ty, 0, init, &mut rest, &mut stores)?;
+                            Ok(ty)
+                        }
                     }
-                    (_, init) => {
-                        let mut rest = Vec::new().into_iter().peekable();
-                        self.init_sub(&ty, 0, init, &mut rest, &mut stores)?;
-                        ty
-                    }
-                };
-                self.in_static_init = previous;
+                })();
+                self.static_init = previous;
+                let ty = ty?;
                 let size = layout_of(&ty).size;
                 return Ok((ty, static_image(size, stores, self.info.statics(), &span)?));
             }
@@ -5645,7 +5760,9 @@ impl Sema {
     // ----- expressions & value categories ----------------------------------
 
     fn runtime_fenv(&self) -> bool {
-        self.fenv_access && !self.in_static_init && (!self.unevaluated || self.checking_constant_p)
+        self.fenv_access
+            && self.static_init == StaticInit::None
+            && (!self.unevaluated || self.checking_constant_p)
     }
 
     /// Check an expression whose scalar value is used (N3220 6.3.2.2).
@@ -6455,21 +6572,34 @@ impl Sema {
                 .into_error(anyhow!("compound literal requires an initializer list")));
         };
         let mut stores = Vec::new();
-        let ty = match ty.unqual_top().clone() {
-            CType::Array(elem, None) => {
-                let count = self.init_braced(&ty, 0, items, &init_span, &mut stores)?;
-                if count == 0 {
-                    return Err(span
-                        .clone()
-                        .into_error(anyhow!("zero or negative size array `compound literal`")));
-                }
-                CType::qualified(ty.quals(), CType::Array(elem, Some(count)))
-            }
-            _ => {
-                self.init_braced(&ty, 0, items, &init_span, &mut stores)?;
-                ty
-            }
+        let next_static = if static_storage {
+            StaticInit::Braced
+        } else {
+            StaticInit::None
         };
+        let previous = std::mem::replace(&mut self.static_init, next_static);
+        let ty = (|| -> Result<CType> {
+            match ty.unqual_top().clone() {
+                CType::Array(elem, None) => {
+                    let count = self.init_braced(&ty, 0, items, &init_span, &mut stores)?;
+                    if count == 0 {
+                        return Err(span.clone().into_error(anyhow!(
+                            "zero or negative size array `compound literal`"
+                        )));
+                    }
+                    Ok(CType::qualified(
+                        ty.quals(),
+                        CType::Array(elem, Some(count)),
+                    ))
+                }
+                _ => {
+                    self.init_braced(&ty, 0, items, &init_span, &mut stores)?;
+                    Ok(ty)
+                }
+            }
+        })();
+        self.static_init = previous;
+        let ty = ty?;
         if static_storage {
             let layout = ty.layout().expect("compound literal type is complete");
             let symbol = format!(".Lcl.{}", self.info.statics().next_id().index());
