@@ -245,12 +245,6 @@ int main(void) { return 0; }
 int x = 1 _Pragma;
 int main(void) { return 0; }
 // ---
-// tbd: a directive within a `_Pragma` operand
-_Pragma("chellsey_unknown"
-#define Y
-)
-int main(void) { return 0; }
-// ---
 // error: `_Pragma` cannot be used as a macro name
 #define _Pragma(x)
 int main(void) { return 0; }

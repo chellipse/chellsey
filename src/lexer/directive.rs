@@ -137,6 +137,13 @@ pub enum MoreTokens<'a> {
 /// prescanned argument) always returns `MoreTokens::End`.
 pub trait TokenSource {
     fn next_tokens(&mut self) -> MoreTokens<'_>;
+
+    // Consume the directive line `next_tokens` just reported, as the
+    // tokens after its `#` plus its end offset, for a directive met
+    // inside a `_Pragma` operand (gcc executes it and continues).
+    fn take_directive(&mut self) -> Option<(Vec<PPToken>, usize)> {
+        None
+    }
 }
 
 struct ClosedSource;
@@ -1456,6 +1463,12 @@ pub struct PragmaOp {
     pub string: PPToken,
 }
 
+pub enum TextStep {
+    Pragma(PragmaOp),
+    Directive { tokens: Vec<PPToken>, eol_phys: usize, resume: Vec<PPToken> },
+    Done,
+}
+
 fn pragma_operand_error(at: &PPToken) -> anyhow::Error {
     at.err("`_Pragma` takes a parenthesized string literal")
         .into()
@@ -1487,9 +1500,9 @@ impl<'a> TextExpansion<'a> {
         Self(expander)
     }
 
-    /// Expand into `out` up to the next `_Pragma` operator (returned) or the
-    /// end of the line (`None`).
-    pub fn run(&mut self, macros: &Macros, out: &mut Vec<PPToken>) -> Result<Option<PragmaOp>> {
+    /// Expand into `out` up to the next `_Pragma` operator, a directive
+    /// met inside its operand, or the end of the line.
+    pub fn run(&mut self, macros: &Macros, out: &mut Vec<PPToken>) -> Result<TextStep> {
         self.0.run(macros, out)
     }
 }
@@ -1560,6 +1573,7 @@ struct Expander<'a> {
     blocked_no_rparen: bool,
     // An unfinished `_Pragma` operator (text lines only, see `run`).
     pragma: Option<PragmaScan>,
+    pending_directive: Option<(Vec<PPToken>, usize)>,
 }
 
 impl<'a> Expander<'a> {
@@ -1572,6 +1586,7 @@ impl<'a> Expander<'a> {
             depth,
             blocked_no_rparen: false,
             pragma: None,
+            pending_directive: None,
         }
     }
 
@@ -1671,16 +1686,42 @@ impl<'a> Expander<'a> {
     }
 
     // Expand a text line, interpreting `_Pragma` operators (6.10.9) and
-    // stopping after each one.
-    fn run(&mut self, macros: &Macros, out: &mut Vec<PPToken>) -> Result<Option<PragmaOp>> {
+    // stopping after each one, and after any directive met inside an
+    // operand (the caller executes it, then resumes from `resume`).
+    fn run(&mut self, macros: &Macros, out: &mut Vec<PPToken>) -> Result<TextStep> {
         while let Some(tok) = self.next_scanned()? {
             if let Some(tok) = self.replace(macros, tok)?
                 && let Some(op) = self.emit(tok, out)?
             {
-                return Ok(Some(op));
+                return Ok(TextStep::Pragma(op));
             }
         }
-        Ok(None)
+        Ok(match self.pending_directive.take() {
+            Some((tokens, eol_phys)) => {
+                TextStep::Directive { tokens, eol_phys, resume: self.pragma_resume() }
+            }
+            None => TextStep::Done,
+        })
+    }
+
+    // Tokens re-seeding an unfinished `_Pragma` operand after its
+    // interrupting directive has been executed.
+    fn pragma_resume(&self) -> Vec<PPToken> {
+        let lparen = |op: &PPToken| PPToken {
+            spelling: None,
+            text: "(".to_owned(),
+            kind: PPKind::Punct,
+            nl: false,
+            ws: false,
+            span: op.span.clone(),
+            hs: HideSet::default(),
+        };
+        match &self.pragma {
+            Some(PragmaScan::LParen(op)) => vec![op.clone()],
+            Some(PragmaScan::Str(op)) => vec![op.clone(), lparen(op)],
+            Some(PragmaScan::RParen(op, string)) => vec![op.clone(), lparen(op), string.clone()],
+            None => Vec::new(),
+        }
     }
 
     // Expand without interpreting `_Pragma`: directive operands and argument
@@ -1708,9 +1749,15 @@ impl<'a> Expander<'a> {
         match self.pop_or_refill() {
             NextTok::Tok(tok) => Ok(Some(tok)),
             // gcc executes such a directive and continues the operand after it
-            NextTok::Directive => Err(op
-                .err("a directive within a `_Pragma` operand is not yet supported (TBD)")
-                .into()),
+            NextTok::Directive => match self.source.take_directive() {
+                Some(directive) => {
+                    self.pending_directive = Some(directive);
+                    Ok(None)
+                }
+                None => Err(op
+                    .err("a directive within a `_Pragma` operand is not yet supported (TBD)")
+                    .into()),
+            },
             NextTok::End => Err(pragma_operand_error(&op)),
         }
     }

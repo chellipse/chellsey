@@ -492,6 +492,16 @@ impl directive::TokenSource for LineCursor<'_> {
             None => directive::MoreTokens::End,
         }
     }
+
+    fn take_directive(&mut self) -> Option<(Vec<PPToken>, usize)> {
+        match self.peek() {
+            Some(Line::Directive { tokens, eol_phys }) => {
+                self.next_idx += 1;
+                Some((tokens.to_vec(), eol_phys))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1258,75 +1268,46 @@ impl<'a> Preprocessor<'a> {
         while let Some(line) = lines.next() {
             match line {
                 Line::Directive { tokens, eol_phys } => {
-                    let dir = Directive::parse(tokens, eol_phys, self.mode);
-                    guard_state.on_directive(conds.depth(), &dir);
-                    // gcc honours `#pragma once` even in a skipped group, and
-                    // consumes it rather than printing it under `-E`.
-                    let once = matches!(&dir, Directive::Pragma { rest: [t, ..], .. }
-                        if t.kind == PPKind::Ident && t.text == "once");
-                    if once {
-                        self.once_files.insert(self.file_key(src));
-                    }
-                    if !conds.is_active() && !matches!(dir, Directive::Conditional { .. }) {
-                        continue;
-                    }
-                    match dir {
-                        Directive::Null => {}
-                        Directive::Unknown(name) => {
-                            let msg = if matches!(name.text.as_str(), "elifdef" | "elifndef") {
-                                format!("`#{}` is a C23 directive (or GNU extension)", name.text)
-                            } else {
-                                "unknown or malformed preprocessing directive".to_owned()
-                            };
-                            return Err(name.err(msg).into());
-                        }
-                        Directive::Conditional { kind, name, rest } => {
-                            conds.step(kind, name, rest, |c| {
-                                self.branch_value(src, c, name, rest, &presumed)
-                            })?;
-                        }
-                        Directive::Define { name, rest } => {
-                            directive::define(&mut self.macros, name, rest)?;
-                        }
-                        Directive::Undef { name, rest } => {
-                            directive::undef(&mut self.macros, name, rest)?;
-                        }
-                        Directive::Pragma { name, rest } => {
-                            let consumed = self.pragma(src, rest, out.len())?;
-                            if !consumed && let Some(events) = &mut self.events {
-                                let line = presumed.line(&name.span);
-                                let tokens = rest.to_vec();
-                                let pragma = PrintEvent::Pragma { line, tokens, operator: false };
-                                events.push((out.len(), pragma));
-                            }
-                        }
-                        Directive::Line { name, rest, eol_phys } => {
-                            self.line_directive(&mut presumed, name, rest, eol_phys)?;
-                            self.mark(out.len(), &presumed, presumed.next_line(eol_phys), "");
-                        }
-                        Directive::Error { name, rest } => {
-                            return Err(name.err(format_diagnostic(name, rest)).into());
-                        }
-                        Directive::Warning { name, rest } => {
-                            self.warn(&name.span, format_diagnostic(name, rest))?;
-                        }
-                        Directive::Embed { name, rest } => {
-                            out.extend(self.embed(src, name, rest, &presumed)?);
-                        }
-                        Directive::Include { name, rest, eol_phys } => {
-                            if self.include(src, depth, name, rest, &presumed, out)? {
-                                let back = presumed.next_line(eol_phys);
-                                self.mark(out.len(), &presumed, back, " 2");
-                            }
-                        }
-                    }
+                    self.run_directive(
+                        src,
+                        depth,
+                        tokens,
+                        eol_phys,
+                        &mut conds,
+                        &mut guard_state,
+                        &mut presumed,
+                        out,
+                    )?;
                 }
                 Line::Text(tokens) => {
                     guard_state.on_text(conds.depth());
                     if conds.is_active() {
                         let mut text = directive::TextExpansion::new(tokens, &mut lines, &presumed);
-                        while let Some(op) = text.run(&self.macros, out)? {
-                            self.pragma_operator(src, op, &presumed, out.len())?;
+                        loop {
+                            match text.run(&self.macros, out)? {
+                                directive::TextStep::Done => break,
+                                directive::TextStep::Pragma(op) => {
+                                    self.pragma_operator(src, op, &presumed, out.len())?;
+                                }
+                                directive::TextStep::Directive { tokens, eol_phys, resume } => {
+                                    // Execute the directive met inside the
+                                    // `_Pragma` operand, then resume it.
+                                    drop(text);
+                                    self.run_directive(
+                                        src,
+                                        depth,
+                                        &tokens,
+                                        eol_phys,
+                                        &mut conds,
+                                        &mut guard_state,
+                                        &mut presumed,
+                                        out,
+                                    )?;
+                                    text = directive::TextExpansion::new(
+                                        &resume, &mut lines, &presumed,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1336,6 +1317,86 @@ impl<'a> Preprocessor<'a> {
         conds.finish()?;
         if let Some(guard) = guard_state.finish() {
             self.include_guards.entry(src).or_insert(guard);
+        }
+        Ok(())
+    }
+
+    // Execute one directive line (the tokens after its `#`): a line of
+    // the file, or one met inside a `_Pragma` operand (gcc executes the
+    // latter and continues the operand).
+    #[allow(clippy::too_many_arguments)]
+    fn run_directive(
+        &mut self,
+        src: SourceId,
+        depth: usize,
+        tokens: &[PPToken],
+        eol_phys: usize,
+        conds: &mut CondStack,
+        guard_state: &mut GuardState,
+        presumed: &mut PresumedLocation<'a>,
+        out: &mut Vec<PPToken>,
+    ) -> Result<()> {
+        let dir = Directive::parse(tokens, eol_phys, self.mode);
+        guard_state.on_directive(conds.depth(), &dir);
+        // gcc honours `#pragma once` even in a skipped group, and
+        // consumes it rather than printing it under `-E`.
+        let once = matches!(&dir, Directive::Pragma { rest: [t, ..], .. }
+            if t.kind == PPKind::Ident && t.text == "once");
+        if once {
+            self.once_files.insert(self.file_key(src));
+        }
+        if !conds.is_active() && !matches!(dir, Directive::Conditional { .. }) {
+            return Ok(());
+        }
+        match dir {
+            Directive::Null => {}
+            Directive::Unknown(name) => {
+                let msg = if matches!(name.text.as_str(), "elifdef" | "elifndef") {
+                    format!("`#{}` is a C23 directive (or GNU extension)", name.text)
+                } else {
+                    "unknown or malformed preprocessing directive".to_owned()
+                };
+                return Err(name.err(msg).into());
+            }
+            Directive::Conditional { kind, name, rest } => {
+                conds.step(kind, name, rest, |c| {
+                    self.branch_value(src, c, name, rest, presumed)
+                })?;
+            }
+            Directive::Define { name, rest } => {
+                directive::define(&mut self.macros, name, rest)?;
+            }
+            Directive::Undef { name, rest } => {
+                directive::undef(&mut self.macros, name, rest)?;
+            }
+            Directive::Pragma { name, rest } => {
+                let consumed = self.pragma(src, rest, out.len())?;
+                if !consumed && let Some(events) = &mut self.events {
+                    let line = presumed.line(&name.span);
+                    let tokens = rest.to_vec();
+                    let pragma = PrintEvent::Pragma { line, tokens, operator: false };
+                    events.push((out.len(), pragma));
+                }
+            }
+            Directive::Line { name, rest, eol_phys } => {
+                self.line_directive(presumed, name, rest, eol_phys)?;
+                self.mark(out.len(), presumed, presumed.next_line(eol_phys), "");
+            }
+            Directive::Error { name, rest } => {
+                return Err(name.err(format_diagnostic(name, rest)).into());
+            }
+            Directive::Warning { name, rest } => {
+                self.warn(&name.span, format_diagnostic(name, rest))?;
+            }
+            Directive::Embed { name, rest } => {
+                out.extend(self.embed(src, name, rest, presumed)?);
+            }
+            Directive::Include { name, rest, eol_phys } => {
+                if self.include(src, depth, name, rest, presumed, out)? {
+                    let back = presumed.next_line(eol_phys);
+                    self.mark(out.len(), presumed, back, " 2");
+                }
+            }
         }
         Ok(())
     }
