@@ -2165,6 +2165,18 @@ impl ValExpr {
         }
     }
 
+    pub(crate) fn speculation_safe(value: ValExpr, fallback: Option<ValExpr>, span: Span) -> Self {
+        let ty = value.ty();
+        Self {
+            kind: ValExprKind::SpeculationSafe {
+                value: Box::new(value),
+                fallback: fallback.map(Box::new),
+            },
+            ty,
+            span,
+        }
+    }
+
     pub(crate) fn alloca(size: ValExpr, align: u32, span: Span) -> Self {
         assert_eq!(
             size.ty(),
@@ -2392,6 +2404,10 @@ pub enum ValExprKind {
     // `__builtin_va_arg`: the next variadic argument through a `va_list`
     // (pointer to its tag), read as the node's type (7.16.2.2)
     VaArg(Box<ValExpr>),
+    SpeculationSafe {
+        value: Box<ValExpr>,
+        fallback: Option<Box<ValExpr>>,
+    },
     // `__builtin_alloca(size)`: fresh stack memory that lives until the
     // function returns
     Alloca {

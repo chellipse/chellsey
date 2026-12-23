@@ -3957,6 +3957,14 @@ impl<'a> FnGen<'a> {
                 self.emit(items, InstKind::VaArg { dst, ap, param }, span);
                 Value::Temp(dst)
             }
+            ValExprKind::SpeculationSafe { value, fallback } => {
+                let value = self.val(items, value);
+                if let Some(fallback) = fallback {
+                    self.val(items, fallback);
+                }
+                self.emit(items, InstKind::SpeculationBarrier, span);
+                value
+            }
             ValExprKind::Alloca { size, align } => {
                 let size = self.val(items, size);
                 let dst = self.new_temp();

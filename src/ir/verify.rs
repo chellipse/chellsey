@@ -442,6 +442,7 @@ fn verify_inst_contract(
         InstKind::Copy { .. } => Ok(None), // a zero-byte copy copies nothing
         InstKind::Trap
         | InstKind::InlineAsm { .. }
+        | InstKind::SpeculationBarrier
         | InstKind::AtomicFence { .. }
         | InstKind::StackRestore { .. } => Ok(None),
         InstKind::AtomicLoad { dst, ty, .. }
@@ -600,7 +601,10 @@ fn verify_inst_operands(
             check_int_ptr_value(dst, def_shape, "copy destination")?;
             check_int_ptr_value(src, def_shape, "copy source")
         }
-        InstKind::Trap | InstKind::AtomicFence { .. } | InstKind::StackSave { .. } => Ok(()),
+        InstKind::Trap
+        | InstKind::SpeculationBarrier
+        | InstKind::AtomicFence { .. }
+        | InstKind::StackSave { .. } => Ok(()),
         InstKind::InlineAsm { asm, args } => {
             let expected = asm.outputs.len() + asm.inputs.len();
             if args.len() != expected {

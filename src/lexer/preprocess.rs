@@ -114,6 +114,7 @@ fn system_include_dirs() -> Vec<PathBuf> {
 // no `__STDC_NO_COMPLEX__`, `__STDC_NO_VLA__` or `__STDC_NO_ATOMICS__`,
 // and no `__STDC_NO_THREADS__`: glibc provides `<threads.h>`.
 const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
+    ("__HAVE_SPECULATION_SAFE_VALUE", "1"),
     ("__STDC__", "1"),
     ("__STDC_HOSTED__", "1"),
     ("__STDC_EMBED_NOT_FOUND__", "0"),

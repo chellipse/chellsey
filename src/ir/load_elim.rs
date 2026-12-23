@@ -367,6 +367,7 @@ impl LoadElim {
                 | InstKind::AtomicXchg { .. }
                 | InstKind::AtomicCmpXchg { .. }
                 | InstKind::AtomicRmw { .. }
+                | InstKind::SpeculationBarrier
                 | InstKind::AtomicFence { .. }
                 | InstKind::InlineAsm { .. } => {
                     summary.barrier = true;
@@ -479,6 +480,7 @@ impl LoadElim {
             | InstKind::AtomicXchg { .. }
             | InstKind::AtomicCmpXchg { .. }
             | InstKind::AtomicRmw { .. }
+            | InstKind::SpeculationBarrier
             | InstKind::AtomicFence { .. }
             | InstKind::InlineAsm { .. } => {
                 facts.clear();

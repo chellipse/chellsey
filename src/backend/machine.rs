@@ -683,6 +683,7 @@ pub enum MInst {
     RawAsm(Box<RawAsm>),
     // `mfence`: full memory barrier for seq_cst thread fences
     Mfence,
+    Lfence,
     // `xchg <width> ptr addr, reg`: implicit lock atomic exchange
     XchgMem { addr: Mem, reg: Reg, width: ScalarWidth },
     // `lock xadd <width> ptr addr, reg`: atomic fetch-and-add
@@ -1209,6 +1210,9 @@ impl InstSink for Encoder {
             }
             MInst::Mfence => {
                 self.out.extend_from_slice(&[0x0F, 0xAE, 0xF0]);
+            }
+            MInst::Lfence => {
+                self.out.extend_from_slice(&[0x0F, 0xAE, 0xE8]);
             }
             MInst::XchgMem { addr, reg, width } => {
                 self.mem_reg_prefix(false, width, reg, addr);
@@ -2032,6 +2036,7 @@ impl InstSink for AsmRenderer {
                 let _ = write!(self.out, "#APP\n    {}\n    #NO_APP", raw.text);
             }
             MInst::Mfence => self.out.push_str("mfence"),
+            MInst::Lfence => self.out.push_str("lfence"),
             MInst::XchgMem { addr, reg, width } => {
                 let (size_name, r) = width_reg(*width, *reg);
                 let _ = write!(self.out, "xchg {size_name} ptr {addr}, {r}");

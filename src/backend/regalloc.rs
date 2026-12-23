@@ -460,6 +460,7 @@ pub enum VInstKind {
         signed: bool,
         order: AtomicOrder,
     },
+    SpeculationBarrier,
     AtomicFence {
         order: AtomicOrder,
         signal: bool,
@@ -622,6 +623,7 @@ impl VInst {
             VInstKind::Store { .. }
             | VInstKind::StorePtr { .. }
             | VInstKind::AtomicStore { .. }
+            | VInstKind::SpeculationBarrier
             | VInstKind::AtomicFence { .. }
             | VInstKind::Copy { .. }
             | VInstKind::VaStart { .. }
@@ -666,6 +668,7 @@ impl VInst {
             | VInstKind::BlockAddr { .. }
             | VInstKind::FrameAddr { .. }
             | VInstKind::GlobalAddr { .. }
+            | VInstKind::SpeculationBarrier
             | VInstKind::AtomicFence { .. }
             | VInstKind::StackSave { .. }
             | VInstKind::Trap => ([None, None, None], &[]),
@@ -713,7 +716,7 @@ impl VInst {
             VInstKind::AtomicCmpXchg { .. } | VInstKind::AtomicRmw { .. } => {
                 RegSet::from_regs(&[Reg::Rax, Reg::Rcx, Reg::Rdx])
             }
-            VInstKind::AtomicFence { .. } => RegSet::EMPTY,
+            VInstKind::SpeculationBarrier | VInstKind::AtomicFence { .. } => RegSet::EMPTY,
             VInstKind::InlineAsm { asm, .. } => asm_reserved_regs(asm).0,
             _ => RegSet::from_regs(&[Reg::Rax, Reg::Rcx]),
         }
@@ -965,6 +968,7 @@ impl fmt::Display for VInstKind {
                 }
                 write!(f, "atomic_{op} {order} {ty} [{addr}], {val}")
             }
+            Self::SpeculationBarrier => write!(f, "speculation_barrier"),
             Self::AtomicFence { order, signal } => {
                 let kind = if *signal { "signal_fence" } else { "fence" };
                 write!(f, "atomic_{kind} {order}")

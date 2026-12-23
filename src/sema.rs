@@ -12165,6 +12165,7 @@ impl Sema {
                     | "__builtin_classify_type"
                     | "__builtin_expect_with_probability"
                     | "__builtin_assume_aligned"
+                    | "__builtin_speculation_safe_value"
                     | "__builtin_unreachable"
                     | "__builtin_trap"
                     | "__builtin_constant_p"
@@ -13404,6 +13405,43 @@ impl Sema {
                     self.info.funcs()[*id].name().as_bytes().to_vec()
                 });
                 Ok(self.builtin_source_string(value, span))
+            }
+            "__builtin_speculation_safe_value" => {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("`{name}` takes one or two arguments")));
+                }
+                let mut args = args.into_iter();
+                let mut value = self.check_val(args.next().unwrap())?;
+                let mode = |v: &CheckedVal| match v.val_ty() {
+                    ValTy::Int(i) if i != IntTy::Bool => Some((i.bits(), i.is_signed())),
+                    _ => None,
+                };
+                let pointer = |v: &CheckedVal| matches!(v.to_ctype(), CType::Ptr(_));
+                if !pointer(&value) && mode(&value).is_none() {
+                    return Err(span.clone().into_error(anyhow!(
+                        "argument 1 to `{name}` must have pointer or integer type"
+                    )));
+                }
+                let fallback = args
+                    .next()
+                    .map(|expr| {
+                        let fallback = self.check_val(expr)?;
+                        if !(pointer(&value) && pointer(&fallback)
+                            || mode(&value).is_some_and(|m| mode(&fallback) == Some(m)))
+                        {
+                            return Err(span.clone().into_error(anyhow!(
+                                "both arguments to `{name}` must be compatible"
+                            )));
+                        }
+                        Ok(fallback.val)
+                    })
+                    .transpose()?;
+                value.val = ValExpr::speculation_safe(value.val, fallback, span.clone());
+                value.const_val = ConstVal::NotIce;
+                value.bit_field = None;
+                Ok(CheckedOptVal::Val(value))
             }
             "__builtin_object_size" => {
                 arity(2, &args)?;

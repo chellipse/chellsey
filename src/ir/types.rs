@@ -95,6 +95,7 @@ impl Inst {
             InstKind::Store { .. }
             | InstKind::StorePtr { .. }
             | InstKind::AtomicStore { .. }
+            | InstKind::SpeculationBarrier
             | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::Trap
@@ -141,6 +142,7 @@ impl InstKind {
             | InstKind::BlockAddr { .. }
             | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. }
+            | InstKind::SpeculationBarrier
             | InstKind::AtomicFence { .. }
             | InstKind::StackSave { .. }
             | InstKind::Trap => ([None, None, None], &[]),
@@ -185,6 +187,7 @@ impl InstKind {
             | InstKind::BlockAddr { .. }
             | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. }
+            | InstKind::SpeculationBarrier
             | InstKind::AtomicFence { .. }
             | InstKind::StackSave { .. }
             | InstKind::Trap => ([None, None, None], &mut []),
@@ -221,6 +224,7 @@ impl InstKind {
             | InstKind::AtomicXchg { .. }
             | InstKind::AtomicCmpXchg { .. }
             | InstKind::AtomicRmw { .. }
+            | InstKind::SpeculationBarrier
             | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. }
@@ -259,6 +263,7 @@ impl InstKind {
             | InstKind::AtomicXchg { .. }
             | InstKind::AtomicCmpXchg { .. }
             | InstKind::AtomicRmw { .. }
+            | InstKind::SpeculationBarrier
             | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. }
@@ -301,6 +306,7 @@ impl InstKind {
             InstKind::Store { .. }
             | InstKind::StorePtr { .. }
             | InstKind::AtomicStore { .. }
+            | InstKind::SpeculationBarrier
             | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::Trap
@@ -360,6 +366,7 @@ impl InstKind {
             InstKind::Store { .. }
             | InstKind::StorePtr { .. }
             | InstKind::AtomicStore { .. }
+            | InstKind::SpeculationBarrier
             | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. }
@@ -408,6 +415,7 @@ impl InstKind {
             | InstKind::AtomicXchg { .. }
             | InstKind::AtomicCmpXchg { .. }
             | InstKind::AtomicRmw { .. }
+            | InstKind::SpeculationBarrier
             | InstKind::AtomicFence { .. }
             | InstKind::Alloca { .. }
             | InstKind::StackSave { .. }
@@ -600,6 +608,7 @@ pub enum InstKind {
         signed: bool,
         order: AtomicOrder,
     },
+    SpeculationBarrier,
     AtomicFence {
         order: AtomicOrder,
         signal: bool,
@@ -1138,6 +1147,7 @@ fn fmt_inst(
             let ext = ext_label(*ty, *signed);
             write!(f, "atomic_{op} {order} {ext}{ty} [{addr}], {val}")
         }
+        InstKind::SpeculationBarrier => write!(f, "speculation_barrier"),
         InstKind::AtomicFence { order, signal } => {
             let kind = if *signal { "signal_fence" } else { "fence" };
             write!(f, "atomic_{kind} {order}")

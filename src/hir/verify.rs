@@ -439,7 +439,7 @@ impl Checker<'_> {
                     None => Ok(()),
                 }
             }
-            InstKind::AtomicFence { .. } => Ok(()),
+            InstKind::SpeculationBarrier | InstKind::AtomicFence { .. } => Ok(()),
             InstKind::Trap => Ok(()),
             InstKind::Inline { dst, op, arg } => {
                 match (op, arg) {
@@ -712,6 +712,7 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::LabelAddr { .. }
         | InstKind::FrameAddr { .. }
         | InstKind::Trap
+        | InstKind::SpeculationBarrier
         | InstKind::AtomicFence { .. }
         | InstKind::StackSave { .. }
         | InstKind::AddrGlobal { .. } => vec![],
@@ -747,6 +748,7 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::AtomicXchg { .. }
         | InstKind::AtomicCmpXchg { .. }
         | InstKind::AtomicRmw { .. }
+        | InstKind::SpeculationBarrier
         | InstKind::AtomicFence { .. }
         | InstKind::Copy { .. }
         | InstKind::VaStart { .. }

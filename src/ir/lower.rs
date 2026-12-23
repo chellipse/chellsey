@@ -510,6 +510,7 @@ impl Elab {
                     order: *order,
                 }
             }
+            hir::InstKind::SpeculationBarrier => InstKind::SpeculationBarrier,
             hir::InstKind::AtomicFence { order, signal } => {
                 InstKind::AtomicFence { order: *order, signal: *signal }
             }

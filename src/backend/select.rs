@@ -1348,7 +1348,8 @@ fn vcfg_supported_inst(kind: &InstKind) -> bool {
         | InstKind::AtomicXchg { ty, .. }
         | InstKind::AtomicCmpXchg { ty, .. }
         | InstKind::AtomicRmw { ty, .. } => vcfg_int_ty(*ty),
-        InstKind::AtomicFence { .. }
+        InstKind::SpeculationBarrier
+        | InstKind::AtomicFence { .. }
         | InstKind::Alloca { .. }
         | InstKind::StackSave { .. }
         | InstKind::StackRestore { .. } => true,
@@ -1561,6 +1562,7 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                         order: *order,
                     }
                 }
+                InstKind::SpeculationBarrier => VInstKind::SpeculationBarrier,
                 InstKind::AtomicFence { order, signal } => {
                     VInstKind::AtomicFence { order: *order, signal: *signal }
                 }
@@ -5470,6 +5472,10 @@ impl VFuncSel<'_> {
                         self.store_result(dst, Reg::Rax, code)
                     }
                 }
+            }
+            VInstKind::SpeculationBarrier => {
+                code.push(MInst::Lfence);
+                Ok(())
             }
             VInstKind::AtomicFence { order, signal } => {
                 if !*signal && *order == AtomicOrder::SeqCst {
