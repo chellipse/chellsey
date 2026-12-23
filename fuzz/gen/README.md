@@ -68,6 +68,20 @@ expressions. chellsey has no `printf` and no string literals, so each value
 is converted to `unsigned long long` (a cast, which is always defined) and
 printed by `print_hex`, a shift-and-mask loop over `int putchar(int);`.
 
+Programs also declare a few globals (scalars with literal initializers,
+zero-initialized 1-D/2-D arrays, sometimes a pointer global), 3-5 local
+1-D/2-D arrays initialized element by element, and 3-5 local pointers to
+locals, globals or array elements. Expressions may index arrays (indices
+are literals, loop variables or arbitrary expressions, wrapped into range
+by the repair pass when needed), dereference pointers, form pointers with
+row-plus-offset arithmetic wrapped `% length` so the result is always in
+bounds, subtract/compare pointers of the same object (and test equality
+across objects, which gcc defines), and pass pointers/arrays to helper
+functions, which may have pointer parameters and store through them. All
+of this is UB-free by construction, and the interpreter's object model
+(flat storage per array object, pointers as object-plus-offset) checks it
+mechanically on every program.
+
 ## M0 scope
 
 - **Types** (`CType`): `_Bool`/`bool`, plain `char` (signed on x86-64),
@@ -160,10 +174,13 @@ every generated program.
 - **Statements and functions**: assignments and compound assignments,
   `++`/`--` (and with them a real unsequenced-side-effect check in the
   interpreter), `if`/loops/`switch`, generated functions with parameters and
-  calls.
-- **Pointers and arrays** as evaluated values (today they appear only in
-  `sizeof` and the type probes): an object/memory model in the interpreter,
-  with out-of-bounds and invalid-pointer UB.
+  calls. (Done, with arrays/pointers below.)
+- **Pointers and arrays** as evaluated values: an object/memory model in
+  the interpreter (flat per-array storage, object-plus-offset pointers,
+  caller objects visible through pointer parameters), with out-of-bounds
+  and invalid-pointer UB, local and global arrays including
+  multi-dimensional, and pointer arithmetic/comparison restricted to the
+  forms gcc defines. (Done.)
 - **`-std=` modes**: generate per mode (c11/c17/c23, gnu*), e.g. no digit
   separators or `bool` before C23, binary constants only where gcc accepts
   them.
