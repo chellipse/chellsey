@@ -628,8 +628,22 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
             continue;
         }
         // Options clap declares, with a separate value: pass the value
-        // through untouched so it is never mistaken for an input.
-        if matches!(s, "-o" | "-I" | "-D" | "-U" | "--dump") {
+        // through untouched so it is never mistaken for an input. Short
+        // options are joined (`-I` + `dir` -> `-Idir`): gcc takes the
+        // next argv literally even when it starts with `-`, but clap
+        // would read a separate dash-led value as a new flag.
+        if matches!(s, "-o" | "-I" | "-D" | "-U") {
+            match iter.next() {
+                Some(value) => {
+                    let mut joined = arg;
+                    joined.push(value);
+                    scan.args.push(joined);
+                }
+                None => scan.args.push(arg),
+            }
+            continue;
+        }
+        if s == "--dump" {
             scan.args.push(arg);
             if let Some(value) = iter.next() {
                 scan.args.push(value);

@@ -288,6 +288,24 @@ fn version_and_verbose_flags_like_gcc() {
     assert!(s.0.join("main.o").exists());
 }
 
+#[test]
+fn short_option_values_may_start_with_dash() {
+    // gcc takes the argv after `-I`/`-o`/`-D`/`-U` literally, even when
+    // it starts with `-` (the zstd educational-decoder Makefile passes
+    // `-I -I/common` when its directory variables are empty). Clap
+    // would read a separate dash-led value as a new flag, so the scan
+    // joins short-option values before handing them over.
+    let s = Scratch::new("dashval");
+    s.write("main.c", "int main(void) { return 0; }\n");
+    chellsey(
+        &s.0,
+        &["-I", "-nonexistent", "-c", "main.c", "-o", "main.o"],
+    );
+    assert!(s.0.join("main.o").exists());
+    chellsey(&s.0, &["-c", "main.c", "-o", "-dash.o"]);
+    assert!(s.0.join("-dash.o").exists());
+}
+
 // Run the compiler in `dir`, asserting success.
 fn chellsey(dir: &Path, args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_chellsey"))
