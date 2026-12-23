@@ -9845,8 +9845,8 @@ impl Sema {
 
     // `__builtin_object_size(ptr, type)` (gcc): the statically known
     // remaining/subobject size of the object `ptr` denotes (see `bos_ptr`),
-    // matching gcc's -O0 answers; the pointer operand is evaluated once
-    // for its side effects.
+    // matching gcc's -O0 answers. Neither builtin evaluates the pointer
+    // for side effects. Dynamic sizes can use a saved VLA bound.
     fn check_object_size(
         &mut self,
         ptr: Expr,
@@ -9855,46 +9855,21 @@ impl Sema {
         dynamic: bool,
     ) -> Result<CheckedOptVal> {
         let info = self.bos_ptr(&ptr);
-        // A VLA's size is known only at run time: dynamic_object_size
-        // computes the remaining bytes from its bound (gcc answers
-        // statically -1/0 for it at -O0, and the runtime size under
-        // optimization; we always give the runtime size).
-        if dynamic
-            && matches!(info, BosPtr::Unknown)
-            && let Some(remaining) = self.bos_vla_remaining(&ptr, span)
-        {
-            let discard_val = if self.bos_is_func_ident(&ptr) {
-                ValExpr::int_lit(0, IntTy::ULong, span.clone())
-            } else {
-                self.check_val_as(ptr, &CType::Ptr(Box::new(CType::Void)))?
-                    .val
-            };
-            let discard = VoidExpr::discard(discard_val, span.clone());
-            let val = ValExpr::stmt_expr(
-                vec![checked::Stmt::expr(discard, span.clone())],
-                remaining,
-                span.clone(),
-            );
-            return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
-        }
-        let bits: i64 = bos_bits(&info, otype);
-        // A function designator's address needs no evaluation (and may
-        // name an undefined function gcc does not reference here).
-        let discard_val = if self.bos_is_func_ident(&ptr) {
-            ValExpr::int_lit(0, IntTy::ULong, span.clone())
+        let remaining = if dynamic && matches!(info, BosPtr::Unknown) {
+            self.bos_vla_remaining(&ptr, span)
         } else {
-            self.check_val_as(ptr, &CType::Ptr(Box::new(CType::Void)))?
-                .val
+            None
         };
-        let discard = VoidExpr::discard(discard_val, span.clone());
-        let result = ValExpr::int_lit(bits, SIZE_T, span.clone());
-        let val = ValExpr::stmt_expr(
-            vec![checked::Stmt::expr(discard, span.clone())],
-            result,
-            span.clone(),
-        );
+        self.check_unevaluated_val(ptr)?;
+        if let Some(remaining) = remaining {
+            return Ok(CheckedOptVal::Val(CheckedVal::int(
+                remaining,
+                ConstVal::NotIce,
+            )));
+        }
+        let bits = bos_bits(&info, otype);
         Ok(CheckedOptVal::Val(CheckedVal::int(
-            val,
+            ValExpr::int_lit(bits, SIZE_T, span.clone()),
             ConstVal::Known(bits),
         )))
     }
@@ -9987,17 +9962,6 @@ impl Sema {
                 remaining(self, &elem, bound, index)
             }
             _ => None,
-        }
-    }
-
-    fn bos_is_func_ident(&self, expr: &Expr) -> bool {
-        match &expr.kind {
-            ExprKind::Cast { expr, .. } => self.bos_is_func_ident(expr),
-            ExprKind::AddrOf { expr } => self.bos_is_func_ident(expr),
-            ExprKind::Ident { name } => {
-                matches!(self.scopes.lookup(name), Some(ScopeEntry::Func { .. }))
-            }
-            _ => false,
         }
     }
 
