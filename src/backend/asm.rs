@@ -387,23 +387,51 @@ pub(super) enum Width {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AsmReg {
     Gpr { code: u8, width: Width, high8: bool },
+    Rip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seg {
+    Fs,
+    Gs,
 }
 
 #[derive(Debug, Clone)]
 struct SymExpr {
     sym: Option<String>,
     addend: i64,
+    gotpcrel: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaseReg {
+    Gpr(u8),
+    Rip,
+}
+
+#[derive(Debug, Clone)]
+struct AsmMem {
+    seg: Option<Seg>,
+    disp: SymExpr,
+    base: Option<BaseReg>,
+    index: Option<u8>,
+    scale: u8,
 }
 
 #[derive(Debug, Clone)]
 enum Operand {
     Reg(AsmReg),
     Imm(SymExpr),
+    Mem(AsmMem),
     Direct(SymExpr),
+    Indirect(Box<Operand>),
 }
 
 fn parse_reg(s: &str) -> Option<AsmReg> {
     let r = s.strip_prefix('%')?.to_ascii_lowercase();
+    if r == "rip" {
+        return Some(AsmReg::Rip);
+    }
     let gpr = |code, width| Some(AsmReg::Gpr { code, width, high8: false });
     let high = |code| Some(AsmReg::Gpr { code, width: Width::B1, high8: true });
     match r.as_str() {
@@ -465,13 +493,14 @@ fn parse_reg(s: &str) -> Option<AsmReg> {
 fn parse_sym_expr(s: &str, span: &Span) -> Result<SymExpr, Error> {
     let s = s.trim();
     if s.is_empty() {
-        return Ok(SymExpr { sym: None, addend: 0 });
+        return Ok(SymExpr { sym: None, addend: 0, gotpcrel: false });
     }
     if let Ok(v) = parse_int_expr(s, span) {
-        return Ok(SymExpr { sym: None, addend: v });
+        return Ok(SymExpr { sym: None, addend: v, gotpcrel: false });
     }
     let bytes = s.as_bytes();
     let mut sym: Option<String> = None;
+    let mut gotpcrel = false;
     let mut addend: i64 = 0;
     let mut i = 0;
     let mut sign: i64 = 1;
@@ -502,10 +531,17 @@ fn parse_sym_expr(s: &str, span: &Span) -> Result<SymExpr, Error> {
             if sign < 0 || sym.is_some() {
                 return Err(err(span, format!("unsupported expression `{s}` in `asm`")));
             }
-            let name = term
+            let (name, is_got) = match term
+                .strip_suffix("@GOTPCREL")
+                .or_else(|| term.strip_suffix("@gotpcrel"))
+            {
+                Some(n) => (n, true),
+                None => (term, false),
+            };
+            let name = name
                 .strip_suffix("@PLT")
-                .or_else(|| term.strip_suffix("@plt"))
-                .unwrap_or(term);
+                .or_else(|| name.strip_suffix("@plt"))
+                .unwrap_or(name);
             if name.is_empty()
                 || !name
                     .bytes()
@@ -514,24 +550,104 @@ fn parse_sym_expr(s: &str, span: &Span) -> Result<SymExpr, Error> {
                 return Err(err(span, format!("invalid symbol `{term}` in `asm`")));
             }
             sym = Some(name.to_owned());
+            gotpcrel = is_got;
         }
         sign = 1;
     }
-    Ok(SymExpr { sym, addend })
+    Ok(SymExpr { sym, addend, gotpcrel })
 }
 
 fn parse_operand(s: &str, branch: bool, span: &Span) -> Result<Operand, Error> {
     let s = s.trim();
+    if let Some(rest) = s.strip_prefix('*') {
+        let inner = parse_operand(rest.trim(), false, span)?;
+        return Ok(Operand::Indirect(Box::new(inner)));
+    }
     if let Some(rest) = s.strip_prefix('$') {
         return Ok(Operand::Imm(parse_sym_expr(rest.trim(), span)?));
     }
     if let Some(r) = parse_reg(s) {
         return Ok(Operand::Reg(r));
     }
-    if branch {
-        return Ok(Operand::Direct(parse_sym_expr(s, span)?));
+    let (seg, rest) = if let Some(r) = s.strip_prefix("%fs:").or_else(|| s.strip_prefix("%FS:")) {
+        (Some(Seg::Fs), r.trim())
+    } else if let Some(r) = s.strip_prefix("%gs:").or_else(|| s.strip_prefix("%GS:")) {
+        (Some(Seg::Gs), r.trim())
+    } else {
+        (None, s)
+    };
+    if let Some(lp) = rest.find('(') {
+        let Some(inner) = rest[lp + 1..].strip_suffix(')') else {
+            return Err(err(
+                span,
+                format!("malformed memory operand `{s}` in `asm`"),
+            ));
+        };
+        let disp = parse_sym_expr(rest[..lp].trim(), span)?;
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.is_empty() || parts.len() > 3 {
+            return Err(err(
+                span,
+                format!("malformed memory operand `{s}` in `asm`"),
+            ));
+        }
+        let base = if parts[0].is_empty() {
+            None
+        } else {
+            match parse_reg(parts[0]) {
+                Some(AsmReg::Gpr { code, width: Width::B8, .. }) => Some(BaseReg::Gpr(code)),
+                Some(AsmReg::Rip) => Some(BaseReg::Rip),
+                _ => {
+                    return Err(err(
+                        span,
+                        format!("invalid base register `{}` in `asm`", parts[0]),
+                    ));
+                }
+            }
+        };
+        let index = if parts.len() >= 2 && !parts[1].is_empty() {
+            match parse_reg(parts[1]) {
+                Some(AsmReg::Gpr { code, width: Width::B8, .. }) if code != 4 => Some(code),
+                _ => {
+                    return Err(err(
+                        span,
+                        format!("invalid index register `{}` in `asm`", parts[1]),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let scale = if parts.len() == 3 && !parts[2].is_empty() {
+            match parse_int_expr(parts[2], span)? {
+                1 => 0,
+                2 => 1,
+                4 => 2,
+                8 => 3,
+                other => return Err(err(span, format!("invalid scale `{other}` in `asm`"))),
+            }
+        } else {
+            0
+        };
+        if base == Some(BaseReg::Rip) && index.is_some() {
+            return Err(err(
+                span,
+                "RIP-relative memory operand cannot have an index register",
+            ));
+        }
+        return Ok(Operand::Mem(AsmMem { seg, disp, base, index, scale }));
     }
-    Err(err(span, format!("unsupported operand `{s}` in `asm`")))
+    let expr = parse_sym_expr(rest, span)?;
+    if branch && seg.is_none() {
+        return Ok(Operand::Direct(expr));
+    }
+    Ok(Operand::Mem(AsmMem {
+        seg,
+        disp: expr,
+        base: None,
+        index: None,
+        scale: 0,
+    }))
 }
 
 fn parse_cc(s: &str) -> Option<u8> {
@@ -569,6 +685,7 @@ struct AsmStream {
     named_labels: HashMap<String, usize>,
     num_labels: [Vec<usize>; 10],
     branches: Vec<PendingBranch>,
+    pending_rip: Option<(usize, String, i64, bool)>,
 }
 
 impl AsmStream {
@@ -578,6 +695,20 @@ impl AsmStream {
             self.num_labels[(label.as_bytes()[0] - b'0') as usize].push(pos);
         } else {
             self.named_labels.insert(label.to_owned(), pos);
+        }
+    }
+
+    fn finish_inst(&mut self) {
+        if let Some((disp_pos, sym, addend, gotpcrel)) = self.pending_rip.take() {
+            let inst_end = self.buf.len();
+            let adj = addend - (inst_end - disp_pos) as i64;
+            let kind = if gotpcrel {
+                RelocKind::GotPcRelX
+            } else {
+                RelocKind::PcRel32
+            };
+            self.relocs
+                .push(Reloc { offset: disp_pos, symbol: sym, kind, addend: adj });
         }
     }
 
@@ -625,6 +756,157 @@ impl AsmStream {
         Ok(())
     }
 
+    fn emit_seg(&mut self, seg: Option<Seg>) {
+        match seg {
+            Some(Seg::Fs) => self.buf.b(0x64),
+            Some(Seg::Gs) => self.buf.b(0x65),
+            None => {}
+        }
+    }
+
+    fn emit_prefixes(
+        &mut self,
+        lock: bool,
+        width: Width,
+        reg_code: u8,
+        reg_high8: bool,
+        rm: &Operand,
+        span: &Span,
+    ) -> Result<(), Error> {
+        let (seg, rm_code, idx_code, rm_high8, rm_force) = match rm {
+            Operand::Reg(AsmReg::Gpr { code, width: rw, high8 }) => (
+                None,
+                *code,
+                0,
+                *high8,
+                *rw == Width::B1 && !high8 && *code >= 4,
+            ),
+            Operand::Mem(m) => {
+                let b = match m.base {
+                    Some(BaseReg::Gpr(c)) => c,
+                    _ => 0,
+                };
+                (m.seg, b, m.index.unwrap_or(0), false, false)
+            }
+            _ => return Err(err(span, "invalid register/memory operand in `asm`")),
+        };
+        self.emit_seg(seg);
+        if lock {
+            self.buf.b(0xF0);
+        }
+        if width == Width::B2 {
+            self.buf.b(0x66);
+        }
+        let reg_force = width == Width::B1 && !reg_high8 && reg_code >= 4;
+        let wide = width == Width::B8;
+        let force = reg_force || rm_force;
+        let needs_rex = wide || (reg_code >= 8) || (idx_code >= 8) || (rm_code >= 8) || force;
+        if needs_rex && (reg_high8 || rm_high8) {
+            return Err(err(
+                span,
+                "cannot encode high 8-bit register with REX prefix in `asm`",
+            ));
+        }
+        self.buf.rex_bits(wide, reg_code, idx_code, rm_code, force);
+        Ok(())
+    }
+
+    fn emit_rm(&mut self, reg_field: u8, rm: &Operand, span: &Span) -> Result<(), Error> {
+        match rm {
+            Operand::Reg(AsmReg::Gpr { code, .. }) => {
+                self.buf.modrm(0b11, reg_field, *code);
+            }
+            Operand::Mem(m) => {
+                let disp32 = i32::try_from(m.disp.addend)
+                    .map_err(|_| err(span, "memory displacement exceeds 32 bits in `asm`"))?;
+                match (m.base, m.index) {
+                    (Some(BaseReg::Rip), None) => {
+                        self.buf.modrm(0b00, reg_field, 5);
+                        let pos = self.buf.len();
+                        if let Some(sym) = &m.disp.sym {
+                            self.pending_rip =
+                                Some((pos, sym.clone(), m.disp.addend, m.disp.gotpcrel));
+                            self.buf.le32(0);
+                        } else {
+                            self.buf.le32(disp32);
+                        }
+                    }
+                    (None, None) => {
+                        self.buf.modrm(0b00, reg_field, 4);
+                        self.buf.b(0x25);
+                        if let Some(sym) = &m.disp.sym {
+                            self.relocs.push(Reloc {
+                                offset: self.buf.len(),
+                                symbol: sym.clone(),
+                                kind: RelocKind::Abs32S,
+                                addend: m.disp.addend,
+                            });
+                            self.buf.le32(0);
+                        } else {
+                            self.buf.le32(disp32);
+                        }
+                    }
+                    (None, Some(idx)) => {
+                        self.buf.modrm(0b00, reg_field, 4);
+                        self.buf.b((m.scale << 6) | ((idx & 7) << 3) | 5);
+                        if let Some(sym) = &m.disp.sym {
+                            self.relocs.push(Reloc {
+                                offset: self.buf.len(),
+                                symbol: sym.clone(),
+                                kind: RelocKind::Abs32S,
+                                addend: m.disp.addend,
+                            });
+                            self.buf.le32(0);
+                        } else {
+                            self.buf.le32(disp32);
+                        }
+                    }
+                    (Some(BaseReg::Gpr(base)), None) => {
+                        if let Some(sym) = &m.disp.sym {
+                            self.buf.modrm(0b10, reg_field, base);
+                            if base & 7 == 4 {
+                                self.buf.b(0x24);
+                            }
+                            self.relocs.push(Reloc {
+                                offset: self.buf.len(),
+                                symbol: sym.clone(),
+                                kind: RelocKind::Abs32S,
+                                addend: m.disp.addend,
+                            });
+                            self.buf.le32(0);
+                        } else {
+                            self.buf.mem_base(reg_field, base, disp32);
+                        }
+                    }
+                    (Some(BaseReg::Gpr(base)), Some(idx)) => {
+                        if let Some(sym) = &m.disp.sym {
+                            self.buf.modrm(0b10, reg_field, 4);
+                            self.buf.b((m.scale << 6) | ((idx & 7) << 3) | (base & 7));
+                            self.relocs.push(Reloc {
+                                offset: self.buf.len(),
+                                symbol: sym.clone(),
+                                kind: RelocKind::Abs32S,
+                                addend: m.disp.addend,
+                            });
+                            self.buf.le32(0);
+                        } else {
+                            self.buf
+                                .mem_indexed_raw(reg_field, base, idx, m.scale, disp32);
+                        }
+                    }
+                    (Some(BaseReg::Rip), Some(_)) => {
+                        return Err(err(
+                            span,
+                            "RIP-relative memory operand cannot have an index",
+                        ));
+                    }
+                }
+            }
+            _ => return Err(err(span, "expected register or memory operand in `asm`")),
+        }
+        Ok(())
+    }
+
     fn record_branch(&mut self, expr: &SymExpr, span: &Span) -> Result<(), Error> {
         let Some(sym) = &expr.sym else {
             return Err(err(
@@ -647,6 +929,23 @@ impl AsmStream {
         }
         Ok(())
     }
+}
+
+fn split_width_suffix(mnem: &str, bases: &[&'static str]) -> Option<(&'static str, Option<Width>)> {
+    for &base in bases {
+        if let Some(suf) = mnem.strip_prefix(base) {
+            let w = match suf {
+                "" => None,
+                "b" => Some(Width::B1),
+                "w" => Some(Width::B2),
+                "l" => Some(Width::B4),
+                "q" => Some(Width::B8),
+                _ => continue,
+            };
+            return Some((base, w));
+        }
+    }
+    None
 }
 
 fn emit_instruction(stream: &mut AsmStream, stmt: &str, span: &Span) -> Result<(), Error> {
@@ -693,7 +992,11 @@ fn emit_instruction(stream: &mut AsmStream, stmt: &str, span: &Span) -> Result<(
         .map(|s| parse_operand(s, is_branch, span))
         .collect::<Result<_, _>>()?;
 
-    emit_encoded(stream, lock, &mnem, &ops, stmt, span)
+    let res = emit_encoded(stream, lock, &mnem, &ops, stmt, span);
+    if res.is_ok() {
+        stream.finish_inst();
+    }
+    res
 }
 
 fn emit_encoded(
@@ -708,21 +1011,35 @@ fn emit_encoded(
         if lock || ops.len() != 1 {
             return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
         }
-        let Operand::Direct(expr) = &ops[0] else {
-            return Err(err(span, format!("invalid `{mnem}` target in `asm`")));
-        };
-        s.buf.b(0xE9);
-        return s.record_branch(expr, span);
+        match &ops[0] {
+            Operand::Direct(expr) => {
+                s.buf.b(0xE9);
+                return s.record_branch(expr, span);
+            }
+            Operand::Indirect(inner) => {
+                s.emit_prefixes(false, Width::B4, 0, false, inner, span)?;
+                s.buf.b(0xFF);
+                return s.emit_rm(4, inner, span);
+            }
+            _ => return Err(err(span, format!("invalid `{mnem}` target in `asm`"))),
+        }
     }
     if mnem == "call" || mnem == "callq" {
         if lock || ops.len() != 1 {
             return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
         }
-        let Operand::Direct(expr) = &ops[0] else {
-            return Err(err(span, format!("invalid `{mnem}` target in `asm`")));
-        };
-        s.buf.b(0xE8);
-        return s.record_branch(expr, span);
+        match &ops[0] {
+            Operand::Direct(expr) => {
+                s.buf.b(0xE8);
+                return s.record_branch(expr, span);
+            }
+            Operand::Indirect(inner) => {
+                s.emit_prefixes(false, Width::B4, 0, false, inner, span)?;
+                s.buf.b(0xFF);
+                return s.emit_rm(2, inner, span);
+            }
+            _ => return Err(err(span, format!("invalid `{mnem}` target in `asm`"))),
+        }
     }
     if let Some(cc) = mnem.strip_prefix('j').and_then(parse_cc) {
         if lock || ops.len() != 1 {
@@ -733,6 +1050,17 @@ fn emit_encoded(
         };
         s.buf.bytes(&[0x0F, 0x80 + cc]);
         return s.record_branch(expr, span);
+    }
+    if let Some(cc) = mnem
+        .strip_prefix("set")
+        .and_then(|r| parse_cc(r).or_else(|| r.strip_suffix('b').and_then(parse_cc)))
+    {
+        if lock || ops.len() != 1 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        s.emit_prefixes(false, Width::B1, 0, false, &ops[0], span)?;
+        s.buf.bytes(&[0x0F, 0x90 + cc]);
+        return s.emit_rm(0, &ops[0], span);
     }
     if mnem == "movabs" || mnem == "movabsq" {
         if lock || ops.len() != 2 {
@@ -757,6 +1085,25 @@ fn emit_encoded(
             s.buf.le64(imm.addend);
         }
         return Ok(());
+    }
+    if let Some(("lea", explicit)) = split_width_suffix(mnem, &["lea"]) {
+        if lock || ops.len() != 2 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        let (Operand::Mem(_), Operand::Reg(AsmReg::Gpr { code, width, .. })) = (&ops[0], &ops[1])
+        else {
+            return Err(err(
+                span,
+                "`lea` requires memory source and register destination",
+            ));
+        };
+        let w = explicit.unwrap_or(*width);
+        if matches!(w, Width::B1) {
+            return Err(err(span, "invalid 8-bit `lea` in `asm`"));
+        }
+        s.emit_prefixes(false, w, *code, false, &ops[0], span)?;
+        s.buf.b(0x8D);
+        return s.emit_rm(*code, &ops[0], span);
     }
     Err(err(
         span,
@@ -1100,5 +1447,7 @@ mod tests {
             hex("movabsq $0x1122334455667788, %rax"),
             "48 b8 88 77 66 55 44 33 22 11"
         );
+        assert_eq!(hex("leal (%rdi, %rsi, 1), %eax"), "8d 04 37");
+        assert_eq!(hex("sete %al"), "0f 94 c0");
     }
 }

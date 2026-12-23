@@ -3,9 +3,12 @@
 
 asm(".text");
 asm("");
-__asm__(".section .rodata\n.globl asm_const_val\n.p2align 2\nasm_const_val:\n.long 12345\n.text");
+__asm__(".section .rodata\n.globl asm_const_val\n.p2align 2\nasm_const_val:\n.long 12345\n.text\n"
+        ".globl asm_add_pair\n.type asm_add_pair, @function\nasm_add_pair:\n"
+        "leal (%rdi, %rsi, 1), %eax\nret\n");
 
 extern const int asm_const_val;
+extern int asm_add_pair(int a, int b);
 
 static void barriers(void) {
     asm("nop");
@@ -22,6 +25,6 @@ int main(void) {
         ".byte 0x90\n"
         ".p2align 2\n"
         "nop");
-    printf("%d\n", asm_const_val);
+    printf("%d %d\n", asm_const_val, asm_add_pair(17, 25));
     return 0;
 }
