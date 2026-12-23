@@ -6459,14 +6459,27 @@ impl Sema {
         } else {
             VlaCtx::Constant
         };
-        let inferred = matches!(parsed.base, ParsedBase::GnuAuto { .. });
-        let (ty, init) = if let ParsedBase::GnuAuto { quals, atomic } = parsed.base {
+        let inferred = matches!(
+            parsed.base,
+            ParsedBase::GnuAuto { .. } | ParsedBase::Auto(_)
+        );
+        let auto_spec = match &parsed.base {
+            ParsedBase::Auto(_) => Some(("auto", None)),
+            ParsedBase::GnuAuto { atomic, .. } => Some(("__auto_type", Some(*atomic))),
+            _ => None,
+        };
+        let (ty, init) = if let Some((specifier, atomic)) = auto_spec {
+            let quals = match parsed.base {
+                ParsedBase::Auto(q) => q,
+                ParsedBase::GnuAuto { quals, .. } => quals,
+                _ => unreachable!(),
+            };
             self.check_attrs(&parsed.attrs)?;
-            let expr = auto_initializer(init, "__auto_type", &span)?;
+            let expr = auto_initializer(init, specifier, &span)?;
             let previous = std::mem::replace(&mut self.unevaluated, true);
             let checked = self.check_maybe_void(expr.clone());
             self.unevaluated = previous;
-            let ty = inferred_auto_type(&checked?, quals, Some(atomic), &span)?;
+            let ty = inferred_auto_type(&checked?, quals, atomic, &span)?;
             let ty = self.apply_mode_attrs(ty, &parsed.attrs)?;
             (ty, Some(Initializer::Expr(expr)))
         } else {

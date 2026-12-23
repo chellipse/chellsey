@@ -7,6 +7,12 @@ struct shape { int w; int h; };
 struct shape make_shape(void) { struct shape s = {8, 9}; return s; }
 int seven(void) { return 7; }
 
+/* File-scope inference (6.7.10 applies at file scope too). */
+auto file_g = 5;
+static auto file_s = 40;
+static auto file_d = 2.5;
+
+
 int main(void) {
     int fails = 0;
 
@@ -93,6 +99,9 @@ int main(void) {
     if (fp1() != 7 || fp2() != 7) fails += 1;
     alignas(64) auto astruct = sh;
     if (((unsigned long)&astruct & 63UL) != 0) fails += 1;
+    if (file_g != 5 || file_s != 40 || file_d != 2.5) fails += 1;
+    if (_Generic(file_g, int: 0, default: 1)) fails += 1;
+    if (_Generic(file_d, double: 0, default: 1)) fails += 1;
 
     return fails;
 }
