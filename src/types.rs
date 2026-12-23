@@ -2748,10 +2748,47 @@ pub struct FileAsm {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsmDir {
+    Out,
+    InOut,
+    In,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsmRegClass {
+    AnyGpr,
+    ByteGpr,
+    LegacyGpr,
+    Fixed(u8),
+    Xmm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsmConstraint {
+    pub dir: AsmDir,
+    pub earlyclobber: bool,
+    pub allow_reg: Option<AsmRegClass>,
+    pub allow_mem: bool,
+    pub allow_imm: bool,
+    pub imm_int_only: bool,
+    pub tied_to: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsmOperandMeta {
+    pub name: Option<String>,
+    pub constraint: AsmConstraint,
+    pub ty: Type,
+    pub is_addr: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AsmClobbers {
     pub memory: bool,
     pub cc: bool,
+    pub gpr_mask: u16,
+    pub xmm_mask: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2760,6 +2797,8 @@ pub struct InlineAsmMeta {
     pub extended: bool,
     pub volatile: bool,
     pub inline: bool,
+    pub outputs: Vec<AsmOperandMeta>,
+    pub inputs: Vec<AsmOperandMeta>,
     pub clobbers: AsmClobbers,
 }
 

@@ -1812,11 +1812,22 @@ pub enum StmtKind {
 }
 
 #[derive(Debug, Clone)]
+pub struct AsmOperand {
+    pub name: Option<String>,
+    pub constraint: String,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct AsmStmt {
     pub template: String,
     pub extended: bool,
     pub volatile: bool,
     pub inline: bool,
+    pub outputs: Vec<AsmOperand>,
+    pub inputs: Vec<AsmOperand>,
+    pub clobbers: Vec<(String, Span)>,
 }
 
 #[derive(Clone)]

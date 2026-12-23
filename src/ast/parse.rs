@@ -601,6 +601,80 @@ impl Parser {
         })
     }
 
+    /// Split `Punct::ColonColon` into two logical colons for GNU extended `asm`.
+    fn eat_asm_colon(&mut self, pending_colon: &mut bool) -> bool {
+        if *pending_colon {
+            *pending_colon = false;
+            return true;
+        }
+        if self.eat(TokenKind::Punct(Punct::Colon)) {
+            return true;
+        }
+        if self.eat(TokenKind::Punct(Punct::ColonColon)) {
+            *pending_colon = true;
+            return true;
+        }
+        false
+    }
+
+    fn at_asm_clause_end(&self, pending_colon: bool) -> bool {
+        pending_colon
+            || matches!(
+                self.peek().map(|t| &t.kind),
+                Ok(TokenKind::Punct(
+                    Punct::Colon | Punct::ColonColon | Punct::RParen
+                ))
+            )
+    }
+
+    fn parse_asm_operands(&mut self, pending_colon: bool) -> Result<Vec<AsmOperand>> {
+        let mut ops = Vec::new();
+        if self.at_asm_clause_end(pending_colon) {
+            return Ok(ops);
+        }
+        loop {
+            let op_lo = self.cursor;
+            let name = if self.eat(TokenKind::Punct(Punct::LBracket)) {
+                let id = match self.peek()?.kind.clone() {
+                    TokenKind::Ident { value: id } => {
+                        self.consume(1);
+                        id
+                    }
+                    _ => return Err(self.error("expected symbolic operand name in `asm`")),
+                };
+                self.consume_expect(TokenKind::Punct(Punct::RBracket))?;
+                Some(id)
+            } else {
+                None
+            };
+            let constraint = self.parse_asm_string()?;
+            self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+            let expr = self.parse_expr()?;
+            self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+            ops.push(AsmOperand { name, constraint, expr, span: self.spanned(op_lo) });
+            if !self.eat(TokenKind::Punct(Punct::Comma)) {
+                break;
+            }
+        }
+        Ok(ops)
+    }
+
+    fn parse_asm_clobbers(&mut self, pending_colon: bool) -> Result<Vec<(String, Span)>> {
+        let mut clobbers = Vec::new();
+        if self.at_asm_clause_end(pending_colon) {
+            return Ok(clobbers);
+        }
+        loop {
+            let cl_lo = self.cursor;
+            let reg = self.parse_asm_string()?;
+            clobbers.push((reg, self.spanned(cl_lo)));
+            if !self.eat(TokenKind::Punct(Punct::Comma)) {
+                break;
+            }
+        }
+        Ok(clobbers)
+    }
+
     fn parse_asm_stmt(&mut self) -> Result<Stmt> {
         let lo = self.cursor;
         self.consume(1); // `asm`
@@ -630,16 +704,41 @@ impl Parser {
         }
         self.consume_expect(TokenKind::Punct(Punct::LParen))?;
         let template = self.parse_asm_string()?;
-        if matches!(
-            self.peek().map(|t| &t.kind),
-            Ok(TokenKind::Punct(Punct::Colon | Punct::ColonColon))
-        ) {
-            return Err(self.error("extended `asm` is not yet supported (TBD)"));
+        let mut pending_colon = false;
+        let mut extended = false;
+        let mut outputs = Vec::new();
+        let mut inputs = Vec::new();
+        let mut clobbers = Vec::new();
+        if self.eat_asm_colon(&mut pending_colon) {
+            extended = true;
+            outputs = self.parse_asm_operands(pending_colon)?;
+            if self.eat_asm_colon(&mut pending_colon) {
+                inputs = self.parse_asm_operands(pending_colon)?;
+                if self.eat_asm_colon(&mut pending_colon) {
+                    clobbers = self.parse_asm_clobbers(pending_colon)?;
+                    if pending_colon
+                        || matches!(
+                            self.peek().map(|t| &t.kind),
+                            Ok(TokenKind::Punct(Punct::Colon | Punct::ColonColon))
+                        )
+                    {
+                        return Err(self.error("unexpected `:` in non-goto `asm` statement"));
+                    }
+                }
+            }
         }
         self.consume_expect(TokenKind::Punct(Punct::RParen))?;
         self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
         Ok(Stmt {
-            kind: StmtKind::Asm(AsmStmt { template, extended: false, volatile, inline }),
+            kind: StmtKind::Asm(AsmStmt {
+                template,
+                extended,
+                volatile,
+                inline,
+                outputs,
+                inputs,
+                clobbers,
+            }),
             attrs: Vec::new(),
             span: self.spanned(lo),
         })

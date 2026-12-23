@@ -3162,9 +3162,10 @@ impl<'a> FnGen<'a> {
                 }
             }
             StmtKind::Asm(asm) => {
+                let args = asm.args.iter().map(|e| self.val(items, e)).collect();
                 self.emit(
                     items,
-                    InstKind::InlineAsm { asm: Box::new((**asm).clone()), args: Vec::new() },
+                    InstKind::InlineAsm { asm: Box::new(asm.meta.clone()), args },
                     span,
                 );
             }

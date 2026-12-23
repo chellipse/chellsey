@@ -4611,6 +4611,11 @@ impl VFuncSel<'_> {
                 Ok(())
             }
             VInstKind::InlineAsm { asm, .. } => {
+                if !asm.outputs.is_empty() || !asm.inputs.is_empty() {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("extended `asm` operands are not yet implemented")));
+                }
                 let assembled = super::asm::assemble_inline(&asm.template, span)?;
                 code.push(MInst::RawAsm(Box::new(super::machine::RawAsm {
                     text: assembled.text,

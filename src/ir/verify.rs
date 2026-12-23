@@ -584,10 +584,24 @@ fn verify_inst_operands(
             check_int_ptr_value(dst, def_shape, "copy destination")?;
             check_int_ptr_value(src, def_shape, "copy source")
         }
-        InstKind::Trap
-        | InstKind::InlineAsm { .. }
-        | InstKind::AtomicFence { .. }
-        | InstKind::StackSave { .. } => Ok(()),
+        InstKind::Trap | InstKind::AtomicFence { .. } | InstKind::StackSave { .. } => Ok(()),
+        InstKind::InlineAsm { asm, args } => {
+            let expected = asm.outputs.len() + asm.inputs.len();
+            if args.len() != expected {
+                return Err(format!(
+                    "inline asm expects {expected} args, got {}",
+                    args.len()
+                ));
+            }
+            for (op, val) in asm.outputs.iter().chain(&asm.inputs).zip(args) {
+                if op.is_addr {
+                    check_int_ptr_value(val, def_shape, "inline asm address operand")?;
+                } else {
+                    check_store_value(val, op.ty, def_shape, "inline asm input operand")?;
+                }
+            }
+            Ok(())
+        }
         InstKind::AtomicLoad { addr, .. } => {
             check_int_ptr_value(addr, def_shape, "atomic_load address")
         }

@@ -439,7 +439,20 @@ impl Checker<'_> {
                 }
                 self.define(*dst, ValShape::of_type(op.ty())?)
             }
-            InstKind::InlineAsm { .. } => Ok(()),
+            InstKind::InlineAsm { asm, args } => {
+                let expected = asm.outputs.len() + asm.inputs.len();
+                if args.len() != expected {
+                    return Err(format!(
+                        "inline asm expects {expected} args, got {}",
+                        args.len()
+                    ));
+                }
+                for (op, val) in asm.outputs.iter().chain(&asm.inputs).zip(args) {
+                    let ty = if op.is_addr { Type::Ptr } else { op.ty };
+                    self.check_value_shape(val, ty, "inline asm operand")?;
+                }
+                Ok(())
+            }
             InstKind::Alloca { dst, size, align } => {
                 if !align.is_power_of_two() || *align > crate::types::MAX_STACK_ALIGN {
                     return Err(format!("invalid alloca alignment {align}"));

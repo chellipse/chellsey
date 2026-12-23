@@ -8360,15 +8360,24 @@ impl Sema {
             }
             StmtKind::Return(expr) => self.check_return(expr, ret, span),
             StmtKind::Asm(asm) => {
-                // GCC treats basic asm as implicitly volatile.
+                if asm.extended {
+                    return Err(
+                        span.into_error(anyhow!("extended `asm` is not yet supported (TBD)"))
+                    );
+                }
                 let volatile = asm.volatile || !asm.extended;
                 Ok(checked::Stmt::asm(
-                    crate::types::InlineAsmMeta {
-                        template: asm.template,
-                        extended: asm.extended,
-                        volatile,
-                        inline: asm.inline,
-                        clobbers: crate::types::AsmClobbers::default(),
+                    checked::CheckedAsm {
+                        meta: crate::types::InlineAsmMeta {
+                            template: asm.template,
+                            extended: false,
+                            volatile,
+                            inline: asm.inline,
+                            outputs: Vec::new(),
+                            inputs: Vec::new(),
+                            clobbers: crate::types::AsmClobbers::default(),
+                        },
+                        args: Vec::new(),
                     },
                     span,
                 ))
@@ -15434,6 +15443,11 @@ fn stmt_mentions(stmt: &Stmt, name: &str) -> bool {
                 .iter()
                 .any(|e| e.value.as_ref().is_some_and(|v| expr_mentions(v, name)))
         }),
+        StmtKind::Asm(asm) => asm
+            .outputs
+            .iter()
+            .chain(&asm.inputs)
+            .any(|op| expr_mentions(&op.expr, name)),
         StmtKind::Break
         | StmtKind::Continue
         | StmtKind::Goto { .. }
@@ -15441,7 +15455,6 @@ fn stmt_mentions(stmt: &Stmt, name: &str) -> bool {
         | StmtKind::AttrDecl
         | StmtKind::Return(None)
         | StmtKind::FenvAccess(_)
-        | StmtKind::Asm(_)
         | StmtKind::Empty => false,
     }
 }

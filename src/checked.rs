@@ -1434,7 +1434,7 @@ impl Stmt {
         Self { kind: StmtKind::Label { kind, body: body.map(Box::new) }, span }
     }
 
-    pub(crate) fn asm(asm: crate::types::InlineAsmMeta, span: Span) -> Self {
+    pub(crate) fn asm(asm: CheckedAsm, span: Span) -> Self {
         Self { kind: StmtKind::Asm(Box::new(asm)), span }
     }
 
@@ -1492,8 +1492,14 @@ pub enum StmtKind {
         kind: LabelKind,
         body: Option<Box<Stmt>>,
     },
-    Asm(Box<crate::types::InlineAsmMeta>),
+    Asm(Box<CheckedAsm>),
     Empty,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedAsm {
+    pub meta: crate::types::InlineAsmMeta,
+    pub args: Vec<ValExpr>,
 }
 
 /// A checked lvalue designating storage (N3220 6.3.2.1): a storage-bearing
