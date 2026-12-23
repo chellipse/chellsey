@@ -8268,6 +8268,7 @@ impl Sema {
                     | "__builtin_isunordered"
                     | "__builtin_complex"
                     | "__builtin_object_size"
+                    | "__builtin_dynamic_object_size"
             )
             || name
                 .strip_prefix("__builtin_")
@@ -8441,8 +8442,36 @@ impl Sema {
     // remaining/subobject size of the object `ptr` denotes (see `bos_ptr`),
     // matching gcc's -O0 answers; the pointer operand is evaluated once
     // for its side effects.
-    fn check_object_size(&mut self, ptr: Expr, otype: u64, span: &Span) -> Result<CheckedOptVal> {
+    fn check_object_size(
+        &mut self,
+        ptr: Expr,
+        otype: u64,
+        span: &Span,
+        dynamic: bool,
+    ) -> Result<CheckedOptVal> {
         let info = self.bos_ptr(&ptr);
+        // A VLA's size is known only at run time: dynamic_object_size
+        // computes the remaining bytes from its bound (gcc answers
+        // statically -1/0 for it at -O0, and the runtime size under
+        // optimization; we always give the runtime size).
+        if dynamic
+            && matches!(info, BosPtr::Unknown)
+            && let Some(remaining) = self.bos_vla_remaining(&ptr, span)
+        {
+            let discard_val = if self.bos_is_func_ident(&ptr) {
+                ValExpr::int_lit(0, IntTy::ULong, span.clone())
+            } else {
+                self.check_val_as(ptr, &CType::Ptr(Box::new(CType::Void)))?
+                    .val
+            };
+            let discard = VoidExpr::discard(discard_val, span.clone());
+            let val = ValExpr::stmt_expr(
+                vec![checked::Stmt::expr(discard, span.clone())],
+                remaining,
+                span.clone(),
+            );
+            return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
+        }
         let bits: i64 = match info {
             BosPtr::Null | BosPtr::Unknown => {
                 if otype >= 2 {
@@ -8484,6 +8513,97 @@ impl Sema {
             val,
             ConstVal::Known(bits),
         )))
+    }
+
+    // The remaining runtime size of a VLA pointer expression (a whole
+    // VLA, or one stepped by a constant index), for
+    // `__builtin_dynamic_object_size`.
+    fn bos_vla_remaining(&mut self, expr: &Expr, span: &Span) -> Option<ValExpr> {
+        fn vla_of(ty: &CType) -> Option<(CType, ObjId)> {
+            match ty.unqual_top() {
+                CType::Vla(elem, Some(bound)) => Some((*elem.clone(), *bound)),
+                _ => None,
+            }
+        }
+        let ulong = ScalarTy::Int(IntTy::ULong);
+        let remaining =
+            |this: &mut Self, elem: &CType, bound: ObjId, index: i128| -> Option<ValExpr> {
+                let count = ValExpr::load(Place::local(bound), ulong, span.clone());
+                let elem_size = if elem.is_runtime_array() {
+                    this.runtime_size(elem, span).ok()?
+                } else {
+                    ValExpr::int_lit(elem.layout()?.size as i64, IntTy::ULong, span.clone())
+                };
+                let count = if index == 0 {
+                    count
+                } else if index > 0 {
+                    ValExpr::int_bin(
+                        IBinOp::Sub,
+                        count,
+                        ValExpr::int_lit(index as i64, IntTy::ULong, span.clone()),
+                        span.clone(),
+                    )
+                } else {
+                    ValExpr::int_bin(
+                        IBinOp::Add,
+                        count,
+                        ValExpr::int_lit((-index) as i64, IntTy::ULong, span.clone()),
+                        span.clone(),
+                    )
+                };
+                Some(ValExpr::int_bin(
+                    IBinOp::Mul,
+                    count,
+                    elem_size,
+                    span.clone(),
+                ))
+            };
+        match &expr.kind {
+            ExprKind::Ident { name } => {
+                let ty = match self.scopes.lookup(name)? {
+                    ScopeEntry::Obj(id) => self.qual_objs.get(&id)?.clone(),
+                    ScopeEntry::Static { ty, .. } => ty.clone(),
+                    _ => return None,
+                };
+                let (elem, bound) = vla_of(&ty)?;
+                remaining(self, &elem, bound, 0)
+            }
+            ExprKind::Cast { expr: inner, .. } => self.bos_vla_remaining(inner, span),
+            ExprKind::AddrOf { expr: inner } => match &inner.kind {
+                ExprKind::Deref { expr: ptr } => self.bos_vla_remaining(ptr, span),
+                _ => None,
+            },
+            ExprKind::Deref { expr: ptr } => self.bos_vla_remaining(ptr, span),
+            ExprKind::Binary { op, lhs, rhs } => {
+                let (ptr_expr, idx_expr, sign) = match op {
+                    BinOp::Add => (lhs.as_ref(), rhs.as_ref(), 1i128),
+                    BinOp::Sub => (lhs.as_ref(), rhs.as_ref(), -1i128),
+                    _ => return None,
+                };
+                let index = self.bos_const(idx_expr)? as i128 * sign;
+                let (ptr_expr, index) =
+                    if matches!(op, BinOp::Add) && self.bos_vla_remaining(rhs, span).is_some() {
+                        (rhs.as_ref(), index)
+                    } else {
+                        (ptr_expr, index)
+                    };
+                let base = match &ptr_expr.kind {
+                    ExprKind::AddrOf { expr: inner } => inner.as_ref(),
+                    _ => ptr_expr,
+                };
+                let ExprKind::Ident { name } = &base.kind else {
+                    return None;
+                };
+                let ty = match self.scopes.lookup(name)? {
+                    ScopeEntry::Obj(id) => self.qual_objs.get(&id)?.clone(),
+                    ScopeEntry::Static { ty, .. } => ty.clone(),
+                    _ => return None,
+                };
+                let (elem, bound) = vla_of(&ty)?;
+                remaining(self, &elem, bound, index)
+            }
+            _ => None,
+        }
     }
 
     fn bos_is_func_ident(&self, expr: &Expr) -> bool {
@@ -8891,7 +9011,22 @@ impl Sema {
                 let mut args = args.into_iter();
                 let ptr = args.next().unwrap();
                 let otype = self.object_size_type(name, args.next().unwrap(), span)?;
-                self.check_object_size(ptr, otype, span)
+                self.check_object_size(ptr, otype, span, false)
+            }
+            "__builtin_dynamic_object_size" => {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(span.clone().into_error(anyhow!(
+                        "`{name}` takes 1 or 2 argument(s), but {} given",
+                        args.len()
+                    )));
+                }
+                let mut args = args.into_iter();
+                let ptr = args.next().unwrap();
+                let otype = match args.next() {
+                    Some(otype) => self.object_size_type(name, otype, span)?,
+                    None => 0,
+                };
+                self.check_object_size(ptr, otype, span, true)
             }
             "__builtin_prefetch" => {
                 let mut args = args.into_iter();
@@ -14363,6 +14498,30 @@ mod tests {
         let bad = "int f(void) { int a[3]; return (int)__builtin_object_size(a, 4); }";
         let err = analyze(bad).unwrap_err();
         assert!(err.to_string().contains("between 0 and 3"), "{err}");
+    }
+
+    // `__builtin_dynamic_object_size`: static answers fold like
+    // `__builtin_object_size`; a VLA's answer is a runtime value.
+    #[test]
+    fn dynamic_object_size_answers() {
+        let ok = "\
+            int glob[30];
+            int f(void) {
+                _Static_assert(__builtin_dynamic_object_size(glob, 0) == 120, \"static\");
+                _Static_assert(__builtin_dynamic_object_size(glob, 3) == 120, \"static t3\");
+                return 0;
+            }";
+        analyze(ok).unwrap();
+        let runtime = "\
+            int f(int n) {
+                int a[n];
+                _Static_assert(__builtin_dynamic_object_size(a, 0) == 20, \"runtime\");
+                return 0;
+            }";
+        assert!(analyze(runtime).is_err());
+        // but the call itself analyzes (and evaluates at run time)
+        let call = "int f(int n) { int a[n]; return (int)__builtin_dynamic_object_size(a, 0); }";
+        analyze(call).unwrap();
     }
 
     fn analyze(source: &str) -> Result<Program> {
