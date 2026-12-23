@@ -1780,6 +1780,7 @@ pub struct Sema {
     label_vm: FxHashMap<LabelId, Vec<u32>>,
     pending_vm_gotos: Vec<(LabelId, Vec<u32>, Span)>,
     current_func: Option<(FuncId, Option<CType>)>,
+    deallocator_params: FxHashMap<String, FxHashSet<usize>>,
     // Qualified object and prototype-parameter types (6.7.4), kept beside
     // the erased types in `info` so the checked program never carries them.
     qual_objs: FxHashMap<ObjId, CType>,
@@ -2559,6 +2560,64 @@ impl Sema {
             });
         }
         Ok(None)
+    }
+
+    fn malloc_deallocator(&mut self, attr: &ast::Attr) -> Result<Option<(String, usize)>> {
+        use ast::{AttrArg, AttrArgs};
+        let invalid = || {
+            attr.span.clone().into_error(anyhow!(
+                "`malloc` attribute argument 1 does not name a function"
+            ))
+        };
+        let (name, position) = match &attr.args {
+            AttrArgs::None | AttrArgs::Empty => return Ok(None),
+            AttrArgs::Ident(name) => (name, 1),
+            AttrArgs::List(args) => match args.as_slice() {
+                [AttrArg::Ident(name), AttrArg::Int(i)] => (name, *i),
+                [AttrArg::Ident(_), _] => {
+                    return Err(attr.span.clone().into_error(anyhow!(
+                        "`malloc` deallocator position is not an integer constant"
+                    )));
+                }
+                [_] | [_, _] => return Err(invalid()),
+                _ => {
+                    return Err(attr.span.clone().into_error(anyhow!(
+                        "wrong number of arguments specified for `malloc` attribute"
+                    )));
+                }
+            },
+            _ => return Err(invalid()),
+        };
+        let param = if name == "__builtin_free" {
+            Some(CType::Ptr(Box::new(CType::Void)))
+        } else {
+            match self.scopes.lookup(name) {
+                Some(ScopeEntry::Func { ty, .. }) => {
+                    ty.params.get(position.saturating_sub(1) as usize).cloned()
+                }
+                _ => return Err(invalid()),
+            }
+        };
+        if position < 1 || param.is_none() || (name == "__builtin_free" && position != 1) {
+            self.warn(
+                attr.span.clone(),
+                "`malloc` attribute argument does not refer to a deallocator parameter",
+            );
+            return Ok(None);
+        }
+        if param.and_then(|p| p.pointee().cloned()).is_none() {
+            self.warn(
+                attr.span.clone(),
+                "`malloc` attribute argument refers to a non-pointer deallocator parameter",
+            );
+            return Ok(None);
+        }
+        let name = if name == "__builtin_free" {
+            "free".to_owned()
+        } else {
+            name.clone()
+        };
+        Ok(Some((name, position as usize - 1)))
     }
 
     fn access_attr(attr: &ast::Attr, params: &[CType]) -> Result<checked::AccessAttr> {
@@ -4164,11 +4223,33 @@ impl Sema {
         let format_arg_params = Self::format_arg_attrs(&header.attrs, &header.func_attrs);
         let mut sentinel = self.info.funcs()[func_id].sentinel;
         let mut access = self.info.funcs()[func_id].access.clone();
+        let mut deallocators = self.info.funcs()[func_id].deallocators.clone();
         let mut noreturn =
             self.info.funcs()[func_id].emission.noreturn || header.func_specs.noreturn;
         let mut readonly = self.info.funcs()[func_id].emission.call_readonly;
         let mut returns_nonnull = self.info.funcs()[func_id].emission.returns_nonnull;
         for attr in header.attrs.iter().chain(&header.func_attrs) {
+            if Self::is_gnu_attr(attr, "malloc") {
+                if visible_ty.ret.as_ref().and_then(CType::pointee).is_none() {
+                    self.warn(
+                        attr.span.clone(),
+                        "`malloc` attribute only applies to pointer return types",
+                    );
+                } else if let Some(deallocator) = self.malloc_deallocator(attr)? {
+                    if inline {
+                        self.warn(
+                            attr.span.clone(),
+                            "`malloc` deallocator attribute ignored on inline function",
+                        );
+                    } else if !deallocators.contains(&deallocator) {
+                        self.deallocator_params
+                            .entry(deallocator.0.clone())
+                            .or_default()
+                            .insert(deallocator.1);
+                        deallocators.push(deallocator);
+                    }
+                }
+            }
             if Self::is_gnu_attr(attr, "access") {
                 let next = Self::access_attr(attr, &visible_ty.params)?;
                 if let Some(previous) = access.iter_mut().find(|a| a.pointer == next.pointer) {
@@ -4307,6 +4388,7 @@ impl Sema {
         func.nonnull_params.extend(nonnull_params);
         func.sentinel = sentinel;
         func.access = access;
+        func.deallocators = deallocators;
         if format_attr.is_some() {
             func.format_attr = format_attr;
         }
@@ -15176,6 +15258,30 @@ impl Sema {
         }
         for (access, extent) in access_checks {
             self.check_access_call(access, params, &checked_args, extent, &arg_spans);
+        }
+        if let Callee::Direct(id, _) = &target {
+            let name = self.info.funcs()[*id].name().to_owned();
+            for (index, arg) in checked_args.iter().enumerate() {
+                let is_deallocator = (name == "free" && index == 0)
+                    || self
+                        .deallocator_params
+                        .get(&name)
+                        .is_some_and(|indices| indices.contains(&index));
+                if is_deallocator
+                    && let CallArg::Val(arg) = arg
+                    && let ValExprKind::Call { callee: Callee::Direct(allocator, _), .. } =
+                        arg.kind()
+                {
+                    let expected = &self.info.funcs()[*allocator].deallocators;
+                    if !expected.is_empty()
+                        && !expected.iter().any(|(f, i)| *f == name && *i == index)
+                    {
+                        self.warn(arg_spans[index].clone(), format!(
+                            "`{name}` called on pointer returned from a mismatched allocation function"
+                        ));
+                    }
+                }
+            }
         }
         if forward_varargs {
             checked_args.push(CallArg::Pack);

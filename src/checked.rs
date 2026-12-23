@@ -499,6 +499,7 @@ pub struct FuncSig {
     pub(crate) format_attr: Option<FormatAttr>,
     pub(crate) sentinel: Option<u64>,
     pub(crate) access: Vec<AccessAttr>,
+    pub(crate) deallocators: Vec<(String, usize)>,
     // `nodiscard` / `warn_unused_result` from any declaration: the
     // attribute name, for the discarded-call warning (sema).
     pub(crate) nodiscard: Option<&'static str>,
@@ -883,6 +884,7 @@ impl ProgramInfo {
             format_attr: None,
             sentinel: None,
             access: Vec::new(),
+            deallocators: Vec::new(),
             nodiscard: None,
             format_arg_params: Default::default(),
             span,
