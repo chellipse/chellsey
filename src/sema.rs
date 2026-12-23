@@ -3074,13 +3074,18 @@ impl Sema {
                 return Err(err("zero vector size".into()));
             }
             let elem = ty.unqual_top().clone();
-            // gcc also accepts long double, _Float128 and pointer elements;
-            // those stay rejected here (their lowering is not implemented)
-            // rather than being silently miscompiled
+            // gcc also accepts _Float128 and pointer elements; those stay
+            // rejected here (their lowering is not implemented) rather
+            // than being silently miscompiled
             let valid_elem = !ty.is_vector()
                 && (matches!(
                     elem.unatomic(),
-                    CType::Float | CType::Double | CType::Float32 | CType::Float64 | CType::Float16
+                    CType::Float
+                        | CType::Double
+                        | CType::Float32
+                        | CType::Float64
+                        | CType::Float16
+                        | CType::LongDouble
                 ) || matches!(elem.unatomic(), CType::Int(i) if *i != IntTy::Bool));
             if !valid_elem {
                 return Err(err("invalid vector type for attribute `vector_size`".into()));
@@ -15601,7 +15606,12 @@ impl Sema {
         let l_ity = elem.unqual_top().int();
         let l_float = matches!(
             elem.unqual_top(),
-            CType::Float | CType::Double | CType::Float32 | CType::Float64 | CType::Float16
+            CType::Float
+                | CType::Double
+                | CType::Float32
+                | CType::Float64
+                | CType::Float16
+                | CType::LongDouble
         );
         let r_is_vec = r_ty.is_vector();
         let r_elem = if r_is_vec {
@@ -15612,7 +15622,12 @@ impl Sema {
         let r_ity = r_elem.unqual_top().int();
         let r_float = matches!(
             r_elem.unqual_top(),
-            CType::Float | CType::Double | CType::Float32 | CType::Float64 | CType::Float16
+            CType::Float
+                | CType::Double
+                | CType::Float32
+                | CType::Float64
+                | CType::Float16
+                | CType::LongDouble
         );
         let invalid = || Self::invalid_vector_operands(op, vec_ty, r_ty, span);
         let lane = |elems: &[CheckedVal], i: usize| -> CheckedVal {
@@ -15647,6 +15662,8 @@ impl Sema {
                 CType::Float | CType::Float32 => CType::Int(IntTy::Int),
                 CType::Double | CType::Float64 => CType::Int(IntTy::Long),
                 CType::Float16 => CType::Int(IntTy::Short),
+                // long double's same-size signed integer is __int128
+                CType::LongDouble => CType::Int(IntTy::Int128),
                 CType::Int(i) => CType::Int(match i {
                     IntTy::Char | IntTy::SChar | IntTy::UChar => IntTy::SChar,
                     IntTy::Short | IntTy::UShort => IntTy::Short,
@@ -15767,7 +15784,12 @@ impl Sema {
         let (elems, prelude) = self.vector_elems(agg, &span)?;
         let is_float = matches!(
             elem.unqual_top(),
-            CType::Float | CType::Double | CType::Float32 | CType::Float64 | CType::Float16
+            CType::Float
+                | CType::Double
+                | CType::Float32
+                | CType::Float64
+                | CType::Float16
+                | CType::LongDouble
         );
         if is_float && op == UnOp::BitNot {
             return Err(span.into_error(anyhow!("wrong type argument (`{ty}`) to unary `-`/`~`")));
