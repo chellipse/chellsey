@@ -1779,6 +1779,96 @@ fn alignof_expression_is_pedantic_only() {
 }
 
 #[test]
+fn flexible_array_member_misuse_is_pedantic_only() {
+    // The three cases that used to live in c_test_files/errors/
+    // flexible_array.c: ISO C forbids a struct with a flexible array
+    // member as an array element or a struct member, but gcc accepts
+    // both as a GNU extension (a pedantic warning only), so they are
+    // not errors/ diagnostics — the errors/ harness compiles without
+    // -pedantic-errors. The pedantic-errors rejection stays covered
+    // here instead, cross-checked against gcc when REFCC is available.
+    let s = Scratch::new("flexped");
+    let cases = [
+        (
+            "array.c",
+            "struct S { int n; char data[]; };\nint main(void) { struct S a[2]; return (int)sizeof(a); }\n",
+        ),
+        (
+            "member.c",
+            "struct Inner { int n; char data[]; };\nstruct Outer { struct Inner in; int x; };\nint main(void) { struct Outer o; return (int)sizeof(o); }\n",
+        ),
+        (
+            "typedef.c",
+            "typedef struct { int n; char data[]; } T;\nint main(void) { T a[2]; return (int)sizeof(a); }\n",
+        ),
+    ];
+    let want = "invalid use of structure with flexible array member";
+    let gcc: Option<(String, Vec<String>)> = std::env::var("REFCC").ok().map(|cc| {
+        let flags = std::env::var("REFCC_FLAGS")
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        (cc, flags)
+    });
+    for (name, src) in cases {
+        s.write(name, src);
+        let obj = s.0.join("case.o");
+        let _ = fs::remove_file(&obj);
+        // -pedantic-errors: a clean exit-1 rejection naming the misuse,
+        // never an internal error, and no object produced.
+        let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(["-std=gnu17", "-pedantic-errors", "-c", name, "-o", "case.o"])
+            .output()
+            .expect("execute compiler");
+        let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "{name}: {err}");
+        assert!(err.contains(want), "{name}: {err}");
+        assert!(
+            !err.to_lowercase().contains("internal") && !err.contains("panicked"),
+            "{name}: {err}"
+        );
+        assert!(!obj.exists(), "{name}: object written despite rejection");
+        // Plain GNU mode: the extension is accepted silently.
+        let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(["-std=gnu17", "-c", name, "-o", "case.o"])
+            .output()
+            .expect("execute compiler");
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // gcc agrees on both modes.
+        if let Some((cc, flags)) = &gcc {
+            let gcc_run = |pedantic: bool| -> Output {
+                let mut cmd = Command::new(cc);
+                cmd.current_dir(&s.0).args(flags).arg("-std=gnu17");
+                if pedantic {
+                    cmd.arg("-pedantic-errors");
+                }
+                cmd.args(["-fsyntax-only", name])
+                    .output()
+                    .expect("execute gcc")
+            };
+            let gout = gcc_run(true);
+            let gerr = String::from_utf8_lossy(&gout.stderr);
+            assert_eq!(gout.status.code(), Some(1), "gcc {name}: {gerr}");
+            assert!(gerr.contains(want), "gcc {name}: {gerr}");
+            let gout = gcc_run(false);
+            assert_eq!(
+                gout.status.code(),
+                Some(0),
+                "gcc {name}: {}",
+                String::from_utf8_lossy(&gout.stderr)
+            );
+        }
+    }
+}
+
+#[test]
 fn pedantic_diagnostics_and_warning_flags() {
     let s = Scratch::new("pedantic");
     let run_raw = |args: &[&str]| {
