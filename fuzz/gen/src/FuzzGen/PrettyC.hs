@@ -45,6 +45,7 @@ precedence (Expr _ n) = case n of
   Member {} -> 15
   Index {} -> 15
   Call _ _ -> 15
+  InitList _ -> 15
   Var _ -> 15
   Lit _ -> 15
 
@@ -110,6 +111,7 @@ raw (Expr _ node) = case node of
         TPtr _ -> True
         _ -> False
   Index base _ idxs -> prettyExprAt 15 base <> foldMap (brackets . prettyExpr) idxs
+  InitList es -> "{" <> hsep (punctuate ", " (map prettyExpr es)) <> "}"
   where
     spaceIfSame op = \case
       Expr _ (Unary op2 _) | op == op2 && op `elem` [Neg, Plus] -> " "

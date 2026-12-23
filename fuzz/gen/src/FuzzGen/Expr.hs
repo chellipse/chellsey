@@ -32,6 +32,7 @@ module FuzzGen.Expr
   , hasSideEffect
   , callsOf
   , funcSig
+  , ownGlobalWrites
   , stmtExprs
   , stmtVars
   , stmtWrites
@@ -113,6 +114,7 @@ data Node
   | Deref Expr
   | Member Expr String
   | Index Expr [Integer] [Expr]
+  | InitList [Expr]
   deriving (Eq, Show)
 
 data VarDecl = VarDecl
@@ -144,6 +146,7 @@ data Stmt
 data FuncSig = FuncSig
   { fsRet :: CType
   , fsParams :: [CType]
+  , fsWrites :: [String]
   }
   deriving (Eq, Show)
 
@@ -178,7 +181,28 @@ data FuncLoc
   deriving (Eq, Show)
 
 funcSig :: FuncDef -> FuncSig
-funcSig fn = FuncSig (tnType (fnRet fn)) [tnType tn | (_, tn) <- fnParams fn]
+funcSig fn = FuncSig (tnType (fnRet fn)) [tnType tn | (_, tn) <- fnParams fn] (ownGlobalWrites fn)
+
+-- | Names this function body writes that are neither parameters nor
+-- locals: global variables (scalar stores, array element stores, and
+-- stores through a member lvalue rooted at a global). Used for
+-- unsequenced-side-effect modelling of calls: a call may modify these.
+-- Transitive closure over callees is added by 'FuzzGen.Program.funcEnvOf'.
+ownGlobalWrites :: FuncDef -> [String]
+ownGlobalWrites fn =
+  nub [x | x <- concatMap stmtWrites (fnBody fn) ++ memberRoots ++ writesOf (fnReturn fn), x `notElem` locals]
+  where
+    locals = map fst (fnParams fn) ++ map vdName (fnVars fn)
+    memberRoots = [root | s <- concatMap allStmts (fnBody fn), SLvalueAssign lhs _ <- [s], root <- take 1 (varsOf lhs)]
+    allStmts s = s : concatMap allStmts (subStmts s)
+    subStmts = \case
+      SIf _ ts es -> ts ++ es
+      SFor _ _ b -> b
+      SSwitch _ cs d -> concatMap snd cs ++ d
+      SWhile _ b -> b
+      SDoWhile b _ -> b
+      SLabel _ s -> [s]
+      _ -> []
 
 -- | A node's position: child indices from the root, in 'children' order.
 type Path = [Int]
@@ -202,6 +226,7 @@ children (Expr _ n) = case n of
   Deref a -> [a]
   Member a _ -> [a]
   Index base _ as -> base : as
+  InitList es -> es
 
 -- | Replace the children (same count, same order as 'children').
 withChildren :: Expr -> [Expr] -> Expr
@@ -219,6 +244,7 @@ withChildren e@(Expr ty n) cs = case (n, cs) of
   (AddrOf _, [a]) -> Expr ty (AddrOf a)
   (Member _ f, [a]) -> Expr ty (Member a f)
   (Index _ dims _, b : as) | length dims >= length as -> Expr ty (Index b dims as)
+  (InitList _, es) -> Expr ty (InitList es)
   (_, []) -> e
   _ -> error "withChildren: arity mismatch"
 

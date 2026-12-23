@@ -42,7 +42,7 @@ inferTypeWith :: Target -> FuncEnv -> TypeEnv -> Expr -> Either TypeError CType
 inferTypeWith t fenv env = infer t fenv env []
 
 infer :: Target -> FuncEnv -> TypeEnv -> Path -> Expr -> Either TypeError CType
-infer t fenv env path (Expr _ node) = case node of
+infer t fenv env path (Expr ty node) = case node of
   Var x -> maybe (bad ("unbound variable " ++ x)) Right (Map.lookup x env)
   Lit s -> case literalTypeOf t s of
     Just (_, k) -> Right (TInt k)
@@ -86,7 +86,7 @@ infer t fenv env path (Expr _ node) = case node of
       isBitFieldOperand _ = False
   Call f args -> case Map.lookup f fenv of
     Nothing -> bad ("unbound function " ++ f)
-    Just (FuncSig ret ps) -> do
+    Just (FuncSig ret ps _) -> do
       when (length args /= length ps) $
         bad ("call to " ++ f ++ ": expected " ++ show (length ps) ++ " args, got " ++ show (length args))
       zipWithM_ checkArg [0 ..] (zip args ps)
@@ -157,6 +157,7 @@ infer t fenv env path (Expr _ node) = case node of
     where
       memberValueType _ (TBitField (TInt k) w) = TInt (bfPromotedKind t k w)
       memberValueType _ fty = fty
+  InitList _ -> Right ty
   Index base dims idxs -> do
     ty0 <- infer t fenv env (path ++ [0]) base
     when (arrayDims ty0 /= dims || null dims) (bad ("subscript of " ++ show ty0 ++ " (expected dims " ++ show dims ++ ")"))
@@ -281,6 +282,9 @@ checkSequencing (Expr _ node) = case node of
   AddrOf a -> case exprNode a of
     Var _ -> Right (Set.empty, Set.empty, False)
     _ -> checkSequencing a
+  InitList es -> do
+    rws <- mapM checkSequencing es
+    Right (Set.unions [r | (r, _, _) <- rws], Set.unions [w | (_, w, _) <- rws], any (\(_, _, rm) -> rm) rws)
   Member base _ -> do
     (r, w, _) <- checkSequencing base
     let derefBase = case decay (exprType base) of

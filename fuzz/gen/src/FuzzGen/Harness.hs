@@ -397,6 +397,7 @@ nodeLabel (Expr _ n) = case n of
   AddrOf _ -> "&addr"
   Deref _ -> "deref*"
   Member {} -> ".member"
+  InitList _ -> "init-list"
   Index {} -> "[]"
 
 -- | Before trusting "zero UBSan reports", show that each sanitized build

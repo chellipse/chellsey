@@ -115,6 +115,17 @@ memEnvOfWith t te0 mem0 vs = foldM step (te0, mem0) vs
         Right (EVPtr obj off _, mem') -> Right (Map.insert x ty te, Map.insert x (MVPtr obj off) mem')
         Right _ -> Left ("non-pointer initializer for " ++ x)
         Left f -> Left ("initializer of " ++ x ++ ": " ++ show f)
+      (ty, Just e@(Expr _ (InitList elems)))
+        | Just ek <- baseKindOfC ty, TArray _ _ <- ty -> do
+            vals <- mapM (evalScalarInit t te mem) (flattenInit elems)
+            if length vals > fromIntegral (arrayTotal ty)
+              then Left ("too many initializers for " ++ x)
+              else Right (Map.insert x ty te, Map.insert x (MVArr (Map.fromList (zip [0 ..] (map (convertTo t ek) vals))) (arrayTotal ty)) mem)
+        | otherwise -> do
+            let total = sizeOf t ty
+                zeros = Map.fromList [(i, 0) | i <- [0 .. total - 1]]
+            bytes <- encodeInit t te mem ty e 0 zeros
+            Right (Map.insert x ty te, Map.insert x (MVBytes bytes total) mem)
       _ -> Right (Map.insert x ty te, mem)
 
 -- | Object storage for globals: static storage duration, so arrays are
@@ -141,6 +152,61 @@ memEnvOfGlobals t vs = snd <$> foldM step (Map.empty, Map.empty) vs
       TUnion _ -> True
       TArray e _ -> isBytesTy e
       _ -> False
+
+-- | Evaluate one scalar static-initializer element in the environment of
+-- the declarations so far.
+evalScalarInit :: Target -> TypeEnv -> MemEnv -> Expr -> Either String Integer
+evalScalarInit t te mem e = case evalValFuel t 64 Map.empty te mem e of
+  Right (EVInt v _, _) -> Right v
+  Right _ -> Left "non-integer static initializer element"
+  Left f -> Left ("static initializer element: " ++ show f)
+
+flattenInit :: [Expr] -> [Expr]
+flattenInit = concatMap (\case
+  Expr _ (InitList es) -> flattenInit es
+  e -> [e])
+
+-- | Encode a static initializer into a zeroed byte map at an absolute bit
+-- position: scalars are stored little-endian, bit-fields are set bit by
+-- bit (truncated to their width), aggregates recurse by SysV layout.
+-- Short lists leave the remaining bytes zero, as C requires.
+encodeInit :: Target -> TypeEnv -> MemEnv -> CType -> Expr -> Integer -> Map Integer Integer -> Either String (Map Integer Integer)
+encodeInit t te mem = go
+  where
+    go ty e@(Expr _ node) absBit bytes = case (ty, node) of
+      (TInt k, _)
+        | absBit `mod` 8 == 0 -> do
+            v <- evalScalarInit t te mem e
+            Right (foldl (\m (i, b) -> Map.insert (absBit `div` 8 + i) b m) bytes (encodeInt t k v))
+      (TBitField (TInt k) w, _)
+        | w > 0 -> do
+            v <- evalScalarInit t te mem e
+            let valBits = convertTo t k v `mod` (2 ^ w)
+                upd m p =
+                  let bi = p `div` 8
+                      bb = p `mod` 8
+                      cur = Map.findWithDefault 0 bi m
+                      bit = (valBits `div` (2 ^ (p - absBit))) `mod` 2
+                      nb = if bit == 1 then cur + 2 ^ bb - ((cur `div` (2 ^ bb)) `mod` 2) * (2 ^ bb) else cur - ((cur `div` (2 ^ bb)) `mod` 2) * (2 ^ bb)
+                   in Map.insert bi nb m
+            Right (foldl upd bytes [absBit .. absBit + w - 1])
+      (TArray el n, InitList elems)
+        | toInteger (length elems) <= n ->
+            foldM (\b (i, elE) -> go el elE (absBit + i * sizeOf t el * 8) b) bytes (zip [0 ..] elems)
+      (TStruct fs, InitList elems)
+        | toInteger (length elems) <= toInteger (length fs) ->
+            foldM
+              ( \b ((nm, fty), elE) -> case fieldLayoutOf t ty nm of
+                  Just (bo, bio, _, _) -> go fty elE (absBit + bo * 8 + bio) b
+                  Nothing -> Left ("no such field " ++ nm)
+              )
+              bytes
+              (zip fs elems)
+      (TUnion fs, InitList elems) -> case (fs, elems) of
+        ([], []) -> Right bytes
+        ((_, fty) : _, [elE]) -> go fty elE absBit bytes
+        _ -> Left "union initializer must have exactly one element"
+      _ -> Left "mismatched static initializer"
 
 valueEnvOf :: Target -> [VarDecl] -> Either String ValueEnv
 valueEnvOf t vs = do
@@ -367,6 +433,7 @@ evalValFuel t fuel fenv tenv = ev []
       Comma a b -> do
         (_, mem1) <- ev (path ++ [0]) mem a
         ev (path ++ [1]) mem1 b
+      InitList _ -> unsupported "initializer list evaluated as an expression"
       SizeofType tn -> Right (EVInt (sizeOf t (tnType tn)) KULong, mem)
       SizeofExpr a -> case inferTypeWith t fsigs tenv a of
         Right ty -> Right (EVInt (sizeOf t ty) KULong, mem)
@@ -383,7 +450,7 @@ evalValFuel t fuel fenv tenv = ev []
             )
             (mem, [])
             (zip [0 ..] args)
-        (rv, mem2) <- evalFunc t (fuel - 1) fenv mem1 fn (reverse revVals)
+        (rv, mem2) <- evalFunc t (fuel - 1) fenv tenv mem1 fn (reverse revVals)
         Right (rv, mem2)
       IncDec fix op x -> case (Map.lookup x tenv, Map.lookup x mem) of
         (Just (TInt kx), Just (MVInt vx)) -> do
@@ -615,12 +682,15 @@ evalAddrTop t fuel fenv tenv apath mem (Expr _ node) = case node of
 -- callee's own bindings never shadow a caller object; on return, only
 -- caller objects are kept (writes through pointer parameters included),
 -- with any caller binding the callee deleted restored.
-evalFunc :: Target -> Int -> FuncMap -> MemEnv -> FuncDef -> [EvalVal] -> Either Fault (EvalVal, MemEnv)
-evalFunc t fuel fenv callerMem fn argVals = do
+evalFunc :: Target -> Int -> FuncMap -> TypeEnv -> MemEnv -> FuncDef -> [EvalVal] -> Either Fault (EvalVal, MemEnv)
+evalFunc t fuel fenv callerTenv callerMem fn argVals = do
   paramList <- mapM convertParam (zip (fnParams fn) argVals)
   let paramEnv = [(p, tnType tn) | (p, tn) <- fnParams fn]
       varEnv = [(vdName v, tnType (vdTypeName v)) | v <- fnVars fn]
-      tenv' = Map.fromList (paramEnv ++ varEnv)
+      -- The callee also sees the caller's types (globals), shadowed by its
+      -- own parameters and locals (generator names are unique, so this is
+      -- only a formality).
+      tenv' = Map.union (Map.fromList (paramEnv ++ varEnv)) callerTenv
   (_, localMem) <-
     either (Left . Unsupported []) Right $
       memEnvOfWith t (Map.fromList paramEnv) (Map.fromList paramList) (fnVars fn)

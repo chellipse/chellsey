@@ -77,6 +77,7 @@ allProgExprs p =
 -- | Each probe prints the index of its static type in 'probeTypes'.
 data ProbeProgram = ProbeProgram
   { probeFuncs :: [FuncDef]
+  , probeGlobals :: [VarDecl]
   , probeVars :: [VarDecl]
   , probeExprs :: [Expr]
   }
@@ -97,7 +98,15 @@ funcMapOf :: [FuncDef] -> FuncMap
 funcMapOf fs = Map.fromList [(fnName f, f) | f <- fs]
 
 funcEnvOf :: [FuncDef] -> FuncEnv
-funcEnvOf fs = Map.fromList [(fnName f, funcSig f) | f <- fs]
+funcEnvOf fs = go Map.empty fs
+  where
+    -- Each signature's write set is the function's own global writes
+    -- plus, transitively, its callees' (helpers form a DAG in list order).
+    go env [] = env
+    go env (f : rest) =
+      let called = nub (concatMap stmtCalls (fnBody f) ++ callsOf (fnReturn f))
+          writes = nub (ownGlobalWrites f ++ concatMap (\c -> maybe [] fsWrites (Map.lookup c env)) called)
+       in go (Map.insert (fnName f) ((funcSig f) {fsWrites = writes}) env) rest
 
 typeEnvOf :: [VarDecl] -> TypeEnv
 typeEnvOf vs = Map.fromList [(vdName v, tnType (vdTypeName v)) | v <- vs]
@@ -107,7 +116,7 @@ typeEnvOf vs = Map.fromList [(vdName v, tnType (vdTypeName v)) | v <- vs]
 -- initializer, and every statement.
 checkProgram :: Target -> Program -> Either String ()
 checkProgram t (Program fs gs vs ss) = do
-  fenv <- foldM checkFunc Map.empty fs
+  fenv <- foldM (checkFunc (typeEnvOf gs)) Map.empty fs
   checkVars "global" Map.empty gs
   checkVars "main" (typeEnvOf gs) vs
   when (any (`elem` map vdName gs) (map vdName vs)) (Left "global/local name collision")
@@ -130,12 +139,13 @@ checkProgram t (Program fs gs vs ss) = do
               case (tnType tn, decay (exprType e)) of
                 (TInt _, TInt _) -> pure ()
                 (TPtr pty, TPtr ety) | pty == ety -> pure ()
+                (ty, _) | exprType e == ty -> pure ()
                 (ty, ety) -> Left (scope ++ " initializer of " ++ x ++ ": " ++ show ety ++ " for " ++ show ty)
             pure (Map.insert x (tnType tn) tenv)
         )
         base
         decls
-    checkFunc fenv fn = do
+    checkFunc gtenv fenv fn = do
       let name = fnName fn
       when (name `elem` reserved) (Left ("reserved function name " ++ name))
       when (Map.member name fenv) (Left ("duplicate function " ++ name))
@@ -157,9 +167,9 @@ checkProgram t (Program fs gs vs ss) = do
           TStruct _ -> pure ()
           TUnion _ -> pure ()
           ty -> Left (name ++ "/" ++ p ++ ": unsupported parameter " ++ show ty)
-      checkVars name (Map.fromList [(p, tnType tn) | (p, tn) <- fnParams fn]) (fnVars fn)
+      checkVars name (Map.fromList [(p, tnType tn) | (p, tn) <- fnParams fn] `Map.union` gtenv) (fnVars fn)
       when (any ((`elem` pnames) . vdName) (fnVars fn)) (Left (name ++ ": local shadows parameter"))
-      let tenv = Map.fromList [(p, tnType tn) | (p, tn) <- fnParams fn] `Map.union` typeEnvOf (fnVars fn)
+      let tenv = (Map.fromList [(p, tnType tn) | (p, tn) <- fnParams fn] `Map.union` typeEnvOf (fnVars fn)) `Map.union` gtenv
       checkStmts fenv False tenv False False True [] (fnBody fn)
       checkE fenv tenv (name ++ " return") (fnReturn fn)
       case (tnType (fnRet fn), decay (exprType (fnReturn fn))) of
@@ -434,9 +444,9 @@ genFuncs env0 = do
             inits <- fieldInitStmts env0 (Expr sty (Var nm)) sty
             pure ([decl], inits)
       let allLocals = locals ++ arrDecls ++ ptrLocalDecls ++ structDecls
-          fenvList = [(fnName f, funcSig f) | f <- earlier]
+          fenvList = Map.toList (funcEnvOf earlier)
           fenv = funcEnvOf earlier
-          varList = [(p, tnType tn) | (p, tn) <- params] ++ [(vdName v, tnType (vdTypeName v)) | v <- allLocals]
+          varList = [(p, tnType tn) | (p, tn) <- params] ++ [(vdName v, tnType (vdTypeName v)) | v <- allLocals] ++ envVars env0
           assignable = [(x, k) | (x, TInt k) <- varList]
           ptrListFn = [(x, k) | (x, TPtr (TInt k)) <- varList]
           tenv = Map.fromList varList
@@ -902,6 +912,32 @@ genStructs env0 = do
         ]
   pure (decls ++ [arrDecl] ++ ptrDecls, fieldInits ++ copyInits ++ overInits, [("st0", styA), ("st1", styA), ("stu0", styU)], [("sarr0", styA, 2)], [("sp0", styA), ("sp1", styA), ("spu0", styU)])
 
+-- | A static initializer expression for a global of the given type:
+-- a literal for scalars and bit-fields, a brace list for aggregates
+-- (a union initializes its first member, as C requires).
+genStaticInit :: Env -> CType -> Gen Expr
+genStaticInit env0 = go
+  where
+    t = envTarget env0
+    scalar k = do
+      v <- frequency [(6, genValue t k), (1, genValue t KLLong)]
+      genInitializer env0 v
+    go = \case
+      TInt k -> scalar k
+      TBitField (TInt k) _ -> scalar k
+      TArray el n -> do
+        es <- replicateM (fromIntegral n) (go el)
+        pure (Expr (TArray el n) (InitList es))
+      sty@(TStruct fs) -> do
+        es <- mapM (go . snd) fs
+        pure (Expr sty (InitList es))
+      sty@(TUnion fs) -> case fs of
+        (_, fty) : _ -> do
+          e <- go fty
+          pure (Expr sty (InitList [e]))
+        [] -> pure (Expr sty (InitList []))
+      _ -> pure (lit t KInt 0)
+
 -- | Generate small globals: a few scalars with literal initializers (constant
 -- expressions, as static storage requires), a few 1-D/2-D arrays (left
 -- zero-initialized by static storage), and sometimes a pointer global
@@ -924,16 +960,23 @@ genGlobals env0 = do
     dims <- genDims
     ws <- genSpelling ek
     let name = "garr" ++ show i
-    pure (VarDecl name (TypeName ws (mkArrayType ek dims)) Nothing False, (name, ek, dims))
+        aty = mkArrayType ek dims
+    useInit <- frequency [(1, pure True), (1, pure False)]
+    ini <- if useInit then Just <$> genStaticInit env0 aty else pure Nothing
+    pure (VarDecl name (TypeName ws aty) ini False, (name, ek, dims))
   styG <- genStructType 1
   styGA <- genStructType 1
+  gInit <- frequency [(1, pure True), (1, pure False)]
+  gaInit <- frequency [(1, pure True), (1, pure False)]
+  gstIni <- if gInit then Just <$> genStaticInit env0 styG else pure Nothing
+  gsaIni <- if gaInit then Just <$> genStaticInit env0 (TArray styGA 2) else pure Nothing
   let scalarDecls = [d | (d, _) <- scalarInfos]
       scalarList = [s | (_, s) <- scalarInfos]
       arrDecls = [d | (d, _) <- arrInfos]
       arrList = [a | (_, a) <- arrInfos]
       structDecls =
-        [ VarDecl "gst0" (typeName styG) Nothing False
-        , VarDecl "gsarr0" (typeName (TArray styGA 2)) Nothing False
+        [ VarDecl "gst0" (typeName styG) gstIni False
+        , VarDecl "gsarr0" (typeName (TArray styGA 2)) gsaIni False
         ]
   usePtr <- frequency [(1, pure True), (1, pure False)]
   let arr1d = [(a, ek, n) | (a, ek, [n]) <- arrList]
@@ -999,11 +1042,15 @@ genArraysAndPtrs env0 scalars gScalars gArrs = do
 genProgram :: Target -> GenConfig -> Gen (Either String GenResult)
 genProgram t cfg = do
   let env0 = Env t cfg [] [] False False [] (cfgMaxDepth cfg) 0
-  mFuncs <- genFuncs env0
+  -- Globals are generated first so helper functions can read and write
+  -- them (their bodies see the global variables in scope).
+  (globals, gArrs, gScalars, gStructs, gStructArrs) <- genGlobals env0
+  let globalVars = [(vdName v, tnType (vdTypeName v)) | v <- globals]
+      funcEnv0 = env0 {envVars = globalVars, envMutable = gScalars}
+  mFuncs <- genFuncs funcEnv0
   case mFuncs of
     Left err -> pure (Left err)
     Right funcs0 -> do
-      (globals, gArrs, gScalars, gStructs, gStructArrs) <- genGlobals env0
       scalarVars <- genVars env0
       let assignableLocal = [(vdName v, k) | v <- scalarVars, TInt k <- [tnType (vdTypeName v)]]
           assignable = gScalars ++ assignableLocal
@@ -1013,7 +1060,7 @@ genProgram t cfg = do
           structVarsAll = gStructs ++ structVarsL
           structArrsAll = gStructArrs ++ structArrsL
           fenv = funcEnvOf funcs0
-          fenvList = [(fnName f, funcSig f) | f <- funcs0]
+          fenvList = Map.toList fenv
           fmap0 = funcMapOf funcs0
           env =
             env0
@@ -1146,7 +1193,11 @@ genProgram t cfg = do
       where
         go fm _ _ acc evs mut 0 = pure (Right (fm, reverse acc, evs, mut))
         go fm ve li acc evs mut remN = do
-          let counters = [(x, k) | (x, k) <- assignable, k `elem` [KInt, KUInt, KLong, KULong, KLLong, KULLong, KShort, KUShort]]
+          -- Loop counters must be variables no call can write: the body is
+          -- generated without the counter, but a helper call could still
+          -- write it if it is a global the helper assigns.
+          let callWrites = nub (concatMap fsWrites (Map.elems fenv))
+              counters = [(x, k) | (x, k) <- assignable, k `elem` [KInt, KUInt, KLong, KULong, KLLong, KULLong, KShort, KUShort], x `notElem` callWrites]
               structCopyDsts =
                 [ (nm, sty)
                 | (nm, sty) <- structVars
@@ -1434,7 +1485,9 @@ genProbeProgram env prog = do
     ty <- elements (map TInt [KInt, KLong, KULong] ++ pointerTypes penv)
     depth <- choose (1, 4)
     genExpr penv {envDepth = depth} ty
-  let subs = [s | e <- progExprs prog ++ extra, (_, s) <- universe e, not (isBfProbeExcluded s)]
+  let subs = [s | e <- progExprs prog ++ extra, (_, s) <- universe e, not (isBfProbeExcluded s), not (isInitListNode s)]
+      isInitListNode (Expr _ (InitList _)) = True
+      isInitListNode _ = False
       -- gcc's _Generic on a bare bit-field (or unary op on one) does not
       -- report the promoted type for rank>=int declared kinds, so those
       -- nodes are excluded from the probe set (their parents still match).
@@ -1452,7 +1505,7 @@ genProbeProgram env prog = do
       isBitFieldOfBase base f = case fieldTypeOf (pointeeOf (decay (exprType base))) f of
         Just (TBitField _ _) -> True
         _ -> False
-  pure (ProbeProgram (progFuncs prog) vars (nub subs))
+  pure (ProbeProgram (progFuncs prog) (progGlobals prog) vars (nub subs))
 
 -- | The static type each probe should report: its type after lvalue
 -- conversion, which for these expressions is array decay.
@@ -1628,7 +1681,7 @@ renderProgram p@(Program fs gs vs ss) =
 renderProbeProgram :: ProbeProgram -> String
 renderProbeProgram pp =
   renderDoc
-    ( vsep (prelude ++ defDocsFor (map (tnType . vdTypeName) (probeVars pp) ++ funcTypeSources (probeFuncs pp) ++ typeNamesInExprs (probeExprs pp)) ++ map funcDoc (probeFuncs pp) ++ [mainDoc (probeVars pp) (map probe (probeExprs pp))])
+    ( vsep (prelude ++ defDocsFor (map (tnType . vdTypeName) (probeVars pp) ++ funcTypeSources (probeFuncs pp) ++ typeNamesInExprs (probeExprs pp)) ++ map (\v -> "static" <+> declDoc v) (probeGlobals pp) ++ [""] ++ map funcDoc (probeFuncs pp) ++ [mainDoc [v | v <- probeVars pp, vdName v `notElem` map vdName (probeGlobals pp)] (map probe (probeExprs pp))])
         <> line
     )
   where

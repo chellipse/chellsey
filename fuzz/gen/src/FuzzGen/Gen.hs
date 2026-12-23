@@ -78,10 +78,11 @@ deeper env = env {envDepth = envDepth env - 1}
 noEffects :: Env -> Env
 noEffects env = env {envAllowEffects = False}
 
--- | Only callees with all-integer parameters: such calls cannot store
--- through a pointer into the caller, so they are effect-free observations.
+-- | Only callees with all-integer parameters and no global writes: such
+-- calls cannot store through a pointer into the caller nor modify any
+-- global, so they are effect-free observations.
 withoutPtrCalls :: Env -> Env
-withoutPtrCalls env = env {envFuncs = [(f, s) | (f, s) <- envFuncs env, all isIntTy (fsParams s)]}
+withoutPtrCalls env = env {envFuncs = [(f, s) | (f, s) <- envFuncs env, all isIntTy (fsParams s), null (fsWrites s)]}
   where
     isIntTy = \case
       TInt _ -> True
@@ -101,6 +102,12 @@ containsPtrCall env e =
     isPtrTy = \case
       TPtr _ -> True
       _ -> False
+
+-- | Global variables written by calls inside the expression (transitively,
+-- via 'fsWrites'): the unsequenced other side must not use them at all.
+callGlobalWriteVars :: Env -> Expr -> [String]
+callGlobalWriteVars env e =
+  nub [w | (_, Expr _ (Call f _)) <- universe e, Just sig <- [lookup f (envFuncs env)], w <- fsWrites sig]
 
 -- | Variables occurring in pointer arguments of pointer-parameter calls
 -- inside the expression: the callee may write the objects they denote
@@ -127,7 +134,7 @@ ptrCallArgVars env e =
 -- pointee is unknown here), and no dereference.
 otherSideEnv :: Env -> Expr -> Env
 otherSideEnv env a =
-  let e1 = noEffects (excludeVars (writesOf a ++ ptrCallArgVars env a) env)
+  let e1 = noEffects (excludeVars (writesOf a ++ ptrCallArgVars env a ++ callGlobalWriteVars env a) env)
       dropObjVars e =
         e
           { envVars = [(x, ty) | (x, ty) <- envVars e, not (isObjVar ty)]
@@ -608,7 +615,7 @@ castFrom env k = do
 genCall :: Env -> [(String, FuncSig)] -> Gen Expr
 genCall env fs0 = do
   let fs = [(f, sig) | (f, sig) <- fs0, all paramSat (fsParams sig)]
-  (f, FuncSig ret ps) <- elements fs
+  (f, FuncSig ret ps _) <- elements fs
   let argDepth = if length ps > 4 then min (envDepth env) 1 else min (envDepth env) 2
       argEnv = env {envDepth = argDepth, envCallBudget = envCallBudget env - 1}
   args <- genArgs argEnv ps
@@ -644,7 +651,7 @@ genCall env fs0 = do
                   -- Pointer/struct arguments are read-free formations; generate
                   -- them from the full environment (pure choices only), but
                   -- still excluding variables the effectful arg may write.
-                  excluded = writesOf effArg ++ ptrCallArgVars aenv effArg
+                  excluded = writesOf effArg ++ ptrCallArgVars aenv effArg ++ callGlobalWriteVars aenv effArg
                   ptrEnv =
                     aenv
                       { envAllowEffects = False
