@@ -1242,9 +1242,23 @@ pub enum ParsedBase {
     Typedef(String, Quals),
     Record { quals: Quals, spec: Rc<RecordSpec> },
     Enum { quals: Quals, spec: Rc<EnumSpec> },
+    Typeof { quals: Quals, spec: Rc<TypeofSpec> },
     AtomicSpec { quals: Quals, spec: Rc<AtomicSpec> },
     AtomicQual { quals: Quals, base: Box<ParsedBase> },
     Auto(Quals),
+}
+
+#[derive(Debug)]
+pub struct TypeofSpec {
+    pub operand: TypeofOperand,
+    pub unqual: bool,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub enum TypeofOperand {
+    Type(ParsedType),
+    Expr(Expr),
 }
 
 #[derive(Debug)]

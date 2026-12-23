@@ -883,6 +883,7 @@ impl Parser {
         // specifiers may join it
         let mut typedef_name: Option<String> = None;
         let mut atomic_spec: Option<Rc<AtomicSpec>> = None;
+        let mut typeof_spec = None;
         let mut atomic_qual = false;
         // the function specifiers (6.7.4), in any position and any number of
         // times; sema decides where each is allowed
@@ -921,6 +922,7 @@ impl Parser {
                     || record.is_some()
                     || enumeration.is_some()
                     || atomic_spec.is_some()
+                    || typeof_spec.is_some()
                     || base.is_some()
                     || signed.is_some()
                     || short
@@ -969,6 +971,28 @@ impl Parser {
                 Kw::_const => quals |= Quals::CONST,
                 Kw::volatile => quals |= Quals::VOLATILE,
                 Kw::restrict => quals |= Quals::RESTRICT,
+                Kw::_typeof | Kw::typeof_unqual => {
+                    if typeof_spec.is_some() {
+                        return Err(self.error("two base types in one specifier run"));
+                    }
+                    let unqual = *kw == Kw::typeof_unqual;
+                    let lo = self.cursor;
+                    self.consume(1);
+                    let is_type = self.type_name_ahead();
+                    self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+                    let operand = if is_type {
+                        TypeofOperand::Type(self.nested("type name", Self::parse_type_name)?)
+                    } else {
+                        TypeofOperand::Expr(self.nested("expression", Self::parse_expr)?)
+                    };
+                    self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                    typeof_spec = Some(Rc::new(TypeofSpec {
+                        operand,
+                        unqual,
+                        span: self.spanned(lo),
+                    }));
+                    continue;
+                }
                 Kw::_Atomic => {
                     if self
                         .peek2()
@@ -1097,7 +1121,13 @@ impl Parser {
                 b
             }
         };
-        if let Some(spec) = atomic_spec {
+        let exclusive = typeof_spec.map(|spec| ParsedBase::Typeof { quals: Quals::NONE, spec });
+        let exclusive = match (exclusive, atomic_spec) {
+            (Some(_), Some(_)) => return Err(self.error("two base types in one specifier run")),
+            (Some(base), None) => Some(base),
+            (None, spec) => spec.map(|spec| ParsedBase::AtomicSpec { quals: Quals::NONE, spec }),
+        };
+        if let Some(exclusive) = exclusive {
             if enumeration.is_some()
                 || record.is_some()
                 || typedef_name.is_some()
@@ -1115,7 +1145,7 @@ impl Parser {
                 }
                 storage = Some(StorageClass::Auto);
             }
-            let base = wrap_atomic(ParsedBase::AtomicSpec { quals: Quals::NONE, spec });
+            let base = wrap_atomic(exclusive);
             return Ok((check_tl(storage)?, func_specs, base, quals, attrs, aligns));
         }
         if let Some(spec) = enumeration {
@@ -2978,6 +3008,7 @@ fn qualified_base(quals: Quals, base: ParsedBase) -> ParsedBase {
         ParsedBase::Type(ty) => ParsedBase::Type(CType::qualified(quals, ty)),
         ParsedBase::Record { spec, .. } => ParsedBase::Record { quals, spec },
         ParsedBase::Enum { spec, .. } => ParsedBase::Enum { quals, spec },
+        ParsedBase::Typeof { spec, .. } => ParsedBase::Typeof { quals, spec },
         ParsedBase::AtomicSpec { spec, .. } => ParsedBase::AtomicSpec { quals, spec },
         ParsedBase::AtomicQual { base, .. } => ParsedBase::AtomicQual { quals, base },
         ParsedBase::Auto(_) => ParsedBase::Auto(quals),

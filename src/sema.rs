@@ -1130,7 +1130,7 @@ impl Sema {
                     let enumeration = self.resolve_enum(&spec, true)?;
                     self.apply_mode_attrs(CType::Enum(enumeration), &attrs)?;
                 }
-                ExtDeclKind::Decl(items, aligns) => {
+                ExtDeclKind::Decl(mut items, aligns) => {
                     if items
                         .first()
                         .is_some_and(|i| matches!(i.ty.base, ParsedBase::Auto(_)))
@@ -1158,6 +1158,7 @@ impl Sema {
                         }
                     }
                     let (has_alignas, explicit_align) = self.resolve_align_specs(aligns)?;
+                    self.resolve_decl_typeof(&mut items, VlaCtx::Constant)?;
                     for item in items {
                         if item.storage.class == Some(StorageClass::Typedef) {
                             if has_alignas {
@@ -1170,7 +1171,7 @@ impl Sema {
                         }
                         // `F f;` for a function typedef `F` declares a function
                         // (6.7.2p3) though its declarator derives nothing.
-                        let func_header = self.typedef_func_header(&item);
+                        let func_header = self.base_func_header(&item);
                         // Function declarators are validated in `declare_func`;
                         // objects are validated here, at file scope.
                         if func_header.is_none()
@@ -2316,6 +2317,10 @@ impl Sema {
                 let enumeration = self.resolve_enum(&spec, false)?;
                 Ok(CType::qualified(quals, CType::Enum(enumeration)))
             }
+            ParsedBase::Typeof { quals, spec } => {
+                let ty = self.resolve_typeof(&spec)?;
+                Ok(qualify_typedef(quals, ty))
+            }
             ParsedBase::AtomicSpec { quals, spec } => {
                 let atomic_ty = if let Some(cached) = self.atomic_specs.get(&spec.id) {
                     cached.clone()
@@ -2344,6 +2349,51 @@ impl Sema {
                 .clone()
                 .into_error(anyhow!("`auto` type inference is not allowed here"))),
         }
+    }
+
+    fn resolve_typeof(&mut self, spec: &ast::TypeofSpec) -> Result<CType> {
+        let ty = match &spec.operand {
+            ast::TypeofOperand::Type(ty) => self.resolve_type(ty.clone(), &spec.span)?,
+            ast::TypeofOperand::Expr(expr) => {
+                let outer = std::mem::replace(&mut self.unevaluated, true);
+                let ty = self.type_uneval_operand(expr.clone(), "typeof");
+                self.unevaluated = outer;
+                let ty = ty?;
+                if ty.is_vm() && !outer && self.vla_ctx == VlaCtx::Block {
+                    let (effect, eval_ty) = self.eval_vm_operand(expr.clone(), ty, &spec.span)?;
+                    if let Some(effect) = effect {
+                        let zero = ValExpr::int_lit(0, SIZE_T, spec.span.clone());
+                        let init = ValExpr::comma(effect, zero, spec.span.clone());
+                        self.push_vla_bound(init, spec.span.clone());
+                    }
+                    eval_ty
+                } else {
+                    ty
+                }
+            }
+        };
+        Ok(if spec.unqual { typeof_unqual(ty) } else { ty })
+    }
+
+    // A shared specifier is resolved before any of its declarators enter scope.
+    fn resolve_decl_typeof(&mut self, items: &mut [InitDeclarator], ctx: VlaCtx) -> Result<()> {
+        let Some(first) = items.first() else {
+            return Ok(());
+        };
+        let base = match &first.ty.base {
+            ParsedBase::AtomicQual { base, .. } => base.as_ref(),
+            base => base,
+        };
+        if matches!(base, ParsedBase::Typeof { .. }) {
+            let outer = std::mem::replace(&mut self.vla_ctx, ctx);
+            let ty = self.resolve_base(first.ty.base.clone(), &first.span);
+            self.vla_ctx = outer;
+            let resolved = ParsedBase::Type(ty?);
+            for item in items {
+                item.ty.base = resolved.clone();
+            }
+        }
+        Ok(())
     }
 
     // The type a struct/union specifier denotes (N3220 6.7.3.4). A body, or
@@ -3283,20 +3333,31 @@ impl Sema {
             )),
             None if !evaluated => Ok(ArrayLen::Var(None)),
             None => {
-                let (func, _) = self.current_func.clone().expect("a block is in a function");
-                let ulong = CType::Int(IntTy::ULong);
-                let bound = self.info.insert_local(
-                    func,
-                    String::new(),
-                    ObjectTy::Scalar(erase_scalar(&ulong)),
-                    span.clone(),
-                );
-                let init = convert_val(checked, ulong).val;
-                let decl = LocalDecl::scalar(bound, ScalarTy::Int(IntTy::ULong), Some(init), span);
-                self.vla_bounds.push(decl);
+                let init = convert_val(checked, CType::Int(SIZE_T)).val;
+                let bound = self.push_vla_bound(init, span);
                 Ok(ArrayLen::Var(Some(bound)))
             }
         }
+    }
+
+    fn push_vla_bound(&mut self, init: ValExpr, span: Span) -> ObjId {
+        let (func, _) = self
+            .current_func
+            .as_ref()
+            .expect("a block is in a function");
+        let bound = self.info.insert_local(
+            *func,
+            String::new(),
+            ObjectTy::Scalar(ScalarCType::Int(SIZE_T)),
+            span.clone(),
+        );
+        self.vla_bounds.push(LocalDecl::scalar(
+            bound,
+            ScalarTy::Int(SIZE_T),
+            Some(init),
+            span,
+        ));
+        bound
     }
 
     // ----- label gathering & statements ------------------------------------
@@ -3568,24 +3629,25 @@ impl Sema {
         }
     }
 
-    // The function header a bare declarator over a function typedef denotes
+    // The function header a bare declarator over a function type denotes
     // (`F f;` for `typedef int F(int);`), synthesized from the already
     // resolved — and already parameter-adjusted — signature with concrete
     // bases, for `declare_func` to resolve and register as usual. `None`
     // for every other declarator, including a qualified function typedef,
     // which the object path rejects as a function-pointer type (TBD).
-    fn typedef_func_header(&self, item: &InitDeclarator) -> Option<FuncHeader> {
+    fn base_func_header(&self, item: &InitDeclarator) -> Option<FuncHeader> {
         if !item.ty.derived.is_empty() {
             return None;
         }
-        let ParsedBase::Typedef(name, quals) = &item.ty.base else {
-            return None;
-        };
-        if !quals.is_empty() {
-            return None;
-        }
-        let ScopeEntry::Typedef(ty) = self.scopes.lookup(name)? else {
-            return None;
+        let ty = match &item.ty.base {
+            ParsedBase::Type(ty) => ty,
+            ParsedBase::Typedef(name, quals) if quals.is_empty() => {
+                let ScopeEntry::Typedef(ty) = self.scopes.lookup(name)? else {
+                    return None;
+                };
+                ty
+            }
+            _ => return None,
         };
         let CType::Func(sig) = ty.unqual_top() else {
             return None;
@@ -3638,7 +3700,10 @@ impl Sema {
         for spec in aligns {
             let align = match spec.kind {
                 AlignSpecKind::Type(parsed) => {
-                    let ty = self.resolve_type(parsed, &spec.span)?;
+                    let previous = std::mem::replace(&mut self.unevaluated, true);
+                    let ty = self.resolve_type(parsed, &spec.span);
+                    self.unevaluated = previous;
+                    let ty = ty?;
                     if matches!(ty.unqual_top(), CType::Func(_)) {
                         return Err(spec.span.into_error(anyhow!(
                             "invalid application of `alignas` to a function type"
@@ -3681,7 +3746,7 @@ impl Sema {
     fn declare_locals(
         &mut self,
         func: FuncId,
-        declarators: Vec<InitDeclarator>,
+        mut declarators: Vec<InitDeclarator>,
         aligns: Vec<AlignSpec>,
     ) -> Result<Vec<LocalDecl>> {
         if declarators
@@ -3702,7 +3767,9 @@ impl Sema {
             }
         }
         let (has_alignas, explicit_align) = self.resolve_align_specs(aligns)?;
-        let mut out = Vec::with_capacity(declarators.len());
+        let pending = self.vla_bounds.len();
+        self.resolve_decl_typeof(&mut declarators, VlaCtx::Block)?;
+        let mut out = self.vla_bounds.split_off(pending);
         for item in declarators {
             if item.storage.class == Some(StorageClass::Typedef) {
                 if has_alignas {
@@ -3717,7 +3784,7 @@ impl Sema {
                 out.extend(self.vla_bounds.drain(pending..));
                 continue;
             }
-            if let Some(header) = self.typedef_func_header(&item) {
+            if let Some(header) = self.base_func_header(&item) {
                 if has_alignas {
                     return Err(item.span.into_error(anyhow!(
                         "alignment specifier is not allowed on a function declaration"
@@ -5915,7 +5982,7 @@ impl Sema {
                                 let is_func = matches!(
                                     item.ty.derived.first(),
                                     Some(Derived::Func { .. })
-                                ) || this.typedef_func_header(item).is_some();
+                                ) || this.base_func_header(item).is_some();
                                 if bad_storage || is_func {
                                     this.warn_pedantic(
                                         item.span.clone(),
@@ -8580,14 +8647,14 @@ impl Sema {
         }
     }
 
-    // Type an unevaluated `sizeof` operand without retaining checked IR or
+    // Type an unevaluated operand without retaining checked IR or
     // performing lvalue conversion / array decay (N3220 6.3.2.1p3–p4, 6.5.4.5).
-    fn type_uneval_operand(&mut self, expr: Expr) -> Result<CType> {
+    fn type_uneval_operand(&mut self, expr: Expr, op: &str) -> Result<CType> {
         let span = expr.span;
         match expr.kind {
             ExprKind::Generic { ctrl, ctrl_span, assocs } => {
                 let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
-                self.type_uneval_operand(selected)
+                self.type_uneval_operand(selected, op)
             }
             ExprKind::Ident { name } => match self.func_name_ty(&name, &span)? {
                 Some((_, _, ty)) => Ok(ty),
@@ -8596,10 +8663,12 @@ impl Sema {
                     Some(ScopeEntry::Func { ty, .. }) => Ok(CType::Func(Box::new(ty.func_ty()))),
                     Some(ScopeEntry::Obj(obj_id)) => {
                         let ty = self.qual_objs[obj_id].clone();
-                        Ok(match self.local_aligns.get(obj_id) {
-                            Some(&a) => CType::aligned(a, ty),
-                            None => ty,
-                        })
+                        Ok(
+                            match self.local_aligns.get(obj_id).filter(|_| op != "typeof") {
+                                Some(&a) => CType::aligned(a, ty),
+                                None => ty,
+                            },
+                        )
                     }
                     Some(ScopeEntry::ProtoParam(decl_id)) => Ok(self.qual_decls[decl_id].clone()),
                     Some(ScopeEntry::Typedef(_)) => {
@@ -8608,14 +8677,16 @@ impl Sema {
                     Some(ScopeEntry::Enum { ty, .. }) => Ok(CType::Int(*ty)),
                     Some(ScopeEntry::Static { id, ty }) => {
                         let ty = ty.clone();
-                        Ok(match self.static_aligns.get(id) {
-                            Some(&(strict, attr)) => {
-                                let req = strict.max(attr);
-                                let align = ty.layout().map_or(req, |l| l.align.max(req));
-                                CType::aligned(align, ty)
-                            }
-                            None => ty,
-                        })
+                        Ok(
+                            match self.static_aligns.get(id).filter(|_| op != "typeof") {
+                                Some(&(strict, attr)) => {
+                                    let req = strict.max(attr);
+                                    let align = ty.layout().map_or(req, |l| l.align.max(req));
+                                    CType::aligned(align, ty)
+                                }
+                                None => ty,
+                            },
+                        )
                     }
                     Some(ScopeEntry::AutoSelf) => Err(span.into_error(anyhow!(
                         "cannot use `auto` object `{name}` in its own initializer"
@@ -8627,10 +8698,10 @@ impl Sema {
                 let (place, align) =
                     self.check_member_with_align(*inner, &name, arrow, span.clone())?;
                 if place.place.bits().is_some() {
-                    return Err(span.into_error(anyhow!("`sizeof` applied to a bit-field")));
+                    return Err(span.into_error(anyhow!("`{op}` applied to a bit-field")));
                 }
                 let ty = place.ty.into_ctype();
-                Ok(match align {
+                Ok(match align.filter(|_| op != "typeof") {
                     Some(a) => CType::aligned(a, ty),
                     None => ty,
                 })
@@ -8720,7 +8791,7 @@ impl Sema {
         )))
     }
 
-    fn eval_vla_sizeof_operand(
+    fn eval_vm_operand(
         &mut self,
         operand: Expr,
         fallback_ty: CType,
@@ -8730,13 +8801,13 @@ impl Sema {
         match operand.kind {
             ExprKind::Generic { ctrl, ctrl_span, assocs } => {
                 let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &expr_span)?;
-                self.eval_vla_sizeof_operand(selected, fallback_ty, span)
+                self.eval_vm_operand(selected, fallback_ty, span)
             }
             // A plain VLA identifier has no side effects and its bounds are
             // already in `fallback_ty`; skipping decay also keeps `sizeof` of
             // a `register` VLA valid.
-            ExprKind::Ident { .. } => Ok((None, fallback_ty)),
-            ExprKind::Deref { expr: inner } => {
+            ExprKind::Ident { .. } if fallback_ty.is_runtime_array() => Ok((None, fallback_ty)),
+            ExprKind::Deref { expr: inner } if fallback_ty.is_runtime_array() => {
                 let place = self.check_deref(*inner, expr_span.clone())?;
                 let ty = place.ty.into_ctype();
                 let ptr = ValExpr::array_decay(place.place, expr_span.clone());
@@ -8745,9 +8816,14 @@ impl Sema {
             }
             _ => match self.check_maybe_void(operand)? {
                 CheckedOptVal::Val(v) => {
-                    Ok((Some(VoidExpr::discard(v.val, span.clone())), fallback_ty))
+                    let ty = if fallback_ty.is_runtime_array() {
+                        fallback_ty
+                    } else {
+                        qualify_typedef(fallback_ty.quals(), v.to_ctype())
+                    };
+                    Ok((Some(VoidExpr::discard(v.val, span.clone())), ty))
                 }
-                _ => unreachable!("an array operand decays to a pointer value"),
+                _ => unreachable!("a variably modified operand converts to a pointer value"),
             },
         }
     }
@@ -8757,7 +8833,7 @@ impl Sema {
         // array type is evaluated after all (6.5.4.5p2)
         let operand = inner.clone();
         let previous = std::mem::replace(&mut self.unevaluated, true);
-        let ty = self.type_uneval_operand(inner);
+        let ty = self.type_uneval_operand(inner, "sizeof");
         self.unevaluated = previous;
         let ty = ty?;
         if ty.is_runtime_array() {
@@ -8770,7 +8846,7 @@ impl Sema {
                     ConstVal::NotIce,
                 )));
             }
-            let (discard, eval_ty) = self.eval_vla_sizeof_operand(operand, ty, &span)?;
+            let (discard, eval_ty) = self.eval_vm_operand(operand, ty, &span)?;
             let size = self.runtime_size(&eval_ty, &span)?;
             let val = match discard {
                 Some(d) => ValExpr::comma(d, size, span),
@@ -8801,13 +8877,22 @@ impl Sema {
         let eval_bounds = !align
             && !self.unevaluated
             && matches!(parsed.derived.first(), Some(Derived::Array(_)));
+        let infer_array = !align
+            && !self.unevaluated
+            && parsed.derived.is_empty()
+            && matches!(parsed.base, ParsedBase::Typeof { .. });
         let (ty, bounds) = if eval_bounds {
             self.resolve_type_name(parsed, &span)?
         } else {
             let previous = std::mem::replace(&mut self.unevaluated, true);
-            let res = self.resolve_type_name(parsed, &span);
+            let res = self.resolve_type_name(parsed.clone(), &span);
             self.unevaluated = previous;
-            res?
+            let (ty, bounds) = res?;
+            if infer_array && ty.is_runtime_array() {
+                self.resolve_type_name(parsed, &span)?
+            } else {
+                (ty, bounds)
+            }
         };
         let ty = match attr_align {
             Some((a, _)) => CType::aligned(a, ty),
@@ -10587,11 +10672,19 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
 }
 
 fn type_mentions(ty: &ParsedType, name: &str) -> bool {
-    ty.derived.iter().any(|d| match d {
-        Derived::Ptr(..) => false,
-        Derived::Array(dim) => dim.size.as_ref().is_some_and(|e| expr_mentions(e, name)),
-        Derived::Func { params, .. } => params.iter().any(|p| type_mentions(&p.ty, name)),
-    })
+    let base_mentions = match &ty.base {
+        ParsedBase::Typeof { spec, .. } => match &spec.operand {
+            ast::TypeofOperand::Type(ty) => type_mentions(ty, name),
+            ast::TypeofOperand::Expr(expr) => expr_mentions(expr, name),
+        },
+        _ => false,
+    };
+    base_mentions
+        || ty.derived.iter().any(|d| match d {
+            Derived::Ptr(..) => false,
+            Derived::Array(dim) => dim.size.as_ref().is_some_and(|e| expr_mentions(e, name)),
+            Derived::Func { params, .. } => params.iter().any(|p| type_mentions(&p.ty, name)),
+        })
 }
 
 /// Extract a function header from a declarator whose outermost derivation is a
@@ -11619,6 +11712,16 @@ fn unqual_array_elem(ty: &CType) -> CType {
     match ty.unatomic() {
         CType::Array(elem, len) => CType::Array(Box::new(unqual_array_elem(elem)), *len),
         other => other.clone(),
+    }
+}
+
+fn typeof_unqual(ty: CType) -> CType {
+    match ty {
+        CType::Qual(_, inner) | CType::Atomic(inner) => typeof_unqual(*inner),
+        CType::Aligned(align, inner) => CType::aligned(align, typeof_unqual(*inner)),
+        CType::Array(elem, len) => CType::Array(Box::new(typeof_unqual(*elem)), len),
+        CType::Vla(elem, len) => CType::Vla(Box::new(typeof_unqual(*elem)), len),
+        other => other,
     }
 }
 
