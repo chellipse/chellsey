@@ -1370,10 +1370,14 @@ genProgram t cfg = do
               -- pure and cannot touch the root variable. This exercises
               -- bit-field read-modify-write as well as plain member stores.
               compound <- frequency [(3, pure False), (2, pure True)]
+              -- No shift ops on a bit-field lhs: gcc's UBSan validates the
+              -- count against the field width (see 'withoutStructVars' in
+              -- FuzzGen.Gen), so a bit-field is never a shift operand.
+              let isBfLhs = case exprNode lhs of { Member base f -> case fieldTypeOf (pointeeOf (decay (exprType base))) f of { Just (TBitField _ _) -> True; _ -> False }; _ -> False }
               mrhs <-
                 if compound
                   then do
-                    op <- elements [Mul, Div, Mod, Add, Sub, Shl, Shr, BitAnd, BitXor, BitOr]
+                    op <- elements ([Mul, Div, Mod, Add, Sub, BitAnd, BitXor, BitOr] ++ if isBfLhs then [] else [Shl, Shr])
                     moth <- genChecked ((withoutPtrCalls eenvRhs) {envAllowEffects = False}) fenv te 1 (max 1 (cfgMaxDepth cfg - 1))
                     pure (fmap (binary t op lhs) moth)
                   else genChecked eenvRhs fenv te 1 (max 1 (cfgMaxDepth cfg - 1))

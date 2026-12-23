@@ -672,8 +672,29 @@ genUnary env k = do
   ak <- elements [a | a <- allKinds, promote t a == k]
   Expr (TInt k) . Unary op <$> genInt env ak
 
+-- | The environment with every struct/union source variable removed, so
+-- no member read (and in particular no bit-field read) can be formed.
+-- Used for shift left operands: gcc's UBSan validates a shift count
+-- against a bit-field's width rather than its promoted type's width
+-- (probed: @(bf >> 63)@ on a 59-bit @long long@ bit-field is reported
+-- by gcc -fsanitize=undefined even though 63 < 64), including through
+-- a @+0@, so the generator never shifts a bit-field value at all.
+withoutStructVars :: Env -> Env
+withoutStructVars env =
+  env {envVars = [(x, ty) | (x, ty) <- envVars env, memberFree ty], envMutable = [(x, k) | (x, k) <- envMutable env, x `elem` map fst (envVars env)]}
+  where
+    memberFree = \case
+      TStruct _ -> False
+      TUnion _ -> False
+      TPtr e -> memberFree e
+      TArray e _ -> memberFree e
+      TInt _ -> True
+      TBitField _ _ -> False
+
 -- | Shifts yield the promoted left type; the count is independent. Counts
--- are biased towards valid ones so fewer shifts need repair.
+-- are biased towards valid ones so fewer shifts need repair. The left
+-- operand is generated without struct/union variables (see
+-- 'withoutStructVars').
 genShift :: Env -> IntKind -> Gen Expr
 genShift env k = do
   let t = envTarget env
@@ -684,7 +705,7 @@ genShift env k = do
           [ (3, choose (0, toInteger (intBits t k) - 1) >>= genLiteralOfValue e KInt)
           , (2, genKind >>= genInt e)
           ]
-  (l, r) <- genUnseqPair env (`genInt` lk) genR
+  (l, r) <- genUnseqPair env (\e -> genInt (withoutStructVars e) lk) genR
   pure (Expr (TInt k) (Binary op l r))
 
 -- | Arithmetic and bitwise operators yield the usual arithmetic conversion
