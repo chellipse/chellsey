@@ -4126,8 +4126,16 @@ impl Sema {
                 }
                 Ok(())
             }
+            ExprKind::LabelAddr(name) => {
+                if let Some(key) = self.local_label_key(name) {
+                    self.local_label_used.insert(key.clone());
+                    let id = self.local_labels[&key];
+                    self.label_resolutions
+                        .insert((expr.span.src, expr.span.start), id);
+                }
+                Ok(())
+            }
             ExprKind::Nullptr
-            | ExprKind::LabelAddr(_)
             | ExprKind::IntLit { .. }
             | ExprKind::FloatLit { .. }
             | ExprKind::LongDoubleLit { .. }
@@ -7985,7 +7993,10 @@ impl Sema {
                     return Err(span
                         .into_error(anyhow!("label `{name}` referenced outside of any function")));
                 };
-                let Some(&id) = self.labels.get(&name) else {
+                let Some(id) = self
+                    .label_resolution(&span)
+                    .or_else(|| self.labels.get(&name).copied())
+                else {
                     return Err(span.into_error(anyhow!("use of undeclared label `{name}`")));
                 };
                 if !self.unevaluated {
