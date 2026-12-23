@@ -64,7 +64,15 @@ impl LocalLoc {
     // moves with every VLA or alloca block.
     fn mem_at(self, add: i32, realigned_base: Option<FrameOffset>, code: &mut Vec<MInst>) -> Mem {
         match self {
-            Self::Rbp(off) => Mem::Frame(FrameOffset::new(off.disp() + add)),
+            Self::Rbp(off) => match off.disp().checked_add(add) {
+                Some(disp) => Mem::Frame(FrameOffset::new(disp)),
+                None => {
+                    code.push(MInst::LeaFrame { dst: Reg::Rcx, offset: off });
+                    code.push(MInst::MovImm { dst: Reg::Rdx, imm: i64::from(add) });
+                    code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rcx, src: Reg::Rdx });
+                    Mem::Indirect(Reg::Rcx)
+                }
+            },
             Self::Rsp(off) => match realigned_base {
                 Some(base) => {
                     code.push(MInst::Load {
@@ -86,7 +94,15 @@ impl LocalLoc {
                         }
                     }
                 }
-                None => Mem::Outgoing(OutgoingOffset::new(off.disp() + add)),
+                None => match off.disp().checked_add(add) {
+                    Some(disp) => Mem::Outgoing(OutgoingOffset::new(disp)),
+                    None => {
+                        code.push(MInst::LeaRsp { dst: Reg::Rcx, offset: off });
+                        code.push(MInst::MovImm { dst: Reg::Rdx, imm: i64::from(add) });
+                        code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rcx, src: Reg::Rdx });
+                        Mem::Indirect(Reg::Rcx)
+                    }
+                },
             },
         }
     }
@@ -3140,7 +3156,15 @@ impl VFuncSel<'_> {
     // the realigned stack pointer saved in the prologue (staged in `rcx`).
     fn body_local_mem_at(&self, slot: SlotId, add: i32, code: &mut Vec<MInst>) -> Result<Mem> {
         match self.frame.try_local(slot) {
-            Some(LocalLoc::Rbp(off)) => Ok(Mem::Frame(FrameOffset::new(off.disp() + add))),
+            Some(LocalLoc::Rbp(off)) => match off.disp().checked_add(add) {
+                Some(disp) => Ok(Mem::Frame(FrameOffset::new(disp))),
+                None => {
+                    code.push(MInst::LeaFrame { dst: Reg::Rcx, offset: off });
+                    code.push(MInst::MovImm { dst: Reg::Rdx, imm: i64::from(add) });
+                    code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rcx, src: Reg::Rdx });
+                    Ok(Mem::Indirect(Reg::Rcx))
+                }
+            },
             Some(LocalLoc::Rsp(off)) => {
                 if let Some(base) = self.frame.realigned_base() {
                     code.push(MInst::Load {
@@ -3162,7 +3186,15 @@ impl VFuncSel<'_> {
                         }
                     }
                 } else {
-                    Ok(Mem::Outgoing(OutgoingOffset::new(off.disp() + add)))
+                    match off.disp().checked_add(add) {
+                        Some(disp) => Ok(Mem::Outgoing(OutgoingOffset::new(disp))),
+                        None => {
+                            code.push(MInst::LeaRsp { dst: Reg::Rcx, offset: off });
+                            code.push(MInst::MovImm { dst: Reg::Rdx, imm: i64::from(add) });
+                            code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rcx, src: Reg::Rdx });
+                            Ok(Mem::Indirect(Reg::Rcx))
+                        }
+                    }
                 }
             }
             None => Err(diag(&self.func.span, "internal: stack slot out of bounds")),
@@ -4089,7 +4121,9 @@ impl VFuncSel<'_> {
     fn resolve_folded(&self, fa: &FoldedAddr, code: &mut Vec<MInst>) -> Result<Mem> {
         match fa {
             FoldedAddr::Slot { slot, disp } => match self.frame.try_local(*slot) {
-                Some(LocalLoc::Rbp(off)) if off.disp() + *disp >= 0 => {
+                Some(LocalLoc::Rbp(off))
+                    if off.disp().checked_add(*disp).is_none_or(|d| d >= 0) =>
+                {
                     // folded displacement would reach rbp: materialize instead
                     code.push(MInst::LeaFrame { dst: Reg::Rcx, offset: off });
                     code.push(MInst::MovImm { dst: Reg::Rdx, imm: i64::from(*disp) });
