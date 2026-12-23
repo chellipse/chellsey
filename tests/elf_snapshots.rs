@@ -310,6 +310,35 @@ fn object_attribute_errors() {
 }
 
 #[test]
+fn fortified_glibc_wrappers() {
+    // Opt in only for this probe. Check the calls surviving inlining,
+    // without depending on glibc's full set of header definitions.
+    let bytes = compile_to_object(
+        "tests/fixtures/fortify.c",
+        &[
+            "-std=gnu17",
+            "-O2",
+            "-D_GNU_SOURCE",
+            "-D__OPTIMIZE__=1",
+            "-D_FORTIFY_SOURCE=2",
+        ],
+    );
+    let elf = render_elf(&bytes);
+    for name in ["__memcpy_chk", "__snprintf_chk"] {
+        assert!(
+            elf.contains(&format!("  {name} GLOBAL NOTYPE DEFAULT UNDEF ")),
+            "{elf}"
+        );
+    }
+    for line in elf.lines().filter(|line| line.contains(" GLOBAL FUNC ")) {
+        assert!(
+            matches!(line.split_whitespace().next(), Some("format" | "copy")),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn gnu_inline_symbols() {
     let symbols = |flags: &[&str]| {
         let bytes = compile_to_object("tests/fixtures/gnu_inline.c", flags);
