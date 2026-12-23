@@ -210,6 +210,7 @@ genInt env k
       , (if eff then 3 else 1, Expr ty <$> (Comma <$> (genKind >>= genInt sub) <*> genInt sub k))
       , (if eff && not (null mutK) then 3 else 0, genIncDec mutK k)
       , (if eff && not (null mutK) then 4 else 0, genCompound sub mutK k)
+      , (if eff && not (null mutK) then 2 else 0, genAssignExpr sub mutK k)
       , (if not (null arrsK) then 4 else 0, genIndex sub arrsK k)
       , (if null memberReads then 0 else 3, genMember memberReads)
       , (if canDeref then 4 else 0, genDeref sub ptrsK arrsK mutK k)
@@ -242,6 +243,7 @@ leafInt env k = frequency (filter ((> 0) . fst) choices)
       [ (if null vars then 0 else 3, elements vars)
       , (if null memReads then 0 else 1, genMember memReads)
       , (if envAllowEffects env && not (null mutK) then 1 else 0, genIncDec mutK k)
+      , (if envAllowEffects env && not (null mutK) then 1 else 0, genAssignExpr env mutK k)
       , (if not (null arrsK) then 1 else 0, leafIndex arrsK)
       , (if envAllowDeref env && not (null ptrsK) then 1 else 0, leafDeref ptrsK)
       , (if isLiteralKind k then 2 else 0, genLiteral env k)
@@ -567,6 +569,16 @@ hasStructValueTarget e sty =
 genIncDec :: [String] -> IntKind -> Gen Expr
 genIncDec mutK k =
   Expr (TInt k) <$> (IncDec <$> elements [Pre, Post] <*> elements [Inc, Dec] <*> elements mutK)
+
+-- | A plain assignment expression @(x = e)@: a side effect like ++/--
+-- (only in effectful envs, pure rhs), so it lands in the sequenced
+-- positions -- comma operands, ?: arms and condition, call arguments --
+-- through the ordinary productions that contain it.
+genAssignExpr :: Env -> [String] -> IntKind -> Gen Expr
+genAssignExpr env mutK k = do
+  x <- elements mutK
+  rhs <- genKind >>= genInt (noEffects env)
+  pure (Expr (TInt k) (Assign x rhs))
 
 genCompound :: Env -> [String] -> IntKind -> Gen Expr
 genCompound env mutK k = do
