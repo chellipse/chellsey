@@ -136,6 +136,7 @@ struct DriverScan {
     // `-fPIC`/`-fPIE` (gcc): `(is_pie, level)`, last spelling wins.
     pic: Option<(bool, u8)>,
     freestanding: bool,
+    syntax_only: bool,
     verbose: bool,
     no_builtin: Option<bool>,
     default_visibility: types::Visibility,
@@ -305,6 +306,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         optimization: OptimizationLevel::default(),
         pic: None,
         freestanding: false,
+        syntax_only: false,
         verbose: false,
         no_builtin: None,
         default_visibility: types::Visibility::Default,
@@ -503,6 +505,10 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
                 scan.diag.warnings_as_errors = false;
                 continue;
             }
+            "-fsyntax-only" => {
+                scan.syntax_only = true;
+                continue;
+            }
             "-ffreestanding" | "-fno-hosted" => {
                 scan.freestanding = true;
                 continue;
@@ -653,6 +659,7 @@ fn run() {
         optimization,
         pic,
         freestanding,
+        syntax_only,
         verbose,
         no_builtin,
         default_visibility,
@@ -710,8 +717,11 @@ fn run() {
             .output
             .as_ref()
             .is_some_and(|out| out.extension().is_some_and(|e| e == "o"));
-    let link = !cli.preprocess && !cli.dump_macros && !cli.compile_only && !object_output;
-    if !link && cli.output.is_some() && cli.input.len() > 1 {
+    let link =
+        !syntax_only && !cli.preprocess && !cli.dump_macros && !cli.compile_only && !object_output;
+    // gcc silently ignores `-o` under `-fsyntax-only`, even with
+    // several inputs; the -c/-E multiple-input error is skipped then
+    if !link && !syntax_only && cli.output.is_some() && cli.input.len() > 1 {
         eprintln!("error: -o cannot be given with -c or -E and multiple input files");
         std::process::exit(1);
     }
@@ -826,6 +836,7 @@ fn run() {
                 cli.regalloc,
                 cli.regalloc_stress.as_deref(),
                 &cli.passes,
+                syntax_only,
             )
         };
         match result {
@@ -992,6 +1003,7 @@ fn compile(
     regalloc: bool,
     regalloc_stress: Option<&str>,
     passes: &[ir::Pass],
+    syntax_only: bool,
 ) -> anyhow::Result<Option<bool>> {
     let dump = |stage: DumpStage| dumps.contains(&stage);
 
@@ -1174,6 +1186,12 @@ fn compile(
     }
     if dump(DumpStage::Opt) {
         println!("OPT:\n{ir}\n");
+    }
+    // `-fsyntax-only`: the front end (through IR optimization and the
+    // deferred call diagnostics) is the whole job; no code generation
+    // and no object file, as gcc behaves.
+    if syntax_only {
+        return Ok(Some(false));
     }
 
     let scan_opts = match regalloc_stress {

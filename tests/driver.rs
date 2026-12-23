@@ -2490,3 +2490,85 @@ fn bit_builtins_inline_without_libgcc_helper_references() {
         }
     }
 }
+
+// `-fsyntax-only`: front-end diagnostics and exit status as gcc,
+// but no object or executable is ever produced (and `-o` is ignored).
+#[test]
+fn syntax_only_checks_without_output() {
+    let s = Scratch::new("syntax-only");
+    s.write("good.c", "int main(void) { return 0; }\n");
+    s.write("bad.c", "int main(void) { return x; }\n");
+    s.write("big.c", "void f(void) { char a[1L << 40]; a[0] = 1; }\n");
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(args)
+            .output()
+            .expect("execute compiler")
+    };
+
+    // good input: exit 0, no a.out, no object from -o either
+    let out = run(&["-std=gnu17", "-fsyntax-only", "good.c"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!s.0.join("a.out").exists());
+    let out = run(&["-std=gnu17", "-fsyntax-only", "-o", "out.o", "good.c"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!s.0.join("out.o").exists());
+    // -c does not revive output under -fsyntax-only
+    let out = run(&["-std=gnu17", "-fsyntax-only", "-c", "good.c", "-o", "out.o"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!s.0.join("out.o").exists());
+    // -o with several inputs is silently ignored, as gcc
+    let out = run(&[
+        "-std=gnu17",
+        "-fsyntax-only",
+        "-o",
+        "out.o",
+        "good.c",
+        "big.c",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!s.0.join("out.o").exists());
+    // errors still fail with diagnostics, and no output appears
+    let out = run(&["-std=gnu17", "-fsyntax-only", "bad.c"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("use of undeclared identifier `x`"),
+        "{stderr}"
+    );
+    assert!(!s.0.join("a.out").exists());
+    // a frame the backend would reject is fine at the syntax stage
+    let out = run(&["-std=gnu17", "-fsyntax-only", "big.c"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!s.0.join("big.o").exists());
+    // -E wins over -fsyntax-only, as gcc
+    let out = run(&["-std=gnu17", "-fsyntax-only", "-E", "good.c"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("int main"));
+}
