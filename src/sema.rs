@@ -16884,6 +16884,10 @@ pub(crate) fn is_known_builtin(name: &str, mode: LangMode) -> bool {
 // honored — silently ignoring them would miscompile, so they are TBD.
 // Hint-only and warning-only GNU attributes (`unused`, `noinline`, `cold`,
 // `format`, ...) are accepted and ignored instead, as are unknown ones.
+// (The 32-bit calling-convention attributes `stdcall`, `fastcall`,
+// `thiscall`, and the native `sysv_abi` are not here: gcc accepts
+// and ignores them on x86-64 SysV — a `-Wattributes` warning at most
+// — so they are simply accepted like other ignored attributes.)
 fn gnu_attr_is_tbd(name: &str) -> bool {
     matches!(
         name,
@@ -16892,7 +16896,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "bnd_legacy_load_bypass"
             | "common"
             | "copy"
-            | "fastcall"
             | "ifunc"
             | "interrupt"
             | "model"
@@ -16902,9 +16905,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "no_icf"
             | "no_reorder"
             | "regparm"
-            | "stdcall"
-            | "sysv_abi"
-            | "thiscall"
             | "weakref"
     )
 }
