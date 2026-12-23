@@ -10018,19 +10018,22 @@ impl Sema {
         Some(BosPlace { total: layout.size, offset: 0, sub: Some((0, layout.size)), ty })
     }
 
-    // Index descent into an array place: the subobject range is unchanged.
+    // The array being indexed bounds the subobject, even when it is
+    // itself a row. One past that array can still be inside the object.
     fn bos_index(place: BosPlace, index: u64) -> Option<BosPlace> {
         let CType::Array(elem, len) = place.ty.unqual_top().clone() else {
             return None;
         };
-        if len.is_some_and(|len| index >= len) {
-            // one past the end still has a known (zero) remaining size in
-            // gcc; anything further is clamped to the end by the caller
+        if len.is_some_and(|len| index > len) {
             return Some(BosPlace { ty: *elem, offset: place.total, ..place });
         }
         let elem_size = elem.layout()?.size;
+        let sub = match len {
+            Some(len) => Some((place.offset, place.offset.checked_add(len * elem_size)?)),
+            None => place.sub,
+        };
         let offset = place.offset.checked_add(index.checked_mul(elem_size)?)?;
-        Some(BosPlace { offset, ty: *elem, ..place })
+        Some(BosPlace { offset, sub, ty: *elem, ..place })
     }
 
     fn bos_member(place: BosPlace, name: &str) -> Option<BosPlace> {
