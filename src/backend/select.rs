@@ -1859,14 +1859,19 @@ fn precolored_slots(
     {
         return Vec::new();
     }
-    let has_clobbering_inst = vfunc.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
-        matches!(
-            inst.kind,
-            VInstKind::Call { .. }
-                | VInstKind::Copy { .. }
-                | VInstKind::VaStart { .. }
-                | VInstKind::VaArg { .. }
-        )
+    let has_clobbering_inst = vfunc.blocks.iter().any(|b| {
+        matches!(b.term, VTerm::Switch { ty: Type::I128, .. })
+            || b.insts.iter().any(|inst| {
+                matches!(
+                    inst.kind,
+                    VInstKind::Call { .. }
+                        | VInstKind::Copy { .. }
+                        | VInstKind::VaStart { .. }
+                        | VInstKind::VaArg { .. }
+                        | VInstKind::IBin { ty: Type::I128, .. }
+                        | VInstKind::ICmp { ty: Type::I128, .. }
+                )
+            })
     });
     if has_clobbering_inst {
         return Vec::new();
@@ -2057,6 +2062,12 @@ impl VFuncSel<'_> {
             let addr = self.local_mem(SlotId(i as u32))?;
             code.push(MInst::Store { addr, src: reg, width: pass.width() });
         }
+        for (i, lo, hi) in self.plan.reg_pair_args() {
+            let m0 = self.local_mem_at(SlotId(i as u32), 0)?;
+            let m8 = self.local_mem_at(SlotId(i as u32), 8)?;
+            code.push(MInst::Store { addr: m0, src: lo, width: ScalarWidth::B8 });
+            code.push(MInst::Store { addr: m8, src: hi, width: ScalarWidth::B8 });
+        }
         for (i, reg, width) in self.plan.xmm_args() {
             if self.precolored.contains_key(&SlotId(i as u32)) {
                 continue;
@@ -2081,6 +2092,17 @@ impl VFuncSel<'_> {
         for (i, reg) in self.plan.float128_agg_args() {
             let addr = self.local_mem(SlotId(i as u32))?;
             code.push(MInst::FStore { addr, src: reg, width: FloatWidth::F128 });
+        }
+        for (i, offset) in self.plan.stack128_args() {
+            let base = self.frame.incoming_x87(offset);
+            let src0 = Mem::Incoming(base);
+            let src8 = Mem::Incoming(IncomingOffset::new(base.disp() + 8));
+            code.push(MInst::Load { dst: Reg::Rax, addr: src0, mode: LoadMode::Qword });
+            code.push(MInst::Load { dst: Reg::Rdx, addr: src8, mode: LoadMode::Qword });
+            let m0 = self.local_mem_at(SlotId(i as u32), 0)?;
+            let m8 = self.local_mem_at(SlotId(i as u32), 8)?;
+            code.push(MInst::Store { addr: m0, src: Reg::Rax, width: ScalarWidth::B8 });
+            code.push(MInst::Store { addr: m8, src: Reg::Rdx, width: ScalarWidth::B8 });
         }
         // Register aggregates land eightbyte by eightbyte in their slots;
         // the hidden return-storage pointer is kept for `ret`.
@@ -3116,6 +3138,7 @@ impl VFuncSel<'_> {
             .map_err(|e| diag(span, &e.to_string()))?;
         let classes: Vec<bool> = match plan.args()[0] {
             ArgLoc::Reg { .. } => vec![true],
+            ArgLoc::RegPair { .. } => vec![true, true],
             ArgLoc::Xmm { .. } | ArgLoc::Float128Agg { .. } => vec![false],
             ArgLoc::AggReg { lo, hi, .. } => [Some(lo), hi]
                 .into_iter()
@@ -3123,6 +3146,7 @@ impl VFuncSel<'_> {
                 .map(|e| matches!(e, Eightbyte::Int(_)))
                 .collect(),
             ArgLoc::Stack { .. }
+            | ArgLoc::Stack128 { .. }
             | ArgLoc::X87 { .. }
             | ArgLoc::Float128Stack { .. }
             | ArgLoc::AggStack { .. }
@@ -3167,11 +3191,9 @@ impl VFuncSel<'_> {
                 code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rdi });
                 code.push(MInst::JmpCc { cc: Cc::Ae, target: overflow });
             }
-            for (j, &int) in classes.iter().enumerate() {
-                let (field, _, step) = if int { gp } else { fp };
-                self.tag_field(field, code);
-                code.push(MInst::MovImm { dst: Reg::Rsi, imm: 0 });
-                code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rsi, src: Reg::Rdx });
+            if ty == Type::I128 {
+                self.tag_field(SysV64::VA_GP_OFFSET, code);
+                code.push(MInst::MovRR { dst: Reg::Rsi, src: Reg::Rdx });
                 code.push(MInst::Load {
                     dst: Reg::Rax,
                     addr: Mem::Indirect(Reg::Rsi),
@@ -3184,25 +3206,54 @@ impl VFuncSel<'_> {
                     mode: LoadMode::Qword,
                 });
                 code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rdx, src: Reg::Rax });
-                code.push(MInst::MovImm { dst: Reg::Rdi, imm: i64::from(step) });
-                code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rdi });
+                code.push(MInst::AluImm { op: AluOp::Add, dst: Reg::Rax, imm: 16 });
                 code.push(MInst::Store {
                     addr: Mem::Indirect(Reg::Rsi),
                     src: Reg::Rax,
                     width: ScalarWidth::B4,
                 });
-                if let Some(buf) = buf {
-                    let part = buf.mem_at(8 * j as i32, self.frame.realigned_base(), code);
+            } else {
+                for (j, &int) in classes.iter().enumerate() {
+                    let (field, _, step) = if int { gp } else { fp };
+                    self.tag_field(field, code);
+                    code.push(MInst::MovImm { dst: Reg::Rsi, imm: 0 });
+                    code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rsi, src: Reg::Rdx });
                     code.push(MInst::Load {
-                        dst: Reg::R8,
+                        dst: Reg::Rax,
+                        addr: Mem::Indirect(Reg::Rsi),
+                        mode: LoadMode::from_width(ScalarWidth::B4, Extend::Zero),
+                    });
+                    self.tag_field(SysV64::VA_REG_SAVE_AREA, code);
+                    code.push(MInst::Load {
+                        dst: Reg::Rdx,
                         addr: Mem::Indirect(Reg::Rdx),
                         mode: LoadMode::Qword,
                     });
-                    code.push(MInst::Store { addr: part, src: Reg::R8, width: ScalarWidth::B8 });
+                    code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rdx, src: Reg::Rax });
+                    code.push(MInst::MovImm { dst: Reg::Rdi, imm: i64::from(step) });
+                    code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rdi });
+                    code.push(MInst::Store {
+                        addr: Mem::Indirect(Reg::Rsi),
+                        src: Reg::Rax,
+                        width: ScalarWidth::B4,
+                    });
+                    if let Some(buf) = buf {
+                        let part = buf.mem_at(8 * j as i32, self.frame.realigned_base(), code);
+                        code.push(MInst::Load {
+                            dst: Reg::R8,
+                            addr: Mem::Indirect(Reg::Rdx),
+                            mode: LoadMode::Qword,
+                        });
+                        code.push(MInst::Store {
+                            addr: part,
+                            src: Reg::R8,
+                            width: ScalarWidth::B8,
+                        });
+                    }
                 }
-            }
-            if let Some(buf) = buf {
-                buf.lea(Reg::Rdx, self.frame.realigned_base(), code);
+                if let Some(buf) = buf {
+                    buf.lea(Reg::Rdx, self.frame.realigned_base(), code);
+                }
             }
             code.push(MInst::Jmp(done));
         }
@@ -3237,6 +3288,15 @@ impl VFuncSel<'_> {
             (Type::F80, _) => {
                 code.push(MInst::Fld { addr: at, fmt: X87Mem::F80 });
                 self.fstp_result(dst, code)
+            }
+            (Type::I128, _) => {
+                code.push(MInst::Load { dst: Reg::Rax, addr: at, mode: LoadMode::Qword });
+                code.push(MInst::Load {
+                    dst: Reg::Rdx,
+                    addr: Mem::BaseDisp { base: Reg::Rdx, disp: 8 },
+                    mode: LoadMode::Qword,
+                });
+                self.store_i128_pair(dst, Reg::Rax, Reg::Rdx, code)
             }
             (_, Some(width)) => {
                 code.push(MInst::FLoad { dst: Xmm::X0, addr: at, width });
@@ -4282,6 +4342,21 @@ impl VFuncSel<'_> {
                     let mem = self.ptr_mem(&args[i], (bi, ii), code)?;
                     code.push(MInst::FLoad { dst: reg, addr: mem, width: FloatWidth::F128 });
                 }
+                for (i, offset) in call_plan.stack128_args() {
+                    let base = self.frame.outgoing_x87(offset);
+                    self.load_i128_half(&args[i], false, Reg::Rax, code)?;
+                    code.push(MInst::Store {
+                        addr: Mem::Outgoing(base),
+                        src: Reg::Rax,
+                        width: ScalarWidth::B8,
+                    });
+                    self.load_i128_half(&args[i], true, Reg::Rax, code)?;
+                    code.push(MInst::Store {
+                        addr: Mem::Outgoing(OutgoingOffset::new(base.disp() + 8)),
+                        src: Reg::Rax,
+                        width: ScalarWidth::B8,
+                    });
+                }
                 for (i, slot, pass) in call_plan.stack_args() {
                     self.load_bits_operand(&args[i], params[i].ty(), Reg::Rax, span, code)?;
                     emit_pass_norm(Reg::Rax, pass, code);
@@ -4408,6 +4483,9 @@ impl VFuncSel<'_> {
                         load_eightbyte(part, Mem::Frame(self.frame.stage(k + j)), code);
                     }
                 }
+                for (i, lo, hi) in call_plan.reg_pair_args() {
+                    self.load_i128_pair(&args[i], lo, hi, code)?;
+                }
                 let ret_buf = dst.and_then(|d| {
                     let reg = RegId::from(d);
                     self.frame.ret_bufs.get(&reg).copied()
@@ -4446,6 +4524,9 @@ impl VFuncSel<'_> {
                     (Some(dst), RetLoc::Reg { reg, pass }) => {
                         emit_pass_norm(reg, pass, code);
                         self.store_result(dst, reg, code)
+                    }
+                    (Some(dst), RetLoc::RegPair { lo, hi }) => {
+                        self.store_i128_pair(dst, lo, hi, code)
                     }
                     (Some(dst), RetLoc::Xmm { reg, width }) => {
                         self.store_xmm_result(dst, width, reg, code)
@@ -4814,6 +4895,9 @@ impl VFuncSel<'_> {
                         }
                         RetLoc::X87 => {
                             self.fld_operand(v, Type::F80, code)?;
+                        }
+                        RetLoc::RegPair { lo, hi } => {
+                            self.load_i128_pair(v, lo, hi, code)?;
                         }
                         RetLoc::AggX87 { .. } => {
                             self.load_operand(v, Reg::Rcx, code)?;

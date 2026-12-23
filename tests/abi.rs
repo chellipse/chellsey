@@ -3367,3 +3367,212 @@ int main(void) {
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
 }
+
+// `__int128` and `unsigned __int128` across the chellsey/gcc boundary in both
+// directions at -O0 and -O2: GPR pairs, spilling to 16-byte aligned stack
+// slots without consuming a lone remaining GPR, `rax:rdx` returns, aggregates
+// (2-eightbyte INTEGER struct/union and >16B MEMORY struct with hidden sret),
+// indirect calls, and `va_arg` across both the GP register save area and the
+// 16-byte aligned overflow area.
+#[test]
+fn sysv_int128_abi_matches_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    let common_decls = r#"
+#include <stdarg.h>
+#include <stdint.h>
+
+struct Box128 { __int128 x; };
+struct Big128 { char tag; __int128 x; };
+union Mix128 { unsigned __int128 u; double d; };
+
+static unsigned __int128 mk128(uint64_t hi, uint64_t lo) {
+    return ((unsigned __int128)hi << 64) | (unsigned __int128)lo;
+}
+"#;
+
+    let side_fns = r#"
+__int128 PFX_add3(__int128 a, __int128 b, __int128 c) {
+    return a + b * 3 - c;
+}
+
+unsigned __int128 PFX_overflow(long a, long b, long c, long d, long e,
+                               unsigned __int128 s0, long f_in_r9,
+                               long s_odd, unsigned __int128 s1) {
+    return (unsigned __int128)a + (unsigned __int128)b * 2
+         + (unsigned __int128)c * 3 + (unsigned __int128)d * 4
+         + (unsigned __int128)e * 5 + (unsigned __int128)f_in_r9 * 6
+         + (unsigned __int128)s_odd * 7 + (s0 ^ (s1 << 1));
+}
+
+struct Box128 PFX_box(struct Box128 b, __int128 k) {
+    b.x += k;
+    return b;
+}
+
+struct Big128 PFX_big(struct Big128 b, __int128 a, __int128 c, __int128 d, long in_r9) {
+    b.tag++;
+    b.x += a - c + d + in_r9;
+    return b;
+}
+
+union Mix128 PFX_union(union Mix128 m) {
+    m.u ^= mk128(0x1111222233334444ULL, 0x5555666677778888ULL);
+    return m;
+}
+
+__int128 PFX_through(__int128 (*fn)(__int128, __int128, __int128), __int128 x) {
+    return fn(x, x + 1, x + 2);
+}
+
+unsigned __int128 PFX_va_regs(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    unsigned __int128 acc = 0;
+    for (int i = 0; i < n; i++) {
+        unsigned __int128 v = va_arg(ap, unsigned __int128);
+        acc = (acc * 131) ^ v;
+    }
+    va_end(ap);
+    return acc;
+}
+
+// 5 fixed ints fill rdi..r8 (gp_offset=40): the first __int128 overflows
+// onto the stack, the following int still reads r9 from the save area, then
+// a stack int + 16-aligned stack __int128 come from overflow_arg_area.
+unsigned __int128 PFX_va_split(long a, long b, long c, long d, long e, ...) {
+    va_list ap;
+    va_start(ap, e);
+    unsigned __int128 x = va_arg(ap, unsigned __int128);
+    long r9v = va_arg(ap, long);
+    long stk_i = va_arg(ap, long);
+    unsigned __int128 y = va_arg(ap, unsigned __int128);
+    va_end(ap);
+    return (unsigned __int128)(a + b + c + d + e + r9v * 10 + stk_i * 100)
+         + x + (y << 3);
+}
+
+int PFX_call_other(void) {
+    unsigned __int128 u0 = mk128(0x0123456789abcdefULL, 0xfedcba9876543210ULL);
+    unsigned __int128 u1 = mk128(0x1020304050607080ULL, 0x90a0b0c0d0e0f001ULL);
+    unsigned __int128 u2 = mk128(0x0011223344556677ULL, 0x8899aabbccddeeffULL);
+    __int128 r1 = OTHER_add3((__int128)u0, (__int128)u1, (__int128)u2);
+    if (r1 != (__int128)u0 + (__int128)u1 * 3 - (__int128)u2) return 1;
+
+    unsigned __int128 r2 = OTHER_overflow(1, 2, 3, 4, 5, u0, 6, 7, u1);
+    unsigned __int128 e2 = (unsigned __int128)(1 + 4 + 9 + 16 + 25 + 36 + 49)
+                         + (u0 ^ (u1 << 1));
+    if (r2 != e2) return 2;
+
+    struct Box128 bx = { (__int128)u0 };
+    if (OTHER_box(bx, (__int128)u1).x != (__int128)u0 + (__int128)u1) return 3;
+
+    struct Big128 bg = { 'a', (__int128)u0 };
+    struct Big128 rbg = OTHER_big(bg, (__int128)u1, (__int128)u2, -(__int128)u1, 42);
+    if (rbg.tag != 'b' || rbg.x != (__int128)u0 - (__int128)u2 + 42) return 4;
+
+    union Mix128 m;
+    m.u = u0;
+    if (OTHER_union(m).u != (u0 ^ mk128(0x1111222233334444ULL, 0x5555666677778888ULL)))
+        return 5;
+
+    if (OTHER_through(OTHER_add3, (__int128)u0) != (__int128)u0 * 3 + 1) return 6;
+
+    unsigned __int128 rv = OTHER_va_regs(4, u0, u1, u2, u0 ^ u1);
+    unsigned __int128 ev = (((((0 * 131) ^ u0) * 131) ^ u1) * 131 ^ u2) * 131 ^ (u0 ^ u1);
+    if (rv != ev) return 7;
+
+    unsigned __int128 sv = OTHER_va_split(1, 2, 3, 4, 5, u0, 77L, 88L, u1);
+    unsigned __int128 esv = (unsigned __int128)(15 + 770 + 8800) + u0 + (u1 << 3);
+    if (sv != esv) return 8;
+
+    return 0;
+}
+"#;
+    let unit = |pfx: &str, other: &str| side_fns.replace("PFX_", pfx).replace("OTHER_", other);
+    let protos = |pfx: &str| {
+        format!(
+            r#"
+__int128 {pfx}add3(__int128, __int128, __int128);
+unsigned __int128 {pfx}overflow(long, long, long, long, long,
+                                unsigned __int128, long, long, unsigned __int128);
+struct Box128 {pfx}box(struct Box128, __int128);
+struct Big128 {pfx}big(struct Big128, __int128, __int128, __int128, long);
+union Mix128 {pfx}union(union Mix128);
+__int128 {pfx}through(__int128 (*)(__int128, __int128, __int128), __int128);
+unsigned __int128 {pfx}va_regs(int, ...);
+unsigned __int128 {pfx}va_split(long, long, long, long, long, ...);
+int {pfx}call_other(void);
+"#
+        )
+    };
+
+    fs::write(
+        &chellsey_src,
+        format!(
+            "{common_decls}{}{}",
+            protos("gcc_"),
+            unit("chellsey_", "gcc_")
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        &driver_src,
+        format!(
+            "{common_decls}\n#include <stdio.h>\n{}{}\n{}",
+            protos("chellsey_"),
+            unit("gcc_", "chellsey_"),
+            r#"
+int main(void) {
+    int a = chellsey_call_other();
+    int b = gcc_call_other();
+    if (a != 0 || b != 0) {
+        fprintf(stderr, "fail: chellsey=%d gcc=%d\n", a, b);
+        return 1;
+    }
+    puts("abi int128 OK");
+    return 0;
+}
+"#
+        ),
+    )
+    .unwrap();
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+
+    run(Command::new(&cc)
+        .args(flags.split_whitespace())
+        .args(["-fuse-ld=mold", "-O2", "-std=gnu17", "-Wl,-z,noexecstack"])
+        .arg(&driver_src)
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&reference));
+    let expected = run(&mut Command::new(&reference));
+    assert_eq!(String::from_utf8_lossy(&expected.stdout), "abi int128 OK\n");
+
+    for opt in ["-O0", "-O2"] {
+        let object = scratch.0.join(format!("unit_{opt}.o"));
+        run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .arg(opt)
+            .arg(&chellsey_src)
+            .arg("-o")
+            .arg(&object));
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=gnu17", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(&object)
+            .arg("-o")
+            .arg(&ours));
+        let actual = run(&mut Command::new(&ours));
+        assert_eq!(actual.stdout, expected.stdout, "failed at {opt}");
+        assert_eq!(actual.stderr, expected.stderr, "failed at {opt}");
+    }
+}

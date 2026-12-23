@@ -590,6 +590,17 @@ impl VInst {
             VInstKind::VaStart { .. } => RegSet::from_regs(&[Reg::Rax, Reg::Rcx, Reg::Rdx]),
             // the copy bundle drives rsi/rdi/rcx (rep movsb)
             VInstKind::Copy { .. } => RegSet::from_regs(&[Reg::Rsi, Reg::Rdi, Reg::Rcx]),
+            VInstKind::IBin { ty: Type::I128, .. } | VInstKind::ICmp { ty: Type::I128, .. } => {
+                RegSet::from_regs(&[Reg::Rax, Reg::Rcx, Reg::Rdx, Reg::Rsi, Reg::Rdi])
+            }
+            VInstKind::Load { ty: Type::I128, .. }
+            | VInstKind::Store { ty: Type::I128, .. }
+            | VInstKind::LoadPtr { ty: Type::I128, .. }
+            | VInstKind::StorePtr { ty: Type::I128, .. }
+            | VInstKind::Convert {
+                kind: CastKind::Sext64To128 | CastKind::Zext64To128 | CastKind::Trunc128To64,
+                ..
+            } => RegSet::from_regs(&[Reg::Rax, Reg::Rcx, Reg::Rdx]),
             VInstKind::IBin { op, .. }
                 if matches!(
                     op,
@@ -1449,7 +1460,9 @@ fn vintervals_pc(
                 | VInstKind::AtomicRmw { .. }
                 | VInstKind::AtomicXchg { .. }
                 | VInstKind::AtomicStore { .. }
-                | VInstKind::AtomicLoad { .. } => clobbers_at.push((p, inst.clobbers())),
+                | VInstKind::AtomicLoad { .. }
+                | VInstKind::IBin { ty: Type::I128, .. }
+                | VInstKind::ICmp { ty: Type::I128, .. } => clobbers_at.push((p, inst.clobbers())),
                 _ => {}
             }
         }

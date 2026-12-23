@@ -210,8 +210,10 @@ impl StackSlot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgLoc<R> {
     Reg { reg: R, pass: ScalarPass },
+    RegPair { lo: R, hi: R },
     Xmm { reg: Xmm, width: FloatWidth },
     Stack { slot: StackSlot, pass: ScalarPass },
+    Stack128 { offset: u32 },
     X87 { offset: u32 },
     // a `_Float128` that overflowed the XMM registers: a 16-byte,
     // 16-aligned stack slot (psABI §3.2.3, SSE class spilled)
@@ -245,6 +247,7 @@ pub enum Eightbyte<R> {
 pub enum RetLoc<R> {
     Void,
     Reg { reg: R, pass: ScalarPass },
+    RegPair { lo: R, hi: R },
     Xmm { reg: Xmm, width: FloatWidth },
     // a `long double` returns in `st(0)` (psABI §3.2.3, class X87)
     X87,
@@ -328,6 +331,9 @@ impl<R: Copy + Eq> TransportPlan<R> {
         for &loc in &args {
             let (regs, range) = match loc {
                 ArgLoc::Reg { reg, .. } => ([Some(Eightbyte::Int(reg)), None], None),
+                ArgLoc::RegPair { lo, hi } => {
+                    ([Some(Eightbyte::Int(lo)), Some(Eightbyte::Int(hi))], None)
+                }
                 ArgLoc::Xmm { reg, .. } => ([Some(Eightbyte::Sse(reg)), None], None),
                 ArgLoc::AggReg { lo, hi, .. } => ([Some(lo), hi], None),
                 ArgLoc::Float128Agg { reg } => ([Some(Eightbyte::Sse(reg)), None], None),
@@ -337,7 +343,9 @@ impl<R: Copy + Eq> TransportPlan<R> {
                     }
                     ([None, None], Some((slot.offset(), slot.end())))
                 }
-                ArgLoc::X87 { offset } | ArgLoc::Float128Stack { offset } => {
+                ArgLoc::Stack128 { offset }
+                | ArgLoc::X87 { offset }
+                | ArgLoc::Float128Stack { offset } => {
                     if offset % 16 != 0 {
                         return Err(PlanError::MisalignedX87Slot);
                     }
@@ -400,12 +408,14 @@ impl<R: Copy + Eq> TransportPlan<R> {
         let hidden = usize::from(matches!(self.ret, RetLoc::AggMemory { .. }));
         let parts = self.args.iter().flat_map(|loc| match *loc {
             ArgLoc::Reg { .. } => [Some(true), None],
+            ArgLoc::RegPair { .. } => [Some(true), Some(true)],
             ArgLoc::Xmm { .. } | ArgLoc::Float128Agg { .. } => [Some(false), None],
             ArgLoc::AggReg { lo, hi, .. } => {
                 let int = |e: Eightbyte<R>| matches!(e, Eightbyte::Int(_));
                 [Some(int(lo)), hi.map(int)]
             }
             ArgLoc::Stack { .. }
+            | ArgLoc::Stack128 { .. }
             | ArgLoc::X87 { .. }
             | ArgLoc::Float128Stack { .. }
             | ArgLoc::AggStack { .. }
@@ -423,6 +433,26 @@ impl<R: Copy + Eq> TransportPlan<R> {
             .enumerate()
             .filter_map(|(i, loc)| match *loc {
                 ArgLoc::Reg { reg, pass } => Some((i, reg, pass)),
+                _ => None,
+            })
+    }
+
+    pub fn reg_pair_args(&self) -> impl Iterator<Item = (usize, R, R)> + '_ {
+        self.args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, loc)| match *loc {
+                ArgLoc::RegPair { lo, hi } => Some((i, lo, hi)),
+                _ => None,
+            })
+    }
+
+    pub fn stack128_args(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, loc)| match *loc {
+                ArgLoc::Stack128 { offset } => Some((i, offset)),
                 _ => None,
             })
     }
@@ -719,6 +749,9 @@ impl CallConv for SysV64 {
                 }
             }
             Some(ret) if ret.ty() == Type::F80 => RetLoc::X87,
+            Some(ret) if ret.ty() == Type::I128 => {
+                RetLoc::RegPair { lo: Self::INT_RET_REG, hi: Self::INT_RET_REG2 }
+            }
             Some(ret) => match FloatWidth::from_type(ret.ty()) {
                 // a float returns in `xmm0` (psABI §3.2.3)
                 Some(width) => RetLoc::Xmm { reg: Xmm::X0, width },
@@ -739,6 +772,26 @@ impl CallConv for SysV64 {
                     .ok_or(AbiError::StackArgsTooLarge)?;
                 stack_bytes = offset + 16;
                 args.push(ArgLoc::X87 { offset });
+                continue;
+            }
+            // psABI §3.2.3: `__int128` is two INTEGER eightbytes — either a
+            // pair of GPRs, or a 16-aligned stack slot (without consuming a
+            // lone remaining GPR).
+            if param.ty() == Type::I128 {
+                if next_int + 2 <= Self::INT_ARG_REGS.len() {
+                    let lo = Self::INT_ARG_REGS[next_int];
+                    let hi = Self::INT_ARG_REGS[next_int + 1];
+                    next_int += 2;
+                    args.push(ArgLoc::RegPair { lo, hi });
+                } else {
+                    let offset = stack_bytes
+                        .checked_next_multiple_of(16)
+                        .filter(|o| o.checked_add(16).is_some_and(|e| i32::try_from(e).is_ok()))
+                        .ok_or(AbiError::StackArgsTooLarge)?;
+                    stack_bytes = offset + 16;
+                    stack_align = stack_align.max(16);
+                    args.push(ArgLoc::Stack128 { offset });
+                }
                 continue;
             }
             if param.ty().is_agg() {
@@ -1402,5 +1455,54 @@ mod tests {
         assert_eq!(plan.args()[8], ArgLoc::AggStack { offset: 64, size: 64 });
         assert_eq!(plan.stack_arg_bytes(), 128);
         assert_eq!(plan.stack_arg_align(), 64);
+    }
+
+    #[test]
+    fn classifies_int128_pairs_returns_and_aligned_stack_slots() {
+        let i128p = AbiParam::wide(Type::I128).unwrap();
+        let i64p = AbiParam::i64();
+        // 3 __int128 fill all 6 GPRs; the 4th spills to 16-aligned offset 0;
+        // an i64 takes offset 16; the 5th __int128 aligns to offset 32.
+        let plan = SysV64
+            .classify(&Signature {
+                params: vec![i128p, i128p, i128p, i128p, i64p, i128p],
+                ret: Some(i128p),
+                variadic: false,
+            })
+            .unwrap();
+        assert_eq!(plan.ret(), RetLoc::RegPair { lo: Reg::Rax, hi: Reg::Rdx });
+        assert_eq!(
+            plan.args(),
+            &[
+                ArgLoc::RegPair { lo: Reg::Rdi, hi: Reg::Rsi },
+                ArgLoc::RegPair { lo: Reg::Rdx, hi: Reg::Rcx },
+                ArgLoc::RegPair { lo: Reg::R8, hi: Reg::R9 },
+                ArgLoc::Stack128 { offset: 0 },
+                ArgLoc::Stack {
+                    slot: StackSlot::try_new(16, ScalarWidth::B8).unwrap(),
+                    pass: ScalarPass::Wide,
+                },
+                ArgLoc::Stack128 { offset: 32 },
+            ]
+        );
+        assert_eq!(plan.stack_arg_bytes(), 48);
+        assert_eq!(plan.stack_arg_align(), 16);
+        assert_eq!(plan.regs_used(), (6, 0));
+
+        // 5 i64s leave only r9: __int128 spills without consuming r9, so the
+        // following i64 still lands in r9.
+        let plan = SysV64
+            .classify(&Signature {
+                params: vec![i64p, i64p, i64p, i64p, i64p, i128p, i64p],
+                ret: Some(i128p),
+                variadic: false,
+            })
+            .unwrap();
+        assert_eq!(plan.args()[5], ArgLoc::Stack128 { offset: 0 });
+        assert_eq!(
+            plan.args()[6],
+            ArgLoc::Reg { reg: Reg::R9, pass: ScalarPass::Wide }
+        );
+        assert_eq!(plan.regs_used(), (6, 0));
     }
 }
