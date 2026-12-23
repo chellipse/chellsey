@@ -1146,6 +1146,28 @@ impl Parser {
 
     /// An optional `designation` (6.7.10): designators followed by `=`.
     fn parse_designation(&mut self) -> Result<Vec<Designator>> {
+        // GNU's obsolete form takes a bare member name and `:` in
+        // place of `.name =` (`{a: 1}`); gcc accepts only that single
+        // -member shape (no subscripts or chains) with a pedantic
+        // warning. An identifier-colon here cannot be a positional
+        // initializer (a conditional would need its `?` first).
+        if matches!(self.peek().map(|t| &t.kind), Ok(TokenKind::Ident { .. }))
+            && matches!(
+                self.peek2().map(|t| &t.kind),
+                Some(TokenKind::Punct(Punct::Colon))
+            )
+        {
+            let lo = self.cursor;
+            let name = self.parse_ident()?;
+            self.consume(1);
+            self.warnings.push(Warning {
+                span: self.spanned(lo),
+                message: "obsolete use of designated initializer with `:`".into(),
+                pedantic: true,
+                always: false,
+            });
+            return Ok(vec![Designator::Member { name, span: self.spanned(lo) }]);
+        }
         let mut designators = Vec::new();
         loop {
             if self.eat(TokenKind::Punct(Punct::LBracket)) {
