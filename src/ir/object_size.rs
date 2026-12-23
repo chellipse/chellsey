@@ -1,54 +1,167 @@
-use super::analysis::{At, DefUse, Subst, reg_bound};
+use super::analysis::{At, DefUse, Subst, reg_bound, remove_unreachable};
 use super::types::*;
 use crate::diagnostic::Warning;
-use crate::types::{DataChunk, FuncDecl, GlobalDecl, GlobalInit, InlineKind, InlineOp};
+use crate::types::{DataChunk, FuncDecl, FxHashMap, GlobalDecl, GlobalInit, InlineKind, InlineOp};
 
 enum Size {
     Fixed(u64),
-    Runtime { size: Value, base: Value },
+    Runtime(Origin),
+    // This path adds no new size to the static extrema of a loop.
+    Backedge,
+}
+
+enum Origin {
+    Object { base: Value, size: Value },
+    Join { reg: RegId, block: usize, inputs: Vec<(IncomingEdge, Origin)> },
+    Backedge(RegId),
+}
+
+#[derive(Clone, Copy)]
+struct IncomingEdge {
+    source: usize,
+    index: usize,
+}
+
+impl IncomingEdge {
+    fn edge(self, func: &Function) -> &BlockCall {
+        func.blocks[self.source]
+            .term
+            .edges()
+            .nth(self.index)
+            .unwrap()
+    }
+
+    fn args_mut(self, func: &mut Function) -> &mut Vec<Value> {
+        &mut func.blocks[self.source]
+            .term
+            .edges_mut()
+            .nth(self.index)
+            .unwrap()
+            .args
+    }
+}
+
+impl Origin {
+    // Select the base and extent on the same incoming edge as the pointer.
+    // Keeping the base lets later offsets move in either direction.
+    fn materialize(
+        self,
+        func: &mut Function,
+        next: &mut u32,
+        joins: &mut FxHashMap<RegId, (Value, Value)>,
+    ) -> (Value, Value) {
+        match self {
+            Self::Object { base, size } => (base, size),
+            Self::Backedge(reg) => joins[&reg],
+            Self::Join { reg, block, inputs } => {
+                if let Some(&pair) = joins.get(&reg) {
+                    return pair;
+                }
+                let base = RegId(*next);
+                let size = RegId(*next + 1);
+                *next += 2;
+                let pair = (Value::Reg(base), Value::Reg(size));
+                joins.insert(reg, pair);
+                let params = &mut func.blocks[block].params;
+                let index = params.len();
+                params.extend([
+                    BlockParam { reg: base, ty: Type::Ptr },
+                    BlockParam { reg: size, ty: Type::I64 },
+                ]);
+                // Reserve both argument positions before descending through a backedge
+                // or another pointer parameter in the same block.
+                for (edge, _) in &inputs {
+                    edge.args_mut(func).extend([Value::Const(0); 2]);
+                }
+                for (edge, origin) in inputs {
+                    let (base, size) = origin.materialize(func, next, joins);
+                    edge.args_mut(func)[index..index + 2].copy_from_slice(&[base, size]);
+                }
+                pair
+            }
+        }
+    }
+}
+
+struct Search {
+    mode: u8,
+    dynamic: bool,
+    budget: usize,
+    active: Vec<(RegId, Option<i128>)>,
 }
 
 struct Bounds<'a> {
     func: &'a Function,
     globals: &'a IdTable<GlobalId, GlobalDecl>,
     defs: DefUse,
+    incoming: Vec<Vec<IncomingEdge>>,
 }
 
-impl Bounds<'_> {
+impl<'a> Bounds<'a> {
+    fn new(func: &'a Function, globals: &'a IdTable<GlobalId, GlobalDecl>) -> Self {
+        let mut incoming = vec![Vec::new(); func.blocks.len()];
+        for (source, block) in func.blocks.iter().enumerate() {
+            for (index, edge) in block.term.edges().enumerate() {
+                incoming[edge.block.0 as usize].push(IncomingEdge { source, index });
+            }
+        }
+        Self { func, globals, defs: DefUse::new(func), incoming }
+    }
+
     // Follow the pointer back to the whole object or the nearest subobject.
     // The budget bounds the walk through loop-carried values and joins.
-    fn size(
-        &self,
-        ptr: Value,
-        offset: Option<i128>,
-        mode: u8,
-        dynamic: bool,
-        budget: &mut usize,
-    ) -> Option<Size> {
-        *budget = budget.checked_sub(1)?;
+    fn size(&self, ptr: Value, offset: Option<i128>, search: &mut Search) -> Option<Size> {
+        search.budget = search.budget.checked_sub(1)?;
         let Value::Reg(reg) = ptr else { return None };
         let site = self.defs.def(reg)?;
         let inst = match site.at {
             At::Inst(i) => &self.func.blocks[site.block].insts[i].kind,
             At::Param(i) => {
-                let mut merged: Option<u64> = None;
-                for edge in self.func.blocks.iter().flat_map(|b| b.term.edges()) {
-                    if edge.block.0 as usize != site.block {
-                        continue;
-                    }
-                    let Size::Fixed(size) =
-                        self.size(edge.args[i], offset, mode, dynamic, budget)?
-                    else {
-                        return None;
+                if let Some(&(_, prior_offset)) = search.active.iter().find(|&&(r, _)| r == reg) {
+                    return if search.dynamic {
+                        Some(Size::Runtime(Origin::Backedge(reg)))
+                    } else {
+                        (offset == prior_offset).then_some(Size::Backedge)
                     };
-                    merged = Some(match merged {
-                        None => size,
-                        Some(other) if dynamic && other != size => return None,
-                        Some(other) if mode < 2 => other.max(size),
-                        Some(other) => other.min(size),
-                    });
                 }
-                return merged.map(Size::Fixed);
+                let inputs = &self.incoming[site.block];
+                if inputs.is_empty() {
+                    return None;
+                }
+                search.active.push((reg, offset));
+                let size = if search.dynamic {
+                    inputs
+                        .iter()
+                        .map(|&edge| {
+                            let Size::Runtime(origin) =
+                                self.size(edge.edge(self.func).args[i], None, search)?
+                            else {
+                                return None;
+                            };
+                            Some((edge, origin))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .map(|inputs| {
+                            Size::Runtime(Origin::Join { reg, block: site.block, inputs })
+                        })
+                } else {
+                    inputs.iter().try_fold(Size::Backedge, |extreme, edge| {
+                        let size = self.size(edge.edge(self.func).args[i], offset, search)?;
+                        match (extreme, size) {
+                            (Size::Fixed(a), Size::Fixed(b)) => {
+                                Some(Size::Fixed(if search.mode < 2 {
+                                    a.max(b)
+                                } else {
+                                    a.min(b)
+                                }))
+                            }
+                            (size, Size::Backedge) | (Size::Backedge, size) => Some(size),
+                            _ => None,
+                        }
+                    })
+                };
+                search.active.pop();
+                return size;
             }
             At::Term => unreachable!("terminators do not define registers"),
         };
@@ -67,8 +180,8 @@ impl Bounds<'_> {
             }
             InstKind::Alloca { size, .. } | InstKind::Allocation { size, .. } => (size, ptr),
             InstKind::Inline { op: InlineOp::Member(size), arg: Some(base), .. } => {
-                if mode & 1 == 0 {
-                    return self.size(base, offset, mode, dynamic, budget);
+                if search.mode & 1 == 0 {
+                    return self.size(base, offset, search);
                 }
                 (Value::Const(size as i64), ptr)
             }
@@ -86,7 +199,7 @@ impl Bounds<'_> {
                     (Some(offset), Value::Const(delta)) => Some(offset - i128::from(delta)),
                     _ => None,
                 };
-                return self.size(lhs, offset, mode, dynamic, budget);
+                return self.size(lhs, offset, search);
             }
             _ => return None,
         };
@@ -100,7 +213,7 @@ impl Bounds<'_> {
                 };
                 Some(Size::Fixed(remaining as u64))
             }
-            _ if dynamic => Some(Size::Runtime { size, base }),
+            _ if search.dynamic => Some(Size::Runtime(Origin::Object { base, size })),
             _ => None,
         }
     }
@@ -118,7 +231,8 @@ pub fn resolve_object_sizes(prog: &mut Program) {
         }) {
             continue;
         }
-        let bounds = Bounds { func, globals: &prog.globals, defs: DefUse::new(func) };
+        remove_unreachable(func);
+        let bounds = Bounds::new(func, &prog.globals);
         let mut next = reg_bound(func);
         let mut subst = Subst::default();
         let mut runtime = Vec::new();
@@ -132,16 +246,36 @@ pub fn resolve_object_sizes(prog: &mut Program) {
                     dst,
                     op: InlineOp::ObjectSize { mode, dynamic },
                     arg: Some(ptr),
-                } => match bounds.size(ptr, Some(0), mode, dynamic, &mut 128) {
+                } => match bounds.size(
+                    ptr,
+                    Some(0),
+                    &mut Search { mode, dynamic, budget: 128, active: Vec::new() },
+                ) {
                     Some(Size::Fixed(size)) => subst.replace(dst, Value::Const(size as i64)),
-                    Some(Size::Runtime { size, base }) if base == ptr => subst.replace(dst, size),
-                    Some(Size::Runtime { size, base }) => runtime.push((dst, size, base)),
-                    None => subst.replace(dst, Value::Const(if mode < 2 { -1 } else { 0 })),
+                    Some(Size::Runtime(origin)) => runtime.push((dst, ptr, mode, origin)),
+                    None | Some(Size::Backedge) => {
+                        subst.replace(dst, Value::Const(if mode < 2 { -1 } else { 0 }))
+                    }
                 },
                 _ => {}
             }
         }
-        let mut runtime = runtime.into_iter().peekable();
+        let mut joins = [FxHashMap::default(), FxHashMap::default()];
+        let mut runtime = runtime
+            .into_iter()
+            .filter_map(|(dst, ptr, mode, origin)| {
+                let (base, size) =
+                    origin.materialize(func, &mut next, &mut joins[usize::from(mode & 1)]);
+                if base == ptr {
+                    subst.replace(dst, size);
+                    None
+                } else {
+                    Some((dst, size, base))
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .peekable();
         for block in &mut func.blocks {
             block.insts = std::mem::take(&mut block.insts)
                 .into_iter()
