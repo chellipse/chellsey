@@ -247,6 +247,8 @@ fn f_flag_ignored(rest: &str) -> bool {
         "no-canonical-system-headers",
         "test-coverage",
         "profile-arcs",
+        "dollars-in-identifiers",
+        "no-dollars-in-identifiers",
     ];
     const PREFIX: &[&str] = &[
         "stack-protector",

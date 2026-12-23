@@ -289,6 +289,20 @@ fn version_and_verbose_flags_like_gcc() {
 }
 
 #[test]
+fn dollars_in_identifiers_flag_accepted() {
+    // gcc's `-fdollars-in-identifiers` (tcc's tests2/76): `$` is
+    // already an identifier character here, but the flag itself must
+    // not be an unknown-argument error.
+    let s = Scratch::new("dollarsflag");
+    s.write("main.c", "int main(void) { int a$b = 42; return a$b; }\n");
+    chellsey(
+        &s.0,
+        &["-fdollars-in-identifiers", "-c", "main.c", "-o", "main.o"],
+    );
+    assert!(s.0.join("main.o").exists());
+}
+
+#[test]
 fn short_option_values_may_start_with_dash() {
     // gcc takes the argv after `-I`/`-o`/`-D`/`-U` literally, even when
     // it starts with `-` (the zstd educational-decoder Makefile passes
