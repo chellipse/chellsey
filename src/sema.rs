@@ -3689,6 +3689,7 @@ impl Sema {
             align: spec_align,
             packed: Self::has_gnu_attr(&spec.attrs, "packed"),
             transparent: Self::has_gnu_attr(&spec.attrs, "transparent_union"),
+            may_alias: Self::has_gnu_attr(&spec.attrs, "may_alias"),
             pack: spec.pack,
         };
         let span = &spec.span;
@@ -4328,6 +4329,7 @@ impl Sema {
             layout,
             flexible: flexible.is_some(),
             transparent: false,
+            may_alias: req.may_alias,
         };
         if req.transparent && union {
             def.transparent = def.can_be_transparent();
@@ -13610,6 +13612,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "gnu_inline",
     "hot",
     "malloc",
+    "may_alias",
     "mode",
     "noinline",
     "nonnull",
@@ -13670,7 +13673,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "fastcall"
             | "ifunc"
             | "interrupt"
-            | "may_alias"
             | "model"
             | "ms_abi"
             | "naked"
@@ -15258,6 +15260,7 @@ struct RecordLayoutReq {
     align: Option<(u64, Span)>,
     packed: bool,
     transparent: bool,
+    may_alias: bool,
     pack: Option<u64>,
 }
 

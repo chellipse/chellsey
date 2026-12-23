@@ -143,6 +143,11 @@ pub struct RecordDef {
     pub layout: Layout,
     pub flexible: bool,
     pub transparent: bool,
+    // `__attribute__((may_alias))` on the definition: accesses through
+    // pointers to this type may alias accesses through any other type.
+    // Recorded for completeness; chellsey's alias analysis is type-blind
+    // (see ir/load_elim.rs), so no pass needs to consult it today.
+    pub may_alias: bool,
 }
 
 impl RecordDef {
