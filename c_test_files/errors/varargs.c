@@ -67,14 +67,6 @@ int f(int n, ...) {
 }
 int main(void) { return f(0); }
 // ---
-// tbd: designating a `__va_list_tag` object is not yet supported (TBD)
-int f(int n, ...) {
-    __builtin_va_list ap;
-    void *p = &ap[0];
-    return p != 0 && n;
-}
-int main(void) { return f(0); }
-// ---
 // error: `va_arg` of incomplete type `struct s`
 struct s;
 int f(int n, ...) {

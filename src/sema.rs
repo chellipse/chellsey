@@ -1522,7 +1522,7 @@ impl PlaceTy {
         match ty.unatomic() {
             array @ (CType::Array(..) | CType::Vla(..)) => Self::Array(array.clone()),
             CType::Void => Self::Void,
-            CType::Record(_) => Self::Record(ty.clone()),
+            CType::Record(_) | CType::VaListTag => Self::Record(ty.clone()),
             CType::Complex(_) => Self::Complex(ty.clone()),
             CType::Vector(..) => Self::Vector(ty.clone()),
             _ => Self::Scalar(ty.clone()),
@@ -1533,7 +1533,7 @@ impl PlaceTy {
         match ty.unatomic() {
             CType::Void => Self::Void,
             array @ (CType::Array(..) | CType::Vla(..)) => Self::Array(array.clone()),
-            CType::Record(_) => Self::Record(ty),
+            CType::Record(_) | CType::VaListTag => Self::Record(ty),
             CType::Complex(_) => Self::Complex(ty),
             CType::Vector(..) => Self::Vector(ty),
             CType::Int(_)
@@ -1550,7 +1550,6 @@ impl PlaceTy {
             | CType::Float16
             | CType::Nullptr => Self::Scalar(ty),
             CType::Func(sig) => Self::Func((**sig).clone()),
-            CType::VaListTag => unreachable!("`check_deref` rejects `__va_list_tag` designators"),
             CType::Qual(..) | CType::Aligned(..) | CType::Atomic(_) => {
                 unreachable!("unatomic peels the wrapper")
             }
@@ -4079,6 +4078,11 @@ impl Sema {
                     ty,
                     ObjectTy::Vector { elem: Box::new(elem.erase_quals()), count, layout },
                 ))
+            }
+            // a bare `__va_list_tag` object rides the record shape
+            CType::VaListTag => {
+                let layout = ty.layout().expect("va_list_tag is complete");
+                Ok((ty.clone(), ObjectTy::Record { ty: ty.clone(), layout }))
             }
             // an `_Atomic` one is aligned to its size (when that is 8 or 16)
             complex @ CType::Complex(_) => {
@@ -6992,6 +6996,11 @@ impl Sema {
                 out.clear_subobject(ty, offset);
                 out.stores.push((offset, InitValue::Agg(a.expr)));
             }
+            // a whole `__va_list_tag` value copies like a record's
+            (CType::VaListTag, CheckedOptVal::Agg(a)) if a.ty.compatible(ty.unatomic()) => {
+                out.clear_subobject(ty, offset);
+                out.stores.push((offset, InitValue::Agg(a.expr)));
+            }
             (CType::Record(r), value) => {
                 let members = &r.0.def().expect("objects are complete").members;
                 let first = members
@@ -7113,6 +7122,11 @@ impl Sema {
         span: &Span,
         out: &mut InitBuf,
     ) -> Result<(CType, u64, Option<BitField>)> {
+        if *ty.unqual_top() == CType::VaListTag {
+            return Err(span.clone().into_error(anyhow!(
+                "braced initialization of a `__va_list_tag` object is not yet supported (TBD)"
+            )));
+        }
         let record = ty.record().expect("a record type");
         let def = record.0.def().expect("objects are complete");
         let member = &def.members[index];
@@ -9689,14 +9703,18 @@ impl Sema {
                         "cannot access member `{name}` of atomic type `{pointee}`"
                     )));
                 }
-                Ok((val, pointee)) if pointee.record().is_some() => CheckedPlace {
-                    place: Place::deref(val),
-                    ty: PlaceTy::Record(pointee),
-                    span: span.clone(),
-                    prelude: Vec::new(),
-                    register: false,
-                    lvalue: true,
-                },
+                Ok((val, pointee))
+                    if pointee.record().is_some() || *pointee.unqual_top() == CType::VaListTag =>
+                {
+                    CheckedPlace {
+                        place: Place::deref(val),
+                        ty: PlaceTy::Record(pointee),
+                        span: span.clone(),
+                        prelude: Vec::new(),
+                        register: false,
+                        lvalue: true,
+                    }
+                }
                 _ => {
                     return Err(span
                         .clone()
@@ -9737,6 +9755,36 @@ impl Sema {
             return Err(span.into_error(anyhow!(
                 "cannot access member `{name}` of atomic type `{rty}`"
             )));
+        }
+        // a `__va_list_tag` place has no record definition; its four
+        // fields are the builtin tag layout (24 bytes, psABI \u00a73.2.3)
+        if *rty.unqual_top() == CType::VaListTag {
+            let (mty, offset) = match name {
+                "gp_offset" => (CType::Int(IntTy::UInt), 0),
+                "fp_offset" => (CType::Int(IntTy::UInt), 4),
+                "overflow_arg_area" => (CType::Ptr(Box::new(CType::Void)), 8),
+                "reg_save_area" => (CType::Ptr(Box::new(CType::Void)), 16),
+                _ => {
+                    return Err(span.into_error(anyhow!("`{rty}` has no member named `{name}`")));
+                }
+            };
+            let mty = mty.add_quals(rty.quals());
+            let place = if self.optimize {
+                Place::sized_member(base.place, offset, mty.layout().map(|l| l.size))
+            } else {
+                Place::member(base.place, offset)
+            };
+            return Ok((
+                CheckedPlace {
+                    place,
+                    ty: PlaceTy::from_object(&mty),
+                    span,
+                    prelude: base.prelude,
+                    register: base.register,
+                    lvalue: base.lvalue,
+                },
+                None,
+            ));
         }
         let record = rty.record().expect("a record place has record type");
         if record.0.def().is_none() {
@@ -10204,9 +10252,6 @@ impl Sema {
             )));
         }
         match ptr.into_ptr() {
-            Ok((_, pointee)) if *pointee.unqual_top() == CType::VaListTag => Err(span.into_error(
-                anyhow!("designating a `__va_list_tag` object is not yet supported (TBD)"),
-            )),
             // `*v` of a `void *` is a `void` designator (6.5.3.2p4),
             // good only to be discarded or have its address taken
             Ok((ptr_val, pointee)) => Ok(CheckedPlace {
