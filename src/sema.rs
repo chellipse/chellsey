@@ -3180,11 +3180,8 @@ impl Sema {
                 align: (layout.align != natural_align).then_some(layout.align),
             });
         }
-        if members.iter().all(Member::is_unnamed_bit_field) {
-            return Err(span.clone().into_error(anyhow!(
-                "structures or unions without named members are not yet supported (TBD)"
-            )));
-        }
+        // A GNU empty struct/union (or one with only unnamed bit-fields)
+        // is complete with size 0; the layout above already yields that.
         if let Some((req_align, _)) = &req.align {
             align = align.max(*req_align);
         }

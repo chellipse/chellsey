@@ -203,6 +203,9 @@ pub enum ArgLoc<R> {
     // an aggregate copied whole into the stack argument area: MEMORY class,
     // or too few registers left for its eightbytes (psABI §3.2.3)
     AggStack { offset: u32, size: u32 },
+    // a zero-size aggregate (GNU empty struct/union): no register, no
+    // stack slot, as gcc passes it
+    AggEmpty,
 }
 
 /// The register one eightbyte of a register-passed aggregate travels in:
@@ -231,6 +234,8 @@ pub enum RetLoc<R> {
     // an aggregate that is exactly one `long double` (eightbytes X87,
     // X87UP): its ten value bytes return in `st(0)`
     AggX87 { size: u32 },
+    // a zero-size aggregate (no registers, no hidden pointer)
+    AggEmpty,
     // a `long double _Complex` (class COMPLEX_X87): the real part returns
     // in `st(0)`, the imaginary part in `st(1)`
     ComplexX87,
@@ -251,6 +256,7 @@ pub enum AggClass {
     Memory,
     Regs(EightbyteClass, Option<EightbyteClass>),
     X87,
+    Empty,
 }
 
 /// Structural violation rejected when constructing a `TransportPlan`.
@@ -316,6 +322,7 @@ impl<R: Copy + Eq> TransportPlan<R> {
                         .ok_or(PlanError::StackAreaTooLarge)?;
                     ([None, None], Some((offset, end)))
                 }
+                ArgLoc::AggEmpty => ([None, None], None),
             };
             for reg in regs.into_iter().flatten() {
                 if used_regs.contains(&reg) {
@@ -370,7 +377,10 @@ impl<R: Copy + Eq> TransportPlan<R> {
                 let int = |e: Eightbyte<R>| matches!(e, Eightbyte::Int(_));
                 [Some(int(lo)), hi.map(int)]
             }
-            ArgLoc::Stack { .. } | ArgLoc::X87 { .. } | ArgLoc::AggStack { .. } => [None, None],
+            ArgLoc::Stack { .. }
+            | ArgLoc::X87 { .. }
+            | ArgLoc::AggStack { .. }
+            | ArgLoc::AggEmpty => [None, None],
         });
         let ints = parts.clone().flatten().filter(|&int| int).count();
         let sses = parts.flatten().filter(|&int| !int).count();
@@ -541,6 +551,9 @@ impl SysV64 {
     // member is MEMORY whatever its size.
     pub fn classify_agg(param: AbiParam) -> Option<AggClass> {
         let size = param.ty().size();
+        if size == 0 {
+            return Some(AggClass::Empty);
+        }
         let bytes = param.agg_bytes();
         if size > 16 || bytes.unaligned {
             return Some(AggClass::Memory);
@@ -645,6 +658,7 @@ impl CallConv for SysV64 {
                         RetLoc::AggReg { lo, hi, size }
                     }
                     AggClass::X87 => RetLoc::AggX87 { size },
+                    AggClass::Empty => RetLoc::AggEmpty,
                 }
             }
             Some(ret) if ret.ty() == Type::F80 => RetLoc::X87,
@@ -675,6 +689,10 @@ impl CallConv for SysV64 {
                     u32::try_from(param.ty().size()).map_err(|_| AbiError::StackArgsTooLarge)?;
                 let class =
                     Self::classify_agg(param).ok_or(AbiError::UnsupportedParamType(param.ty()))?;
+                if matches!(class, AggClass::Empty) {
+                    args.push(ArgLoc::AggEmpty);
+                    continue;
+                }
                 // a register aggregate goes whole into registers, or whole
                 // onto the stack if too few of either class are left
                 if let AggClass::Regs(lo, hi) = class

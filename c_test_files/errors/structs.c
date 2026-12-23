@@ -220,10 +220,6 @@ struct p { int x; };
 struct p f(void) { struct p a; a.x = 1; return a; }
 int main(void) { return f(); }
 // ---
-// tbd: structures or unions without named members are not yet supported (TBD)
-struct p { };
-int main(void) { return 0; }
-// ---
 // error: excess elements in struct initializer
 struct p { int x; };
 int main(void) { struct p a = { 1, 2 }; return a.x; }

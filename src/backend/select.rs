@@ -307,6 +307,8 @@ impl FrameLayout {
         let mut max_align = call_align;
         let mut locals = Vec::with_capacity(func.slots.len());
         let mut reserve = |size: usize, align: usize| -> Result<FrameOffset> {
+            // a zero-size slot still needs a (nonzero) frame offset
+            let size = if size == 0 { 8 } else { size };
             used = used
                 .checked_add(size)
                 .and_then(|n| n.checked_next_multiple_of(align))
@@ -2653,7 +2655,10 @@ impl VFuncSel<'_> {
                 .flatten()
                 .map(|e| matches!(e, Eightbyte::Int(_)))
                 .collect(),
-            ArgLoc::Stack { .. } | ArgLoc::X87 { .. } | ArgLoc::AggStack { .. } => Vec::new(),
+            ArgLoc::Stack { .. }
+            | ArgLoc::X87 { .. }
+            | ArgLoc::AggStack { .. }
+            | ArgLoc::AggEmpty => Vec::new(),
         };
         let ty = param.ty();
         let buf = match (ty.is_agg(), classes.is_empty()) {
@@ -3841,7 +3846,9 @@ impl VFuncSel<'_> {
                         buf.lea(Reg::Rax, self.frame.realigned_base(), code);
                         self.store_result(dst, Reg::Rax, code)
                     }
-                    (Some(dst), RetLoc::AggMemory { .. }) if ret_buf.is_some() => {
+                    (Some(dst), RetLoc::AggMemory { .. } | RetLoc::AggEmpty)
+                        if ret_buf.is_some() =>
+                    {
                         ret_buf
                             .unwrap()
                             .lea(Reg::Rax, self.frame.realigned_base(), code);
