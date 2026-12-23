@@ -429,6 +429,12 @@ pub struct FuncSig {
     // `weak`); the inliner reads them through HIR's FuncDecl
     pub(crate) always_inline: bool,
     pub(crate) no_inline: bool,
+    // `alloc_align(pos)` from any declaration (sticky): the returned
+    // pointer is aligned to param `pos`'s value. Recorded by sema;
+    // no codegen consumes alignment facts today (the backend emits no
+    // alignment-assuming accesses), so it is accepted and validated
+    // but otherwise only promised.
+    pub(crate) alloc_align: Option<u32>,
     // `deprecated` from any declaration: `Some(None)` with no message,
     // `Some(Some(msg))` with one; uses warn (sema).
     pub(crate) deprecated: Option<Option<String>>,
@@ -817,6 +823,7 @@ impl ProgramInfo {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
+            alloc_align: None,
             deprecated: None,
             error_attr: None,
             warning_attr: None,

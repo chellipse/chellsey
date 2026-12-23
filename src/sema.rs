@@ -1928,6 +1928,37 @@ impl Sema {
     // The `nonnull` attributes over a specifier run and declarator
     // suffixes: (every parameter, listed 1-based parameters, a `0`
     // index was present).
+    // `alloc_align(pos)`: the first valid spelling wins. gcc takes
+    // exactly one argument (the alignment-denoting parameter).
+    fn alloc_align_attr(
+        attrs: &[ast::Attr],
+        suffix: &[ast::Attr],
+        span: &Span,
+    ) -> Result<Option<u32>> {
+        for attr in attrs
+            .iter()
+            .chain(suffix)
+            .filter(|a| Self::is_gnu_attr(a, "alloc_align"))
+        {
+            let bad_count = || {
+                span.clone().into_error(anyhow!(
+                    "wrong number of arguments specified for `alloc_align` attribute"
+                ))
+            };
+            let ast::AttrArgs::List(list) = &attr.args else {
+                return Err(bad_count());
+            };
+            if list.len() != 1 {
+                return Err(bad_count());
+            }
+            return Ok(match &list[0] {
+                ast::AttrArg::Int(i) => u32::try_from(*i).ok(),
+                _ => return Err(bad_count()),
+            });
+        }
+        Ok(None)
+    }
+
     fn nonnull_attrs(attrs: &[ast::Attr], suffix: &[ast::Attr]) -> (bool, FxHashSet<u32>, bool) {
         let mut all = false;
         let mut params = FxHashSet::default();
@@ -3066,7 +3097,31 @@ impl Sema {
                 }
             }
         }
+        let alloc_align = Self::alloc_align_attr(&header.attrs, &header.func_attrs, span)?;
+        if let Some(pos) = alloc_align {
+            if pos == 0 {
+                self.warn(
+                    span.clone(),
+                    "`alloc_align` attribute argument value `0` does not refer to a function parameter",
+                );
+            } else if visible_ty.prototyped && pos as usize > visible_ty.params.len() {
+                self.warn(
+                    span.clone(),
+                    format!(
+                        "`alloc_align` attribute argument value `{pos}` exceeds the number of function parameters {}",
+                        visible_ty.params.len()
+                    ),
+                );
+            }
+        }
         let func = self.info.func_mut(func_id);
+        if func.alloc_align.is_none()
+            && alloc_align.is_some_and(|pos| {
+                pos >= 1 && (!visible_ty.prototyped || pos as usize <= visible_ty.params.len())
+            })
+        {
+            func.alloc_align = alloc_align;
+        }
         func.always_inline |= Self::has_gnu_attr(&header.attrs, "always_inline")
             || Self::has_gnu_attr(&header.func_attrs, "always_inline");
         func.no_inline |= Self::has_gnu_attr(&header.attrs, "noinline")
@@ -9738,6 +9793,7 @@ impl Sema {
                 name,
                 "__builtin_expect"
                     | "__builtin_expect_with_probability"
+                    | "__builtin_assume_aligned"
                     | "__builtin_unreachable"
                     | "__builtin_trap"
                     | "__builtin_constant_p"
@@ -10707,6 +10763,24 @@ impl Sema {
                 let value = self.convert_assign(&CType::Int(IntTy::Long), value)?;
                 let _ = self.convert_assign(&CType::Int(IntTy::Long), expected)?;
                 Ok(CheckedOptVal::Val(value))
+            }
+            // Identity with a promise: the result is the first argument
+            // unchanged; the alignment argument is only type-checked
+            // (gcc accepts any integer there, const or not). No codegen
+            // consumes the alignment fact today.
+            "__builtin_assume_aligned" => {
+                arity(2, &args)?;
+                let mut args = args.into_iter();
+                let value = self.check_val(args.next().unwrap())?;
+                let align = self.check_val(args.next().unwrap())?;
+                let _ = self.convert_assign(&CType::Int(IntTy::Long), align)?;
+                let is_ptr = value.val.ty() == ScalarTy::Ptr;
+                if is_ptr {
+                    Ok(CheckedOptVal::Val(value))
+                } else {
+                    let _ = self.convert_assign(&CType::Ptr(Box::new(CType::Void)), value)?;
+                    unreachable!("converting a non-pointer to void* must error")
+                }
             }
             "__builtin_expect_with_probability" => {
                 arity(3, &args)?;
@@ -13597,7 +13671,9 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "alias",
     "aligned",
     "always_inline",
+    "alloc_align",
     "artificial",
+    "assume_aligned",
     "cleanup",
     "cold",
     "const",
@@ -13664,8 +13740,7 @@ pub(crate) fn is_known_builtin(name: &str, mode: LangMode) -> bool {
 fn gnu_attr_is_tbd(name: &str) -> bool {
     matches!(
         name,
-        "alloc_align"
-            | "bnd_instrument"
+        "bnd_instrument"
             | "bnd_legacy"
             | "bnd_legacy_load_bypass"
             | "common"
