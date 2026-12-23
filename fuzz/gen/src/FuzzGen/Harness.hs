@@ -113,9 +113,17 @@ data Compiler = Compiler
 
 runTimed :: Toolchain -> Int -> FilePath -> [String] -> IO (ExitCode, String, String)
 runTimed tc secs cmd args =
-  readCreateProcessWithExitCode
-    (proc "timeout" (show secs : cmd : args)) {env = Just (tcEnv tc)}
-    ""
+  withCreateProcess (proc "timeout" (show secs : cmd : args)) {env = Just (tcEnv tc), std_out = CreatePipe, std_err = CreatePipe} $ \_ (Just hout) (Just herr) ph -> do
+    -- Compiler diagnostics may contain UTF-8 (gcc's quotes) whatever the
+    -- locale encoding is; decoding must not throw.
+    hSetEncoding hout utf8
+    hSetEncoding herr utf8
+    out <- hGetContents hout
+    err <- hGetContents herr
+    _ <- evaluate (length out)
+    _ <- evaluate (length err)
+    code <- waitForProcess ph
+    pure (code, out, err)
 
 buildWith :: Toolchain -> FilePath -> [String] -> IO (Either String ())
 buildWith tc cmd args = do
@@ -388,6 +396,7 @@ nodeLabel (Expr _ n) = case n of
   CompoundAssign _ op _ -> binOpSymbol op ++ "="
   AddrOf _ -> "&addr"
   Deref _ -> "deref*"
+  Member {} -> ".member"
   Index {} -> "[]"
 
 -- | Before trusting "zero UBSan reports", show that each sanitized build

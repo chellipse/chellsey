@@ -39,7 +39,7 @@ module FuzzGen.Program
 where
 
 import Control.Monad (foldM, foldM_, forM, forM_, replicateM, unless, void, when)
-import Data.List (findIndex, nub, sort)
+import Data.List (findIndex, nub, sort, sortBy)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
@@ -366,11 +366,26 @@ genFuncs env0 = do
           then frequency [(3, pure 0), (1, pure 1)]
           else frequency [(2, pure 0), (2, pure 1), (1, pure 2)]
       let nPtrParams = min nPtrParams0 nParams
-      params <- forM [0 .. nParams - 1] $ \j -> do
+      params0 <- forM [0 .. nParams - 1] $ \j -> do
         pk <- elements allKinds
         ws <- genSpelling pk
         let ty = if j >= nParams - nPtrParams then TPtr (TInt pk) else TInt pk
         pure (fname ++ "p" ++ show j, TypeName ws ty)
+      -- Sometimes a by-value struct parameter, and/or convert the last
+      -- pointer parameter to a struct pointer.
+      styP <- genStructType 1
+      useStructVal <- frequency [(3, pure False), (1, pure True)]
+      useStructPtr <- frequency [(3, pure False), (1, pure True)]
+      let params1 = if useStructVal then params0 ++ [(fname ++ "sv", typeName styP)] else params0
+          ptrIdxs = [j | (j, (_, tn)) <- zip [0 ..] params1, TPtr _ <- [tnType tn]]
+          params =
+            if useStructPtr && not (null ptrIdxs)
+              then [if j == last ptrIdxs then (nm, typeName (TPtr styP)) else (nm, tn) | (j, (nm, tn)) <- zip [0 ..] params1]
+              else params1
+      styS <- genStructType 1
+      hasStructLocal <- frequency [(2, pure False), (1, pure True)]
+      retStruct <- if i == 0 then pure False else frequency [(4, pure False), (1, pure True)]
+      styR <- genStructType 1
       nLocals <- if isLarge then choose (2, 4 :: Int) else choose (0, 2)
       locals <- forM [0 .. nLocals - 1] $ \j -> do
         lk <- elements allKinds
@@ -409,7 +424,16 @@ genFuncs env0 = do
                 (_, ek, ini) <- elements targets
                 ws <- genSpelling ek
                 pure [VarDecl (fname ++ "pt0") (TypeName ws (TPtr (TInt ek))) (Just ini) False]
-      let allLocals = locals ++ arrDecls ++ ptrLocalDecls
+      (structDecls, structInitStmts) <-
+        if not hasStructLocal && not retStruct
+          then pure ([], [])
+          else do
+            let sty = if retStruct then styR else styS
+                nm = fname ++ "st0"
+                decl = VarDecl nm (typeName sty) Nothing False
+            inits <- fieldInitStmts env0 (Expr sty (Var nm)) sty
+            pure ([decl], inits)
+      let allLocals = locals ++ arrDecls ++ ptrLocalDecls ++ structDecls
           fenvList = [(fnName f, funcSig f) | f <- earlier]
           fenv = funcEnvOf earlier
           varList = [(p, tnType tn) | (p, tn) <- params] ++ [(vdName v, tnType (vdTypeName v)) | v <- allLocals]
@@ -434,11 +458,15 @@ genFuncs env0 = do
       mBody <- genFuncStmts t fname fenvGen fenv assignable ptrListFn tenv isLarge nStmts
       retExprKind <- frequency [(1, pure retKind), (1, genKind)]
       retDepth <- choose (1, if isLarge then 3 else 2)
-      retExpr <- genExpr fenvGen {envDepth = retDepth, envAllowEffects = False} (TInt retExprKind)
+      retExpr <-
+        if retStruct
+          then pure (Expr styR (Var (fname ++ "st0")))
+          else genExpr fenvGen {envDepth = retDepth, envAllowEffects = False} (TInt retExprKind)
+      let retTyName = if retStruct then typeName styR else TypeName retWs (TInt retKind)
       pure $ do
         body <- mBody
         either (\err -> Left (fname ++ " return: " ++ show err)) pure (checkAnnotationsWith t fenv tenv retExpr)
-        Right (FuncDef fname (TypeName retWs (TInt retKind)) params allLocals (arrInitStmts ++ body) retExpr)
+        Right (FuncDef fname retTyName params allLocals (arrInitStmts ++ structInitStmts ++ body) retExpr)
 
 genFuncStmts ::
   Target ->
@@ -465,9 +493,17 @@ genFuncStmts t prefix env fenv assignable ptrList tenv allowLoop = go (0 :: Int)
           else frequency [(if null ptrList then 0 else 2, pure True), (3, pure False)]
       if useDeref
         then do
-          (p, _) <- elements ptrList
-          fmap (SDerefAssign p)
-            <$> rawE ((withoutPtrCalls eenv) {envAllowEffects = False}) te 1 (min 2 (cfgMaxDepth (envConfig env)))
+          let mcands = [(Expr fk (Member base f), fk) | (base, bty) <- memberBases eenv, (f, fk@(TInt _)) <- fieldsOf (pointeeOf bty)]
+          useMember <- frequency [(if null mcands then 0 else 1, pure True), (1, pure False)]
+          if useMember && not (null mcands)
+            then do
+              (lhs, _) <- elements mcands
+              fmap (SLvalueAssign lhs)
+                <$> rawE ((withoutPtrCalls eenv) {envAllowEffects = False}) te 1 (min 2 (cfgMaxDepth (envConfig env)))
+            else do
+              (p, _) <- elements ptrList
+              fmap (SDerefAssign p)
+                <$> rawE ((withoutPtrCalls eenv) {envAllowEffects = False}) te 1 (min 2 (cfgMaxDepth (envConfig env)))
         else do
           (x, _) <- elements assignable
           let eenv' = (withoutPtrCalls eenv) {envMutable = filter ((/= x) . fst) (envMutable eenv)}
@@ -808,13 +844,64 @@ mkArrayType k dims = foldr (\n acc -> TArray acc n) (TInt k) dims
 litIndices :: Target -> [Integer] -> [[Expr]]
 litIndices t dims = [[lit t KInt j | j <- js] | js <- sequence [[0 .. d - 1] | d <- dims]]
 
+-- | Element initializers for a struct/union/array value rooted at the given
+-- lvalue expression: one assignment per scalar leaf (union members are all
+-- written, so every byte is initialized and later reads of any member are
+-- defined).
+fieldInitStmts :: Env -> Expr -> CType -> Gen [Stmt]
+fieldInitStmts env0 base ty0 = go base ty0
+  where
+    t = envTarget env0
+    go prefix = \case
+      TStruct fs -> concat <$> mapM (\(f, fty) -> go (Expr fty (Member prefix f)) fty) fs
+      TUnion fs -> concat <$> mapM (\(f, fty) -> go (Expr fty (Member prefix f)) fty) fs
+      TArray e n ->
+        let dims = arrayDims (exprType prefix)
+         in concat <$> forM [0 .. n - 1] (\j -> go (Expr e (Index prefix dims [lit t KInt j])) e)
+      TInt k -> do
+        v <- frequency [(6, genValue t k), (1, genValue t KLLong)]
+        ie <- genInitializer env0 v
+        pure [SLvalueAssign prefix ie]
+      _ -> pure []
+
+-- | Local structs/unions (a matched pair of one struct type, one union), an
+-- array of the struct type initialized by copying the first, and pointers
+-- to them. Returns decls, initialization statements, struct variables,
+-- struct arrays, and struct pointers.
+genStructs ::
+  Env ->
+  Gen ([VarDecl], [Stmt], [(String, CType)], [(String, CType, Integer)], [(String, CType)])
+genStructs env0 = do
+  let t = envTarget env0
+  styA <- genStructType 1
+  styU <- genStructType 1
+  let mkDecl nm sty = VarDecl nm (typeName sty) Nothing False
+      decls = [mkDecl "st0" styA, mkDecl "st1" styA, mkDecl "stu0" styU]
+  fieldInits <- concat <$> mapM (\(nm, sty) -> fieldInitStmts env0 (Expr sty (Var nm)) sty) [("st0", styA), ("st1", styA), ("stu0", styU)]
+  let arrDecl = mkDecl "sarr0" (TArray styA 2)
+      arrBase = Expr (TArray styA 2) (Var "sarr0")
+      elemE j = Expr styA (Index arrBase [2] [lit t KInt j])
+      copyInits = [SLvalueAssign (elemE j) (Expr styA (Var "st0")) | j <- [0, 1]]
+  overInits <- concat <$> forM [0, 1] (\j -> case fieldsOf styA of
+    (f, fk@(TInt _)) : _ -> do
+      v <- genValue t (case fk of TInt kk -> kk; _ -> KInt)
+      ie <- genInitializer env0 v
+      pure [SLvalueAssign (Expr fk (Member (elemE j) f)) ie]
+    _ -> pure [])
+  let ptrDecls =
+        [ VarDecl "sp0" (typeName (TPtr styA)) (Just (Expr (TPtr styA) (AddrOf (Expr styA (Var "st0"))))) False
+        , VarDecl "sp1" (typeName (TPtr styA)) (Just (Expr (TPtr styA) (AddrOf (elemE 0)))) False
+        , VarDecl "spu0" (typeName (TPtr styU)) (Just (Expr (TPtr styU) (AddrOf (Expr styU (Var "stu0"))))) False
+        ]
+  pure (decls ++ [arrDecl] ++ ptrDecls, fieldInits ++ copyInits ++ overInits, [("st0", styA), ("st1", styA), ("stu0", styU)], [("sarr0", styA, 2)], [("sp0", styA), ("sp1", styA), ("spu0", styU)])
+
 -- | Generate small globals: a few scalars with literal initializers (constant
 -- expressions, as static storage requires), a few 1-D/2-D arrays (left
 -- zero-initialized by static storage), and sometimes a pointer global
 -- initialized to an earlier global scalar or a 1-D global array.
 genGlobals ::
   Env ->
-  Gen ([VarDecl], [(String, IntKind, [Integer])], [(String, IntKind)])
+  Gen ([VarDecl], [(String, IntKind, [Integer])], [(String, IntKind)], [(String, CType)], [(String, CType, Integer)])
 genGlobals env0 = do
   let t = envTarget env0
   nScalars <- choose (1, 3 :: Int)
@@ -831,10 +918,16 @@ genGlobals env0 = do
     ws <- genSpelling ek
     let name = "garr" ++ show i
     pure (VarDecl name (TypeName ws (mkArrayType ek dims)) Nothing False, (name, ek, dims))
+  styG <- genStructType 1
+  styGA <- genStructType 1
   let scalarDecls = [d | (d, _) <- scalarInfos]
       scalarList = [s | (_, s) <- scalarInfos]
       arrDecls = [d | (d, _) <- arrInfos]
       arrList = [a | (_, a) <- arrInfos]
+      structDecls =
+        [ VarDecl "gst0" (typeName styG) Nothing False
+        , VarDecl "gsarr0" (typeName (TArray styGA 2)) Nothing False
+        ]
   usePtr <- frequency [(1, pure True), (1, pure False)]
   let arr1d = [(a, ek, n) | (a, ek, [n]) <- arrList]
   ptrDecls <-
@@ -844,7 +937,7 @@ genGlobals env0 = do
         (aname, ek, n) <- elements arr1d
         ws <- genSpelling ek
         pure [VarDecl "gp0" (TypeName ws (TPtr (TInt ek))) (Just (Expr (TArray (TInt ek) n) (Var aname))) False]
-  pure (scalarDecls ++ arrDecls ++ ptrDecls, arrList, scalarList)
+  pure (scalarDecls ++ arrDecls ++ structDecls ++ ptrDecls, arrList, scalarList, [("gst0", styG)], [("gsarr0", styGA, 2)])
 
 -- | Generate 3 to 5 local arrays (with element initialization statements) and
 -- 3 to 5 local pointers initialized to local/global scalars or 1-D arrays.
@@ -903,12 +996,15 @@ genProgram t cfg = do
   case mFuncs of
     Left err -> pure (Left err)
     Right funcs0 -> do
-      (globals, gArrs, gScalars) <- genGlobals env0
+      (globals, gArrs, gScalars, gStructs, gStructArrs) <- genGlobals env0
       scalarVars <- genVars env0
       let assignableLocal = [(vdName v, k) | v <- scalarVars, TInt k <- [tnType (vdTypeName v)]]
           assignable = gScalars ++ assignableLocal
       (memVars, arrInitStmts, arrList, ptrList, addrTaken) <- genArraysAndPtrs env0 assignableLocal gScalars gArrs
-      let vars = scalarVars ++ memVars
+      (structDecls, structInitStmts, structVarsL, structArrsL, structPtrs) <- genStructs env0
+      let vars = scalarVars ++ memVars ++ structDecls
+          structVarsAll = gStructs ++ structVarsL
+          structArrsAll = gStructArrs ++ structArrsL
           fenv = funcEnvOf funcs0
           fenvList = [(fnName f, funcSig f) | f <- funcs0]
           fmap0 = funcMapOf funcs0
@@ -923,10 +1019,10 @@ genProgram t cfg = do
               , envCallBudget = 2
               }
           tenv = Map.union (typeEnvOf vars) (typeEnvOf globals)
-      case memEnvOfGlobals t globals >>= \gm -> snd <$> memEnvOfWith t (typeEnvOf globals) gm vars >>= \m0 -> fst <$> evalStmtsWith t fmap0 tenv m0 arrInitStmts of
+      case memEnvOfGlobals t globals >>= \gm -> snd <$> memEnvOfWith t (typeEnvOf globals) gm vars >>= \m0 -> fst <$> evalStmtsWith t fmap0 tenv m0 (structInitStmts ++ arrInitStmts) of
         Left err -> pure (Left err)
         Right mem0 -> do
-          res <- genBlock env fenv assignable arrList ptrList tenv fmap0 mem0 (0 :: Int) (max 1 (cfgExprs cfg `div` 2))
+          res <- genBlock env fenv assignable arrList ptrList structVarsAll structArrsAll structPtrs tenv fmap0 mem0 (0 :: Int) (max 1 (cfgExprs cfg `div` 2))
           case res of
             Left err -> pure (Left err)
             Right (fmap1, stmts, evs, mutated) -> do
@@ -945,7 +1041,16 @@ genProgram t cfg = do
                     [ SPrint (Expr (TInt pk) (Deref (Expr (TPtr (TInt pk)) (Var p))))
                     | (p, pk) <- ptrList
                     ]
-                  prog = Program funcs1 globals vars (arrInitStmts ++ stmts ++ scalarPrints ++ arrPrints ++ ptrPrints)
+                  structPrints =
+                    [ SPrint (Expr fty (Member (Expr sty (Var nm)) f))
+                    | (nm, sty) <- structVarsAll
+                    , (f, fty@(TInt _)) <- fieldsOf sty
+                    ]
+                      ++ [ SPrint (Expr fty (Member (Expr sty (Index (Expr (TArray sty n) (Var a)) [n] [lit t KInt 0])) f))
+                         | (a, sty, n) <- structArrsAll
+                         , (f, fty@(TInt _)) <- fieldsOf sty
+                         ]
+                  prog = Program funcs1 globals vars (structInitStmts ++ arrInitStmts ++ stmts ++ scalarPrints ++ arrPrints ++ ptrPrints ++ structPrints)
               probe <- genProbeProgram env prog
               pure $ do
                 checkProgram t prog
@@ -1028,11 +1133,18 @@ genProgram t cfg = do
           genAssign eenv fenv assignable te fm ve >>= \case
             Left err -> pure (Left err)
             Right (fm', ve', s, ev, xs) -> go fm' ve' (s : acc) (evs ++ ev) (xs ++ mut) (k - 1)
-    genBlock eenv fenv assignable arrList ptrList te fm0 ve0 li0 = go fm0 ve0 li0 [] [] []
+    genBlock eenv fenv assignable arrList ptrList structVars _structArrs _structPtrs te fm0 ve0 li0 = go fm0 ve0 li0 [] [] []
       where
         go fm _ _ acc evs mut 0 = pure (Right (fm, reverse acc, evs, mut))
         go fm ve li acc evs mut remN = do
           let counters = [(x, k) | (x, k) <- assignable, k `elem` [KInt, KUInt, KLong, KULong, KLLong, KULLong, KShort, KUShort]]
+              structCopyDsts =
+                [ (nm, sty)
+                | (nm, sty) <- structVars
+                , let others = [x | (x, ty) <- envVars eenv, ty == sty, x /= nm] ++ [x | (x, ty) <- envVars eenv, ty == TPtr sty] ++ [x | (x, TArray ety _) <- envVars eenv, ety == sty]
+                , not (null others)
+                ]
+              memberAssignCands = [(Expr fk (Member base f), fk) | (base, bty) <- memberBases eenv, (f, fk@(TInt _)) <- fieldsOf (pointeeOf bty)]
           choice <-
             frequency
               [ (4, pure (0 :: Int))
@@ -1045,6 +1157,8 @@ genProgram t cfg = do
               , (3, pure 7)
               , (if null counters then 0 else 2, pure 8)
               , (2, pure 9)
+              , (if null structCopyDsts then 0 else 2, pure 10)
+              , (if null memberAssignCands then 0 else 3, pure 11)
               ]
           case choice of
             0 ->
@@ -1184,7 +1298,7 @@ genProgram t cfg = do
                    in case repairStmtsL2 t fm te ve pattern of
                         Left err -> pure (Left err)
                         Right (fm', ve', pattern', ev1) -> go fm' ve' li (reverse pattern' ++ acc) (evs ++ ev1) (concatMap stmtWrites pattern' ++ mut) (remN - 1)
-            _ -> do
+            9 -> do
               -- goto: forward over skipped statements, or a backward
               -- counter loop labelled at its first body statement.
               lab <- pure ("L" ++ show li)
@@ -1225,6 +1339,28 @@ genProgram t cfg = do
                             Right (fm', ve', pattern', ev1) -> go fm' ve' (li + 1) (reverse pattern' ++ acc) (evs ++ ev1) (concatMap stmtWrites pattern' ++ mut) (remN - 1)
                     (Left err, _) -> pure (Left err)
                     (_, Left err) -> pure (Left err)
+            10 -> do
+              (dst, sty) <- elements structCopyDsts
+              rhsE <- genStructValue eenv {envVars = filter ((/= dst) . fst) (envVars eenv)} sty
+              case repairStmtsL2 t fm te ve [SLvalueAssign (Expr sty (Var dst)) rhsE] of
+                Left err -> pure (Left err)
+                Right (fm', ve', [stmt'], ev1) -> go fm' ve' li (stmt' : acc) (evs ++ ev1) (stmtWrites stmt' ++ mut) (remN - 1)
+                Right _ -> pure (Left "unexpected repair result for struct assign")
+            _ -> do
+              (lhs, _) <- elements memberAssignCands
+              let rootVar = case [x | (_, Expr _ (Var x)) <- universe lhs] of
+                    (x : _) -> Just x
+                    [] -> Nothing
+                  eenvRhs = case rootVar of
+                    Just rv -> eenv {envVars = filter ((/= rv) . fst) (envVars eenv), envMutable = filter ((/= rv) . fst) (envMutable eenv)}
+                    Nothing -> eenv
+              mrhs <- genChecked eenvRhs fenv te 1 (max 1 (cfgMaxDepth cfg - 1))
+              case mrhs of
+                Left err -> pure (Left err)
+                Right rhsE -> case repairStmtsL2 t fm te ve [SLvalueAssign lhs rhsE] of
+                  Left err -> pure (Left err)
+                  Right (fm', ve', [stmt'], ev1) -> go fm' ve' li (stmt' : acc) (evs ++ ev1) (stmtWrites stmt' ++ mut) (remN - 1)
+                  Right _ -> pure (Left "unexpected repair result for member assign")
 
 -- | Probes: every subexpression of the runnable program's (repaired)
 -- expressions, plus some unevaluated expressions over pointers and arrays.
@@ -1393,17 +1529,49 @@ stmtDoc = \case
   SLabel lab s -> pretty lab <> ": " <> stmtDoc s
   SLvalueAssign lhs rhs -> prettyExpr lhs <+> "=" <+> prettyExprAt 1 rhs <> ";"
 
+-- | All struct/union types occurring in a type, including nested field types.
+collectFromType :: CType -> [CType]
+collectFromType = \case
+  sty@(TStruct fs) -> sty : concatMap (collectFromType . snd) fs
+  sty@(TUnion fs) -> sty : concatMap (collectFromType . snd) fs
+  TPtr e -> collectFromType e
+  TArray e _ -> collectFromType e
+  TInt _ -> []
+
+-- | Definition documents for the given source types' struct/union types,
+-- innermost first so nested references are already defined.
+defDocsFor :: [CType] -> [Doc ann]
+defDocsFor tys =
+  map (pretty . structDefOf) $
+    sortBy (\a b -> compare (structDepth a, structTag a) (structDepth b, structTag b)) $
+      nub (concatMap collectFromType tys)
+
+typeNamesInExprs :: [Expr] -> [CType]
+typeNamesInExprs es =
+  [ tnType tnm
+  | e <- es
+  , (_, Expr _ n) <- universe e
+  , Just tnm <- [case n of Cast tnm _ -> Just tnm; SizeofType tnm -> Just tnm; _ -> Nothing]
+  ]
+    ++ map exprType es
+
+funcTypeSources :: [FuncDef] -> [CType]
+funcTypeSources fs =
+  concatMap (\f -> tnType (fnRet f) : map (tnType . snd) (fnParams f) ++ map (tnType . vdTypeName) (fnVars f)) fs
+
 renderProgram :: Program -> String
-renderProgram (Program fs gs vs ss) =
+renderProgram p@(Program fs gs vs ss) =
   renderDoc
-    ( vsep (prelude ++ map (\v -> "static" <+> declDoc v) gs ++ [""] ++ map funcDoc fs ++ [mainDoc vs (map stmtDoc ss)])
+    ( vsep (prelude ++ defDocsFor (map (tnType . vdTypeName) (gs ++ vs) ++ funcTypeSources fs ++ typeNamesInExprs (allProgExprs p)) ++ map (\v -> "static" <+> declDoc v) gs ++ [""] ++ map funcDoc fs ++ [mainDoc vs (map stmtDoc ss)])
         <> line
     )
 
 renderProbeProgram :: ProbeProgram -> String
 renderProbeProgram pp =
   renderDoc
-    (vsep (prelude ++ map funcDoc (probeFuncs pp) ++ [mainDoc (probeVars pp) (map probe (probeExprs pp))]) <> line)
+    ( vsep (prelude ++ defDocsFor (map (tnType . vdTypeName) (probeVars pp) ++ funcTypeSources (probeFuncs pp) ++ typeNamesInExprs (probeExprs pp)) ++ map funcDoc (probeFuncs pp) ++ [mainDoc (probeVars pp) (map probe (probeExprs pp))])
+        <> line
+    )
   where
     tys = probeTypes pp
     assocs = hsep (punctuate "," [typeNameDoc (typeName ty) <> ":" <+> pretty i | (i, ty) <- zip [0 :: Int ..] tys])

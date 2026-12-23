@@ -19,6 +19,9 @@ module FuzzGen.Gen
   , pointerTypes
   , genStructType
   , genStructValue
+  , fieldsOf
+  , memberBases
+  , pointeeOf
   , hasStructTarget
   , withoutPtrCalls
   , containsPtrCall
@@ -399,21 +402,30 @@ genPtrTargetPure env k = do
 -- | A random struct/union type: 2-4 fields of integer, small array, nested
 -- struct/union types (depth-limited). Field names are a, b, c, d.
 genStructType :: Int -> Gen CType
-genStructType depth = do
+genStructType depth = genStructTypeD False depth
+
+genStructTypeD :: Bool -> Int -> Gen CType
+genStructTypeD denyBool0 depth = do
   isUnion <- frequency [(3, pure False), (1, pure True)]
+  let denyBool = denyBool0 || isUnion
   n <- choose (2, 4 :: Int)
-  fields <- forM (zip (map (: "") ['a' ..]) [0 :: Int ..]) $ \(nm, _) -> do
-    fty <- genFieldType (depth - 1)
+  fields <- forM (take n (map (: "") ['a' ..])) $ \nm -> do
+    fty <- genFieldType denyBool (depth - 1)
     pure (nm, fty)
   pure (if isUnion then TUnion fields else TStruct fields)
   where
-    genFieldType d
-      | d <= 0 = TInt <$> genKind
+    -- No _Bool members in unions: reading one after writing another member
+    -- can load a non-0/1 byte, which gcc's UBSan traps (our byte model
+    -- would read it back defined). In structs a _Bool field is only ever
+    -- written through _Bool stores, so it stays canonical.
+    genKindFor denyBool = frequency [(1, pure k) | k <- allKinds, not denyBool || k /= KBool]
+    genFieldType denyBool d
+      | d <= 0 = TInt <$> genKindFor denyBool
       | otherwise =
           frequency
-            [ (5, TInt <$> genKind)
-            , (1, do ek <- genKind; n <- choose (2, 4); pure (TArray (TInt ek) n))
-            , (1, genStructType d)
+            [ (5, TInt <$> genKindFor denyBool)
+            , (1, do ek <- genKindFor denyBool; n <- choose (2, 4); pure (TArray (TInt ek) n))
+            , (1, genStructTypeD denyBool d)
             ]
 
 fieldsOf :: CType -> [(String, CType)]
@@ -439,10 +451,20 @@ pointeeOf :: CType -> CType
 pointeeOf (TPtr sty) = sty
 pointeeOf sty = sty
 
--- | (base, field) pairs whose field has integer kind @k@.
+-- | (base, field) pairs whose field has integer kind @k@. Arrow bases are
+-- dereferences, so they are only offered where dereference is allowed.
 memberCandidates :: Env -> IntKind -> [(Expr, String)]
 memberCandidates env k =
-  [(base, f) | (base, bty) <- memberBases env, (f, TInt fk) <- fieldsOf (pointeeOf bty), fk == k]
+  [ (base, f)
+  | (base, bty) <- memberBases env
+  , (f, TInt fk) <- fieldsOf (pointeeOf bty)
+  , fk == k
+  , envAllowDeref env || not (isPtrTy bty)
+  ]
+  where
+    isPtrTy = \case
+      TPtr _ -> True
+      _ -> False
 
 genMember :: [(Expr, String)] -> Gen Expr
 genMember cands = do
@@ -464,6 +486,7 @@ genStructValue env sty = do
   let t = envTarget env
       bases =
         [Expr sty (Var x) | (x, ty) <- envVars env, ty == sty]
+          ++ [Expr sty (Deref (Expr (TPtr sty) (Var x))) | (x, ty) <- envVars env, ty == TPtr sty]
           ++ [ Expr sty (Member (Expr ty (Var x)) f)
              | (x, ty) <- envVars env, isStructUnion ty, (f, fty) <- fieldsOf ty, fty == sty
              ]
@@ -477,6 +500,11 @@ genStructValue env sty = do
       [ (if null bases then 0 else 3, elements bases)
       , (if envCallBudget env > 0 && not (null calls) then 2 else 0, genCall env calls)
       ]
+
+isPtrOrStruct :: CType -> Bool
+isPtrOrStruct = \case
+  TPtr _ -> True
+  sty -> isStructUnion sty
 
 hasStructTarget :: Env -> CType -> Bool
 hasStructTarget env sty =
@@ -568,15 +596,22 @@ genCall env fs0 = do
             else do
               effArg <- genArg aenv (ps !! effIdx)
               let otherEnv = otherSideEnv aenv effArg
-                  -- Pointer arguments are read-free formations; generate them
-                  -- from the full environment (pure choices only), not the
-                  -- excluded other-side environment.
-                  ptrEnv = aenv {envAllowEffects = False, envMutable = [], envAllowDeref = False}
+                  -- Pointer/struct arguments are read-free formations; generate
+                  -- them from the full environment (pure choices only), but
+                  -- still excluding variables the effectful arg may write.
+                  excluded = writesOf effArg ++ ptrCallArgVars aenv effArg
+                  ptrEnv =
+                    aenv
+                      { envAllowEffects = False
+                      , envMutable = []
+                      , envAllowDeref = False
+                      , envVars = [(v, ty) | (v, ty) <- envVars aenv, v `notElem` excluded]
+                      }
               mapM
                 ( \(i, pty) ->
                     if i == effIdx
                       then pure effArg
-                      else genArg (case pty of TPtr _ -> ptrEnv; _ -> otherEnv) pty
+                      else genArg (if isPtrOrStruct pty then ptrEnv else otherEnv) pty
                 )
                 (zip [0 ..] ps)
 

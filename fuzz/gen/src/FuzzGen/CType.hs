@@ -31,6 +31,9 @@ module FuzzGen.CType
   , fieldOffsetOf
   , fieldTypeOf
   , spellStructType
+  , structTag
+  , structDefOf
+  , structDepth
   , isStructUnion
   , isPointer
   , kindSpellings
@@ -40,6 +43,7 @@ module FuzzGen.CType
   )
 where
 
+import Data.Bits (xor)
 import Data.List (intercalate, sort)
 
 -- | The standard integer types. Plain @char@ is its own kind: it is a type
@@ -264,18 +268,55 @@ isStructUnion (TStruct _) = True
 isStructUnion (TUnion _) = True
 isStructUnion _ = False
 
--- | The canonical spelling of a struct/union type as a single specifier
--- string, e.g. @struct { int a; char *p; }@. Used verbatim wherever a type
--- name is needed (declarations, @sizeof@); the type checker re-derives it
--- from the type and compares, so it carries the same weight as an integer
--- spelling check.
-spellStructType :: CType -> String
-spellStructType = \case
-  TStruct fs -> "struct { " ++ fields fs ++ " }"
-  TUnion fs -> "union { " ++ fields fs ++ " }"
-  ty -> spellBaseKind ty
+-- | Struct/union types are named by a tag derived from their structure
+-- (FNV-1a over a canonical structural rendering), so structurally equal
+-- types share a tag and are the same C type, while distinct types get
+-- distinct tags (up to hash collision). Definitions are emitted once per
+-- program by the renderer; references spell as @struct S<hash>@.
+structTag :: CType -> String
+structTag ty = "S" ++ show hex
   where
-    fields fs = intercalate "; " [spellField (n, fty) | (n, fty) <- fs] ++ ";"
+    hex = foldl step (2166136261 :: Integer) (structural ty)
+    step h c = ((h `xor` fromIntegral (fromEnum c)) * 16777619) `mod` 4294967296
+    structural = \case
+      TInt k -> "i:" ++ show k ++ ";"
+      TPtr e -> "p:" ++ structural e
+      TArray e n -> "a" ++ show n ++ ":" ++ structural e
+      TStruct fs -> "s{" ++ concatMap (\(fn, fty) -> fn ++ ":" ++ structural fty ++ ",") fs ++ "}"
+      TUnion fs -> "u{" ++ concatMap (\(fn, fty) -> fn ++ ":" ++ structural fty ++ ",") fs ++ "}"
+
+-- | Nesting depth of struct/union types (definition emission order).
+structDepth :: CType -> Int
+structDepth = \case
+  TStruct fs -> 1 + maximum (0 : map (structDepth . snd) fs)
+  TUnion fs -> 1 + maximum (0 : map (structDepth . snd) fs)
+  TPtr e -> structDepth e
+  TArray e _ -> structDepth e
+  TInt _ -> 0
+
+-- | The reference spelling of a struct/union type, e.g. @struct S123@.
+spellStructType :: CType -> String
+spellStructType ty = case ty of
+  TStruct _ -> "struct " ++ structTag ty
+  TUnion _ -> "union " ++ structTag ty
+  _ -> spellBaseKind ty
+  where
+    spellBaseKind = \case
+      TInt k -> unwords (canonicalSpelling k)
+      TPtr e -> spellBaseKind e
+      TArray e _ -> spellBaseKind e
+      sty@(TStruct _) -> spellStructType sty
+      sty@(TUnion _) -> spellStructType sty
+
+-- | The full definition of a struct/union type, e.g.
+-- @struct S123 { int a; char b; };@
+structDefOf :: CType -> String
+structDefOf ty = spellStructType ty ++ " { " ++ fieldsOf ty ++ " };"
+  where
+    fieldsOf = \case
+      TStruct fs -> intercalate "; " [spellField (n, fty) | (n, fty) <- fs] ++ ";"
+      TUnion fs -> intercalate "; " [spellField (n, fty) | (n, fty) <- fs] ++ ";"
+      _ -> ""
     spellField (n, fty) = spellBaseKind fty ++ " " ++ spellDeclarator fty n
     spellBaseKind = \case
       TInt k -> unwords (canonicalSpelling k)
@@ -283,7 +324,7 @@ spellStructType = \case
       TArray e _ -> spellBaseKind e
       sty@(TStruct _) -> spellStructType sty
       sty@(TUnion _) -> spellStructType sty
-    spellDeclarator ty inner = case ty of
+    spellDeclarator ty' inner = case ty' of
       TInt _ -> inner
       TPtr e -> spellDeclarator e ('*' : inner)
       TArray e n -> spellDeclarator e (wrap inner ++ "[" ++ show n ++ "]")
