@@ -278,6 +278,7 @@ pub enum InstKind {
         callee: Callee,
         args: Vec<Value>,
         varargs: Vec<AbiParam>,
+        forward_varargs: bool,
     },
     // `va_start [ap]` — initialize the `va_list` tag at `ap` for the
     // enclosing variadic function; its layout is the backend ABI's
@@ -763,7 +764,7 @@ fn fmt_inst(
             let v = if *volatile { "volatile " } else { "" };
             write!(f, "copy {v}{size}, [{dst}], [{src}]")
         }
-        InstKind::Call { dst, callee, args, varargs } => {
+        InstKind::Call { dst, callee, args, varargs, forward_varargs } => {
             if let Some(dst) = dst {
                 write!(f, "{dst} = ")?;
             }
@@ -789,6 +790,9 @@ fn fmt_inst(
                         } else {
                             write!(f, "{a}")?;
                         }
+                    }
+                    if *forward_varargs {
+                        write!(f, ", va_arg_pack")?;
                     }
                     write!(f, ")")
                 }

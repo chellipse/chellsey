@@ -634,6 +634,7 @@ mod tests {
             callee: Callee::Direct(FuncId::from_index(0), sig),
             args: vec![a, b],
             varargs: vec![],
+            forward_varargs: false,
         });
     }
 

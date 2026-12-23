@@ -395,8 +395,17 @@ impl Checker<'_> {
             InstKind::AtomicFence { .. } => Ok(()),
             InstKind::Trap => Ok(()),
             InstKind::Inline { dst, op, arg } => {
-                let v = arg.as_ref().ok_or("missing inline builtin operand")?;
-                self.check_value_shape(v, Type::Ptr, "inline builtin operand")?;
+                match (op, arg) {
+                    (crate::types::InlineOp::VaArgPackLen(_), None) if self.decl.sig.variadic => {}
+                    (
+                        crate::types::InlineOp::ObjectSize { .. }
+                        | crate::types::InlineOp::Member(_),
+                        Some(v),
+                    ) => {
+                        self.check_value_shape(v, Type::Ptr, "inline builtin operand")?;
+                    }
+                    _ => return Err("invalid inline builtin operand".into()),
+                }
                 self.define(*dst, ValShape::of_type(op.ty())?)
             }
             InstKind::Alloca { dst, size, align } => {
@@ -449,7 +458,7 @@ impl Checker<'_> {
                 self.define(*dst, ValShape::IntPtr(Type::Ptr.size()))
             }
             // a call defines a result exactly when its declaration returns one
-            InstKind::Call { dst, callee, args, varargs } => {
+            InstKind::Call { dst, callee, args, varargs, forward_varargs } => {
                 let (name, sig) = match callee {
                     Callee::Direct(id, sig) => {
                         let Some(decl) = self.decls.get(*id) else {
@@ -462,8 +471,11 @@ impl Checker<'_> {
                         (format!("[{ptr}]"), sig)
                     }
                 };
-                if !varargs.is_empty() && !sig.variadic {
+                if (!varargs.is_empty() || *forward_varargs) && !sig.variadic {
                     return Err(format!("variadic arguments passed to non-variadic {name}"));
+                }
+                if *forward_varargs && !self.decl.sig.variadic {
+                    return Err("forwarding a variadic pack from a fixed-arity function".into());
                 }
                 let params = sig.at_call(varargs).params;
                 if args.len() != params.len() {
@@ -944,6 +956,7 @@ mod tests {
             callee: Callee::Direct(ext, decls[ext].sig.clone()),
             args: vec![Value::Temp(TempId(1)), Value::Temp(TempId(0))],
             varargs: vec![],
+            forward_varargs: false,
         };
         let body = block(
             0,
@@ -985,6 +998,7 @@ mod tests {
                     ),
                     args: vec![],
                     varargs: vec![],
+                    forward_varargs: false,
                 },
                 span: span(),
             })],
@@ -1045,6 +1059,7 @@ mod tests {
                             callee: Callee::Direct(ext, decls[ext].sig.clone()),
                             args: vec![Value::Const(1)],
                             varargs: vec![],
+                            forward_varargs: false,
                         },
                         span: span(),
                     })],
@@ -1071,6 +1086,7 @@ mod tests {
                             callee: Callee::Direct(ext, decls[ext].sig.clone()),
                             args: vec![Value::Const(1), Value::Const(2)],
                             varargs: vec![],
+                            forward_varargs: false,
                         },
                         span: span(),
                     })],
@@ -1109,6 +1125,7 @@ mod tests {
                                 callee: Callee::Direct(ext, decls[ext].sig.clone()),
                                 args: vec![Value::Temp(TempId(0)), Value::Const(2)],
                                 varargs: vec![],
+                                forward_varargs: false,
                             },
                             span: span(),
                         }),
@@ -1136,6 +1153,7 @@ mod tests {
                             callee: Callee::Direct(ext, decls[ext].sig.clone()),
                             args: vec![Value::FConst(1.5), Value::Const(2)],
                             varargs: vec![],
+                            forward_varargs: false,
                         },
                         span: span(),
                     })],
@@ -1206,7 +1224,13 @@ mod tests {
 
     fn call_item(dst: Option<u32>, callee: FuncId, sig: Signature, args: Vec<Value>) -> Item {
         let callee = Callee::Direct(callee, sig);
-        inst(InstKind::Call { dst: dst.map(TempId), callee, args, varargs: vec![] })
+        inst(InstKind::Call {
+            dst: dst.map(TempId),
+            callee,
+            args,
+            varargs: vec![],
+            forward_varargs: false,
+        })
     }
 
     fn custom(

@@ -1392,20 +1392,23 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                 InstKind::Copy { dst, src, size } => {
                     VInstKind::Copy { dst: operand(dst)?, src: operand(src)?, size: *size }
                 }
-                InstKind::Call { dst, callee, args, varargs } => VInstKind::Call {
-                    dst: dst.map(|reg| vdst(reg, &classes)),
-                    callee: match callee {
-                        Callee::Direct(id, sig) => VCalflee::Direct(*id, sig.clone()),
-                        Callee::Indirect { ptr, sig } => {
-                            VCalflee::Indirect { ptr: operand(ptr)?, sig: sig.clone() }
-                        }
-                    },
-                    args: args
-                        .iter()
-                        .map(|arg| operand(arg))
-                        .collect::<Option<Vec<_>>>()?,
-                    varargs: varargs.clone(),
-                },
+                InstKind::Call { dst, callee, args, varargs, forward_varargs: false } => {
+                    VInstKind::Call {
+                        dst: dst.map(|reg| vdst(reg, &classes)),
+                        callee: match callee {
+                            Callee::Direct(id, sig) => VCalflee::Direct(*id, sig.clone()),
+                            Callee::Indirect { ptr, sig } => {
+                                VCalflee::Indirect { ptr: operand(ptr)?, sig: sig.clone() }
+                            }
+                        },
+                        args: args
+                            .iter()
+                            .map(|arg| operand(arg))
+                            .collect::<Option<Vec<_>>>()?,
+                        varargs: varargs.clone(),
+                    }
+                }
+                InstKind::Call { forward_varargs: true, .. } => return None,
                 InstKind::VaStart { ap } => VInstKind::VaStart { ap: operand(ap)? },
                 InstKind::VaArg { dst, ap, param } => {
                     VInstKind::VaArg { dst: vdst(*dst, &classes), ap: operand(ap)?, param: *param }
@@ -5314,6 +5317,7 @@ mod tests {
             ),
             args: vec![Value::Reg(RegId(0))],
             varargs: vec![],
+            forward_varargs: false,
         });
         let (func, decl) = vcfg_test_func(int_sig(), blocks);
         assert!(vcfg_eligible(&func, &decl));
@@ -5327,6 +5331,7 @@ mod tests {
             ),
             args: vec![Value::Reg(RegId(0))],
             varargs: vec![],
+            forward_varargs: false,
         });
         let (func, decl) = vcfg_test_func(int_sig(), blocks);
         assert!(vcfg_eligible(&func, &decl));
@@ -5746,6 +5751,7 @@ mod tests {
                 callee: Callee::Direct(checkpoint, checkpoint_sig),
                 args: vec![],
                 varargs: vec![],
+                forward_varargs: false,
             },
             span: span(),
         });
@@ -5857,6 +5863,7 @@ mod tests {
                     callee: Callee::Direct(ext7_id, decls[ext7_id].sig.clone()),
                     args: vec![Value::Const(1); 7],
                     varargs: vec![],
+                    forward_varargs: false,
                 },
                 span: span(),
             },
@@ -5867,6 +5874,7 @@ mod tests {
                     callee: Callee::Direct(ext9_id, decls[ext9_id].sig.clone()),
                     args: vec![Value::Const(2); 9],
                     varargs: vec![],
+                    forward_varargs: false,
                 },
                 span: span(),
             },
@@ -5947,6 +5955,7 @@ mod tests {
                 callee: Callee::Direct(ext7_id, decls[ext7_id].sig.clone()),
                 args: vec![Value::Const(7); 7],
                 varargs: vec![],
+                forward_varargs: false,
             },
             span: span(),
         };
@@ -6023,6 +6032,7 @@ mod tests {
                         callee: Callee::Direct(narrow_id, decls[narrow_id].sig.clone()),
                         args: vec![Value::Const(-5); 7],
                         varargs: vec![],
+                        forward_varargs: false,
                     },
                     span: span(),
                 }],
@@ -6101,6 +6111,7 @@ mod tests {
                 callee: Callee::Direct(narrow_id, decls[narrow_id].sig.clone()),
                 args: vec![],
                 varargs: vec![],
+                forward_varargs: false,
             },
             span: span(),
         };
@@ -6221,6 +6232,7 @@ mod tests {
                             callee: Callee::Direct(ext_a, decls[ext_a].sig.clone()),
                             args: vec![Value::Const(-1)],
                             varargs: vec![],
+                            forward_varargs: false,
                         },
                         span: span(),
                     },
@@ -6231,6 +6243,7 @@ mod tests {
                             callee: Callee::Direct(ext_b, decls[ext_b].sig.clone()),
                             args: vec![Value::Const(1); 7],
                             varargs: vec![],
+                            forward_varargs: false,
                         },
                         span: span(),
                     },
@@ -6241,6 +6254,7 @@ mod tests {
                             callee: Callee::Direct(ext_a, decls[ext_a].sig.clone()),
                             args: vec![Value::Const(-2)],
                             varargs: vec![],
+                            forward_varargs: false,
                         },
                         span: span(),
                     },
@@ -6507,6 +6521,7 @@ mod tests {
                             ),
                             args: vec![Value::Const(1)],
                             varargs: vec![],
+                            forward_varargs: false,
                         },
                         span: span(),
                     }],

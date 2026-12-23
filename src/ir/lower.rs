@@ -473,7 +473,7 @@ impl Elab {
             }
             hir::InstKind::StackSave { dst } => InstKind::StackSave { dst: RegId(dst.0) },
             hir::InstKind::StackRestore { val } => InstKind::StackRestore { val: value(val) },
-            hir::InstKind::Call { dst, callee, args, varargs } => InstKind::Call {
+            hir::InstKind::Call { dst, callee, args, varargs, forward_varargs } => InstKind::Call {
                 dst: dst.map(|d| RegId(d.0)),
                 callee: match callee {
                     hir::Callee::Direct(id, sig) => Callee::Direct(*id, sig.clone()),
@@ -483,6 +483,7 @@ impl Elab {
                 },
                 args: args.iter().map(value).collect(),
                 varargs: varargs.clone(),
+                forward_varargs: *forward_varargs,
             },
         };
         self.blocks[self.current].insts.push(Inst {

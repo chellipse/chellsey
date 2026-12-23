@@ -15,7 +15,7 @@
 use super::analysis::{Cfg, Dominators, loop_depth, reg_bound};
 use super::types::*;
 use crate::diagnostic::Span;
-use crate::types::{InlineKind, RelocTarget, Signedness};
+use crate::types::{InlineKind, InlineOp, RelocTarget, Signedness};
 
 // A callee is copied when its `cost` is at most `SMALL`, or `IN_LOOP` at a
 // call inside a loop of the caller.
@@ -44,7 +44,7 @@ pub fn inline_always(prog: &mut Program) -> bool {
     if !prog
         .decls
         .iter()
-        .any(|(_, d)| (d.always_inline && !d.no_inline) || d.inline == InlineKind::Static)
+        .any(|(_, d)| must_inline(d) || d.inline == InlineKind::Static)
     {
         return false;
     }
@@ -265,7 +265,7 @@ fn priced(prog: &Program, f: usize, always_only: bool) -> Option<usize> {
     if decl.no_inline {
         return None;
     }
-    if decl.always_inline {
+    if must_inline(decl) {
         return copyable(prog, f, true).then(|| body_cost(&prog.funcs[f]));
     }
     if always_only {
@@ -274,9 +274,15 @@ fn priced(prog: &Program, f: usize, always_only: bool) -> Option<usize> {
     copyable(prog, f, false).then(|| body_cost(&prog.funcs[f]))
 }
 
+fn must_inline(decl: &FuncDecl) -> bool {
+    !decl.no_inline
+        && (decl.always_inline || decl.sig.variadic && decl.inline == InlineKind::InlineOnly)
+}
+
 // Whether a function's body may be copied into a caller: a non-weak
 // definition whose direct calls can use this TU's body (internal, inline,
-// or marked `always_inline`) taking a fixed parameter list,
+// or marked `always_inline`) taking a fixed parameter list or a variadic
+// list whose anonymous arguments are used only through a pack,
 // returning nothing a block parameter cannot carry, with no `va_start`
 // or `returns_twice` use, no frame object over-aligned beyond the
 // stack's own 16 bytes, and no dynamic stack allocation (alloca, a
@@ -294,7 +300,7 @@ fn copyable(prog: &Program, f: usize, always: bool) -> bool {
         || (always && decl.always_inline))
         && !decl.weak
         && !decl.returns_twice
-        && !sig.variadic
+        && (always || !sig.variadic)
         && sig.ret.is_none_or(|ret| ret.ty() != Type::F80)
         && func.slots.iter().all(|slot| slot.ty.align() <= 16)
         && !func.calls_returns_twice(&prog.decls)
@@ -400,15 +406,14 @@ fn inline_into(prog: &mut Program, f: usize, callees: &mut Callees) {
                 continue;
             };
             // the call must pass exactly what the definition takes
-            if *sig != prog.decls[*id].sig || !varargs.is_empty() || args.len() != sig.params.len()
-            {
+            if *sig != prog.decls[*id].sig || args.len() != sig.params.len() + varargs.len() {
                 continue;
             }
             // An always_inline callee was priced (else we would not be
             // here): its calls go whatever they cost and however the
             // caller grows. `noinline` callees are never priced, so
             // they never reach this branch either.
-            if prog.decls[*id].always_inline && !prog.decls[*id].no_inline {
+            if must_inline(&prog.decls[*id]) {
                 plan.push((b, i, g));
                 continue;
             }
@@ -519,7 +524,14 @@ impl Copier {
         callee: &Function,
         ret: Option<AbiParam>,
     ) -> Block {
-        let InstKind::Call { dst, args, callee: Callee::Direct(_, sig), .. } = call.kind else {
+        let InstKind::Call {
+            dst,
+            args,
+            varargs,
+            forward_varargs,
+            callee: Callee::Direct(_, sig),
+        } = call.kind
+        else {
             unreachable!("planned at a direct call")
         };
         let span = call.span;
@@ -530,7 +542,7 @@ impl Copier {
         self.slots.extend_from_slice(&callee.slots);
 
         // the prologue: each argument into its parameter's slot
-        for (j, (arg, param)) in args.into_iter().zip(&sig.params).enumerate() {
+        for (j, (&arg, param)) in args.iter().zip(&sig.params).enumerate() {
             let slot = SlotId(slot_base + j as u32);
             match param.ty() {
                 Type::Agg { size, .. } => self.copy_to(&mut cur.insts, slot, arg, size, &span),
@@ -563,6 +575,31 @@ impl Copier {
         for block in &callee.blocks {
             let mut block = block.clone();
             rename(&mut block, reg_base, slot_base, entry);
+            for inst in &mut block.insts {
+                match &mut inst.kind {
+                    InstKind::Call {
+                        args: outgoing,
+                        varargs: types,
+                        forward_varargs: forward,
+                        ..
+                    } if *forward => {
+                        outgoing.extend_from_slice(&args[sig.params.len()..]);
+                        types.extend_from_slice(&varargs);
+                        *forward = forward_varargs;
+                    }
+                    InstKind::Inline { dst, op: InlineOp::VaArgPackLen(extra), .. } => {
+                        *extra += varargs.len();
+                        if !forward_varargs {
+                            inst.kind = InstKind::Convert {
+                                dst: *dst,
+                                kind: CastKind::Sext32,
+                                val: Value::Const(*extra as i64),
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if let Terminator::Ret(v) = block.term {
                 let mut args = Vec::new();
                 match (result, agg, v) {
@@ -678,6 +715,7 @@ mod tests {
             callee: Callee::Direct(FuncId::from_index(callee), sig.clone()),
             args,
             varargs: vec![],
+            forward_varargs: false,
         }
     }
 

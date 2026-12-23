@@ -1090,7 +1090,6 @@ fn compile(
             anyhow::anyhow!("internal compiler error: invalid IR after the passes: {e}")
         })?;
     }
-    ir::resolve_object_sizes(&mut ir);
     // An inline-only definition provides no external definition
     // (6.7.4p7): any body the inliner did not consume (or drop) goes
     // here, unemitted, and remaining uses refer to the external symbol.
@@ -1103,6 +1102,25 @@ fn compile(
         ir.funcs
             .retain(|f| ir.decls[f.id].inline != types::InlineKind::InlineOnly);
     }
+    for inst in ir
+        .funcs
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+    {
+        if matches!(
+            inst.kind,
+            ir::InstKind::Call { forward_varargs: true, .. }
+                | ir::InstKind::Inline { op: types::InlineOp::VaArgPackLen(_), .. }
+        ) {
+            return Err(inst
+                .span
+                .clone()
+                .into_error(anyhow::anyhow!("variadic argument pack requires inlining"))
+                .into());
+        }
+    }
+    ir::resolve_object_sizes(&mut ir);
     if dump(DumpStage::Opt) {
         println!("OPT:\n{ir}\n");
     }

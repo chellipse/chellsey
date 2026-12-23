@@ -537,6 +537,7 @@ pub enum InstKind {
         callee: Callee,
         args: Vec<Value>,
         varargs: Vec<AbiParam>,
+        forward_varargs: bool,
     },
     // `va_start [ap]` / `%dst = va_arg <ty> [ap]` — the backend owns the
     // `va_list` tag's layout and the register save area it points into
@@ -1070,7 +1071,7 @@ fn fmt_inst(
         InstKind::Alloca { dst, size, align } => write!(f, "{dst} = alloca {size}, {align}"),
         InstKind::StackSave { dst } => write!(f, "{dst} = stacksave"),
         InstKind::StackRestore { val } => write!(f, "stackrestore {val}"),
-        InstKind::Call { dst, callee, args, varargs } => {
+        InstKind::Call { dst, callee, args, varargs, forward_varargs } => {
             if let Some(dst) = dst {
                 write!(f, "{dst} = ")?;
             }
@@ -1096,6 +1097,9 @@ fn fmt_inst(
                         } else {
                             write!(f, "{a}")?;
                         }
+                    }
+                    if *forward_varargs {
+                        write!(f, ", va_arg_pack")?;
                     }
                     write!(f, ")")
                 }
@@ -1277,6 +1281,7 @@ mod tests {
             callee: Callee::Indirect { ptr: reg(5), sig },
             args: vec![reg(6)],
             varargs: vec![],
+            forward_varargs: false,
         };
         assert_eq!(call.uses().collect::<Vec<_>>(), vec![&reg(5), &reg(6)]);
         assert_eq!(call.slot(), None);
@@ -1337,6 +1342,7 @@ mod tests {
             callee: Callee::Indirect { ptr: reg(1), sig },
             args: vec![],
             varargs: vec![],
+            forward_varargs: false,
         };
         assert_eq!(call.dst_type(), Some(Type::Ptr));
         let va = InstKind::VaArg {

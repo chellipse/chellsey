@@ -767,7 +767,7 @@ impl<'a> FnGen<'a> {
             let callee = Callee::Direct(self.func_symbols[cleanup.func], sig);
             self.emit(
                 items,
-                InstKind::Call { dst, callee, args: vec![arg], varargs },
+                InstKind::Call { dst, callee, args: vec![arg], varargs, forward_varargs: false },
                 span,
             );
         }
@@ -2933,6 +2933,10 @@ impl<'a> FnGen<'a> {
         args: &[CallArg],
         span: &Span,
     ) {
+        let (args, forward_varargs) = match args.split_last() {
+            Some((CallArg::Pack, args)) => (args, true),
+            _ => (args, false),
+        };
         let callee = match callee {
             checked::Callee::Direct(id, ty) => {
                 Callee::Direct(self.func_symbols[*id], lower_sig(ty))
@@ -2955,10 +2959,15 @@ impl<'a> FnGen<'a> {
             .map(|a| match a {
                 CallArg::Val(v) => abi_param(v.ty()),
                 CallArg::Agg(e, ty) => record_param(ty, e.layout()),
+                CallArg::Pack => unreachable!("the pack is stripped before lowering arguments"),
             })
             .collect();
         let args = self.eval_args(items, args);
-        self.emit(items, InstKind::Call { dst, callee, args, varargs }, span);
+        self.emit(
+            items,
+            InstKind::Call { dst, callee, args, varargs, forward_varargs },
+            span,
+        );
     }
 
     // An aggregate argument travels as the address of storage holding its
@@ -2978,6 +2987,7 @@ impl<'a> FnGen<'a> {
                     }
                 }
                 CallArg::Agg(e, _) => self.agg(items, e),
+                CallArg::Pack => unreachable!("the pack is stripped before lowering arguments"),
             })
             .collect()
     }
@@ -4365,7 +4375,7 @@ impl<'a> FnGen<'a> {
         let callee = Callee::Direct(self.runtime.id(f.decl()), sig);
         self.emit(
             items,
-            InstKind::Call { dst, callee, args, varargs: Vec::new() },
+            InstKind::Call { dst, callee, args, varargs: Vec::new(), forward_varargs: false },
             span,
         );
         dst.map(Value::Temp)
@@ -4377,7 +4387,13 @@ impl<'a> FnGen<'a> {
         let callee = Callee::Direct(id, sig);
         self.emit(
             items,
-            InstKind::Call { dst: None, callee, args: vec![env], varargs: Vec::new() },
+            InstKind::Call {
+                dst: None,
+                callee,
+                args: vec![env],
+                varargs: Vec::new(),
+                forward_varargs: false,
+            },
             span,
         );
     }
@@ -4412,7 +4428,7 @@ impl<'a> FnGen<'a> {
         let dst = ret.map(|_| self.new_temp());
         self.emit(
             items,
-            InstKind::Call { dst, callee, args, varargs: Vec::new() },
+            InstKind::Call { dst, callee, args, varargs: Vec::new(), forward_varargs: false },
             span,
         );
         dst.map(Value::Temp)
@@ -4697,6 +4713,7 @@ impl<'a> FnGen<'a> {
             callee,
             args: args.to_vec(),
             varargs: Vec::new(),
+            forward_varargs: false,
         };
         self.emit(items, call, span);
         Value::Temp(dst)

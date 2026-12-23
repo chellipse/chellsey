@@ -434,7 +434,18 @@ fn verify_inst_contract(
             Ok(Some((*dst, ValShape::IntPtr)))
         }
         InstKind::StackSave { dst } => Ok(Some((*dst, ValShape::IntPtr))),
-        InstKind::Inline { dst, op, .. } => Ok(Some((*dst, ValShape::of_type(op.ty())?))),
+        InstKind::Inline { dst, op, arg } => {
+            let valid = match op {
+                crate::types::InlineOp::VaArgPackLen(_) => {
+                    arg.is_none() && decls[func.id].sig.variadic
+                }
+                _ => arg.is_some(),
+            };
+            if !valid {
+                return Err("invalid inline builtin operand".into());
+            }
+            Ok(Some((*dst, ValShape::of_type(op.ty())?)))
+        }
         InstKind::VaStart { .. } => {
             if !decls[func.id].sig.variadic {
                 return Err(format!("va_start in non-variadic @{}", decls[func.id].name));
@@ -451,18 +462,21 @@ fn verify_inst_contract(
             let ty = if ty.is_agg() { Type::Ptr } else { ty };
             Ok(Some((*dst, ValShape::of_type(ty)?)))
         }
-        InstKind::Call { dst, callee, args, varargs } => {
+        InstKind::Call { dst, callee, args, varargs, forward_varargs } => {
             let Some(sig) = callee.sig(decls) else {
                 let Callee::Direct(id, _) = callee else {
                     unreachable!("an indirect callee carries its signature")
                 };
                 return Err(format!("call to nonexistent declaration {id}"));
             };
-            if !varargs.is_empty() && !sig.variadic {
+            if (!varargs.is_empty() || *forward_varargs) && !sig.variadic {
                 return Err(format!(
                     "variadic arguments passed to non-variadic {}",
                     callee_name(decls, callee)
                 ));
+            }
+            if *forward_varargs && !decls[func.id].sig.variadic {
+                return Err("forwarding a variadic pack from a fixed-arity function".into());
             }
             if args.len() != sig.params.len() + varargs.len() {
                 return Err(format!(
@@ -549,11 +563,9 @@ fn verify_inst_operands(
         InstKind::VaStart { ap } | InstKind::VaArg { ap, .. } => {
             check_int_ptr_value(ap, def_shape, "va_list operand")
         }
-        InstKind::Inline { arg, .. } => check_int_ptr_value(
-            arg.as_ref().ok_or("missing inline builtin operand")?,
-            def_shape,
-            "inline builtin operand",
-        ),
+        InstKind::Inline { arg, .. } => arg.as_ref().map_or(Ok(()), |v| {
+            check_int_ptr_value(v, def_shape, "inline builtin operand")
+        }),
         InstKind::Alloca { size, .. } => check_int_ptr_value(size, def_shape, "alloca size"),
         InstKind::StackRestore { val } => {
             check_int_ptr_value(val, def_shape, "stack restore operand")
@@ -1544,6 +1556,7 @@ mod tests {
                             ),
                             args: vec![],
                             varargs: vec![],
+                            forward_varargs: false,
                         },
                         span: span(),
                     }],
@@ -1572,6 +1585,7 @@ mod tests {
                             callee: Callee::Direct(ext, decls[ext].sig.clone()),
                             args: vec![Value::Const(1)],
                             varargs: vec![],
+                            forward_varargs: false,
                         },
                         span: span(),
                     }],
@@ -1600,6 +1614,7 @@ mod tests {
                             callee: Callee::Direct(void_ext, decls[void_ext].sig.clone()),
                             args: vec![],
                             varargs: vec![],
+                            forward_varargs: false,
                         },
                         span: span(),
                     }],
@@ -1639,6 +1654,7 @@ mod tests {
                                 callee: Callee::Direct(ext, decls[ext].sig.clone()),
                                 args: vec![reg(0), Value::Const(2)],
                                 varargs: vec![],
+                                forward_varargs: false,
                             },
                             span: span(),
                         },
@@ -1670,6 +1686,7 @@ mod tests {
                             callee: Callee::Direct(ext, decls[ext].sig.clone()),
                             args: vec![Value::FConst(2.0), Value::Const(2)],
                             varargs: vec![],
+                            forward_varargs: false,
                         },
                         span: span(),
                     }],
@@ -1730,7 +1747,13 @@ mod tests {
 
     fn call_inst(dst: Option<u32>, callee: FuncId, sig: Signature, args: Vec<Value>) -> Inst {
         let callee = Callee::Direct(callee, sig);
-        inst(InstKind::Call { dst: dst.map(RegId), callee, args, varargs: vec![] })
+        inst(InstKind::Call {
+            dst: dst.map(RegId),
+            callee,
+            args,
+            varargs: vec![],
+            forward_varargs: false,
+        })
     }
 
     fn blk(id: u32, insts: Vec<Inst>, term: Terminator) -> Block {

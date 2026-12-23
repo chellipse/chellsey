@@ -2061,6 +2061,14 @@ impl ValExpr {
         }
     }
 
+    pub(crate) fn va_arg_pack_len(span: Span) -> Self {
+        Self {
+            kind: ValExprKind::Inline(crate::types::InlineOp::VaArgPackLen(0), None),
+            ty: ScalarTy::Int(IntTy::Int),
+            span,
+        }
+    }
+
     pub(crate) fn alloca(size: ValExpr, span: Span) -> Self {
         assert_eq!(
             size.ty(),
@@ -2411,6 +2419,7 @@ impl Callee {
 pub enum CallArg {
     Val(ValExpr),
     Agg(AggExpr, CType),
+    Pack,
 }
 
 /// A checked expression of structure, union (N3220 6.2.5p25) or complex

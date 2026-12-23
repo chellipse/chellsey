@@ -1603,6 +1603,7 @@ mod tests {
             callee: Callee::Direct(crate::types::Id::from_index(1), sig.clone()),
             args: vec![],
             varargs: vec![],
+            forward_varargs: false,
         });
         f.load(1, x).ret(Some(r(1)));
         let mut prog = f.finish();
@@ -2003,6 +2004,7 @@ mod tests {
             callee: Callee::Indirect { ptr: r(0), sig },
             args: vec![],
             varargs: vec![],
+            forward_varargs: false,
         });
         f.jump(head, vec![Value::Const(0)]);
         f.at(head)

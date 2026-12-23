@@ -12482,6 +12482,19 @@ impl Sema {
             ExprKind::Ident { name } => Some(name.clone()),
             _ => None,
         };
+        match name.as_deref() {
+            Some("__builtin_va_arg_pack") => {
+                return Err(span.into_error(anyhow!(
+                    "`__builtin_va_arg_pack` must be the last variadic argument of a call"
+                )));
+            }
+            Some("__builtin_va_arg_pack_len") => {
+                self.check_va_pack("__builtin_va_arg_pack_len", &args, &span)?;
+                let val = ValExpr::va_arg_pack_len(span);
+                return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
+            }
+            _ => {}
+        }
         // gcc's builtins are not ordinary identifiers: they cannot be
         // declared away, so they resolve before any scope lookup
         // (gcc predeclares the C23 `va_start` builtin only in C23 modes)
@@ -12640,11 +12653,28 @@ impl Sema {
         target: Callee,
         sig: &FuncTy,
         what: &str,
-        args: Vec<Expr>,
+        mut args: Vec<Expr>,
         span: Span,
         fmt_override: Option<FormatAttr>,
     ) -> Result<CheckedOptVal> {
         let params = &sig.params;
+        let forward_varargs = if let Some(Expr {
+            kind: ExprKind::Call { callee, args: pack },
+            span,
+        }) = args.last()
+            && matches!(&callee.kind, ExprKind::Ident { name } if name == "__builtin_va_arg_pack")
+        {
+            self.check_va_pack("__builtin_va_arg_pack", pack, span)?;
+            if !sig.varargs || args.len() <= params.len() {
+                return Err(span.clone().into_error(anyhow!(
+                    "`__builtin_va_arg_pack` must be the last variadic argument of a call"
+                )));
+            }
+            args.pop();
+            true
+        } else {
+            false
+        };
         // a record or enum a declaration left incomplete must be complete at
         // the call (6.5.2.2p1 for the result, p4's conversion for arguments)
         if *sig.ret.unatomic() != CType::Void && sig.ret.layout().is_none() {
@@ -12732,8 +12762,11 @@ impl Sema {
             arg_tys.push(v.to_ctype());
             checked_args.push(CallArg::Val(self.convert_assign(pty, v)?.val));
         }
-        if let Some(fa) = fmt_attr {
+        if let Some(fa) = fmt_attr.filter(|_| !forward_varargs) {
             self.check_format_call(fa, &arg_tys, &fmt_sources, &arg_spans, &span);
+        }
+        if forward_varargs {
+            checked_args.push(CallArg::Pack);
         }
         match sig.ret.unatomic() {
             CType::Void => Ok(CheckedOptVal::Void(CheckedVoid {
@@ -12758,6 +12791,25 @@ impl Sema {
                 )))
             }
         }
+    }
+
+    fn check_va_pack(&self, name: &str, args: &[Expr], span: &Span) -> Result<()> {
+        if !args.is_empty() {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("`{name}` takes no arguments")));
+        }
+        if self.variadic_body
+            && let Some((id, _)) = self.current_func
+            && !self.info.funcs()[id].no_inline
+            && (self.info.funcs()[id].always_inline
+                || self.info.funcs()[id].inline_kind() == crate::types::InlineKind::InlineOnly)
+        {
+            return Ok(());
+        }
+        Err(span
+            .clone()
+            .into_error(anyhow!("`{name}` requires a variadic inline function")))
     }
 
     // Only calls admit this conversion. Initialize the selected member
@@ -14078,6 +14130,8 @@ pub(crate) fn is_known_builtin(name: &str, mode: LangMode) -> bool {
                 | "__builtin_va_start"
                 | "__builtin_va_end"
                 | "__builtin_va_copy"
+                | "__builtin_va_arg_pack"
+                | "__builtin_va_arg_pack_len"
         )
         || (name == "__builtin_c23_va_start" && mode.std >= Std::C23)
 }
