@@ -71,6 +71,8 @@ impl Parser {
             scopes: vec![FxHashMap::from_iter([
                 (VA_LIST.to_owned(), true),
                 (NULLPTR_T.to_owned(), true),
+                (INT128_T.to_owned(), true),
+                (UINT128_T.to_owned(), true),
             ])],
             next_record: 0,
             next_enum: 0,
@@ -1051,7 +1053,7 @@ impl Parser {
                 continue;
             };
             match kw {
-                Kw::void | Kw::bool | Kw::char | Kw::int | Kw::float | Kw::double => {
+                Kw::void | Kw::bool | Kw::char | Kw::int | Kw::int128 | Kw::float | Kw::double => {
                     if base.is_some() {
                         return Err(self.error("two base types in one specifier run"));
                     }
@@ -1402,6 +1404,10 @@ impl Parser {
                 }
                 Some(Kw::char) if signed.is_none() => CType::Int(IntTy::Char),
                 Some(Kw::char) => int(IntTy::SChar, IntTy::UChar),
+                Some(Kw::int128) if short || longs > 0 => {
+                    return Err(self.error("invalid type specifier combination"));
+                }
+                Some(Kw::int128) => int(IntTy::Int128, IntTy::UInt128),
                 Some(Kw::int) | None if short && longs > 0 => {
                     return Err(self.error("both `short` and `long` in one specifier run"));
                 }
@@ -3256,6 +3262,7 @@ fn is_type_kw(kw: &Kw) -> bool {
             | Kw::char
             | Kw::short
             | Kw::int
+            | Kw::int128
             | Kw::long
             | Kw::signed
             | Kw::unsigned

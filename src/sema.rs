@@ -7,10 +7,10 @@ use anyhow::anyhow;
 use crate::ast::{
     self, AlignSpec, AlignSpecKind, ArrayDim, BinOp, CType, Derived, Designator, Enum, EnumDef,
     EnumRef, EnumSpec, Enumerator, Expr, ExprKind, ExtDeclKind, FuncHeader, FuncSpecs, FuncTy,
-    GenericAssoc, GenericCtrl, InitDeclarator, InitItem, Initializer, IntTy, Layout,
+    GenericAssoc, GenericCtrl, INT128_T, InitDeclarator, InitItem, Initializer, IntTy, Layout,
     MAX_OBJECT_SIZE, Member, MemberDecl, NULLPTR_T, OffsetofStep, PTRDIFF, ParsedBase, ParsedType,
     Quals, Record, RecordDef, RecordKind, RecordRef, RecordSpec, SIZE_T, Stmt, StmtKind,
-    StorageClass, StorageSpecs, TranslationUnit, UnOp, VA_LIST,
+    StorageClass, StorageSpecs, TranslationUnit, UINT128_T, UnOp, VA_LIST,
 };
 use crate::checked::{
     self, AggExpr, AggExprKind, AtomicDesired, AtomicFetchOp, BitOp, BreakTarget, CallArg, Callee,
@@ -33,7 +33,7 @@ type Result<T> = std::result::Result<T, Error>;
 // declaration, for folding uses in constant expressions.
 #[derive(Clone, Copy)]
 enum CxConst {
-    Int(i64, IntTy),
+    Int(i128, IntTy),
     Null,
 }
 
@@ -213,6 +213,14 @@ impl Default for OrdinaryScopes {
         let builtins = FxHashMap::from_iter([
             (VA_LIST.to_owned(), ScopeEntry::Typedef(va_list)),
             (NULLPTR_T.to_owned(), ScopeEntry::Typedef(CType::Nullptr)),
+            (
+                INT128_T.to_owned(),
+                ScopeEntry::Typedef(CType::Int(IntTy::Int128)),
+            ),
+            (
+                UINT128_T.to_owned(),
+                ScopeEntry::Typedef(CType::Int(IntTy::UInt128)),
+            ),
         ]);
         Self {
             scopes: vec![builtins],
@@ -319,6 +327,7 @@ enum TagEntry {
 struct EvalEnum {
     name: String,
     value: i128,
+    u128_high: bool,
 }
 
 // Lexical scopes of the tag name space, pushed and popped with the
@@ -363,21 +372,29 @@ struct SwitchAcc {
     // a wide (>32) narrow bit-field discriminant type: case labels
     // convert to it (wrap at its width) before dispatch
     narrow: Option<NarrowBits>,
-    ranges: BTreeMap<i128, i128>,
+    // order-preserving u128 keys (signed values flip bit 127)
+    ranges: BTreeMap<u128, u128>,
     has_default: bool,
     // the variably modified identifiers in scope at the `switch`
     vm_depth: usize,
 }
 
-fn switch_math_val(v: i64, ty: IntTy) -> i128 {
+fn switch_order_key(v: i128, ty: IntTy) -> u128 {
     if ty.is_signed() {
-        v as i128
+        (v as u128) ^ (1u128 << 127)
     } else {
-        (v as u64) as i128
+        v as u128
     }
 }
 
-fn insert_case_range(acc: &mut SwitchAcc, lo: i128, hi: i128, span: &Span) -> Result<()> {
+fn insert_case_range(
+    acc: &mut SwitchAcc,
+    lo_raw: i128,
+    hi_raw: i128,
+    lo: u128,
+    hi: u128,
+    span: &Span,
+) -> Result<()> {
     let overlaps_prev = acc
         .ranges
         .range(..=lo)
@@ -391,10 +408,10 @@ fn insert_case_range(acc: &mut SwitchAcc, lo: i128, hi: i128, span: &Span) -> Re
     if overlaps_prev || overlaps_next {
         return Err(if lo == hi {
             span.clone()
-                .into_error(anyhow!("duplicate case value `{lo}`"))
+                .into_error(anyhow!("duplicate case value `{lo_raw}`"))
         } else {
             span.clone().into_error(anyhow!(
-                "duplicate (or overlapping) case range `{lo} ... {hi}`"
+                "duplicate (or overlapping) case range `{lo_raw} ... {hi_raw}`"
             ))
         });
     }
@@ -406,12 +423,24 @@ fn insert_case_range(acc: &mut SwitchAcc, lo: i128, hi: i128, span: &Span) -> Re
 
 // Folded ICE state carried alongside every checked expression so runtime
 // expressions, array bounds, and `case` labels share one folding rule without
-// walking the checked tree a second time.
+// walking the checked tree a second time. Stored in canonical 128-bit form
+// (signed types sign-extended, unsigned types zero-extended).
 enum ConstVal {
-    Known(i64),
+    Known(i128),
     Ub(Error),
     UntakenOnly,
     NotIce,
+}
+
+fn convert_int_const(v: i128, from: ScalarTy, to: IntTy) -> i128 {
+    if to == IntTy::Bool {
+        return i128::from(v != 0);
+    }
+    // GCC x86-64 sign-extends 64-bit pointers when casting to 128-bit integers.
+    if from == ScalarTy::Ptr && to.bits() == 128 {
+        return i128::from(v as i64);
+    }
+    to.wrap_const(v)
 }
 
 #[derive(Clone, Copy)]
@@ -438,7 +467,7 @@ impl ConstVal {
         }
     }
 
-    fn into_ice(self) -> Result<Option<i64>> {
+    fn into_ice(self) -> Result<Option<i128>> {
         match self {
             Self::Known(v) => Ok(Some(v)),
             Self::Ub(err) => Err(err),
@@ -447,11 +476,11 @@ impl ConstVal {
     }
 
     fn convert(self, from: ScalarTy, to: ScalarTy) -> Self {
-        if to.int().is_none() {
+        let Some(to_int) = to.int() else {
             return Self::NotIce;
-        }
+        };
         match self {
-            Self::Known(v) => Self::Known(from.conversion(to).apply(v)),
+            Self::Known(v) => Self::Known(convert_int_const(v, from, to_int)),
             other => other,
         }
     }
@@ -461,15 +490,15 @@ impl ConstVal {
             return self;
         };
         match op {
-            IntUnOp::Neg if ty.is_signed() => exact_int(-(v as i128), ty, span),
-            IntUnOp::Neg => Self::Known(ty.wrap().apply(v.wrapping_neg())),
-            IntUnOp::BitNot => Self::Known(ty.wrap().apply(!v)),
+            IntUnOp::Neg if ty.is_signed() => exact_int_opt(v.checked_neg(), ty, span),
+            IntUnOp::Neg => Self::Known(ty.wrap_const((v as u128).wrapping_neg() as i128)),
+            IntUnOp::BitNot => Self::Known(ty.wrap_const(!v)),
         }
     }
 
     fn log_not(self) -> Self {
         match self {
-            Self::Known(v) => Self::Known((v == 0) as i64),
+            Self::Known(v) => Self::Known(i128::from(v == 0)),
             other => other,
         }
     }
@@ -481,8 +510,7 @@ impl ConstVal {
             (Self::Ub(e), _) | (_, Self::Ub(e)) => return Self::Ub(e),
             (Self::Known(a), Self::Known(b)) => (a, b),
         };
-        // the comparison runtime `icmp`s and folded ones share
-        Self::Known(pred.eval(a, b) as i64)
+        Self::Known(i128::from(pred.eval_128(a, b)))
     }
 
     fn int_bin(self, rhs: Self, op: IBinOp, ty: IntTy, rhs_ty: IntTy, span: &Span) -> Self {
@@ -492,20 +520,21 @@ impl ConstVal {
             (Self::Ub(e), _) | (_, Self::Ub(e)) => return Self::Ub(e),
             (Self::Known(a), Self::Known(b)) => (a, b),
         };
-        let wrap = |v: i64| ty.wrap().apply(v);
+        let wrap = |v: i128| ty.wrap_const(v);
         let ub = |msg: String| Self::Ub(span.clone().into_error(anyhow!("{msg}")));
         match op {
             IBinOp::Shl | IBinOp::AShr | IBinOp::LShr => {
-                if (rhs_ty.is_signed() && b < 0) || b as u64 >= u64::from(ty.bits()) {
+                if (rhs_ty.is_signed() && b < 0) || (b as u128) >= u128::from(ty.bits()) {
                     return ub(format!("shift count `{b}` is out of range for `{ty}`"));
                 }
+                let shift = b as u32;
                 match op {
                     // gcc folds a signed left shift whose result overflows
                     // (or whose operand is negative) by wrapping, even
                     // under -pedantic-errors, unlike add/mul overflow
-                    IBinOp::Shl => Self::Known(wrap(a << b)),
-                    IBinOp::AShr => Self::Known(a >> b),
-                    IBinOp::LShr => Self::Known(((a as u64) >> b) as i64),
+                    IBinOp::Shl => Self::Known(wrap(a.wrapping_shl(shift))),
+                    IBinOp::AShr => Self::Known(a >> shift),
+                    IBinOp::LShr => Self::Known(((a as u128) >> shift) as i128),
                     _ => unreachable!(),
                 }
             }
@@ -514,23 +543,27 @@ impl ConstVal {
             }
             // `a % b` is undefined exactly when `a / b` overflows (6.5.5p6)
             IBinOp::SDiv | IBinOp::SRem => {
-                let (a, b) = (a as i128, b as i128);
-                if let Self::Ub(err) = exact_int(a / b, ty, span) {
+                let q = a.checked_div(b);
+                if let Self::Ub(err) = exact_int_opt(q, ty, span) {
                     return Self::Ub(err);
                 }
-                Self::Known(if op == IBinOp::SDiv { a / b } else { a % b } as i64)
+                Self::Known(if op == IBinOp::SDiv {
+                    q.unwrap()
+                } else {
+                    a % b
+                })
             }
-            IBinOp::UDiv => Self::Known(wrap(((a as u64) / (b as u64)) as i64)),
-            IBinOp::URem => Self::Known(wrap(((a as u64) % (b as u64)) as i64)),
-            IBinOp::Add if ty.is_signed() => exact_int(a as i128 + b as i128, ty, span),
-            IBinOp::Sub if ty.is_signed() => exact_int(a as i128 - b as i128, ty, span),
-            IBinOp::Mul if ty.is_signed() => exact_int(a as i128 * b as i128, ty, span),
-            IBinOp::Add => Self::Known(wrap((a as u64).wrapping_add(b as u64) as i64)),
-            IBinOp::Sub => Self::Known(wrap((a as u64).wrapping_sub(b as u64) as i64)),
-            IBinOp::Mul => Self::Known(wrap((a as u64).wrapping_mul(b as u64) as i64)),
-            IBinOp::And => Self::Known(wrap(((a as u64) & (b as u64)) as i64)),
-            IBinOp::Or => Self::Known(wrap(((a as u64) | (b as u64)) as i64)),
-            IBinOp::Xor => Self::Known(wrap(((a as u64) ^ (b as u64)) as i64)),
+            IBinOp::UDiv => Self::Known(wrap(((a as u128) / (b as u128)) as i128)),
+            IBinOp::URem => Self::Known(wrap(((a as u128) % (b as u128)) as i128)),
+            IBinOp::Add if ty.is_signed() => exact_int_opt(a.checked_add(b), ty, span),
+            IBinOp::Sub if ty.is_signed() => exact_int_opt(a.checked_sub(b), ty, span),
+            IBinOp::Mul if ty.is_signed() => exact_int_opt(a.checked_mul(b), ty, span),
+            IBinOp::Add => Self::Known(wrap((a as u128).wrapping_add(b as u128) as i128)),
+            IBinOp::Sub => Self::Known(wrap((a as u128).wrapping_sub(b as u128) as i128)),
+            IBinOp::Mul => Self::Known(wrap((a as u128).wrapping_mul(b as u128) as i128)),
+            IBinOp::And => Self::Known(wrap(a & b)),
+            IBinOp::Or => Self::Known(wrap(a | b)),
+            IBinOp::Xor => Self::Known(wrap(a ^ b)),
         }
     }
 
@@ -542,10 +575,10 @@ impl ConstVal {
             Self::Known(a) => {
                 let decided = (a != 0) == (op == LogicOp::Or);
                 if decided {
-                    Self::Known((a != 0) as i64)
+                    Self::Known(i128::from(a != 0))
                 } else {
                     match rhs {
-                        Self::Known(b) => Self::Known((b != 0) as i64),
+                        Self::Known(b) => Self::Known(i128::from(b != 0)),
                         other => other,
                     }
                 }
@@ -585,13 +618,10 @@ impl ConstVal {
 // `!= 0` test instead (6.3.1.2).
 fn fold_float_cast(value: f64, to: IntTy, span: &Span) -> ConstVal {
     if to == IntTy::Bool {
-        return ConstVal::Known((value != 0.0) as i64);
+        return ConstVal::Known(i128::from(value != 0.0));
     }
-    let t = value.trunc();
-    let (lo, hi) = to.range();
-    // within ±2^100 the integral `t` converts to i128 exactly
-    if t.abs() < 1e30 && (lo..=hi).contains(&(t as i128)) {
-        return ConstVal::Known(t as i128 as i64);
+    if let Some(v) = float_to_int(value, to) {
+        return ConstVal::Known(v);
     }
     ConstVal::Ub(span.clone().into_error(anyhow!(
         "floating constant `{value}` is out of range of `{to}`"
@@ -601,21 +631,25 @@ fn fold_float_cast(value: f64, to: IntTy, span: &Span) -> ConstVal {
 // `fold_float_cast` for a `long double` constant, read exactly as `f80`.
 fn fold_long_double_cast(value: F80, to: IntTy, span: &Span) -> ConstVal {
     if to == IntTy::Bool {
-        return ConstVal::Known(!value.is_zero() as i64);
+        return ConstVal::Known(i128::from(!value.is_zero()));
     }
-    let (lo, hi) = to.range();
-    match value.trunc_i128() {
-        Some(t) if (lo..=hi).contains(&t) => ConstVal::Known(t as i64),
-        _ => ConstVal::Ub(
+    match value
+        .trunc_int128()
+        .and_then(|(neg, mag)| to.from_signed_mag(neg, mag))
+    {
+        Some(v) => ConstVal::Known(v),
+        None => ConstVal::Ub(
             span.clone()
                 .into_error(anyhow!("`long double` constant is out of range of `{to}`")),
         ),
     }
 }
 
-fn exact_int(r: i128, ty: IntTy, span: &Span) -> ConstVal {
-    if ty.wrap().apply(r as i64) as i128 == r {
-        ConstVal::Known(r as i64)
+fn exact_int_opt(r: Option<i128>, ty: IntTy, span: &Span) -> ConstVal {
+    if let Some(r) = r
+        && ty.wrap_const(r) == r
+    {
+        ConstVal::Known(r)
     } else {
         ConstVal::Ub(span.clone().into_error(anyhow!(
             "integer overflow in constant expression of type `{ty}`"
@@ -706,54 +740,57 @@ fn object_size_operand(expr: &ValExpr) -> bool {
 // wrap-around is what clang does there (gcc's `__int128` is out of scope).
 // The smallest integer type holding a packed enum's values (gcc):
 // unsigned when all values are nonnegative, signed otherwise.
-fn packed_enum_underlying(values: &[i128]) -> IntTy {
+fn packed_enum_underlying(values: &[i128], has_u128_high: bool) -> IntTy {
+    if has_u128_high {
+        return IntTy::UInt128;
+    }
     let lo = *values.iter().min().unwrap_or(&0);
     let hi = *values.iter().max().unwrap_or(&0);
-    let fits = |t: IntTy| {
-        let (tlo, thi) = t.range();
-        lo >= tlo && hi <= thi
-    };
-    let candidates: &[IntTy] = if lo < 0 {
-        &[
+    let fits = |t: IntTy| t.fits_signed(lo) && t.fits_signed(hi);
+    if lo < 0 {
+        [
             IntTy::SChar,
             IntTy::Short,
             IntTy::Int,
             IntTy::Long,
             IntTy::LongLong,
+            IntTy::Int128,
         ]
+        .into_iter()
+        .find(|t| fits(*t))
+        .unwrap_or(IntTy::Int128)
     } else {
-        &[
+        [
             IntTy::UChar,
             IntTy::UShort,
             IntTy::UInt,
             IntTy::ULong,
             IntTy::ULongLong,
+            IntTy::UInt128,
         ]
-    };
-    candidates
-        .iter()
-        .copied()
+        .into_iter()
         .find(|t| fits(*t))
-        .unwrap_or(IntTy::ULongLong)
+        .unwrap_or(IntTy::UInt128)
+    }
 }
 
-fn enum_compatible(values: &[i128]) -> IntTy {
+fn enum_compatible(values: &[i128], has_u128_high: bool) -> IntTy {
+    if has_u128_high {
+        return IntTy::UInt128;
+    }
     let lo = *values.iter().min().unwrap_or(&0);
     let hi = *values.iter().max().unwrap_or(&0);
-    let fits = |t: IntTy| {
-        let (tlo, thi) = t.range();
-        lo >= tlo && hi <= thi
-    };
+    let fits = |t: IntTy| t.fits_signed(lo) && t.fits_signed(hi);
     if lo >= 0 {
-        [IntTy::UInt, IntTy::ULong, IntTy::ULongLong]
+        [IntTy::UInt, IntTy::ULong, IntTy::ULongLong, IntTy::UInt128]
             .into_iter()
             .find(|t| fits(*t))
-            .unwrap_or(IntTy::ULongLong)
+            .unwrap_or(IntTy::UInt128)
     } else {
-        [IntTy::Int, IntTy::Long, IntTy::LongLong]
+        [IntTy::Int, IntTy::Long, IntTy::LongLong, IntTy::Int128]
             .into_iter()
             .find(|t| fits(*t))
-            .unwrap_or(IntTy::ULongLong)
+            .unwrap_or(IntTy::Int128)
     }
 }
 
@@ -766,13 +803,13 @@ fn enum_inside_ty(fixed: Option<IntTy>, value: i128, expr_ty: Option<IntTy>) -> 
     if let Some(f) = fixed {
         return f;
     }
-    let (lo, hi) = IntTy::Int.range();
-    if (lo..=hi).contains(&value) {
+    let is_u128_high = expr_ty == Some(IntTy::UInt128) && value < 0;
+    if !is_u128_high && IntTy::Int.fits_signed(value) {
         return IntTy::Int;
     }
     match expr_ty {
         Some(t) => t.promote(),
-        None => enum_compatible(&[value]),
+        None => enum_compatible(&[value], is_u128_high),
     }
 }
 
@@ -870,7 +907,7 @@ fn generic_bit_expr(
     use GenericBitBuiltin::*;
     let wide = width > 32;
     let unsigned = if wide { IntTy::ULong } else { IntTy::UInt };
-    let mask = (u64::MAX >> (64 - width)) as i64;
+    let mask = i128::from(u64::MAX >> (64 - width));
     let u = |n| ValExpr::int_lit(n, unsigned, span.clone());
     let i = |n| ValExpr::int_lit(n, IntTy::Int, span.clone());
     let bin = |op, a, b| ValExpr::int_bin(op, a, b, span.clone());
@@ -887,7 +924,7 @@ fn generic_bit_expr(
     let clz = |a| {
         let op = if wide { BitOp::Clz64 } else { BitOp::Clz32 };
         let count = ValExpr::bit_op(op, a, IntTy::Int, span.clone());
-        bin(IBinOp::Sub, count, i(i64::from(unsigned.bits() - width)))
+        bin(IBinOp::Sub, count, i(i128::from(unsigned.bits() - width)))
     };
     let ctz = |a| {
         let op = if wide { BitOp::Ctz64 } else { BitOp::Ctz32 };
@@ -913,11 +950,11 @@ fn generic_bit_expr(
             found
         }
     };
-    let w = i64::from(width);
+    let w = i128::from(width);
     let val = match op {
         Clz | Ctz => count(x, op == Clz, extra.or_else(|| stdc.then(|| i(w)))),
         Clrsb => {
-            let sign = u(1i64 << (width - 1));
+            let sign = u(1i128 << (width - 1));
             let negative = cmp(IPred::UGe, x.clone(), sign);
             let normal = choose(negative, complement(x.clone()), x);
             bin(IBinOp::Sub, count(normal, true, Some(i(w))), i(1))
@@ -2758,7 +2795,7 @@ impl Sema {
         }
     }
 
-    fn constexpr_int(&mut self, init: &Initializer) -> Option<i64> {
+    fn constexpr_int(&mut self, init: &Initializer) -> Option<i128> {
         let Initializer::Expr(e) = init else {
             return None;
         };
@@ -2844,7 +2881,7 @@ impl Sema {
                             let checked = self.check_unevaluated_val(expr)?;
                             let ty = checked.scalar_ty().int().ok_or_else(err)?;
                             let raw = checked.const_val.into_ice()?.ok_or_else(err)?;
-                            if (ty.is_signed() && raw < 0) || raw as u64 > u64::from(u16::MAX) {
+                            if (ty.is_signed() && raw < 0) || (raw as u128) > u128::from(u16::MAX) {
                                 return Err(err());
                             }
                             *cell.borrow_mut() = ast::AttrExpr::Resolved(raw as u64);
@@ -3015,7 +3052,11 @@ impl Sema {
                         if ity.is_signed() && v < 0 {
                             return Err(span.into_error(anyhow!("requested alignment is negative")));
                         }
-                        let a = v as u64;
+                        let Ok(a) = u64::try_from(v as u128) else {
+                            return Err(span.into_error(anyhow!(
+                                "requested alignment exceeds object file maximum {MAX_OBJ_ALIGN}"
+                            )));
+                        };
                         if a != 0 && !a.is_power_of_two() {
                             return Err(span.into_error(anyhow!(
                                 "requested alignment {a} is not a power of two"
@@ -3942,7 +3983,7 @@ impl Sema {
     // unspecified bound is never evaluated and stands in as a dummy `1`.
     fn runtime_size(&self, ty: &CType, span: &Span) -> Result<ValExpr> {
         let ulong = ScalarTy::Int(IntTy::ULong);
-        let lit = |n: u64| ValExpr::int_lit(n as i64, IntTy::ULong, span.clone());
+        let lit = |n: u64| ValExpr::int_lit(i128::from(n), IntTy::ULong, span.clone());
         let (count, elem) = match ty.unqual_top() {
             CType::Vla(elem, Some(bound)) => {
                 let count = ValExpr::load(Place::local(*bound), ulong, span.clone());
@@ -4294,17 +4335,17 @@ impl Sema {
         }
         let evaluated = self.eval_enumerators(list, fixed, true)?;
         let values: Vec<i128> = evaluated.iter().map(|e| e.value).collect();
+        let has_u128_high = evaluated.iter().any(|e| e.u128_high);
         let underlying = match fixed {
             Some(f) => f,
-            None if packed => packed_enum_underlying(&values),
-            None => enum_compatible(&values),
+            None if packed => packed_enum_underlying(&values, has_u128_high),
+            None => enum_compatible(&values, has_u128_high),
         };
         let outside = match fixed {
             Some(f) => f,
             None if packed => underlying,
             None => {
-                let (ilo, ihi) = IntTy::Int.range();
-                if values.iter().all(|v| (ilo..=ihi).contains(v)) {
+                if !has_u128_high && values.iter().all(|v| IntTy::Int.fits_signed(*v)) {
                     IntTy::Int
                 } else {
                     underlying
@@ -4409,14 +4450,14 @@ impl Sema {
     ) -> Result<Vec<EvalEnum>> {
         let mut evaluated = Vec::with_capacity(list.len());
         let mut seen: FxHashSet<String> = FxHashSet::default();
-        let mut prev: Option<i128> = None;
+        let mut prev: Option<(i128, bool)> = None;
         for en in list {
             let Enumerator { name, value, attrs, span } = en;
             self.check_attrs(&attrs)?;
             if !seen.insert(name.clone()) || (bind && self.scopes.lookup_current(&name).is_some()) {
                 return Err(span.into_error(anyhow!("redeclaration of enumerator `{name}`")));
             }
-            let (value, expr_ty) = match value {
+            let (value, u128_high, expr_ty) = match value {
                 Some(expr) => {
                     let checked = self.check_unevaluated_val(expr)?;
                     let Some(ity) = checked.scalar_ty().int() else {
@@ -4429,26 +4470,35 @@ impl Sema {
                             "enumerator value for `{name}` is not an integer constant expression"
                         )));
                     };
-                    // Read the canonical 64-bit form back mathematically:
-                    // a 64-bit unsigned type holds values above `i64::MAX`.
-                    let value = if !ity.is_signed() && ity.bits() == 64 {
-                        i128::from(raw as u64)
-                    } else {
-                        i128::from(raw)
-                    };
-                    (value, Some(ity))
+                    let u128_high = ity == IntTy::UInt128 && raw < 0;
+                    (raw, u128_high, Some(ity))
                 }
                 None => {
-                    let mut next = prev.map(|p| p + 1).unwrap_or(0);
-                    if fixed.is_none() && next > IntTy::ULongLong.range().1 {
-                        next -= 1 << 64;
-                    }
-                    (next, None)
+                    let (next, high) = match prev {
+                        None => (0, false),
+                        Some((p, prev_high)) => {
+                            if prev_high {
+                                let n = (p as u128).wrapping_add(1) as i128;
+                                (n, n < 0)
+                            } else if fixed.is_none() && p == IntTy::ULongLong.range().1 {
+                                (p - (1i128 << 64) + 1, false)
+                            } else if let Some(n) = p.checked_add(1) {
+                                (n, false)
+                            } else {
+                                (i128::MIN, true)
+                            }
+                        }
+                    };
+                    (next, high, None)
                 }
             };
             if let Some(f) = fixed {
-                let (lo, hi) = f.range();
-                if value < lo || value > hi {
+                let fits = if u128_high {
+                    f == IntTy::UInt128
+                } else {
+                    f.fits_signed(value)
+                };
+                if !fits {
                     return Err(span.into_error(anyhow!(
                         "enumerator value `{value}` is not representable in the underlying type `{f}`"
                     )));
@@ -4460,8 +4510,8 @@ impl Sema {
                 self.scopes
                     .bind(name.clone(), ScopeEntry::Enum { value, ty, deprecated });
             }
-            prev = Some(value);
-            evaluated.push(EvalEnum { name, value });
+            prev = Some((value, u128_high));
+            evaluated.push(EvalEnum { name, value, u128_high });
         }
         Ok(evaluated)
     }
@@ -4811,9 +4861,8 @@ impl Sema {
         if negative {
             return Err(err(format!("negative width in bit-field `{shown}`")));
         }
-        // canonical form: an unsigned 64-bit width reads back as `u64`
         let precision = bit_precision(ity);
-        if w as u64 > u64::from(precision) {
+        if (w as u128) > u128::from(precision) {
             return Err(err(format!("width of `{shown}` exceeds its type")));
         }
         let w = w as u32;
@@ -5063,7 +5112,12 @@ impl Sema {
             // canonical, so an unsigned size reads back as `u64` (a GNU
             // zero-length array has fixed length 0: size 0, but the usual
             // element alignment)
-            Some(n) => Ok(ArrayLen::Fixed(Some(n as u64))),
+            Some(n) => {
+                let Ok(n) = u64::try_from(n as u128) else {
+                    return Err(err("array size is too large"));
+                };
+                Ok(ArrayLen::Fixed(Some(n)))
+            }
             None if self.vla_ctx == VlaCtx::Constant => Err(err(
                 "array size is not an integer constant expression (a variable length \
                  array needs block or prototype scope and automatic storage)",
@@ -5572,7 +5626,9 @@ impl Sema {
                     if ity.is_signed() && v < 0 {
                         return Err(span.into_error(anyhow!("requested alignment is negative")));
                     }
-                    let a = v as u64;
+                    let Ok(a) = u64::try_from(v as u128) else {
+                        return Err(span.into_error(anyhow!("requested alignment is too large")));
+                    };
                     if a != 0 && !a.is_power_of_two() {
                         return Err(span
                             .into_error(anyhow!("requested alignment {a} is not a power of two")));
@@ -6566,7 +6622,7 @@ impl Sema {
             })
             .chain(std::iter::once(0));
         for (i, v) in units.take(len as usize).enumerate() {
-            let lit = ValExpr::int_lit(v, elem, span.clone());
+            let lit = ValExpr::int_lit(i128::from(v), elem, span.clone());
             out.push((offset + (i * unit_bytes) as u64, InitValue::Scalar(lit)));
         }
         Ok(len)
@@ -7512,8 +7568,10 @@ impl Sema {
         if ity.is_signed() && index < 0 {
             return Err(err("array index in initializer exceeds array bounds"));
         }
-        // canonical, so an unsigned index reads back as `u64`
-        Ok((index as u64, span))
+        let Ok(index) = u64::try_from(index as u128) else {
+            return Err(err("array index in initializer exceeds array bounds"));
+        };
+        Ok((index, span))
     }
 
     /// Fold an array designator `[index]` (6.7.10p6): an integer constant
@@ -7912,7 +7970,7 @@ impl Sema {
         value: Expr,
         switch_ty: IntTy,
         narrow: Option<NarrowBits>,
-    ) -> Result<(i64, Span)> {
+    ) -> Result<(i128, Span)> {
         // The label converts to the promoted controlling type, the type it
         // dispatches in (6.8.4.2p5), and must be an integer constant
         // expression (p3).
@@ -7927,7 +7985,7 @@ impl Sema {
         let converted = checked.const_val.convert(from_ty, ScalarTy::Int(switch_ty));
         let converted = match (converted, narrow) {
             (ConstVal::Known(v), Some(n)) => ConstVal::Known(
-                BitField { size: 8, shift: 0, width: n.width, signed: n.signed }.truncate(v),
+                BitField { size: 16, shift: 0, width: n.width, signed: n.signed }.truncate_128(v),
             ),
             (other, _) => other,
         };
@@ -7952,9 +8010,9 @@ impl Sema {
                 };
                 let (switch_ty, narrow) = acc;
                 let (v, val_span) = self.eval_case_const(value, switch_ty, narrow)?;
-                let m = switch_math_val(v, switch_ty);
+                let m = switch_order_key(v, switch_ty);
                 let acc = self.current_switch_mut().unwrap();
-                insert_case_range(acc, m, m, &val_span)?;
+                insert_case_range(acc, v, v, m, m, &val_span)?;
                 Ok(Some(LabelKind::Case(v)))
             }
             ast::LabelKind::CaseRange(lo_expr, hi_expr) => {
@@ -7966,14 +8024,14 @@ impl Sema {
                 let (switch_ty, narrow) = acc;
                 let (lo, _) = self.eval_case_const(lo_expr, switch_ty, narrow)?;
                 let (hi, _) = self.eval_case_const(hi_expr, switch_ty, narrow)?;
-                let mlo = switch_math_val(lo, switch_ty);
-                let mhi = switch_math_val(hi, switch_ty);
+                let mlo = switch_order_key(lo, switch_ty);
+                let mhi = switch_order_key(hi, switch_ty);
                 // GNU accepts empty ranges (warning only) and never matches them.
                 if mlo > mhi {
                     return Ok(None);
                 }
                 let acc = self.current_switch_mut().unwrap();
-                insert_case_range(acc, mlo, mhi, span)?;
+                insert_case_range(acc, lo, hi, mlo, mhi, span)?;
                 if mlo == mhi {
                     Ok(Some(LabelKind::Case(lo)))
                 } else {
@@ -8570,7 +8628,7 @@ impl Sema {
                     (ice_complex_operand(&lhs), ice_complex_operand(&rhs))
             {
                 let eq = a == c && b == d;
-                ConstVal::Known(i64::from(eq != (op == BinOp::Ne)))
+                ConstVal::Known(i128::from(eq != (op == BinOp::Ne)))
             } else {
                 ConstVal::NotIce
             };
@@ -9505,7 +9563,7 @@ impl Sema {
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, CType::Void, false)))
             }
             ExprKind::IntLit { value, ty } => {
-                let v = value as i64;
+                let v = i128::from(value);
                 Ok(CheckedOptVal::Val(CheckedVal::int(
                     ValExpr::int_lit(v, ty, span),
                     ConstVal::Known(v),
@@ -9572,7 +9630,11 @@ impl Sema {
                 if let Some(cx) = cx_const {
                     return Ok(CheckedOptVal::Val(match cx {
                         CxConst::Int(v, ty) => {
-                            let v = ty.wrap().apply(v);
+                            let v = if ty == IntTy::Bool {
+                                i128::from(v != 0)
+                            } else {
+                                ty.wrap_const(v)
+                            };
                             CheckedVal::int(ValExpr::int_lit(v, ty, span), ConstVal::Known(v))
                         }
                         CxConst::Null => CheckedVal::nullptr(ValExpr::convert(
@@ -9587,7 +9649,7 @@ impl Sema {
                     // value is a literal of its (settled) integer type.
                     Some(ScopeEntry::Enum { value, ty, deprecated: _ }) => {
                         let (value, ty) = (*value, *ty);
-                        let v = ty.wrap().apply(value as i64);
+                        let v = ty.wrap_const(value);
                         Ok(CheckedOptVal::Val(CheckedVal::int(
                             ValExpr::int_lit(v, ty, span),
                             ConstVal::Known(v),
@@ -9709,7 +9771,7 @@ impl Sema {
                 let lhs = self.resolve_type(lhs, &span)?;
                 let rhs = self.resolve_type(rhs, &span)?;
                 let compatible = lhs.without_top_quals().compatible(&rhs.without_top_quals());
-                let v = compatible as i64;
+                let v = i128::from(compatible);
                 Ok(CheckedOptVal::Val(CheckedVal::int(
                     ValExpr::int_lit(v, IntTy::Int, span),
                     ConstVal::Known(v),
@@ -10540,24 +10602,16 @@ impl Sema {
             if effect.is_none()
                 && let (ConstVal::Known(a), ConstVal::Known(b)) = (&lhs.const_val, &rhs.const_val)
             {
-                let exact = |v: i64, ty: ScalarTy| {
-                    if ty.is_signed() {
-                        i128::from(v)
-                    } else {
-                        i128::from(v as u64)
-                    }
-                };
-                let a = exact(*a, lhs.scalar_ty());
-                let b = exact(*b, rhs.scalar_ty());
-                let value = match op {
-                    OverflowOp::Add => Some(a + b),
-                    OverflowOp::Sub => Some(a - b),
-                    // Only the product of two large unsigned values can exceed i128.
-                    OverflowOp::Mul => a.checked_mul(b),
-                };
-                let magnitude = 1i128 << (bits - u32::from(signed));
-                let min = if signed { -magnitude } else { 0 };
-                let overflow = !value.is_some_and(|v| (min..magnitude).contains(&v)) as i64;
+                let fits = overflow_const_fits(
+                    op,
+                    *a,
+                    lhs.scalar_ty().is_signed(),
+                    *b,
+                    rhs.scalar_ty().is_signed(),
+                    bits,
+                    signed,
+                );
+                let overflow = i128::from(!fits);
                 return Ok(CheckedOptVal::Val(CheckedVal::int(
                     ValExpr::int_lit(overflow, IntTy::Bool, span.clone()),
                     ConstVal::Known(overflow),
@@ -10799,7 +10853,7 @@ impl Sema {
                 ConstVal::NotIce,
             )));
         }
-        let bits = bos_bits(&info, otype);
+        let bits = i128::from(bos_bits(&info, otype));
         let unresolved = matches!(info, BosPtr::Unknown)
             || matches!(info, BosPtr::Known { ref place, .. } if otype & 1 != 0 && place.sub.is_none());
         if self.optimize
@@ -10837,7 +10891,7 @@ impl Sema {
                 let elem_size = if elem.is_runtime_array() {
                     this.runtime_size(elem, span).ok()?
                 } else {
-                    ValExpr::int_lit(elem.layout()?.size as i64, IntTy::ULong, span.clone())
+                    ValExpr::int_lit(i128::from(elem.layout()?.size), IntTy::ULong, span.clone())
                 };
                 let count = if index == 0 {
                     count
@@ -10845,14 +10899,14 @@ impl Sema {
                     ValExpr::int_bin(
                         IBinOp::Sub,
                         count,
-                        ValExpr::int_lit(index as i64, IntTy::ULong, span.clone()),
+                        ValExpr::int_lit(index, IntTy::ULong, span.clone()),
                         span.clone(),
                     )
                 } else {
                     ValExpr::int_bin(
                         IBinOp::Add,
                         count,
-                        ValExpr::int_lit((-index) as i64, IntTy::ULong, span.clone()),
+                        ValExpr::int_lit(-index, IntTy::ULong, span.clone()),
                         span.clone(),
                     )
                 };
@@ -11170,7 +11224,7 @@ impl Sema {
         })
     }
 
-    fn eval_bit_op(op: BitOp, param_ty: IntTy, v: i64) -> Option<i64> {
+    fn eval_bit_op(op: BitOp, param_ty: IntTy, v: i128) -> Option<i128> {
         let width = param_ty.bits();
         let mask = if width >= 64 {
             u64::MAX
@@ -11179,30 +11233,30 @@ impl Sema {
         };
         let x = (v as u64) & mask;
         Some(match op {
-            BitOp::Bswap16 => (((x & 0xff) << 8) | ((x >> 8) & 0xff)) as i64,
-            BitOp::Bswap32 => (x as u32).swap_bytes() as i64,
-            BitOp::Bswap64 => x.swap_bytes() as i64,
+            BitOp::Bswap16 => i128::from(((x & 0xff) << 8) | ((x >> 8) & 0xff)),
+            BitOp::Bswap32 => i128::from((x as u32).swap_bytes()),
+            BitOp::Bswap64 => i128::from(x.swap_bytes()),
             BitOp::Clz32 | BitOp::Clz64 => {
                 if x == 0 {
                     return None;
                 }
-                (width as i64) - (64 - x.leading_zeros() as i64)
+                i128::from(width) - i128::from(64 - x.leading_zeros())
             }
             BitOp::Ctz32 | BitOp::Ctz64 => {
                 if x == 0 {
                     return None;
                 }
-                x.trailing_zeros() as i64
+                i128::from(x.trailing_zeros())
             }
             BitOp::Ffs32 | BitOp::Ffs64 => {
                 if x == 0 {
                     0
                 } else {
-                    x.trailing_zeros() as i64 + 1
+                    i128::from(x.trailing_zeros()) + 1
                 }
             }
-            BitOp::Popcount32 | BitOp::Popcount64 => x.count_ones() as i64,
-            BitOp::Parity32 | BitOp::Parity64 => (x.count_ones() % 2) as i64,
+            BitOp::Popcount32 | BitOp::Popcount64 => i128::from(x.count_ones()),
+            BitOp::Parity32 | BitOp::Parity64 => i128::from(x.count_ones() % 2),
         })
     }
 
@@ -11384,7 +11438,7 @@ impl Sema {
     fn check_fp_class(
         &mut self,
         builtin: FpClassBuiltin,
-        codes: [i64; 5],
+        codes: [i128; 5],
         arg: CheckedVal,
         span: &Span,
     ) -> Result<CheckedOptVal> {
@@ -11446,12 +11500,12 @@ impl Sema {
             };
             return result(match builtin {
                 FpClassBuiltin::Classify => codes[class],
-                FpClassBuiltin::Nan => i64::from(class == 0),
+                FpClassBuiltin::Nan => i128::from(class == 0),
                 FpClassBuiltin::Inf | FpClassBuiltin::InfSign => {
-                    i64::from(class == 1) * if upper & sign == 0 { 1 } else { -1 }
+                    i128::from(class == 1) * if upper & sign == 0 { 1 } else { -1 }
                 }
-                FpClassBuiltin::Finite => i64::from(class >= 2),
-                FpClassBuiltin::Normal => i64::from(class == 2),
+                FpClassBuiltin::Finite => i128::from(class >= 2),
+                FpClassBuiltin::Normal => i128::from(class == 2),
             });
         }
         let Some((func, _)) = self.current_func else {
@@ -11478,7 +11532,7 @@ impl Sema {
         };
         let masked_cmp = |raw: ValExpr, mask: u64, pred, bound| {
             let ty = raw.ty().int().unwrap();
-            let literal = |n: u64| ValExpr::int_lit(n as i64, ty, span.clone());
+            let literal = |n: u64| ValExpr::int_lit(i128::from(n), ty, span.clone());
             let masked = ValExpr::int_bin(IBinOp::And, raw, literal(mask), span.clone());
             ValExpr::cmp(pred, masked, literal(bound), span.clone())
         };
@@ -11838,7 +11892,7 @@ impl Sema {
                     }
                     Operand::Complex(_) => false,
                 };
-                let v = (float_const || folds) as i64;
+                let v = i128::from(float_const || folds);
                 Ok(CheckedOptVal::Val(CheckedVal::int(
                     ValExpr::int_lit(v, IntTy::Int, span.clone()),
                     ConstVal::Known(v),
@@ -11857,7 +11911,7 @@ impl Sema {
                 let size_ty = CType::Int(SIZE_T);
                 let size = self.check_val_as(args.next().unwrap(), &size_ty)?;
                 let size = self.convert_assign(&size_ty, size)?;
-                let constant_size = |this: &mut Self, arg| -> Result<Option<i64>> {
+                let constant_size = |this: &mut Self, arg| -> Result<Option<i128>> {
                     let val = this.check_unevaluated_val(arg)?;
                     let val = this.convert_assign(&size_ty, val)?;
                     Ok(match val.const_val {
@@ -11869,7 +11923,7 @@ impl Sema {
                     })
                 };
                 let align = if let Some(align) = args.next() {
-                    let max = 8 * i64::from(crate::types::MAX_STACK_ALIGN);
+                    let max = 8 * i128::from(crate::types::MAX_STACK_ALIGN);
                     let bits = constant_size(self, align)?
                         .filter(|&bits| (8..=max).contains(&bits) && (bits as u64).is_power_of_two())
                         .ok_or_else(|| span.clone().into_error(anyhow!(
@@ -12446,7 +12500,7 @@ impl Sema {
                             "first argument to `{name}` must be a constant expression"
                         )));
                     };
-                    let lf = i64::from(matches!(n, 1 | 2 | 4 | 8));
+                    let lf = i128::from(matches!(n, 1 | 2 | 4 | 8));
                     return Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                         ValExpr::int_lit(lf, IntTy::Bool, span.clone()),
                         CType::Int(IntTy::Bool),
@@ -12722,18 +12776,18 @@ impl Sema {
                     };
                     let size = elem.layout().expect("array elements are complete").size;
                     let Some(next) = i
-                        .checked_mul(size as i64)
-                        .and_then(|d| (offset as i64).checked_add(d))
-                        .filter(|o| *o >= 0)
+                        .checked_mul(i128::from(size))
+                        .and_then(|d| i128::from(offset).checked_add(d))
+                        .and_then(|o| u64::try_from(o).ok())
                     else {
                         return Err(err("`offsetof` index out of range".into()));
                     };
-                    offset = next as u64;
+                    offset = next;
                     ty = *elem;
                 }
             }
         }
-        let value = offset as i64;
+        let value = i128::from(offset);
         Ok(CheckedOptVal::Val(CheckedVal::int(
             ValExpr::int_lit(value, SIZE_T, span),
             ConstVal::Known(value),
@@ -12811,7 +12865,7 @@ impl Sema {
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
         }
         let layout = self.require_layout(&ty, if align { "alignof" } else { "sizeof" }, &span)?;
-        let value = if align { layout.align } else { layout.size } as i64;
+        let value = i128::from(if align { layout.align } else { layout.size });
         Ok(CheckedOptVal::Val(CheckedVal::int(
             ValExpr::int_lit(value, SIZE_T, span),
             ConstVal::Known(value),
@@ -12873,7 +12927,7 @@ impl Sema {
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
         }
         let layout = self.require_layout(&ty, op, &span)?;
-        let value = if align { layout.align } else { layout.size } as i64;
+        let value = i128::from(if align { layout.align } else { layout.size });
         Ok(CheckedOptVal::Val(CheckedVal::int(
             ValExpr::int_lit(value, SIZE_T, span),
             ConstVal::Known(value),
@@ -13146,7 +13200,7 @@ impl Sema {
             }
             return Ok(match builtin {
                 LocationBuiltin::Line(line) => {
-                    let value = i64::from(line as i32);
+                    let value = i128::from(line as i32);
                     CheckedOptVal::Val(CheckedVal::int(
                         ValExpr::int_lit(value, IntTy::Int, span),
                         ConstVal::Known(value),
@@ -13615,7 +13669,7 @@ impl Sema {
                 let test = if let Some(known) = known {
                     // The original expression remains in the true arm for
                     // its value and conversion. Its truth needs no load.
-                    ValExpr::int_lit(i64::from(known), IntTy::Int, span.clone())
+                    ValExpr::int_lit(i128::from(known), IntTy::Int, span.clone())
                 } else if let Some(func) = func {
                     let ty = if let Some(ptr) = &value.ptr {
                         ScalarCType::Ptr(Box::new(ptr.pointee.erase_quals()))
@@ -13649,7 +13703,7 @@ impl Sema {
                 let real = complex_real_sty(&value.ty);
                 let layout = value.expr.layout();
                 let test = if let Some(known) = known {
-                    ValExpr::int_lit(i64::from(known), IntTy::Int, span.clone())
+                    ValExpr::int_lit(i128::from(known), IntTy::Int, span.clone())
                 } else {
                     let saved = if let Some(func) = func {
                         let obj = self.info.insert_local(
@@ -14689,6 +14743,7 @@ fn apply_one_mode(ty: CType, name: &str, attr: &ast::Attr) -> Result<CType> {
         "HI" => 16,
         "SI" => 32,
         "DI" | "word" | "pointer" | "unwind_word" => 64,
+        "TI" => 128,
         "SF" | "DF" | "XF" => {
             let quals = ty.quals();
             let target = match (name, ty.without_top_quals()) {
@@ -14699,7 +14754,7 @@ fn apply_one_mode(ty: CType, name: &str, attr: &ast::Attr) -> Result<CType> {
             };
             return Ok(CType::qualified(quals, target));
         }
-        "TI" | "TF" | "HC" | "XC" | "TC" => return Err(tbd(attr, name)),
+        "TF" | "HC" | "XC" | "TC" => return Err(tbd(attr, name)),
         _ => {
             return Err(attr
                 .span
@@ -14716,11 +14771,13 @@ fn apply_one_mode(ty: CType, name: &str, attr: &ast::Attr) -> Result<CType> {
                 (true, 8) => IntTy::SChar,
                 (true, 16) => IntTy::Short,
                 (true, 32) => IntTy::Int,
-                (true, _) => IntTy::Long,
+                (true, 64) => IntTy::Long,
+                (true, _) => IntTy::Int128,
                 (false, 8) => IntTy::UChar,
                 (false, 16) => IntTy::UShort,
                 (false, 32) => IntTy::UInt,
-                (false, _) => IntTy::ULong,
+                (false, 64) => IntTy::ULong,
+                (false, _) => IntTy::UInt128,
             };
             Ok(rebuild(CType::Int(int_ty)))
         }
@@ -16038,7 +16095,7 @@ fn operand_test(operand: Operand) -> CheckedVal {
             let const_val = if real.int().is_some()
                 && let Some((re, im)) = ice_complex(&c.expr)
             {
-                ConstVal::Known(i64::from(re != 0 || im != 0))
+                ConstVal::Known(i128::from(re != 0 || im != 0))
             } else {
                 ConstVal::NotIce
             };
@@ -16179,7 +16236,7 @@ fn complex_to_real(c: CheckedAgg, dst: &CType) -> CheckedVal {
     };
     if dst.int() == Some(IntTy::Bool) {
         let const_val = known.map_or(ConstVal::NotIce, |(re, im)| {
-            ConstVal::Known(i64::from(re != 0 || im != 0))
+            ConstVal::Known(i128::from(re != 0 || im != 0))
         });
         let test = ValExpr::complex_test(c.expr, real, span);
         return convert_val(CheckedVal::int(test, const_val), dst);
@@ -16359,11 +16416,73 @@ fn runtime_elem_layout(ty: &CType) -> Layout {
 }
 
 fn size_t_const(value: u64, span: Span) -> CheckedOptVal {
-    let value = value as i64;
+    let value = i128::from(value);
     CheckedOptVal::Val(CheckedVal::int(
         ValExpr::int_lit(value, SIZE_T, span),
         ConstVal::Known(value),
     ))
+}
+
+fn overflow_const_fits(
+    op: OverflowOp,
+    a: i128,
+    a_signed: bool,
+    b: i128,
+    b_signed: bool,
+    bits: u32,
+    signed: bool,
+) -> bool {
+    let (a_neg, a_mag) = if a_signed {
+        (a < 0, a.unsigned_abs())
+    } else {
+        (false, a as u128)
+    };
+    let (mut b_neg, b_mag) = if b_signed {
+        (b < 0, b.unsigned_abs())
+    } else {
+        (false, b as u128)
+    };
+    let (neg, hi, lo) = match op {
+        OverflowOp::Add | OverflowOp::Sub => {
+            if op == OverflowOp::Sub && b_mag != 0 {
+                b_neg = !b_neg;
+            }
+            if a_neg == b_neg {
+                let (lo, carry) = a_mag.overflowing_add(b_mag);
+                (a_neg && (lo != 0 || carry), u128::from(carry), lo)
+            } else if a_mag >= b_mag {
+                (a_neg && a_mag != b_mag, 0, a_mag - b_mag)
+            } else {
+                (b_neg, 0, b_mag - a_mag)
+            }
+        }
+        OverflowOp::Mul => {
+            let neg = (a_neg != b_neg) && a_mag != 0 && b_mag != 0;
+            let (a0, a1) = (a_mag & u128::from(u64::MAX), a_mag >> 64);
+            let (b0, b1) = (b_mag & u128::from(u64::MAX), b_mag >> 64);
+            let p00 = a0 * b0;
+            let p01 = a0 * b1;
+            let p10 = a1 * b0;
+            let p11 = a1 * b1;
+            let mid = (p00 >> 64) + (p01 & u128::from(u64::MAX)) + (p10 & u128::from(u64::MAX));
+            let lo = (p00 & u128::from(u64::MAX)) | (mid << 64);
+            let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+            (neg, hi, lo)
+        }
+    };
+    if hi != 0 {
+        return false;
+    }
+    if neg {
+        signed && lo <= (1u128 << (bits - 1))
+    } else {
+        let max = if bits == 128 && !signed {
+            u128::MAX
+        } else {
+            (1u128 << (bits - u32::from(signed))) - 1
+        };
+        lo <= max
+    }
 }
 
 // An integer value as a `long`, the canonical form already its value.
@@ -16930,31 +17049,27 @@ fn uac_winner(a: UacKind, b: UacKind) -> UacKind {
 fn wrap_wide(v: CheckedVal, w: &WideBits) -> CheckedVal {
     let span = v.span().clone();
     let mut v = convert_val(v, CType::Int(w.rep));
-    let up = 64 - w.narrow.width;
-    let lit = |x: i64| ValExpr::int_lit(x, w.rep, span.clone());
+    let up = w.rep.bits() - w.narrow.width;
+    let lit = |x: i128| ValExpr::int_lit(x, w.rep, span.clone());
     v.val = if w.narrow.signed {
         ValExpr::int_bin(
             IBinOp::AShr,
-            ValExpr::int_bin(IBinOp::Shl, v.val, lit(i64::from(up)), span.clone()),
-            lit(i64::from(up)),
+            ValExpr::int_bin(IBinOp::Shl, v.val, lit(i128::from(up)), span.clone()),
+            lit(i128::from(up)),
             span,
         )
     } else {
-        ValExpr::int_bin(
-            IBinOp::And,
-            v.val,
-            lit(((1u64 << w.narrow.width) - 1) as i64),
-            span,
-        )
+        let mask = u128::MAX >> (128 - w.narrow.width);
+        ValExpr::int_bin(IBinOp::And, v.val, lit(mask as i128), span)
     };
     if let ConstVal::Known(x) = v.const_val {
         let bits = BitField {
-            size: 8,
+            size: 16,
             shift: 0,
             width: w.narrow.width,
             signed: w.narrow.signed,
         };
-        v.const_val = ConstVal::Known(bits.truncate(x));
+        v.const_val = ConstVal::Known(bits.truncate_128(x));
     }
     v.bit_field = Some(w.narrow);
     v
@@ -17060,7 +17175,7 @@ fn is_readonly(ty: &CType) -> bool {
 /// object's or a function's address plus a byte offset.
 #[derive(Clone, Copy)]
 enum StaticConst {
-    Int(i64),
+    Int(i128),
     Float(f64),
     LongDouble(F80),
     Float128(u128),
@@ -17195,7 +17310,7 @@ fn fold_const(
                 FPred::ONe => matches!(order, Some(Ordering::Less | Ordering::Greater)),
                 FPred::Uno => order.is_none(),
             };
-            Some(StaticConst::Int(holds as i64))
+            Some(StaticConst::Int(i128::from(holds)))
         }
         ValExprKind::FloatCmp { pred, lhs, rhs } if !fenv && lhs.ty() == ScalarTy::LongDouble => {
             let order = long_double(lhs)?.compare(long_double(rhs)?);
@@ -17211,7 +17326,7 @@ fn fold_const(
                 FPred::ONe => matches!(order, Some(Ordering::Less | Ordering::Greater)),
                 FPred::Uno => order.is_none(),
             };
-            Some(StaticConst::Int(holds as i64))
+            Some(StaticConst::Int(i128::from(holds)))
         }
         // `f32` operands are exact in `f64`, whose 53 bits make one more
         // rounding to `f32` of a +, -, *, / result innocuous
@@ -17230,7 +17345,7 @@ fn fold_const(
         ValExprKind::FloatCmp { pred, lhs, rhs } if !fenv => {
             let (l, r) = (float(lhs)?, float(rhs)?);
             let holds = pred.eval(l, r);
-            Some(StaticConst::Int(holds as i64))
+            Some(StaticConst::Int(i128::from(holds)))
         }
         ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => {
             static_place(place, statics, probe)
@@ -17239,13 +17354,15 @@ fn fold_const(
             static_const_convert(fold(inner)?, inner.ty(), e.ty())
         }
         ValExprKind::PtrStep { ptr, index, dir, elem_size, .. } => {
-            let step = int(index)?.checked_mul(*elem_size)?;
+            let step = i64::try_from(int(index)?).ok()?.checked_mul(*elem_size)?;
             let step = match dir {
                 PtrStepDir::Add => step,
                 PtrStepDir::Sub => step.checked_neg()?,
             };
             match fold(ptr)? {
-                StaticConst::Int(v) => Some(StaticConst::Int(v.wrapping_add(step))),
+                StaticConst::Int(v) => Some(StaticConst::Int(i128::from(
+                    (v as u64).wrapping_add(step as u64),
+                ))),
                 StaticConst::Addr(id, off) => Some(StaticConst::Addr(id, off.checked_add(step)?)),
                 StaticConst::Float(_)
                 | StaticConst::LongDouble(_)
@@ -17258,7 +17375,7 @@ fn fold_const(
         ValExprKind::PtrDiff { lhs, rhs, elem_size } => match (fold(lhs)?, fold(rhs)?) {
             (StaticConst::Addr(a, x), StaticConst::Addr(b, y)) if a == b => {
                 let bytes = x.checked_sub(y)?;
-                (bytes % elem_size == 0).then_some(StaticConst::Int(bytes / elem_size))
+                (bytes % elem_size == 0).then_some(StaticConst::Int(i128::from(bytes / elem_size)))
             }
             (
                 StaticConst::Addr(RelocTarget::Label(f1, l1), o1),
@@ -17285,7 +17402,7 @@ fn fold_const(
             }
             _ => None,
         },
-        ValExprKind::LogNot(expr) => Some(StaticConst::Int(!truth(expr)? as i64)),
+        ValExprKind::LogNot(expr) => Some(StaticConst::Int(i128::from(!truth(expr)?))),
         ValExprKind::IntBin { op, lhs, rhs } => match (op, fold(lhs)?, fold(rhs)?) {
             (
                 IBinOp::Add,
@@ -17296,19 +17413,29 @@ fn fold_const(
                 IBinOp::Add,
                 StaticConst::Int(c),
                 StaticConst::LabelDiff { func, lhs, rhs, addend },
-            ) => Some(StaticConst::LabelDiff { func, lhs, rhs, addend: addend.checked_add(c)? }),
+            ) => Some(StaticConst::LabelDiff {
+                func,
+                lhs,
+                rhs,
+                addend: addend.checked_add(i64::try_from(c).ok()?)?,
+            }),
             (
                 IBinOp::Sub,
                 StaticConst::LabelDiff { func, lhs, rhs, addend },
                 StaticConst::Int(c),
-            ) => Some(StaticConst::LabelDiff { func, lhs, rhs, addend: addend.checked_sub(c)? }),
+            ) => Some(StaticConst::LabelDiff {
+                func,
+                lhs,
+                rhs,
+                addend: addend.checked_sub(i64::try_from(c).ok()?)?,
+            }),
             (
                 IBinOp::Sub,
                 StaticConst::Addr(RelocTarget::Label(f1, l1), o1),
                 StaticConst::Addr(RelocTarget::Label(f2, l2), o2),
             ) if f1 == f2 => {
                 if l1 == l2 {
-                    Some(StaticConst::Int(o1.checked_sub(o2)?))
+                    Some(StaticConst::Int(i128::from(o1.checked_sub(o2)?)))
                 } else {
                     Some(StaticConst::LabelDiff {
                         func: f1,
@@ -17333,9 +17460,9 @@ fn fold_const(
         ValExprKind::Logic { op, lhs, rhs } => {
             let l = truth(lhs)?;
             if l == (*op == LogicOp::Or) {
-                Some(StaticConst::Int(l as i64))
+                Some(StaticConst::Int(i128::from(l)))
             } else {
-                Some(StaticConst::Int(truth(rhs)? as i64))
+                Some(StaticConst::Int(i128::from(truth(rhs)?)))
             }
         }
         ValExprKind::Cond { cond, then, els } => {
@@ -17374,7 +17501,7 @@ fn fold_const(
                 StaticConst::Float128(b) => Some(b != 0),
                 StaticConst::Addr(..) | StaticConst::LabelDiff { .. } => None,
             };
-            Some(StaticConst::Int((nonzero(re)? || nonzero(im)?) as i64))
+            Some(StaticConst::Int(i128::from(nonzero(re)? || nonzero(im)?)))
         }
         ValExprKind::ComplexCmp { ne, lhs, rhs, real } if !fenv => {
             let parts = |o: &ComplexOperand| match o {
@@ -17400,7 +17527,7 @@ fn fold_const(
             };
             let ((a, b), (c, d)) = (parts(lhs)?, parts(rhs)?);
             let eq = equal(a, c)? && equal(b, d)?;
-            Some(StaticConst::Int((eq != *ne) as i64))
+            Some(StaticConst::Int(i128::from(eq != *ne)))
         }
         _ => None,
     }
@@ -17429,9 +17556,9 @@ fn fold_string_load(obj: &StaticObj, offset: i64, ty: IntTy) -> Option<StaticCon
     if obj.layout()?.align != width as u64 || !start.is_multiple_of(width) {
         return None;
     }
-    let mut word = [0; 8];
+    let mut word = [0u8; 16];
     word[..width].copy_from_slice(bytes.get(start..start.checked_add(width)?)?);
-    Some(StaticConst::Int(ty.wrap().apply(i64::from_le_bytes(word))))
+    Some(StaticConst::Int(ty.wrap_const(i128::from_le_bytes(word))))
 }
 
 /// The address a place designates, if it is an address constant: a static
@@ -17453,7 +17580,9 @@ fn static_place(
                 id,
                 off.checked_add(i64::try_from(*offset).ok()?)?,
             )),
-            StaticConst::Int(v) => Some(StaticConst::Int(v.wrapping_add(*offset as i64))),
+            StaticConst::Int(v) => Some(StaticConst::Int(i128::from(
+                (v as u64).wrapping_add(*offset),
+            ))),
             StaticConst::Float(_)
             | StaticConst::LongDouble(_)
             | StaticConst::Float128(_)
@@ -17502,8 +17631,8 @@ fn static_complex(
                     return None;
                 };
                 (
-                    StaticConst::Int(ity.wrap().apply(re.wrapping_neg())),
-                    StaticConst::Int(ity.wrap().apply(im.wrapping_neg())),
+                    StaticConst::Int(ity.wrap_const(re.wrapping_neg())),
+                    StaticConst::Int(ity.wrap_const(im.wrapping_neg())),
                 )
             } else {
                 (float_const_neg(re)?, float_const_neg(im)?)
@@ -17515,7 +17644,7 @@ fn static_complex(
                 let StaticConst::Int(im) = im else {
                     return None;
                 };
-                (re, StaticConst::Int(ity.wrap().apply(im.wrapping_neg())))
+                (re, StaticConst::Int(ity.wrap_const(im.wrapping_neg())))
             } else {
                 (re, float_const_neg(im)?)
             }
@@ -17525,7 +17654,7 @@ fn static_complex(
         ComplexKind::Bin { op, lhs, rhs } if real.int().is_some() => {
             let ity = real.int().unwrap();
             let int_op =
-                |(a, b): (StaticConst, Option<StaticConst>)| -> Option<(i64, Option<i64>)> {
+                |(a, b): (StaticConst, Option<StaticConst>)| -> Option<(i128, Option<i128>)> {
                     let StaticConst::Int(a) = a else { return None };
                     let b = match b {
                         Some(StaticConst::Int(v)) => Some(v),
@@ -17608,20 +17737,19 @@ fn static_const_convert(val: StaticConst, from: ScalarTy, to: ScalarTy) -> Optio
                 ScalarTy::LongDouble | ScalarTy::Float64x => {
                     Some(StaticConst::LongDouble(x.to_f80()))
                 }
-                ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int((!x.is_zero()) as i64)),
-                ScalarTy::Int(i) => {
-                    let t = x.trunc_i128()?;
-                    let (lo, hi) = i.range();
-                    (lo <= t && t <= hi).then_some(StaticConst::Int(t as i64))
-                }
+                ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int(i128::from(!x.is_zero()))),
+                ScalarTy::Int(i) => x
+                    .trunc_int128()
+                    .and_then(|(neg, mag)| i.from_signed_mag(neg, mag))
+                    .map(StaticConst::Int),
                 ScalarTy::Ptr => None,
             }
         }
         StaticConst::Int(v) if to == ScalarTy::Float128 => {
             let neg = from.is_signed() && v < 0;
-            let mag = if neg { v.unsigned_abs() } else { v as u64 };
+            let mag = if neg { v.unsigned_abs() } else { v as u128 };
             Some(StaticConst::Float128(
-                crate::types::F128::from_int(neg, mag).0,
+                crate::types::F128::from_int128(neg, mag).0,
             ))
         }
         StaticConst::Float(x) if to == ScalarTy::Float128 => {
@@ -17632,8 +17760,8 @@ fn static_const_convert(val: StaticConst, from: ScalarTy, to: ScalarTy) -> Optio
         }
         StaticConst::Int(v) if to == ScalarTy::LongDouble || to == ScalarTy::Float64x => {
             let neg = from.is_signed() && v < 0;
-            let mag = if neg { v.unsigned_abs() } else { v as u64 };
-            Some(StaticConst::LongDouble(F80::from_int(neg, mag)))
+            let mag = if neg { v.unsigned_abs() } else { v as u128 };
+            Some(StaticConst::LongDouble(F80::from_int128(neg, mag)))
         }
         StaticConst::Float(x) if to == ScalarTy::LongDouble || to == ScalarTy::Float64x => {
             Some(StaticConst::LongDouble(F80::from_f64(x)))
@@ -17648,17 +17776,23 @@ fn static_const_convert(val: StaticConst, from: ScalarTy, to: ScalarTy) -> Optio
             ScalarTy::Float16 => Some(StaticConst::Float(
                 crate::types::F16::from_f64(x.to_float(false)).to_f64(),
             )),
-            ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int(!x.is_zero() as i64)),
-            ScalarTy::Int(i) => {
-                let t = x.trunc_i128()?;
-                let (lo, hi) = i.range();
-                (lo <= t && t <= hi).then_some(StaticConst::Int(t as i64))
-            }
+            ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int(i128::from(!x.is_zero()))),
+            ScalarTy::Int(i) => x
+                .trunc_int128()
+                .and_then(|(neg, mag)| i.from_signed_mag(neg, mag))
+                .map(StaticConst::Int),
             ScalarTy::Ptr => None,
         },
         StaticConst::Int(v) => match (from, to) {
+            (ScalarTy::Int(i), ScalarTy::Float16) => {
+                let neg = i.is_signed() && v < 0;
+                let mag = if neg { v.unsigned_abs() } else { v as u128 };
+                Some(StaticConst::Float(
+                    crate::types::F16::from_int128(neg, mag).to_f64(),
+                ))
+            }
             (ScalarTy::Int(i), ScalarTy::Float | ScalarTy::Float32) if !i.is_signed() => {
-                Some(StaticConst::Float(f64::from(v as u64 as f32)))
+                Some(StaticConst::Float(f64::from(v as u128 as f32)))
             }
             (ScalarTy::Int(_), ScalarTy::Float | ScalarTy::Float32) => {
                 Some(StaticConst::Float(f64::from(v as f32)))
@@ -17666,12 +17800,14 @@ fn static_const_convert(val: StaticConst, from: ScalarTy, to: ScalarTy) -> Optio
             (ScalarTy::Int(i), ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x)
                 if !i.is_signed() =>
             {
-                Some(StaticConst::Float(v as u64 as f64))
+                Some(StaticConst::Float(v as u128 as f64))
             }
             (ScalarTy::Int(_), ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x) => {
                 Some(StaticConst::Float(v as f64))
             }
-            (from, to) => Some(StaticConst::Int(from.conversion(to).apply(v))),
+            (from, ScalarTy::Int(to)) => Some(StaticConst::Int(convert_int_const(v, from, to))),
+            (_, ScalarTy::Ptr) => Some(StaticConst::Int(i128::from(v as u64))),
+            _ => None,
         },
         StaticConst::Float(x) => match to {
             ScalarTy::Float
@@ -17679,7 +17815,7 @@ fn static_const_convert(val: StaticConst, from: ScalarTy, to: ScalarTy) -> Optio
             | ScalarTy::Float32
             | ScalarTy::Float64
             | ScalarTy::Float32x => in_type(x),
-            ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int((x != 0.0) as i64)),
+            ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int(i128::from(x != 0.0))),
             ScalarTy::Int(i) => float_to_int(x, i).map(StaticConst::Int),
             ScalarTy::Ptr | ScalarTy::LongDouble | ScalarTy::Float64x | ScalarTy::Float128 => None,
             ScalarTy::Float16 => in_type(x),
@@ -17693,33 +17829,35 @@ fn static_const_convert(val: StaticConst, from: ScalarTy, to: ScalarTy) -> Optio
     }
 }
 
-fn int_const_div(a: i64, b: i64, ity: IntTy) -> Option<i64> {
+fn int_const_div(a: i128, b: i128, ity: IntTy) -> Option<i128> {
     if b == 0 {
         return None;
     }
-    let wrap = ity.wrap();
     if ity.is_signed() {
-        let min = ity.range().0 as i64;
+        let min = match ity {
+            IntTy::Int128 => i128::MIN,
+            _ => ity.range().0,
+        };
         if a == min && b == -1 {
             return None;
         }
-        Some(wrap.apply(a.wrapping_div(b)))
+        Some(ity.wrap_const(a.wrapping_div(b)))
     } else {
-        Some(wrap.apply(((a as u64) / (b as u64)) as i64))
+        Some(ity.wrap_const(((a as u128) / (b as u128)) as i128))
     }
 }
 
 fn complex_int_const_bin(
     op: FBinOp,
     ity: IntTy,
-    (a, b): (i64, Option<i64>),
-    (c, d): (i64, Option<i64>),
-) -> Option<(i64, i64)> {
-    let w = |v: i64| ity.wrap().apply(v);
-    let add = |x: i64, y: i64| w(x.wrapping_add(y));
-    let sub = |x: i64, y: i64| w(x.wrapping_sub(y));
-    let mul = |x: i64, y: i64| w(x.wrapping_mul(y));
-    let div = |x: i64, y: i64| int_const_div(x, y, ity);
+    (a, b): (i128, Option<i128>),
+    (c, d): (i128, Option<i128>),
+) -> Option<(i128, i128)> {
+    let w = |v: i128| ity.wrap_const(v);
+    let add = |x: i128, y: i128| w(x.wrapping_add(y));
+    let sub = |x: i128, y: i128| w(x.wrapping_sub(y));
+    let mul = |x: i128, y: i128| w(x.wrapping_mul(y));
+    let div = |x: i128, y: i128| int_const_div(x, y, ity);
     Some(match (op, b, d) {
         (FBinOp::Add, Some(b), Some(d)) => (add(a, c), add(b, d)),
         (FBinOp::Add, Some(b), None) => (add(a, c), b),
@@ -17736,7 +17874,7 @@ fn complex_int_const_bin(
             let lt = if ity.is_signed() {
                 c.unsigned_abs() < d.unsigned_abs()
             } else {
-                (c as u64) < (d as u64)
+                (c as u128) < (d as u128)
             };
             if lt {
                 let r = div(c, d)?;
@@ -17808,7 +17946,7 @@ fn is_int_ice_complex(e: &AggExpr) -> bool {
     }
 }
 
-fn ice_complex_operand(o: &ComplexOperand) -> Option<(i64, i64)> {
+fn ice_complex_operand(o: &ComplexOperand) -> Option<(i128, i128)> {
     match o {
         ComplexOperand::Real(v) if is_int_ice_val(v) => match static_const(v, &IdTable::new())? {
             StaticConst::Int(x) => Some((x, 0)),
@@ -17819,7 +17957,7 @@ fn ice_complex_operand(o: &ComplexOperand) -> Option<(i64, i64)> {
     }
 }
 
-fn ice_complex(e: &AggExpr) -> Option<(i64, i64)> {
+fn ice_complex(e: &AggExpr) -> Option<(i128, i128)> {
     if !is_int_ice_complex(e) {
         return None;
     }
@@ -17914,15 +18052,25 @@ fn float_const_bin(
 /// A floating value converted to an integer type (6.3.1.4p1): truncated
 /// toward zero; one out of the type's range (or NaN) is undefined, so not a
 /// constant.
-fn float_to_int(x: f64, ty: IntTy) -> Option<i64> {
+fn float_to_int(x: f64, ty: IntTy) -> Option<i128> {
+    const TWO_127: f64 = 170141183460469231731687303715884105728.0;
+    const TWO_128: f64 = 340282366920938463463374607431768211456.0;
     let t = x.trunc();
-    if !t.is_finite() || t.abs() >= 2f64.powi(100) {
+    if !t.is_finite() {
         return None;
     }
-    let n = t as i128;
-    let (lo, hi) = ty.range();
-    // canonical form: an unsigned 64-bit value keeps its bit pattern
-    (lo <= n && n <= hi).then_some(n as i64)
+    match ty {
+        IntTy::Bool => Some(i128::from(x != 0.0)),
+        IntTy::UInt128 => (0.0..TWO_128).contains(&t).then_some(t as u128 as i128),
+        IntTy::Int128 => (-TWO_127..TWO_127).contains(&t).then_some(t as i128),
+        _ => {
+            if !(-TWO_127..TWO_127).contains(&t) {
+                return None;
+            }
+            let n = t as i128;
+            ty.fits_signed(n).then_some(n)
+        }
+    }
 }
 
 /// The byte image of a scalar static object (little-endian; a floating
@@ -18131,7 +18279,7 @@ fn write_scalar(
         slot[10..].fill(0);
         return;
     }
-    let bits = match value {
+    let bits: i128 = match value {
         StaticConst::Addr(target, addend) => {
             relocs.push(DataReloc { offset, target, addend });
             0
@@ -18146,12 +18294,12 @@ fn write_scalar(
         }
         StaticConst::Int(v) => v,
         StaticConst::Float(x) if matches!(ty, ScalarTy::Float | ScalarTy::Float32) => {
-            i64::from(crate::types::f32_bits(x))
+            i128::from(crate::types::f32_bits(x))
         }
         StaticConst::Float(x) if ty == ScalarTy::Float16 => {
-            i64::from(crate::types::F16::from_f64(x).0)
+            i128::from(crate::types::F16::from_f64(x).0)
         }
-        StaticConst::Float(x) => x.to_bits() as i64,
+        StaticConst::Float(x) => i128::from(x.to_bits()),
         StaticConst::LongDouble(_) | StaticConst::Float128(_) => {
             unreachable!("written above")
         }
@@ -19513,7 +19661,7 @@ mod tests {
                 panic!("expected discard at {idx}");
             };
             assert_eq!(expr.ty(), ScalarTy::Int(SIZE_T));
-            assert!(matches!(expr.kind(), ValExprKind::IntLit(v) if *v == val));
+            assert!(matches!(expr.kind(), ValExprKind::IntLit(v) if *v == i128::from(val)));
         }
 
         // `sizeof(int) - 5 > 0`: compares as unsigned `size_t` (`ULong`).

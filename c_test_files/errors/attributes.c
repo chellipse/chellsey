@@ -73,10 +73,6 @@ int main(void) { return 0; }
 typedef int A __attribute__((mode(BOGUS)));
 int main(void) { A x = 1; return (int)sizeof(x); }
 // ---
-// tbd: `mode(TI)` attribute is not yet supported (TBD)
-typedef int A __attribute__((mode(TI)));
-int main(void) { A x = 1; return (int)sizeof(x); }
-// ---
 // error: wrong number of arguments specified for `mode` attribute
 typedef int A __attribute__((mode()));
 int main(void) { A x = 1; return (int)sizeof(x); }

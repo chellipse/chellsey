@@ -528,6 +528,8 @@ pub enum IntTy {
     ULong,
     LongLong,
     ULongLong,
+    Int128,
+    UInt128,
 }
 
 // The target's data model, x86-64 System V (LP64): every target-dependent
@@ -544,6 +546,8 @@ pub const VA_LIST: &str = "__builtin_va_list";
 // The predeclared `nullptr_t` spelling <stddef.h> aliases in C23 (the type
 // itself has no declarator syntax, like `__builtin_va_list`'s pointee)
 pub const NULLPTR_T: &str = "__builtin_nullptr_t";
+pub const INT128_T: &str = "__int128_t";
+pub const UINT128_T: &str = "__uint128_t";
 /// The largest object size: `ptrdiff_t` must span any object (6.5.7p10).
 pub const MAX_OBJECT_SIZE: u64 = i64::MAX as u64;
 
@@ -557,13 +561,19 @@ impl IntTy {
             IntTy::Int | IntTy::UInt => 3,
             IntTy::Long | IntTy::ULong => 4,
             IntTy::LongLong | IntTy::ULongLong => 5,
+            IntTy::Int128 | IntTy::UInt128 => 6,
         }
     }
 
     pub fn is_signed(self) -> bool {
         match self {
             IntTy::Char => PLAIN_CHAR_SIGNED,
-            IntTy::SChar | IntTy::Short | IntTy::Int | IntTy::Long | IntTy::LongLong => true,
+            IntTy::SChar
+            | IntTy::Short
+            | IntTy::Int
+            | IntTy::Long
+            | IntTy::LongLong
+            | IntTy::Int128 => true,
             _ => false,
         }
     }
@@ -575,7 +585,8 @@ impl IntTy {
             0 | 1 => 8,
             2 => 16,
             3 => 32,
-            _ => 64,
+            4 | 5 => 64,
+            _ => 128,
         }
     }
 
@@ -587,12 +598,14 @@ impl IntTy {
             IntTy::Int => IntTy::UInt,
             IntTy::Long => IntTy::ULong,
             IntTy::LongLong => IntTy::ULongLong,
+            IntTy::Int128 => IntTy::UInt128,
             unsigned => unsigned,
         }
     }
 
-    /// The smallest and largest values of the type.
+    /// The smallest and largest values of a `<= 64`-bit integer type.
     pub fn range(self) -> (i128, i128) {
+        debug_assert!(self.bits() <= 64, "range() overflows i128 for {self}");
         match (self, self.is_signed()) {
             (IntTy::Bool, _) => (0, 1),
             (_, true) => (-(1 << (self.bits() - 1)), (1 << (self.bits() - 1)) - 1),
@@ -600,10 +613,73 @@ impl IntTy {
         }
     }
 
+    /// Whether the signed mathematical value `v` fits in this type.
+    pub fn fits_signed(self, v: i128) -> bool {
+        match self {
+            IntTy::Bool => v == 0 || v == 1,
+            IntTy::Int128 => true,
+            IntTy::UInt128 => v >= 0,
+            _ => {
+                let (lo, hi) = self.range();
+                lo <= v && v <= hi
+            }
+        }
+    }
+
+    /// Whether the unsigned mathematical value `v` fits in this type.
+    pub fn fits_unsigned(self, v: u128) -> bool {
+        match self {
+            IntTy::Bool => v <= 1,
+            IntTy::UInt128 => true,
+            IntTy::Int128 => v <= i128::MAX as u128,
+            _ => v <= self.range().1 as u128,
+        }
+    }
+
+    /// Whether `(-1)^neg · mag` (with `mag == 0 => !neg`) fits in this type,
+    /// returning its canonical 128-bit representation if so.
+    pub fn from_signed_mag(self, neg: bool, mag: u128) -> Option<i128> {
+        if !neg {
+            self.fits_unsigned(mag).then_some(mag as i128)
+        } else {
+            if !self.is_signed() {
+                return None;
+            }
+            let min_mag = 1u128 << (self.bits() - 1);
+            (mag <= min_mag).then_some(mag.wrapping_neg() as i128)
+        }
+    }
+
     /// Can this type represent every value of `other`?
     pub fn holds(self, other: IntTy) -> bool {
-        let ((lo, hi), (olo, ohi)) = (self.range(), other.range());
-        lo <= olo && ohi <= hi
+        if other == IntTy::Bool {
+            return true;
+        }
+        if self == IntTy::Bool {
+            return false;
+        }
+        match (self.is_signed(), other.is_signed()) {
+            (true, true) | (false, false) => self.bits() >= other.bits(),
+            (true, false) => self.bits() > other.bits(),
+            (false, true) => false,
+        }
+    }
+
+    /// Reduce a 128-bit two's-complement value to this type's canonical
+    /// 128-bit form (sign-extended for signed types, zero-extended for
+    /// unsigned types).
+    pub fn wrap_const(self, v: i128) -> i128 {
+        match (self.bits(), self.is_signed()) {
+            (8, true) => i128::from(v as i8),
+            (8, false) => i128::from(v as u8),
+            (16, true) => i128::from(v as i16),
+            (16, false) => i128::from(v as u16),
+            (32, true) => i128::from(v as i32),
+            (32, false) => i128::from(v as u32),
+            (64, true) => i128::from(v as i64),
+            (64, false) => i128::from(v as u64),
+            _ => v,
+        }
     }
 
     /// The integer promotions (6.3.1.1p2): a type of rank below `int`
@@ -1097,6 +1173,8 @@ impl fmt::Display for IntTy {
             IntTy::ULong => "unsigned long",
             IntTy::LongLong => "long long",
             IntTy::ULongLong => "unsigned long long",
+            IntTy::Int128 => "__int128",
+            IntTy::UInt128 => "unsigned __int128",
         })
     }
 }

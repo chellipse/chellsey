@@ -384,6 +384,10 @@ impl BitField {
         u64::MAX >> (64 - self.width)
     }
 
+    pub fn mask_128(self) -> u128 {
+        u128::MAX >> (128 - self.width)
+    }
+
     /// A value reduced to the field's width and extended back to 64 bits:
     /// what a store keeps (modulo 2^width, as gcc converts).
     pub fn truncate(self, v: i64) -> i64 {
@@ -392,6 +396,15 @@ impl BitField {
             (v << up) >> up
         } else {
             ((v as u64) << up >> up) as i64
+        }
+    }
+
+    pub fn truncate_128(self, v: i128) -> i128 {
+        let up = 128 - self.width;
+        if self.signed {
+            (v << up) >> up
+        } else {
+            ((v as u128) << up >> up) as i128
         }
     }
 }
@@ -670,35 +683,51 @@ impl F80 {
         Self::round(neg, u128::from(mag), 0, false)
     }
 
+    /// The `f80` rounded once from a 128-bit integer `(-1)^neg · mag`.
+    pub fn from_int128(neg: bool, mag: u128) -> Self {
+        Self::round(neg, mag, 0, false)
+    }
+
     pub fn is_zero(self) -> bool {
         self.sign_exp & 0x7FFF == 0 && self.mant == 0
     }
 
-    /// The value truncated toward zero, if it is finite and below 2^100 in
-    /// magnitude (enough for every integer range check).
-    pub fn trunc_i128(self) -> Option<i128> {
+    /// The value truncated toward zero as `(neg, mag)` if finite and strictly
+    /// below 2^128 in magnitude (exact for every integer up to 128 bits).
+    pub fn trunc_int128(self) -> Option<(bool, u128)> {
         let biased = i64::from(self.sign_exp & 0x7FFF);
         if biased == i64::from(Self::INF_EXP) {
             return None;
         }
         // value = mant · 2^(e - 63), with `e` the unbiased exponent
         let e = biased.max(1) - Self::BIAS;
-        if e >= 100 {
+        if e >= 128 {
             return None;
         }
         let shift = 63 - e;
         let mag = if shift >= 64 {
             0
         } else if shift >= 0 {
-            i128::from(self.mant >> shift)
+            u128::from(self.mant >> shift)
         } else {
-            i128::from(self.mant) << -shift
+            u128::from(self.mant) << -shift
         };
-        Some(if self.sign_exp & 0x8000 != 0 {
-            -mag
+        let neg = self.sign_exp & 0x8000 != 0 && mag != 0;
+        Some((neg, mag))
+    }
+
+    /// The value truncated toward zero, if it is finite and below 2^100 in
+    /// magnitude (enough for every integer range check).
+    pub fn trunc_i128(self) -> Option<i128> {
+        let (neg, mag) = self.trunc_int128()?;
+        if neg {
+            if mag > (1u128 << 127) {
+                return None;
+            }
+            Some((mag.wrapping_neg()) as i128)
         } else {
-            mag
-        })
+            i128::try_from(mag).ok()
+        }
     }
 }
 
@@ -816,6 +845,11 @@ impl F16 {
     /// The exact binary16 of an integer `(-1)^neg · mag`.
     pub fn from_int(neg: bool, mag: u64) -> Self {
         Self::round(neg, u128::from(mag), 0, false)
+    }
+
+    /// The binary16 rounded once from a 128-bit integer `(-1)^neg · mag`.
+    pub fn from_int128(neg: bool, mag: u128) -> Self {
+        Self::round(neg, mag, 0, false)
     }
 
     /// The value truncated toward zero, if finite and fitting `i128`.
@@ -1058,6 +1092,11 @@ impl F128 {
         Self::round(neg, u128::from(mag), 0, false)
     }
 
+    /// The binary128 rounded once from a 128-bit integer `(-1)^neg · mag`.
+    pub fn from_int128(neg: bool, mag: u128) -> Self {
+        Self::round(neg, mag, 0, false)
+    }
+
     /// The value rounded once to binary64
     pub fn to_f64(self) -> f64 {
         f64::from_bits(self.to_float_bits(53, -1022, 1023))
@@ -1182,9 +1221,9 @@ impl F128 {
         }
     }
 
-    /// The value truncated toward zero, if it is finite and fits `i128`
-    /// (enough for every integer range check).
-    pub fn trunc_i128(self) -> Option<i128> {
+    /// The value truncated toward zero as `(neg, mag)` if finite and strictly
+    /// below 2^128 in magnitude (exact for every integer up to 128 bits).
+    pub fn trunc_int128(self) -> Option<(bool, u128)> {
         let (neg, m, e) = self.finite()?;
         let mag: u128 = if e >= 0 {
             if e >= 128 {
@@ -1196,11 +1235,21 @@ impl F128 {
         } else {
             m >> (-e) as u32
         };
-        if mag > i128::MAX as u128 + 1 {
-            return None;
+        Some((neg && mag != 0, mag))
+    }
+
+    /// The value truncated toward zero, if it is finite and fits `i128`
+    /// (enough for every integer range check).
+    pub fn trunc_i128(self) -> Option<i128> {
+        let (neg, mag) = self.trunc_int128()?;
+        if neg {
+            if mag > (1u128 << 127) {
+                return None;
+            }
+            Some((mag.wrapping_neg()) as i128)
+        } else {
+            i128::try_from(mag).ok()
         }
-        let v = mag as i128;
-        Some(if neg { v.wrapping_neg() } else { v })
     }
 }
 
@@ -1684,6 +1733,22 @@ impl IPred {
     /// constant expressions and folded `icmp`s share.
     pub fn eval(self, a: i64, b: i64) -> bool {
         let (ua, ub) = (a as u64, b as u64);
+        match self {
+            IPred::Eq => a == b,
+            IPred::Ne => a != b,
+            IPred::SLt => a < b,
+            IPred::SLe => a <= b,
+            IPred::SGt => a > b,
+            IPred::SGe => a >= b,
+            IPred::ULt => ua < ub,
+            IPred::ULe => ua <= ub,
+            IPred::UGt => ua > ub,
+            IPred::UGe => ua >= ub,
+        }
+    }
+
+    pub fn eval_128(self, a: i128, b: i128) -> bool {
+        let (ua, ub) = (a as u128, b as u128);
         match self {
             IPred::Eq => a == b,
             IPred::Ne => a != b,

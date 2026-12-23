@@ -134,8 +134,7 @@ const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
 // C23; both are added in `load_root`. The Annex F/G conformance macros
 // are the ones glibc's `<stdc-predef.h>` gives gcc, which preincludes it
 // (`__GCC_IEC_559_COMPLEX` is gcc's 2, so the header itself, when a glibc
-// header includes it, redefines them identically). `__SIZEOF_INT128__` is
-// omitted while `__int128` is unsupported.
+// header includes it, redefines them identically).
 // Hosted `<stdc-predef.h>` conformance macros gcc preincludes unless
 // `-ffreestanding` is active.
 const HOSTED_PREDEF_MACROS: &str = "\
@@ -280,6 +279,7 @@ const TARGET_MACROS: &str = "\
 #define __SIZEOF_INT__ 4
 #define __SIZEOF_LONG__ 8
 #define __SIZEOF_LONG_LONG__ 8
+#define __SIZEOF_INT128__ 16
 #define __SIZEOF_FLOAT__ 4
 #define __SIZEOF_DOUBLE__ 8
 #define __SIZEOF_LONG_DOUBLE__ 16
@@ -3278,7 +3278,7 @@ yes\n#endif\n",
             dump.contains("#define __STDC_IEC_60559_COMPLEX__ 201404L"),
             "{dump}"
         );
-        assert!(!dump.contains("__SIZEOF_INT128__"), "{dump}");
+        assert!(dump.contains("#define __SIZEOF_INT128__ 16"), "{dump}");
     }
 
     #[test]

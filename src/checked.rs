@@ -1287,8 +1287,8 @@ pub enum ForInit {
 #[derive(Debug, Clone)]
 pub enum LabelKind {
     Named(LabelId),
-    Case(i64),
-    CaseRange(i64, i64),
+    Case(i128),
+    CaseRange(i128, i128),
     Default,
 }
 
@@ -1636,7 +1636,7 @@ pub struct ValExpr {
 }
 
 impl ValExpr {
-    pub(crate) fn int_lit(value: i64, ty: IntTy, span: Span) -> Self {
+    pub(crate) fn int_lit(value: i128, ty: IntTy, span: Span) -> Self {
         Self { kind: ValExprKind::IntLit(value), ty: ScalarTy::Int(ty), span }
     }
 
@@ -2219,7 +2219,7 @@ impl ValExpr {
 pub enum ValExprKind {
     Inline(crate::types::InlineOp, Option<Box<ValExpr>>),
     Overflow(Box<OverflowExpr>),
-    IntLit(i64),
+    IntLit(i128),
     FloatLit(f64),
     LongDoubleLit(F80),
     Float128Lit(u128),

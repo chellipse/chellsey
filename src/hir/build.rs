@@ -2617,8 +2617,10 @@ impl<'a> FnGen<'a> {
             StmtKind::Label { kind, body } => {
                 let item = match kind {
                     LabelKind::Named(label) => Item::Label(*label),
-                    LabelKind::Case(value) => Item::Case { value: *value },
-                    LabelKind::CaseRange(lo, hi) => Item::CaseRange { lo: *lo, hi: *hi },
+                    LabelKind::Case(value) => Item::Case { value: *value as i64 },
+                    LabelKind::CaseRange(lo, hi) => {
+                        Item::CaseRange { lo: *lo as i64, hi: *hi as i64 }
+                    }
                     LabelKind::Default => Item::Default,
                 };
                 items.push(item);
@@ -3000,7 +3002,7 @@ impl<'a> FnGen<'a> {
         let span = e.span();
         let ty = e.ty();
         match e.kind() {
-            ValExprKind::IntLit(v) => Value::Const(*v),
+            ValExprKind::IntLit(v) => Value::Const(*v as i64),
             ValExprKind::FloatLit(v) => Value::FConst(*v),
             ValExprKind::LongDoubleLit(v) => Value::F80Const(*v),
             ValExprKind::Float128Lit(b) => Value::F128Const(*b),
