@@ -6292,9 +6292,11 @@ impl Sema {
                 let mut stores = Vec::new();
                 let len = self.init_braced(&ty, 0, items, &span, &mut stores)?;
                 if len == 0 {
-                    return Err(item
-                        .span
-                        .into_error(anyhow!("zero or negative size array `{name}`")));
+                    // `{}` completes the bound at zero (GNU extension)
+                    self.warn_pedantic(
+                        item.span.clone(),
+                        format!("zero or negative size array `{name}`"),
+                    );
                 }
                 early_stores = Some(stores);
                 CType::qualified(ty.quals(), CType::Array(elem.clone(), Some(len)))
@@ -7038,9 +7040,10 @@ impl Sema {
                         let count =
                             self.init_braced_buf(&cty, offset, items, &list_span, &mut tmp)?;
                         if count == 0 {
-                            return Err(span.clone().into_error(anyhow!(
-                                "zero or negative size array `compound literal`"
-                            )));
+                            self.warn_pedantic(
+                                span.clone(),
+                                "zero or negative size array `compound literal`",
+                            );
                         }
                         if count == *len {
                             out.clear_subobject(ty, offset);
@@ -8392,9 +8395,10 @@ impl Sema {
                                 Initializer::Expr(_) => unreachable!("only a string flattens"),
                             };
                             if len == 0 {
-                                return Err(span
-                                    .clone()
-                                    .into_error(anyhow!("zero or negative size array `{name}`")));
+                                self.warn_pedantic(
+                                    span.clone(),
+                                    format!("zero or negative size array `{name}`"),
+                                );
                             }
                             Ok(CType::qualified(
                                 ty.quals(),
@@ -8524,9 +8528,10 @@ impl Sema {
         let count = self.init_braced(&cty, 0, items, &list_span, out)?;
         let len = clen.unwrap_or(count);
         if len == 0 {
-            return Err(span
-                .clone()
-                .into_error(anyhow!("zero or negative size array `{name}`")));
+            self.warn_pedantic(
+                span.clone(),
+                format!("zero or negative size array `{name}`"),
+            );
         }
         Ok(len)
     }
@@ -10371,9 +10376,10 @@ impl Sema {
                 CType::Array(elem, None) => {
                     let count = self.init_braced(&ty, 0, items, &init_span, &mut stores)?;
                     if count == 0 {
-                        return Err(span.clone().into_error(anyhow!(
-                            "zero or negative size array `compound literal`"
-                        )));
+                        self.warn_pedantic(
+                            span.clone(),
+                            "zero or negative size array `compound literal`",
+                        );
                     }
                     Ok(CType::qualified(
                         ty.quals(),
