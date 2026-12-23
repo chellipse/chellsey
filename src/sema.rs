@@ -1176,6 +1176,146 @@ fn fold_nan_builtin(name: &str, args: &[Expr], span: &Span) -> Option<(ValExpr, 
     Some((val, float_ctype(ty)))
 }
 
+fn padding_object_bits(ty: &CType) -> u128 {
+    u128::from(
+        ty.layout()
+            .expect("padding of a complete fixed-size object")
+            .size,
+    ) * 8
+}
+
+fn padding_validate_type(ty: &CType, span: &Span) -> Result<()> {
+    match ty.unqual_top() {
+        CType::Array(elem, _) | CType::Vla(elem, _) => padding_validate_type(elem, span)?,
+        CType::Record(record) => {
+            let def = record.0.def().expect("padding of a complete record");
+            if def.flexible {
+                let tail = def
+                    .members
+                    .last()
+                    .and_then(|m| m.name.as_deref())
+                    .unwrap_or("");
+                return Err(span.clone().into_error(anyhow!(
+                    "flexible array member `{tail}` does not have well defined padding bits"
+                )));
+            }
+            for field in &def.members {
+                padding_validate_type(&field.ty, span)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn padding_has_full_representation(ty: &CType) -> bool {
+    match ty.unqual_top() {
+        CType::Array(elem, _) | CType::Vla(elem, _) | CType::Complex(elem) => {
+            padding_has_full_representation(elem)
+        }
+        CType::LongDouble | CType::Float64x | CType::Record(_) => false,
+        _ => true,
+    }
+}
+
+// Bits used by any member of a union must survive, even where they are
+// padding in a different member. Recurse through the member definitions.
+fn padding_live_bits(ty: &CType, base: u128, live: &mut Vec<(u128, u128)>) {
+    match ty.unqual_top() {
+        CType::Record(record) => {
+            let fields = &record.0.def().unwrap().members;
+            let width = padding_object_bits(ty);
+            // A raw byte member often covers the entire union. In that case
+            // sparse value ranges in other members cannot expose padding.
+            if record.0.kind == RecordKind::Union
+                && fields.iter().any(|field| {
+                    field.bits.is_none()
+                        && field.offset == 0
+                        && padding_has_full_representation(&field.ty)
+                        && padding_object_bits(&field.ty) == width
+                })
+            {
+                live.push((base, base + width));
+                return;
+            }
+            for field in fields {
+                let start = base + u128::from(field.offset) * 8;
+                if let Some(bits) = field.bits {
+                    if !field.is_unnamed_bit_field() {
+                        let start = start + u128::from(bits.shift);
+                        live.push((start, start + u128::from(bits.width)));
+                    }
+                } else {
+                    padding_live_bits(&field.ty, start, live);
+                }
+            }
+        }
+        CType::Array(elem, Some(count)) => {
+            let stride = padding_object_bits(elem);
+            if padding_has_full_representation(elem) {
+                live.push((base, base + stride * u128::from(*count)));
+            } else {
+                let mut unit = Vec::new();
+                padding_live_bits(elem, 0, &mut unit);
+                if unit.is_empty() {
+                    return;
+                }
+                unit.sort_unstable();
+                let mut covered = 0;
+                let full = unit.iter().all(|&(lo, hi)| {
+                    let joined = lo <= covered;
+                    covered = covered.max(hi);
+                    joined
+                }) && covered == stride;
+                if full {
+                    live.push((base, base + stride * u128::from(*count)));
+                    return;
+                }
+                for i in 0..*count {
+                    let start = base + u128::from(i) * stride;
+                    live.extend(unit.iter().map(|&(lo, hi)| (start + lo, start + hi)));
+                }
+            }
+        }
+        CType::Complex(real) => {
+            padding_live_bits(real, base, live);
+            padding_live_bits(real, base + padding_object_bits(real), live);
+        }
+        // x87's 80-bit value occupies the first ten bytes of a 16-byte object.
+        CType::LongDouble | CType::Float64x => live.push((base, base + 80)),
+        _ => live.push((base, base + padding_object_bits(ty))),
+    }
+}
+
+fn padding_address(base: &ValExpr, offset: ValExpr, span: &Span) -> ValExpr {
+    if matches!(offset.kind(), ValExprKind::IntLit(0)) {
+        return base.clone();
+    }
+    ValExpr::ptr_step(
+        base.clone(),
+        offset,
+        PtrStepDir::Add,
+        1,
+        false,
+        span.clone(),
+    )
+}
+
+fn padding_store(addr: ValExpr, mask: u8, volatile: bool, span: &Span) -> checked::Stmt {
+    let byte = ScalarTy::Int(IntTy::UChar);
+    let mut place = Place::deref(addr);
+    place.set_volatile(volatile);
+    let keep = ValExpr::int_lit(i128::from(!mask), IntTy::UChar, span.clone());
+    let value = if mask == 0xff {
+        keep
+    } else {
+        let old = ValExpr::load(place.clone(), byte, span.clone());
+        ValExpr::int_bin(IBinOp::And, old, keep, span.clone())
+    };
+    let assign = ValExpr::assign(place, value, span.clone());
+    checked::Stmt::expr(VoidExpr::discard(assign, span.clone()), span.clone())
+}
+
 fn fp_class_builtin(name: &str) -> Option<(FpClassBuiltin, Option<ScalarTy>)> {
     use FpClassBuiltin::*;
     use ScalarTy::*;
@@ -12166,6 +12306,7 @@ impl Sema {
                     | "__builtin_expect_with_probability"
                     | "__builtin_assume_aligned"
                     | "__builtin_speculation_safe_value"
+                    | "__builtin_clear_padding"
                     | "__builtin_unreachable"
                     | "__builtin_trap"
                     | "__builtin_constant_p"
@@ -13303,6 +13444,217 @@ impl Sema {
         )))
     }
 
+    fn check_clear_padding(&mut self, arg: Expr, span: &Span) -> Result<CheckedOptVal> {
+        let ptr = self.check_val(arg)?;
+        let error = |reason| {
+            span.clone()
+                .into_error(anyhow!("argument 1 to `__builtin_clear_padding` {reason}"))
+        };
+        let CType::Ptr(target) = ptr.to_ctype() else {
+            return Err(error("must be a pointer"));
+        };
+        let mut elem = &*target;
+        while let CType::Array(inner, _) | CType::Vla(inner, _) = elem.unqual_top() {
+            if elem.quals().contains(Quals::CONST) {
+                return Err(error("points to a const-qualified type"));
+            }
+            elem = inner;
+        }
+        if elem.quals().contains(Quals::CONST) {
+            return Err(error("points to a const-qualified type"));
+        }
+        if elem.is_atomic() {
+            return Err(error("points to an atomic type"));
+        }
+        if elem.layout().is_none()
+            || matches!(
+                target.unqual_top(),
+                CType::Array(_, None) | CType::Vla(_, None)
+            )
+        {
+            return Err(error("points to incomplete type"));
+        }
+        padding_validate_type(&target, span)?;
+
+        let expr = if let Some((func, _)) = self.current_func {
+            let obj = self.info.insert_local(
+                func,
+                String::new(),
+                ObjectTy::Scalar(erase_scalar(&CType::Ptr(target.clone()))),
+                span.clone(),
+            );
+            let addr = ValExpr::load(Place::local(obj), ScalarTy::Ptr, span.clone());
+            let mut stmts = self.clear_padding_stmts(func, &target, addr, false, span)?;
+            if stmts.is_empty() {
+                VoidExpr::discard(ptr.val, span.clone())
+            } else {
+                let decl = LocalDecl::scalar(obj, ScalarTy::Ptr, Some(ptr.val), span.clone());
+                stmts.insert(0, checked::Stmt::decls(vec![decl], span.clone()));
+                VoidExpr::stmt_expr(stmts, span.clone())
+            }
+        } else {
+            // File scope can see a void expression in an unevaluated context.
+            VoidExpr::discard(ptr.val, span.clone())
+        };
+        Ok(CheckedOptVal::Void(CheckedVoid {
+            expr,
+            const_void: ConstVoid::NotIce,
+        }))
+    }
+
+    fn clear_padding_stmts(
+        &mut self,
+        func: FuncId,
+        ty: &CType,
+        addr: ValExpr,
+        volatile: bool,
+        span: &Span,
+    ) -> Result<Vec<checked::Stmt>> {
+        let volatile = volatile || ty.quals().contains(Quals::VOLATILE);
+        if padding_has_full_representation(ty) {
+            return Ok(Vec::new());
+        }
+        let size_ty = ScalarTy::Int(SIZE_T);
+        let size_lit = |size: u64| ValExpr::int_lit(i128::from(size), SIZE_T, span.clone());
+        let repeat = match ty.unqual_top() {
+            CType::Array(elem, Some(n)) => Some((elem, size_lit(*n))),
+            CType::Vla(elem, Some(bound)) => Some((
+                elem,
+                ValExpr::load(Place::local(*bound), size_ty, span.clone()),
+            )),
+            _ => None,
+        };
+        if let Some((elem, count)) = repeat {
+            return self.padding_loop(func, count, span, |this, index| {
+                let stride = this.runtime_size(elem, span)?;
+                let off = ValExpr::int_bin(IBinOp::Mul, index, stride, span.clone());
+                let element = padding_address(&addr, off, span);
+                this.clear_padding_stmts(func, elem, element, volatile, span)
+            });
+        }
+
+        let mut stmts = Vec::new();
+        let mut live = Vec::new();
+        if let CType::Record(record) = ty.unqual_top()
+            && record.0.kind == RecordKind::Struct
+        {
+            for member in &record.0.def().unwrap().members {
+                let start = u128::from(member.offset) * 8;
+                if let Some(bits) = member.bits {
+                    if !member.is_unnamed_bit_field() {
+                        let start = start + u128::from(bits.shift);
+                        live.push((start, start + u128::from(bits.width)));
+                    }
+                } else {
+                    let member_addr = padding_address(&addr, size_lit(member.offset), span);
+                    stmts.extend(self.clear_padding_stmts(
+                        func,
+                        &member.ty,
+                        member_addr,
+                        volatile,
+                        span,
+                    )?);
+                    live.push((start, start + padding_object_bits(&member.ty)));
+                }
+            }
+        } else {
+            padding_live_bits(ty, 0, &mut live);
+        }
+
+        // Merge gaps touching the same byte so every partial byte is
+        // read and written once, even with several adjacent bit-fields.
+        let mut masks = BTreeMap::<u64, u8>::new();
+        let mut cursor = 0;
+        live.sort_unstable();
+        let end = padding_object_bits(ty);
+        for (next, covered) in live.into_iter().chain([(end, end)]) {
+            let mut lo = cursor;
+            cursor = cursor.max(covered);
+            if lo >= next {
+                continue;
+            }
+            if lo % 8 != 0 {
+                let hi = next.min(lo.next_multiple_of(8));
+                *masks.entry((lo / 8) as u64).or_default() |=
+                    (((1u16 << (hi - lo)) - 1) << (lo % 8)) as u8;
+                lo = hi;
+            }
+            let full_end = next / 8 * 8;
+            if lo < full_end {
+                let start = (lo / 8) as u64;
+                let count = ((full_end - lo) / 8) as u64;
+                if count <= 8 {
+                    stmts.extend((start..start + count).map(|offset| {
+                        padding_store(
+                            padding_address(&addr, size_lit(offset), span),
+                            0xff,
+                            volatile,
+                            span,
+                        )
+                    }));
+                } else {
+                    let base = padding_address(&addr, size_lit(start), span);
+                    stmts.extend(self.padding_loop(func, size_lit(count), span, |_, index| {
+                        Ok(vec![padding_store(
+                            padding_address(&base, index, span),
+                            0xff,
+                            volatile,
+                            span,
+                        )])
+                    })?);
+                }
+                lo = full_end;
+            }
+            if lo < next {
+                *masks.entry((lo / 8) as u64).or_default() |= ((1u16 << (next - lo)) - 1) as u8;
+            }
+        }
+        stmts.extend(masks.into_iter().map(|(offset, mask)| {
+            padding_store(
+                padding_address(&addr, size_lit(offset), span),
+                mask,
+                volatile,
+                span,
+            )
+        }));
+        Ok(stmts)
+    }
+
+    fn padding_loop(
+        &mut self,
+        func: FuncId,
+        count: ValExpr,
+        span: &Span,
+        body: impl FnOnce(&mut Self, ValExpr) -> Result<Vec<checked::Stmt>>,
+    ) -> Result<Vec<checked::Stmt>> {
+        let ty = ScalarTy::Int(SIZE_T);
+        let obj = self.info.insert_local(
+            func,
+            String::new(),
+            ObjectTy::Scalar(ScalarCType::Int(SIZE_T)),
+            span.clone(),
+        );
+        let index = || ValExpr::load(Place::local(obj), ty, span.clone());
+        let body = body(self, index())?;
+        if body.is_empty() {
+            return Ok(body);
+        }
+        let lit = |n| ValExpr::int_lit(n, SIZE_T, span.clone());
+        let init = LocalDecl::scalar(obj, ty, Some(lit(0)), span.clone());
+        let cond = ValExpr::cmp(IPred::ULt, index(), count, span.clone());
+        let next = ValExpr::int_bin(IBinOp::Add, index(), lit(1), span.clone());
+        let update = ValExpr::assign(Place::local(obj), next, span.clone());
+        let step = VoidExpr::discard(update, span.clone());
+        Ok(vec![checked::Stmt::for_(
+            self.next_loop_id(),
+            Some(ForInit::Decls(vec![init])),
+            Some(cond),
+            Some(step),
+            checked::Stmt::compound(body, span.clone()),
+            span.clone(),
+        )])
+    }
+
     fn check_builtin_call(
         &mut self,
         name: &str,
@@ -13442,6 +13794,10 @@ impl Sema {
                 value.const_val = ConstVal::NotIce;
                 value.bit_field = None;
                 Ok(CheckedOptVal::Val(value))
+            }
+            "__builtin_clear_padding" => {
+                arity(1, &args)?;
+                self.check_clear_padding(args.into_iter().next().unwrap(), span)
             }
             "__builtin_object_size" => {
                 arity(2, &args)?;
