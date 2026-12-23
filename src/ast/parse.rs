@@ -560,6 +560,15 @@ impl Parser {
 
     fn parse_ext_decl(&mut self) -> Result<ExtDecl> {
         let lo = self.cursor;
+        // A bare `;` is an empty declaration (gcc accepts it with at
+        // most a pedantic note; sqlite's extension-init macro expands
+        // to one at file scope when it is a no-op).
+        if self.eat(TokenKind::Punct(Punct::SemiColon)) {
+            return Ok(ExtDecl {
+                kind: ExtDeclKind::AttrDecl(Vec::new()),
+                span: self.spanned(lo),
+            });
+        }
         if self.at(TokenKind::Kw(Kw::static_assert)) {
             let (expr, message) = self.parse_static_assert()?;
             return Ok(ExtDecl {
