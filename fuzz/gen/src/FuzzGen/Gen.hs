@@ -189,7 +189,7 @@ genInt env k
     canDeref = envAllowDeref env && (not (null ptrsK) || not (null arrsK) || not (null mutK))
     productions =
       [ (3, leafInt env k)
-      , (2, castFrom sub k)
+      , (3, castFrom sub k)
       , (if eff then 3 else 1, Expr ty <$> (Comma <$> (genKind >>= genInt sub) <*> genInt sub k))
       , (if eff && not (null mutK) then 3 else 0, genIncDec mutK k)
       , (if eff && not (null mutK) then 4 else 0, genCompound sub mutK k)

@@ -2,6 +2,7 @@ module Main (main) where
 
 import Control.Monad (unless)
 import Data.IORef
+import Data.List (nub)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import FuzzGen.Build
@@ -31,6 +32,7 @@ main = do
   mapM_ (uncurry check) funcFacts
   mapM_ (uncurry check) effectFacts
   mapM_ (uncurry check) memFacts
+  mapM_ (uncurry check) conversionFacts
   mapM_ (uncurry check) exhaustiveLevel2
   prop "generated programs type-check and are UB-free after repair" prop_programsSound
   prop "generated constants spell the intended value and type" prop_literals
@@ -214,6 +216,35 @@ effectFacts =
     getSc m = case Map.lookup "sc" m of Just (MVInt v) -> v; _ -> -999
     evalEff n = (\(v, _, ve') -> (v, getSc ve')) <$> evalStateWith t64 Map.empty te (Map.map MVInt ve) (Expr (TInt KSChar) n)
     evalShort n = (\(v, _, ve') -> (v, getSc ve')) <$> evalStateWith t64 Map.empty te (Map.map MVInt ve) (Expr (TInt KInt) n)
+
+-- | Every cast between integer kinds, at boundary values of the source
+-- kind, converts exactly as the model says (gcc's modular/_Bool rules) and
+-- type-checks; narrowing stores through assignment convert identically.
+conversionFacts :: [(String, Bool)]
+conversionFacts =
+  [ ("cast " ++ show a ++ " -> " ++ show b ++ " at boundaries", all (castOk a b) (valuesOf a))
+  | a <- allKinds
+  , b <- allKinds
+  ]
+    ++ [ ("narrowing store to " ++ show b ++ " converts", all (storeOk b) (valuesOf KULLong))
+       | b <- allKinds
+       ]
+  where
+    valuesOf k = nub (filter (inRange t64 k) [kindMin t64 k, kindMax t64 k, 0, 1, -1, 2, -2])
+    castOk a b v =
+      let te = Map.fromList [("x", TInt a)]
+          me = Map.fromList [("x", MVInt v)]
+          e = Expr (TInt b) (Cast (typeName (TInt b)) (Expr (TInt a) (Var "x")))
+       in eval t64 te (Map.fromList [("x", v)]) e == Right (convertTo t64 b v)
+            && checkAnnotations t64 te e == Right ()
+            && evalWith t64 Map.empty te me e == Right (convertTo t64 b v)
+    storeOk b v =
+      let te = Map.fromList [("x", TInt KULLong), ("y", TInt b)]
+          me = Map.fromList [("x", MVInt v), ("y", MVInt 0)]
+          e = Expr (TInt b) (Assign "y" (Expr (TInt KULLong) (Var "x")))
+       in case evalStateWith t64 Map.empty te me e of
+            Right (rv, _, me') -> rv == convertTo t64 b v && me' == Map.insert "y" (MVInt (convertTo t64 b v)) me
+            Left _ -> False
 
 memFacts :: [(String, Bool)]
 memFacts =

@@ -753,7 +753,15 @@ genProgram t cfg = do
       let eenv' = (withoutPtrCalls eenv) {envMutable = filter ((/= x) . fst) (envMutable eenv)}
       genRepaired eenv' fenv te fm ve >>= \case
         Left err -> pure (Left err)
-        Right (e, fm', ev) ->
+        Right (e0, fm', ev) -> do
+          -- Sometimes spell the narrowing explicitly: (lhsKind)rhs.
+          doWrap <- frequency [(3, pure False), (1, pure True)]
+          e <-
+            if doWrap
+              then do
+                tn <- genSpelling k
+                pure (Expr (TInt k) (Cast (TypeName tn (TInt k)) e0))
+              else pure e0
           pure $ do
             (v, _, ve') <- either (Left . show) Right (evalStateWith t fm' te ve e)
             Right (fm', Map.insert x (MVInt (convertTo t k v)) ve', SAssign x e, ev, x : writesOf e)
