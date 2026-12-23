@@ -3476,7 +3476,13 @@ impl Sema {
             return Err(err("declaration of an array of `void`"));
         }
         if has_flexible_member(&elem) {
-            return Err(err("invalid use of structure with flexible array member"));
+            // gcc takes this as an extension (pedantic warning only,
+            // under -Wpedantic/-pedantic-errors or a strict -std=):
+            // each element types as the struct's fixed part.
+            self.warn_pedantic(
+                span.clone(),
+                "invalid use of structure with flexible array member",
+            );
         }
         // a variable length element is complete, its size known at run time
         let layout = elem.layout();
@@ -4296,10 +4302,14 @@ impl Sema {
                 // a nested tag declaration, or a declaration of nothing
                 continue;
             }
-            if has_flexible_member(&ty) {
-                return Err(err(
-                    "invalid use of structure with flexible array member".into()
-                ));
+            if !union && has_flexible_member(&ty) {
+                // gcc takes this as an extension (pedantic warning
+                // only; a union member draws no warning at all): the
+                // member types as the struct's fixed part.
+                self.warn_pedantic(
+                    span.clone(),
+                    "invalid use of structure with flexible array member",
+                );
             }
             let shown = name.as_deref().unwrap_or("<anonymous>");
             if let CType::Func(_) = ty.unqual_top() {
@@ -16192,8 +16202,10 @@ fn can_init_array_from_string(ty: &CType, enc: StrEnc) -> bool {
 }
 
 /// A structure or union type carrying a flexible array member
-/// (6.7.2.1p18): such a type may not be a member of a structure or an
-/// element of an array.
+/// (6.7.2.1p18): ISO C forbids such a type as a member of a structure
+/// or as an element of an array, but gcc accepts both as an extension
+/// (a `-Wpedantic` warning), typing them by their fixed part; as a
+/// union member it does not even warn.
 fn has_flexible_member(ty: &CType) -> bool {
     matches!(ty.unqual_top(), CType::Record(r) if r.0.def().is_some_and(|d| d.flexible))
 }
