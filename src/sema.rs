@@ -798,6 +798,37 @@ enum ValTy<'a> {
     Float(ScalarTy),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FpClassBuiltin {
+    Classify,
+    Nan,
+    Inf,
+    InfSign,
+    Finite,
+    Normal,
+}
+
+fn fp_class_builtin(name: &str) -> Option<(FpClassBuiltin, Option<ScalarTy>)> {
+    use FpClassBuiltin::*;
+    use ScalarTy::*;
+    Some(match name {
+        "__builtin_isnan" => (Nan, None),
+        "__builtin_isnanf" => (Nan, Some(Float)),
+        "__builtin_isnanl" => (Nan, Some(LongDouble)),
+        "__builtin_isinf" => (Inf, None),
+        "__builtin_isinf_sign" => (InfSign, None),
+        "__builtin_isinff" => (Inf, Some(Float)),
+        "__builtin_isinfl" => (Inf, Some(LongDouble)),
+        "__builtin_isfinite" => (Finite, None),
+        "__builtin_finite" => (Finite, Some(Double)),
+        "__builtin_finitef" => (Finite, Some(Float)),
+        "__builtin_finitel" => (Finite, Some(LongDouble)),
+        "__builtin_isnormal" => (Normal, None),
+        "__builtin_fpclassify" => (Classify, None),
+        _ => return None,
+    })
+}
+
 // A statically known object for `__builtin_object_size`: the whole
 // object's size, the offset of the analyzed place from its start, the
 // (start, end) byte range of the innermost subobject the place lies in
@@ -10043,7 +10074,13 @@ impl Sema {
         };
         let complex = CType::Complex(Box::new(real.clone()));
         let find = |table: &[&'static str]| table.iter().copied().find(|n| *n == plain);
-        let (plain, ret, params) = if let Some(n) = find(&REAL_PAIR) {
+        let (plain, ret, params) = if let Some(n) = find(&["sqrtf", "sqrtl"]) {
+            (n, real.clone(), vec![real])
+        } else if let Some(n) = find(&["copysign", "copysignf", "copysignl"]) {
+            (n, real.clone(), vec![real; 2])
+        } else if let Some(n) = find(&["fma", "fmaf", "fmal"]) {
+            (n, real.clone(), vec![real; 3])
+        } else if let Some(n) = find(&REAL_PAIR) {
             (n, real.clone(), vec![real; 2])
         } else if let Some(n) = find(&TO_REAL) {
             (n, real, vec![complex])
@@ -10066,6 +10103,7 @@ impl Sema {
         Self::library_builtin(name).is_some()
             || Self::int_builtin_spec(name).is_some()
             || Self::overflow_builtin_spec(name).is_some()
+            || fp_class_builtin(name).is_some()
             || matches!(
                 name,
                 "__builtin_expect"
@@ -10091,12 +10129,6 @@ impl Sema {
                     | "__builtin_nan"
                     | "__builtin_nanf"
                     | "__builtin_nanl"
-                    | "__builtin_isnan"
-                    | "__builtin_isinf"
-                    | "__builtin_isinf_sign"
-                    | "__builtin_isfinite"
-                    | "__builtin_isnormal"
-                    | "__builtin_fpclassify"
                     | "__builtin_isgreater"
                     | "__builtin_isgreaterequal"
                     | "__builtin_isless"
@@ -10928,6 +10960,154 @@ impl Sema {
     // gcc's pure and constant builtins, and the library builtins of
     // `library_builtin` (dispatched by `check_call`); `is_builtin_name`
     // gates entry so unknown `__builtin_` names stay undeclared calls.
+    fn check_fp_class(
+        &mut self,
+        builtin: FpClassBuiltin,
+        codes: [i64; 5],
+        arg: CheckedVal,
+        span: &Span,
+    ) -> Result<CheckedOptVal> {
+        let ty = arg.scalar_ty();
+        // x86-64 floating object representations, split at the upper word
+        // for x87 extended and IEEE binary128. The x87 integer bit is implicit
+        // in the classification of valid values, so exclude it from the fraction.
+        let (word, offset, exp, fraction, low_fraction): (IntTy, u64, u64, u64, u64) = match ty {
+            ScalarTy::Float16 => (IntTy::UShort, 0, 0x7c00, 0x03ff, 0),
+            ScalarTy::Float | ScalarTy::Float32 => (IntTy::UInt, 0, 0x7f80_0000, 0x007f_ffff, 0),
+            ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => (
+                IntTy::ULong,
+                0,
+                0x7ff0_0000_0000_0000,
+                0x000f_ffff_ffff_ffff,
+                0,
+            ),
+            ScalarTy::LongDouble | ScalarTy::Float64x => {
+                (IntTy::UShort, 8, 0x7fff, 0, 0x7fff_ffff_ffff_ffff)
+            }
+            ScalarTy::Float128 => (
+                IntTy::ULong,
+                8,
+                0x7fff_0000_0000_0000,
+                0x0000_ffff_ffff_ffff,
+                u64::MAX,
+            ),
+            _ => unreachable!("validated floating argument"),
+        };
+        let result = |n| {
+            Ok(CheckedOptVal::Val(CheckedVal::int(
+                ValExpr::int_lit(n, IntTy::Int, span.clone()),
+                ConstVal::Known(n),
+            )))
+        };
+        let bits = match static_const(&arg.val, self.info.statics()) {
+            Some(StaticConst::Float(x)) => Some(match ty {
+                ScalarTy::Float16 => u128::from(crate::types::F16::from_f64(x).0),
+                ScalarTy::Float | ScalarTy::Float32 => u128::from((x as f32).to_bits()),
+                _ => u128::from(x.to_bits()),
+            }),
+            Some(StaticConst::LongDouble(x)) => {
+                Some((u128::from(x.sign_exp) << 64) | u128::from(x.mant))
+            }
+            Some(StaticConst::Float128(x)) => Some(x),
+            _ => None,
+        };
+        let sign = 1u64 << (word.bits() - 1);
+        if let Some(bits) = bits {
+            let upper = (bits >> (8 * offset)) as u64;
+            let exponent = upper & exp;
+            let has_fraction = (upper & fraction) | (bits as u64 & low_fraction) != 0;
+            let class = match (exponent, has_fraction) {
+                (e, true) if e == exp => 0,
+                (e, false) if e == exp => 1,
+                (_, _) if exponent != 0 => 2,
+                (0, true) => 3,
+                _ => 4,
+            };
+            return result(match builtin {
+                FpClassBuiltin::Classify => codes[class],
+                FpClassBuiltin::Nan => i64::from(class == 0),
+                FpClassBuiltin::Inf | FpClassBuiltin::InfSign => {
+                    i64::from(class == 1) * if upper & sign == 0 { 1 } else { -1 }
+                }
+                FpClassBuiltin::Finite => i64::from(class >= 2),
+                FpClassBuiltin::Normal => i64::from(class == 2),
+            });
+        }
+        let Some((func, _)) = self.current_func else {
+            let effects = VoidExpr::discard(arg.val, span.clone());
+            let zero = ValExpr::int_lit(0, IntTy::Int, span.clone());
+            return Ok(CheckedOptVal::Val(CheckedVal::int(
+                ValExpr::comma(effects, zero, span.clone()),
+                ConstVal::NotIce,
+            )));
+        };
+        let obj = self.info.insert_local(
+            func,
+            String::new(),
+            ObjectTy::Scalar(erase_scalar(&arg.to_ctype())),
+            span.clone(),
+        );
+        let decl = LocalDecl::scalar(obj, ty, Some(arg.val), span.clone());
+        let load = |offset, ty| {
+            ValExpr::load(
+                Place::member(Place::local(obj), offset),
+                ScalarTy::Int(ty),
+                span.clone(),
+            )
+        };
+        let masked_cmp = |raw: ValExpr, mask: u64, pred, bound| {
+            let ty = raw.ty().int().unwrap();
+            let literal = |n: u64| ValExpr::int_lit(n as i64, ty, span.clone());
+            let masked = ValExpr::int_bin(IBinOp::And, raw, literal(mask), span.clone());
+            ValExpr::cmp(pred, masked, literal(bound), span.clone())
+        };
+        let high = || load(offset, word);
+        let special = || masked_cmp(high(), exp, IPred::Eq, exp);
+        let tiny = || masked_cmp(high(), exp, IPred::Eq, 0);
+        let mantissa = || {
+            if low_fraction == 0 {
+                masked_cmp(high(), fraction, IPred::Ne, 0)
+            } else {
+                let low = masked_cmp(load(0, IntTy::ULong), low_fraction, IPred::Ne, 0);
+                if fraction == 0 {
+                    low
+                } else {
+                    let high = masked_cmp(high(), fraction, IPred::Ne, 0);
+                    ValExpr::logic(LogicOp::Or, high, low, span.clone())
+                }
+            }
+        };
+        let lit = |n| ValExpr::int_lit(n, IntTy::Int, span.clone());
+        let cond = |test, yes, no| ValExpr::cond(test, yes, no, span.clone());
+        let tail = match builtin {
+            FpClassBuiltin::Classify => {
+                let special_code = cond(mantissa(), lit(codes[0]), lit(codes[1]));
+                let tiny_code = cond(mantissa(), lit(codes[3]), lit(codes[4]));
+                cond(
+                    special(),
+                    special_code,
+                    cond(tiny(), tiny_code, lit(codes[2])),
+                )
+            }
+            FpClassBuiltin::Nan => cond(special(), mantissa(), lit(0)),
+            FpClassBuiltin::Inf => cond(special(), cond(mantissa(), lit(0), lit(1)), lit(0)),
+            FpClassBuiltin::InfSign => {
+                let negative = masked_cmp(high(), sign, IPred::Ne, 0);
+                cond(
+                    special(),
+                    cond(mantissa(), lit(0), cond(negative, lit(-1), lit(1))),
+                    lit(0),
+                )
+            }
+            FpClassBuiltin::Finite => cond(special(), lit(0), lit(1)),
+            FpClassBuiltin::Normal => cond(special(), lit(0), cond(tiny(), lit(0), lit(1))),
+        };
+        Ok(CheckedOptVal::Val(CheckedVal::int(
+            with_bounds(vec![decl], tail, span),
+            ConstVal::NotIce,
+        )))
+    }
+
     fn check_builtin_call(
         &mut self,
         name: &str,
@@ -10947,6 +11127,40 @@ impl Sema {
             }
             Ok(())
         };
+        if let Some((class, fixed)) = fp_class_builtin(name) {
+            let classify = class == FpClassBuiltin::Classify;
+            arity(if classify { 6 } else { 1 }, &args)?;
+            let mut args = args.into_iter();
+            let mut codes = [0; 5];
+            if classify {
+                for (i, code) in codes.iter_mut().enumerate() {
+                    let arg = self.check_unevaluated_val(args.next().unwrap())?;
+                    let arg = self.convert_assign(&CType::Int(IntTy::Int), arg)?;
+                    let n = match arg.const_val {
+                        ConstVal::Known(n) => Some(n),
+                        _ => match static_const(&arg.val, self.info.statics()) {
+                            Some(StaticConst::Int(n)) => Some(n),
+                            _ => None,
+                        },
+                    };
+                    *code = n.ok_or_else(|| {
+                        span.clone().into_error(anyhow!(
+                            "non-const integer argument {} in call to `{name}`",
+                            i + 1
+                        ))
+                    })?;
+                }
+            }
+            let mut arg = self.check_val(args.next().unwrap())?;
+            if let Some(ty) = fixed {
+                arg = self.convert_assign(&float_ctype(ty), arg)?;
+            } else if !arg.scalar_ty().is_float() {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("non-floating-point argument in call to `{name}`")));
+            }
+            return self.check_fp_class(class, codes, arg, span);
+        }
         match name {
             "__builtin_object_size" => {
                 arity(2, &args)?;
@@ -11341,195 +11555,6 @@ impl Sema {
                     span.clone(),
                 );
                 Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)))
-            }
-            // The `<math.h>` float-classification builtins glibc's
-            // macros expand to. gcc requires a floating-point
-            // argument (integers are an error, as for the quiet
-            // comparisons above).
-            "__builtin_isnan"
-            | "__builtin_isinf"
-            | "__builtin_isinf_sign"
-            | "__builtin_isfinite"
-            | "__builtin_isnormal"
-            | "__builtin_fpclassify" => {
-                // A literal of exactly `ty`'s scalar kind: a plain
-                // FloatLit(f64) never converts to binary128/x87 in HIR.
-                let lit = |value: f64, ty: ScalarTy| -> ValExpr {
-                    match ty {
-                        ScalarTy::Float128 => ValExpr::float128_lit(
-                            crate::types::F128::from_f64(value).0,
-                            span.clone(),
-                        ),
-                        ScalarTy::LongDouble => {
-                            ValExpr::long_double_lit(F80::from_f64(value), span.clone())
-                        }
-                        ScalarTy::Float64x => ValExpr::f64x_lit(F80::from_f64(value), span.clone()),
-                        ScalarTy::Float16 => {
-                            ValExpr::float16_lit(crate::types::F16::from_f64(value).0, span.clone())
-                        }
-                        _ => ValExpr::float_lit(value, ty, span.clone()),
-                    }
-                };
-                let class_arg = |this: &mut Self, e: Expr| -> Result<CheckedVal> {
-                    let v = this.check_val(e)?;
-                    match v.val_ty() {
-                        ValTy::Float(_) => Ok(v),
-                        _ => Err(span.clone().into_error(anyhow!(
-                            "non-floating-point argument in call to function `{name}`"
-                        ))),
-                    }
-                };
-                let class_inf = |xv: &ValExpr, ty: ScalarTy| -> ValExpr {
-                    ValExpr::logic(
-                        LogicOp::Or,
-                        ValExpr::float_cmp(
-                            FPred::OEq,
-                            xv.clone(),
-                            lit(f64::INFINITY, ty),
-                            span.clone(),
-                        ),
-                        ValExpr::float_cmp(
-                            FPred::OEq,
-                            xv.clone(),
-                            lit(f64::NEG_INFINITY, ty),
-                            span.clone(),
-                        ),
-                        span.clone(),
-                    )
-                };
-                let min_normal = |ty: ScalarTy| -> ValExpr {
-                    match ty {
-                        ScalarTy::Float16 => ValExpr::float16_lit(0x0400, span.clone()),
-                        ScalarTy::Float | ScalarTy::Float32 => {
-                            ValExpr::float_lit(2f64.powi(-126), ty, span.clone())
-                        }
-                        ScalarTy::Double | ScalarTy::Float32x | ScalarTy::Float64 => {
-                            ValExpr::float_lit(2f64.powi(-1022), ty, span.clone())
-                        }
-                        ScalarTy::LongDouble => ValExpr::long_double_lit(
-                            F80 { sign_exp: 1, mant: 1 << 63 },
-                            span.clone(),
-                        ),
-                        ScalarTy::Float64x => {
-                            ValExpr::f64x_lit(F80 { sign_exp: 1, mant: 1 << 63 }, span.clone())
-                        }
-                        ScalarTy::Float128 => ValExpr::float128_lit(1u128 << 112, span.clone()),
-                        _ => unreachable!("float classification on a non-float"),
-                    }
-                };
-                let class_normal = |xv: &ValExpr, ty: ScalarTy| -> ValExpr {
-                    let z = lit(0.0, ty);
-                    let inf = lit(f64::INFINITY, ty);
-                    let ninf = lit(f64::NEG_INFINITY, ty);
-                    let mn = min_normal(ty);
-                    let nmn = ValExpr::float_neg(mn.clone(), span.clone());
-                    ValExpr::logic(
-                        LogicOp::And,
-                        ValExpr::logic(
-                            LogicOp::And,
-                            ValExpr::float_cmp(FPred::ONe, xv.clone(), z, span.clone()),
-                            ValExpr::float_cmp(FPred::OLt, xv.clone(), inf, span.clone()),
-                            span.clone(),
-                        ),
-                        ValExpr::logic(
-                            LogicOp::And,
-                            ValExpr::float_cmp(FPred::OGt, xv.clone(), ninf, span.clone()),
-                            ValExpr::logic(
-                                LogicOp::Or,
-                                ValExpr::float_cmp(FPred::OGe, xv.clone(), mn, span.clone()),
-                                ValExpr::float_cmp(FPred::OLe, xv.clone(), nmn, span.clone()),
-                                span.clone(),
-                            ),
-                            span.clone(),
-                        ),
-                        span.clone(),
-                    )
-                };
-                let wrap = |this: &Self, val: ValExpr| -> CheckedVal {
-                    let const_val = if this.runtime_fenv() {
-                        ConstVal::NotIce
-                    } else {
-                        match static_const(&val, this.info.statics()) {
-                            Some(StaticConst::Int(v)) => ConstVal::Known(v),
-                            _ => ConstVal::NotIce,
-                        }
-                    };
-                    CheckedVal::int(val, const_val)
-                };
-                if name == "__builtin_fpclassify" {
-                    arity(6, &args)?;
-                    let mut args = args.into_iter();
-                    let mut classes = Vec::new();
-                    for _ in 0..5 {
-                        let v = self.check_val(args.next().unwrap())?;
-                        let v = self.convert_assign(&CType::Int(IntTy::Int), v)?;
-                        classes.push(v.val);
-                    }
-                    let x = class_arg(self, args.next().unwrap())?;
-                    let ty = x.val.ty();
-                    let xv = x.val.clone();
-                    let is_nan =
-                        ValExpr::float_cmp(FPred::UNe, xv.clone(), xv.clone(), span.clone());
-                    let is_inf = class_inf(&xv, ty);
-                    let is_zero =
-                        ValExpr::float_cmp(FPred::OEq, xv.clone(), lit(0.0, ty), span.clone());
-                    let is_normal = class_normal(&xv, ty);
-                    let [c_nan, c_inf, c_normal, c_sub, c_zero] = classes.try_into().unwrap();
-                    let r = ValExpr::cond(is_normal, c_normal, c_sub, span.clone());
-                    let r = ValExpr::cond(is_zero, c_zero, r, span.clone());
-                    let r = ValExpr::cond(is_inf, c_inf, r, span.clone());
-                    let r = ValExpr::cond(is_nan, c_nan, r, span.clone());
-                    return Ok(CheckedOptVal::Val(wrap(self, r)));
-                }
-                arity(1, &args)?;
-                let x = class_arg(self, args.into_iter().next().unwrap())?;
-                let ty = x.val.ty();
-                let xv = x.val.clone();
-                let val = match name {
-                    "__builtin_isnan" => {
-                        ValExpr::float_cmp(FPred::UNe, xv.clone(), xv, span.clone())
-                    }
-                    "__builtin_isinf" => class_inf(&xv, ty),
-                    "__builtin_isinf_sign" => ValExpr::int_bin(
-                        IBinOp::Sub,
-                        ValExpr::float_cmp(
-                            FPred::OEq,
-                            xv.clone(),
-                            lit(f64::INFINITY, ty),
-                            span.clone(),
-                        ),
-                        ValExpr::float_cmp(
-                            FPred::OEq,
-                            xv,
-                            lit(f64::NEG_INFINITY, ty),
-                            span.clone(),
-                        ),
-                        span.clone(),
-                    ),
-                    "__builtin_isfinite" => ValExpr::logic(
-                        LogicOp::And,
-                        ValExpr::logic(
-                            LogicOp::And,
-                            ValExpr::float_cmp(FPred::OEq, xv.clone(), xv.clone(), span.clone()),
-                            ValExpr::float_cmp(
-                                FPred::OLt,
-                                xv.clone(),
-                                lit(f64::INFINITY, ty),
-                                span.clone(),
-                            ),
-                            span.clone(),
-                        ),
-                        ValExpr::float_cmp(
-                            FPred::OGt,
-                            xv,
-                            lit(f64::NEG_INFINITY, ty),
-                            span.clone(),
-                        ),
-                        span.clone(),
-                    ),
-                    _ => class_normal(&xv, ty),
-                };
-                Ok(CheckedOptVal::Val(wrap(self, val)))
             }
             _ if let Some((part, real)) =
                 name.strip_prefix("__builtin_").and_then(complex_part_fn) =>
