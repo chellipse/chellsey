@@ -297,7 +297,12 @@ impl Parser {
             let lo = self.cursor;
             let first = self.parse_attr_name()?;
             let (prefix, name) = if self.eat(TokenKind::Punct(Punct::ColonColon)) {
-                (Some(first), self.parse_attr_name()?)
+                let name = if matches!(first.as_str(), "gnu" | "__gnu__") {
+                    self.parse_gnu_attr_name()?
+                } else {
+                    self.parse_attr_name()?
+                };
+                (Some(first), name)
             } else {
                 (None, first)
             };

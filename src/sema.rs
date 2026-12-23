@@ -3572,6 +3572,9 @@ impl Sema {
                             | "no_icf"
                             | "flatten"
                             | "noreturn"
+                            | "const"
+                            | "pure"
+                            | "returns_nonnull"
                     ) && !matches!(attr.args, ast::AttrArgs::None | ast::AttrArgs::Empty)))
             {
                 return Err(attr.span.clone().into_error(anyhow!(
@@ -4042,7 +4045,51 @@ impl Sema {
         )?;
         let format_arg_params = Self::format_arg_attrs(&header.attrs, &header.func_attrs);
         let mut sentinel = self.info.funcs()[func_id].sentinel;
+        let mut noreturn =
+            self.info.funcs()[func_id].emission.noreturn || header.func_specs.noreturn;
+        let mut readonly = self.info.funcs()[func_id].emission.call_readonly;
+        let mut returns_nonnull = self.info.funcs()[func_id].emission.returns_nonnull;
         for attr in header.attrs.iter().chain(&header.func_attrs) {
+            if Self::is_gnu_attr(attr, "noreturn") || attr.standard_name() == Some("noreturn") {
+                if readonly {
+                    self.warn(
+                        attr.span.clone(),
+                        "ignoring `noreturn` attribute conflicting with `pure` or `const`",
+                    );
+                } else {
+                    noreturn = true;
+                }
+            }
+            if Self::is_gnu_attr(attr, "const") || Self::is_gnu_attr(attr, "pure") {
+                if noreturn {
+                    self.warn(
+                        attr.span.clone(),
+                        format!(
+                            "ignoring `{}` attribute conflicting with `noreturn`",
+                            attr.name
+                        ),
+                    );
+                } else if visible_ty
+                    .ret
+                    .as_ref()
+                    .is_none_or(|ret| *ret.unatomic() == CType::Void)
+                {
+                    self.warn(
+                        attr.span.clone(),
+                        format!("`{}` attribute on function returning void", attr.name),
+                    );
+                } else {
+                    readonly = true;
+                }
+            }
+            if Self::is_gnu_attr(attr, "returns_nonnull") {
+                if visible_ty.ret.as_ref().and_then(CType::pointee).is_none() {
+                    return Err(attr.span.clone().into_error(anyhow!(
+                        "`returns_nonnull` attribute on a function not returning a pointer"
+                    )));
+                }
+                returns_nonnull = true;
+            }
             if Self::is_gnu_attr(attr, "sentinel") {
                 sentinel = self.sentinel_attr(attr, visible_ty.varargs)?.or(sentinel);
             }
@@ -4113,11 +4160,9 @@ impl Sema {
             || Self::has_gnu_attr(&header.func_attrs, "noipa");
         func.emission.flatten |= Self::has_gnu_attr(&header.attrs, "flatten")
             || Self::has_gnu_attr(&header.func_attrs, "flatten");
-        func.emission.noreturn |=
-            header.func_specs.noreturn
-                || header.attrs.iter().chain(&header.func_attrs).any(|a| {
-                    Self::is_gnu_attr(a, "noreturn") || a.standard_name() == Some("noreturn")
-                });
+        func.emission.noreturn = noreturn;
+        func.emission.call_readonly = readonly && !noreturn;
+        func.emission.returns_nonnull = returns_nonnull;
         if func.deprecated.is_none() {
             func.deprecated = Self::deprecated_attr(&header.attrs, &header.func_attrs);
         }
@@ -17481,6 +17526,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "reproducible",
     "retain",
     "returns_twice",
+    "returns_nonnull",
     "sentinel",
     "section",
     "symver",

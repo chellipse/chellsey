@@ -14,7 +14,7 @@ use super::analysis::{
 };
 use super::load_elim::load_elim;
 use super::types::*;
-use crate::types::{Scalar, eval_fneg};
+use crate::types::{FuncId, IdTable, Scalar, eval_fneg};
 
 /// One optimization pass, or `Default`: the default pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,8 +104,8 @@ pub fn optimize(prog: &mut Program, passes: &[Pass]) -> Result<(), String> {
             match pass {
                 Pass::Mem2Reg => mem2reg(func, decls[func.id].sig.params.len()),
                 Pass::Sccp => sccp(func),
-                Pass::Simplify => simplify(func),
-                Pass::Dce => dce(func),
+                Pass::Simplify => simplify(func, decls),
+                Pass::Dce => dce(func, decls),
                 Pass::CfgSimplify => cfg_simplify(func),
                 Pass::LoadElim => {
                     load_elim(func);
@@ -772,6 +772,7 @@ fn ext_bit(kind: CastKind) -> u8 {
 
 // The set's seventh member, past the extensions: the value is 0 or 1.
 const BOOL: u8 = 1 << 6;
+const NONZERO: u8 = 1 << 7;
 
 // What a value of known form `fact` is canonical for, by C4's lattice.
 fn fact_set(fact: Known) -> u8 {
@@ -802,7 +803,7 @@ fn same_value(a: &Value, b: &Value) -> bool {
 // every incoming argument holds, found optimistically (all, then narrowed
 // to a fixpoint) so a value carried around a loop keeps its form. Needs
 // every block reachable: a parameter with no incoming edge would keep "all".
-fn canonical_sets(func: &Function) -> Vec<u8> {
+fn canonical_sets(func: &Function, decls: &IdTable<FuncId, FuncDecl>) -> Vec<u8> {
     let mut sets = vec![0u8; reg_bound(func) as usize];
     for block in &func.blocks {
         for param in &block.params {
@@ -810,6 +811,12 @@ fn canonical_sets(func: &Function) -> Vec<u8> {
         }
         for inst in &block.insts {
             let set = match &inst.kind {
+                InstKind::Call { callee: Callee::Direct(id, sig), .. }
+                    if decls[*id].emission.returns_nonnull
+                        && sig.ret.is_some_and(|ret| ret.ty() == Type::Ptr) =>
+                {
+                    NONZERO
+                }
                 InstKind::ICmp { .. } | InstKind::FCmp { .. } => fact_set(Known::Bool01),
                 InstKind::Convert { kind, .. } if ext_bit(*kind) != 0 => {
                     fact_set(Known::Ext(*kind))
@@ -831,7 +838,7 @@ fn canonical_sets(func: &Function) -> Vec<u8> {
         }
     }
     let arg_set = |v: &Value, sets: &[u8]| match v {
-        Value::Const(c) => const_set(*c),
+        Value::Const(c) => const_set(*c) | if *c != 0 { NONZERO } else { 0 },
         Value::Reg(r) => sets[r.0 as usize],
         _ => 0,
     };
@@ -1007,6 +1014,9 @@ fn simplify_inst(
                 (Value::Reg(b), Value::Const(c)) | (Value::Const(c), Value::Reg(b)) => (b, c),
                 _ => return None,
             };
+            if c == 0 && sets[b.0 as usize] & NONZERO != 0 {
+                return keep(&Value::Const(i64::from(pred == IPred::Ne)));
+            }
             if sets[b.0 as usize] & BOOL == 0 || !(c == 0 || c == 1) {
                 return None;
             }
@@ -1036,13 +1046,13 @@ fn simplify_inst(
 /// `icmp eq %cmp, 0` its negation), and block parameters whose every
 /// incoming argument is one value (or the parameter itself), which become
 /// that value.
-fn simplify(func: &mut Function) {
+fn simplify(func: &mut Function, decls: &IdTable<FuncId, FuncDecl>) {
     remove_unreachable(func);
-    while simplify_round(func) {}
+    while simplify_round(func, decls) {}
 }
 
-fn simplify_round(func: &mut Function) -> bool {
-    let sets = canonical_sets(func);
+fn simplify_round(func: &mut Function, decls: &IdTable<FuncId, FuncDecl>) -> bool {
+    let sets = canonical_sets(func, decls);
     let mut converts: Vec<Option<(CastKind, Value)>> = vec![None; sets.len()];
     let mut cmps: Vec<Option<Cmp>> = vec![None; sets.len()];
     for inst in func.blocks.iter().flat_map(|b| &b.insts) {
@@ -1134,7 +1144,7 @@ fn simplify_round(func: &mut Function) -> bool {
 // constant divisor cannot trap, and a read of a non-volatile slot. Pointer
 // loads stay (per-access volatile is not carried yet, contract C5), as do
 // every write, call and trap.
-fn removable(inst: &Inst, slots: &[Slot]) -> bool {
+fn removable(inst: &Inst, slots: &[Slot], decls: &IdTable<FuncId, FuncDecl>) -> bool {
     if inst.accesses_fenv() {
         return false;
     }
@@ -1153,7 +1163,10 @@ fn removable(inst: &Inst, slots: &[Slot]) -> bool {
         Effect::Read => {
             matches!(kind, InstKind::Load { slot, .. } if !slots[slot.0 as usize].volatile)
         }
-        Effect::Write | Effect::Opaque => false,
+        Effect::Opaque => matches!(kind,
+            InstKind::Call { callee: Callee::Direct(id, _), .. }
+                if decls[*id].emission.call_readonly && !decls[*id].emission.noreturn),
+        Effect::Write => false,
     }
 }
 
@@ -1162,7 +1175,7 @@ fn removable(inst: &Inst, slots: &[Slot]) -> bool {
 /// discriminant) or a live value needs, a live parameter needing the
 /// matching argument of each incoming edge. Unmarked removable
 /// instructions go, and so do dead parameters with their arguments.
-pub(super) fn dce(func: &mut Function) {
+pub(super) fn dce(func: &mut Function, decls: &IdTable<FuncId, FuncDecl>) {
     let du = DefUse::new(func);
     let mut live = vec![false; reg_bound(func) as usize];
     let mut work: Vec<RegId> = Vec::new();
@@ -1180,7 +1193,7 @@ pub(super) fn dce(func: &mut Function) {
             incoming[edge.block.0 as usize].push(&edge.args);
         }
         for inst in &block.insts {
-            if !removable(inst, &func.slots) {
+            if !removable(inst, &func.slots, decls) {
                 inst.kind.uses().for_each(|v| mark(v, &mut live, &mut work));
             }
         }
@@ -1214,7 +1227,7 @@ pub(super) fn dce(func: &mut Function) {
     for block in &mut func.blocks {
         block
             .insts
-            .retain(|inst| !removable(inst, &slots) || inst.dst().is_some_and(is_live));
+            .retain(|inst| !removable(inst, &slots, decls) || inst.dst().is_some_and(is_live));
     }
     let dead: Vec<Vec<usize>> = func
         .blocks

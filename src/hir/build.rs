@@ -98,6 +98,9 @@ fn function_symbols(
                 let used = symbol.emission.used || sig.emission.used;
                 let flatten = symbol.emission.flatten || sig.emission.flatten;
                 let noreturn = symbol.emission.noreturn || sig.emission.noreturn;
+                let call_readonly = symbol.emission.call_readonly || sig.emission.call_readonly;
+                let returns_nonnull =
+                    symbol.emission.returns_nonnull || sig.emission.returns_nonnull;
                 let function_align = symbol
                     .emission
                     .function_align
@@ -117,6 +120,8 @@ fn function_symbols(
                 symbol.emission.used = used;
                 symbol.emission.flatten = flatten;
                 symbol.emission.noreturn = noreturn;
+                symbol.emission.call_readonly = call_readonly;
+                symbol.emission.returns_nonnull = returns_nonnull;
                 symbol.emission.function_align = function_align;
                 symbol.emission.temperature = temperature;
                 symbol.weak = weak;

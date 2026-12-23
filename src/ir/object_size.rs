@@ -216,7 +216,7 @@ pub fn resolve_object_sizes(prog: &mut Program) {
             subst.apply(func);
             super::opt::sccp(func);
         }
-        super::opt::dce(func);
+        super::opt::dce(func, &prog.decls);
     }
 }
 

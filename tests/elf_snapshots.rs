@@ -249,6 +249,11 @@ elf_snapshot!(ifunc, "c_test_files/attributes/ifunc.c", "-O2");
 elf_snapshot!(symver, "c_test_files/attributes/symver.c", "-O2");
 elf_snapshot!(noreturn, "c_test_files/attributes/noreturn.c", "-O2");
 elf_snapshot!(
+    call_contracts,
+    "c_test_files/attributes/call_contracts.c",
+    "-O2"
+);
+elf_snapshot!(
     common_symbols,
     "c_test_files/attributes/common.c",
     "-fcommon"

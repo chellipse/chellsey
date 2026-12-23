@@ -1,0 +1,36 @@
+---
+source: tests/elf_snapshots.rs
+expression: render_elf(& bytes)
+---
+sections:
+  .text type=PROGBITS flags=ALLOC|EXECINSTR size=171 align=16
+  .rela.text type=RELA flags=INFO_LINK size=144 align=8
+  .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
+  .eh_frame type=X86_64_UNWIND flags=ALLOC size=184 align=8
+  .rela.eh_frame type=RELA flags=INFO_LINK size=96 align=8
+  .bss type=NOBITS flags=WRITE|ALLOC size=4 align=4
+  .data type=PROGBITS flags=WRITE|ALLOC size=4 align=4
+  .symtab type=SYMTAB flags=NONE size=192 align=8
+  .strtab type=STRTAB flags=NONE size=51 align=1
+  .shstrtab type=STRTAB flags=NONE size=80 align=1
+
+symbols:
+  .text LOCAL SECTION DEFAULT .text value=0x0 size=0
+  reads_value GLOBAL FUNC DEFAULT .text value=0x0 size=19
+  double_value GLOBAL FUNC DEFAULT .text value=0x20 size=29
+  pointer GLOBAL FUNC DEFAULT .text value=0x40 size=36
+  main GLOBAL FUNC DEFAULT .text value=0x70 size=59
+  seen GLOBAL OBJECT DEFAULT .bss value=0x0 size=4
+  number GLOBAL OBJECT DEFAULT .data value=0x0 size=4
+
+relocations:
+  .text+0x7 R_X86_64_PC32 number -4
+  .text+0x47 R_X86_64_PC32 seen -4
+  .text+0x5b R_X86_64_PC32 number -4
+  .text+0x77 R_X86_64_PC32 seen -4
+  .text+0x89 R_X86_64_PLT32 pointer -4
+  .text+0x93 R_X86_64_PC32 seen -4
+  .eh_frame+0x20 R_X86_64_PC32 .text +0
+  .eh_frame+0x48 R_X86_64_PC32 .text +32
+  .eh_frame+0x70 R_X86_64_PC32 .text +64
+  .eh_frame+0x98 R_X86_64_PC32 .text +112
