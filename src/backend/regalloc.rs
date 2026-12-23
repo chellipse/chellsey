@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
-use super::abi::SysV64;
+use super::abi::{FloatWidth, SysV64};
 use super::machine::{Reg, RegSet, Xmm};
 use super::select::SpillSlot;
 use crate::diagnostic::Span;
@@ -182,7 +182,7 @@ pub(super) fn pack_slots(intervals: Vec<LiveInterval>) -> (Vec<(RegId, usize)>, 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveLoc {
     Gpr(Reg),
-    Xmm(Xmm),
+    Xmm(Xmm, FloatWidth),
     // A spill home identified by its frame offset (`rbp` displacement):
     // scalar and wide homes occupy disjoint offset ranges, so offsets
     // alone distinguish them.
@@ -288,13 +288,14 @@ pub enum VOperand {
     Const(i64),
     FConst(f64),
     F80Const(F80),
+    F128Const(u128),
     Reg(VReg),
 }
 
 impl VOperand {
     pub fn reg(&self) -> Option<VReg> {
         match self {
-            Self::Const(_) | Self::FConst(_) | Self::F80Const(_) => None,
+            Self::Const(_) | Self::FConst(_) | Self::F80Const(_) | Self::F128Const(_) => None,
             Self::Reg(reg) => Some(*reg),
         }
     }
@@ -740,6 +741,7 @@ impl fmt::Display for VOperand {
             Self::Const(c) => write!(f, "{c}"),
             Self::FConst(x) => write!(f, "{x:?}"),
             Self::F80Const(x) => write!(f, "{x}"),
+            Self::F128Const(b) => write!(f, "0x{b:032x}"),
             Self::Reg(reg) => write!(f, "{reg}"),
         }
     }
@@ -1044,7 +1046,7 @@ fn param_vreg(param: &crate::ir::BlockParam) -> VReg {
     VReg {
         idx: param.reg.0,
         class: match param.ty {
-            Type::F32 | Type::F64 => VClass::Xmm,
+            Type::F32 | Type::F64 | Type::F128 => VClass::Xmm,
             Type::F80 => VClass::X87,
             _ => VClass::Gpr,
         },
@@ -1332,7 +1334,7 @@ fn vintervals_pc(
         state.defs.extend(block.params.iter().map(|param| VReg {
             idx: param.reg.0,
             class: match param.ty {
-                Type::F32 | Type::F64 => VClass::Xmm,
+                Type::F32 | Type::F64 | Type::F128 => VClass::Xmm,
                 Type::F80 => VClass::X87,
                 _ => VClass::Gpr,
             },
@@ -2308,7 +2310,7 @@ fn reg_of_param(param: &crate::ir::BlockParam) -> VReg {
     VReg {
         idx: param.reg.0,
         class: match param.ty {
-            Type::F32 | Type::F64 => VClass::Xmm,
+            Type::F32 | Type::F64 | Type::F128 => VClass::Xmm,
             Type::F80 => VClass::X87,
             _ => VClass::Gpr,
         },
@@ -2320,7 +2322,7 @@ fn reg_of_param(param: &crate::ir::BlockParam) -> VReg {
 fn move_loc_of2(loc: AllocLoc) -> MoveLoc {
     match loc {
         AllocLoc::Gpr(r) => MoveLoc::Gpr(r),
-        AllocLoc::Xmm(x) => MoveLoc::Xmm(x),
+        AllocLoc::Xmm(x) => MoveLoc::Xmm(x, FloatWidth::F64),
         AllocLoc::Spill(SpillSlot::Scalar(n)) => MoveLoc::Spill(n as i32),
         AllocLoc::Spill(SpillSlot::Wide(n)) => MoveLoc::Spill(1_000_000 + n as i32),
     }
@@ -2329,7 +2331,7 @@ fn move_loc_of2(loc: AllocLoc) -> MoveLoc {
 fn alloc_of_move(loc: MoveLoc, _assignment: &Assignment) -> Option<AllocLoc> {
     match loc {
         MoveLoc::Gpr(r) => Some(AllocLoc::Gpr(r)),
-        MoveLoc::Xmm(x) => Some(AllocLoc::Xmm(x)),
+        MoveLoc::Xmm(x, _) => Some(AllocLoc::Xmm(x)),
         MoveLoc::Spill(code) if code >= 1_000_000 => Some(AllocLoc::Spill(SpillSlot::Wide(
             (code - 1_000_000) as usize,
         ))),

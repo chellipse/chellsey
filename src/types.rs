@@ -288,6 +288,9 @@ pub enum Type {
     // x87 binary64-extended (`long double`): 10 value bytes in a 16-byte,
     // 16-aligned object (psABI §3.1.2)
     F80,
+    // IEEE binary128 (`_Float128`): 16 bytes, passed in one XMM register
+    // (SSE class, psABI §3.2.3), arithmetic via libgcc helpers.
+    F128,
     Ptr,
     Agg { size: usize, align: usize },
 }
@@ -301,7 +304,7 @@ impl Type {
             Type::I16 => 2,
             Type::I32 | Type::F32 => 4,
             Type::I64 | Type::F64 | Type::Ptr => 8,
-            Type::F80 => 16,
+            Type::F80 | Type::F128 => 16,
             Type::Agg { size, .. } => *size,
         }
     }
@@ -319,15 +322,16 @@ impl Type {
     }
 
     pub fn is_float(&self) -> bool {
-        matches!(self, Type::F32 | Type::F64 | Type::F80)
+        matches!(self, Type::F32 | Type::F64 | Type::F80 | Type::F128)
     }
 
-    /// The rank of a float type's precision: `f32` < `f64` < `f80`.
+    /// The rank of a float type's precision: `f32` < `f64` < `f80` < `f128`.
     pub fn float_rank(&self) -> Option<u8> {
         match self {
             Type::F32 => Some(0),
             Type::F64 => Some(1),
             Type::F80 => Some(2),
+            Type::F128 => Some(3),
             _ => None,
         }
     }
@@ -675,6 +679,480 @@ impl F80 {
         } else {
             mag
         })
+    }
+}
+
+/// An IEEE binary128 value as its 128 stored bits (sign, 15-bit biased
+/// exponent, 112 fraction bits), the `_Float128` constant form: no `f128`
+/// in Rust, so constants and constant-folded arithmetic are built
+/// bit-exactly here; everything else goes through libgcc at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct F128(pub u128);
+
+// A 256-bit unsigned intermediate for exact binary128 arithmetic.
+#[derive(Clone, Copy, Default)]
+struct U256 {
+    hi: u128,
+    lo: u128,
+}
+
+impl U256 {
+    fn from_u128(v: u128) -> Self {
+        Self { hi: 0, lo: v }
+    }
+    fn is_zero(self) -> bool {
+        self.hi == 0 && self.lo == 0
+    }
+    fn bits(self) -> u32 {
+        if self.hi != 0 {
+            256 - self.hi.leading_zeros()
+        } else {
+            128 - self.lo.leading_zeros()
+        }
+    }
+    fn bit(self, i: u32) -> bool {
+        if i < 128 {
+            (self.lo >> i) & 1 == 1
+        } else {
+            (self.hi >> (i - 128)) & 1 == 1
+        }
+    }
+    fn shl(self, n: u32) -> Self {
+        if n >= 256 {
+            return Self::default();
+        }
+        if n == 0 {
+            return self;
+        }
+        if n < 128 {
+            Self { hi: (self.hi << n) | (self.lo >> (128 - n)), lo: self.lo << n }
+        } else {
+            Self { hi: self.lo << (n - 128), lo: 0 }
+        }
+    }
+    fn shr(self, n: u32) -> Self {
+        if n >= 256 {
+            return Self::default();
+        }
+        if n == 0 {
+            return self;
+        }
+        if n < 128 {
+            Self { hi: self.hi >> n, lo: (self.lo >> n) | (self.hi << (128 - n)) }
+        } else {
+            Self { hi: 0, lo: self.hi >> (n - 128) }
+        }
+    }
+    // `self >> n`, with whether any shifted-out bit was set.
+    fn shr_sticky(self, n: u32) -> (Self, bool) {
+        if n == 0 {
+            return (self, false);
+        }
+        if n >= 256 {
+            return (Self::default(), !self.is_zero());
+        }
+        let lost = !self.shl(256 - n).is_zero();
+        (self.shr(n), lost)
+    }
+    fn add(self, o: Self) -> Self {
+        let (lo, c) = self.lo.overflowing_add(o.lo);
+        Self { hi: self.hi.wrapping_add(o.hi).wrapping_add(u128::from(c)), lo }
+    }
+    fn sub(self, o: Self) -> Self {
+        let (lo, b) = self.lo.overflowing_sub(o.lo);
+        Self { hi: self.hi.wrapping_sub(o.hi).wrapping_sub(u128::from(b)), lo }
+    }
+    fn mul_u128(a: u128, b: u128) -> Self {
+        let (a1, a0) = ((a >> 64) as u128, a & 0xFFFF_FFFF_FFFF_FFFF);
+        let (b1, b0) = ((b >> 64) as u128, b & 0xFFFF_FFFF_FFFF_FFFF);
+        let (p00, p01, p10, p11) = (a0 * b0, a0 * b1, a1 * b0, a1 * b1);
+        let (lo, c1) = p00.overflowing_add(p01 << 64);
+        let (lo, c2) = lo.overflowing_add(p10 << 64);
+        let hi = p11
+            .wrapping_add(p01 >> 64)
+            .wrapping_add(p10 >> 64)
+            .wrapping_add(u128::from(c1))
+            .wrapping_add(u128::from(c2));
+        Self { hi, lo }
+    }
+    fn cmp256(self, o: Self) -> std::cmp::Ordering {
+        self.hi.cmp(&o.hi).then(self.lo.cmp(&o.lo))
+    }
+    // Divide by a (< 2^127) divisor: binary long division over all bits.
+    fn divmod_u128(self, d: u128) -> (Self, u128) {
+        debug_assert!(d < (1u128 << 127));
+        let mut q = Self::default();
+        let mut rem: u128 = 0;
+        for i in (0..256u32).rev() {
+            rem = (rem << 1) | u128::from(self.bit(i));
+            if rem >= d {
+                rem -= d;
+                if i < 128 {
+                    q.lo |= 1u128 << i;
+                } else {
+                    q.hi |= 1u128 << (i - 128);
+                }
+            }
+        }
+        (q, rem)
+    }
+}
+
+impl F128 {
+    const BIAS: i64 = 16383;
+    const INF_EXP: u128 = 0x7FFF;
+
+    /// `(-1)^neg · (m + sticky) · 2^e2` rounded once to nearest-even to
+    /// binary128 (subnormals and overflow to infinity included).
+    pub fn round(neg: bool, m: u128, e2: i64, sticky: bool) -> Self {
+        let sign = if neg { 1u128 << 127 } else { 0 };
+        let (r, q) = round_significand(m, e2, sticky, 113, 1 - Self::BIAS);
+        if r == 0 {
+            return Self(sign);
+        }
+        if r >> 112 == 0 {
+            return Self(sign | r); // subnormal: biased exponent 0, fraction r
+        }
+        let exp = q + 112;
+        if exp > Self::BIAS {
+            return Self::inf(neg);
+        }
+        Self(sign | (((exp + Self::BIAS) as u128) << 112) | (r & ((1u128 << 112) - 1)))
+    }
+
+    fn round256(neg: bool, m: U256, e2: i64, sticky: bool) -> Self {
+        let bits = m.bits();
+        if bits <= 128 {
+            return Self::round(neg, m.lo, e2, sticky);
+        }
+        let extra = bits - 128;
+        let (kept, lost) = m.shr_sticky(extra);
+        Self::round(neg, kept.lo, e2 + i64::from(extra), sticky || lost)
+    }
+
+    // the default quiet NaN constant folding produces, as gcc's does
+    const NAN: Self = Self((0x7FFFu128 << 112) | (1u128 << 111));
+
+    fn inf(neg: bool) -> Self {
+        Self(((neg as u128) << 127) | (Self::INF_EXP << 112))
+    }
+
+    pub fn is_neg(self) -> bool {
+        self.0 >> 127 == 1
+    }
+
+    pub fn is_nan(self) -> bool {
+        (self.0 >> 112) & 0x7FFF == Self::INF_EXP && self.0 & ((1u128 << 112) - 1) != 0
+    }
+
+    fn quiet(self) -> Self {
+        Self(self.0 | (1u128 << 111))
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.0 & ((1u128 << 127) - 1) == 0
+    }
+
+    // `(sign, m113, e2)` with value `m · 2^e2`, or `None` for inf/NaN;
+    // `m` carries the implicit bit for normals.
+    fn finite(self) -> Option<(bool, u128, i64)> {
+        let biased = ((self.0 >> 112) & 0x7FFF) as i64;
+        if biased == 0x7FFF {
+            return None;
+        }
+        let frac = self.0 & ((1u128 << 112) - 1);
+        let mant = if biased == 0 {
+            frac
+        } else {
+            (1u128 << 112) | frac
+        };
+        Some((self.is_neg(), mant, biased.max(1) - Self::BIAS - 112))
+    }
+
+    /// The exact binary128 of a binary64 (every `f64` is one).
+    pub fn from_f64(x: f64) -> Self {
+        let bits = x.to_bits();
+        let neg = bits >> 63 == 1;
+        let exp = ((bits >> 52) & 0x7FF) as i64;
+        let frac = bits & ((1 << 52) - 1);
+        if exp == 0x7FF {
+            let sign = (neg as u128) << 127;
+            return if frac != 0 {
+                Self(sign | (Self::INF_EXP << 112) | ((frac as u128) << 60))
+            } else {
+                Self::inf(neg)
+            };
+        }
+        let ufrac = frac as u128;
+        if exp == 0 {
+            Self::round(neg, ufrac, -1074, false)
+        } else {
+            Self::round(neg, (ufrac | (1 << 52)) << 60, exp - 1023 - 52 - 60, false)
+        }
+    }
+
+    /// The exact binary128 of an integer `(-1)^neg · mag` (64 bits always fit).
+    pub fn from_int(neg: bool, mag: u64) -> Self {
+        Self::round(neg, u128::from(mag), 0, false)
+    }
+
+    /// The value rounded once to binary64
+    pub fn to_f64(self) -> f64 {
+        f64::from_bits(self.to_float_bits(53, -1022, 1023))
+    }
+
+    /// The value rounded once to binary32, as an `f32`.
+    pub fn to_f32(self) -> f32 {
+        f32::from_bits(self.to_float_bits(24, -126, 127) as u32)
+    }
+
+    fn to_float_bits(self, p: i64, emin: i64, emax: i64) -> u64 {
+        let (sign_shift, bias, exp_shift, frac_bits) = if p == 53 {
+            (63, 1023i64, 52, 52)
+        } else {
+            (31, 127i64, 23, 23)
+        };
+        let sign = u64::from(self.is_neg()) << sign_shift;
+        let inf = sign | (((2 * bias + 1) as u64) << exp_shift);
+        let (neg, m, e) = match self.finite() {
+            Some(v) => v,
+            None => {
+                if self.is_nan() {
+                    let frac = ((self.0 & ((1u128 << 112) - 1)) >> (112 - frac_bits)) as u64
+                        | 1 << (frac_bits - 1);
+                    return inf | frac;
+                }
+                return inf;
+            }
+        };
+        let _ = neg;
+        let (r, q) = round_significand(m, e, false, p, emin);
+        if r == 0 {
+            return sign;
+        }
+        let exp = q + p - 1;
+        if exp > emax {
+            return inf;
+        }
+        if exp < emin {
+            // subnormal in the target format: r is already at its quantum
+            return sign | r as u64;
+        }
+        let frac = (r & ((1u128 << (p - 1)) - 1)) as u64;
+        sign | (((exp + bias) as u64) << exp_shift) | frac
+    }
+
+    /// The order of two values, `None` if either is a NaN (`-0 == +0`).
+    pub fn compare(self, other: Self) -> Option<std::cmp::Ordering> {
+        if self.is_nan() || other.is_nan() {
+            return None;
+        }
+        let mag = |x: Self| x.0 & ((1u128 << 127) - 1);
+        Some(match (self.is_neg(), other.is_neg()) {
+            (true, true) => mag(other).cmp(&mag(self)),
+            (false, false) => mag(self).cmp(&mag(other)),
+            (true, false) => {
+                if mag(self) == 0 && mag(other) == 0 {
+                    std::cmp::Ordering::Equal
+                } else {
+                    std::cmp::Ordering::Less
+                }
+            }
+            (false, true) => {
+                if mag(self) == 0 && mag(other) == 0 {
+                    std::cmp::Ordering::Equal
+                } else {
+                    std::cmp::Ordering::Greater
+                }
+            }
+        })
+    }
+
+    /// The exact binary128 of an x87 extended value.
+    pub fn from_f80(x: F80) -> Self {
+        match x.finite() {
+            Some((neg, mant, e2)) => {
+                // mant is 64 bits incl. the integer bit; place it at the
+                // top of a 256-bit window and round once (exact).
+                Self::round256(
+                    neg,
+                    U256::from_u128(u128::from(mant)).shl(64),
+                    e2 - 64,
+                    false,
+                )
+            }
+            None => {
+                let sign = (x.sign_exp & 0x8000) as u128;
+                if x.is_nan() {
+                    Self((sign << 112) | (Self::INF_EXP << 112) | ((u128::from(x.mant) >> 1) << 49))
+                } else {
+                    Self::inf(x.is_neg())
+                }
+            }
+        }
+    }
+
+    /// The binary128 rounded once to x87 extended.
+    pub fn to_f80(self) -> F80 {
+        let Some((neg, m, e)) = self.finite() else {
+            let sign = if self.is_neg() { 0x8000 } else { 0 };
+            return if self.is_nan() {
+                let frac = ((self.0 & ((1u128 << 112) - 1)) >> 49) as u64 | 0xC000_0000_0000_0000;
+                F80 { sign_exp: sign | F80::INF_EXP, mant: frac }
+            } else {
+                F80::inf(self.is_neg())
+            };
+        };
+        let (r, q) = round_significand(m, e, false, 64, 1 - F80::BIAS);
+        if r == 0 {
+            return F80 { sign_exp: if neg { 0x8000 } else { 0 }, mant: 0 };
+        }
+        if r >> 63 == 0 {
+            return F80 { sign_exp: if neg { 0x8000 } else { 0 }, mant: r as u64 };
+        }
+        let exp = q + 63;
+        if exp > F80::BIAS {
+            return F80::inf(neg);
+        }
+        F80 {
+            sign_exp: (if neg { 0x8000 } else { 0 }) | (exp + F80::BIAS) as u16,
+            mant: r as u64,
+        }
+    }
+
+    /// The value truncated toward zero, if it is finite and fits `i128`
+    /// (enough for every integer range check).
+    pub fn trunc_i128(self) -> Option<i128> {
+        let (neg, m, e) = self.finite()?;
+        let mag: u128 = if e >= 0 {
+            if e >= 128 {
+                return None;
+            }
+            m.checked_shl(e as u32)?
+        } else if e <= -128 {
+            0
+        } else {
+            m >> (-e) as u32
+        };
+        if mag > i128::MAX as u128 + 1 {
+            return None;
+        }
+        let v = mag as i128;
+        Some(if neg { v.wrapping_neg() } else { v })
+    }
+}
+
+impl std::ops::Neg for F128 {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self(self.0 ^ (1u128 << 127))
+    }
+}
+
+impl std::ops::Add for F128 {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        if self.is_nan() || other.is_nan() {
+            return if self.is_nan() { self } else { other }.quiet();
+        }
+        let (Some((sa, ma, ea)), Some((sb, mb, eb))) = (self.finite(), other.finite()) else {
+            return match (self.finite(), other.finite()) {
+                (None, None) if self.is_neg() != other.is_neg() => Self::NAN,
+                (None, _) => self,
+                _ => other,
+            };
+        };
+        if mb == 0 {
+            return if ma == 0 && sa != sb {
+                Self::round(false, 0, 0, false)
+            } else {
+                self
+            };
+        }
+        if ma == 0 {
+            return other;
+        }
+        // `a` has the larger LSB exponent; align both into a 256-bit
+        // window anchored 128 bits below a's significand.
+        let ((sa, ma, ea), (sb, mb, eb)) = if ea >= eb {
+            ((sa, ma, ea), (sb, mb, eb))
+        } else {
+            ((sb, mb, eb), (sa, ma, ea))
+        };
+        let d = ea - eb;
+        let big = U256 { hi: ma, lo: 0 };
+        let (small, sticky) = if d > 128 {
+            let s = (d - 128) as u32;
+            let (sh, lost) = U256::from_u128(mb).shr_sticky(s);
+            (sh, lost)
+        } else {
+            (U256::from_u128(mb).shl(128 - d as u32), false)
+        };
+        let e = ea - 128;
+        if sa == sb {
+            Self::round256(sa, big.add(small), e, sticky)
+        } else {
+            match big.cmp256(small) {
+                std::cmp::Ordering::Greater => Self::round256(
+                    sa,
+                    big.sub(small).sub(U256::from_u128(u128::from(sticky))),
+                    e,
+                    sticky,
+                ),
+                std::cmp::Ordering::Less => Self::round256(sb, small.sub(big), e, false),
+                std::cmp::Ordering::Equal => Self::round(false, 0, 0, false),
+            }
+        }
+    }
+}
+
+impl std::ops::Sub for F128 {
+    type Output = Self;
+    fn sub(self, other: Self) -> Self {
+        self + -other
+    }
+}
+
+impl std::ops::Mul for F128 {
+    type Output = Self;
+    fn mul(self, other: Self) -> Self {
+        if self.is_nan() || other.is_nan() {
+            return if self.is_nan() { self } else { other }.quiet();
+        }
+        let neg = self.is_neg() != other.is_neg();
+        match (self.finite(), other.finite()) {
+            (Some((_, ma, ea)), Some((_, mb, eb))) => {
+                Self::round256(neg, U256::mul_u128(ma, mb), ea + eb, false)
+            }
+            _ if self.is_zero() || other.is_zero() => Self::NAN,
+            _ => Self::inf(neg),
+        }
+    }
+}
+
+impl std::ops::Div for F128 {
+    type Output = Self;
+    fn div(self, other: Self) -> Self {
+        if self.is_nan() || other.is_nan() {
+            return if self.is_nan() { self } else { other }.quiet();
+        }
+        let neg = self.is_neg() != other.is_neg();
+        let (Some((_, ma, ea)), Some((_, mb, eb))) = (self.finite(), other.finite()) else {
+            return match (self.finite(), other.finite()) {
+                (None, None) => Self::NAN,
+                (None, _) => Self::inf(neg),
+                _ => Self::round(neg, 0, 0, false),
+            };
+        };
+        match (ma == 0, mb == 0) {
+            (true, true) => return Self::NAN,
+            (false, true) => return Self::inf(neg),
+            (true, false) => return Self::round(neg, 0, 0, false),
+            (false, false) => {}
+        }
+        let dividend = U256 { hi: ma, lo: 0 };
+        let (q, rem) = dividend.divmod_u128(mb);
+        Self::round256(neg, q, ea - eb - 128, rem != 0)
     }
 }
 
@@ -1588,6 +2066,7 @@ impl fmt::Display for Type {
             Type::F32 => "f32",
             Type::F64 => "f64",
             Type::F80 => "f80",
+            Type::F128 => "f128",
             Type::Ptr => "ptr",
             Type::Agg { size, align } => return write!(f, "agg({size}, align {align})"),
         })
@@ -1981,6 +2460,51 @@ mod tests {
         );
         assert_eq!(zero.compare(-zero), Some(std::cmp::Ordering::Equal));
         assert_eq!((zero / zero).compare(one), None);
+    }
+
+    #[test]
+    fn f128_arithmetic_rounds_once() {
+        let one = F128::from_int(false, 1);
+        let three = F128::from_int(false, 3);
+        assert_eq!(
+            F128::from_f64(1.5).0,
+            0x3FFF_8000_0000_0000_0000_0000_0000_0000
+        );
+        assert_eq!(
+            (F128::from_f64(1.5) + F128::from_f64(2.25)).0,
+            F128::from_f64(3.75).0
+        );
+        assert_eq!(
+            (F128::from_f64(1.5) * F128::from_f64(2.25)).0,
+            F128::from_f64(3.375).0
+        );
+        assert_eq!(
+            (F128::from_f64(2.25) / F128::from_f64(1.5)).0,
+            F128::from_f64(1.5).0
+        );
+        // 1/3: biased exponent 0x3FFD, fraction the repeating 01 pattern
+        let mut frac = 0u128;
+        for i in (0..112).step_by(2) {
+            frac |= 1 << i;
+        }
+        assert_eq!((one / three).0, (0x3FFDu128 << 112) | frac);
+        assert_eq!((one / three).to_f64(), 1.0 / 3.0);
+        let tiny = F128::round(false, 1, -16494, false);
+        assert_eq!(tiny.0, 1);
+        assert_eq!((tiny / F128::from_int(false, 2)).0, 0);
+        assert_eq!((tiny * F128::from_f64(1.5)).0, 2);
+        let zero = F128::from_int(false, 0);
+        assert_eq!((one / zero).0, F128::inf(false).0);
+        assert_eq!((zero / zero).0, F128::NAN.0);
+        assert_eq!(
+            (one + zero).compare(-zero),
+            Some(std::cmp::Ordering::Greater)
+        );
+        assert_eq!(zero.compare(-zero), Some(std::cmp::Ordering::Equal));
+        assert_eq!(F128::from_f64(-2.75).trunc_i128(), Some(-2));
+        assert_eq!(F128::from_f80(F80::from_f64(1.5)), F128::from_f64(1.5));
+        assert_eq!(F128::from_f64(1.5).to_f80(), F80::from_f64(1.5));
+        assert_eq!(F128::from_f64(0.1).to_f32(), 0.1f32);
     }
 
     #[test]

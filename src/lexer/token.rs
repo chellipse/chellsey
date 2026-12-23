@@ -174,6 +174,7 @@ pub enum FloatSuf {
     F32,
     F64,
     F32x,
+    F128,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -306,6 +307,10 @@ pub enum TokenKind {
         value: f64,
         suf: FloatSuf,
     },
+    // a `q`/`Q`/`f128`-suffixed floating constant: its binary128 bits
+    Float128Const {
+        bits: u128,
+    },
     // an `l`/`L`-suffixed floating constant: no `f64` holds its value;
     // `f64x` is the same value with `_Float64x` type instead of
     // `long double`
@@ -342,6 +347,7 @@ impl fmt::Display for TokenKind {
             Self::Ident { .. } => f.write_str("an identifier"),
             Self::IntConst { .. } => f.write_str("an integer constant"),
             Self::FloatConst { .. }
+            | Self::Float128Const { .. }
             | Self::LongDoubleConst { .. }
             | Self::ImaginaryConst { .. } => f.write_str("a floating constant"),
             Self::CharConst { .. } => f.write_str("a character constant"),
@@ -562,6 +568,7 @@ impl PPToken {
                 Err(self.err("`wb` (`_BitInt`) integer constants are TBD"))
             }
             ParsedPPNumber::Float { value, suf } => Ok(TokenKind::FloatConst { value, suf }),
+            ParsedPPNumber::Float128(bits) => Ok(TokenKind::Float128Const { bits }),
             ParsedPPNumber::LongDouble(value, f64x) => {
                 Ok(TokenKind::LongDoubleConst { value, f64x })
             }
@@ -577,6 +584,7 @@ impl PPToken {
                         return Err(self.err("`wb` (`_BitInt`) integer constants are TBD"));
                     }
                     ParsedPPNumber::Float { value, suf } => TokenKind::FloatConst { value, suf },
+                    ParsedPPNumber::Float128(bits) => TokenKind::Float128Const { bits },
                     ParsedPPNumber::LongDouble(value, f64x) => {
                         TokenKind::LongDoubleConst { value, f64x }
                     }
@@ -594,6 +602,7 @@ impl PPToken {
         match self.parse_pp_number()? {
             ParsedPPNumber::Int { value, unsigned, .. } => Ok((value, unsigned)),
             ParsedPPNumber::Float { .. }
+            | ParsedPPNumber::Float128(_)
             | ParsedPPNumber::LongDouble(..)
             | ParsedPPNumber::Imaginary(_) => {
                 Err(self.err("floating constant in `#if` expression"))
@@ -732,6 +741,10 @@ impl PPToken {
                     | "F32x"
                     | "f64x"
                     | "F64x"
+                    | "q"
+                    | "Q"
+                    | "f128"
+                    | "F128"
             ) {
                 let inner = self.convert_float(&format!("{body}{real}"), hex)?;
                 return Ok(ParsedPPNumber::Imaginary(Box::new(inner)));
@@ -743,6 +756,15 @@ impl PPToken {
             "f32" | "F32" => FloatSuf::F32,
             "f64" | "F64" => FloatSuf::F64,
             "f32x" | "F32x" => FloatSuf::F32x,
+            "q" | "Q" | "f128" | "F128" => {
+                let bits = if hex {
+                    let (m, e2, sticky) = self.hex_float_parts(body)?;
+                    crate::types::F128::round(false, m, e2, sticky).0
+                } else {
+                    decimal_to_f128(body).ok_or_else(|| self.err("invalid floating constant"))?
+                };
+                return Ok(ParsedPPNumber::Float128(bits));
+            }
             // rounded straight from the digits to the 64-bit significand;
             // `f64x` carries `_Float64x` type at the same representation
             "l" | "L" | "f64x" | "F64x" if hex => {
@@ -1230,6 +1252,74 @@ fn decimal_to_f80(s: &str) -> Option<F80> {
     Some(F80::round(false, q, -shift, !rem_zero))
 }
 
+fn decimal_to_f128(s: &str) -> Option<u128> {
+    let (mant, exp) = match s.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (s, None),
+    };
+    let (int_part, frac_part) = mant.split_once('.').unwrap_or((mant, ""));
+    let all_digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !all_digits(int_part)
+        || !all_digits(frac_part)
+    {
+        return None;
+    }
+    let mut e10: i64 = match exp {
+        None => 0,
+        Some(e) => {
+            let (neg, digits) = match e.as_bytes().first() {
+                Some(b'+') => (false, &e[1..]),
+                Some(b'-') => (true, &e[1..]),
+                _ => (false, e),
+            };
+            if digits.is_empty() || !all_digits(digits) {
+                return None;
+            }
+            let e = digits
+                .bytes()
+                .fold(0i64, |e, b| (e * 10 + i64::from(b - b'0')).min(1 << 20));
+            if neg { -e } else { e }
+        }
+    };
+    e10 -= frac_part.len() as i64;
+    let digits: Vec<u8> = int_part
+        .bytes()
+        .chain(frac_part.bytes())
+        .skip_while(|&b| b == b'0')
+        .map(|b| b - b'0')
+        .collect();
+    if digits.is_empty() {
+        return Some(crate::types::F128::round(false, 0, 0, false).0);
+    }
+    let magnitude = digits.len() as i64 + e10;
+    if magnitude > 5000 {
+        return Some(crate::types::F128::round(false, 1, 1 << 20, false).0);
+    }
+    if magnitude < -5000 {
+        return Some(crate::types::F128::round(false, 0, 0, false).0);
+    }
+    let mut num = Big::from_u32(0);
+    for &d in &digits {
+        num.mul_add(10, u32::from(d));
+    }
+    let mut den = Big::from_u32(1);
+    let scale = if e10 >= 0 { &mut num } else { &mut den };
+    for _ in 0..e10.unsigned_abs() {
+        scale.mul_add(10, 0);
+    }
+    // aim the quotient at 116..117 bits: 113 to keep, guard bits, and the
+    // remainder below them sticky
+    let shift = 116 - (num.bits() as i64 - den.bits() as i64);
+    if shift > 0 {
+        num.shl(shift as usize);
+    } else {
+        den.shl(shift.unsigned_abs() as usize);
+    }
+    let (q, rem_zero) = num.div_small_quotient(&den);
+    Some(crate::types::F128::round(false, q, -shift, !rem_zero).0)
+}
+
 // A little-endian base-2^32 natural number: just what `decimal_to_f80` needs.
 struct Big(Vec<u32>);
 
@@ -1304,7 +1394,9 @@ impl Big {
     // restoring binary long division, and whether it was exact.
     fn div_small_quotient(mut self, den: &Self) -> (u128, bool) {
         let mut q = 0u128;
-        for i in (0..72).rev() {
+        // 120 bits covers the binary128 aim (116) as well as f80's (67):
+        // higher iterations simply never subtract for the narrower aim.
+        for i in (0..120).rev() {
             let mut d = Self(den.0.clone());
             d.shl(i);
             if self.cmp(&d) != std::cmp::Ordering::Less {
@@ -1324,6 +1416,7 @@ enum ParsedIntLen {
 enum ParsedPPNumber {
     Int { value: u64, unsigned: bool, len: ParsedIntLen, decimal: bool },
     Float { value: f64, suf: FloatSuf },
+    Float128(u128),
     LongDouble(F80, bool),
     Imaginary(Box<ParsedPPNumber>),
 }

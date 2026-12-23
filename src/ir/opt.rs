@@ -507,7 +507,7 @@ fn lat_of(v: &Value, lat: &[Lat]) -> Lat {
     match *v {
         Value::Const(c) => Lat::Const(Scalar::Int(c)),
         Value::FConst(x) => Lat::Const(Scalar::Float(x)),
-        Value::F80Const(_) => Lat::Bottom,
+        Value::F80Const(_) | Value::F128Const(_) => Lat::Bottom,
         Value::Reg(r) => lat[r.0 as usize],
     }
 }

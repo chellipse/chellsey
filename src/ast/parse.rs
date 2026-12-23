@@ -1413,6 +1413,7 @@ impl Parser {
             | CType::Float64
             | CType::Float32x
             | CType::Float64x
+            | CType::Float128
                 if complex =>
             {
                 CType::Complex(Box::new(ty))
@@ -2944,9 +2945,14 @@ impl Parser {
                     FloatSuf::F32 => CType::Float32,
                     FloatSuf::F64 => CType::Float64,
                     FloatSuf::F32x => CType::Float32x,
+                    FloatSuf::F128 => unreachable!("q suffixes lex as Float128Const"),
                 };
                 self.consume(1);
                 Ok(Expr { kind: ExprKind::FloatLit { value, ty }, span: self.spanned(lo) })
+            }
+            TokenKind::Float128Const { bits } => {
+                self.consume(1);
+                Ok(Expr { kind: ExprKind::Float128Lit { bits }, span: self.spanned(lo) })
             }
             // GNU imaginary constant: its real value times `i`
             TokenKind::ImaginaryConst { real } => {
@@ -2964,6 +2970,7 @@ impl Parser {
                             FloatSuf::F32 => CType::Float32,
                             FloatSuf::F64 => CType::Float64,
                             FloatSuf::F32x => CType::Float32x,
+                            FloatSuf::F128 => unreachable!("q suffixes lex as Float128Const"),
                         };
                         ExprKind::FloatLit { value, ty }
                     }
@@ -2975,6 +2982,7 @@ impl Parser {
                             CType::LongDouble
                         },
                     },
+                    TokenKind::Float128Const { bits } => ExprKind::Float128Lit { bits },
                     _ => unreachable!("unexpected token inside ImaginaryConst"),
                 };
                 self.consume(1);
@@ -3203,6 +3211,7 @@ fn floatn_base(name: &str) -> Option<CType> {
         "_Float64" => CType::Float64,
         "_Float32x" => CType::Float32x,
         "_Float64x" => CType::Float64x,
+        "_Float128" | "__float128" => CType::Float128,
         _ => return None,
     })
 }

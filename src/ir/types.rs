@@ -22,6 +22,7 @@ pub enum Value {
     // exact in its type; at `f80` the widened value
     FConst(f64),
     F80Const(F80),
+    F128Const(u128),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -956,6 +957,7 @@ impl fmt::Display for Value {
             Value::Reg(id) => write!(f, "{id}"),
             Value::FConst(x) => write!(f, "{x:?}"),
             Value::F80Const(x) => write!(f, "{x}"),
+            Value::F128Const(b) => write!(f, "0x{b:032x}"),
         }
     }
 }

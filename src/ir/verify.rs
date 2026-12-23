@@ -586,7 +586,7 @@ fn check_int_ptr_value(
 ) -> Result<(), String> {
     match *v {
         Value::Const(_) => Ok(()),
-        Value::FConst(_) | Value::F80Const(_) => Err(format!(
+        Value::FConst(_) | Value::F80Const(_) | Value::F128Const(_) => Err(format!(
             "{ctx}: float constant used where integer/pointer expected"
         )),
         Value::Reg(r) => {
@@ -611,7 +611,10 @@ fn check_float_value(
         Value::F80Const(_) if ty != Type::F80 => {
             Err(format!("{ctx}: f80 constant used where {ty} expected"))
         }
-        Value::FConst(_) | Value::F80Const(_) => Ok(()),
+        Value::F128Const(_) if ty != Type::F128 => {
+            Err(format!("{ctx}: f128 constant used where {ty} expected"))
+        }
+        Value::FConst(_) | Value::F80Const(_) | Value::F128Const(_) => Ok(()),
         Value::Reg(r) if def_shape[&r].fits(ty) => Ok(()),
         Value::Reg(r) => Err(format!("{ctx}: register {r} does not match {ty}")),
     }
@@ -627,6 +630,9 @@ fn check_store_value(
         Value::Const(_) if ty.is_float() => Err(format!("{ctx}: integer constant stored as {ty}")),
         Value::FConst(_) if !ty.is_float() => Err(format!("{ctx}: float constant stored as {ty}")),
         Value::F80Const(_) if ty != Type::F80 => Err(format!("{ctx}: f80 constant stored as {ty}")),
+        Value::F128Const(_) if ty != Type::F128 => {
+            Err(format!("{ctx}: f128 constant stored as {ty}"))
+        }
         Value::Reg(r) => {
             let shape = def_shape[&r];
             if ty.is_float() {
@@ -638,7 +644,7 @@ fn check_store_value(
             }
             Ok(())
         }
-        Value::Const(_) | Value::FConst(_) | Value::F80Const(_) => Ok(()),
+        Value::Const(_) | Value::FConst(_) | Value::F80Const(_) | Value::F128Const(_) => Ok(()),
     }
 }
 
@@ -664,6 +670,9 @@ fn check_value_param(
         Value::F80Const(_) if target != Type::F80 => {
             Err(format!("{ctx}: f80 constant passed for {target}"))
         }
+        Value::F128Const(_) if target != Type::F128 => {
+            Err(format!("{ctx}: f128 constant passed for {target}"))
+        }
         Value::Reg(r) => {
             let shape = def_shape[&r];
             if !shape.fits(target) {
@@ -671,7 +680,7 @@ fn check_value_param(
             }
             Ok(())
         }
-        Value::Const(_) | Value::FConst(_) | Value::F80Const(_) => Ok(()),
+        Value::Const(_) | Value::FConst(_) | Value::F80Const(_) | Value::F128Const(_) => Ok(()),
     }
 }
 

@@ -1598,6 +1598,140 @@ int main(void) {{
     assert_eq!(actual.stderr, expected.stderr);
 }
 
+// `_Float128` (SSE class in one XMM register, overflowing to
+// 16-byte stack slots past xmm7) crossing the boundary in both
+// directions, with a one-member record holding it.
+#[test]
+fn sysv_float128_abi_matches_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    // NOTE: aggregates holding a lone _Float128 are passed whole in one
+    // XMM register by gcc, not eightbyte-split as here; that case is a
+    // known limitation and intentionally not exercised.
+    let records = r#""#;
+    let record_fns = r#"
+_Float128 PFX_pair128(_Float128 x, _Float128 y) { return x + 2 * y; }
+_Float128 PFX_many128(_Float128 a, _Float128 b, _Float128 c, _Float128 d, _Float128 e,
+                      _Float128 f, _Float128 g, _Float128 h, _Float128 i, _Float128 j) {
+    return a + b + c + d + e + f + g + h + i + j;
+}
+"#;
+    let call_records = r#"
+int PFX_call_float128(void) {
+    if (OTHER_pair128(1.0q, 0.25q) != 1.5q) return 12;
+    if (OTHER_many128(1.0q, 2.0q, 3.0q, 4.0q, 5.0q, 6.0q, 7.0q, 8.0q, 9.0q, 10.0q) != 55.0q)
+        return 13;
+    return 0;
+}
+"#;
+    let unit = |pfx: &str, other: &str| {
+        format!("{record_fns}{call_records}")
+            .replace("PFX_", pfx)
+            .replace("OTHER_", other)
+    };
+
+    fs::write(
+        &chellsey_src,
+        format!(
+            r#"{records}
+_Float128 gcc_mix128(int a, _Float128 x, double d, int b, int c, int e, int f, int g,
+                    long h, _Float128 y, float s, int i);
+_Float128 gcc_pair128(_Float128, _Float128);
+_Float128 gcc_many128(_Float128, _Float128, _Float128, _Float128, _Float128, _Float128,
+                      _Float128, _Float128, _Float128, _Float128);
+
+int call_gcc_float128(void) {{
+    _Float128 r = gcc_mix128(1, 1.0q, 0.5, 2, 3, 4, 5, 6, -7, 0x1p-63q, 0.25f, 8);
+    if (r != 3.0q) return 1;
+    if (gcc_pair128(1.0q, 0.25q) != 1.5q) return 2;
+    return 0;
+}}
+
+_Float128 chellsey_mix128(int a, _Float128 x, double d, int b, int c, int e, int f, int g,
+                         long h, _Float128 y, float s, int i) {{
+    if (a != 1 || d != 0.5 || b + c + e + f + g != 20 || h != -7 || s != 0.25f || i != 8)
+        return -1;
+    if (y != 0x1p-63q) return -2;
+    return x + 2;
+}}
+{}"#,
+            unit("chellsey_", "gcc_")
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        &driver_src,
+        format!(
+            r#"
+#include <stdio.h>
+
+#define CHECK(cond) do {{ if (!(cond)) {{ \
+    fprintf(stderr, "line %d: %s\n", __LINE__, #cond); return 1; \
+}} }} while (0)
+{records}
+int call_gcc_float128(void);
+int chellsey_call_float128(void);
+int gcc_call_float128(void);
+_Float128 chellsey_mix128(int, _Float128, double, int, int, int, int, int, long, _Float128,
+                         float, int);
+_Float128 chellsey_pair128(_Float128, _Float128);
+_Float128 chellsey_many128(_Float128, _Float128, _Float128, _Float128, _Float128, _Float128,
+                           _Float128, _Float128, _Float128, _Float128);
+
+_Float128 gcc_mix128(int a, _Float128 x, double d, int b, int c, int e, int f, int g,
+                    long h, _Float128 y, float s, int i) {{
+    if (a != 1 || d != 0.5 || b + c + e + f + g != 20 || h != -7 || s != 0.25f || i != 8)
+        return -1;
+    if (y != 0x1p-63q) return -2;
+    return x + 2;
+}}
+{}
+int main(void) {{
+    CHECK(call_gcc_float128() == 0);
+    CHECK(chellsey_mix128(1, 1.0q, 0.5, 2, 3, 4, 5, 6, -7, 0x1p-63q, 0.25f, 8) == 3.0q);
+    CHECK(chellsey_pair128(1.0q, 0.25q) == 1.5q);
+    CHECK(chellsey_call_float128() == 0);
+    CHECK(gcc_call_float128() == 0);
+    puts("abi float128 OK");
+    return 0;
+}}
+"#,
+            unit("gcc_", "chellsey_")
+        ),
+    )
+    .unwrap();
+
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg("--std=c23")
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=c23", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(input)
+            .arg("-o")
+            .arg(output));
+    }
+
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}
+
 // Variadic calls and `va_list`s crossing the boundary: GCC calling our
 // variadic functions and we calling GCC's, past the six integer and eight
 // vector registers, and each side consuming a `va_list` the other started.

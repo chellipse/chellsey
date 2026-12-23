@@ -46,6 +46,8 @@ pub enum Value {
     FConst(f64),
     // an `f80` immediate, for values no `f64` holds
     F80Const(F80),
+    // a binary128 immediate (its stored bits, for values no `f64` holds)
+    F128Const(u128),
 }
 
 /// One instruction, carrying its source location (HIR-SRC-1) so the
@@ -647,6 +649,7 @@ impl fmt::Display for Value {
             // `{:?}` keeps the `.0` that tells `1.0` from the integer `1`
             Value::FConst(x) => write!(f, "{x:?}"),
             Value::F80Const(x) => write!(f, "{x}"),
+            Value::F128Const(b) => write!(f, "0x{b:032x}"),
         }
     }
 }

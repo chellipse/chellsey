@@ -73,6 +73,7 @@ pub enum CType {
     Float64,
     Float32x,
     Float64x,
+    Float128,
     // a complex type (6.2.5p11) of its unqualified corresponding real type
     // `Float`, `Double` or `LongDouble`: laid out as an array of two of
     // them, the real part first (6.2.5p13)
@@ -166,6 +167,7 @@ impl RecordDef {
                     | CType::Float64
                     | CType::Float32x
                     | CType::Float64x
+                    | CType::Float128
                     | CType::Complex(_)
             )
     }
@@ -696,7 +698,7 @@ impl CType {
             CType::Float | CType::Float32 => scalar(4)?,
             CType::Double | CType::Float64 | CType::Float32x | CType::Ptr(_) => scalar(8)?,
             // x87 extended: 10 value bytes padded to 16 (psABI §3.1.2)
-            CType::LongDouble | CType::Float64x => scalar(16)?,
+            CType::LongDouble | CType::Float64x | CType::Float128 => scalar(16)?,
             CType::Complex(real) => {
                 let part = real.layout()?;
                 Layout { size: 2 * part.size, align: part.align }
@@ -829,6 +831,7 @@ impl CType {
                 | CType::Float64
                 | CType::Float32x
                 | CType::Float64x
+                | CType::Float128
                 | CType::Complex(_)
                 | CType::Ptr(_)
                 | CType::Array(..)
@@ -871,6 +874,7 @@ impl CType {
                 | CType::Float64
                 | CType::Float32x
                 | CType::Float64x
+                | CType::Float128
                 | CType::Complex(_)
         )
     }
@@ -1193,6 +1197,7 @@ impl fmt::Display for CType {
             CType::Float64 => f.write_str("_Float64")?,
             CType::Float32x => f.write_str("_Float32x")?,
             CType::Float64x => f.write_str("_Float64x")?,
+            CType::Float128 => f.write_str("_Float128")?,
             CType::Complex(real) => write!(f, "{real} _Complex")?,
             CType::Record(r) => write!(f, "{r}")?,
             CType::Enum(e) => write!(f, "{e}")?,
@@ -1730,6 +1735,8 @@ pub enum ExprKind {
     // an `L`-suffixed floating constant, of type `long double`
     // (or `_Float64x` for an `f64x` suffix, same representation)
     LongDoubleLit { value: F80, ty: CType },
+    // a `q`/`Q`/`f128`-suffixed floating constant: its binary128 bits
+    Float128Lit { bits: u128 },
     // a GNU imaginary constant (`2.0i`): `real` (a `FloatLit` or
     // `LongDoubleLit`) times `i`, of the corresponding complex type;
     // `extension` if written inside GNU `__extension__`

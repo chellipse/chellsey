@@ -242,6 +242,7 @@ fn libgcc_complex_decl(op: FBinOp, real: ScalarTy) -> FuncDecl {
                 _ => CType::Float32x,
             },
         ),
+        ScalarTy::Float128 => ("", CType::Float128),
         _ => (
             "x",
             match real {
@@ -349,6 +350,7 @@ fn abi_param(ty: ScalarTy) -> AbiParam {
         ScalarTy::LongDouble | ScalarTy::Float64x => {
             AbiParam::wide(Type::F80).expect("f80 is a wide ABI slot")
         }
+        ScalarTy::Float128 => AbiParam::wide(Type::F128).expect("f128 is a wide ABI slot"),
         ScalarTy::Int(i) => {
             let sign = if i.is_signed() {
                 Signedness::Signed
@@ -481,7 +483,12 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
             let size = scalar.layout().expect("members are complete").size;
             let float = matches!(
                 scalar,
-                CType::Float | CType::Double | CType::Float32 | CType::Float64 | CType::Float32x
+                CType::Float
+                    | CType::Double
+                    | CType::Float32
+                    | CType::Float64
+                    | CType::Float32x
+                    | CType::Float128
             );
             for b in offset..(offset + size).min(16) {
                 // a `long double` claims its padding too (X87, X87UP)
@@ -1815,6 +1822,9 @@ impl<'a> FnGen<'a> {
         if from.machine_ty() == to.machine_ty() {
             return val;
         }
+        if to == ScalarTy::Float128 || from == ScalarTy::Float128 {
+            return self.convert_float128(items, val, from, to, span);
+        }
         let u64_ty = |ty: ScalarTy| matches!(ty.int(), Some(i) if i.bits() == 64 && !i.is_signed());
         let kind = match (from.is_float(), to) {
             // to `bool`: the `!= 0` test, not a truncation (6.3.1.2)
@@ -1877,6 +1887,18 @@ impl<'a> FnGen<'a> {
         ty: ScalarTy,
         span: &Span,
     ) -> Value {
+        if ty == ScalarTy::Float128 {
+            return self
+                .tf_call(
+                    items,
+                    "__netf2",
+                    &[ScalarTy::Float128, ScalarTy::Float128],
+                    Some(ScalarTy::Int(IntTy::Int)),
+                    vec![val, Value::F128Const(0)],
+                    span,
+                )
+                .expect("tf compare returns a value");
+        }
         let dst = self.new_temp();
         let kind = if ty.is_float() {
             InstKind::FCmp {
@@ -1958,6 +1980,17 @@ impl<'a> FnGen<'a> {
         ty: ScalarTy,
         span: &Span,
     ) -> Value {
+        if ty == ScalarTy::Float128 {
+            let name = match op {
+                FBinOp::Add => "__addtf3",
+                FBinOp::Sub => "__subtf3",
+                FBinOp::Mul => "__multf3",
+                FBinOp::Div => "__divtf3",
+            };
+            return self
+                .tf_call(items, name, &[ty, ty], Some(ty), vec![lhs, rhs], span)
+                .expect("tf binop returns a value");
+        }
         let dst = self.new_temp();
         self.emit(
             items,
@@ -2858,8 +2891,21 @@ impl<'a> FnGen<'a> {
             ValExprKind::IntLit(v) => Value::Const(*v),
             ValExprKind::FloatLit(v) => Value::FConst(*v),
             ValExprKind::LongDoubleLit(v) => Value::F80Const(*v),
+            ValExprKind::Float128Lit(b) => Value::F128Const(*b),
             ValExprKind::FloatNeg(expr) => {
                 let v = self.val(items, expr);
+                if ty == ScalarTy::Float128 {
+                    return self
+                        .tf_call(
+                            items,
+                            "__subtf3",
+                            &[ScalarTy::Float128, ScalarTy::Float128],
+                            Some(ScalarTy::Float128),
+                            vec![Value::F128Const(0), v],
+                            span,
+                        )
+                        .expect("tf negation returns a value");
+                }
                 let dst = self.new_temp();
                 let mty = ty.machine_ty();
                 self.emit(
@@ -2877,6 +2923,9 @@ impl<'a> FnGen<'a> {
             ValExprKind::FloatCmp { pred, lhs, rhs } => {
                 let l = self.val(items, lhs);
                 let r = self.val(items, rhs);
+                if lhs.ty() == ScalarTy::Float128 {
+                    return self.tf_cmp(items, *pred, l, r, span);
+                }
                 let dst = self.new_temp();
                 self.emit(
                     items,
@@ -4181,6 +4230,204 @@ impl<'a> FnGen<'a> {
         let env = self.place_addr(items, &HirPlace::Slot(slot), span);
         self.atomic_fenv(items, AtomicFenv::Hold, env, span);
         env
+    }
+
+    // A libgcc soft-float helper call for `_Float128` arithmetic,
+    // comparison, or conversion: `params`/`ret` are the C scalar types
+    // of the helper's arguments and result.
+    fn tf_call(
+        &mut self,
+        items: &mut Vec<Item>,
+        name: &str,
+        params: &[ScalarTy],
+        ret: Option<ScalarTy>,
+        args: Vec<Value>,
+        span: &Span,
+    ) -> Option<Value> {
+        let sig = Signature {
+            params: params.iter().map(|t| abi_param(*t)).collect(),
+            ret: ret.map(abi_param),
+            variadic: false,
+        };
+        let callee = Callee::Direct(self.runtime.id(external_decl(name, sig.clone())), sig);
+        let dst = ret.map(|_| self.new_temp());
+        self.emit(
+            items,
+            InstKind::Call { dst, callee, args, varargs: Vec::new() },
+            span,
+        );
+        dst.map(Value::Temp)
+    }
+
+    // A `_Float128` comparison through libgcc's `__*tf2` helpers:
+    // they return a three-way -1/0/1 (except `__netf2`, a boolean),
+    // converted here to the 0/1 an `FCmp` temp holds.
+    fn tf_cmp(
+        &mut self,
+        items: &mut Vec<Item>,
+        pred: FPred,
+        l: Value,
+        r: Value,
+        span: &Span,
+    ) -> Value {
+        let tf = ScalarTy::Float128;
+        let i32ty = ScalarTy::Int(IntTy::Int);
+        match pred {
+            FPred::OEq => self.tf_cmp0(items, IPred::Eq, "__eqtf2", l, r, span),
+            FPred::UNe => self
+                .tf_call(items, "__netf2", &[tf, tf], Some(i32ty), vec![l, r], span)
+                .expect("tf comparison returns a value"),
+            FPred::OLt | FPred::QLt => self.tf_cmp0(items, IPred::SLt, "__lttf2", l, r, span),
+            FPred::OLe | FPred::QLe => self.tf_cmp0(items, IPred::SLe, "__letf2", l, r, span),
+            FPred::OGt | FPred::QGt => self.tf_cmp0(items, IPred::SGt, "__gttf2", l, r, span),
+            FPred::OGe | FPred::QGe => self.tf_cmp0(items, IPred::SGe, "__getf2", l, r, span),
+            FPred::ONe => {
+                // ordered-and-unequal: unequal and ordered (`__eqtf2(l,l)` is 0)
+                let ne = self
+                    .tf_call(items, "__netf2", &[tf, tf], Some(i32ty), vec![l, r], span)
+                    .expect("tf comparison returns a value");
+                let ordered = self.tf_cmp0(items, IPred::Eq, "__eqtf2", l, l, span);
+                let dst = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::IBin {
+                        dst,
+                        op: IBinOp::And,
+                        lhs: ne,
+                        rhs: ordered,
+                        ty: Type::I64,
+                        flags: UbFlags::default(),
+                    },
+                    span,
+                );
+                Value::Temp(dst)
+            }
+            FPred::Uno => self.tf_cmp0(items, IPred::Ne, "__eqtf2", l, l, span),
+        }
+    }
+
+    fn tf_cmp0(
+        &mut self,
+        items: &mut Vec<Item>,
+        pred: IPred,
+        helper: &str,
+        l: Value,
+        r: Value,
+        span: &Span,
+    ) -> Value {
+        let tf = ScalarTy::Float128;
+        let v = self
+            .tf_call(
+                items,
+                helper,
+                &[tf, tf],
+                Some(ScalarTy::Int(IntTy::Int)),
+                vec![l, r],
+                span,
+            )
+            .expect("tf comparison returns a value");
+        let dst = self.new_temp();
+        self.emit(
+            items,
+            InstKind::ICmp { dst, pred, lhs: v, rhs: Value::Const(0), ty: Type::I64 },
+            span,
+        );
+        Value::Temp(dst)
+    }
+
+    // Conversions to or from `_Float128` through libgcc's conversion
+    // helpers, with constant folds where the value is already known.
+    fn convert_float128(
+        &mut self,
+        items: &mut Vec<Item>,
+        val: Value,
+        from: ScalarTy,
+        to: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        let tf = ScalarTy::Float128;
+        if to == tf {
+            return match val {
+                Value::F128Const(_) => val,
+                Value::FConst(x) => Value::F128Const(crate::types::F128::from_f64(x).0),
+                Value::F80Const(x) => Value::F128Const(crate::types::F128::from_f80(x).0),
+                Value::Const(c) => {
+                    let (neg, mag) = match from.int() {
+                        Some(i) if i.is_signed() && c < 0 => (true, c.unsigned_abs()),
+                        _ => (false, c as u64),
+                    };
+                    Value::F128Const(crate::types::F128::from_int(neg, mag).0)
+                }
+                Value::Temp(_) => {
+                    let name = match from {
+                        ScalarTy::Int(i) if i.bits() <= 32 => {
+                            if i.is_signed() {
+                                "__floatsitf"
+                            } else {
+                                "__floatunsitf"
+                            }
+                        }
+                        ScalarTy::Int(i) => {
+                            if i.is_signed() {
+                                "__floatditf"
+                            } else {
+                                "__floatunditf"
+                            }
+                        }
+                        ScalarTy::Float | ScalarTy::Float32 => "__extendsftf2",
+                        ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => {
+                            "__extenddftf2"
+                        }
+                        _ => "__extendxftf2",
+                    };
+                    self.tf_call(items, name, &[from], Some(tf), vec![val], span)
+                        .expect("conversion to _Float128 returns a value")
+                }
+            };
+        }
+        // from _Float128
+        if let Value::F128Const(b) = val {
+            let x = crate::types::F128(b);
+            return match to {
+                ScalarTy::Float | ScalarTy::Float32 => Value::FConst(f64::from(x.to_f32())),
+                ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => {
+                    Value::FConst(x.to_f64())
+                }
+                ScalarTy::LongDouble | ScalarTy::Float64x => Value::F80Const(x.to_f80()),
+                ScalarTy::Int(i) => match x.trunc_i128() {
+                    Some(t) if i.bits() >= 64 => Value::Const(t as i64),
+                    _ => Value::Const(0),
+                },
+                _ => {
+                    let _ = x;
+                    unreachable!("convert_float128 target is scalar")
+                }
+            };
+        }
+        let (name, ret) = match to {
+            ScalarTy::Float | ScalarTy::Float32 => ("__trunctfsf2", to),
+            ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => ("__trunctfdf2", to),
+            ScalarTy::LongDouble | ScalarTy::Float64x => ("__trunctfxf2", to),
+            ScalarTy::Int(i) if i.bits() <= 32 => (
+                if i.is_signed() {
+                    "__fixtfsi"
+                } else {
+                    "__fixunstfsi"
+                },
+                to,
+            ),
+            ScalarTy::Int(i) => (
+                if i.is_signed() {
+                    "__fixtfdi"
+                } else {
+                    "__fixunstfdi"
+                },
+                to,
+            ),
+            _ => unreachable!("convert_float128 target is scalar"),
+        };
+        self.tf_call(items, name, &[tf], Some(ret), vec![val], span)
+            .expect("conversion from _Float128 returns a value")
     }
 
     // libgcc's complex `*` or `/` of `a+bi` and `c+di`: the address of

@@ -496,5 +496,6 @@ fn value(v: &hir::Value) -> Value {
         hir::Value::Temp(t) => Value::Reg(RegId(t.0)),
         hir::Value::FConst(x) => Value::FConst(*x),
         hir::Value::F80Const(x) => Value::F80Const(*x),
+        hir::Value::F128Const(b) => Value::F128Const(*b),
     }
 }

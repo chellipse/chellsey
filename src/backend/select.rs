@@ -1157,14 +1157,14 @@ fn vcfg_int_ty(ty: Type) -> bool {
 // A scalar type the virtual slice carries: integer/pointer, f32/f64, or
 // f80 (x87 values live in wide homes and move through the x87 stack).
 fn vcfg_scalar_ty(ty: Type) -> bool {
-    vcfg_int_ty(ty) || matches!(ty, Type::F32 | Type::F64 | Type::F80)
+    vcfg_int_ty(ty) || matches!(ty, Type::F32 | Type::F64 | Type::F80 | Type::F128)
 }
 
 // Register classes by defining instruction result type: f32/f64 are XMM,
 // f80 is x87, everything else (including 0/1 comparisons) is a GPR.
 fn class_of(ty: Type) -> VClass {
     match ty {
-        Type::F32 | Type::F64 => VClass::Xmm,
+        Type::F32 | Type::F64 | Type::F128 => VClass::Xmm,
         Type::F80 => VClass::X87,
         _ => VClass::Gpr,
     }
@@ -1191,6 +1191,7 @@ fn voperand(value: &Value, classes: &HashMap<RegId, VClass>) -> Option<VOperand>
         Value::Const(c) => Some(VOperand::Const(c)),
         Value::FConst(x) => Some(VOperand::FConst(x)),
         Value::F80Const(x) => Some(VOperand::F80Const(x)),
+        Value::F128Const(b) => Some(VOperand::F128Const(b)),
         Value::Reg(reg) => Some(VOperand::Reg(VReg {
             idx: reg.0,
             class: classes.get(&reg).copied().unwrap_or(VClass::Gpr),
@@ -2016,6 +2017,12 @@ impl VFuncSel<'_> {
             code.push(MInst::Fld { addr: src, fmt: X87Mem::F80 });
             code.push(MInst::Fstp { addr, fmt: X87Mem::F80 });
         }
+        for (i, offset) in self.plan.float128_stack_args() {
+            let addr = self.local_mem(SlotId(i as u32))?;
+            let src = Mem::Incoming(self.frame.incoming_x87(offset));
+            code.push(MInst::FLoad { dst: Xmm::X0, addr: src, width: FloatWidth::F128 });
+            code.push(MInst::FStore { addr, src: Xmm::X0, width: FloatWidth::F128 });
+        }
         // Register aggregates land eightbyte by eightbyte in their slots;
         // the hidden return-storage pointer is kept for `ret`.
         for (i, loc) in self.plan.args().iter().enumerate() {
@@ -2217,7 +2224,7 @@ impl VFuncSel<'_> {
                 }),
                 AllocLoc::Xmm(x) => code.push(MInst::MovqFromXmm { dst: reg, src: x }),
             },
-            VOperand::FConst(_) | VOperand::F80Const(_) => {
+            VOperand::FConst(_) | VOperand::F80Const(_) | VOperand::F128Const(_) => {
                 return Err(diag(
                     &self.func.span,
                     "internal: float constant used as a GPR operand",
@@ -2271,6 +2278,10 @@ impl VFuncSel<'_> {
                     code.push(MInst::MovqToXmm { dst, src: g });
                 }
             },
+            VOperand::F128Const(b) => {
+                let addr = self.materialize_f128(b, code)?;
+                code.push(MInst::FLoad { dst, addr, width: FloatWidth::F128 });
+            }
             VOperand::Const(_) | VOperand::F80Const(_) => {
                 return Err(diag(
                     &self.func.span,
@@ -2310,6 +2321,15 @@ impl VFuncSel<'_> {
                 "internal: x87 operation without a scratch slot",
             )
         })
+    }
+
+    fn materialize_f128(&self, bits: u128, code: &mut Vec<MInst>) -> Result<Mem> {
+        let (lo, hi) = (self.x87_scratch(0)?, self.x87_scratch(8)?);
+        code.push(MInst::MovImm { dst: Reg::Rax, imm: bits as i64 });
+        code.push(MInst::Store { addr: lo, src: Reg::Rax, width: ScalarWidth::B8 });
+        code.push(MInst::MovImm { dst: Reg::Rax, imm: (bits >> 64) as i64 });
+        code.push(MInst::Store { addr: hi, src: Reg::Rax, width: ScalarWidth::B8 });
+        Ok(lo)
     }
 
     fn materialize_f80(&self, x: F80, code: &mut Vec<MInst>) -> Result<Mem> {
@@ -2650,7 +2670,10 @@ impl VFuncSel<'_> {
         code.push(MInst::JmpCc { cc: Cc::E, target: skip });
         for (k, &reg) in SysV64::SSE_ARG_REGS.iter().enumerate() {
             let disp = SysV64::REG_SAVE_GP_END + SysV64::REG_SAVE_FP_SLOT * k as u32;
-            code.push(MInst::FStore { addr: at(disp), src: reg, width: FloatWidth::F64 });
+            // Full-register stores: a `_Float128` variadic argument
+            // occupies the whole 16-byte save slot, and narrower floats
+            // read only their low bits back out of it.
+            code.push(MInst::FStore { addr: at(disp), src: reg, width: FloatWidth::F128 });
         }
         code.push(MInst::Label(skip));
     }
@@ -2728,6 +2751,7 @@ impl VFuncSel<'_> {
                 .collect(),
             ArgLoc::Stack { .. }
             | ArgLoc::X87 { .. }
+            | ArgLoc::Float128Stack { .. }
             | ArgLoc::AggStack { .. }
             | ArgLoc::AggEmpty => Vec::new(),
         };
@@ -3426,6 +3450,40 @@ impl VFuncSel<'_> {
                 code.push(MInst::Fld { addr, fmt: X87Mem::F80 });
                 self.fstp_result(*dst, code)
             }
+            VInstKind::Load { dst, slot, ty, .. } if *ty == Type::F128 => {
+                use super::regalloc::AllocLoc;
+                if let Some(&(ploc, _)) = self.precolored.get(slot) {
+                    match (self.loc_of(*dst), ploc) {
+                        (AllocLoc::Xmm(x), AllocLoc::Xmm(a)) => {
+                            if x != a {
+                                code.push(MInst::FMov { dst: x, src: a, width: FloatWidth::F128 });
+                            }
+                        }
+                        (AllocLoc::Spill(_), AllocLoc::Xmm(a)) => {
+                            let addr = self.home(*dst)?;
+                            code.push(MInst::FStore { addr, src: a, width: FloatWidth::F128 });
+                        }
+                        _ => return Err(diag(span, "internal: _Float128 parameter home mismatch")),
+                    }
+                    return Ok(());
+                }
+                let addr = self.body_local_mem_at(*slot, 0, code)?;
+                match self.loc_of(*dst) {
+                    AllocLoc::Xmm(x) => {
+                        code.push(MInst::FLoad { dst: x, addr, width: FloatWidth::F128 })
+                    }
+                    _ => {
+                        code.push(MInst::FLoad { dst: Xmm::X0, addr, width: FloatWidth::F128 });
+                        let dst_addr = self.home(*dst)?;
+                        code.push(MInst::FStore {
+                            addr: dst_addr,
+                            src: Xmm::X0,
+                            width: FloatWidth::F128,
+                        });
+                    }
+                }
+                Ok(())
+            }
             VInstKind::Load { dst, slot, ty, signed } => {
                 use super::regalloc::AllocLoc;
                 let mode = mem_load_mode(*ty, *signed)
@@ -3491,6 +3549,12 @@ impl VFuncSel<'_> {
                 self.fld_operand(val, Type::F80, code)?;
                 let addr = self.body_local_mem_at(*slot, 0, code)?;
                 code.push(MInst::Fstp { addr, fmt: X87Mem::F80 });
+                Ok(())
+            }
+            VInstKind::Store { slot, val, ty } if *ty == Type::F128 => {
+                self.load_xmm_operand(val, FloatWidth::F128, Xmm::X0, code)?;
+                let addr = self.body_local_mem_at(*slot, 0, code)?;
+                code.push(MInst::FStore { addr, src: Xmm::X0, width: FloatWidth::F128 });
                 Ok(())
             }
             VInstKind::Store { slot, val, ty } => {
@@ -3595,6 +3659,29 @@ impl VFuncSel<'_> {
                 code.push(MInst::Fld { addr: mem, fmt: X87Mem::F80 });
                 self.fstp_result(*dst, code)
             }
+            VInstKind::LoadPtr { dst, addr, ty, .. } if *ty == Type::F128 => {
+                use super::regalloc::AllocLoc;
+                let mem = self.ptr_mem(addr, (bi, ii), code)?;
+                match self.loc_of(*dst) {
+                    AllocLoc::Xmm(x) => {
+                        code.push(MInst::FLoad { dst: x, addr: mem, width: FloatWidth::F128 })
+                    }
+                    _ => {
+                        code.push(MInst::FLoad {
+                            dst: Xmm::X0,
+                            addr: mem,
+                            width: FloatWidth::F128,
+                        });
+                        let dst_addr = self.home(*dst)?;
+                        code.push(MInst::FStore {
+                            addr: dst_addr,
+                            src: Xmm::X0,
+                            width: FloatWidth::F128,
+                        });
+                    }
+                }
+                Ok(())
+            }
             VInstKind::LoadPtr { dst, addr, ty, signed } => {
                 use super::regalloc::AllocLoc;
                 let mode = mem_load_mode(*ty, *signed)
@@ -3610,6 +3697,12 @@ impl VFuncSel<'_> {
                         self.store_result(*dst, Reg::Rax, code)?;
                     }
                 }
+                Ok(())
+            }
+            VInstKind::StorePtr { addr, val, ty } if *ty == Type::F128 => {
+                self.load_xmm_operand(val, FloatWidth::F128, Xmm::X0, code)?;
+                let mem = self.ptr_mem(addr, (bi, ii), code)?;
+                code.push(MInst::FStore { addr: mem, src: Xmm::X0, width: FloatWidth::F128 });
                 Ok(())
             }
             VInstKind::StorePtr { addr, val, ty } if *ty == Type::F80 => {
@@ -3691,6 +3784,7 @@ impl VFuncSel<'_> {
                 let mask = match fwidth(*ty, span)? {
                     FloatWidth::F32 => 0x8000_0000,
                     FloatWidth::F64 => i64::MIN,
+                    FloatWidth::F128 => 0,
                 };
                 self.load_bits_operand(val, *ty, Reg::Rax, span, code)?;
                 code.push(MInst::MovImm { dst: Reg::Rcx, imm: mask });
@@ -3751,6 +3845,11 @@ impl VFuncSel<'_> {
                     let addr = Mem::Outgoing(self.frame.outgoing_x87(offset));
                     code.push(MInst::Fstp { addr, fmt: X87Mem::F80 });
                 }
+                for (i, offset) in call_plan.float128_stack_args() {
+                    self.load_xmm_operand(&args[i], FloatWidth::F128, Xmm::X0, code)?;
+                    let addr = Mem::Outgoing(self.frame.outgoing_x87(offset));
+                    code.push(MInst::FStore { addr, src: Xmm::X0, width: FloatWidth::F128 });
+                }
                 for (i, slot, pass) in call_plan.stack_args() {
                     self.load_bits_operand(&args[i], params[i].ty(), Reg::Rax, span, code)?;
                     emit_pass_norm(Reg::Rax, pass, code);
@@ -3801,11 +3900,14 @@ impl VFuncSel<'_> {
                             VOperand::Reg(src) => match self.loc_of(*src) {
                                 AllocLoc::Xmm(x) => {
                                     if x != reg {
-                                        xmm_moves.push((MoveLoc::Xmm(reg), MoveLoc::Xmm(x)));
+                                        xmm_moves.push((
+                                            MoveLoc::Xmm(reg, width),
+                                            MoveLoc::Xmm(x, width),
+                                        ));
                                     }
                                 }
                                 AllocLoc::Spill(slot) => xmm_moves.push((
-                                    MoveLoc::Xmm(reg),
+                                    MoveLoc::Xmm(reg, width),
                                     MoveLoc::Spill(self.frame.spill(slot).disp()),
                                 )),
                                 AllocLoc::Gpr(_) => deferred_xmm.push((args[i], reg, width)),
@@ -4438,9 +4540,10 @@ impl VFuncSel<'_> {
         for (arg, param) in edge.args.iter().zip(params) {
             match arg {
                 VOperand::Reg(src) => {
-                    let dst =
-                        self.move_loc_of(VReg { idx: param.reg.0, class: class_of(param.ty) });
-                    let src = self.move_loc_of(*src);
+                    let width = FloatWidth::from_type(param.ty).unwrap_or(FloatWidth::F64);
+                    let dst = self
+                        .move_loc_of(VReg { idx: param.reg.0, class: class_of(param.ty) }, width);
+                    let src = self.move_loc_of(*src, width);
                     if dst != src {
                         pending.push((dst, src));
                     }
@@ -4498,6 +4601,14 @@ impl VFuncSel<'_> {
                     self.load_xmm_operand(value, width, Xmm::X0, code)?;
                     code.push(MInst::FStore { addr: dst, src: Xmm::X0, width });
                 }
+                (AllocLoc::Xmm(x), VOperand::F128Const(_)) => {
+                    self.load_xmm_operand(value, FloatWidth::F128, x, code)?;
+                }
+                (AllocLoc::Spill(_), VOperand::F128Const(_)) => {
+                    let dst = self.home(preg)?;
+                    self.load_xmm_operand(value, FloatWidth::F128, Xmm::X0, code)?;
+                    code.push(MInst::FStore { addr: dst, src: Xmm::X0, width: FloatWidth::F128 });
+                }
                 (_, VOperand::F80Const(x)) => {
                     let dst = self.home(preg)?;
                     let at = self.materialize_f80(*x, code)?;
@@ -4515,11 +4626,11 @@ impl VFuncSel<'_> {
         Ok(())
     }
 
-    fn move_loc_of(&self, reg: VReg) -> MoveLoc {
+    fn move_loc_of(&self, reg: VReg, width: FloatWidth) -> MoveLoc {
         use super::regalloc::AllocLoc;
         match self.loc_of(reg) {
             AllocLoc::Gpr(r) => MoveLoc::Gpr(r),
-            AllocLoc::Xmm(x) => MoveLoc::Xmm(x),
+            AllocLoc::Xmm(x) => MoveLoc::Xmm(x, width),
             AllocLoc::Spill(slot) => MoveLoc::Spill(self.frame.spill(slot).disp()),
         }
     }
@@ -4532,13 +4643,15 @@ impl VFuncSel<'_> {
                     code.push(MInst::MovRR { dst: d, src: s });
                 }
             }
-            (MoveLoc::Xmm(d), MoveLoc::Xmm(s)) => {
+            (MoveLoc::Xmm(d, w), MoveLoc::Xmm(s, _)) => {
                 if d != s {
-                    code.push(MInst::FMov { dst: d, src: s, width: FloatWidth::F64 });
+                    code.push(MInst::FMov { dst: d, src: s, width: w });
                 }
             }
-            (MoveLoc::Gpr(d), MoveLoc::Xmm(s)) => code.push(MInst::MovqFromXmm { dst: d, src: s }),
-            (MoveLoc::Xmm(d), MoveLoc::Gpr(s)) => code.push(MInst::MovqToXmm { dst: d, src: s }),
+            (MoveLoc::Gpr(d), MoveLoc::Xmm(s, _)) => {
+                code.push(MInst::MovqFromXmm { dst: d, src: s })
+            }
+            (MoveLoc::Xmm(d, _), MoveLoc::Gpr(s)) => code.push(MInst::MovqToXmm { dst: d, src: s }),
             (MoveLoc::Gpr(d), MoveLoc::Spill(off)) => code.push(MInst::Load {
                 dst: d,
                 addr: Mem::Frame(FrameOffset::new(off)),
@@ -4549,15 +4662,15 @@ impl VFuncSel<'_> {
                 src: s,
                 width: SPILL_WIDTH,
             }),
-            (MoveLoc::Xmm(d), MoveLoc::Spill(off)) => code.push(MInst::FLoad {
+            (MoveLoc::Xmm(d, w), MoveLoc::Spill(off)) => code.push(MInst::FLoad {
                 dst: d,
                 addr: Mem::Frame(FrameOffset::new(off)),
-                width: FloatWidth::F64,
+                width: w,
             }),
-            (MoveLoc::Spill(off), MoveLoc::Xmm(s)) => code.push(MInst::FStore {
+            (MoveLoc::Spill(off), MoveLoc::Xmm(s, w)) => code.push(MInst::FStore {
                 addr: Mem::Frame(FrameOffset::new(off)),
                 src: s,
-                width: FloatWidth::F64,
+                width: w,
             }),
             (MoveLoc::Spill(d), MoveLoc::Spill(s)) => {
                 code.push(MInst::Load {
@@ -4855,7 +4968,7 @@ fn sig_mentions_f80(sig: &Signature) -> bool {
     sig.params
         .iter()
         .chain(&sig.ret)
-        .any(|p| p.ty() == Type::F80)
+        .any(|p| matches!(p.ty(), Type::F80 | Type::F128))
 }
 
 // Whether selecting `kind` may use the x87 scratch slot.
@@ -4867,16 +4980,21 @@ fn mentions_f80(kind: &InstKind, decls: &IdTable<FuncId, FuncDecl>) -> bool {
         | InstKind::Load { ty, .. }
         | InstKind::Store { ty, .. }
         | InstKind::LoadPtr { ty, .. }
-        | InstKind::StorePtr { ty, .. } => *ty == Type::F80,
+        | InstKind::StorePtr { ty, .. } => matches!(*ty, Type::F80 | Type::F128),
         InstKind::Convert { kind, .. } => {
             let (from, to) = kind.float_sides();
-            from == Some(Type::F80) || to == Some(Type::F80)
+            matches!(
+                (from, to),
+                (Some(Type::F80 | Type::F128), _) | (_, Some(Type::F80 | Type::F128))
+            )
         }
         InstKind::Call { callee, varargs, .. } => {
             callee.sig(decls).is_some_and(sig_mentions_f80)
-                || varargs.iter().any(|p| p.ty() == Type::F80)
+                || varargs
+                    .iter()
+                    .any(|p| matches!(p.ty(), Type::F80 | Type::F128))
         }
-        _ => false,
+        _ => kind.uses().any(|v| matches!(v, Value::F128Const(_))),
     }
 }
 

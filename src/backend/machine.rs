@@ -250,6 +250,9 @@ impl X87Mem {
         match width {
             FloatWidth::F32 => Self::F32,
             FloatWidth::F64 => Self::F64,
+            // `_Float128` never travels the x87 stack; conversions to it
+            // are libgcc calls, so this is unreachable in practice.
+            FloatWidth::F128 => Self::F80,
         }
     }
 
@@ -279,6 +282,8 @@ fn sse_prefix(width: FloatWidth) -> (u8, &'static str) {
     match width {
         FloatWidth::F32 => (0xF3, "ss"),
         FloatWidth::F64 => (0xF2, "sd"),
+        // no prefix: the operand-size prefix is ignored by movups
+        FloatWidth::F128 => (0x66, "ups"),
     }
 }
 
@@ -1556,6 +1561,7 @@ impl InstSink for Encoder {
                 let from = match to {
                     FloatWidth::F32 => FloatWidth::F64,
                     FloatWidth::F64 => FloatWidth::F32,
+                    FloatWidth::F128 => FloatWidth::F64,
                 };
                 self.b(sse_prefix(from).0);
                 self.rex(false, dst.code(), src.code(), false);
@@ -2072,6 +2078,7 @@ impl InstSink for AsmRenderer {
                 let op = match to {
                     FloatWidth::F64 => "cvtss2sd",
                     FloatWidth::F32 => "cvtsd2ss",
+                    FloatWidth::F128 => "movups",
                 };
                 let _ = write!(self.out, "{op} {dst}, {src}");
             }
@@ -2127,6 +2134,7 @@ fn float_operand(width: FloatWidth) -> (&'static str, &'static str) {
     match width {
         FloatWidth::F32 => ("ss", "dword"),
         FloatWidth::F64 => ("sd", "qword"),
+        FloatWidth::F128 => ("ups", "xmmword"),
     }
 }
 

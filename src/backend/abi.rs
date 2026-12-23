@@ -60,6 +60,7 @@ impl From<NarrowWidth> for ScalarWidth {
 pub enum FloatWidth {
     F32,
     F64,
+    F128,
 }
 
 impl FloatWidth {
@@ -67,16 +68,18 @@ impl FloatWidth {
         match ty {
             Type::F32 => Some(Self::F32),
             Type::F64 => Some(Self::F64),
+            Type::F128 => Some(Self::F128),
             _ => None,
         }
     }
 
     // The same bits viewed as an integer scalar (a stack slot or spill moves
-    // a float through a GPR untouched).
+    // a float through a GPR untouched). `F128` has no GPR width: it travels
+    // whole in XMM registers or 16-byte stack slots, never through here.
     pub fn scalar_width(self) -> ScalarWidth {
         match self {
             Self::F32 => ScalarWidth::B4,
-            Self::F64 => ScalarWidth::B8,
+            Self::F64 | Self::F128 => ScalarWidth::B8,
         }
     }
 
@@ -85,6 +88,7 @@ impl FloatWidth {
         match self {
             Self::F32 => i64::from((x as f32).to_bits()),
             Self::F64 => x.to_bits() as i64,
+            Self::F128 => 0,
         }
     }
 }
@@ -107,7 +111,7 @@ impl ScalarWidth {
             Type::I16 => Some(Self::B2),
             Type::I32 => Some(Self::B4),
             Type::I64 | Type::Ptr => Some(Self::B8),
-            Type::Void | Type::F32 | Type::F64 | Type::F80 | Type::Agg { .. } => None,
+            Type::Void | Type::F32 | Type::F64 | Type::F80 | Type::F128 | Type::Agg { .. } => None,
         }
     }
 
@@ -144,7 +148,7 @@ impl ScalarPass {
     pub const fn float_bits(width: FloatWidth) -> Self {
         match width {
             FloatWidth::F32 => Self::Narrow { width: NarrowWidth::B4, caller_ext: None },
-            FloatWidth::F64 => Self::Wide,
+            FloatWidth::F64 | FloatWidth::F128 => Self::Wide,
         }
     }
 
@@ -197,6 +201,9 @@ pub enum ArgLoc<R> {
     Xmm { reg: Xmm, width: FloatWidth },
     Stack { slot: StackSlot, pass: ScalarPass },
     X87 { offset: u32 },
+    // a `_Float128` that overflowed the XMM registers: a 16-byte,
+    // 16-aligned stack slot (psABI §3.2.3, SSE class spilled)
+    Float128Stack { offset: u32 },
     // an aggregate of `size` bytes in registers: its first eightbyte in
     // `lo`, its second (if any) in `hi`
     AggReg { lo: Eightbyte<R>, hi: Option<Eightbyte<R>>, size: u32 },
@@ -309,7 +316,7 @@ impl<R: Copy + Eq> TransportPlan<R> {
                     }
                     ([None, None], Some((slot.offset(), slot.end())))
                 }
-                ArgLoc::X87 { offset } => {
+                ArgLoc::X87 { offset } | ArgLoc::Float128Stack { offset } => {
                     if offset % 16 != 0 {
                         return Err(PlanError::MisalignedX87Slot);
                     }
@@ -379,6 +386,7 @@ impl<R: Copy + Eq> TransportPlan<R> {
             }
             ArgLoc::Stack { .. }
             | ArgLoc::X87 { .. }
+            | ArgLoc::Float128Stack { .. }
             | ArgLoc::AggStack { .. }
             | ArgLoc::AggEmpty => [None, None],
         });
@@ -406,6 +414,18 @@ impl<R: Copy + Eq> TransportPlan<R> {
             .enumerate()
             .filter_map(|(i, loc)| match *loc {
                 ArgLoc::X87 { offset } => Some((i, offset)),
+                _ => None,
+            })
+    }
+
+    /// Stack-passed `_Float128` arguments paired with their parameter
+    /// index and 16-aligned stack-area offset.
+    pub fn float128_stack_args(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, loc)| match *loc {
+                ArgLoc::Float128Stack { offset } => Some((i, offset)),
                 _ => None,
             })
     }
@@ -735,6 +755,17 @@ impl CallConv for SysV64 {
             {
                 next_sse += 1;
                 args.push(ArgLoc::Xmm { reg, width });
+                continue;
+            }
+            if float == Some(FloatWidth::F128) {
+                // out of XMM registers: a 16-byte, 16-aligned stack slot
+                let offset = stack_bytes
+                    .checked_next_multiple_of(16)
+                    .filter(|o| o.checked_add(16).is_some_and(|e| i32::try_from(e).is_ok()))
+                    .ok_or(AbiError::StackArgsTooLarge)?;
+                stack_bytes = offset + 16;
+                stack_align = stack_align.max(16);
+                args.push(ArgLoc::Float128Stack { offset });
                 continue;
             }
             let pass = match float {
