@@ -171,6 +171,9 @@ pub enum IntLen {
 pub enum FloatSuf {
     Double,
     Float,
+    F32,
+    F64,
+    F32x,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -303,9 +306,12 @@ pub enum TokenKind {
         value: f64,
         suf: FloatSuf,
     },
-    // an `l`/`L`-suffixed floating constant: no `f64` holds its value
+    // an `l`/`L`-suffixed floating constant: no `f64` holds its value;
+    // `f64x` is the same value with `_Float64x` type instead of
+    // `long double`
     LongDoubleConst {
         value: F80,
+        f64x: bool,
     },
     // a GNU imaginary constant (`3i`, `2.0i`, `1.5fi`, `3.0jL`): its
     // `IntConst`, `FloatConst` or `LongDoubleConst` real value times `i`
@@ -556,7 +562,9 @@ impl PPToken {
                 Err(self.err("`wb` (`_BitInt`) integer constants are TBD"))
             }
             ParsedPPNumber::Float { value, suf } => Ok(TokenKind::FloatConst { value, suf }),
-            ParsedPPNumber::LongDouble(value) => Ok(TokenKind::LongDoubleConst { value }),
+            ParsedPPNumber::LongDouble(value, f64x) => {
+                Ok(TokenKind::LongDoubleConst { value, f64x })
+            }
             ParsedPPNumber::Imaginary(real) => {
                 let real = match *real {
                     ParsedPPNumber::Int {
@@ -569,7 +577,9 @@ impl PPToken {
                         return Err(self.err("`wb` (`_BitInt`) integer constants are TBD"));
                     }
                     ParsedPPNumber::Float { value, suf } => TokenKind::FloatConst { value, suf },
-                    ParsedPPNumber::LongDouble(value) => TokenKind::LongDoubleConst { value },
+                    ParsedPPNumber::LongDouble(value, f64x) => {
+                        TokenKind::LongDoubleConst { value, f64x }
+                    }
                     ParsedPPNumber::Imaginary(_) => unreachable!("nested imaginary constant"),
                 };
                 Ok(TokenKind::ImaginaryConst { real: Box::new(real) })
@@ -584,7 +594,7 @@ impl PPToken {
         match self.parse_pp_number()? {
             ParsedPPNumber::Int { value, unsigned, .. } => Ok((value, unsigned)),
             ParsedPPNumber::Float { .. }
-            | ParsedPPNumber::LongDouble(_)
+            | ParsedPPNumber::LongDouble(..)
             | ParsedPPNumber::Imaginary(_) => {
                 Err(self.err("floating constant in `#if` expression"))
             }
@@ -708,7 +718,21 @@ impl PPToken {
         // suffix (`1.0if`, `1.0Fi`, `1.0jl`)
         if let Some(at) = suffix.find(['i', 'I', 'j', 'J']) {
             let real = format!("{}{}", &suffix[..at], &suffix[at + 1..]);
-            if matches!(real.as_str(), "" | "f" | "F" | "l" | "L") {
+            if matches!(
+                real.as_str(),
+                "" | "f"
+                    | "F"
+                    | "l"
+                    | "L"
+                    | "f32"
+                    | "F32"
+                    | "f64"
+                    | "F64"
+                    | "f32x"
+                    | "F32x"
+                    | "f64x"
+                    | "F64x"
+            ) {
                 let inner = self.convert_float(&format!("{body}{real}"), hex)?;
                 return Ok(ParsedPPNumber::Imaginary(Box::new(inner)));
             }
@@ -716,21 +740,28 @@ impl PPToken {
         let suf = match suffix {
             "" => FloatSuf::Double,
             "f" | "F" => FloatSuf::Float,
-            // rounded straight from the digits to the 64-bit significand
-            "l" | "L" if hex => {
+            "f32" | "F32" => FloatSuf::F32,
+            "f64" | "F64" => FloatSuf::F64,
+            "f32x" | "F32x" => FloatSuf::F32x,
+            // rounded straight from the digits to the 64-bit significand;
+            // `f64x` carries `_Float64x` type at the same representation
+            "l" | "L" | "f64x" | "F64x" if hex => {
                 let (m, e2, sticky) = self.hex_float_parts(body)?;
-                return Ok(ParsedPPNumber::LongDouble(F80::round(false, m, e2, sticky)));
+                return Ok(ParsedPPNumber::LongDouble(
+                    F80::round(false, m, e2, sticky),
+                    suffix.len() > 1,
+                ));
             }
-            "l" | "L" => {
+            "l" | "L" | "f64x" | "F64x" => {
                 let value =
                     decimal_to_f80(body).ok_or_else(|| self.err("invalid floating constant"))?;
-                return Ok(ParsedPPNumber::LongDouble(value));
+                return Ok(ParsedPPNumber::LongDouble(value, suffix.len() > 1));
             }
             _ => return Err(self.float_suffix_err(suffix)),
         };
         // `f32` is correctly rounded from the digits directly: going through
         // `f64` first could round twice
-        let single = matches!(suf, FloatSuf::Float);
+        let single = matches!(suf, FloatSuf::Float | FloatSuf::F32);
         let invalid = |_| self.err("invalid floating constant");
         let value = if hex {
             self.parse_hex_float(body, single)?
@@ -1293,7 +1324,7 @@ enum ParsedIntLen {
 enum ParsedPPNumber {
     Int { value: u64, unsigned: bool, len: ParsedIntLen, decimal: bool },
     Float { value: f64, suf: FloatSuf },
-    LongDouble(F80),
+    LongDouble(F80, bool),
     Imaginary(Box<ParsedPPNumber>),
 }
 

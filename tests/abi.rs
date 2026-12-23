@@ -1450,6 +1450,154 @@ int main(void) {{
     assert_eq!(actual.stderr, expected.stderr);
 }
 
+// `_Float64x` (x87 class, like `long double`) and `_Float32` (SSE
+// float class) crossing the boundary in both directions: spilled
+// stack arguments interleaved with register ones, results in st(0)
+// or xmm, and a one-member record holding `_Float64x`.
+#[test]
+fn sysv_floatn_abi_matches_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    let records = r#"
+struct lone64 { _Float64x x; };
+"#;
+    let record_fns = r#"
+struct lone64 PFX_lone64(int pad, struct lone64 a, _Float64x k) {
+    a.x = a.x * k + pad;
+    return a;
+}
+_Float64x PFX_pair64x(_Float64x x, _Float64x y) { return x + 2 * y; }
+_Float32 PFX_mix32(float a, _Float32 b, double c, int d, _Float32 e, float f,
+                   _Float32 g, double h, _Float32 i, float j, _Float32 k, int l) {
+    if (a != 0.5f || c != 1.5 || d != 3 || f != 2.5f || h != 3.5 || j != 4.5f || l != 9)
+        return -1;
+    return b + e + g + i + k;
+}
+"#;
+    let call_records = r#"
+int PFX_call_floatn(void) {
+    struct lone64 a = { 1.5f64x };
+    struct lone64 r = OTHER_lone64(3, a, 2.0f64x);
+    if (r.x != 6.0f64x || a.x != 1.5f64x) return 11;
+    if (OTHER_pair64x(1.0f64x, 0.25f64x) != 1.5f64x) return 12;
+    if (OTHER_mix32(0.5f, 1.0f32, 1.5, 3, 2.0f32, 2.5f, 3.0f32, 3.5, 4.0f32, 4.5f, 5.0f32, 9)
+        != 15.0f32)
+        return 13;
+    return 0;
+}
+"#;
+    let unit = |pfx: &str, other: &str| {
+        format!("{record_fns}{call_records}")
+            .replace("PFX_", pfx)
+            .replace("OTHER_", other)
+    };
+
+    fs::write(
+        &chellsey_src,
+        format!(
+            r#"{records}
+_Float64x gcc_mix64x(int a, _Float64x x, double d, int b, int c, int e, int f, int g,
+                    long h, _Float64x y, float s, int i);
+_Float64x gcc_pair64x(_Float64x, _Float64x);
+struct lone64 gcc_lone64(int, struct lone64, _Float64x);
+_Float32 gcc_mix32(float, _Float32, double, int, _Float32, float, _Float32, double, _Float32,
+                   float, _Float32, int);
+
+int call_gcc_floatn(void) {{
+    _Float64x r = gcc_mix64x(1, 1.0f64x, 0.5, 2, 3, 4, 5, 6, -7, 0x1p-63f64x, 0.25f, 8);
+    if (r != 3.0f64x) return 1;
+    if (gcc_pair64x(1.0f64x, 0.25f64x) != 1.5f64x) return 2;
+    return 0;
+}}
+
+_Float64x chellsey_mix64x(int a, _Float64x x, double d, int b, int c, int e, int f, int g,
+                         long h, _Float64x y, float s, int i) {{
+    if (a != 1 || d != 0.5 || b + c + e + f + g != 20 || h != -7 || s != 0.25f || i != 8)
+        return -1;
+    if (y != 0x1p-63f64x) return -2;
+    return x + 2;
+}}
+{}"#,
+            unit("chellsey_", "gcc_")
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        &driver_src,
+        format!(
+            r#"
+#include <stdio.h>
+
+#define CHECK(cond) do {{ if (!(cond)) {{ \
+    fprintf(stderr, "line %d: %s\n", __LINE__, #cond); return 1; \
+}} }} while (0)
+{records}
+int call_gcc_floatn(void);
+int chellsey_call_floatn(void);
+int gcc_call_floatn(void);
+_Float64x chellsey_mix64x(int, _Float64x, double, int, int, int, int, int, long, _Float64x,
+                         float, int);
+_Float64x chellsey_pair64x(_Float64x, _Float64x);
+struct lone64 chellsey_lone64(int, struct lone64, _Float64x);
+_Float32 chellsey_mix32(float, _Float32, double, int, _Float32, float, _Float32, double,
+                        _Float32, float, _Float32, int);
+
+_Float64x gcc_mix64x(int a, _Float64x x, double d, int b, int c, int e, int f, int g,
+                    long h, _Float64x y, float s, int i) {{
+    if (a != 1 || d != 0.5 || b + c + e + f + g != 20 || h != -7 || s != 0.25f || i != 8)
+        return -1;
+    if (y != 0x1p-63f64x) return -2;
+    return x + 2;
+}}
+
+{}
+int main(void) {{
+    CHECK(call_gcc_floatn() == 0);
+    CHECK(chellsey_mix64x(1, 1.0f64x, 0.5, 2, 3, 4, 5, 6, -7, 0x1p-63f64x, 0.25f, 8)
+          == 3.0f64x);
+    CHECK(chellsey_pair64x(1.0f64x, 0.25f64x) == 1.5f64x);
+    CHECK(chellsey_call_floatn() == 0);
+    CHECK(gcc_call_floatn() == 0);
+    puts("abi floatn OK");
+    return 0;
+}}
+"#,
+            unit("gcc_", "chellsey_")
+        ),
+    )
+    .unwrap();
+
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg("--std=c23")
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=c23", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(input)
+            .arg("-o")
+            .arg(output));
+    }
+
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}
+
 // Variadic calls and `va_list`s crossing the boundary: GCC calling our
 // variadic functions and we calling GCC's, past the six integer and eight
 // vector registers, and each side consuming a `va_list` the other started.

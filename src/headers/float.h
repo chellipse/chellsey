@@ -178,6 +178,226 @@
 #define LDBL_IS_IEC_60559 __LDBL_IS_IEC_60559__
 #endif
 
+#ifndef FLT32_MAX
+#define FLT32_MAX __FLT32_MAX__
+#endif
+#ifndef FLT32_MIN
+#define FLT32_MIN __FLT32_MIN__
+#endif
+#ifndef FLT32_EPSILON
+#define FLT32_EPSILON __FLT32_EPSILON__
+#endif
+#ifndef FLT32_MANT_DIG
+#define FLT32_MANT_DIG __FLT32_MANT_DIG__
+#endif
+#ifndef FLT32_MAX_EXP
+#define FLT32_MAX_EXP __FLT32_MAX_EXP__
+#endif
+#ifndef FLT32_MIN_EXP
+#define FLT32_MIN_EXP __FLT32_MIN_EXP__
+#endif
+#ifndef FLT32_MAX_10_EXP
+#define FLT32_MAX_10_EXP __FLT32_MAX_10_EXP__
+#endif
+#ifndef FLT32_MIN_10_EXP
+#define FLT32_MIN_10_EXP __FLT32_MIN_10_EXP__
+#endif
+#ifndef FLT32_DIG
+#define FLT32_DIG __FLT32_DIG__
+#endif
+#ifndef FLT32_DECIMAL_DIG
+#define FLT32_DECIMAL_DIG __FLT32_DECIMAL_DIG__
+#endif
+#ifndef FLT32_DENORM_MIN
+#define FLT32_DENORM_MIN __FLT32_DENORM_MIN__
+#endif
+#ifndef FLT32_TRUE_MIN
+#define FLT32_TRUE_MIN __FLT32_DENORM_MIN__
+#endif
+#ifndef FLT32_NORM_MAX
+#define FLT32_NORM_MAX __FLT32_NORM_MAX__
+#endif
+#ifndef FLT32_HAS_DENORM
+#define FLT32_HAS_DENORM __FLT32_HAS_DENORM__
+#endif
+#ifndef FLT32_HAS_SUBNORM
+#define FLT32_HAS_SUBNORM __FLT32_HAS_DENORM__
+#endif
+#ifndef FLT32_HAS_INFINITY
+#define FLT32_HAS_INFINITY __FLT32_HAS_INFINITY__
+#endif
+#ifndef FLT32_HAS_QUIET_NAN
+#define FLT32_HAS_QUIET_NAN __FLT32_HAS_QUIET_NAN__
+#endif
+#ifndef FLT32_IS_IEC_60559
+#define FLT32_IS_IEC_60559 __FLT32_IS_IEC_60559__
+#endif
+
+#ifndef FLT64_MAX
+#define FLT64_MAX __FLT64_MAX__
+#endif
+#ifndef FLT64_MIN
+#define FLT64_MIN __FLT64_MIN__
+#endif
+#ifndef FLT64_EPSILON
+#define FLT64_EPSILON __FLT64_EPSILON__
+#endif
+#ifndef FLT64_MANT_DIG
+#define FLT64_MANT_DIG __FLT64_MANT_DIG__
+#endif
+#ifndef FLT64_MAX_EXP
+#define FLT64_MAX_EXP __FLT64_MAX_EXP__
+#endif
+#ifndef FLT64_MIN_EXP
+#define FLT64_MIN_EXP __FLT64_MIN_EXP__
+#endif
+#ifndef FLT64_MAX_10_EXP
+#define FLT64_MAX_10_EXP __FLT64_MAX_10_EXP__
+#endif
+#ifndef FLT64_MIN_10_EXP
+#define FLT64_MIN_10_EXP __FLT64_MIN_10_EXP__
+#endif
+#ifndef FLT64_DIG
+#define FLT64_DIG __FLT64_DIG__
+#endif
+#ifndef FLT64_DECIMAL_DIG
+#define FLT64_DECIMAL_DIG __FLT64_DECIMAL_DIG__
+#endif
+#ifndef FLT64_DENORM_MIN
+#define FLT64_DENORM_MIN __FLT64_DENORM_MIN__
+#endif
+#ifndef FLT64_TRUE_MIN
+#define FLT64_TRUE_MIN __FLT64_DENORM_MIN__
+#endif
+#ifndef FLT64_NORM_MAX
+#define FLT64_NORM_MAX __FLT64_NORM_MAX__
+#endif
+#ifndef FLT64_HAS_DENORM
+#define FLT64_HAS_DENORM __FLT64_HAS_DENORM__
+#endif
+#ifndef FLT64_HAS_SUBNORM
+#define FLT64_HAS_SUBNORM __FLT64_HAS_DENORM__
+#endif
+#ifndef FLT64_HAS_INFINITY
+#define FLT64_HAS_INFINITY __FLT64_HAS_INFINITY__
+#endif
+#ifndef FLT64_HAS_QUIET_NAN
+#define FLT64_HAS_QUIET_NAN __FLT64_HAS_QUIET_NAN__
+#endif
+#ifndef FLT64_IS_IEC_60559
+#define FLT64_IS_IEC_60559 __FLT64_IS_IEC_60559__
+#endif
+
+#ifndef FLT32X_MAX
+#define FLT32X_MAX __FLT32X_MAX__
+#endif
+#ifndef FLT32X_MIN
+#define FLT32X_MIN __FLT32X_MIN__
+#endif
+#ifndef FLT32X_EPSILON
+#define FLT32X_EPSILON __FLT32X_EPSILON__
+#endif
+#ifndef FLT32X_MANT_DIG
+#define FLT32X_MANT_DIG __FLT32X_MANT_DIG__
+#endif
+#ifndef FLT32X_MAX_EXP
+#define FLT32X_MAX_EXP __FLT32X_MAX_EXP__
+#endif
+#ifndef FLT32X_MIN_EXP
+#define FLT32X_MIN_EXP __FLT32X_MIN_EXP__
+#endif
+#ifndef FLT32X_MAX_10_EXP
+#define FLT32X_MAX_10_EXP __FLT32X_MAX_10_EXP__
+#endif
+#ifndef FLT32X_MIN_10_EXP
+#define FLT32X_MIN_10_EXP __FLT32X_MIN_10_EXP__
+#endif
+#ifndef FLT32X_DIG
+#define FLT32X_DIG __FLT32X_DIG__
+#endif
+#ifndef FLT32X_DECIMAL_DIG
+#define FLT32X_DECIMAL_DIG __FLT32X_DECIMAL_DIG__
+#endif
+#ifndef FLT32X_DENORM_MIN
+#define FLT32X_DENORM_MIN __FLT32X_DENORM_MIN__
+#endif
+#ifndef FLT32X_TRUE_MIN
+#define FLT32X_TRUE_MIN __FLT32X_DENORM_MIN__
+#endif
+#ifndef FLT32X_NORM_MAX
+#define FLT32X_NORM_MAX __FLT32X_NORM_MAX__
+#endif
+#ifndef FLT32X_HAS_DENORM
+#define FLT32X_HAS_DENORM __FLT32X_HAS_DENORM__
+#endif
+#ifndef FLT32X_HAS_SUBNORM
+#define FLT32X_HAS_SUBNORM __FLT32X_HAS_DENORM__
+#endif
+#ifndef FLT32X_HAS_INFINITY
+#define FLT32X_HAS_INFINITY __FLT32X_HAS_INFINITY__
+#endif
+#ifndef FLT32X_HAS_QUIET_NAN
+#define FLT32X_HAS_QUIET_NAN __FLT32X_HAS_QUIET_NAN__
+#endif
+#ifndef FLT32X_IS_IEC_60559
+#define FLT32X_IS_IEC_60559 __FLT32X_IS_IEC_60559__
+#endif
+
+#ifndef FLT64X_MAX
+#define FLT64X_MAX __FLT64X_MAX__
+#endif
+#ifndef FLT64X_MIN
+#define FLT64X_MIN __FLT64X_MIN__
+#endif
+#ifndef FLT64X_EPSILON
+#define FLT64X_EPSILON __FLT64X_EPSILON__
+#endif
+#ifndef FLT64X_MANT_DIG
+#define FLT64X_MANT_DIG __FLT64X_MANT_DIG__
+#endif
+#ifndef FLT64X_MAX_EXP
+#define FLT64X_MAX_EXP __FLT64X_MAX_EXP__
+#endif
+#ifndef FLT64X_MIN_EXP
+#define FLT64X_MIN_EXP __FLT64X_MIN_EXP__
+#endif
+#ifndef FLT64X_MAX_10_EXP
+#define FLT64X_MAX_10_EXP __FLT64X_MAX_10_EXP__
+#endif
+#ifndef FLT64X_MIN_10_EXP
+#define FLT64X_MIN_10_EXP __FLT64X_MIN_10_EXP__
+#endif
+#ifndef FLT64X_DIG
+#define FLT64X_DIG __FLT64X_DIG__
+#endif
+#ifndef FLT64X_DECIMAL_DIG
+#define FLT64X_DECIMAL_DIG __FLT64X_DECIMAL_DIG__
+#endif
+#ifndef FLT64X_DENORM_MIN
+#define FLT64X_DENORM_MIN __FLT64X_DENORM_MIN__
+#endif
+#ifndef FLT64X_TRUE_MIN
+#define FLT64X_TRUE_MIN __FLT64X_DENORM_MIN__
+#endif
+#ifndef FLT64X_NORM_MAX
+#define FLT64X_NORM_MAX __FLT64X_NORM_MAX__
+#endif
+#ifndef FLT64X_HAS_DENORM
+#define FLT64X_HAS_DENORM __FLT64X_HAS_DENORM__
+#endif
+#ifndef FLT64X_HAS_SUBNORM
+#define FLT64X_HAS_SUBNORM __FLT64X_HAS_DENORM__
+#endif
+#ifndef FLT64X_HAS_INFINITY
+#define FLT64X_HAS_INFINITY __FLT64X_HAS_INFINITY__
+#endif
+#ifndef FLT64X_HAS_QUIET_NAN
+#define FLT64X_HAS_QUIET_NAN __FLT64X_HAS_QUIET_NAN__
+#endif
+#ifndef FLT64X_IS_IEC_60559
+#define FLT64X_IS_IEC_60559 __FLT64X_IS_IEC_60559__
+#endif
+
 #ifndef DECIMAL_DIG
 #define DECIMAL_DIG __DECIMAL_DIG__
 #endif

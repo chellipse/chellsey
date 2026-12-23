@@ -231,17 +231,27 @@ fn external_decl(name: &str, sig: Signature) -> FuncDecl {
 // times or over `c+di`, the four parts passed as reals, with Annex G's
 // recovery of infinities from NaN results
 fn libgcc_complex_decl(op: FBinOp, real: ScalarTy) -> FuncDecl {
-    let mode = match real {
-        ScalarTy::Float => "s",
-        ScalarTy::Double => "d",
-        _ => "x",
+    let (mode, real_ty) = match real {
+        ScalarTy::Float => ("s", CType::Float),
+        ScalarTy::Float32 => ("s", CType::Float32),
+        ScalarTy::Double => ("d", CType::Double),
+        ScalarTy::Float64 | ScalarTy::Float32x => (
+            "d",
+            match real {
+                ScalarTy::Float64 => CType::Float64,
+                _ => CType::Float32x,
+            },
+        ),
+        _ => (
+            "x",
+            match real {
+                ScalarTy::Float64x => CType::Float64x,
+                _ => CType::LongDouble,
+            },
+        ),
     };
     let op = if op == FBinOp::Mul { "mul" } else { "div" };
-    let ty = CType::Complex(Box::new(match real {
-        ScalarTy::Float => CType::Float,
-        ScalarTy::Double => CType::Double,
-        _ => CType::LongDouble,
-    }));
+    let ty = CType::Complex(Box::new(real_ty));
     let ret = record_param(&ty, complex_layout(real));
     let params = vec![abi_param(real); 4];
     external_decl(
@@ -330,9 +340,15 @@ fn atomic_order_arg(order: AtomicOrder) -> Value {
 fn abi_param(ty: ScalarTy) -> AbiParam {
     match ty {
         ScalarTy::Ptr => AbiParam::ptr(),
-        ScalarTy::Float => AbiParam::wide(Type::F32).expect("f32 is a wide ABI slot"),
-        ScalarTy::Double => AbiParam::wide(Type::F64).expect("f64 is a wide ABI slot"),
-        ScalarTy::LongDouble => AbiParam::wide(Type::F80).expect("f80 is a wide ABI slot"),
+        ScalarTy::Float | ScalarTy::Float32 => {
+            AbiParam::wide(Type::F32).expect("f32 is a wide ABI slot")
+        }
+        ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => {
+            AbiParam::wide(Type::F64).expect("f64 is a wide ABI slot")
+        }
+        ScalarTy::LongDouble | ScalarTy::Float64x => {
+            AbiParam::wide(Type::F80).expect("f80 is a wide ABI slot")
+        }
         ScalarTy::Int(i) => {
             let sign = if i.is_signed() {
                 Signedness::Signed
@@ -383,7 +399,10 @@ fn record_param(ty: &CType, layout: Layout) -> AbiParam {
     let mut bytes = AggBytes::default();
     agg_bytes(ty, 0, &mut bytes);
     // a `long double _Complex` itself is class COMPLEX_X87 (psABI §3.2.3)
-    bytes.complex_x87 = ty.complex_real() == Some(&CType::LongDouble);
+    bytes.complex_x87 = matches!(
+        ty.complex_real(),
+        Some(&CType::LongDouble) | Some(&CType::Float64x)
+    );
     bytes.unaligned = unaligned_member(ty, 0);
     AbiParam::agg(layout.size as usize, layout.align as usize, bytes)
 }
@@ -460,10 +479,13 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
         }
         scalar => {
             let size = scalar.layout().expect("members are complete").size;
-            let float = matches!(scalar, CType::Float | CType::Double);
+            let float = matches!(
+                scalar,
+                CType::Float | CType::Double | CType::Float32 | CType::Float64 | CType::Float32x
+            );
             for b in offset..(offset + size).min(16) {
                 // a `long double` claims its padding too (X87, X87UP)
-                if *scalar == CType::LongDouble {
+                if matches!(scalar, CType::LongDouble | CType::Float64x) {
                     bytes.x87 |= 1 << b;
                 } else if float {
                     bytes.float |= 1 << b;
@@ -1788,6 +1810,11 @@ impl<'a> FnGen<'a> {
         if from == to {
             return val;
         }
+        // Distinct C types with one representation (`_Float64` and
+        // `double`, `_Float64x` and `long double`) convert by identity.
+        if from.machine_ty() == to.machine_ty() {
+            return val;
+        }
         let u64_ty = |ty: ScalarTy| matches!(ty.int(), Some(i) if i.bits() == 64 && !i.is_signed());
         let kind = match (from.is_float(), to) {
             // to `bool`: the `!= 0` test, not a truncation (6.3.1.2)
@@ -1807,7 +1834,7 @@ impl<'a> FnGen<'a> {
             (false, _) if u64_ty(from) => CastKind::UIToF(to.machine_ty()),
             (false, _) => CastKind::SIToF(to.machine_ty()),
         };
-        let single = to == ScalarTy::Float;
+        let single = matches!(to, ScalarTy::Float | ScalarTy::Float32);
         // an `FConst` at `f80` stands for its exact value, so widening it is
         // free and narrowing it back rounds only the once `as` does
         let folded = match (val, kind) {

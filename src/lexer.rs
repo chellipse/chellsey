@@ -1000,7 +1000,7 @@ mod tests {
             ("0x1.00000000000000018p0L", 0x3FFF, 0x8000000000000001),
         ] {
             match lex_str(s)[0].kind {
-                TokenKind::LongDoubleConst { value } => {
+                TokenKind::LongDoubleConst { value, .. } => {
                     assert_eq!((value.sign_exp, value.mant), (sign_exp, mant), "{s}");
                 }
                 ref other => panic!("{s}: {other:?}"),

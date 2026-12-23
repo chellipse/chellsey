@@ -220,7 +220,9 @@ impl Parser {
     fn is_type_start(&self, kind: &TokenKind) -> bool {
         match kind {
             TokenKind::Kw(kw) => is_type_kw(kw),
-            TokenKind::Ident { value } => self.is_typedef_name(value),
+            TokenKind::Ident { value } => {
+                self.is_typedef_name(value) || floatn_base(value).is_some()
+            }
             _ => false,
         }
     }
@@ -930,6 +932,10 @@ impl Parser {
     )> {
         // the base-type keyword, at most one of: void bool char int float double
         let mut base: Option<Kw> = None;
+        // an IEC 60559 `_FloatN` type name: recognised contextually (only
+        // when it does not currently name a typedef, as glibc's headers
+        // typedef these names for older compilers)
+        let mut floatn: Option<CType> = None;
         // a struct/union specifier, which excludes every other type specifier
         let mut record: Option<Rc<RecordSpec>> = None;
         // an enumeration specifier (6.7.2.2), likewise exclusive
@@ -989,6 +995,25 @@ impl Parser {
                 let TokenKind::Ident { value } = &tok.kind else {
                     break;
                 };
+                if floatn.is_none()
+                    && typedef_name.is_none()
+                    && record.is_none()
+                    && enumeration.is_none()
+                    && atomic_spec.is_none()
+                    && typeof_spec.is_none()
+                    && !gnu_auto
+                    && base.is_none()
+                    && signed.is_none()
+                    && !short
+                    && longs == 0
+                    && !complex
+                    && !has_auto
+                    && let Some(fty) = floatn_base(value)
+                {
+                    floatn = Some(fty);
+                    self.consume(1);
+                    continue;
+                }
                 // Only while no type specifier has been seen yet is an
                 // identifier a specifier at all: once a base keyword or a
                 // typedef name is in the run, the next identifier is the
@@ -1001,6 +1026,7 @@ impl Parser {
                     || typeof_spec.is_some()
                     || gnu_auto
                     || base.is_some()
+                    || floatn.is_some()
                     || signed.is_some()
                     || short
                     || longs > 0
@@ -1308,11 +1334,11 @@ impl Parser {
         let modified = short || longs > 0 || signed.is_some();
         // a plain `_Complex` is `double _Complex`, as gcc and clang read it,
         // with gcc's pedantic warning (below)
-        let plain_complex = complex && base.is_none() && !modified;
+        let plain_complex = complex && base.is_none() && floatn.is_none() && !modified;
         if plain_complex {
             base = Some(Kw::double);
         }
-        if base.is_none() && !modified {
+        if base.is_none() && floatn.is_none() && !modified {
             if has_auto {
                 if storage == Some(StorageClass::Typedef) {
                     return Err(self.error("multiple storage classes in one declaration"));
@@ -1342,38 +1368,53 @@ impl Parser {
                 always: false,
             });
         }
-        let ty = match base {
-            Some(Kw::void) | Some(Kw::bool) | Some(Kw::float) if modified => {
+        let ty = if let Some(f) = floatn {
+            if modified || has_auto || gnu_auto {
                 return Err(self.error("invalid type specifier combination"));
             }
-            Some(Kw::void) => CType::Void,
-            Some(Kw::bool) => CType::BOOL,
-            Some(Kw::float) => CType::Float,
-            Some(Kw::double) if short || signed.is_some() || longs > 1 => {
-                return Err(self.error("invalid type specifier combination"));
+            f
+        } else {
+            match base {
+                Some(Kw::void) | Some(Kw::bool) | Some(Kw::float) if modified => {
+                    return Err(self.error("invalid type specifier combination"));
+                }
+                Some(Kw::void) => CType::Void,
+                Some(Kw::bool) => CType::BOOL,
+                Some(Kw::float) => CType::Float,
+                Some(Kw::double) if short || signed.is_some() || longs > 1 => {
+                    return Err(self.error("invalid type specifier combination"));
+                }
+                Some(Kw::double) if longs == 1 => CType::LongDouble,
+                Some(Kw::double) => CType::Double,
+                Some(Kw::char) if short || longs > 0 => {
+                    return Err(self.error("invalid type specifier combination"));
+                }
+                Some(Kw::char) if signed.is_none() => CType::Int(IntTy::Char),
+                Some(Kw::char) => int(IntTy::SChar, IntTy::UChar),
+                Some(Kw::int) | None if short && longs > 0 => {
+                    return Err(self.error("both `short` and `long` in one specifier run"));
+                }
+                Some(Kw::int) | None if short => int(IntTy::Short, IntTy::UShort),
+                Some(Kw::int) | None if longs == 1 => int(IntTy::Long, IntTy::ULong),
+                Some(Kw::int) | None if longs == 2 => int(IntTy::LongLong, IntTy::ULongLong),
+                Some(Kw::int) => int(IntTy::Int, IntTy::UInt),
+                // a bare `signed`/`unsigned` means `int`
+                None if signed.is_some() => int(IntTy::Int, IntTy::UInt),
+                None => unreachable!("base.is_none() && !modified handled above"),
+                Some(_) => unreachable!("base is only set to a base-type keyword"),
             }
-            Some(Kw::double) if longs == 1 => CType::LongDouble,
-            Some(Kw::double) => CType::Double,
-            Some(Kw::char) if short || longs > 0 => {
-                return Err(self.error("invalid type specifier combination"));
-            }
-            Some(Kw::char) if signed.is_none() => CType::Int(IntTy::Char),
-            Some(Kw::char) => int(IntTy::SChar, IntTy::UChar),
-            Some(Kw::int) | None if short && longs > 0 => {
-                return Err(self.error("both `short` and `long` in one specifier run"));
-            }
-            Some(Kw::int) | None if short => int(IntTy::Short, IntTy::UShort),
-            Some(Kw::int) | None if longs == 1 => int(IntTy::Long, IntTy::ULong),
-            Some(Kw::int) | None if longs == 2 => int(IntTy::LongLong, IntTy::ULongLong),
-            Some(Kw::int) => int(IntTy::Int, IntTy::UInt),
-            // a bare `signed`/`unsigned` means `int`
-            None if signed.is_some() => int(IntTy::Int, IntTy::UInt),
-            None => unreachable!("base.is_none() && !modified handled above"),
-            Some(_) => unreachable!("base is only set to a base-type keyword"),
         };
         // the complex types (6.2.5p11) and GNU complex integer types
         let ty = match ty {
-            CType::Float | CType::Double | CType::LongDouble if complex => {
+            CType::Float
+            | CType::Double
+            | CType::LongDouble
+            | CType::Float32
+            | CType::Float64
+            | CType::Float32x
+            | CType::Float64x
+                if complex =>
+            {
                 CType::Complex(Box::new(ty))
             }
             CType::Int(i) if complex && i != IntTy::Bool => {
@@ -2011,7 +2052,7 @@ impl Parser {
         // type — a typedef name instead starts an abstract parameter
         // declaration of that type. Only an old-style definition head may
         // carry one; sema rejects it everywhere else.
-        if matches!(&self.peek()?.kind, TokenKind::Ident { value } if !self.is_typedef_name(value))
+        if matches!(&self.peek()?.kind, TokenKind::Ident { value } if !self.is_typedef_name(value) && floatn_base(value).is_none())
             && matches!(
                 self.peek2().map(|t| &t.kind),
                 Some(TokenKind::Punct(Punct::Comma | Punct::RParen))
@@ -2900,6 +2941,9 @@ impl Parser {
                 let ty = match suf {
                     FloatSuf::Double => CType::Double,
                     FloatSuf::Float => CType::Float,
+                    FloatSuf::F32 => CType::Float32,
+                    FloatSuf::F64 => CType::Float64,
+                    FloatSuf::F32x => CType::Float32x,
                 };
                 self.consume(1);
                 Ok(Expr { kind: ExprKind::FloatLit { value, ty }, span: self.spanned(lo) })
@@ -2917,10 +2961,20 @@ impl Parser {
                         let ty = match suf {
                             FloatSuf::Double => CType::Double,
                             FloatSuf::Float => CType::Float,
+                            FloatSuf::F32 => CType::Float32,
+                            FloatSuf::F64 => CType::Float64,
+                            FloatSuf::F32x => CType::Float32x,
                         };
                         ExprKind::FloatLit { value, ty }
                     }
-                    TokenKind::LongDoubleConst { value } => ExprKind::LongDoubleLit { value },
+                    TokenKind::LongDoubleConst { value, f64x } => ExprKind::LongDoubleLit {
+                        value,
+                        ty: if f64x {
+                            CType::Float64x
+                        } else {
+                            CType::LongDouble
+                        },
+                    },
                     _ => unreachable!("unexpected token inside ImaginaryConst"),
                 };
                 self.consume(1);
@@ -2938,10 +2992,18 @@ impl Parser {
                 Ok(Expr { kind: ExprKind::Imaginary { real, extension }, span })
             }
             // `long double` with `l`/`L`, rounded by the lexer to `f80`
-            TokenKind::LongDoubleConst { value } => {
+            // (`f64x` spells `_Float64x` at the same representation)
+            TokenKind::LongDoubleConst { value, f64x } => {
                 self.consume(1);
                 Ok(Expr {
-                    kind: ExprKind::LongDoubleLit { value },
+                    kind: ExprKind::LongDoubleLit {
+                        value,
+                        ty: if f64x {
+                            CType::Float64x
+                        } else {
+                            CType::LongDouble
+                        },
+                    },
                     span: self.spanned(lo),
                 })
             }
@@ -3130,6 +3192,21 @@ fn check_attr_args(attr: &Attr) -> Result<()> {
 /// A keyword that begins a type specifier (used to detect declarations and to
 /// disambiguate casts). The FE-13 fold will consume these; here they only gate
 /// diagnostics.
+/// The IEC 60559 type an identifier spells (`_Float32` and friends),
+/// recognised contextually in the specifier loop: these spellings are
+/// not lexer keywords, so glibc's typedefs of them (kept for the
+/// claimed old GCC) still parse as declarator names, while uses as a
+/// type specifier resolve to the IEC types.
+fn floatn_base(name: &str) -> Option<CType> {
+    Some(match name {
+        "_Float32" => CType::Float32,
+        "_Float64" => CType::Float64,
+        "_Float32x" => CType::Float32x,
+        "_Float64x" => CType::Float64x,
+        _ => return None,
+    })
+}
+
 fn is_type_kw(kw: &Kw) -> bool {
     matches!(
         kw,

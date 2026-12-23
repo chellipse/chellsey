@@ -67,6 +67,12 @@ pub enum CType {
     Float,
     Double,
     LongDouble,
+    // IEC 60559 types distinct from the traditional spellings though
+    // sharing their representation and ABI (stage 1: no _Float16/128 yet).
+    Float32,
+    Float64,
+    Float32x,
+    Float64x,
     // a complex type (6.2.5p11) of its unqualified corresponding real type
     // `Float`, `Double` or `LongDouble`: laid out as an array of two of
     // them, the real part first (6.2.5p13)
@@ -153,7 +159,14 @@ impl RecordDef {
         first.layout().is_some_and(|l| l.size == self.layout.size)
             && !matches!(
                 first.unatomic(),
-                CType::Float | CType::Double | CType::LongDouble | CType::Complex(_)
+                CType::Float
+                    | CType::Double
+                    | CType::LongDouble
+                    | CType::Float32
+                    | CType::Float64
+                    | CType::Float32x
+                    | CType::Float64x
+                    | CType::Complex(_)
             )
     }
 }
@@ -680,10 +693,10 @@ impl CType {
             CType::Void | CType::Func(_) | CType::Array(_, None) | CType::Vla(..) => return None,
             CType::Nullptr => scalar(8)?,
             CType::Int(i) => scalar(u64::from(i.bits() / 8))?,
-            CType::Float => scalar(4)?,
-            CType::Double | CType::Ptr(_) => scalar(8)?,
+            CType::Float | CType::Float32 => scalar(4)?,
+            CType::Double | CType::Float64 | CType::Float32x | CType::Ptr(_) => scalar(8)?,
             // x87 extended: 10 value bytes padded to 16 (psABI §3.1.2)
-            CType::LongDouble => scalar(16)?,
+            CType::LongDouble | CType::Float64x => scalar(16)?,
             CType::Complex(real) => {
                 let part = real.layout()?;
                 Layout { size: 2 * part.size, align: part.align }
@@ -812,6 +825,10 @@ impl CType {
                 | CType::Float
                 | CType::Double
                 | CType::LongDouble
+                | CType::Float32
+                | CType::Float64
+                | CType::Float32x
+                | CType::Float64x
                 | CType::Complex(_)
                 | CType::Ptr(_)
                 | CType::Array(..)
@@ -850,6 +867,10 @@ impl CType {
                 | CType::Float
                 | CType::Double
                 | CType::LongDouble
+                | CType::Float32
+                | CType::Float64
+                | CType::Float32x
+                | CType::Float64x
                 | CType::Complex(_)
         )
     }
@@ -1168,6 +1189,10 @@ impl fmt::Display for CType {
             CType::Float => f.write_str("float")?,
             CType::Double => f.write_str("double")?,
             CType::LongDouble => f.write_str("long double")?,
+            CType::Float32 => f.write_str("_Float32")?,
+            CType::Float64 => f.write_str("_Float64")?,
+            CType::Float32x => f.write_str("_Float32x")?,
+            CType::Float64x => f.write_str("_Float64x")?,
             CType::Complex(real) => write!(f, "{real} _Complex")?,
             CType::Record(r) => write!(f, "{r}")?,
             CType::Enum(e) => write!(f, "{e}")?,
@@ -1703,7 +1728,8 @@ pub enum ExprKind {
     // concatenated (6.4.5p5) and without the terminating null character
     StrLit { value: Vec<u8>, enc: StrEnc },
     // an `L`-suffixed floating constant, of type `long double`
-    LongDoubleLit { value: F80 },
+    // (or `_Float64x` for an `f64x` suffix, same representation)
+    LongDoubleLit { value: F80, ty: CType },
     // a GNU imaginary constant (`2.0i`): `real` (a `FloatLit` or
     // `LongDoubleLit`) times `i`, of the corresponding complex type;
     // `extension` if written inside GNU `__extension__`

@@ -67,18 +67,40 @@ pub enum ScalarTy {
     Float,
     Double,
     LongDouble,
+    // IEC 60559 types distinct from the traditional spellings though
+    // sharing their representation (`f32`/`f64`/`f80` below).
+    Float32,
+    Float64,
+    Float32x,
+    Float64x,
 }
 
 impl ScalarTy {
     pub fn int(self) -> Option<IntTy> {
         match self {
             Self::Int(i) => Some(i),
-            Self::Ptr | Self::Float | Self::Double | Self::LongDouble => None,
+            Self::Ptr
+            | Self::Float
+            | Self::Double
+            | Self::LongDouble
+            | Self::Float32
+            | Self::Float64
+            | Self::Float32x
+            | Self::Float64x => None,
         }
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, Self::Float | Self::Double | Self::LongDouble)
+        matches!(
+            self,
+            Self::Float
+                | Self::Double
+                | Self::LongDouble
+                | Self::Float32
+                | Self::Float64
+                | Self::Float32x
+                | Self::Float64x
+        )
     }
 
     pub fn is_signed(self) -> bool {
@@ -95,9 +117,9 @@ impl ScalarTy {
                 _ => Type::I64,
             },
             Self::Ptr => Type::Ptr,
-            Self::Float => Type::F32,
-            Self::Double => Type::F64,
-            Self::LongDouble => Type::F80,
+            Self::Float | Self::Float32 => Type::F32,
+            Self::Double | Self::Float64 | Self::Float32x => Type::F64,
+            Self::LongDouble | Self::Float64x => Type::F80,
         }
     }
 
@@ -105,7 +127,14 @@ impl ScalarTy {
     pub fn wrap(self) -> Conv {
         match self {
             Self::Int(i) => i.wrap(),
-            Self::Ptr | Self::Float | Self::Double | Self::LongDouble => Conv::Keep,
+            Self::Ptr
+            | Self::Float
+            | Self::Double
+            | Self::LongDouble
+            | Self::Float32
+            | Self::Float64
+            | Self::Float32x
+            | Self::Float64x => Conv::Keep,
         }
     }
 
@@ -116,7 +145,13 @@ impl ScalarTy {
         let from = match self {
             Self::Int(i) => i,
             Self::Ptr => IntTy::ULong,
-            Self::Float | Self::Double | Self::LongDouble => {
+            Self::Float
+            | Self::Double
+            | Self::LongDouble
+            | Self::Float32
+            | Self::Float64
+            | Self::Float32x
+            | Self::Float64x => {
                 unreachable!("float conversions have no `Conv`")
             }
         };
@@ -125,7 +160,13 @@ impl ScalarTy {
             Self::Int(to) if to.holds(from) => Conv::Keep,
             Self::Int(IntTy::Bool) => Conv::Test,
             Self::Int(to) => to.wrap(),
-            Self::Float | Self::Double | Self::LongDouble => {
+            Self::Float
+            | Self::Double
+            | Self::LongDouble
+            | Self::Float32
+            | Self::Float64
+            | Self::Float32x
+            | Self::Float64x => {
                 unreachable!("float conversions have no `Conv`")
             }
         }
@@ -141,6 +182,10 @@ pub enum ScalarCType {
     Float,
     Double,
     LongDouble,
+    Float32,
+    Float64,
+    Float32x,
+    Float64x,
 }
 
 impl ScalarCType {
@@ -151,6 +196,10 @@ impl ScalarCType {
             Self::Float => ScalarTy::Float,
             Self::Double => ScalarTy::Double,
             Self::LongDouble => ScalarTy::LongDouble,
+            Self::Float32 => ScalarTy::Float32,
+            Self::Float64 => ScalarTy::Float64,
+            Self::Float32x => ScalarTy::Float32x,
+            Self::Float64x => ScalarTy::Float64x,
         }
     }
 
@@ -165,6 +214,10 @@ impl ScalarCType {
             Self::Float => CType::Float,
             Self::Double => CType::Double,
             Self::LongDouble => CType::LongDouble,
+            Self::Float32 => CType::Float32,
+            Self::Float64 => CType::Float64,
+            Self::Float32x => CType::Float32x,
+            Self::Float64x => CType::Float64x,
         }
     }
 
@@ -175,6 +228,10 @@ impl ScalarCType {
             Self::Float => CType::Float,
             Self::Double => CType::Double,
             Self::LongDouble => CType::LongDouble,
+            Self::Float32 => CType::Float32,
+            Self::Float64 => CType::Float64,
+            Self::Float32x => CType::Float32x,
+            Self::Float64x => CType::Float64x,
         }
     }
 
@@ -185,6 +242,10 @@ impl ScalarCType {
             (Self::Float, Self::Float) => Some(Self::Float),
             (Self::Double, Self::Double) => Some(Self::Double),
             (Self::LongDouble, Self::LongDouble) => Some(Self::LongDouble),
+            (Self::Float32, Self::Float32) => Some(Self::Float32),
+            (Self::Float64, Self::Float64) => Some(Self::Float64),
+            (Self::Float32x, Self::Float32x) => Some(Self::Float32x),
+            (Self::Float64x, Self::Float64x) => Some(Self::Float64x),
             _ => None,
         }
     }
@@ -1553,6 +1614,16 @@ impl ValExpr {
         Self {
             kind: ValExprKind::LongDoubleLit(value),
             ty: ScalarTy::LongDouble,
+            span,
+        }
+    }
+
+    // An f80-valued literal whose C type is `_Float64x` (distinct from
+    // `long double` though identically represented).
+    pub(crate) fn f64x_lit(value: F80, span: Span) -> Self {
+        Self {
+            kind: ValExprKind::LongDoubleLit(value),
+            ty: ScalarTy::Float64x,
             span,
         }
     }
