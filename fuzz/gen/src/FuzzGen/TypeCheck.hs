@@ -118,9 +118,17 @@ infer t fenv env path (Expr _ node) = case node of
     case exprNode a of
       Var _ -> Right (TPtr ta)
       Index _ _ _ -> Right (TPtr ta)
-      Member _ _ -> Right (TPtr ta)
+      Member base field
+        | isBitFieldMember base field -> bad "address of bit-field"
+        | otherwise -> Right (TPtr ta)
       Deref _ -> Right (TPtr ta)
       _ -> bad ("address of non-lvalue")
+    where
+      isBitFieldMember base field = case infer t fenv env (path ++ [0]) base of
+        Right tb -> case fieldTypeOf (case tb of TPtr st -> st; st -> st) field of
+          Just (TBitField _ _) -> True
+          _ -> False
+        Left _ -> False
   Deref a -> do
     ta <- operand 0 a
     case ta of
@@ -134,9 +142,12 @@ infer t fenv env path (Expr _ node) = case node of
           TPtr st -> st
           st -> st
     case (sty, fieldTypeOf sty field) of
-      (TStruct _, Just fty) -> Right fty
-      (TUnion _, Just fty) -> Right fty
+      (TStruct _, Just fty) -> Right (memberValueType t fty)
+      (TUnion _, Just fty) -> Right (memberValueType t fty)
       _ -> bad ("member " ++ field ++ " of " ++ show tb)
+    where
+      memberValueType _ (TBitField (TInt k) w) = TInt (bfPromotedKind t k w)
+      memberValueType _ fty = fty
   Index base dims idxs -> do
     ty0 <- infer t fenv env (path ++ [0]) base
     when (arrayDims ty0 /= dims || null dims) (bad ("subscript of " ++ show ty0 ++ " (expected dims " ++ show dims ++ ")"))
@@ -206,6 +217,8 @@ checkTypeName (TypeName ws ty) = do
     complete = \case
       TArray e n -> when (n < 1) (Left "array of nonpositive size") >> complete e
       TPtr e -> complete e
+      TBitField (TInt _) w -> when (w < 0) (Left "negative bit-field width")
+      TBitField _ _ -> Left "bit-field of non-integer type"
       TStruct fs -> checkFields fs
       TUnion fs -> checkFields fs
       _ -> Right ()

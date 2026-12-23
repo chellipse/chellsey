@@ -84,7 +84,14 @@ structFacts =
       , ("sizeof nested H = 12, offsetof z = 8", sizeOf t64 structH == 12 && fieldOffsetOf t64 structH "z" == Just 8)
       , ("struct type name spelling checks", checkTypeName (typeName structA) == Right ())
       , ("member type infers field type", let te = Map.fromList [("s", structA)] in inferType t64 te (Expr (TInt KLong) (Member (Expr structA (Var "s")) "l")) == Right (TInt KLong))
+      , ("bit-field struct sizes match gcc probes", sizeOf t64 bfB == 12 && sizeOf t64 bfD == 16 && sizeOf t64 bfE == 4)
+      , ("bit-field s:9 straddles at bit 7", fieldLayoutOf t64 bfE "s" == Just (0, 7, Just 9, TBitField (TInt KInt) 9))
+      , ("unsigned:30 promotes to int", bfPromotedKind t64 KUInt 30 == KInt && bfPromotedKind t64 KUInt 32 == KUInt && bfPromotedKind t64 KBool 1 == KInt)
       ]
+  where
+    bfB = TStruct [("a", TBitField (TInt KUInt) 3), ("b", TBitField (TInt KUInt) 30), ("c", TBitField (TInt KUInt) 5)]
+    bfD = TStruct [("a", TBitField (TInt KLong) 10), ("b", TBitField (TInt KLong) 40), ("c", TBitField (TInt KChar) 7), ("e", TBitField (TInt KBool) 1), ("f", TBitField (TInt KULong) 63)]
+    bfE = TStruct [("c", TBitField (TInt KChar) 7), ("s", TBitField (TInt KInt) 9), ("u", TBitField (TInt KUInt) 3)]
 
 literalFacts :: [(String, Bool)]
 literalFacts =
@@ -289,6 +296,7 @@ memFacts =
   , ("struct member assign/read and struct copy", expectedLines t64 structProg == Right [42, 42, 65] && checkProgram t64 structProg == Right ())
   , ("helper stores through struct pointer parameter", expectedLines t64 structPtrProg == Right [0, 99])
   , ("helper returns struct by value", expectedLines t64 structRetProg == Right [77] && checkProgram t64 structRetProg == Right ())
+  , ("bit-field writes truncate, reads sign-extend", expectedLines t64 bfProg == Right [7, 18446744073709551360, 1073741823] && checkProgram t64 bfProg == Right ())
   ]
   where
     isUB e = either (const True) (const False) e
@@ -384,6 +392,18 @@ memFacts =
         [VarDecl "s" (typeName sType) Nothing False]
         [ SLvalueAssign (sVar "s") (Expr sType (Call "fmake" []))
         , SPrint (sMember "s" "a")
+        ]
+    bfType = TStruct [("a", TBitField (TInt KUInt) 3), ("b", TBitField (TInt KInt) 9), ("c", TBitField (TInt KUInt) 30)]
+    bfVar n = Expr bfType (Var n)
+    bfMember n f = Expr (TInt KInt) (Member (bfVar n) f)
+    bfProg =
+      Program [] [] [VarDecl "s" (typeName bfType) Nothing False]
+        [ SLvalueAssign (bfMember "s" "a") (lit t64 KInt 7)
+        , SLvalueAssign (bfMember "s" "b") (constExpr t64 KInt (-256))
+        , SLvalueAssign (bfMember "s" "c") (constExpr t64 KInt (-1))
+        , SPrint (bfMember "s" "a")
+        , SPrint (bfMember "s" "b")
+        , SPrint (bfMember "s" "c")
         ]
     aliasProg =
       Program

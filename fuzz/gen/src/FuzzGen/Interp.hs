@@ -237,6 +237,47 @@ writeMem path t k mem obj off val = case Map.lookup obj mem of
           else Right (Map.insert obj (MVBytes (foldl (\m (i, b) -> Map.insert (off + i) b m) bytes (encodeInt t k val)) total) mem)
   _ -> Left (Unsupported path ("invalid write target " ++ obj))
 
+-- | Read @w@ bits at absolute bit position @absBit@ from a byte map,
+-- sign-extending for signed declared kinds.
+decodeBits :: Target -> Path -> String -> Integer -> Integer -> IntKind -> Map Integer Integer -> Either Fault Integer
+decodeBits t path obj absBit w k bytes =
+  let bits = [(p, Map.lookup (p `div` 8) bytes) | p <- [absBit .. absBit + w - 1]]
+   in if w == 0
+        then Right 0
+        else case traverse (\(p, mb) -> case mb of Just b -> Just ((p - absBit, (b `div` (2 ^ (p `mod` 8))) `mod` 2)); Nothing -> Nothing) bits of
+          Nothing -> Left (Unsupported path ("uninitialized bit-field byte of " ++ obj))
+          Just bs ->
+            let mag = sum [bit * 2 ^ i | (i, bit) <- bs]
+             in Right (if isSigned t k && mag >= 2 ^ (w - 1) then mag - 2 ^ w else mag)
+
+-- | Write @val@ (converted to the declared kind, truncated to @w@ bits) at
+-- absolute bit position @absBit@ in a byte object.
+writeBitsMem :: Target -> Path -> MemEnv -> String -> Integer -> Integer -> IntKind -> Integer -> Either Fault MemEnv
+writeBitsMem t path mem obj absBit w k val = case Map.lookup obj mem of
+  Just (MVBytes bytes total)
+    | absBit < 0 || absBit + w > total * 8 -> Left (UB path PtrOutOfBounds)
+    | otherwise ->
+        let valBits = convertTo t k val `mod` (2 ^ w)
+            upd m p =
+              let bi = p `div` 8
+                  bb = p `mod` 8
+                  cur = Map.findWithDefault 0 bi m
+                  bit = (valBits `div` (2 ^ (p - absBit))) `mod` 2
+                  nb = if bit == 1 then cur + 2 ^ bb - ((cur `div` (2 ^ bb)) `mod` 2) * (2 ^ bb) else cur - ((cur `div` (2 ^ bb)) `mod` 2) * (2 ^ bb)
+               in Map.insert bi nb m
+         in Right (Map.insert obj (MVBytes (foldl upd bytes [absBit .. absBit + w - 1]) total) mem)
+  _ -> Left (Unsupported path ("bit-field write to non-byte object " ++ obj))
+
+-- | Write a bit-field member through its lvalue expression.
+writeBitfield :: Target -> FuncMap -> TypeEnv -> Path -> MemEnv -> String -> Integer -> Expr -> IntKind -> Integer -> Integer -> Either Fault MemEnv
+writeBitfield t fenv tenv path mem obj off lhs k w v = case exprNode lhs of
+  Member base field -> case inferTypeWith t (Map.map funcSig fenv) tenv base of
+    Right tb -> case fieldLayoutOf t (case decay tb of TPtr st -> st; st -> st) field of
+      Just (_, bitOff, _, _) -> writeBitsMem t path mem obj (off * 8 + bitOff) w k v
+      Nothing -> Left (Unsupported path "no such bit-field")
+    Left err -> Left (Unsupported path (teMessage err))
+  _ -> Left (Unsupported path "bit-field write lhs is not a member")
+
 -- | Copy @sz@ bytes (0-based source map) into a byte object at @off@,
 -- preserving sparseness (unwritten source bytes clear the target).
 copyBytes :: MemEnv -> String -> Integer -> Map Integer Integer -> Integer -> MemEnv
@@ -381,20 +422,29 @@ evalValFuel t fuel fenv tenv = ev []
       Member base field -> do
         tb <- staticTy 0 base
         case tb of
-          TPtr _ -> do
+          TPtr sty -> do
             ((obj, off), fty, mem1) <- evalAddrTop t fuel fenv tenv path mem (Expr (TInt KInt) (Member base field))
-            v <- decodeAddrValue path mem1 obj off fty
-            Right (v, mem1)
+            case fty of
+              TBitField (TInt k) w -> do
+                let (_, bitOff, _, _) = case fieldLayoutOf t sty field of Just x -> x; Nothing -> (0, 0, Nothing, fty)
+                iv <- decodeBitsFromObject path mem1 obj (off * 8 + bitOff) w k
+                Right (EVInt iv (bfPromotedKind t k w), mem1)
+              _ -> do
+                v <- decodeAddrValue path mem1 obj off fty
+                Right (v, mem1)
           _ -> do
             (v, mem1) <- ev (path ++ [0]) mem base
             case v of
               EVBytes bytes sty -> do
-                case (fieldTypeOf sty field, fieldOffsetOf t sty field) of
-                  (Just (TInt ek), Just foff) -> do
+                case (fieldTypeOf sty field, fieldLayoutOf t sty field) of
+                  (Just (TInt ek), Just (foff, _, _, _)) -> do
                     iv <- decodeInt t path "temporary" foff ek bytes
                     Right (EVInt iv ek, mem1)
-                  (Just fty@(TStruct _), Just foff) -> Right (EVBytes (subBytes bytes foff (sizeOf t fty)) fty, mem1)
-                  (Just fty@(TUnion _), Just foff) -> Right (EVBytes (subBytes bytes foff (sizeOf t fty)) fty, mem1)
+                  (Just (TBitField (TInt k) w), Just (foff, bitOff, _, _)) -> do
+                    iv <- decodeBits t path "temporary" (foff * 8 + bitOff) w k bytes
+                    Right (EVInt iv (bfPromotedKind t k w), mem1)
+                  (Just fty@(TStruct _), Just (foff, _, _, _)) -> Right (EVBytes (subBytes bytes foff (sizeOf t fty)) fty, mem1)
+                  (Just fty@(TUnion _), Just (foff, _, _, _)) -> Right (EVBytes (subBytes bytes foff (sizeOf t fty)) fty, mem1)
                   _ -> unsupported "member of a struct temporary"
               _ -> unsupported "member of a non-struct value"
       Index base dims idxs -> do
@@ -412,6 +462,10 @@ evalValFuel t fuel fenv tenv = ev []
         staticTy i x = case decay <$> inferTypeWith t fsigs tenv x of
           Right ty -> Right ty
           Left err -> Left (Unsupported (path ++ [i]) (teMessage err))
+        decodeBitsFromObject :: Path -> MemEnv -> String -> Integer -> Integer -> IntKind -> Either Fault Integer
+        decodeBitsFromObject dpath mem obj absBit w k = case Map.lookup obj mem of
+          Just (MVBytes bytes _) -> decodeBits t dpath obj absBit w k bytes
+          _ -> Left (Unsupported dpath "bit-field read from a non-byte object")
         decodeAddrValue :: Path -> MemEnv -> String -> Integer -> CType -> Either Fault EvalVal
         decodeAddrValue dpath mem obj off = \case
           TInt ek -> (\v -> EVInt v ek) <$> readMem t dpath mem obj off ek
@@ -419,6 +473,7 @@ evalValFuel t fuel fenv tenv = ev []
           sty@(TStruct _) -> (\b -> EVBytes b sty) <$> sliceBytes dpath mem obj off (sizeOf t sty)
           sty@(TUnion _) -> (\b -> EVBytes b sty) <$> sliceBytes dpath mem obj off (sizeOf t sty)
           TPtr _ -> Left (Unsupported dpath "pointer stored inside an object is not modeled")
+          TBitField _ _ -> Left (Unsupported dpath "bit-field read needs field layout (handled by Member)")
         subBytes bytes off sz = Map.fromList [(i - off, b) | (i, b) <- Map.toList bytes, i >= off, i < off + sz]
         sliceBytes :: Path -> MemEnv -> String -> Integer -> Integer -> Either Fault (Map Integer Integer)
         sliceBytes dpath mem obj off sz = case Map.lookup obj mem of
@@ -705,6 +760,10 @@ evalStmtsFuel t fuel fenv tenv mem0 mfn ss0 = runList tenv mem0 ss0
           TInt ek -> do
             (v, _, mem2) <- evalE (AtStmt i SubExpr) tenvL mem1 rhs
             mem3 <- first (wrapE (AtStmt i SubExpr)) (writeMem [] t ek mem2 obj off v)
+            Right (mem3, [], CNormal)
+          TBitField (TInt k) w -> do
+            (v, _, mem2) <- evalE (AtStmt i SubExpr) tenvL mem1 rhs
+            mem3 <- first (wrapE (AtStmt i SubExpr)) (writeBitfield t fenv tenvL [] mem2 obj off lhs k w v)
             Right (mem3, [], CNormal)
           _ -> do
             (rv, mem2) <- first (wrapE (AtStmt i SubExpr)) (evalValFuel t fuel fenv tenvL mem1 rhs)

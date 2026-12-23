@@ -29,7 +29,10 @@ module FuzzGen.CType
   , baseKindOfC
   , structLayout
   , fieldOffsetOf
+  , fieldLayoutOf
   , fieldTypeOf
+  , bfPromotedKind
+  , fieldValueKind
   , spellStructType
   , structTag
   , structDefOf
@@ -74,6 +77,7 @@ data CType
   | TArray CType Integer
   | TStruct [(String, CType)]
   | TUnion [(String, CType)]
+  | TBitField CType Integer
   deriving (Eq, Ord, Show)
 
 -- | The implementation-defined parameters of the integer model.
@@ -219,6 +223,7 @@ sizeOf t = \case
   TArray e n -> n * sizeOf t e
   ty@(TStruct _) -> layoutSize t ty
   ty@(TUnion _) -> layoutSize t ty
+  TBitField e _ -> sizeOf t e
 
 -- | @alignof@: scalars are self-aligned; an array aligns as its element;
 -- a struct/union aligns to its most-aligned member.
@@ -227,36 +232,84 @@ alignOf t = \case
   TArray e _ -> alignOf t e
   TStruct fs -> maximum (0 : map (alignOf t . snd) fs)
   TUnion fs -> maximum (0 : map (alignOf t . snd) fs)
+  TBitField e _ -> alignOf t e
   ty -> sizeOf t ty
 
 layoutSize :: Target -> CType -> Integer
 layoutSize t ty = let (sz, _, _) = structLayout t ty in sz
 
--- | SysV x86-64 layout of a struct/union (no bit-fields in this layer):
--- each member at the next offset aligned to its alignment; size rounded up
--- to the type's alignment. Returns (size, alignment, [(name, offset, type)]).
-structLayout :: Target -> CType -> (Integer, Integer, [(String, Integer, CType)])
+-- | SysV x86-64 layout of a struct/union. Returns (size, alignment,
+-- [(name, byteOffset, bitOffset, widthIfBitField, declaredType)]).
+--
+-- Bit-field allocation (measured from gcc): fields are placed in order at
+-- the current bit position if they fit in the remaining bits of the
+-- current type-sized, type-aligned unit, else at the next such unit;
+-- ordinary members align to their alignment. A zero-width bit-field
+-- aligns the position to its type's unit boundary. Promotion of a
+-- bit-field value (see 'bfPromotedKind') and sign-extension on read
+-- follow gcc's documented/observed choices; see README.
+structLayout :: Target -> CType -> (Integer, Integer, [(String, Integer, Integer, Maybe Integer, CType)])
 structLayout t = \case
   TStruct fs ->
     let al = maximum (0 : map (alignOf t . snd) fs)
-        step (off, acc) (name, fty) =
-          let o = alignUp (alignOf t fty) off
-           in (o + sizeOf t fty, acc ++ [(name, o, fty)])
-        (end, offsets) = foldl step (0, []) fs
-     in (alignUp (max 1 al) end, al, offsets)
+        step (posB, acc) (name, fty) = case fty of
+          TBitField (TInt k) w ->
+            let unitBits = sizeOf t (TInt k) * 8
+                unitStart = (posB `div` unitBits) * unitBits
+                start
+                  | w == 0 = alignUp unitBits posB
+                  | unitBits - (posB - unitStart) >= w = posB
+                  | otherwise = unitStart + unitBits
+             in (start + w, acc ++ [(name, start `div` 8, start `mod` 8, Just w, TBitField (TInt k) w)])
+          _ ->
+            let o = alignUp (alignOf t fty * 8) posB
+             in (o + sizeOf t fty * 8, acc ++ [(name, o `div` 8, 0, Nothing, fty)])
+        (endB, offsets) = foldl step (0, []) fs
+     in (alignUp (max 1 al * 8) endB `div` 8, al, offsets)
   TUnion fs ->
     let al = maximum (0 : map (alignOf t . snd) fs)
         sz = maximum (0 : map (sizeOf t . snd) fs)
-     in (alignUp (max 1 al) sz, al, [(n, 0, fty) | (n, fty) <- fs])
+     in (alignUp (max 1 al) sz, al, [(n, 0, 0, widthOf fty, fty) | (n, fty) <- fs])
   _ -> (0, 1, [])
   where
     alignUp a x = if a <= 1 then x else ((x + a - 1) `div` a) * a
+    widthOf = \case
+      TBitField _ w -> Just w
+      _ -> Nothing
 
--- | Byte offset of a field within a struct/union type.
+-- | Byte offset of a field within a struct/union type (for a bit-field,
+-- the byte containing its first bit).
 fieldOffsetOf :: Target -> CType -> String -> Maybe Integer
-fieldOffsetOf t ty name = lookup name [(n, o) | (n, o, _) <- layoutOffsets]
+fieldOffsetOf t ty name = case fieldLayoutOf t ty name of
+  Just (o, _, _, _) -> Just o
+  Nothing -> Nothing
+
+-- | Layout of one field: (byteOffset, bitOffset, widthIfBitField, declaredType).
+fieldLayoutOf :: Target -> CType -> String -> Maybe (Integer, Integer, Maybe Integer, CType)
+fieldLayoutOf t ty name = lookup name [(n, (o, b, w, fty)) | (n, o, b, w, fty) <- layoutOffsets]
   where
     (_, _, layoutOffsets) = structLayout t ty
+
+-- | The integer kind a bit-field value promotes to in expressions (gcc's
+-- choice, probed): _Bool and sub-int kinds promote as usual; unsigned int
+-- bit-fields narrower than 32 bits whose values all fit in int promote to
+-- int; everything else keeps its declared kind. (Unsigned long/long long
+-- bit-fields are not generated: gcc's load sign-extension for them is a
+-- quirk we deliberately do not model.)
+bfPromotedKind :: Target -> IntKind -> Integer -> IntKind
+bfPromotedKind t k w
+  | k == KBool = KInt
+  | rank k < rank KInt = promote t k
+  | k == KUInt && w < toInteger (intBits t KInt) = KInt
+  | otherwise = k
+
+-- | The kind of a field's value when read (declared kind for ordinary
+-- fields, promoted kind for bit-fields); Nothing for non-scalar fields.
+fieldValueKind :: Target -> CType -> Maybe IntKind
+fieldValueKind t = \case
+  TInt k -> Just k
+  TBitField (TInt k) w -> Just (bfPromotedKind t k w)
+  _ -> Nothing
 
 fieldTypeOf :: CType -> String -> Maybe CType
 fieldTypeOf (TStruct fs) n = lookup n fs
@@ -280,6 +333,7 @@ structTag ty = "S" ++ show hex
     step h c = ((h `xor` fromIntegral (fromEnum c)) * 16777619) `mod` 4294967296
     structural = \case
       TInt k -> "i:" ++ show k ++ ";"
+      TBitField e w -> "b" ++ show w ++ ":" ++ structural e
       TPtr e -> "p:" ++ structural e
       TArray e n -> "a" ++ show n ++ ":" ++ structural e
       TStruct fs -> "s{" ++ concatMap (\(fn, fty) -> fn ++ ":" ++ structural fty ++ ",") fs ++ "}"
@@ -292,6 +346,7 @@ structDepth = \case
   TUnion fs -> 1 + maximum (0 : map (structDepth . snd) fs)
   TPtr e -> structDepth e
   TArray e _ -> structDepth e
+  TBitField e _ -> structDepth e
   TInt _ -> 0
 
 -- | The reference spelling of a struct/union type, e.g. @struct S123@.
@@ -317,11 +372,14 @@ structDefOf ty = spellStructType ty ++ " { " ++ fieldsOf ty ++ " };"
       TStruct fs -> intercalate "; " [spellField (n, fty) | (n, fty) <- fs] ++ ";"
       TUnion fs -> intercalate "; " [spellField (n, fty) | (n, fty) <- fs] ++ ";"
       _ -> ""
-    spellField (n, fty) = spellBaseKind fty ++ " " ++ spellDeclarator fty n
+    spellField (n, fty) = case fty of
+      TBitField (TInt k) w -> unwords (canonicalSpelling k) ++ " " ++ n ++ " : " ++ show w
+      _ -> spellBaseKind fty ++ " " ++ spellDeclarator fty n
     spellBaseKind = \case
       TInt k -> unwords (canonicalSpelling k)
       TPtr e -> spellBaseKind e
       TArray e _ -> spellBaseKind e
+      TBitField e _ -> spellBaseKind e
       sty@(TStruct _) -> spellStructType sty
       sty@(TUnion _) -> spellStructType sty
     spellDeclarator ty' inner = case ty' of
@@ -359,6 +417,7 @@ arrayTotal = product . arrayDims
 baseKindOfC :: CType -> Maybe IntKind
 baseKindOfC = \case
   TInt k -> Just k
+  TBitField (TInt k) _ -> Just k
   TPtr e -> baseKindOfC e
   TArray e _ -> baseKindOfC e
   _ -> Nothing
