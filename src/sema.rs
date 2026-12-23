@@ -14820,21 +14820,41 @@ impl Sema {
                     (ValTy::Ptr(lp), ValTy::Ptr(rp)) => {
                         if let Some(common) = lp.common(rp) {
                             CType::Ptr(Box::new(common))
+                        } else if matches!(lp.unqual_top(), CType::Void)
+                            || matches!(rp.unqual_top(), CType::Void)
+                        {
+                            // gcc's `void *` rule: a `void *` arm wins
+                            // over the other pointer type with qualifiers
+                            // united — unless it is an *unqualified* null
+                            // pointer constant, in which case the other
+                            // arm's type stands (`0 ? (long *)0 : (void *)0`
+                            // is `long *`). A qualified `void *` arm always
+                            // wins (`0 ? (int volatile *)0 : (void const *)0`
+                            // is `void const volatile *`).
+                            let (void_pointee, void_is_npc, other) =
+                                if matches!(lp.unqual_top(), CType::Void) {
+                                    (lp, t.is_npc(), rp)
+                                } else {
+                                    (rp, v.is_npc(), lp)
+                                };
+                            if void_is_npc && void_pointee.quals().is_empty() {
+                                CType::Ptr(Box::new(other.clone()))
+                            } else {
+                                if matches!(lp.unqual_top(), CType::Func(_))
+                                    || matches!(rp.unqual_top(), CType::Func(_))
+                                {
+                                    self.warn_pedantic(
+                                        span.clone(),
+                                        "ISO C forbids conditional expression between function pointer and `void *`",
+                                    );
+                                }
+                                let quals = lp.quals() | rp.quals();
+                                CType::Ptr(Box::new(CType::qualified(quals, CType::Void)))
+                            }
                         } else if t.is_npc() {
                             CType::Ptr(Box::new(rp.clone()))
                         } else if v.is_npc() {
                             CType::Ptr(Box::new(lp.clone()))
-                        } else if t.is_void_ptr() || v.is_void_ptr() {
-                            if matches!(lp.unqual_top(), CType::Func(_))
-                                || matches!(rp.unqual_top(), CType::Func(_))
-                            {
-                                self.warn_pedantic(
-                                    span.clone(),
-                                    "ISO C forbids conditional expression between function pointer and `void *`",
-                                );
-                            }
-                            let quals = lp.quals() | rp.quals();
-                            CType::Ptr(Box::new(CType::qualified(quals, CType::Void)))
                         } else {
                             return Err(span.into_error(anyhow!(
                                 "type mismatch in conditional expression (`{}` vs `{}`)",
