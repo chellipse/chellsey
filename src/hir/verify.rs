@@ -410,8 +410,8 @@ impl Checker<'_> {
                 self.define(*dst, ValShape::of_type(op.ty())?)
             }
             InstKind::Alloca { dst, size, align } => {
-                if !align.is_power_of_two() || *align > 4096 {
-                    return Err(format!("alloca alignment {align} is not a power of two"));
+                if !align.is_power_of_two() || *align > crate::types::MAX_STACK_ALIGN {
+                    return Err(format!("invalid alloca alignment {align}"));
                 }
                 self.check_value_shape(size, Type::I64, "alloca size")?;
                 self.define(*dst, ValShape::of_type(Type::Ptr)?)

@@ -410,9 +410,6 @@ impl InstKind {
     }
 }
 
-/// The largest alignment an `alloca` may ask for, as for any local.
-pub const MAX_ALLOCA_ALIGN: u32 = 4096;
-
 #[derive(Debug, Clone)]
 pub enum InstKind {
     Inline {

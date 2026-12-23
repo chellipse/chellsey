@@ -2077,13 +2077,13 @@ impl ValExpr {
         }
     }
 
-    pub(crate) fn alloca(size: ValExpr, span: Span) -> Self {
+    pub(crate) fn alloca(size: ValExpr, align: u32, span: Span) -> Self {
         assert_eq!(
             size.ty(),
             ScalarTy::Int(IntTy::ULong),
             "Alloca requires a `size_t` size"
         );
-        let kind = ValExprKind::Alloca(Box::new(size));
+        let kind = ValExprKind::Alloca { size: Box::new(size), align };
         Self { kind, ty: ScalarTy::Ptr, span }
     }
 
@@ -2306,7 +2306,10 @@ pub enum ValExprKind {
     VaArg(Box<ValExpr>),
     // `__builtin_alloca(size)`: fresh stack memory that lives until the
     // function returns
-    Alloca(Box<ValExpr>),
+    Alloca {
+        size: Box<ValExpr>,
+        align: u32,
+    },
     AtomicLoad {
         ptr: Box<ValExpr>,
         order: AtomicOrder,

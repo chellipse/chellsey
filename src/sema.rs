@@ -9957,6 +9957,8 @@ impl Sema {
                     | "__builtin_return_address"
                     | "__builtin_extract_return_addr"
                     | "__builtin_alloca"
+                    | "__builtin_alloca_with_align"
+                    | "__builtin_alloca_with_align_and_max"
                     | "__builtin_inf"
                     | "__builtin_inff"
                     | "__builtin_infl"
@@ -11039,18 +11041,49 @@ impl Sema {
                     ConstVal::Known(v),
                 )))
             }
-            // `void *__builtin_alloca(size_t)`: storage until the return
-            "__builtin_alloca" => {
-                arity(1, &args)?;
-                let size = self.check_val(args.into_iter().next().unwrap())?;
-                if size.scalar_ty().int().is_none() {
+            "__builtin_alloca"
+            | "__builtin_alloca_with_align"
+            | "__builtin_alloca_with_align_and_max" => {
+                let count = match name {
+                    "__builtin_alloca" => 1,
+                    "__builtin_alloca_with_align" => 2,
+                    _ => 3,
+                };
+                arity(count, &args)?;
+                let mut args = args.into_iter();
+                let size_ty = CType::Int(SIZE_T);
+                let size = self.check_val_as(args.next().unwrap(), &size_ty)?;
+                let size = self.convert_assign(&size_ty, size)?;
+                let constant_size = |this: &mut Self, arg| -> Result<Option<i64>> {
+                    let val = this.check_unevaluated_val(arg)?;
+                    let val = this.convert_assign(&size_ty, val)?;
+                    Ok(match val.const_val {
+                        ConstVal::Known(n) => Some(n),
+                        _ => match static_const(&val.val, this.info.statics()) {
+                            Some(StaticConst::Int(n)) => Some(n),
+                            _ => None,
+                        },
+                    })
+                };
+                let align = if let Some(align) = args.next() {
+                    let max = 8 * i64::from(crate::types::MAX_STACK_ALIGN);
+                    let bits = constant_size(self, align)?
+                        .filter(|&bits| (8..=max).contains(&bits) && (bits as u64).is_power_of_two())
+                        .ok_or_else(|| span.clone().into_error(anyhow!(
+                            "second argument to `{name}` must be a constant integer power of 2 between 8 and {max} bits"
+                        )))?;
+                    (bits / 8) as u32
+                } else {
+                    16
+                };
+                if let Some(max) = args.next()
+                    && constant_size(self, max)?.is_none()
+                {
                     return Err(span.clone().into_error(anyhow!(
-                        "`__builtin_alloca` size has non-integer type `{}`",
-                        size.to_ctype()
+                        "third argument to `{name}` must be a constant integer"
                     )));
                 }
-                let size = convert_val(size, CType::Int(IntTy::ULong));
-                let val = ValExpr::alloca(size.val, span.clone());
+                let val = ValExpr::alloca(size.val, align, span.clone());
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, CType::Void, false)))
             }
             "__builtin_inf" | "__builtin_huge_val" | "__builtin_nan" => {
@@ -18108,7 +18141,7 @@ mod tests {
         let checked::StmtKind::Return(Some(ret)) = program.funcs()[0].body()[0].kind() else {
             panic!("expected a value return");
         };
-        let ValExprKind::Alloca(size) = ret.kind() else {
+        let ValExprKind::Alloca { size, align: 16 } = ret.kind() else {
             panic!("expected an alloca, got {ret:?}");
         };
         assert_eq!(size.ty(), ScalarTy::Int(IntTy::ULong));

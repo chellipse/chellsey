@@ -3290,11 +3290,10 @@ impl<'a> FnGen<'a> {
                 self.emit(items, InstKind::VaArg { dst, ap, param }, span);
                 Value::Temp(dst)
             }
-            // gcc's alignment: the stack's own
-            ValExprKind::Alloca(size) => {
+            ValExprKind::Alloca { size, align } => {
                 let size = self.val(items, size);
                 let dst = self.new_temp();
-                self.emit(items, InstKind::Alloca { dst, size, align: 16 }, span);
+                self.emit(items, InstKind::Alloca { dst, size, align: *align }, span);
                 Value::Temp(dst)
             }
             ValExprKind::AtomicLoad { ptr, order } => {

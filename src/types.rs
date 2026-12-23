@@ -1362,6 +1362,9 @@ pub enum IBinOp {
     LShr,
 }
 
+/// Maximum stack object alignment in bytes on x86-64, matching GCC.
+pub const MAX_STACK_ALIGN: u32 = 1 << 28;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverflowOp {
     Add,

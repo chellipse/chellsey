@@ -40,7 +40,7 @@ type Result<T> = std::result::Result<T, Error>;
 const SPILL_WIDTH: ScalarWidth = ScalarWidth::B8;
 // Maximum stack realignment for over-aligned local objects: gcc's limit
 // (2^28). The prologue's `and rsp, -align` realigns for any of them.
-const MAX_LOCAL_ALIGN: usize = 1 << 28;
+const MAX_LOCAL_ALIGN: usize = crate::types::MAX_STACK_ALIGN as usize;
 
 #[derive(Debug, Clone, Copy)]
 pub enum LocalLoc {

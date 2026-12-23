@@ -428,8 +428,8 @@ fn verify_inst_contract(
             }
         }
         InstKind::Alloca { dst, align, .. } => {
-            if !align.is_power_of_two() || *align > MAX_ALLOCA_ALIGN {
-                return Err(format!("alloca alignment {align} is not a power of two"));
+            if !align.is_power_of_two() || *align > crate::types::MAX_STACK_ALIGN {
+                return Err(format!("invalid alloca alignment {align}"));
             }
             Ok(Some((*dst, ValShape::IntPtr)))
         }
@@ -1975,8 +1975,7 @@ mod tests {
         expect_err(&store_prog, "scalar access to aggregate slot $0");
     }
 
-    // `alloca` takes an integer size and a power-of-two alignment up to a
-    // page; `stacksave` yields a pointer that `stackrestore` takes back.
+    // `alloca` takes an integer size and a supported power-of-two alignment.
     #[test]
     fn checks_the_dynamic_stack_operations() {
         let ops = |align: u32, restore: Value| {
@@ -1996,8 +1995,9 @@ mod tests {
         let saved = Value::Reg(RegId(0));
         assert_eq!(verify(&ops(32, saved)), Ok(()));
         assert!(ops(32, saved).to_string().contains("%1 = alloca 24, 32\n"));
-        expect_err(&ops(24, saved), "alloca alignment 24 is not a power of two");
-        expect_err(&ops(8192, saved), "alloca alignment 8192");
+        assert_eq!(verify(&ops(8192, saved)), Ok(()));
+        expect_err(&ops(24, saved), "invalid alloca alignment 24");
+        expect_err(&ops(1 << 29, saved), "invalid alloca alignment");
         expect_err(&ops(16, Value::FConst(1.0)), "stack restore operand");
     }
 
