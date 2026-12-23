@@ -171,14 +171,8 @@ fn zero_op_bytes(mnemonic: &str) -> Option<&'static [u8]> {
     })
 }
 
-fn parse_int_expr(s: &str, span: &Span) -> Result<i64, Error> {
+fn parse_int_atom(s: &str, span: &Span) -> Result<i64, Error> {
     let s = s.trim();
-    if let Some(rest) = s.strip_prefix('-') {
-        return parse_int_expr(rest, span).map(|v| v.wrapping_neg());
-    }
-    if let Some(rest) = s.strip_prefix('+') {
-        return parse_int_expr(rest, span);
-    }
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16)
             .map(|v| v as i64)
@@ -196,6 +190,169 @@ fn parse_int_expr(s: &str, span: &Span) -> Result<i64, Error> {
             .or_else(|_| s.parse::<u64>().map(|v| v as i64))
             .map_err(|_| err(span, format!("invalid integer `{s}` in `asm`")))
     }
+}
+
+struct IntExprParser<'a> {
+    b: &'a [u8],
+    i: usize,
+    span: &'a Span,
+}
+
+impl<'a> IntExprParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.b.get(self.i).copied()
+    }
+
+    fn parse_bitor(&mut self) -> Result<i64, Error> {
+        let mut v = self.parse_bitxor()?;
+        while self.peek() == Some(b'|') {
+            self.i += 1;
+            v |= self.parse_bitxor()?;
+        }
+        Ok(v)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<i64, Error> {
+        let mut v = self.parse_bitand()?;
+        while self.peek() == Some(b'^') {
+            self.i += 1;
+            v ^= self.parse_bitand()?;
+        }
+        Ok(v)
+    }
+
+    fn parse_bitand(&mut self) -> Result<i64, Error> {
+        let mut v = self.parse_shift()?;
+        while self.peek() == Some(b'&') {
+            self.i += 1;
+            v &= self.parse_shift()?;
+        }
+        Ok(v)
+    }
+
+    fn parse_shift(&mut self) -> Result<i64, Error> {
+        let mut v = self.parse_add()?;
+        loop {
+            self.skip_ws();
+            if self.b[self.i..].starts_with(b"<<") {
+                self.i += 2;
+                v = v.wrapping_shl(self.parse_add()? as u32);
+            } else if self.b[self.i..].starts_with(b">>") {
+                self.i += 2;
+                v = v.wrapping_shr(self.parse_add()? as u32);
+            } else {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    fn parse_add(&mut self) -> Result<i64, Error> {
+        let mut v = self.parse_mul()?;
+        loop {
+            match self.peek() {
+                Some(b'+') => {
+                    self.i += 1;
+                    v = v.wrapping_add(self.parse_mul()?);
+                }
+                Some(b'-') => {
+                    self.i += 1;
+                    v = v.wrapping_sub(self.parse_mul()?);
+                }
+                _ => break,
+            }
+        }
+        Ok(v)
+    }
+
+    fn parse_mul(&mut self) -> Result<i64, Error> {
+        let mut v = self.parse_unary()?;
+        loop {
+            match self.peek() {
+                Some(b'*') => {
+                    self.i += 1;
+                    v = v.wrapping_mul(self.parse_unary()?);
+                }
+                Some(b'/') => {
+                    self.i += 1;
+                    let rhs = self.parse_unary()?;
+                    if rhs == 0 {
+                        return Err(err(self.span, "division by zero in `asm` expression"));
+                    }
+                    v = v.wrapping_div(rhs);
+                }
+                Some(b'%') => {
+                    self.i += 1;
+                    let rhs = self.parse_unary()?;
+                    if rhs == 0 {
+                        return Err(err(self.span, "modulo by zero in `asm` expression"));
+                    }
+                    v = v.wrapping_rem(rhs);
+                }
+                _ => break,
+            }
+        }
+        Ok(v)
+    }
+
+    fn parse_unary(&mut self) -> Result<i64, Error> {
+        match self.peek() {
+            Some(b'-') => {
+                self.i += 1;
+                Ok(self.parse_unary()?.wrapping_neg())
+            }
+            Some(b'+') => {
+                self.i += 1;
+                self.parse_unary()
+            }
+            Some(b'~') => {
+                self.i += 1;
+                Ok(!self.parse_unary()?)
+            }
+            Some(b'(') => {
+                self.i += 1;
+                let v = self.parse_bitor()?;
+                if self.peek() != Some(b')') {
+                    return Err(err(self.span, "unclosed `(` in `asm` expression"));
+                }
+                self.i += 1;
+                Ok(v)
+            }
+            _ => {
+                let start = self.i;
+                while self.i < self.b.len()
+                    && (self.b[self.i].is_ascii_alphanumeric() || self.b[self.i] == b'_')
+                {
+                    self.i += 1;
+                }
+                let tok = std::str::from_utf8(&self.b[start..self.i]).unwrap_or("");
+                if tok.is_empty() {
+                    return Err(err(self.span, "expected integer in `asm` expression"));
+                }
+                parse_int_atom(tok, self.span)
+            }
+        }
+    }
+}
+
+fn parse_int_expr(s: &str, span: &Span) -> Result<i64, Error> {
+    let mut p = IntExprParser { b: s.as_bytes(), i: 0, span };
+    let v = p.parse_bitor()?;
+    p.skip_ws();
+    if p.i != p.b.len() {
+        return Err(err(
+            span,
+            format!("invalid integer expression `{s}` in `asm`"),
+        ));
+    }
+    Ok(v)
 }
 
 fn unquote_asm_str(s: &str, span: &Span) -> Result<Vec<u8>, Error> {
@@ -271,11 +428,12 @@ fn split_csv(s: &str) -> Vec<&str> {
 fn emit_data_directive(
     dir: &str,
     rest: &str,
-    out: &mut Vec<u8>,
+    stream: &mut AsmStream,
     align: &mut u64,
     exec: bool,
     span: &Span,
 ) -> Result<bool, Error> {
+    let out = &mut stream.buf.0;
     match dir {
         ".byte" => {
             for item in split_csv(rest) {
@@ -289,12 +447,34 @@ fn emit_data_directive(
         }
         ".long" | ".int" | ".4byte" => {
             for item in split_csv(rest) {
-                out.extend_from_slice(&(parse_int_expr(item, span)? as u32).to_le_bytes());
+                let expr = parse_sym_expr(item, span)?;
+                if let Some(sym) = expr.sym {
+                    stream.relocs.push(Reloc {
+                        offset: stream.buf.len(),
+                        symbol: sym,
+                        kind: RelocKind::Abs32,
+                        addend: expr.addend,
+                    });
+                    stream.buf.le32(0);
+                } else {
+                    stream.buf.le32(expr.addend as i32);
+                }
             }
         }
         ".quad" | ".8byte" => {
             for item in split_csv(rest) {
-                out.extend_from_slice(&parse_int_expr(item, span)?.to_le_bytes());
+                let expr = parse_sym_expr(item, span)?;
+                if let Some(sym) = expr.sym {
+                    stream.relocs.push(Reloc {
+                        offset: stream.buf.len(),
+                        symbol: sym,
+                        kind: RelocKind::Abs64,
+                        addend: expr.addend,
+                    });
+                    stream.buf.le64(0);
+                } else {
+                    stream.buf.le64(expr.addend);
+                }
             }
         }
         ".zero" | ".space" | ".skip" => {
@@ -405,6 +585,7 @@ pub(super) enum Width {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AsmReg {
     Gpr { code: u8, width: Width, high8: bool },
+    Xmm(u8),
     Rip,
 }
 
@@ -449,6 +630,10 @@ fn parse_reg(s: &str) -> Option<AsmReg> {
     let r = s.strip_prefix('%')?.to_ascii_lowercase();
     if r == "rip" {
         return Some(AsmReg::Rip);
+    }
+    if let Some(n) = r.strip_prefix("xmm") {
+        let idx: u8 = n.parse().ok()?;
+        return (idx < 16).then_some(AsmReg::Xmm(idx));
     }
     let gpr = |code, width| Some(AsmReg::Gpr { code, width, high8: false });
     let high = |code| Some(AsmReg::Gpr { code, width: Width::B1, high8: true });
@@ -539,7 +724,13 @@ fn parse_sym_expr(s: &str, span: &Span) -> Result<SymExpr, Error> {
             continue;
         }
         let start = i;
-        while i < bytes.len() && bytes[i] != b'+' && bytes[i] != b'-' {
+        let mut depth = 0usize;
+        while i < bytes.len() && (depth > 0 || (bytes[i] != b'+' && bytes[i] != b'-')) {
+            if bytes[i] == b'(' {
+                depth += 1;
+            } else if bytes[i] == b')' {
+                depth = depth.saturating_sub(1);
+            }
             i += 1;
         }
         let term = s[start..i].trim();
@@ -813,6 +1004,7 @@ impl AsmStream {
                 *high8,
                 *rw == Width::B1 && !high8 && *code >= 4,
             ),
+            Operand::Reg(AsmReg::Xmm(code)) => (None, *code, 0, false, false),
             Operand::Mem(m) => {
                 let b = match m.base {
                     Some(BaseReg::Gpr(c)) => c,
@@ -848,7 +1040,7 @@ impl AsmStream {
 
     fn emit_rm(&mut self, reg_field: u8, rm: &Operand, span: &Span) -> Result<(), Error> {
         match rm {
-            Operand::Reg(AsmReg::Gpr { code, .. }) => {
+            Operand::Reg(AsmReg::Gpr { code, .. } | AsmReg::Xmm(code)) => {
                 self.buf.modrm(0b11, reg_field, *code);
             }
             Operand::Mem(m) => {
@@ -1103,6 +1295,9 @@ fn emit_encoded(
     stmt: &str,
     span: &Span,
 ) -> Result<(), Error> {
+    if try_emit_sse(s, lock, mnem, ops, span)? {
+        return Ok(());
+    }
     if mnem == "jmp" || mnem == "jmpq" {
         if lock || ops.len() != 1 {
             return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
@@ -1823,6 +2018,166 @@ fn emit_extended_gpr(
     ))
 }
 
+fn try_emit_sse(
+    s: &mut AsmStream,
+    lock: bool,
+    mnem: &str,
+    ops: &[Operand],
+    span: &Span,
+) -> Result<bool, Error> {
+    // Scalar/packed SSE moves: movss, movsd, movaps, movups
+    if let Some((mand, load_op, store_op)) = match mnem {
+        "movss" => Some((Some(0xF3), 0x10u8, 0x11u8)),
+        "movsd" => Some((Some(0xF2), 0x10, 0x11)),
+        "movaps" => Some((None, 0x28, 0x29)),
+        "movups" => Some((None, 0x10, 0x11)),
+        _ => None,
+    } {
+        if lock || ops.len() != 2 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        match (&ops[0], &ops[1]) {
+            (
+                src @ (Operand::Reg(AsmReg::Xmm(_)) | Operand::Mem(_)),
+                Operand::Reg(AsmReg::Xmm(dst)),
+            ) => {
+                s.emit_prefixes_ext(false, mand, Width::B4, *dst, false, src, span)?;
+                s.buf.bytes(&[0x0F, load_op]);
+                s.emit_rm(*dst, src, span)?;
+            }
+            (Operand::Reg(AsmReg::Xmm(src)), dst @ Operand::Mem(_)) => {
+                s.emit_prefixes_ext(false, mand, Width::B4, *src, false, dst, span)?;
+                s.buf.bytes(&[0x0F, store_op]);
+                s.emit_rm(*src, dst, span)?;
+            }
+            _ => return Err(err(span, format!("invalid `{mnem}` operands in `asm`"))),
+        }
+        return Ok(true);
+    }
+
+    // movd and xmm-flavoured movq
+    if mnem == "movd" {
+        if lock || ops.len() != 2 {
+            return Err(err(span, "invalid `movd` operands in `asm`"));
+        }
+        match (&ops[0], &ops[1]) {
+            (
+                src @ (Operand::Reg(AsmReg::Gpr { width: Width::B4, .. }) | Operand::Mem(_)),
+                Operand::Reg(AsmReg::Xmm(dst)),
+            ) => {
+                s.emit_prefixes_ext(false, Some(0x66), Width::B4, *dst, false, src, span)?;
+                s.buf.bytes(&[0x0F, 0x6E]);
+                s.emit_rm(*dst, src, span)?;
+            }
+            (
+                Operand::Reg(AsmReg::Xmm(src)),
+                dst @ (Operand::Reg(AsmReg::Gpr { width: Width::B4, .. }) | Operand::Mem(_)),
+            ) => {
+                s.emit_prefixes_ext(false, Some(0x66), Width::B4, *src, false, dst, span)?;
+                s.buf.bytes(&[0x0F, 0x7E]);
+                s.emit_rm(*src, dst, span)?;
+            }
+            _ => return Err(err(span, "invalid `movd` operands in `asm`")),
+        }
+        return Ok(true);
+    }
+    if mnem == "movq"
+        && ops.len() == 2
+        && ops
+            .iter()
+            .any(|o| matches!(o, Operand::Reg(AsmReg::Xmm(_))))
+    {
+        if lock {
+            return Err(err(span, "invalid `lock` prefix on `movq`"));
+        }
+        match (&ops[0], &ops[1]) {
+            (
+                src @ (Operand::Reg(AsmReg::Xmm(_)) | Operand::Mem(_)),
+                Operand::Reg(AsmReg::Xmm(dst)),
+            ) => {
+                s.emit_prefixes_ext(false, Some(0xF3), Width::B4, *dst, false, src, span)?;
+                s.buf.bytes(&[0x0F, 0x7E]);
+                s.emit_rm(*dst, src, span)?;
+            }
+            (Operand::Reg(AsmReg::Xmm(src)), dst @ Operand::Mem(_)) => {
+                s.emit_prefixes_ext(false, Some(0x66), Width::B4, *src, false, dst, span)?;
+                s.buf.bytes(&[0x0F, 0xD6]);
+                s.emit_rm(*src, dst, span)?;
+            }
+            (
+                Operand::Reg(AsmReg::Gpr { width: Width::B8, .. }),
+                Operand::Reg(AsmReg::Xmm(dst)),
+            ) => {
+                s.emit_prefixes_ext(false, Some(0x66), Width::B8, *dst, false, &ops[0], span)?;
+                s.buf.bytes(&[0x0F, 0x6E]);
+                s.emit_rm(*dst, &ops[0], span)?;
+            }
+            (
+                Operand::Reg(AsmReg::Xmm(src)),
+                Operand::Reg(AsmReg::Gpr { width: Width::B8, .. }),
+            ) => {
+                s.emit_prefixes_ext(false, Some(0x66), Width::B8, *src, false, &ops[1], span)?;
+                s.buf.bytes(&[0x0F, 0x7E]);
+                s.emit_rm(*src, &ops[1], span)?;
+            }
+            _ => return Err(err(span, "invalid SSE `movq` operands in `asm`")),
+        }
+        return Ok(true);
+    }
+
+    // Scalar SSE arithmetic, compare, and xor
+    if let Some((mand, op2)) = match mnem {
+        "addss" => Some((Some(0xF3), 0x58u8)),
+        "addsd" => Some((Some(0xF2), 0x58)),
+        "subss" => Some((Some(0xF3), 0x5C)),
+        "subsd" => Some((Some(0xF2), 0x5C)),
+        "mulss" => Some((Some(0xF3), 0x59)),
+        "mulsd" => Some((Some(0xF2), 0x59)),
+        "divss" => Some((Some(0xF3), 0x5E)),
+        "divsd" => Some((Some(0xF2), 0x5E)),
+        "sqrtss" => Some((Some(0xF3), 0x51)),
+        "sqrtsd" => Some((Some(0xF2), 0x51)),
+        "ucomiss" => Some((None, 0x2E)),
+        "ucomisd" => Some((Some(0x66), 0x2E)),
+        "comiss" => Some((None, 0x2F)),
+        "comisd" => Some((Some(0x66), 0x2F)),
+        "pxor" => Some((Some(0x66), 0xEF)),
+        "xorps" => Some((None, 0x57)),
+        "xorpd" => Some((Some(0x66), 0x57)),
+        _ => None,
+    } {
+        if lock || ops.len() != 2 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        let Operand::Reg(AsmReg::Xmm(dst)) = ops[1] else {
+            return Err(err(
+                span,
+                format!("`{mnem}` destination must be an XMM register"),
+            ));
+        };
+        if !matches!(ops[0], Operand::Reg(AsmReg::Xmm(_)) | Operand::Mem(_)) {
+            return Err(err(span, format!("invalid `{mnem}` source operand")));
+        }
+        s.emit_prefixes_ext(false, mand, Width::B4, dst, false, &ops[0], span)?;
+        s.buf.bytes(&[0x0F, op2]);
+        s.emit_rm(dst, &ops[0], span)?;
+        return Ok(true);
+    }
+
+    // stmxcsr / ldmxcsr
+    if mnem == "stmxcsr" || mnem == "ldmxcsr" {
+        if lock || ops.len() != 1 || !matches!(ops[0], Operand::Mem(_)) {
+            return Err(err(span, format!("`{mnem}` requires a memory operand")));
+        }
+        let ext = if mnem == "ldmxcsr" { 2 } else { 3 };
+        s.emit_prefixes(false, Width::B4, 0, false, &ops[0], span)?;
+        s.buf.bytes(&[0x0F, 0xAE]);
+        s.emit_rm(ext, &ops[0], span)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn assemble_stmt(
     stmt: &str,
     stream: &mut AsmStream,
@@ -1835,7 +2190,7 @@ fn assemble_stmt(
         None => (stmt, ""),
     };
     if mnem.starts_with('.') {
-        if emit_data_directive(mnem, rest, &mut stream.buf.0, align, exec, span)? {
+        if emit_data_directive(mnem, rest, stream, align, exec, span)? {
             return Ok(());
         }
         return Err(err(
@@ -2026,6 +2381,10 @@ pub fn assemble_file(file_asm: &[FileAsm]) -> Result<Vec<AsmFragment>, Error> {
                         elf::SHF_ALLOC | elf::SHF_WRITE,
                     );
                 }
+                ".rodata" => {
+                    prev_sec = cur_sec;
+                    cur_sec = SectionSpec::preset(".rodata", elf::SHT_PROGBITS, elf::SHF_ALLOC);
+                }
                 ".bss" => {
                     prev_sec = cur_sec;
                     cur_sec = SectionSpec::preset(
@@ -2091,6 +2450,16 @@ pub fn assemble_file(file_asm: &[FileAsm]) -> Result<Vec<AsmFragment>, Error> {
                         && sz >= 0
                     {
                         sym_attrs.entry(parts[0].to_owned()).or_default().size = Some(sz as u64);
+                    }
+                }
+                ".set" | ".equ" => {
+                    let parts = split_csv(rest);
+                    if parts.len() != 2 || parts[0].is_empty() {
+                        return Err(err(span, format!("invalid `{head}` directive in `asm`")));
+                    }
+                    if let Some(&(frag_i, _, off)) = sym_defs.iter().find(|(_, n, _)| n == parts[1])
+                    {
+                        sym_defs.push((frag_i, parts[0].to_owned(), off));
                     }
                 }
                 ".ident" | ".file" => {}
@@ -2208,6 +2577,35 @@ mod tests {
         assert_eq!(hex("rep stosq"), "f3 48 ab");
         assert_eq!(hex("int $0x80"), "cd 80");
         assert_eq!(hex("prefetcht0 (%rdi)"), "0f 18 0f");
+    }
+
+    #[test]
+    fn encodes_sse_and_exprs() {
+        assert_eq!(hex("movss %xmm1, %xmm0"), "f3 0f 10 c1");
+        assert_eq!(hex("movsd (%rdi), %xmm8"), "f2 44 0f 10 07");
+        assert_eq!(hex("movsd %xmm0, (%rdi)"), "f2 0f 11 07");
+        assert_eq!(hex("movaps %xmm1, %xmm2"), "0f 28 d1");
+        assert_eq!(hex("movd %eax, %xmm0"), "66 0f 6e c0");
+        assert_eq!(hex("movd %xmm0, %eax"), "66 0f 7e c0");
+        assert_eq!(hex("movq %rax, %xmm0"), "66 48 0f 6e c0");
+        assert_eq!(hex("movq %xmm0, %rax"), "66 48 0f 7e c0");
+        assert_eq!(hex("movq %xmm1, %xmm0"), "f3 0f 7e c1");
+        assert_eq!(hex("movq %xmm0, (%rdi)"), "66 0f d6 07");
+        assert_eq!(hex("addss %xmm1, %xmm0"), "f3 0f 58 c1");
+        assert_eq!(hex("mulsd %xmm2, %xmm1"), "f2 0f 59 ca");
+        assert_eq!(hex("sqrtsd %xmm0, %xmm0"), "f2 0f 51 c0");
+        assert_eq!(hex("ucomisd %xmm1, %xmm0"), "66 0f 2e c1");
+        assert_eq!(hex("pxor %xmm0, %xmm0"), "66 0f ef c0");
+        assert_eq!(hex("xorps %xmm0, %xmm0"), "0f 57 c0");
+        assert_eq!(hex("stmxcsr (%rdi)"), "0f ae 1f");
+        assert_eq!(hex("ldmxcsr (%rdi)"), "0f ae 17");
+        assert_eq!(hex("addl $(1 + 2 * 3), %eax"), "83 c0 07");
+        assert_eq!(hex("movl $(1 << 4), %eax"), "b8 10 00 00 00");
+        let a = assemble_inline(".quad foo + 8", &sp()).unwrap();
+        assert_eq!(a.relocs.len(), 1);
+        assert_eq!(a.relocs[0].symbol, "foo");
+        assert_eq!(a.relocs[0].kind, RelocKind::Abs64);
+        assert_eq!(a.relocs[0].addend, 8);
     }
 
     #[test]
