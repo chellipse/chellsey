@@ -815,6 +815,7 @@ mod tests {
             linkage: Linkage::Internal,
             weak: false,
             visibility: crate::types::Visibility::Default,
+            emission: Default::default(),
             size: 8,
             align: 8,
             readonly: true,

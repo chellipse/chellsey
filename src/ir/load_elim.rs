@@ -744,6 +744,7 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             visibility: crate::types::Visibility::Default,
+            emission: Default::default(),
             size: 8,
             align: 8,
             readonly: false,

@@ -52,6 +52,7 @@ fn function_symbols(
             linkage: sig.linkage(),
             weak: sig.weak(),
             visibility: sig.visibility(),
+            emission: sig.emission.clone(),
             returns_twice: sig.returns_twice,
             always_inline: sig.always_inline,
             no_inline: sig.no_inline,
@@ -69,9 +70,15 @@ fn function_symbols(
                 let weak = symbol.weak || sig.weak();
                 let returns_twice = symbol.returns_twice || sig.returns_twice;
                 let visibility = symbol.visibility;
+                let section = symbol
+                    .emission
+                    .section
+                    .take()
+                    .or_else(|| sig.emission.section.clone());
                 if sig.defined() {
                     *symbol = decl();
                 }
+                symbol.emission.section = section;
                 symbol.weak = weak;
                 symbol.returns_twice = returns_twice;
                 if *visibility_explicit {
@@ -117,6 +124,7 @@ pub fn build(mut program: checked::Program) -> Program {
             linkage: obj.linkage(),
             weak: obj.weak(),
             visibility: obj.visibility(),
+            emission: obj.emission.clone(),
             size: layout.size as usize,
             align: align as usize,
             readonly: obj.readonly(),
@@ -174,6 +182,7 @@ fn external_decl(name: &str, sig: Signature) -> FuncDecl {
         linkage: Linkage::External,
         weak: false,
         visibility: crate::types::Visibility::Default,
+        emission: Default::default(),
         returns_twice: false,
         always_inline: false,
         no_inline: false,

@@ -105,16 +105,19 @@ struct PendingSym<'a> {
 }
 
 enum SectionBody {
-    Text,
-    NoteGnuStack,
+    Content(Vec<(u64, SectionItem)>),
     EhFrame(Vec<u8>),
-    Data { items: Vec<(usize, u64)>, jump_tables: Vec<(u64, u64)> },
     Nobits,
 }
 
+enum SectionItem {
+    Func(usize),
+    Data(usize),
+    Zero(u64),
+}
+
 struct PendingSection {
-    name: &'static [u8],
-    rela_name: &'static [u8],
+    name: String,
     sh_type: u32,
     sh_flags: u64,
     align: u64,
@@ -129,17 +132,9 @@ struct PendingSection {
 }
 
 impl PendingSection {
-    fn new(
-        name: &'static [u8],
-        rela_name: &'static [u8],
-        sh_type: u32,
-        sh_flags: u64,
-        align: u64,
-        body: SectionBody,
-    ) -> Self {
+    fn new(name: &str, sh_type: u32, sh_flags: u64, align: u64, body: SectionBody) -> Self {
         Self {
-            name,
-            rela_name,
+            name: name.into(),
             sh_type,
             sh_flags,
             align,
@@ -157,6 +152,73 @@ impl PendingSection {
     fn is_nobits(&self) -> bool {
         matches!(self.body, SectionBody::Nobits)
     }
+}
+
+fn content_section(
+    sections: &mut Vec<PendingSection>,
+    slots: &mut HashMap<String, usize>,
+    name: &str,
+    ty: u32,
+    flags: u32,
+) -> anyhow::Result<usize> {
+    let flags = u64::from(flags);
+    if let Some(&slot) = slots.get(name) {
+        let section = &sections[slot];
+        if section.sh_type != ty || section.sh_flags != flags {
+            anyhow::bail!("section type conflict in section `{name}`");
+        }
+        return Ok(slot);
+    }
+    let slot = sections.len();
+    let body = if ty == elf::SHT_NOBITS {
+        SectionBody::Nobits
+    } else {
+        SectionBody::Content(Vec::new())
+    };
+    sections.push(PendingSection::new(name, ty, flags, 1, body));
+    slots.insert(name.to_owned(), slot);
+    Ok(slot)
+}
+
+fn section_family(name: &str, base: &str) -> bool {
+    name.strip_prefix(base)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
+}
+
+fn data_section(
+    item: &super::machine::EncodedData,
+    sections: &mut Vec<PendingSection>,
+    slots: &mut HashMap<String, usize>,
+) -> anyhow::Result<usize> {
+    let alloc = elf::SHF_ALLOC;
+    let rw = alloc | elf::SHF_WRITE;
+    let tls = rw | elf::SHF_TLS;
+    let (default_name, ty, flags) = match item.section {
+        DataSection::Data => (".data", elf::SHT_PROGBITS, rw),
+        DataSection::Rodata => (".rodata", elf::SHT_PROGBITS, alloc),
+        DataSection::Bss => (".bss", elf::SHT_NOBITS, rw),
+        DataSection::Tdata => (".tdata", elf::SHT_PROGBITS, tls),
+        DataSection::Tbss => (".tbss", elf::SHT_NOBITS, tls),
+    };
+    let Some(name) = item.emission.section.as_deref() else {
+        return content_section(sections, slots, default_name, ty, flags);
+    };
+    let (ty, flags) = if section_family(name, ".bss") {
+        (elf::SHT_NOBITS, flags | elf::SHF_WRITE)
+    } else if section_family(name, ".tbss") {
+        (elf::SHT_NOBITS, flags | elf::SHF_WRITE | elf::SHF_TLS)
+    } else {
+        (elf::SHT_PROGBITS, flags)
+    };
+    if ty == elf::SHT_NOBITS
+        && (!item.relocs.is_empty()
+            || item.chunks.iter().any(
+                |chunk| matches!(chunk, DataChunk::Bytes(bytes) if bytes.iter().any(|&b| b != 0)),
+            ))
+    {
+        anyhow::bail!("only zero initializers are allowed in section `{name}`");
+    }
+    content_section(sections, slots, name, ty, flags)
 }
 
 pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
@@ -178,40 +240,50 @@ fn write_object_buf<'a>(
 ) -> anyhow::Result<()> {
     let mut sections: Vec<PendingSection> = vec![
         PendingSection::new(
-            b".text",
-            b".rela.text",
+            ".text",
             elf::SHT_PROGBITS,
             u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR),
             1,
-            SectionBody::Text,
+            SectionBody::Content(Vec::new()),
         ),
         // Mark the object as not requiring an executable stack (empty
         // SHT_PROGBITS section with zero flags, matching
         // `.section .note.GNU-stack,"",@progbits`).
         PendingSection::new(
-            b".note.GNU-stack",
-            b"",
+            ".note.GNU-stack",
             elf::SHT_PROGBITS,
             0,
             1,
-            SectionBody::NoteGnuStack,
+            SectionBody::Content(Vec::new()),
         ),
     ];
-    let text_sec = 0usize;
+    let mut slots = HashMap::from([(".text".into(), 0), (".note.GNU-stack".into(), 1)]);
 
     // Pass 1: lay out functions and defined data objects and collect symbols
     // so intra-TU relocations resolve in pass 2.
     let mut symbols: Vec<PendingSym<'_>> = Vec::new();
     let mut sym_of: HashMap<&str, usize> = HashMap::new();
     let mut func_bases: Vec<u64> = Vec::with_capacity(encoded.funcs.len());
-    for func in &encoded.funcs {
+    let mut func_sections = Vec::with_capacity(encoded.funcs.len());
+    for (idx, func) in encoded.funcs.iter().enumerate() {
         if sym_of.contains_key(func.name.as_str()) {
             anyhow::bail!("duplicate defined symbol `{}`", func.name);
         }
+        let name = func.emission.section.as_deref().unwrap_or(".text");
+        let text_sec = content_section(
+            &mut sections,
+            &mut slots,
+            name,
+            elf::SHT_PROGBITS,
+            elf::SHF_ALLOC | elf::SHF_EXECINSTR,
+        )?;
         let text = &mut sections[text_sec];
         let base = align_up(text.size, 16);
         text.align = text.align.max(16);
         text.size = base + func.bytes.len() as u64;
+        if let SectionBody::Content(items) = &mut text.body {
+            items.push((base, SectionItem::Func(idx)));
+        }
         let slot = symbols.len();
         symbols.push(PendingSym {
             name: Some(&func.name),
@@ -224,6 +296,7 @@ fn write_object_buf<'a>(
         });
         sym_of.insert(&func.name, slot);
         func_bases.push(base);
+        func_sections.push(text_sec);
     }
 
     let eh_info = build_eh_frame(&encoded.funcs, &func_bases)?;
@@ -231,8 +304,7 @@ fn write_object_buf<'a>(
         Some((eh_bytes, locs)) => {
             let idx = sections.len();
             let mut sec = PendingSection::new(
-                b".eh_frame",
-                b".rela.eh_frame",
+                ".eh_frame",
                 elf::SHT_X86_64_UNWIND,
                 u64::from(elf::SHF_ALLOC),
                 8,
@@ -248,66 +320,13 @@ fn write_object_buf<'a>(
         None => (None, Vec::new()),
     };
 
-    let mut data_secs: [Option<usize>; 5] = [None; 5];
-    let ensure_data_sec = |kind: DataSection,
-                           slots: &mut [Option<usize>; 5],
-                           sections: &mut Vec<PendingSection>|
-     -> usize {
-        *slots[kind as usize].get_or_insert_with(|| {
-            let alloc = u64::from(elf::SHF_ALLOC);
-            let rw = u64::from(elf::SHF_ALLOC | elf::SHF_WRITE);
-            let tls = rw | u64::from(elf::SHF_TLS);
-            let data_body = || SectionBody::Data { items: Vec::new(), jump_tables: Vec::new() };
-            let (name, rela, sh_type, sh_flags, body) = match kind {
-                DataSection::Data => (
-                    &b".data"[..],
-                    &b".rela.data"[..],
-                    elf::SHT_PROGBITS,
-                    rw,
-                    data_body(),
-                ),
-                DataSection::Rodata => (
-                    &b".rodata"[..],
-                    &b".rela.rodata"[..],
-                    elf::SHT_PROGBITS,
-                    alloc,
-                    data_body(),
-                ),
-                DataSection::Bss => (
-                    &b".bss"[..],
-                    &b""[..],
-                    elf::SHT_NOBITS,
-                    rw,
-                    SectionBody::Nobits,
-                ),
-                DataSection::Tdata => (
-                    &b".tdata"[..],
-                    &b".rela.tdata"[..],
-                    elf::SHT_PROGBITS,
-                    tls,
-                    data_body(),
-                ),
-                DataSection::Tbss => (
-                    &b".tbss"[..],
-                    &b""[..],
-                    elf::SHT_NOBITS,
-                    tls,
-                    SectionBody::Nobits,
-                ),
-            };
-            let pos = sections.len();
-            sections.push(PendingSection::new(name, rela, sh_type, sh_flags, 1, body));
-            pos
-        })
-    };
-
     let mut data_places: Vec<(usize, u64)> = Vec::with_capacity(encoded.data.len());
     for (item_idx, item) in encoded.data.iter().enumerate() {
         if sym_of.contains_key(item.name.as_str()) {
             anyhow::bail!("duplicate defined symbol `{}`", item.name);
         }
         let align = item.align as u64;
-        let sec_slot = ensure_data_sec(item.section, &mut data_secs, &mut sections);
+        let sec_slot = data_section(item, &mut sections, &mut slots)?;
         let st_type = match item.section {
             DataSection::Tdata | DataSection::Tbss => elf::STT_TLS,
             _ => elf::STT_OBJECT,
@@ -316,8 +335,8 @@ fn write_object_buf<'a>(
         let base = align_up(sec.size, align);
         sec.align = sec.align.max(align);
         sec.size = base + item.size as u64;
-        if let SectionBody::Data { items, .. } = &mut sec.body {
-            items.push((item_idx, base));
+        if let SectionBody::Content(items) = &mut sec.body {
+            items.push((base, SectionItem::Data(item_idx)));
         }
         let slot = symbols.len();
         symbols.push(PendingSym {
@@ -334,10 +353,9 @@ fn write_object_buf<'a>(
     }
 
     // Lazily create STT_SECTION symbols only for sections referenced by relocs.
-    let mut text_sec_sym: Option<usize> = None;
-    let mut rodata_sec_sym: Option<usize> = None;
-    let get_sec_sym = |slot: &mut Option<usize>, sec_idx: usize, syms: &mut Vec<PendingSym<'_>>| {
-        *slot.get_or_insert_with(|| {
+    let mut section_syms = HashMap::new();
+    let mut get_sec_sym = |sec_idx: usize, syms: &mut Vec<PendingSym<'_>>| {
+        *section_syms.entry(sec_idx).or_insert_with(|| {
             let s = syms.len();
             syms.push(PendingSym {
                 name: None,
@@ -353,8 +371,8 @@ fn write_object_buf<'a>(
     };
 
     if let Some(eh_idx) = eh_sec {
-        let code_sym = get_sec_sym(&mut text_sec_sym, text_sec, &mut symbols);
-        for (offset, addend) in eh_locs {
+        for ((offset, addend), &text_sec) in eh_locs.into_iter().zip(&func_sections) {
+            let code_sym = get_sec_sym(text_sec, &mut symbols);
             // S + A - P points from the field itself to the function's first byte.
             sections[eh_idx].relocs.push(PendingReloc {
                 offset,
@@ -392,11 +410,17 @@ fn write_object_buf<'a>(
     };
 
     // Pass 2: emit relocations for functions, jump tables, and initialized data.
-    for (func, func_base) in encoded.funcs.iter().zip(func_bases.iter().copied()) {
+    for ((func, func_base), text_sec) in encoded.funcs.iter().zip(func_bases).zip(func_sections) {
         if !func.jump_tables.is_empty() {
-            let rodata = ensure_data_sec(DataSection::Rodata, &mut data_secs, &mut sections);
-            let code_sym = get_sec_sym(&mut text_sec_sym, text_sec, &mut symbols);
-            let data_sym = get_sec_sym(&mut rodata_sec_sym, rodata, &mut symbols);
+            let rodata = content_section(
+                &mut sections,
+                &mut slots,
+                ".rodata",
+                elf::SHT_PROGBITS,
+                elf::SHF_ALLOC,
+            )?;
+            let code_sym = get_sec_sym(text_sec, &mut symbols);
+            let data_sym = get_sec_sym(rodata, &mut symbols);
             for table in &func.jump_tables {
                 let len = 4 * table.targets.len() as u64;
                 let base = {
@@ -404,8 +428,8 @@ fn write_object_buf<'a>(
                     let base = align_up(sec.size, 4);
                     sec.align = sec.align.max(4);
                     sec.size = base + len;
-                    if let SectionBody::Data { jump_tables, .. } = &mut sec.body {
-                        jump_tables.push((base, len));
+                    if let SectionBody::Content(items) = &mut sec.body {
+                        items.push((base, SectionItem::Zero(len)));
                     }
                     base
                 };
@@ -468,19 +492,24 @@ fn write_object_buf<'a>(
     }
 
     // Phase 1 of ELF writer: reserve indices, string table entries, and file offsets.
+    let names: Vec<_> = sections
+        .iter()
+        .map(|sec| (sec.name.as_str(), format!(".rela{}", sec.name)))
+        .map(|(name, rela)| (name.to_owned(), rela))
+        .collect();
     let mut writer = Writer::new(Endianness::Little, true, buffer);
     writer.reserve_file_header();
-    for sec in &mut sections {
+    for (sec, (name, rela)) in sections.iter_mut().zip(&names) {
         sec.index = writer.reserve_section_index();
         sec.offset = if sec.is_nobits() {
             writer.reserve(0, 1)
         } else {
             writer.reserve(sec.size as usize, sec.align as usize)
         };
-        sec.name_id = Some(writer.add_section_name(sec.name));
+        sec.name_id = Some(writer.add_section_name(name.as_bytes()));
         if !sec.relocs.is_empty() {
             writer.reserve_section_index();
-            sec.rela_name_id = Some(writer.add_section_name(sec.rela_name));
+            sec.rela_name_id = Some(writer.add_section_name(rela.as_bytes()));
         }
     }
 
@@ -543,29 +572,26 @@ fn write_object_buf<'a>(
         }
         debug_assert_eq!(sec.offset, writer.len());
         match &sec.body {
-            SectionBody::Text => {
-                for (func, &base) in encoded.funcs.iter().zip(&func_bases) {
-                    writer.pad_until(sec.offset + base as usize);
-                    writer.write(&func.bytes);
-                }
-            }
-            SectionBody::NoteGnuStack | SectionBody::Nobits => {}
+            SectionBody::Nobits => {}
             SectionBody::EhFrame(bytes) => writer.write(bytes),
-            SectionBody::Data { items, jump_tables } => {
-                for &(item_idx, base) in items {
-                    writer.pad_until(sec.offset + base as usize);
-                    for chunk in &encoded.data[item_idx].chunks {
-                        match chunk {
-                            DataChunk::Bytes(bytes) => writer.write(bytes),
-                            DataChunk::Zero(n) => {
-                                let target = writer.len() + *n;
-                                writer.pad_until(target);
+            SectionBody::Content(items) => {
+                for (base, item) in items {
+                    let start = sec.offset + *base as usize;
+                    writer.pad_until(start);
+                    match *item {
+                        SectionItem::Func(idx) => writer.write(&encoded.funcs[idx].bytes),
+                        SectionItem::Zero(len) => writer.pad_until(start + len as usize),
+                        SectionItem::Data(idx) => {
+                            let data = &encoded.data[idx];
+                            for chunk in &data.chunks {
+                                match chunk {
+                                    DataChunk::Bytes(bytes) => writer.write(bytes),
+                                    DataChunk::Zero(n) => writer.pad_until(writer.len() + *n),
+                                }
                             }
+                            writer.pad_until(start + data.size);
                         }
                     }
-                }
-                for &(base, len) in jump_tables {
-                    writer.pad_until(sec.offset + (base + len) as usize);
                 }
             }
         }
@@ -778,6 +804,7 @@ mod tests {
                 linkage: Linkage::External,
                 weak: false,
                 visibility: Visibility::Default,
+                emission: Default::default(),
                 insts: vec![
                     MInst::PushRbp,
                     MInst::FrameEvent(FrameEvent::PushRbp),

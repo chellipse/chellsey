@@ -310,6 +310,7 @@ pub struct FuncSig {
     // ELF symbol visibility and whether it came from an explicit attribute or
     // `#pragma GCC visibility push(...)` (as opposed to `-fvisibility=...`)
     visibility: Visibility,
+    pub(crate) emission: crate::types::EmissionAttrs,
     visibility_explicit: bool,
     pub(crate) returns_twice: bool,
     // GNU `always_inline` / `noinline` from any declaration (sticky, like
@@ -508,6 +509,7 @@ pub struct StaticObj {
     // any declaration carried GNU `weak`: the entity's symbol is STB_WEAK
     weak: bool,
     visibility: Visibility,
+    pub(crate) emission: crate::types::EmissionAttrs,
     visibility_explicit: bool,
     init: Option<GlobalInit>,
     span: Span,
@@ -635,6 +637,7 @@ impl ProgramInfo {
             external_decl,
             weak,
             visibility: Visibility::Default,
+            emission: Default::default(),
             visibility_explicit: false,
             returns_twice: false,
             always_inline: false,
@@ -674,6 +677,7 @@ impl ProgramInfo {
             thread_local,
             weak,
             visibility: Visibility::Default,
+            emission: Default::default(),
             visibility_explicit: false,
             init: None,
             span,

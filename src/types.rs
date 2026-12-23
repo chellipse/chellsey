@@ -1299,6 +1299,11 @@ impl Visibility {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EmissionAttrs {
+    pub section: Option<String>,
+}
+
 /// One declared or defined file-scope function in a translation unit,
 /// indexed by `FuncId` (N3220 6.2.7p4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1311,6 +1316,7 @@ pub struct FuncDecl {
     // undefined weak reference resolves to zero (GNU `weak` attribute)
     pub weak: bool,
     pub visibility: Visibility,
+    pub emission: EmissionAttrs,
     pub returns_twice: bool,
     // GNU `always_inline`: every direct call in this TU is inlined, even
     // at -O0 and whatever the body would cost
@@ -1408,6 +1414,7 @@ pub struct GlobalDecl {
     pub linkage: Linkage,
     pub weak: bool,
     pub visibility: Visibility,
+    pub emission: EmissionAttrs,
     pub size: usize,
     pub align: usize,
     pub readonly: bool,
@@ -2040,6 +2047,7 @@ mod tests {
             linkage: Linkage::External,
             weak: false,
             visibility: Visibility::Default,
+            emission: Default::default(),
             returns_twice: false,
             always_inline: false,
             no_inline: false,

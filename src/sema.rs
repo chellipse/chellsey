@@ -1488,11 +1488,52 @@ impl Sema {
     // position, unknown attributes, `gnu::`/`clang::` scoped ones) is
     // accepted and ignored — no attribute here has a codegen effect.
     fn has_gnu_attr(attrs: &[ast::Attr], name: &str) -> bool {
-        attrs.iter().any(|attr| {
-            attr.name == name
-                && (attr.style == ast::AttrStyle::Gnu
-                    || matches!(attr.prefix.as_deref(), Some("gnu" | "__gnu__")))
-        })
+        attrs.iter().any(|attr| Self::is_gnu_attr(attr, name))
+    }
+
+    fn is_gnu_attr(attr: &ast::Attr, name: &str) -> bool {
+        attr.name == name
+            && (attr.style == ast::AttrStyle::Gnu
+                || matches!(attr.prefix.as_deref(), Some("gnu" | "__gnu__")))
+    }
+
+    fn string_attr(
+        &mut self,
+        attrs: &[ast::Attr],
+        suffix: &[ast::Attr],
+        name: &str,
+        mut value: Option<String>,
+    ) -> Result<Option<String>> {
+        for attr in attrs
+            .iter()
+            .chain(suffix)
+            .filter(|a| Self::is_gnu_attr(a, name))
+        {
+            let ast::AttrArgs::StringLit(s) = &attr.args else {
+                return Err(attr
+                    .span
+                    .clone()
+                    .into_error(anyhow!("`{name}` attribute requires a string literal")));
+            };
+            let s = s.split('\0').next().unwrap();
+            if s.is_empty() {
+                return Err(attr
+                    .span
+                    .clone()
+                    .into_error(anyhow!("`{name}` attribute requires a nonempty name")));
+            }
+            match &value {
+                None => value = Some(s.to_owned()),
+                Some(prev) if prev != s => self.warn(
+                    attr.span.clone(),
+                    format!(
+                        "ignoring `{name}` attribute that conflicts with a previous declaration"
+                    ),
+                ),
+                Some(_) => {}
+            }
+        }
+        Ok(value)
     }
 
     // Is this a GNU `mode` attribute (`__attribute__((mode(...)))`,
@@ -1948,6 +1989,9 @@ impl Sema {
                 func.set_visibility(self.default_visibility, false);
             }
         }
+        let section = self.info.funcs()[func_id].emission.section.clone();
+        self.info.func_mut(func_id).emission.section =
+            self.string_attr(&header.attrs, &header.func_attrs, "section", section)?;
         self.scopes.bind_func(name, func_id, visible_ty.clone());
         Ok((func_id, visible_ty, proto_params, proto_enums))
     }
@@ -3887,6 +3931,13 @@ impl Sema {
         has_alignas: bool,
         explicit_align: Option<&(u64, Span)>,
     ) -> Result<LocalDecl> {
+        if Self::has_gnu_attr(&item.ty.attrs, "section")
+            || Self::has_gnu_attr(&item.attrs, "section")
+        {
+            return Err(item.span.into_error(anyhow!(
+                "section attribute cannot be specified for local variables"
+            )));
+        }
         if matches!(
             item.ty.base,
             ParsedBase::Auto(_) | ParsedBase::GnuAuto { .. }
@@ -5049,6 +5100,12 @@ impl Sema {
         check_func_specs(func_specs, "variable", Some(&name), &span)?;
         // `weak` and `visibility` may ride the specifier run or trail the declarator.
         let spec_weak = Self::has_gnu_attr(&parsed.attrs, "weak");
+        let section_attrs: Vec<_> = parsed
+            .attrs
+            .iter()
+            .filter(|a| Self::is_gnu_attr(a, "section"))
+            .cloned()
+            .collect();
         let spec_attrs_for_vis: Vec<ast::Attr> = parsed
             .attrs
             .iter()
@@ -5160,6 +5217,8 @@ impl Sema {
             }
             // in scope from its declarator on, initializer included (6.2.1p7)
             self.scopes.bind_static(name.clone(), id, ty.clone());
+            self.info.static_mut(id).emission.section =
+                self.string_attr(&section_attrs, &attrs, "section", None)?;
             self.note_static_align(id, &explicit_align, &attr_align);
             if self.info.statics()[id].linkage() == Linkage::Internal {
                 if !spec_attrs_for_vis.is_empty() || Self::has_gnu_attr(&attrs, "visibility") {
@@ -5280,6 +5339,9 @@ impl Sema {
             }
         };
         self.note_static_align(id, &explicit_align, &attr_align);
+        let section = self.info.statics()[id].emission.section.clone();
+        self.info.static_mut(id).emission.section =
+            self.string_attr(&section_attrs, &attrs, "section", section)?;
         if self.info.statics()[id].linkage() == Linkage::Internal {
             if !spec_attrs_for_vis.is_empty() || Self::has_gnu_attr(&attrs, "visibility") {
                 self.warn(span.clone(), "`visibility` attribute ignored");
@@ -10862,7 +10924,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "optimize"
             | "regparm"
             | "retain"
-            | "section"
             | "stdcall"
             | "sysv_abi"
             | "target"

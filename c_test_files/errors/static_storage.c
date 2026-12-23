@@ -125,10 +125,6 @@ int main(void) { return (int)sizeof a; }
 int g;
 int main(void) { return g(); }
 // ---
-// tbd: `section` attribute is not yet supported
-int g __attribute__((section(".mine"))) = 1;
-int main(void) { return g; }
-// ---
 // error: conflicting types for `g`
 typedef long T;
 int g;

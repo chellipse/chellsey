@@ -55,9 +55,15 @@ int main(void) { return sizeof x; }
 enum e { A, B } __attribute__((packed));
 int main(void) { return sizeof(enum e); }
 // ---
-// tbd: `section` attribute is not yet supported (TBD)
-__attribute__((section(".text"))) int f(void) { return 0; }
-int main(void) { return f(); }
+// error: section attribute cannot be specified for local variables
+int main(void) {
+    int x __attribute__((section(".probe"))) = 0;
+    return x;
+}
+// ---
+// error: `section` attribute requires a string literal
+int x __attribute__((section(1)));
+int main(void) { return x; }
 // ---
 // error: weak declaration of `sx` must be public
 static __attribute__((weak)) int sx = 1;

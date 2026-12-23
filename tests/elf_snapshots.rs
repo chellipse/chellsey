@@ -232,3 +232,43 @@ elf_snapshot!(
     "c_test_files/storage/large_zero_static.c"
 );
 elf_snapshot!(floats, "c_test_files/float/unary_and_signed_zero.c");
+elf_snapshot!(named_sections, "c_test_files/attributes/section.c");
+
+#[test]
+fn section_conflicts() {
+    let scratch = Scratch(
+        std::env::temp_dir().join(format!("chellsey-section-conflicts-{}", std::process::id())),
+    );
+    fs::create_dir(&scratch.0).unwrap();
+    let src = scratch.0.join("test.c");
+    for (source, diagnostic) in [
+        (
+            "int x __attribute__((section(\".same\"))) = 1;\n\
+             const int y __attribute__((section(\".same\"))) = 2;",
+            "section type conflict",
+        ),
+        (
+            "int x __attribute__((section(\".same\")));\n\
+             __attribute__((section(\".same\"))) void f(void) {}",
+            "section type conflict",
+        ),
+        (
+            "int x __attribute__((section(\".bss.probe\"))) = 1;",
+            "only zero initializers are allowed",
+        ),
+    ] {
+        fs::write(&src, source).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .args(["-std=gnu17", "-c"])
+            .arg(&src)
+            .arg("-o")
+            .arg(scratch.0.join("out.o"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(diagnostic),
+            "{out:?}"
+        );
+    }
+}

@@ -716,6 +716,7 @@ pub struct MFunc {
     pub linkage: Linkage,
     pub weak: bool,
     pub visibility: crate::types::Visibility,
+    pub emission: crate::types::EmissionAttrs,
     pub insts: Vec<MInst>,
 }
 
@@ -760,6 +761,7 @@ pub struct EncodedData {
     pub linkage: Linkage,
     pub weak: bool,
     pub visibility: crate::types::Visibility,
+    pub emission: crate::types::EmissionAttrs,
     pub section: DataSection,
     pub align: usize,
     pub size: usize,
@@ -815,6 +817,7 @@ pub struct EncodedFunc {
     pub linkage: Linkage,
     pub weak: bool,
     pub visibility: crate::types::Visibility,
+    pub emission: crate::types::EmissionAttrs,
     pub bytes: Vec<u8>,
     pub relocs: Vec<Reloc>,
     pub jump_tables: Vec<EncodedJumpTable>,
@@ -1592,6 +1595,7 @@ impl InstSink for Encoder {
             linkage: self.linkage,
             weak: self.weak,
             visibility: self.visibility,
+            emission: Default::default(),
             bytes: self.out,
             relocs: self.relocs,
             jump_tables,
@@ -1604,7 +1608,11 @@ pub fn encode_program(program: MProgram) -> EncodedProgram {
     let funcs = program
         .funcs
         .iter()
-        .map(|f| f.consume(Encoder::new(&f.name, f.linkage, f.weak, f.visibility)))
+        .map(|f| {
+            let mut encoded = f.consume(Encoder::new(&f.name, f.linkage, f.weak, f.visibility));
+            encoded.emission = f.emission.clone();
+            encoded
+        })
         .collect();
     EncodedProgram {
         funcs,
@@ -2615,6 +2623,7 @@ mod tests {
                 linkage: Linkage::External,
                 weak: false,
                 visibility: crate::types::Visibility::Default,
+                emission: Default::default(),
                 insts,
             }],
             data: vec![],
@@ -2680,6 +2689,7 @@ mod tests {
                 linkage: Linkage::External,
                 weak: false,
                 visibility: crate::types::Visibility::Default,
+                emission: Default::default(),
                 insts,
             }],
             data: vec![],
@@ -2983,6 +2993,7 @@ mod tests {
                 linkage: Linkage::External,
                 weak: false,
                 visibility: crate::types::Visibility::Default,
+                emission: Default::default(),
                 insts,
             }],
             data: vec![],
@@ -3079,6 +3090,7 @@ mod tests {
                 linkage: Linkage::External,
                 weak: false,
                 visibility: crate::types::Visibility::Default,
+                emission: Default::default(),
                 insts,
             }],
             data: vec![],

@@ -1,0 +1,56 @@
+---
+source: tests/elf_snapshots.rs
+expression: render_elf(& bytes)
+---
+sections:
+  .text type=PROGBITS flags=ALLOC|EXECINSTR size=185 align=16
+  .rela.text type=RELA flags=INFO_LINK size=144 align=8
+  .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
+  .probe_code type=PROGBITS flags=ALLOC|EXECINSTR size=38 align=16
+  .rela.probe_code type=RELA flags=INFO_LINK size=48 align=8
+  .probe_other type=PROGBITS flags=ALLOC|EXECINSTR size=42 align=16
+  .rela.probe_other type=RELA flags=INFO_LINK size=48 align=8
+  .eh_frame type=X86_64_UNWIND flags=ALLOC size=152 align=8
+  .rela.eh_frame type=RELA flags=INFO_LINK size=72 align=8
+  .probe_data type=PROGBITS flags=WRITE|ALLOC size=8 align=4
+  .probe_ro type=PROGBITS flags=ALLOC size=4 align=4
+  .probe_ptr type=PROGBITS flags=WRITE|ALLOC size=8 align=8
+  .rela.probe_ptr type=RELA flags=INFO_LINK size=24 align=8
+  .bss.probe type=NOBITS flags=WRITE|ALLOC size=16 align=16
+  .tbss.probe type=NOBITS flags=WRITE|ALLOC|TLS size=4 align=4
+  .rodata type=PROGBITS flags=ALLOC size=15 align=1
+  .symtab type=SYMTAB flags=NONE size=360 align=8
+  .strtab type=STRTAB flags=NONE size=62 align=1
+  .shstrtab type=STRTAB flags=NONE size=173 align=1
+
+symbols:
+  read_answer LOCAL FUNC DEFAULT .probe_code value=0x0 size=38
+  set_second LOCAL FUNC DEFAULT .probe_other value=0x0 size=42
+  .Lstr.0 LOCAL OBJECT DEFAULT .rodata value=0x0 size=15
+  .probe_code LOCAL SECTION DEFAULT .probe_code value=0x0 size=0
+  .probe_other LOCAL SECTION DEFAULT .probe_other value=0x0 size=0
+  .text LOCAL SECTION DEFAULT .text value=0x0 size=0
+  main GLOBAL FUNC DEFAULT .text value=0x0 size=185
+  first GLOBAL OBJECT DEFAULT .probe_data value=0x0 size=4
+  second GLOBAL OBJECT DEFAULT .probe_data value=0x4 size=4
+  answer GLOBAL OBJECT DEFAULT .probe_ro value=0x0 size=4
+  ptr GLOBAL OBJECT DEFAULT .probe_ptr value=0x0 size=8
+  zeros GLOBAL OBJECT DEFAULT .bss.probe value=0x0 size=16
+  tls GLOBAL TLS DEFAULT .tbss.probe value=0x0 size=4
+  puts GLOBAL FUNC DEFAULT UNDEF value=0x0 size=0
+
+relocations:
+  .text+0xc R_X86_64_PLT32 set_second -4
+  .text+0x13 R_X86_64_PC32 second -4
+  .text+0x33 R_X86_64_PC32 zeros -4
+  .text+0x6f R_X86_64_TPOFF32 tls +0
+  .text+0x9e R_X86_64_PC32 .Lstr.0 -4
+  .text+0xa6 R_X86_64_PLT32 puts -4
+  .probe_code+0x7 R_X86_64_PC32 first -4
+  .probe_code+0x11 R_X86_64_PC32 ptr -4
+  .probe_other+0x12 R_X86_64_PC32 second -4
+  .probe_other+0x17 R_X86_64_PLT32 read_answer -4
+  .eh_frame+0x20 R_X86_64_PC32 .probe_code +0
+  .eh_frame+0x48 R_X86_64_PC32 .probe_other +0
+  .eh_frame+0x70 R_X86_64_PC32 .text +0
+  .probe_ptr+0x0 R_X86_64_64 answer +0
