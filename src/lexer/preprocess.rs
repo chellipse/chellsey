@@ -47,6 +47,7 @@ fn builtin_header(name: &str) -> Option<&'static str> {
         "tgmath.h" => include_str!("../headers/tgmath.h"),
         "complex.h" => include_str!("../headers/complex.h"),
         "stdatomic.h" => include_str!("../headers/stdatomic.h"),
+        "stdckdint.h" => include_str!("../headers/stdckdint.h"),
         _ => return None,
     })
 }
