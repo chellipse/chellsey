@@ -32,7 +32,8 @@
 //! - `ValExpr::float_bin`, `float_cmp`, `float_neg`, and `float_update`
 //!   require floating operands of one type (the update's computation type).
 //! - `ValExpr::ptr_step`, `ValExpr::ptr_update`, and `ValExpr::ptr_diff`
-//!   require pointer/integer operands and positive element stride.
+//!   require pointer/integer operands and a nonnegative element stride.
+//!   Only pointer differences require a nonzero stride.
 //! - `ValExpr::cond` requires both arms to share one `ScalarTy`.
 //! - `LocalDecl::scalar` requires any initializer to match the local's type.
 //! - `LocalDecl::array` requires initializer stores to be in-bounds,
@@ -1788,7 +1789,10 @@ impl ValExpr {
             index.ty().int().is_some(),
             "PtrStep requires an integer index"
         );
-        assert!(elem_size > 0, "PtrStep requires a positive element stride");
+        assert!(
+            elem_size >= 0,
+            "PtrStep requires a nonnegative element stride"
+        );
         Self {
             kind: ValExprKind::PtrStep {
                 ptr: Box::new(ptr),
@@ -1866,8 +1870,8 @@ impl ValExpr {
             "pointer Update index must have integer type"
         );
         assert!(
-            elem_size > 0,
-            "pointer Update requires a positive element stride"
+            elem_size >= 0,
+            "pointer Update requires a nonnegative element stride"
         );
         Self {
             kind: ValExprKind::Update {

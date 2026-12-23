@@ -13085,6 +13085,11 @@ impl Sema {
                 if *lp.unqual_top() != CType::Void {
                     self.resolve_ptr_step(rp, &span)?;
                 }
+                if elem_size == 0 {
+                    return Err(
+                        span.into_error(anyhow!("arithmetic on pointer to an empty aggregate"))
+                    );
+                }
                 let val = ValExpr::ptr_diff(l.val, r.val, elem_size, span);
                 Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)))
             }
