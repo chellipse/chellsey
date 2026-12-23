@@ -2572,3 +2572,70 @@ fn syntax_only_checks_without_output() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("int main"));
 }
+
+// At -O2, fortified string calls whose length and destination size
+// are known constants fold to the plain functions (as gcc); a known
+// overflow warns at compile time and keeps the checked call.
+#[test]
+fn fortify_checked_calls_fold_at_o2() {
+    let s = Scratch::new("chk-fold");
+    s.write(
+        "fit.c",
+        "#include <stdio.h>\n\
+         #include <string.h>\n\
+         int main(void) {\n\
+             char d[8]; memcpy(d, \"ab\", 3);\n\
+             char e[4]; memset(e, 'x', 4);\n\
+             char f[4]; strcpy(f, \"abc\");\n\
+             char g[8]; snprintf(g, sizeof g, \"%d\", 7);\n\
+             return d[0] != 'a' || e[0] != 'x' || f[0] != 'a' || g[0] != '7';\n\
+         }\n",
+    );
+    s.write(
+        "over.c",
+        "#include <string.h>\n\
+         int main(void) { char d[4]; memcpy(d, \"abcdefgh\", 8); return d[0]; }\n",
+    );
+    let fortify = ["-D_FORTIFY_SOURCE=2"];
+
+    // fits: no __*_chk references except the variadic __snprintf_chk,
+    // which gcc also keeps; the program runs correctly
+    let mut args: Vec<&str> = vec!["-std=gnu17", "-O2"];
+    args.extend(fortify);
+    args.extend(["-o", "fit", "fit.c"]);
+    chellsey(&s.0, &args);
+    assert_eq!(exit_code(&s.0.join("fit")), 0);
+    let bytes = fs::read(s.0.join("fit")).unwrap();
+    for folded in [b"__memcpy_chk".as_slice(), b"__memset_chk", b"__strcpy_chk"] {
+        assert!(
+            !bytes.windows(folded.len()).any(|w| w == folded),
+            "still references {}",
+            String::from_utf8_lossy(folded)
+        );
+    }
+    assert!(
+        bytes
+            .windows(b"__snprintf_chk".len())
+            .any(|w| w == b"__snprintf_chk")
+    );
+
+    // known overflow: the -Wstringop-overflow warning, and the checked
+    // call stays (it aborts at run time, as gcc's does)
+    let mut args: Vec<&str> = vec!["-std=gnu17", "-O2"];
+    args.extend(fortify);
+    args.extend(["-o", "over", "over.c"]);
+    let out = chellsey(&s.0, &args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "`__builtin___memcpy_chk` writing 8 bytes into a region of size 4 overflows the destination"
+        ),
+        "{stderr}"
+    );
+    let bytes = fs::read(s.0.join("over")).unwrap();
+    assert!(
+        bytes
+            .windows(b"__memcpy_chk".len())
+            .any(|w| w == b"__memcpy_chk")
+    );
+}

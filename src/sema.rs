@@ -11504,11 +11504,19 @@ impl Sema {
             | "__builtin_strncpy"
             | "__builtin___strncpy_chk"
             | "__builtin_stpncpy"
-            | "__builtin___stpncpy_chk" => (args.get(2).and_then(|a| self.bos_const(a)), false),
+            | "__builtin___stpncpy_chk"
+            | "memcpy"
+            | "memmove"
+            | "mempcpy"
+            | "memset"
+            | "strncpy"
+            | "stpncpy" => (args.get(2).and_then(|a| self.bos_const(a)), false),
             "__builtin_strcpy"
             | "__builtin_stpcpy"
             | "__builtin___strcpy_chk"
-            | "__builtin___stpcpy_chk" => {
+            | "__builtin___stpcpy_chk"
+            | "strcpy"
+            | "stpcpy" => {
                 let len = match args.get(1).map(|a| &a.kind) {
                     Some(ExprKind::StrLit { value, enc }) => {
                         string_literal_type(value, *enc, self.mode)
@@ -11522,7 +11530,9 @@ impl Sema {
             "__builtin_snprintf"
             | "__builtin_vsnprintf"
             | "__builtin___snprintf_chk"
-            | "__builtin___vsnprintf_chk" => (args.get(1).and_then(|a| self.bos_const(a)), true),
+            | "__builtin___vsnprintf_chk"
+            | "snprintf"
+            | "vsnprintf" => (args.get(1).and_then(|a| self.bos_const(a)), true),
             _ => return,
         };
         let (Some(len), Some(dest)) = (len, args.first()) else {
@@ -14116,6 +14126,15 @@ impl Sema {
             };
             if let Some(msg) = &deprecated {
                 self.warn_deprecated(span.clone(), name, msg);
+            }
+            // -Wstringop-overflow also applies to plain calls of the
+            // known string functions (gcc), by their names; computed
+            // before the lookup borrow below. An inline-only callee is
+            // a fortify wrapper: its overflow warning comes from the
+            // checked call inside it after inlining, not from here.
+            let stringop_external = matches!(self.scopes.lookup(name), Some(ScopeEntry::Func { id, .. }) if self.info.funcs()[*id].linkage() == Linkage::External && self.info.funcs()[*id].inline_kind() != crate::types::InlineKind::InlineOnly);
+            if stringop_external {
+                self.warn_string_overflow(name, &args, &span);
             }
             match self.scopes.lookup(name) {
                 Some(ScopeEntry::Func { id, ty }) => {

@@ -1060,6 +1060,13 @@ fn compile(
             return Err(e.into());
         }
     };
+    // Keys of the warnings about to be emitted, so the IR-level
+    // stringop-overflow warnings below do not duplicate a sema one
+    // for the same call.
+    let emitted_warnings: Vec<(usize, usize, usize, String)> = warnings
+        .iter()
+        .map(|w| (w.span.src, w.span.start, w.span.end, w.message.clone()))
+        .collect();
     if sources.flush_warnings(&mut warnings, diag) {
         return Ok(None);
     }
@@ -1134,6 +1141,22 @@ fn compile(
         }
     }
     ir::resolve_object_sizes(&mut ir);
+    // Fold checked string calls whose length and destination size
+    // resolved to constants (and warn on known overflows), as gcc
+    // does after inlining fortified wrappers at -O2.
+    let mut chk_warnings =
+        ir::fold_checked_calls(&mut ir, options.optimization != OptimizationLevel::Disabled);
+    chk_warnings.retain(|w| {
+        !emitted_warnings.iter().any(|(src, start, end, message)| {
+            *src == w.span.src
+                && *start == w.span.start
+                && *end == w.span.end
+                && *message == w.message
+        })
+    });
+    if sources.flush_warnings(&mut chk_warnings, diag) {
+        return Ok(None);
+    }
     if !deferred_call_diagnostics.is_empty() {
         let mut inline_warnings = Vec::new();
         let call_diagnostic = |inst: &ir::Inst| match &inst.kind {

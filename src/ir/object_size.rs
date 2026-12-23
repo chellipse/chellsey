@@ -1,6 +1,7 @@
 use super::analysis::{At, DefUse, Subst, reg_bound};
 use super::types::*;
-use crate::types::{GlobalDecl, InlineOp};
+use crate::diagnostic::Warning;
+use crate::types::{DataChunk, FuncDecl, GlobalDecl, GlobalInit, InlineKind, InlineOp};
 
 enum Size {
     Fixed(u64),
@@ -217,4 +218,162 @@ pub fn resolve_object_sizes(prog: &mut Program) {
         }
         super::opt::dce(func);
     }
+}
+
+/// The `_chk` folding table: (plain symbol, length argument,
+/// object-size argument). A length of `usize::MAX` stands for
+/// `strlen(src) + 1` of a string-literal source argument.
+fn chk_fold_spec(name: &str) -> Option<(&'static str, usize, usize)> {
+    Some(match name {
+        "__memcpy_chk" => ("memcpy", 2, 3),
+        "__memmove_chk" => ("memmove", 2, 3),
+        "__mempcpy_chk" => ("mempcpy", 2, 3),
+        "__memset_chk" => ("memset", 2, 3),
+        "__strncpy_chk" => ("strncpy", 2, 3),
+        "__stpncpy_chk" => ("stpncpy", 2, 3),
+        "__strncat_chk" => ("strncat", 2, 3),
+        "__strcpy_chk" => ("strcpy", usize::MAX, 2),
+        "__stpcpy_chk" => ("stpcpy", usize::MAX, 2),
+        _ => return None,
+    })
+}
+
+fn const_u64(v: Value) -> Option<u64> {
+    match v {
+        Value::Const(c) if c >= 0 => Some(c as u64),
+        _ => None,
+    }
+}
+
+/// Length of a string literal global's bytes, terminator included.
+fn string_global_len(decl: &GlobalDecl) -> Option<u64> {
+    let GlobalInit::Data { chunks, relocs } = decl.init.as_ref()? else {
+        return None;
+    };
+    if !relocs.is_empty() {
+        return None;
+    }
+    let mut len: u64 = 0;
+    for chunk in chunks {
+        match chunk {
+            DataChunk::Bytes(bytes) => {
+                if let Some(pos) = bytes.iter().position(|&b| b == 0) {
+                    return Some(len + pos as u64 + 1);
+                }
+                len += bytes.len() as u64;
+            }
+            DataChunk::Zero(n) => return Some(len + 1).filter(|l| *l <= len + *n as u64),
+        }
+    }
+    None
+}
+
+/// Fold `__*_chk` calls whose write length and destination size both
+/// resolved to constants (after inlining exposed the destination and
+/// `resolve_object_sizes` substituted its size): gcc drops the check
+/// for the plain function when the length fits, and warns when it
+/// known-overflows (keeping the checked call, which aborts at run
+/// time). Returns the overflow warnings for the driver to report.
+pub fn fold_checked_calls(prog: &mut Program, fold: bool) -> Vec<Warning> {
+    let mut warnings = Vec::new();
+    let mut plain_ids: std::collections::HashMap<String, FuncId> = std::collections::HashMap::new();
+    for func in &mut prog.funcs {
+        // string-literal lengths by defining register, computed before
+        // the mutable rewrite below borrows the function
+        let mut string_lens: std::collections::HashMap<RegId, u64> =
+            std::collections::HashMap::new();
+        for block in &func.blocks {
+            for inst in &block.insts {
+                if let InstKind::GlobalAddr { dst, global, .. } = inst.kind
+                    && let Some(len) = string_global_len(&prog.globals[global])
+                {
+                    string_lens.insert(dst, len);
+                }
+            }
+        }
+        for block in &mut func.blocks {
+            for inst in &mut block.insts {
+                let InstKind::Call { callee, args, varargs, .. } = &mut inst.kind else {
+                    continue;
+                };
+                let (id, sig, symbol_form) = match callee {
+                    Callee::Direct(id, sig) => (*id, sig, false),
+                    Callee::Symbol(id, sig) => (*id, sig, true),
+                    Callee::Indirect { .. } => continue,
+                };
+                let chk_name = prog.decls[id].name.clone();
+                let Some((plain, len_idx, osz_idx)) = chk_fold_spec(&chk_name) else {
+                    continue;
+                };
+                if !varargs.is_empty() || args.len() <= osz_idx {
+                    continue;
+                }
+                let len = if len_idx == usize::MAX {
+                    match args[1] {
+                        Value::Reg(r) => string_lens.get(&r).copied(),
+                        _ => None,
+                    }
+                } else {
+                    args.get(len_idx).and_then(|&a| const_u64(a))
+                };
+                let Some((len, osz)) = len.zip(const_u64(args[osz_idx])) else {
+                    continue;
+                };
+                if len > osz {
+                    warnings.push(Warning {
+                        span: inst.span.clone(),
+                        message: format!(
+                            "`__builtin_{chk_name}` writing {len} bytes into a region of size {osz} overflows the destination"
+                        ),
+                        pedantic: false,
+                        always: false,
+                    });
+                    continue;
+                }
+                if !fold {
+                    continue;
+                }
+                let plain_id = match plain_ids.get(plain) {
+                    Some(&pid) => pid,
+                    None => {
+                        let existing = prog
+                            .decls
+                            .iter()
+                            .find(|(_, d)| d.name == plain)
+                            .map(|(pid, _)| pid);
+                        let pid = match existing {
+                            Some(pid) => pid,
+                            None => {
+                                let mut pdecl: FuncDecl = prog.decls[id].clone();
+                                pdecl.name = plain.to_owned();
+                                if pdecl.sig.params.len() > osz_idx {
+                                    pdecl.sig.params.remove(osz_idx);
+                                }
+                                pdecl.sig.variadic = false;
+                                pdecl.inline = InlineKind::None;
+                                pdecl.emission.section = None;
+                                pdecl.emission.alias = None;
+                                prog.decls.push(pdecl)
+                            }
+                        };
+                        plain_ids.insert(plain.to_owned(), pid);
+                        pid
+                    }
+                };
+                // the plain signature drops the object-size parameter
+                let mut psig = sig.clone();
+                if psig.params.len() > osz_idx {
+                    psig.params.remove(osz_idx);
+                }
+                psig.variadic = false;
+                args.remove(osz_idx);
+                *callee = if symbol_form {
+                    Callee::Symbol(plain_id, psig)
+                } else {
+                    Callee::Direct(plain_id, psig)
+                };
+            }
+        }
+    }
+    warnings
 }
