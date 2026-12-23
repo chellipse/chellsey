@@ -11078,6 +11078,49 @@ fn apply_one_mode(ty: CType, name: &str, attr: &ast::Attr) -> Result<CType> {
     }
 }
 
+// The GNU attributes chellsey implements or deliberately accepts (the
+// hint- and warning-only ones are accepted and ignored): the single list
+// `__has_attribute` / `__has_c_attribute` answer from, in normalized
+// (no leading/trailing `__`) spelling. Add an attribute here when sema
+// starts honoring or accepting it; the TBD list below stays disjoint.
+pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
+    "alias",
+    "aligned",
+    "always_inline",
+    "artificial",
+    "cold",
+    "const",
+    "constructor",
+    "deprecated",
+    "destructor",
+    "fallthrough",
+    "flatten",
+    "format",
+    "hot",
+    "malloc",
+    "mode",
+    "noinline",
+    "nonnull",
+    "noreturn",
+    "packed",
+    "pure",
+    "reproducible",
+    "retain",
+    "returns_twice",
+    "section",
+    "transparent_union",
+    "unsequenced",
+    "unused",
+    "used",
+    "visibility",
+    "warn_unused_result",
+    "weak",
+];
+
+pub(crate) fn is_known_gnu_attribute(name: &str) -> bool {
+    KNOWN_GNU_ATTRIBUTES.contains(&name) && !gnu_attr_is_tbd(name)
+}
+
 // The GNU attributes whose meaning would change layout, ABI, or codegen if
 // honored — silently ignoring them would miscompile, so they are TBD.
 // Hint-only and warning-only GNU attributes (`unused`, `noinline`, `cold`,

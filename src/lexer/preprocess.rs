@@ -2752,63 +2752,7 @@ impl<'t, 'p> Eval<'t, 'p> {
 
     fn eval_has_c_attribute(&mut self, op: &PPToken) -> Result<PPInt> {
         let inner = self.take_balanced_parens(op)?;
-        // N3220 6.7.13.1: attribute-token is `ident` or `ident :: ident`.
-        let valid = match inner {
-            [a] => a.kind == PPKind::Ident,
-            [a, sep, b] => {
-                a.kind == PPKind::Ident
-                    && sep.is_punct(Punct::ColonColon)
-                    && b.kind == PPKind::Ident
-            }
-            _ => false,
-        };
-        if !valid {
-            return Err(inner
-                .first()
-                .unwrap_or(op)
-                .err("expected attribute token in `__has_c_attribute`")
-                .into());
-        }
-        // N3220 6.10.2p10: the C23 standard attributes this compiler
-        // accepts report 202311L (gcc's value, in every mode); a known
-        // `gnu::` attribute reports 1; anything else reports 0.
-        let texts: Vec<&str> = inner.iter().map(|t| t.text.as_str()).collect();
-        fn normalize<'a>(name: &'a str) -> &'a str {
-            match name.strip_prefix("__").and_then(|n| n.strip_suffix("__")) {
-                Some(inner) if !inner.is_empty() => inner,
-                _ => name,
-            }
-        }
-        let known_gnu = |name: &str| {
-            matches!(
-                name,
-                "always_inline"
-                    | "artificial"
-                    | "cold"
-                    | "const"
-                    | "deprecated"
-                    | "fallthrough"
-                    | "flatten"
-                    | "format"
-                    | "hot"
-                    | "malloc"
-                    | "noinline"
-                    | "nonnull"
-                    | "noreturn"
-                    | "pure"
-                    | "transparent_union"
-                    | "unused"
-                    | "used"
-                    | "visibility"
-                    | "warn_unused_result"
-            )
-        };
-        let value = match texts.as_slice() {
-            [name] if crate::ast::is_standard_attr(normalize(name)) => 202311,
-            ["gnu", _, name] if known_gnu(normalize(name)) => 1,
-            _ => 0,
-        };
-        Ok(PPInt::Signed(value))
+        Ok(PPInt::Signed(directive::has_attribute_value(op, inner)?))
     }
 
     /// Fold an expression whose operators all bind at least as tightly as
@@ -2932,7 +2876,7 @@ impl<'t, 'p> Eval<'t, 'p> {
                     .into()),
                 "__has_include" => self.eval_has_include(t, live),
                 "__has_embed" => self.eval_has_embed(t, live),
-                "__has_c_attribute" => self.eval_has_c_attribute(t),
+                "__has_c_attribute" | "__has_attribute" => self.eval_has_c_attribute(t),
                 _ => Ok(PPInt::Signed(0)),
             },
             _ => Err(t.err("unexpected token in `#if` expression").into()),
@@ -3241,6 +3185,13 @@ yes\n#endif\n",
             "#undef __has_embed\n",
             "#define __has_c_attribute 1\n",
             "#undef __has_c_attribute\n",
+            "#if __has_attribute\n#endif\n",
+            "#if __has_attribute()\n#endif\n",
+            "#if __has_attribute(123)\n#endif\n",
+            "#if __has_attribute(a b)\n#endif\n",
+            "#if __has_attribute(a::b::c)\n#endif\n",
+            "#define __has_attribute 1\n",
+            "#undef __has_attribute\n",
         ] {
             assert!(
                 try_preprocess_str(src).is_err(),
@@ -3626,13 +3577,16 @@ ok
             let angle_data = data.display();
             let src = format!(
                 "\
-#if defined(__has_include) && defined(__has_embed) && defined(__has_c_attribute)
+#if defined(__has_include) && defined(__has_embed) && defined(__has_c_attribute) \
+    && defined(__has_attribute)
 d1
 #endif
 #ifdef __has_include
 #ifdef __has_embed
 #ifdef __has_c_attribute
+#ifdef __has_attribute
 d2
+#endif
 #endif
 #endif
 #endif
@@ -3678,6 +3632,21 @@ emb0
     && __has_c_attribute(frobnicate) == 0
 attr0
 #endif
+#if __has_attribute(section) && __has_attribute(__section__) \
+    && __has_attribute(gnu::section) && __has_attribute(gnu::__section__) \
+    && __has_attribute(transparent_union) && __has_attribute(packed) \
+    && __has_attribute(mode) && __has_attribute(alias) \
+    && __has_attribute(constructor) && __has_attribute(weak) \
+    && __has_attribute(nodiscard) == 202311L \
+    && __has_attribute(gnu::nodiscard) == 0 \
+    && __has_attribute(gnu::maybe_unused) == 0 \
+    && __has_attribute(gnu::deprecated) == 1 \
+    && __has_attribute(frobnicate) == 0 \
+    && __has_attribute(clang::unused) == 0 \
+    && __has_attribute(cleanup) == 0
+attr1
+#endif
+__has_attribute(section) __has_c_attribute(nodiscard)
 "
             );
             fs::write(&main, src).unwrap();
@@ -3689,7 +3658,8 @@ attr0
             assert_eq!(
                 texts(&toks),
                 [
-                    "d1", "d2", "inc1", "inc_lit", "inc0", "emb1", "emb2", "emb0", "attr0"
+                    "d1", "d2", "inc1", "inc_lit", "inc0", "emb1", "emb2", "emb0", "attr0",
+                    "attr1", "1", "202311"
                 ]
             );
         });

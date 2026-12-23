@@ -15,6 +15,15 @@
 #define ATTR_NAME nodiscard
 #define HAS_ATTR(x) __has_c_attribute(x)
 
+#if !defined(__has_attribute)
+#error __has_attribute must be defined
+#endif
+#ifndef __has_attribute
+#error __has_attribute must satisfy #ifdef
+#endif
+
+#define HAS_GNU_ATTR(x) __has_attribute(x)
+
 int main(void) {
     int ok = 0;
 
@@ -45,5 +54,24 @@ int main(void) {
     ok += 128;
 #endif
 
-    return ok == 255 ? 0 : 1;
+#if __has_attribute(section) && __has_attribute(__section__) \
+    && __has_attribute(gnu::section) && __has_attribute(gnu::__section__) \
+    && HAS_GNU_ATTR(section)
+    ok += 256;
+#endif
+#if __has_attribute(transparent_union) && __has_attribute(packed) \
+    && __has_attribute(mode) && __has_attribute(alias) \
+    && __has_attribute(constructor) && __has_attribute(weak) \
+    && __has_attribute(visibility) && __has_attribute(always_inline)
+    ok += 512;
+#endif
+#if __has_attribute(nodiscard) == 202311L && __has_attribute(gnu::nodiscard) == 0 \
+    && __has_attribute(gnu::maybe_unused) == 0 \
+    && __has_attribute(gnu::deprecated) == 1 \
+    && __has_attribute(no_such_attr_xyz) == 0 \
+    && __has_attribute(clang::unused) == 0
+    ok += 1024;
+#endif
+
+    return ok == 2047 ? 0 : 1;
 }

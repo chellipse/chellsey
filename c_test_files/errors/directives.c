@@ -254,3 +254,26 @@ int main(void) { return 0; }
 // error: `_Pragma` cannot be used as a macro name
 #define _Pragma(x)
 int main(void) { return 0; }
+// ---
+// error: cannot be used as a macro name
+#define __has_attribute 1
+int main(void) { return 0; }
+// ---
+// error: cannot be used as a macro name
+#undef __has_attribute
+int main(void) { return 0; }
+// ---
+// error: attribute token
+#if __has_attribute()
+#endif
+int main(void) { return 0; }
+// ---
+// error: attribute token
+#if __has_attribute(123)
+#endif
+int main(void) { return 0; }
+// ---
+// error: attribute token
+#if __has_attribute(a b)
+#endif
+int main(void) { return 0; }

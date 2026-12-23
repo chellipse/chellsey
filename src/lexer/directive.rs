@@ -14,7 +14,67 @@ const PRAGMA_OP: &str = "_Pragma";
 
 // N3220 6.10.2: conditional inclusion feature-test operators. They test as
 // defined under `defined`/`#ifdef` and may not be `#define`d or `#undef`ed.
-const COND_OPS: &[&str] = &["__has_include", "__has_embed", "__has_c_attribute"];
+const COND_OPS: &[&str] = &[
+    "__has_include",
+    "__has_embed",
+    "__has_c_attribute",
+    "__has_attribute",
+];
+
+const HAS_ATTRIBUTE: &str = "__has_attribute";
+const HAS_C_ATTRIBUTE: &str = "__has_c_attribute";
+
+// The value of a `__has_attribute` / `__has_c_attribute` clause over its
+// (already macro-expanded) operand tokens: gcc's 202311 for a supported C
+// standard attribute unscoped, 1 for a supported GNU attribute (in
+// `__has_attribute`, or scoped `gnu::` in either), and 0 otherwise. The
+// GNU list is sema's (`crate::sema::is_known_gnu_attribute`), the one
+// place new attributes are added.
+pub(crate) fn has_attribute_value(op: &PPToken, inner: &[PPToken]) -> Result<i64> {
+    // attribute-token is `ident` or `ident :: ident`
+    let valid = match inner {
+        [a] => a.kind == PPKind::Ident,
+        [a, sep, b] => {
+            a.kind == PPKind::Ident && sep.is_punct(Punct::ColonColon) && b.kind == PPKind::Ident
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(inner
+            .first()
+            .unwrap_or(op)
+            .err(format!("expected attribute token in `{}`", op.text))
+            .into());
+    }
+    fn normalize(name: &str) -> &str {
+        match name.strip_prefix("__").and_then(|n| n.strip_suffix("__")) {
+            Some(inner) if !inner.is_empty() => inner,
+            _ => name,
+        }
+    }
+    let value = match inner {
+        [name] => {
+            let name = normalize(&name.text);
+            if crate::ast::is_standard_attr(name) {
+                202311
+            } else if op.text == HAS_ATTRIBUTE && crate::sema::is_known_gnu_attribute(name) {
+                1
+            } else {
+                0
+            }
+        }
+        [scope, _, name] => {
+            let scope_ok = matches!(scope.text.as_str(), "gnu" | "__gnu__");
+            if scope_ok && crate::sema::is_known_gnu_attribute(normalize(&name.text)) {
+                1
+            } else {
+                0
+            }
+        }
+        _ => unreachable!(),
+    };
+    Ok(value)
+}
 
 pub(crate) fn is_cond_op(name: &str) -> bool {
     COND_OPS.contains(&name)
@@ -1661,6 +1721,33 @@ impl<'a> Expander<'a> {
     fn replace(&mut self, macros: &Macros, name_tok: PPToken) -> Result<Option<PPToken>> {
         if name_tok.kind != PPKind::Ident || name_tok.hs.hides(&name_tok.text) {
             return Ok(Some(name_tok));
+        }
+        // gcc evaluates `__has_attribute` / `__has_c_attribute` during macro
+        // expansion, in text lines as well as directives.
+        if matches!(name_tok.text.as_str(), HAS_ATTRIBUTE | HAS_C_ATTRIBUTE) {
+            let CallScan::Complete(call) = self.take_call_args(&name_tok)? else {
+                return Ok(Some(name_tok));
+            };
+            // The operand is macro-expanded first, as in gcc.
+            let inner = expand_seq(&call.inner, macros, self.loc, self.depth + 1)?;
+            let value = has_attribute_value(&name_tok, &inner.tokens)?;
+            let leading_ws = name_tok.ws;
+            let hs = name_tok.hs.intersect(&call.rparen_hs).with(&name_tok.text);
+            let mut produced = TokenSeq::single(PPToken {
+                spelling: None,
+                text: value.to_string(),
+                kind: PPKind::PPNumber,
+                nl: false,
+                ws: false,
+                span: name_tok.span.clone(),
+                hs: HideSet::default(),
+            });
+            for token in &mut produced.tokens {
+                token.nl = false;
+                token.hs = token.hs.union(&hs);
+            }
+            self.push_replacement(leading_ws, produced);
+            return Ok(None);
         }
         let Some(def) = macros.get(&name_tok.text) else {
             return Ok(Some(name_tok));
