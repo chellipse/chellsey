@@ -2156,6 +2156,10 @@ impl Sema {
                     }
                 }
             }
+            let allocate = fa.kind == FmtArchetype::Scanf && bs.get(i) == Some(&b'm');
+            if allocate {
+                i += 1;
+            }
             let len = parse_fmt_length(bs, &mut i);
             if i >= bs.len() {
                 self.warn(span.clone(), "missing terminating % character in format");
@@ -2166,7 +2170,8 @@ impl Sema {
             if conv == b'%' {
                 continue;
             }
-            let spec = format!("%{}{}", len.str(), conv as char);
+            let modifier = if allocate { "m" } else { "" };
+            let spec = format!("%{modifier}{}{}", len.str(), conv as char);
             let int_exp = FmtExpect::Ty(CType::Int(IntTy::Int));
             if width_star && !missing {
                 self.fmt_take(
@@ -2209,28 +2214,13 @@ impl Sema {
                     break;
                 }
                 i += 1;
-                if !suppressed && !missing {
-                    let exp = FmtExpect::Ty(CType::Ptr(Box::new(CType::Int(IntTy::Char))));
-                    self.fmt_take(
-                        &exp,
-                        &spec,
-                        pos,
-                        &mut cursor,
-                        arg_tys,
-                        spans,
-                        span,
-                        &mut missing,
-                        &mut used_max,
-                    );
-                }
-                continue;
             }
             if fa.kind == FmtArchetype::Printf && conv == b'm' {
                 continue; // glibc %m prints strerror's string, takes no argument
             }
             let expected = match fa.kind {
                 FmtArchetype::Printf => printf_expected(len, conv),
-                FmtArchetype::Scanf => scanf_expected(len, conv),
+                FmtArchetype::Scanf => scanf_expected(len, conv, allocate),
             };
             match expected {
                 Some(exp) => {
@@ -13618,7 +13608,7 @@ fn printf_expected(len: FmtLen, conv: u8) -> Option<FmtExpect> {
     use FmtExpect::Ty;
     Some(match conv {
         b'd' | b'i' => fmt_signed(len),
-        b'u' | b'o' | b'x' | b'X' => fmt_unsigned(len),
+        b'u' | b'o' | b'x' | b'X' | b'b' | b'B' => fmt_unsigned(len),
         b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => Ty(if len == FmtLen::LongDouble {
             CType::LongDouble
         } else {
@@ -13638,11 +13628,22 @@ fn printf_expected(len: FmtLen, conv: u8) -> Option<FmtExpect> {
     })
 }
 
-fn scanf_expected(len: FmtLen, conv: u8) -> Option<FmtExpect> {
+fn scanf_expected(len: FmtLen, conv: u8, allocate: bool) -> Option<FmtExpect> {
     use FmtExpect::Ty;
+    let chars = match conv {
+        b'c' | b's' | b'[' => Some(fmt_char_ptr(len)),
+        b'C' | b'S' => Some(fmt_char_ptr(FmtLen::L)),
+        _ => None,
+    };
+    if let Some(chars) = chars {
+        return Some(if allocate { chars.ptr() } else { chars });
+    }
+    if allocate {
+        return None;
+    }
     Some(match conv {
         b'd' | b'i' | b'n' => fmt_integer_ptr(len, false),
-        b'u' | b'o' | b'x' | b'X' => fmt_integer_ptr(len, true),
+        b'u' | b'o' | b'x' | b'X' | b'b' => fmt_integer_ptr(len, true),
         b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
             Ty(CType::Ptr(Box::new(match len {
                 FmtLen::L => CType::Double,
@@ -13650,7 +13651,6 @@ fn scanf_expected(len: FmtLen, conv: u8) -> Option<FmtExpect> {
                 _ => CType::Float,
             })))
         }
-        b'c' | b's' => fmt_char_ptr(len),
         b'p' => Ty(CType::Ptr(Box::new(CType::Ptr(Box::new(CType::Void))))),
         _ => return None,
     })
