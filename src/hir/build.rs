@@ -21,7 +21,9 @@ use crate::checked::{
     ValExpr, ValExprKind, ValueTy, VoidExpr, VoidExprKind, complex_layout,
 };
 use crate::diagnostic::Span;
-use crate::types::{AggBytes, AtomicFenv, BitField, FxHashMap, Id, OverflowOp, RelocTarget};
+use crate::types::{
+    AggBytes, AtomicFenv, BitField, FxHashMap, FxHashSet, Id, OverflowOp, RelocTarget,
+};
 use crate::types::{LoopId, ObjId, SwitchId};
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
@@ -161,7 +163,16 @@ pub fn build(mut program: checked::Program) -> Program {
     let funcs = program
         .funcs()
         .iter()
-        .map(|f| function(&decls, &func_symbols, &runtime, program.info().labels(), f))
+        .map(|f| {
+            function(
+                &decls,
+                &func_symbols,
+                &runtime,
+                &globals,
+                program.info().labels(),
+                f,
+            )
+        })
         .collect();
     // the runtime functions take the ids handed out as they were first
     // called, and only those are declared
@@ -461,6 +472,7 @@ fn function(
     decls: &IdTable<FuncId, FuncDecl>,
     func_symbols: &IdTable<FuncId, FuncId>,
     runtime: &Runtime,
+    globals: &IdTable<GlobalId, GlobalDecl>,
     labels: &IdTable<LabelId, LabelInfo>,
     func: &checked::Function,
 ) -> Function {
@@ -471,7 +483,31 @@ fn function(
         .filter(|(_, info)| info.func() == func.id() && info.addr_taken())
         .map(|(lid, _)| lid)
         .collect();
-    let mut g = FnGen::new(decls, func_symbols, runtime, labels, addr_taken_labels);
+    // Label addresses a global's initializer already holds (`static void
+    // *const dispatch[] = {&&a, ...}`), seeding the computed-goto
+    // provenance analysis for loads from that global (see `FnGen`).
+    let mut global_labels: FxHashMap<Base, FxHashSet<LabelId>> = FxHashMap::default();
+    for (gid, gdecl) in globals.iter() {
+        if let Some(GlobalInit::Data { relocs, .. }) = &gdecl.init {
+            for reloc in relocs {
+                if let RelocTarget::Label(f, label) = reloc.target
+                    && f == id
+                {
+                    global_labels
+                        .entry(Base::Global(gid))
+                        .or_default()
+                        .insert(label);
+                }
+            }
+        }
+    }
+    let mut g = FnGen::new(
+        decls,
+        func_symbols,
+        runtime,
+        labels,
+        addr_taken_labels.clone(),
+    );
 
     // Parameters occupy the leading locals in declaration order, including unnamed ones.
     for p in func.params() {
@@ -508,11 +544,12 @@ fn function(
         Some(_) => items.push(Item::Ret(Some(Value::Const(0)))),
         None => {}
     }
-    let root = Region {
+    let mut root = Region {
         id: g.new_region_id(),
         kind: RegionKind::Block { body: items },
         span: func.body_span.clone(),
     };
+    narrow_indirect_gotos(&mut root, &addr_taken_labels, global_labels);
 
     Function {
         id,
@@ -520,6 +557,42 @@ fn function(
         temps: g.next_temp,
         addr_taken_labels: g.addr_taken_labels,
         body: root,
+    }
+}
+
+/// The storage a pointer value may designate, for computed-goto
+/// provenance: a local slot's object, or a global. Pointer *values*
+/// track the union of bases they may point into; memory contents track,
+/// per base, the union of label addresses stored there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Base {
+    Local(LocalId),
+    Global(GlobalId),
+}
+
+/// Computed-goto provenance state (see `narrow_indirect_gotos`):
+/// which labels a temp/slot/memory location may hold the address of,
+/// and which bases a pointer temp/slot/location may point into.
+/// Absence of an entry means "unknown" and falls back to every
+/// address-taken label; untracked writes and calls invalidate entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Prov {
+    addr_taken: Vec<LabelId>,
+    temp_labels: FxHashMap<TempId, FxHashSet<LabelId>>,
+    temp_bases: FxHashMap<TempId, FxHashSet<Base>>,
+    slot_labels: FxHashMap<LocalId, FxHashSet<LabelId>>,
+    slot_bases: FxHashMap<LocalId, FxHashSet<Base>>,
+    mem_labels: FxHashMap<Base, FxHashSet<LabelId>>,
+    mem_bases: FxHashMap<Base, FxHashSet<Base>>,
+}
+
+fn union_into<K: Eq + std::hash::Hash, V: Eq + std::hash::Hash + Copy>(
+    map: &mut FxHashMap<K, FxHashSet<V>>,
+    key: K,
+    vals: &FxHashSet<V>,
+) {
+    if !vals.is_empty() {
+        map.entry(key).or_default().extend(vals.iter().copied());
     }
 }
 
@@ -668,7 +741,369 @@ impl<'a> FnGen<'a> {
             fenv_access: self.fenv_access,
         }));
     }
+}
 
+impl Prov {
+    fn join(&mut self, other: &Prov) {
+        for (k, v) in &other.temp_labels {
+            union_into(&mut self.temp_labels, *k, v);
+        }
+        for (k, v) in &other.temp_bases {
+            union_into(&mut self.temp_bases, *k, v);
+        }
+        for (k, v) in &other.slot_labels {
+            union_into(&mut self.slot_labels, *k, v);
+        }
+        for (k, v) in &other.slot_bases {
+            union_into(&mut self.slot_bases, *k, v);
+        }
+        for (k, v) in &other.mem_labels {
+            union_into(&mut self.mem_labels, *k, v);
+        }
+        for (k, v) in &other.mem_bases {
+            union_into(&mut self.mem_bases, *k, v);
+        }
+    }
+
+    fn value_labels(&self, v: &Value) -> Option<FxHashSet<LabelId>> {
+        match v {
+            Value::Temp(t) => self.temp_labels.get(t).cloned(),
+            _ => None,
+        }
+    }
+
+    fn value_bases(&self, v: &Value) -> Option<FxHashSet<Base>> {
+        match v {
+            Value::Temp(t) => self.temp_bases.get(t).cloned(),
+            _ => None,
+        }
+    }
+
+    /// The label/bases a load from memory at `addr` may read: present
+    /// only when every base the address may designate has a tracked
+    /// entry (a seed from a global initializer counts).
+    fn mem_load(&self, addr: &Value) -> (Option<FxHashSet<LabelId>>, Option<FxHashSet<Base>>) {
+        let Some(bases) = self.value_bases(addr) else {
+            return (None, None);
+        };
+        let mut labels = FxHashSet::default();
+        let mut mem_bases = FxHashSet::default();
+        for base in &bases {
+            match (self.mem_labels.get(base), self.mem_bases.get(base)) {
+                (Some(ls), Some(bs)) => {
+                    labels.extend(ls.iter().copied());
+                    mem_bases.extend(bs.iter().copied());
+                }
+                (Some(ls), None) => {
+                    labels.extend(ls.iter().copied());
+                    return (Some(labels), None);
+                }
+                _ => return (None, None),
+            }
+        }
+        (Some(labels), Some(mem_bases))
+    }
+
+    /// Record a store of `val` through `addr` for provenance. A store
+    /// through a tracked base unions the value's provenance in (a store
+    /// of a value with nothing tracked evicts the entry: that location
+    /// may now hold anything). A store through an unknown address may
+    /// alias any tracked location: a tracked value unions into every
+    /// entry, an untracked one invalidates them all.
+    fn note_mem_store(&mut self, addr: &Value, val: &Value) {
+        let labels = self.value_labels(val);
+        let bases = self.value_bases(val);
+        match self.value_bases(addr) {
+            Some(targets) => {
+                for base in &targets {
+                    match &labels {
+                        Some(ls) => union_into(&mut self.mem_labels, *base, ls),
+                        None => {
+                            self.mem_labels.remove(base);
+                        }
+                    }
+                    match &bases {
+                        Some(bs) => union_into(&mut self.mem_bases, *base, bs),
+                        None => {
+                            self.mem_bases.remove(base);
+                        }
+                    }
+                }
+            }
+            None => {
+                match &labels {
+                    Some(ls) => {
+                        for set in self.mem_labels.values_mut() {
+                            set.extend(ls.iter().copied());
+                        }
+                        for set in self.slot_labels.values_mut() {
+                            set.extend(ls.iter().copied());
+                        }
+                    }
+                    None => {
+                        self.mem_labels.clear();
+                        self.slot_labels.clear();
+                    }
+                }
+                match &bases {
+                    Some(bs) => {
+                        for set in self.mem_bases.values_mut() {
+                            set.extend(bs.iter().copied());
+                        }
+                        for set in self.slot_bases.values_mut() {
+                            set.extend(bs.iter().copied());
+                        }
+                    }
+                    None => {
+                        self.mem_bases.clear();
+                        self.slot_bases.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drop all slot/memory provenance: a call may write through any
+    /// pointer that escaped (and to any global), so what was tracked
+    /// about storage contents no longer holds. Temp provenance is
+    /// single-assignment values and survives.
+    fn invalidate_storage(&mut self) {
+        self.slot_labels.clear();
+        self.slot_bases.clear();
+        self.mem_labels.clear();
+        self.mem_bases.clear();
+    }
+
+    /// Advance the provenance maps over one instruction walked by
+    /// `narrow_indirect_gotos` (see the `Prov` field comment).
+    fn note_inst(&mut self, kind: &InstKind) {
+        match kind {
+            InstKind::LabelAddr { dst, label } => {
+                self.temp_labels
+                    .insert(*dst, FxHashSet::from_iter([*label]));
+            }
+            InstKind::AddrLocal { dst, local } => {
+                self.temp_bases
+                    .insert(*dst, FxHashSet::from_iter([Base::Local(*local)]));
+            }
+            InstKind::AddrGlobal { dst, global } => {
+                self.temp_bases
+                    .insert(*dst, FxHashSet::from_iter([Base::Global(*global)]));
+            }
+            InstKind::Convert { dst, val, .. } => {
+                if let Some(ls) = self.value_labels(val) {
+                    self.temp_labels.insert(*dst, ls);
+                }
+                if let Some(bs) = self.value_bases(val) {
+                    self.temp_bases.insert(*dst, bs);
+                }
+            }
+            InstKind::IBin { dst, op, lhs, rhs, .. } => {
+                // Pointer arithmetic keeps the addressed object; a
+                // label address plus a constant offset stays that label.
+                if matches!(op, IBinOp::Add | IBinOp::Sub) {
+                    let from_lhs = self.value_bases(lhs);
+                    let from_rhs = if matches!(op, IBinOp::Add) {
+                        self.value_bases(rhs)
+                    } else {
+                        None
+                    };
+                    for bs in [from_lhs, from_rhs].into_iter().flatten() {
+                        union_into(&mut self.temp_bases, *dst, &bs);
+                    }
+                }
+                if matches!(op, IBinOp::Add | IBinOp::Sub) {
+                    let (labelled, other) = match (self.value_labels(lhs), self.value_labels(rhs)) {
+                        (Some(ls), None) => (ls, rhs),
+                        (None, Some(ls)) if matches!(op, IBinOp::Add) => (ls, lhs),
+                        _ => (FxHashSet::default(), rhs),
+                    };
+                    if !labelled.is_empty() {
+                        if matches!(other, Value::Const(_)) {
+                            union_into(&mut self.temp_labels, *dst, &labelled);
+                        } else if !self.addr_taken.is_empty() {
+                            // A variable offset from a label address can
+                            // reach any of them (relative dispatch).
+                            let all: FxHashSet<LabelId> = self.addr_taken.iter().copied().collect();
+                            union_into(&mut self.temp_labels, *dst, &all);
+                        }
+                    }
+                }
+            }
+            InstKind::LoadLocal { dst, local, .. } => {
+                if let Some(ls) = self.slot_labels.get(local).cloned() {
+                    self.temp_labels.insert(*dst, ls);
+                }
+                if let Some(bs) = self.slot_bases.get(local).cloned() {
+                    self.temp_bases.insert(*dst, bs);
+                }
+            }
+            InstKind::StoreLocal { local, val, .. } => {
+                match self.value_labels(val) {
+                    Some(ls) => union_into(&mut self.slot_labels, *local, &ls),
+                    None => {
+                        self.slot_labels.remove(local);
+                    }
+                }
+                match self.value_bases(val) {
+                    Some(bs) => union_into(&mut self.slot_bases, *local, &bs),
+                    None => {
+                        self.slot_bases.remove(local);
+                    }
+                }
+            }
+            InstKind::LoadPtr { dst, addr, .. } | InstKind::AtomicLoad { dst, addr, .. } => {
+                let (labels, bases) = self.mem_load(addr);
+                if let Some(ls) = labels {
+                    self.temp_labels.insert(*dst, ls);
+                }
+                if let Some(bs) = bases {
+                    self.temp_bases.insert(*dst, bs);
+                }
+            }
+            InstKind::StorePtr { addr, val, .. } | InstKind::AtomicStore { addr, val, .. } => {
+                self.note_mem_store(addr, val);
+            }
+            InstKind::AtomicXchg { dst, addr, val, .. } => {
+                let (labels, bases) = self.mem_load(addr);
+                if let Some(ls) = labels {
+                    self.temp_labels.insert(*dst, ls);
+                }
+                if let Some(bs) = bases {
+                    self.temp_bases.insert(*dst, bs);
+                }
+                self.note_mem_store(addr, val);
+            }
+            InstKind::AtomicCmpXchg { addr, desired, .. } => {
+                self.note_mem_store(addr, desired);
+            }
+            InstKind::AtomicRmw { addr, .. } => match self.value_bases(addr) {
+                Some(targets) => {
+                    for base in &targets {
+                        self.mem_labels.remove(base);
+                        self.mem_bases.remove(base);
+                    }
+                }
+                None => self.invalidate_storage(),
+            },
+            InstKind::Copy { dst, src, .. } => {
+                match (self.value_bases(dst), self.value_bases(src)) {
+                    (Some(targets), Some(_sources)) => {
+                        let (labels, bases) = self.mem_load(src);
+                        for base in &targets {
+                            match &labels {
+                                Some(ls) => union_into(&mut self.mem_labels, *base, ls),
+                                None => {
+                                    self.mem_labels.remove(base);
+                                }
+                            }
+                            match &bases {
+                                Some(bs) => union_into(&mut self.mem_bases, *base, bs),
+                                None => {
+                                    self.mem_bases.remove(base);
+                                }
+                            }
+                        }
+                    }
+                    _ => self.invalidate_storage(),
+                }
+            }
+            InstKind::Call { .. } => self.invalidate_storage(),
+            _ => {}
+        }
+    }
+
+    /// The successor labels a computed goto through `target` may reach:
+    /// the labels the target value may hold, or every address-taken
+    /// label when that is not tracked.
+    fn computed_goto_targets(&self, target: &Value) -> Vec<LabelId> {
+        if let Value::Temp(t) = target
+            && let Some(ls) = self.temp_labels.get(t)
+        {
+            let targets: Vec<LabelId> = self
+                .addr_taken
+                .iter()
+                .copied()
+                .filter(|l| ls.contains(l))
+                .collect();
+            if !targets.is_empty() {
+                return targets;
+            }
+        }
+        self.addr_taken.clone()
+    }
+}
+
+/// Narrow every `IndirectGoto`'s successors to the labels its target
+/// may hold, by a may-provenance dataflow over the finished body:
+/// label addresses flow through temps, slots, and base-addressed
+/// memory (see `Prov`); anything untracked falls back to every
+/// address-taken label. Listing every address-taken label would add
+/// spurious edges that bypass definitions of temps live across an
+/// indirect goto, which the IR verifier rightly rejects — and a
+/// successor set narrower than the truth would lose real edges.
+/// The walk repeats to a fixed point (targets and the entry state
+/// only grow by union), so labels reaching a goto through a loop
+/// back edge or a backward `goto` are included.
+fn narrow_indirect_gotos(
+    root: &mut Region,
+    addr_taken: &[LabelId],
+    mem_labels: FxHashMap<Base, FxHashSet<LabelId>>,
+) {
+    let mut entry = Prov { addr_taken: addr_taken.to_vec(), mem_labels, ..Prov::default() };
+    loop {
+        let mut st = entry.clone();
+        let mut changed = false;
+        walk_region(root, &mut st, &mut changed);
+        let mut next = entry.clone();
+        next.join(&st);
+        changed |= next != entry;
+        entry = next;
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn walk_region(region: &mut Region, st: &mut Prov, changed: &mut bool) {
+    match &mut region.kind {
+        RegionKind::Block { body } | RegionKind::Loop { body } => walk_items(body, st, changed),
+        RegionKind::If { then, els, .. } => {
+            let mut then_st = st.clone();
+            walk_items(then, &mut then_st, changed);
+            let mut els_st = st.clone();
+            walk_items(els, &mut els_st, changed);
+            then_st.join(&els_st);
+            *st = then_st;
+        }
+        RegionKind::Switch { body, .. } => walk_items(body, st, changed),
+    }
+}
+
+fn walk_items(items: &mut [Item], st: &mut Prov, changed: &mut bool) {
+    for item in items {
+        match item {
+            Item::Inst(inst) => st.note_inst(&inst.kind),
+            Item::Region(region) => walk_region(region, st, changed),
+            Item::IndirectGoto { target, targets } => {
+                let computed = st.computed_goto_targets(target);
+                let merged: Vec<LabelId> = st
+                    .addr_taken
+                    .iter()
+                    .copied()
+                    .filter(|l| targets.contains(l) || computed.contains(l))
+                    .collect();
+                if merged.len() != targets.len() {
+                    *targets = merged;
+                    *changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'a> FnGen<'a> {
     /// Load a sized local into a fresh canonical 64-bit temp.
     fn load(&mut self, items: &mut Vec<Item>, local: LocalId, ty: ScalarTy, span: &Span) -> TempId {
         let dst = self.new_temp();
@@ -2013,7 +2448,9 @@ impl<'a> FnGen<'a> {
             }
             StmtKind::ComputedGoto(expr) => {
                 let target = self.val(items, expr);
-                items.push(Item::IndirectGoto { target, targets: self.addr_taken_labels.clone() });
+                // Successors are narrowed by `narrow_indirect_gotos`
+                // once the body exists (it sees every flow into `target`).
+                items.push(Item::IndirectGoto { target, targets: Vec::new() });
             }
             StmtKind::Label { kind, body } => {
                 let item = match kind {

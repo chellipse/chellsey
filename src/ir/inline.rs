@@ -454,13 +454,23 @@ fn inline_into(prog: &mut Program, f: usize, callees: &mut Callees) {
     for (b, block) in blocks.into_iter().enumerate() {
         let Block { params, insts, mut term, .. } = block;
         let mut cur = piece(new_id[b], params);
-        for (i, inst) in insts.into_iter().enumerate() {
+        for (i, mut inst) in insts.into_iter().enumerate() {
             match plan.next_if(|&(pb, pi, _)| (pb, pi) == (b, i)) {
                 Some((_, _, g)) => {
                     let callee = &prog.funcs[g];
                     cur = copy.splice(cur, inst, callee, prog.decls[callee.id].sig.ret);
                 }
-                None => cur.insts.push(inst),
+                None => {
+                    // A label address taken in the caller (`&&label`)
+                    // names a block by its pre-inlining number; remap it
+                    // like the edges below, or it points at whatever
+                    // block now sits at that number (an inlined callee
+                    // shifted the numbering).
+                    if let InstKind::BlockAddr { block, .. } = &mut inst.kind {
+                        *block = new_id[block.0 as usize];
+                    }
+                    cur.insts.push(inst);
+                }
             }
         }
         for edge in term.edges_mut() {
@@ -472,6 +482,9 @@ fn inline_into(prog: &mut Program, f: usize, callees: &mut Callees) {
     let func = &mut prog.funcs[f];
     func.blocks = copy.out;
     func.slots = copy.slots;
+    for (_, block) in &mut func.label_blocks {
+        *block = new_id[block.0 as usize];
+    }
 }
 
 // An empty block, until its instructions and terminator arrive.
@@ -613,6 +626,9 @@ fn rename(block: &mut Block, regs: u32, slots: u32, blocks: u32) {
         inst.kind.uses_mut().for_each(shift);
         if let Some(slot) = inst.kind.slot_mut() {
             slot.0 += slots;
+        }
+        if let InstKind::BlockAddr { block: target, .. } = &mut inst.kind {
+            target.0 += blocks;
         }
     }
     block.term.uses_mut().for_each(shift);

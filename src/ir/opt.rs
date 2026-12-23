@@ -1290,6 +1290,10 @@ fn thread_empty_blocks(func: &mut Function) -> bool {
         .collect();
     let mut changed = false;
     for block in &mut func.blocks {
+        // An indirectbr edge cannot pass arguments (the target is chosen
+        // at runtime, so no per-edge copies can precede it): thread it
+        // only onto a successor that needs none.
+        let indirect = matches!(block.term, Terminator::IndirectBr { .. });
         for edge in block.term.edges_mut() {
             // follow a chain of empty blocks, a bounded number of hops (a
             // cycle of them is an infinite loop and stays one)
@@ -1297,7 +1301,11 @@ fn thread_empty_blocks(func: &mut Function) -> bool {
                 let Some((fwd, params)) = &forward[edge.block.0 as usize] else {
                     break;
                 };
-                *edge = forwarded(fwd, params, &edge.args);
+                let next = forwarded(fwd, params, &edge.args);
+                if indirect && !next.args.is_empty() {
+                    break;
+                }
+                *edge = next;
                 changed = true;
             }
         }
@@ -1440,6 +1448,8 @@ fn thread_tests(func: &mut Function) -> bool {
             };
             changed = true;
         }
+        // As in `thread_empty_blocks`: no arguments onto an indirectbr edge.
+        let indirect = matches!(block.term, Terminator::IndirectBr { .. });
         for edge in block.term.edges_mut() {
             for _ in 0..64 {
                 let Some(test) = &tests[edge.block.0 as usize] else {
@@ -1450,7 +1460,7 @@ fn thread_tests(func: &mut Function) -> bool {
                 };
                 let taken = if c != 0 { &test.then_bb } else { &test.else_bb };
                 let next = forwarded(taken, &test.params, &edge.args);
-                if same_edge(&next, edge) {
+                if same_edge(&next, edge) || (indirect && !next.args.is_empty()) {
                     break; // a block re-entering itself: an infinite loop
                 }
                 *edge = next;
