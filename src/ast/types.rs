@@ -60,7 +60,8 @@ impl std::ops::BitOrAssign for Quals {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CType {
     Void,
-    // `nullptr_t`, the type of `nullptr` (N3220 7.21.3); it has no declarator syntax here, so it never names a declared object.
+    // `nullptr_t`, the type of `nullptr` (N3220 7.21.3): pointer-sized
+    // storage (erased to `void *`), a distinct type for conversions.
     Nullptr,
     Int(IntTy),
     Float,

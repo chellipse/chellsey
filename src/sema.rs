@@ -939,6 +939,17 @@ impl CheckedVal {
                 const_val,
                 bit_field: None,
             },
+            CType::Nullptr => Self {
+                val,
+                ptr: Some(PtrMeta {
+                    pointee: CType::Void,
+                    is_void_ptr_npc: false,
+                    is_nullptr: true,
+                }),
+                quals,
+                const_val,
+                bit_field: None,
+            },
             other => unreachable!("from_scalar takes a scalar type, not `{other}`"),
         }
     }
@@ -1069,13 +1080,9 @@ impl PlaceTy {
             | CType::Ptr(_)
             | CType::Float
             | CType::Double
-            | CType::LongDouble => Self::Scalar(ty),
+            | CType::LongDouble
+            | CType::Nullptr => Self::Scalar(ty),
             CType::Func(sig) => Self::Func((**sig).clone()),
-            CType::Nullptr => {
-                unreachable!(
-                    "validated pointers only point to void, arrays, functions, or supported scalars"
-                )
-            }
             CType::VaListTag => unreachable!("`check_deref` rejects `__va_list_tag` designators"),
             CType::Qual(..) | CType::Aligned(..) | CType::Atomic(_) => {
                 unreachable!("unatomic peels the wrapper")
@@ -14378,6 +14385,9 @@ fn convert_assign(dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
         }
         // a null pointer constant converts to any pointer type (6.3.2.3p3)
         (CType::Ptr(_), ValTy::Int(_)) => src.is_npc(),
+        // ... and to `nullptr_t`, which in turn converts to any pointer type
+        (CType::Nullptr, ValTy::Ptr(_)) => src.is_nullptr() || src.is_npc(),
+        (CType::Nullptr, ValTy::Int(_)) => src.is_npc(),
         // a pointer assigns to `bool` (the `!= 0` test) but no other integer
         (CType::Int(IntTy::Bool), ValTy::Ptr(_)) => true,
         (CType::Int(_), ValTy::Ptr(_)) => false,
@@ -15085,7 +15095,7 @@ fn scalar_ty_of(ty: &CType) -> ScalarTy {
     match ty.unatomic() {
         CType::Int(i) => ScalarTy::Int(*i),
         CType::Enum(e) => ScalarTy::Int(e.0.underlying().expect("scalar enum type is complete")),
-        CType::Ptr(_) => ScalarTy::Ptr,
+        CType::Ptr(_) | CType::Nullptr => ScalarTy::Ptr,
         CType::Float => ScalarTy::Float,
         CType::Double => ScalarTy::Double,
         CType::LongDouble => ScalarTy::LongDouble,
@@ -15102,6 +15112,7 @@ fn erase_scalar(ty: &CType) -> ScalarCType {
         CType::Int(i) => ScalarCType::Int(i),
         CType::Enum(e) => ScalarCType::Int(e.0.underlying().expect("scalar enum type is complete")),
         CType::Ptr(inner) => ScalarCType::Ptr(inner),
+        CType::Nullptr => ScalarCType::Ptr(Box::new(CType::Void)),
         CType::Float => ScalarCType::Float,
         CType::Double => ScalarCType::Double,
         CType::LongDouble => ScalarCType::LongDouble,
@@ -15164,7 +15175,7 @@ fn record_value_layout(ty: &CType) -> Option<Layout> {
 /// and pointers to `void`, any supported object, or a supported function.
 fn into_supported_scalar(ty: CType) -> std::result::Result<CType, CType> {
     match ty.unatomic() {
-        CType::Int(_) | CType::Float | CType::Double | CType::LongDouble => Ok(ty),
+        CType::Int(_) | CType::Float | CType::Double | CType::LongDouble | CType::Nullptr => Ok(ty),
         CType::Enum(e) if e.0.underlying().is_some() => Ok(ty),
         CType::Ptr(inner) if supported_pointee(inner) => Ok(ty),
         _ => Err(ty),
@@ -15184,6 +15195,7 @@ fn supported_object(ty: &CType) -> bool {
         | CType::LongDouble
         | CType::Complex(_)
         | CType::Record(_)
+        | CType::Nullptr
         | CType::VaListTag => true,
         _ => false,
     }
