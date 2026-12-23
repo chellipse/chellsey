@@ -4473,6 +4473,14 @@ impl<'a> FnGen<'a> {
         Value::Temp(dst)
     }
 
+    fn complex_int_zero(&self, ty: ScalarTy) -> Value {
+        if ty.machine_ty() == Type::I128 {
+            Value::I128Const(0)
+        } else {
+            Value::Const(0)
+        }
+    }
+
     fn complex_neg_part(
         &mut self,
         items: &mut Vec<Item>,
@@ -4483,7 +4491,8 @@ impl<'a> FnGen<'a> {
         if ty.is_float() {
             self.fneg(items, val, ty, span)
         } else {
-            self.emit_int_bin(items, IBinOp::Sub, Value::Const(0), val, ty, span)
+            let zero = self.complex_int_zero(ty);
+            self.emit_int_bin(items, IBinOp::Sub, zero, val, ty, span)
         }
     }
 
@@ -4541,7 +4550,7 @@ impl<'a> FnGen<'a> {
                 return (re, Some(im));
             }
             (FBinOp::Div, b, Some(d), Some(ity)) => {
-                let b = b.unwrap_or(Value::Const(0));
+                let b = b.unwrap_or_else(|| self.complex_int_zero(real));
                 let (re, im) = self.complex_int_div(items, ity, [a, b, c, d], span);
                 return (re, Some(im));
             }
@@ -4591,9 +4600,17 @@ impl<'a> FnGen<'a> {
             IBinOp::UDiv
         };
         let cond = if ity.is_signed() {
-            let abs_u64 = |this: &mut Self, items: &mut Vec<Item>, x: Value| {
-                let slot = this.new_local(Type::I64, false);
-                let is_neg = this.emit_icmp(items, IPred::SLt, x, Value::Const(0), real, span);
+            let wide = ity.bits() == 128;
+            let slot_ty = if wide { Type::I128 } else { Type::I64 };
+            let unsigned_ty = ScalarTy::Int(if wide {
+                IntTy::UInt128
+            } else {
+                IntTy::ULongLong
+            });
+            let abs_part = |this: &mut Self, items: &mut Vec<Item>, x: Value| {
+                let zero = this.complex_int_zero(real);
+                let slot = this.new_local(slot_ty, false);
+                let is_neg = this.emit_icmp(items, IPred::SLt, x, zero, real, span);
                 let mut neg_branch = Vec::new();
                 let neg = this.new_temp();
                 this.emit(
@@ -4601,34 +4618,27 @@ impl<'a> FnGen<'a> {
                     InstKind::IBin {
                         dst: neg,
                         op: IBinOp::Sub,
-                        lhs: Value::Const(0),
+                        lhs: zero,
                         rhs: x,
-                        ty: Type::I64,
+                        ty: slot_ty,
                         flags: UbFlags::default(),
                     },
                     span,
                 );
-                this.store(&mut neg_branch, slot, Value::Temp(neg), Type::I64, span);
+                this.store(&mut neg_branch, slot, Value::Temp(neg), slot_ty, span);
                 let mut pos_branch = Vec::new();
-                this.store(&mut pos_branch, slot, x, Type::I64, span);
+                this.store(&mut pos_branch, slot, x, slot_ty, span);
                 let id = this.new_region_id();
                 items.push(Item::Region(Region {
                     id,
                     kind: RegionKind::If { cond: is_neg, then: neg_branch, els: pos_branch },
                     span: span.clone(),
                 }));
-                Value::Temp(this.load(items, slot, ScalarTy::Int(IntTy::ULongLong), span))
+                Value::Temp(this.load(items, slot, unsigned_ty, span))
             };
-            let abs_c = abs_u64(self, items, c);
-            let abs_d = abs_u64(self, items, d);
-            self.emit_icmp(
-                items,
-                IPred::ULt,
-                abs_c,
-                abs_d,
-                ScalarTy::Int(IntTy::ULongLong),
-                span,
-            )
+            let abs_c = abs_part(self, items, c);
+            let abs_d = abs_part(self, items, d);
+            self.emit_icmp(items, IPred::ULt, abs_c, abs_d, unsigned_ty, span)
         } else {
             self.emit_icmp(items, IPred::ULt, c, d, real, span)
         };
