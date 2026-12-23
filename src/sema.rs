@@ -8359,31 +8359,232 @@ impl Sema {
                 }
             }
             StmtKind::Return(expr) => self.check_return(expr, ret, span),
-            StmtKind::Asm(asm) => {
-                if asm.extended {
-                    return Err(
-                        span.into_error(anyhow!("extended `asm` is not yet supported (TBD)"))
-                    );
-                }
-                let volatile = asm.volatile || !asm.extended;
-                Ok(checked::Stmt::asm(
-                    checked::CheckedAsm {
-                        meta: crate::types::InlineAsmMeta {
-                            template: asm.template,
-                            extended: false,
-                            volatile,
-                            inline: asm.inline,
-                            outputs: Vec::new(),
-                            inputs: Vec::new(),
-                            clobbers: crate::types::AsmClobbers::default(),
-                        },
-                        args: Vec::new(),
-                    },
-                    span,
-                ))
-            }
+            StmtKind::Asm(asm) => self.check_asm_stmt(asm, span),
             StmtKind::Empty => Ok(checked::Stmt::empty(span)),
         }
+    }
+
+    fn check_asm_stmt(&mut self, asm: crate::ast::AsmStmt, span: Span) -> Result<checked::Stmt> {
+        use crate::types::{AsmClobbers, AsmDir, AsmOperandMeta, AsmRegClass, InlineAsmMeta, Type};
+
+        let volatile = asm.volatile || !asm.extended || asm.outputs.is_empty();
+        if !asm.extended {
+            return Ok(checked::Stmt::asm(
+                checked::CheckedAsm {
+                    meta: InlineAsmMeta {
+                        template: asm.template,
+                        extended: false,
+                        volatile,
+                        inline: asm.inline,
+                        outputs: Vec::new(),
+                        inputs: Vec::new(),
+                        clobbers: AsmClobbers::default(),
+                    },
+                    args: Vec::new(),
+                },
+                span,
+            ));
+        }
+
+        let mut names = FxHashSet::default();
+        let mut outputs = Vec::with_capacity(asm.outputs.len());
+        let mut inputs = Vec::with_capacity(asm.inputs.len());
+        let mut args = Vec::with_capacity(asm.outputs.len() + asm.inputs.len());
+
+        for op in asm.outputs {
+            if let Some(ref name) = op.name
+                && !names.insert(name.clone())
+            {
+                return Err(op
+                    .span
+                    .into_error(anyhow!("duplicate `asm` operand name `{name}`")));
+            }
+            let constraint = parse_asm_constraint(&op.constraint, true, &outputs, &op.span)?;
+            let mut target = self.check_place(
+                op.expr,
+                "lvalue required in `asm` statement",
+                &op.span,
+                false,
+            )?;
+            if target.place.bits().is_some() {
+                return Err(op
+                    .span
+                    .into_error(anyhow!("cannot use bit-field as `asm` output")));
+            }
+            if target.register && constraint.allow_reg.is_none() {
+                return Err(op
+                    .span
+                    .into_error(anyhow!("address of a `register` object requested in `asm`")));
+            }
+            let is_scalar = matches!(target.ty, PlaceTy::Scalar(_));
+            let place_ty = check_modifiable(&target)?;
+            let ty = if constraint.allow_reg.is_some() {
+                if !is_scalar {
+                    return Err(op.span.into_error(anyhow!(
+                        "non-scalar type `{place_ty}` cannot use register constraint in `asm`"
+                    )));
+                }
+                asm_scalar_type(
+                    scalar_ty_of(&place_ty),
+                    constraint.allow_reg,
+                    constraint.allow_mem,
+                    &op.span,
+                )?
+            } else if is_scalar {
+                asm_scalar_type(scalar_ty_of(&place_ty), None, true, &op.span).unwrap_or(Type::Void)
+            } else {
+                Type::Void
+            };
+            let prelude = std::mem::take(&mut target.prelude);
+            let addr = wrap_val(
+                prelude,
+                ValExpr::addr_of(target.place, op.span.clone()),
+                &op.span,
+            );
+            args.push(addr);
+            outputs.push(AsmOperandMeta { name: op.name, constraint, ty, is_addr: true });
+        }
+
+        for op in asm.inputs {
+            if let Some(ref name) = op.name
+                && !names.insert(name.clone())
+            {
+                return Err(op
+                    .span
+                    .into_error(anyhow!("duplicate `asm` operand name `{name}`")));
+            }
+            let constraint = parse_asm_constraint(&op.constraint, false, &outputs, &op.span)?;
+            let mem_only = constraint.allow_mem
+                && constraint.allow_reg.is_none()
+                && !constraint.allow_imm
+                && constraint.tied_to.is_none();
+            if mem_only {
+                let mut target = self.check_place(
+                    op.expr,
+                    "memory input in `asm` must be an lvalue",
+                    &op.span,
+                    false,
+                )?;
+                if target.place.bits().is_some() {
+                    return Err(op
+                        .span
+                        .into_error(anyhow!("cannot use bit-field as `asm` memory operand")));
+                }
+                if target.register {
+                    return Err(op
+                        .span
+                        .into_error(anyhow!("address of a `register` object requested in `asm`")));
+                }
+                let ty = match &target.ty {
+                    PlaceTy::Void => {
+                        return Err(op
+                            .span
+                            .into_error(anyhow!("invalid use of void expression in `asm`")));
+                    }
+                    PlaceTy::Scalar(c) => {
+                        asm_scalar_type(scalar_ty_of(c), None, true, &op.span).unwrap_or(Type::Void)
+                    }
+                    _ => Type::Void,
+                };
+                let prelude = std::mem::take(&mut target.prelude);
+                let addr = wrap_val(
+                    prelude,
+                    ValExpr::addr_of(target.place, op.span.clone()),
+                    &op.span,
+                );
+                args.push(addr);
+                inputs.push(AsmOperandMeta { name: op.name, constraint, ty, is_addr: true });
+            } else {
+                let val = self.check_val(op.expr)?;
+                let sty = val.val.ty();
+                let ty =
+                    asm_scalar_type(sty, constraint.allow_reg, constraint.allow_mem, &op.span)?;
+                if constraint.imm_int_only
+                    && constraint.allow_reg.is_none()
+                    && !constraint.allow_mem
+                    && matches!(ty, Type::F32 | Type::F64)
+                {
+                    return Err(op
+                        .span
+                        .into_error(anyhow!("non-integer operand for `n` constraint in `asm`")));
+                }
+                args.push(val.val);
+                inputs.push(AsmOperandMeta { name: op.name, constraint, ty, is_addr: false });
+            }
+        }
+
+        let mut clobbers = AsmClobbers::default();
+        for (raw, cspan) in asm.clobbers {
+            parse_asm_clobber(&raw, &mut clobbers, &cspan)?;
+        }
+
+        let mut out_fixed = 0u16;
+        let mut early_fixed = 0u16;
+        for out in &outputs {
+            if let Some(AsmRegClass::Fixed(code)) = out.constraint.allow_reg {
+                let bit = 1u16 << code;
+                if clobbers.gpr_mask & bit != 0 {
+                    return Err(span.into_error(anyhow!(
+                        "`asm` clobber conflicts with fixed-register output"
+                    )));
+                }
+                if out_fixed & bit != 0 {
+                    return Err(
+                        span.into_error(anyhow!("conflicting fixed-register outputs in `asm`"))
+                    );
+                }
+                out_fixed |= bit;
+                if out.constraint.earlyclobber {
+                    early_fixed |= bit;
+                }
+            }
+        }
+        let mut in_fixed = 0u16;
+        for inp in &inputs {
+            if let Some(AsmRegClass::Fixed(code)) = inp.constraint.allow_reg {
+                let bit = 1u16 << code;
+                if clobbers.gpr_mask & bit != 0 {
+                    return Err(span
+                        .into_error(anyhow!("`asm` clobber conflicts with fixed-register input")));
+                }
+                if inp.constraint.tied_to.is_none() {
+                    if in_fixed & bit != 0 {
+                        return Err(
+                            span.into_error(anyhow!("conflicting fixed-register inputs in `asm`"))
+                        );
+                    }
+                    if early_fixed & bit != 0 {
+                        return Err(span.into_error(anyhow!(
+                            "earlyclobber output conflicts with fixed-register input in `asm`"
+                        )));
+                    }
+                    in_fixed |= bit;
+                }
+            }
+            if let Some(idx) = inp.constraint.tied_to
+                && outputs[idx].constraint.dir != AsmDir::Out
+            {
+                return Err(span.into_error(anyhow!(
+                    "matching constraint cannot reference `+` read-write output in `asm`"
+                )));
+            }
+        }
+
+        Ok(checked::Stmt::asm(
+            checked::CheckedAsm {
+                meta: InlineAsmMeta {
+                    template: asm.template,
+                    extended: true,
+                    volatile,
+                    inline: asm.inline,
+                    outputs,
+                    inputs,
+                    clobbers,
+                },
+                args,
+            },
+            span,
+        ))
     }
 
     fn check_loop_body(
@@ -18467,6 +18668,256 @@ fn check_modifiable(lv: &CheckedPlace) -> Result<CType> {
             Err(lv.span.clone().into_error(anyhow!("{msg}")))
         }
     }
+}
+
+fn asm_scalar_type(
+    sty: ScalarTy,
+    reg: Option<crate::types::AsmRegClass>,
+    allow_mem: bool,
+    span: &Span,
+) -> Result<crate::types::Type> {
+    use crate::types::{AsmRegClass, Type};
+    let ty = match sty {
+        ScalarTy::Int(i) => match i.bits() {
+            8 => Type::I8,
+            16 => Type::I16,
+            32 => Type::I32,
+            64 => Type::I64,
+            _ => {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("unsupported integer width in `asm` operand")));
+            }
+        },
+        ScalarTy::Ptr => Type::Ptr,
+        ScalarTy::Float | ScalarTy::Float32 => Type::F32,
+        ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => Type::F64,
+        _ => {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("unsupported floating-point type in `asm` operand")));
+        }
+    };
+    if let Some(rc) = reg {
+        match rc {
+            AsmRegClass::Xmm if !allow_mem && matches!(ty, Type::I8 | Type::I16) => {
+                return Err(span.clone().into_error(anyhow!(
+                    "narrow integer cannot use XMM constraint `x` in `asm`"
+                )));
+            }
+            AsmRegClass::AnyGpr
+            | AsmRegClass::ByteGpr
+            | AsmRegClass::LegacyGpr
+            | AsmRegClass::Fixed(_)
+            | AsmRegClass::Xmm => {}
+        }
+    }
+    Ok(ty)
+}
+
+fn parse_asm_constraint(
+    raw: &str,
+    is_output: bool,
+    outputs: &[crate::types::AsmOperandMeta],
+    span: &Span,
+) -> Result<crate::types::AsmConstraint> {
+    use crate::types::{AsmConstraint, AsmDir, AsmRegClass};
+
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(span
+            .clone()
+            .into_error(anyhow!("empty operand constraint in `asm`")));
+    }
+
+    let (dir, rest) = if is_output {
+        if let Some(r) = s.strip_prefix('=') {
+            (AsmDir::Out, r)
+        } else if let Some(r) = s.strip_prefix('+') {
+            (AsmDir::InOut, r)
+        } else {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("output operand constraint lacks `=`")));
+        }
+    } else {
+        if s.contains('=') {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("input operand constraint contains `=`")));
+        }
+        if s.contains('+') {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("input operand constraint contains `+`")));
+        }
+        if s.contains('&') {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("input operand constraint contains `&`")));
+        }
+        // Tied input: `[name]` or decimal operand number.
+        if let Some(inner) = s.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+            let Some(idx) = outputs
+                .iter()
+                .position(|o| o.name.as_deref() == Some(inner))
+            else {
+                return Err(span.clone().into_error(anyhow!(
+                    "matching constraint `[{inner}]` references unknown output"
+                )));
+            };
+            let target = &outputs[idx].constraint;
+            return Ok(AsmConstraint {
+                dir: AsmDir::In,
+                earlyclobber: false,
+                allow_reg: target.allow_reg,
+                allow_mem: target.allow_mem,
+                allow_imm: false,
+                imm_int_only: false,
+                tied_to: Some(idx),
+            });
+        }
+        if s.bytes().all(|b| b.is_ascii_digit()) {
+            let idx: usize = s.parse().map_err(|_| {
+                span.clone().into_error(anyhow!(
+                    "matching constraint references invalid operand number"
+                ))
+            })?;
+            if idx >= outputs.len() {
+                return Err(span.clone().into_error(anyhow!(
+                    "matching constraint references invalid operand number"
+                )));
+            }
+            let target = &outputs[idx].constraint;
+            return Ok(AsmConstraint {
+                dir: AsmDir::In,
+                earlyclobber: false,
+                allow_reg: target.allow_reg,
+                allow_mem: target.allow_mem,
+                allow_imm: false,
+                imm_int_only: false,
+                tied_to: Some(idx),
+            });
+        }
+        (AsmDir::In, s)
+    };
+
+    let mut earlyclobber = false;
+    let mut allow_reg: Option<AsmRegClass> = None;
+    let mut allow_mem = false;
+    let mut allow_imm = false;
+    let mut imm_int_only = false;
+
+    let set_reg = |slot: &mut Option<AsmRegClass>, rc: AsmRegClass| {
+        if slot.is_none() || matches!(rc, AsmRegClass::Fixed(_)) {
+            *slot = Some(rc);
+        }
+    };
+
+    for ch in rest.chars() {
+        match ch {
+            '&' if is_output => earlyclobber = true,
+            '%' | '*' | '#' | '?' | '!' => {}
+            'r' | 'q' => set_reg(&mut allow_reg, AsmRegClass::AnyGpr),
+            'Q' => set_reg(&mut allow_reg, AsmRegClass::ByteGpr),
+            'R' => set_reg(&mut allow_reg, AsmRegClass::LegacyGpr),
+            'a' => set_reg(&mut allow_reg, AsmRegClass::Fixed(0)),
+            'b' => set_reg(&mut allow_reg, AsmRegClass::Fixed(3)),
+            'c' => set_reg(&mut allow_reg, AsmRegClass::Fixed(1)),
+            'd' => set_reg(&mut allow_reg, AsmRegClass::Fixed(2)),
+            'S' => set_reg(&mut allow_reg, AsmRegClass::Fixed(6)),
+            'D' => set_reg(&mut allow_reg, AsmRegClass::Fixed(7)),
+            'x' | 'v' => set_reg(&mut allow_reg, AsmRegClass::Xmm),
+            'm' | 'o' | 'V' => allow_mem = true,
+            'g' => {
+                set_reg(&mut allow_reg, AsmRegClass::AnyGpr);
+                allow_mem = true;
+                if !is_output {
+                    allow_imm = true;
+                }
+            }
+            'i' | 'e' | 's' | 'I' | 'J' | 'K' | 'L' | 'M' | 'N' | 'O' if !is_output => {
+                allow_imm = true;
+            }
+            'n' if !is_output => {
+                allow_imm = true;
+                imm_int_only = true;
+            }
+            _ => {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("unsupported constraint `{raw}` in `asm`")));
+            }
+        }
+    }
+
+    if allow_reg.is_none() && !allow_mem && !allow_imm {
+        return Err(span
+            .clone()
+            .into_error(anyhow!("invalid operand constraint `{raw}` in `asm`")));
+    }
+
+    Ok(AsmConstraint {
+        dir,
+        earlyclobber,
+        allow_reg,
+        allow_mem,
+        allow_imm,
+        imm_int_only,
+        tied_to: None,
+    })
+}
+
+fn parse_asm_clobber(
+    raw: &str,
+    clobbers: &mut crate::types::AsmClobbers,
+    span: &Span,
+) -> Result<()> {
+    let s = raw.trim();
+    if s == "memory" {
+        clobbers.memory = true;
+        return Ok(());
+    }
+    if matches!(s, "cc" | "flags" | "dirflag" | "fpsr") {
+        clobbers.cc = true;
+        return Ok(());
+    }
+    let reg = s.strip_prefix('%').unwrap_or(s).to_ascii_lowercase();
+    if matches!(
+        reg.as_str(),
+        "rsp" | "esp" | "sp" | "spl" | "rbp" | "ebp" | "bp" | "bpl"
+    ) {
+        return Err(span.clone().into_error(anyhow!(
+            "cannot clobber stack or frame pointer `{raw}` in `asm`"
+        )));
+    }
+    if let Some(n) = reg.strip_prefix("xmm")
+        && let Ok(idx) = n.parse::<u8>()
+        && idx < 16
+    {
+        clobbers.xmm_mask |= 1u16 << idx;
+        return Ok(());
+    }
+    let gpr = match reg.as_str() {
+        "rax" | "eax" | "ax" | "al" | "ah" => Some(0u8),
+        "rcx" | "ecx" | "cx" | "cl" | "ch" => Some(1),
+        "rdx" | "edx" | "dx" | "dl" | "dh" => Some(2),
+        "rbx" | "ebx" | "bx" | "bl" | "bh" => Some(3),
+        "rsi" | "esi" | "si" | "sil" => Some(6),
+        "rdi" | "edi" | "di" | "dil" => Some(7),
+        _ => reg.strip_prefix('r').and_then(|rest| {
+            let digits = rest.strip_suffix(['d', 'w', 'b']).unwrap_or(rest);
+            let code: u8 = digits.parse().ok()?;
+            (8..=15).contains(&code).then_some(code)
+        }),
+    };
+    if let Some(code) = gpr {
+        clobbers.gpr_mask |= 1u16 << code;
+        return Ok(());
+    }
+    Err(span
+        .clone()
+        .into_error(anyhow!("unknown register name `{raw}` in `asm`")))
 }
 
 #[cfg(test)]
