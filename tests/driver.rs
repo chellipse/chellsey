@@ -1936,6 +1936,145 @@ fn flexible_array_member_misuse_is_pedantic_only() {
 }
 
 #[test]
+fn main_signature_deviations_are_pedantic_only() {
+    // The sixteen cases that used to live in c_test_files/errors/
+    // main.c: gcc accepts every deviant `main` signature with a
+    // -Wmain warning in default modes and rejects them only under
+    // -pedantic-errors, so they are not errors/ diagnostics.
+    let s = Scratch::new("mainsig");
+    let cases: [(&str, &str, &str); 16] = [
+        (
+            "void main(void) {}\n",
+            "return type of `main` is not `int`",
+            "ret_void.c",
+        ),
+        (
+            "long main(void) { return 0; }\n",
+            "return type of `main` is not `int`",
+            "ret_long.c",
+        ),
+        (
+            "char main(void) { return 0; }\n",
+            "return type of `main` is not `int`",
+            "ret_char.c",
+        ),
+        (
+            "unsigned main(void) { return 0; }\n",
+            "return type of `main` is not `int`",
+            "ret_uint.c",
+        ),
+        (
+            "_Bool main(void) { return 1; }\n",
+            "return type of `main` is not `int`",
+            "ret_bool.c",
+        ),
+        (
+            "int *main(void) { return 0; }\n",
+            "return type of `main` is not `int`",
+            "ret_ptr.c",
+        ),
+        (
+            "int main(int argc) { return argc; }\n",
+            "`main` takes only zero, two, or three arguments",
+            "one_arg.c",
+        ),
+        (
+            "int main(int argc, char **argv, char **envp, char **extra) { return 0; }\n",
+            "`main` takes only zero, two, or three arguments",
+            "four_args.c",
+        ),
+        (
+            "int main(char **argv) { return 0; }\n",
+            "first argument of `main` should be `int`",
+            "first_ptrptr.c",
+        ),
+        (
+            "int main(long argc) { return 0; }\n",
+            "first argument of `main` should be `int`",
+            "first_long.c",
+        ),
+        (
+            "int main(int *argc) { return 0; }\n",
+            "first argument of `main` should be `int`",
+            "first_ptr.c",
+        ),
+        (
+            "int main(char *argv) { return 0; }\n",
+            "first argument of `main` should be `int`",
+            "first_char.c",
+        ),
+        (
+            "int main(void *p) { return 0; }\n",
+            "first argument of `main` should be `int`",
+            "first_voidp.c",
+        ),
+        (
+            "int main(int argc, long argv) { return 0; }\n",
+            "second argument of `main` should be `char **`",
+            "second_long.c",
+        ),
+        (
+            "void main(int argc) {}\n",
+            "return type of `main` is not `int`",
+            "ret_and_arg.c",
+        ),
+        (
+            "int main(int argc, char **argv, long **envp) { return 0; }\n",
+            "third argument of `main` should be `char **`",
+            "third_long.c",
+        ),
+    ];
+    let gcc: Option<(String, Vec<String>)> = std::env::var("REFCC").ok().map(|cc| {
+        let flags = std::env::var("REFCC_FLAGS")
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        (cc, flags)
+    });
+    for (src, want, name) in cases {
+        s.write(name, src);
+        let run = |extra: &[&str], ped: bool| -> Output {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_chellsey"));
+            cmd.current_dir(&s.0).args(["-std=gnu17"]);
+            if ped {
+                cmd.arg("-pedantic-errors");
+            }
+            cmd.args(extra).args(["-c", name, "-o", "case.o"]);
+            cmd.output().expect("run chellsey")
+        };
+        let out = run(&[], true);
+        let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "{name} pedantic: {err}");
+        assert!(err.contains(want), "{name}: {err}");
+        assert!(
+            !err.to_lowercase().contains("internal") && !err.contains("panicked"),
+            "{name}: {err}"
+        );
+        let out = run(&[], false);
+        assert!(
+            out.status.success(),
+            "{name} plain: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert!(err.contains(want), "{name} plain should warn: {err}");
+        if let Some((cc, flags)) = &gcc {
+            let gcc_run = |ped: bool| -> Output {
+                let mut cmd = Command::new(cc);
+                cmd.current_dir(&s.0).args(flags).arg("-std=gnu17");
+                if ped {
+                    cmd.arg("-pedantic-errors");
+                }
+                cmd.args(["-fsyntax-only", name]).output().expect("run gcc")
+            };
+            assert_eq!(gcc_run(true).status.code(), Some(1), "gcc {name} pedantic");
+            assert_eq!(gcc_run(false).status.code(), Some(0), "gcc {name} plain");
+        }
+    }
+}
+
+#[test]
 fn pedantic_diagnostics_and_warning_flags() {
     let s = Scratch::new("pedantic");
     let run_raw = |args: &[&str]| {

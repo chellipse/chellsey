@@ -3647,7 +3647,11 @@ impl Sema {
         // 5.1.2.3.2 constrains the definition; gcc accepts a mismatched
         // declaration alone, and a later definition must agree with it anyway
         if name == "main" && defined {
-            check_main_signature(&erase_func_ty(&ty), header.varargs, span)?;
+            if let Some(problem) = main_signature_problem(&erase_func_ty(&ty), header.varargs) {
+                // gcc -Wmain: a warning in every mode, an error only
+                // under -Werror/-pedantic-errors (warn_always).
+                self.warn_always(span.clone(), problem);
+            }
         }
         // objects and functions with linkage share one name space of
         // entities (6.2.2p2), so an object entity of the name conflicts
@@ -17757,11 +17761,12 @@ fn merge_kr_params(
 
 // The hosted startup function (N3220 5.1.2.3.2): `int` return, and no
 // parameters, or `int` plus `char **` (plus an optional third `char **`).
-fn check_main_signature(ty: &CheckedFuncTy, varargs: bool, span: &Span) -> Result<()> {
-    let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
+/// The first way a `main` definition's signature deviates from the
+/// hosted form — a -Wmain warning in gcc, never an error by itself.
+fn main_signature_problem(ty: &CheckedFuncTy, varargs: bool) -> Option<String> {
     let int = ValueTy::Scalar(ScalarCType::Int(IntTy::Int));
     if ty.ret() != Some(&int) {
-        return Err(err("return type of `main` is not `int`".into()));
+        return Some("return type of `main` is not `int`".into());
     }
     let params = ty.params();
     let char_ptr_ptr = ValueTy::Scalar(ScalarCType::Ptr(Box::new(CType::Ptr(Box::new(
@@ -17770,22 +17775,22 @@ fn check_main_signature(ty: &CheckedFuncTy, varargs: bool, span: &Span) -> Resul
     if let Some(first) = params.first()
         && *first != int
     {
-        return Err(err("first argument of `main` should be `int`".into()));
+        return Some("first argument of `main` should be `int`".into());
     }
     if varargs || !matches!(params.len(), 0 | 2 | 3) {
-        return Err(err("`main` takes only zero, two, or three arguments".into()));
+        return Some("`main` takes only zero, two, or three arguments".into());
     }
     if let Some(second) = params.get(1)
         && *second != char_ptr_ptr
     {
-        return Err(err("second argument of `main` should be `char **`".into()));
+        return Some("second argument of `main` should be `char **`".into());
     }
     if let Some(third) = params.get(2)
         && *third != char_ptr_ptr
     {
-        return Err(err("third argument of `main` should be `char **`".into()));
+        return Some("third argument of `main` should be `char **`".into());
     }
-    Ok(())
+    None
 }
 
 // A function definition's (adjusted) parameter types and its return type
