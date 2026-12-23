@@ -245,6 +245,23 @@ static int kernel_guard_fn(struct mutex *m, int early) {
     return m->locked;
 }
 
+/* cleanup attribute before the declarator name (`int * __attr__ v`)
+   applies to v exactly as the trailing position does */
+static void clean_intptr(int **p) {
+    record(**p + 6000);
+}
+
+static void test_prename_position(void) {
+    int target = 42;
+    {
+        int * __attribute__((cleanup(clean_intptr))) v = &target;
+        goto prenamed;
+        (void)v;
+    }
+prenamed:
+    record(6999);
+}
+
 /* longjmp does not run cleanups */
 static jmp_buf jb;
 static void do_longjmp(void) {
@@ -258,6 +275,7 @@ int main(void) {
     struct Big b = test_return_agg();
     test_loops_and_switch();
     test_gotos();
+    test_prename_position();
     int se = test_stmt_exprs();
     test_forms(4);
 

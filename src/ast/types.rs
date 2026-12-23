@@ -1639,6 +1639,19 @@ pub enum Derived {
     },
 }
 
+impl Derived {
+    /// The `__attribute__`s written inside this derivation (after a
+    /// `*`, in brackets, after a parameter list): entity attributes
+    /// like `cleanup` can appear here (`char *__attribute__((cleanup(f))) x`).
+    pub fn attrs(&self) -> &[Attr] {
+        match self {
+            Derived::Ptr(_, _, attrs) => attrs,
+            Derived::Array(dim) => &dim.attrs,
+            Derived::Func { attrs, .. } => attrs,
+        }
+    }
+}
+
 /// One array suffix `[size]` of a declarator (6.7.6.2). The size is an
 /// expression until sema folds it: whether it is an integer constant
 /// expression, and its value, need sema's types. `None` is an unknown bound,

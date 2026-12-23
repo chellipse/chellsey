@@ -6187,6 +6187,7 @@ impl Sema {
             .attrs
             .iter()
             .chain(&item.attrs)
+            .chain(item.ty.derived.iter().flat_map(|d| d.attrs()))
             .filter(|a| Self::is_gnu_attr(a, "cleanup"))
             .cloned()
             .collect();
@@ -6512,6 +6513,7 @@ impl Sema {
             .attrs
             .iter()
             .chain(&item.attrs)
+            .chain(item.ty.derived.iter().flat_map(|d| d.attrs()))
             .filter(|a| Self::is_gnu_attr(a, "cleanup"))
             .cloned()
             .collect();
