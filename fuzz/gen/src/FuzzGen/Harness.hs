@@ -386,6 +386,9 @@ nodeLabel (Expr _ n) = case n of
   IncDec Post op _ -> "post" ++ incOpSymbol op
   Assign _ _ -> "="
   CompoundAssign _ op _ -> binOpSymbol op ++ "="
+  AddrOf _ -> "&addr"
+  Deref _ -> "deref*"
+  Index {} -> "[]"
 
 -- | Before trusting "zero UBSan reports", show that each sanitized build
 -- does report a known signed overflow.

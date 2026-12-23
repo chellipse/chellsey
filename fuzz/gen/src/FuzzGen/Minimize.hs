@@ -75,7 +75,14 @@ shrinkFuncs t check = loop
         ++ [fn {fnBody = ss'} | ss' <- mapStmtExprs (shrinkExpr t) (fnBody fn)]
         ++ [fn {fnReturn = r'} | r' <- shrinkExpr t (fnReturn fn)]
     pruneFuncVars fn =
-      let used = nub (varsOf (fnReturn fn) ++ concatMap stmtVars (fnBody fn))
+      let close = go []
+            where
+              go seen [] = seen
+              go seen (x : xs)
+                | x `elem` seen = go seen xs
+                | otherwise = go (x : seen) (fromMaybe [] (lookup x initDepsFn) ++ xs)
+          initDepsFn = [(vdName v, maybe [] varsOf (vdInit v)) | v <- fnVars fn]
+          used = close (nub (varsOf (fnReturn fn) ++ concatMap stmtVars (fnBody fn)))
           vs' = [v | v <- fnVars fn, vdName v `elem` used]
           plain = [v {vdOpaque = False} | v <- fnVars fn]
        in [fn {fnVars = vs'} | length vs' < length (fnVars fn)]
@@ -83,10 +90,17 @@ shrinkFuncs t check = loop
 
 pruneVars :: (Program -> IO Bool) -> Program -> IO Program
 pruneVars check p = do
-  let used = nub (concatMap stmtVars (progStmts p))
-      pruned = p {progVars = [v | v <- progVars p, vdName v `elem` used]}
+  let funcUsed =
+        nub
+          (concatMap (\f -> varsOf (fnReturn f) ++ concatMap stmtVars (fnBody f)) (progFuncs p))
+      used = close (nub (concatMap stmtVars (progStmts p) ++ funcUsed))
+      pruned =
+        p
+          { progVars = [v | v <- progVars p, vdName v `elem` used]
+          , progGlobals = [v | v <- progGlobals p, vdName v `elem` used]
+          }
   p' <-
-    if length (progVars pruned) == length (progVars p)
+    if length (progVars pruned) == length (progVars p) && length (progGlobals pruned) == length (progGlobals p)
       then pure p
       else do
         ok <- check pruned
@@ -97,6 +111,14 @@ pruneVars check p = do
     else do
       ok <- check plain
       pure (if ok then plain else p')
+  where
+    initDeps = [(vdName v, maybe [] varsOf (vdInit v)) | v <- progGlobals p ++ progVars p]
+    close = go []
+      where
+        go seen [] = seen
+        go seen (x : xs)
+          | x `elem` seen = go seen xs
+          | otherwise = go (x : seen) (fromMaybe [] (lookup x initDeps) ++ xs)
 
 shrinkStmts :: (Program -> IO Bool) -> Program -> IO Program
 shrinkStmts check = loop
@@ -137,6 +159,11 @@ mapStmtExprs f ss =
     oneStmt = \case
       SPrint e -> [SPrint e' | e' <- f e]
       SAssign x e -> [SAssign x e' | e' <- f e]
+      SIndexAssign a dims idxs e ->
+        [SIndexAssign a dims (take j idxs ++ [idx'] ++ drop (j + 1) idxs) e | (j, idx) <- zip [0 ..] idxs, idx' <- f idx]
+          ++ [SIndexAssign a dims idxs e' | e' <- f e]
+      SDerefAssign p e -> [SDerefAssign p e' | e' <- f e]
+      SPtrAssign p pe -> [SPtrAssign p pe' | pe' <- f pe]
       SIf c ts es ->
         [SIf c' ts es | c' <- f c]
           ++ [SIf c ts' es | ts' <- mapStmtExprs f ts]

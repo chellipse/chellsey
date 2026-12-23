@@ -38,7 +38,7 @@ module FuzzGen.Program
   )
 where
 
-import Control.Monad (foldM, forM, forM_, replicateM, unless, void, when)
+import Control.Monad (foldM, foldM_, forM, forM_, replicateM, unless, void, when)
 import Data.List (nub, sort)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
@@ -59,13 +59,16 @@ import Test.QuickCheck.Random (mkQCGen)
 
 data Program = Program
   { progFuncs :: [FuncDef]
+  , progGlobals :: [VarDecl]
   , progVars :: [VarDecl]
   , progStmts :: [Stmt]
   }
   deriving (Eq, Show)
 
 progExprs :: Program -> [Expr]
-progExprs = concatMap stmtExprs . progStmts
+progExprs p =
+  concatMap stmtExprs (progStmts p)
+    ++ [e | v <- progGlobals p ++ progVars p, Just e <- [vdInit v]]
 
 allProgExprs :: Program -> [Expr]
 allProgExprs p =
@@ -103,22 +106,35 @@ typeEnvOf vs = Map.fromList [(vdName v, tnType (vdTypeName v)) | v <- vs]
 -- order, so no recursion), every annotation, every type name, every
 -- initializer, and every statement.
 checkProgram :: Target -> Program -> Either String ()
-checkProgram t (Program fs vs ss) = do
+checkProgram t (Program fs gs vs ss) = do
   fenv <- foldM checkFunc Map.empty fs
-  checkVars "main" vs
-  checkStmts fenv True (typeEnvOf vs) ss
+  checkVars "global" Map.empty gs
+  checkVars "main" (typeEnvOf gs) vs
+  when (any (`elem` map vdName gs) (map vdName vs)) (Left "global/local name collision")
+  checkStmts fenv True (Map.union (typeEnvOf vs) (typeEnvOf gs)) ss
   where
     reserved = ["main", "print_hex", "putchar", "opaque_zero"]
     showErr what (TypeError p m) = what ++ " at " ++ show p ++ ": " ++ m
     checkE fenv tenv what e = do
       either (Left . showErr what) pure (checkAnnotationsWith t fenv tenv e)
       either (\m -> Left (what ++ ": " ++ m)) (const (Right ())) (checkSequencing e)
-    checkVars scope decls = do
+    checkVars scope base decls = do
       let names = map vdName decls
       when (length (nub names) /= length names) (Left (scope ++ ": duplicate local name"))
-      forM_ decls $ \(VarDecl x tn ini _) -> do
-        either (\m -> Left (scope ++ "/" ++ x ++ ": " ++ m)) pure (checkTypeName tn)
-        forM_ ini $ \e -> checkE Map.empty Map.empty (scope ++ " initializer of " ++ x) e
+      foldM_
+        ( \tenv (VarDecl x tn ini _) -> do
+            either (\m -> Left (scope ++ "/" ++ x ++ ": " ++ m)) pure (checkTypeName tn)
+            forM_ ini $ \e -> do
+              checkE Map.empty tenv (scope ++ " initializer of " ++ x) e
+              when (hasSideEffect e) (Left (scope ++ " initializer of " ++ x ++ " has side effect"))
+              case (tnType tn, decay (exprType e)) of
+                (TInt _, TInt _) -> pure ()
+                (TPtr pty, TPtr ety) | pty == ety -> pure ()
+                (ty, ety) -> Left (scope ++ " initializer of " ++ x ++ ": " ++ show ety ++ " for " ++ show ty)
+            pure (Map.insert x (tnType tn) tenv)
+        )
+        base
+        decls
     checkFunc fenv fn = do
       let name = fnName fn
       when (name `elem` reserved) (Left ("reserved function name " ++ name))
@@ -133,8 +149,9 @@ checkProgram t (Program fs vs ss) = do
         either (\m -> Left (name ++ "/" ++ p ++ ": " ++ m)) pure (checkTypeName tn)
         case tnType tn of
           TInt _ -> pure ()
-          ty -> Left (name ++ "/" ++ p ++ ": non-integer parameter " ++ show ty)
-      checkVars name (fnVars fn)
+          TPtr (TInt _) -> pure ()
+          ty -> Left (name ++ "/" ++ p ++ ": unsupported parameter " ++ show ty)
+      checkVars name (Map.fromList [(p, tnType tn) | (p, tn) <- fnParams fn]) (fnVars fn)
       when (any ((`elem` pnames) . vdName) (fnVars fn)) (Left (name ++ ": local shadows parameter"))
       let tenv = Map.fromList [(p, tnType tn) | (p, tn) <- fnParams fn] `Map.union` typeEnvOf (fnVars fn)
       checkStmts fenv False tenv (fnBody fn)
@@ -152,11 +169,50 @@ checkProgram t (Program fs vs ss) = do
           Just (TInt _) -> pure ()
           _ -> Left ("assignment to non-integer " ++ x)
         checkE fenv tenv ("assign " ++ x) e
-        (_, we) <- checkSequencing e
+        (_, we, _) <- checkSequencing e
         when (Set.member x we) (Left ("unsequenced modification of " ++ x ++ " in rhs of assignment"))
         case decay (exprType e) of
           TInt _ -> pure ()
           ty -> Left ("assignment of non-integer " ++ show ty)
+      SIndexAssign a dims idxs e -> do
+        case Map.lookup a tenv of
+          Just ty | arrayDims ty == dims && not (null dims) && length idxs == length dims -> pure ()
+          _ -> Left ("indexed assignment to non-array " ++ a)
+        forM_ idxs $ \idx -> do
+          checkE fenv tenv ("index of " ++ a) idx
+          case decay (exprType idx) of
+            TInt _ -> pure ()
+            ti -> Left ("indexed assignment index type error: " ++ show ti)
+        checkE fenv tenv ("assign " ++ a ++ "[...]") e
+        rws <- mapM checkSequencing idxs
+        let (ri, wi, rmi) = (Set.unions [r | (r, _, _) <- rws], Set.unions [w | (_, w, _) <- rws], any (\(_, _, rm) -> rm) rws)
+        (_, we, _) <- checkSequencing e
+        unless (Set.null wi) (Left ("side effect in index of " ++ a))
+        unless (Set.disjoint ri we) (Left ("unsequenced modification of index var in " ++ a ++ "[idx] = rhs"))
+        when (rmi && not (Set.null we)) (Left ("unsequenced deref in index with side effect in rhs of " ++ a))
+        case decay (exprType e) of
+          TInt _ -> pure ()
+          te' -> Left ("indexed assignment type error: " ++ show te')
+      SDerefAssign p e -> do
+        case Map.lookup p tenv of
+          Just (TPtr (TInt _)) -> pure ()
+          _ -> Left ("dereference assignment through non-pointer " ++ p)
+        checkE fenv tenv ("deref assign *" ++ p) e
+        (_, we, _) <- checkSequencing e
+        unless (Set.null we) (Left ("side effect in rhs of *" ++ p ++ " = rhs"))
+        case decay (exprType e) of
+          TInt _ -> pure ()
+          ty -> Left ("dereference assignment of non-integer " ++ show ty)
+      SPtrAssign p pe -> do
+        pty <- case Map.lookup p tenv of
+          Just (TPtr ty) -> Right ty
+          _ -> Left ("pointer assignment to non-pointer " ++ p)
+        checkE fenv tenv ("ptr assign " ++ p) pe
+        (_, we, _) <- checkSequencing pe
+        unless (Set.null we) (Left ("side effect in rhs of pointer assign " ++ p))
+        case decay (exprType pe) of
+          TPtr ty | ty == pty -> pure ()
+          ty -> Left ("pointer assignment type mismatch for " ++ p ++ ": " ++ show ty)
       SIf c ts es -> do
         checkE fenv tenv "if condition" c
         case decay (exprType c) of
@@ -172,9 +228,10 @@ checkProgram t (Program fs vs ss) = do
 
 -- | The printed values (before hex formatting).
 expectedLines :: Target -> Program -> Either String [Integer]
-expectedLines t (Program fs vs ss) = do
-  venv <- valueEnvOf t vs
-  snd <$> evalStmtsWith t (funcMapOf fs) (typeEnvOf vs) venv ss
+expectedLines t (Program fs gs vs ss) = do
+  gmem <- memEnvOfGlobals t gs
+  (_, mem) <- memEnvOfWith t (typeEnvOf gs) gmem vs
+  snd <$> evalStmtsWith t (funcMapOf fs) (Map.union (typeEnvOf vs) (typeEnvOf gs)) mem ss
 
 expectedOutput :: Target -> Program -> Either String String
 expectedOutput t p = concatMap ((++ "\n") . formatHex) <$> expectedLines t p
@@ -243,10 +300,16 @@ genFuncs env0 = do
           then elements narrowKinds
           else frequency [(1, elements narrowKinds), (1, elements allKinds)]
       retWs <- genSpelling retKind
+      nPtrParams0 <-
+        if i == 0
+          then frequency [(3, pure 0), (1, pure 1)]
+          else frequency [(2, pure 0), (2, pure 1), (1, pure 2)]
+      let nPtrParams = min nPtrParams0 nParams
       params <- forM [0 .. nParams - 1] $ \j -> do
         pk <- elements allKinds
         ws <- genSpelling pk
-        pure ("p" ++ show j, TypeName ws (TInt pk))
+        let ty = if j >= nParams - nPtrParams then TPtr (TInt pk) else TInt pk
+        pure (fname ++ "p" ++ show j, TypeName ws ty)
       nLocals <- if isLarge then choose (2, 4 :: Int) else choose (0, 2)
       locals <- forM [0 .. nLocals - 1] $ \j -> do
         lk <- elements allKinds
@@ -254,44 +317,80 @@ genFuncs env0 = do
         ini <- genInitializer env0 v
         ws <- genSpelling lk
         opq <- elements (if isLarge then [True, True, False] else [False, True])
-        pure (VarDecl ("l" ++ show j) (TypeName ws (TInt lk)) (Just ini) opq)
-      let fenvList = [(fnName f, funcSig f) | f <- earlier]
+        pure (VarDecl (fname ++ "l" ++ show j) (TypeName ws (TInt lk)) (Just ini) opq)
+      hasArr <- frequency [(2, pure False), (1, pure True)]
+      (arrDecls, arrInitStmts, arrInfo) <-
+        if not hasArr
+          then pure ([], [], Nothing)
+          else do
+            ek <- frequency [(1, elements narrowKinds), (1, elements allKinds)]
+            dims <- genDims
+            ws <- genSpelling ek
+            let aname = fname ++ "a0"
+                decl = VarDecl aname (TypeName ws (mkArrayType ek dims)) Nothing False
+            inits <- forM (litIndices t dims) $ \idxs -> do
+              v <- frequency [(6, genValue t ek), (1, genValue t KLLong)]
+              ie <- genInitializer env0 v
+              pure (SIndexAssign aname dims idxs ie)
+            pure ([decl], inits, Just (aname, ek, dims))
+      let scalarLocals = [(vdName v, k) | v <- locals, TInt k <- [tnType (vdTypeName v)]]
+      hasPtrLocal <- frequency [(2, pure False), (1, pure True)]
+      ptrLocalDecls <-
+        if not hasPtrLocal
+          then pure []
+          else do
+            let targets =
+                  [(x, ek, Expr (TPtr (TInt ek)) (AddrOf x)) | (x, ek) <- scalarLocals]
+                    ++ [(an, ek, Expr (TArray (TInt ek) n) (Var an)) | Just (an, ek, [n]) <- [arrInfo]]
+            if null targets
+              then pure []
+              else do
+                (_, ek, ini) <- elements targets
+                ws <- genSpelling ek
+                pure [VarDecl (fname ++ "pt0") (TypeName ws (TPtr (TInt ek))) (Just ini) False]
+      let allLocals = locals ++ arrDecls ++ ptrLocalDecls
+          fenvList = [(fnName f, funcSig f) | f <- earlier]
           fenv = funcEnvOf earlier
-          varList = [(p, tnType tn) | (p, tn) <- params] ++ [(vdName v, tnType (vdTypeName v)) | v <- locals]
+          varList = [(p, tnType tn) | (p, tn) <- params] ++ [(vdName v, tnType (vdTypeName v)) | v <- allLocals]
           assignable = [(x, k) | (x, TInt k) <- varList]
+          ptrListFn = [(x, k) | (x, TPtr (TInt k)) <- varList]
           tenv = Map.fromList varList
           callBudget = if i < 2 || null earlier then 0 else 1
           fenvGen =
             env0
-              { envVars = varList
+              { envConfig = (envConfig env0) {cfgPointers = True}
+              , envVars = varList
               , envMutable = assignable
               , envAllowEffects = True
+              , envAllowDeref = True
               , envFuncs = fenvList
               , envCallBudget = callBudget
               }
       nStmts <-
-        if null assignable
+        if null assignable && null ptrListFn
           then pure 0
           else if isLarge then choose (4, 6) else choose (1, 2)
-      mBody <- genFuncStmts t fenvGen fenv assignable tenv isLarge nStmts
+      mBody <- genFuncStmts t fname fenvGen fenv assignable ptrListFn tenv isLarge nStmts
       retExprKind <- frequency [(1, pure retKind), (1, genKind)]
       retDepth <- choose (1, if isLarge then 3 else 2)
-      retExpr <- genExpr fenvGen {envDepth = retDepth} (TInt retExprKind)
+      retExpr <- genExpr fenvGen {envDepth = retDepth, envAllowEffects = False} (TInt retExprKind)
       pure $ do
         body <- mBody
         either (\err -> Left (fname ++ " return: " ++ show err)) pure (checkAnnotationsWith t fenv tenv retExpr)
-        Right (FuncDef fname (TypeName retWs (TInt retKind)) params locals body retExpr)
+        Right (FuncDef fname (TypeName retWs (TInt retKind)) params allLocals (arrInitStmts ++ body) retExpr)
 
 genFuncStmts ::
   Target ->
+  String ->
   Env ->
   FuncEnv ->
+  [(String, IntKind)] ->
   [(String, IntKind)] ->
   TypeEnv ->
   Bool ->
   Int ->
   Gen (Either String [Stmt])
-genFuncStmts t env fenv assignable tenv allowLoop = go (0 :: Int) []
+genFuncStmts t prefix env fenv assignable ptrList tenv allowLoop = go (0 :: Int) []
   where
     rawE eenv te dLo dHi = do
       k <- genKind
@@ -299,11 +398,21 @@ genFuncStmts t env fenv assignable tenv allowLoop = go (0 :: Int) []
       e <- genExpr eenv {envDepth = d} (TInt k)
       pure (either (\err -> Left ("func expr: " ++ show err)) (const (Right e)) (checkAnnotationsWith t fenv te e))
     genSimple eenv te = do
-      (x, _) <- elements assignable
-      let eenv' = eenv {envMutable = filter ((/= x) . fst) (envMutable eenv)}
-      fmap (SAssign x) <$> rawE eenv' te 1 (min 2 (cfgMaxDepth (envConfig env)))
+      useDeref <-
+        if null assignable
+          then pure True
+          else frequency [(if null ptrList then 0 else 2, pure True), (3, pure False)]
+      if useDeref
+        then do
+          (p, _) <- elements ptrList
+          fmap (SDerefAssign p)
+            <$> rawE ((withoutPtrCalls eenv) {envAllowEffects = False}) te 1 (min 2 (cfgMaxDepth (envConfig env)))
+        else do
+          (x, _) <- elements assignable
+          let eenv' = (withoutPtrCalls eenv) {envMutable = filter ((/= x) . fst) (envMutable eenv)}
+          fmap (SAssign x) <$> rawE eenv' te 1 (min 2 (cfgMaxDepth (envConfig env)))
     genIf eenv te = do
-      mc <- rawE eenv te 1 2
+      mc <- rawE eenv {envAllowEffects = False} te 1 2
       nt <- choose (1, 2)
       ne <- choose (1, 2)
       ts <- sequence <$> replicateM nt (genSimple eenv te)
@@ -327,7 +436,7 @@ genFuncStmts t env fenv assignable tenv allowLoop = go (0 :: Int) []
             Left err -> pure (Left err)
             Right s -> go li (s : acc) (remN - 1)
         _ -> do
-          let iv = "fk" ++ show li
+          let iv = prefix ++ "k" ++ show li
               env' = env {envVars = (iv, TInt KInt) : envVars env}
               te' = Map.insert iv (TInt KInt) tenv
           n <- choose (2, 4)
@@ -344,14 +453,14 @@ repairExprL2 ::
   Target ->
   FuncMap ->
   TypeEnv ->
-  ValueEnv ->
+  MemEnv ->
   Expr ->
   Either String (Expr, FuncMap, [RepairEvent])
 repairExprL2 t fenv0 tenv venv = go (0 :: Int) [] fenv0
   where
     go iter evs fenv e
       | iter > 300 = Left "level-2 UB repair did not converge"
-      | otherwise = case evalWith t fenv tenv venv e of
+      | otherwise = case evalValStateWith t fenv tenv venv e of
           Right _ -> Right (e, fenv, reverse evs)
           Left (Unsupported p msg) -> Left ("interpreter: " ++ msg ++ " at " ++ show p)
           Left (UBInFunc fname loc p kind) -> case repairFuncNode t fenv fname loc p kind of
@@ -361,41 +470,85 @@ repairExprL2 t fenv0 tenv venv = go (0 :: Int) [] fenv0
             Just n' -> go (iter + 1) (RepairEvent 2 kind : evs) fenv (modifyAt p (const n') e)
             Nothing -> Left ("no level-2 repair for " ++ show kind ++ " at " ++ show p)
 
+repairIndex ::
+  Target ->
+  FuncMap ->
+  TypeEnv ->
+  MemEnv ->
+  Integer ->
+  Expr ->
+  Either String (Expr, FuncMap, [RepairEvent])
+repairIndex t fenv tenv mem len idx = do
+  (idx1, fenv1, ev1) <- repairExprL2 t fenv tenv mem idx
+  (iv, _, _) <- either (Left . show) Right (evalStateWith t fenv1 tenv mem idx1)
+  if iv >= 0 && iv < len
+    then Right (idx1, fenv1, ev1)
+    else Right (wrapIndexSafe t len idx1, fenv1, ev1 ++ [RepairEvent 2 IndexOutOfBounds])
+
 -- | Execute and repair a statement list using level-2 rewrites.
 repairStmtsL2 ::
   Target ->
   FuncMap ->
   TypeEnv ->
-  ValueEnv ->
+  MemEnv ->
   [Stmt] ->
-  Either String (FuncMap, ValueEnv, [Stmt], [RepairEvent])
+  Either String (FuncMap, MemEnv, [Stmt], [RepairEvent])
 repairStmtsL2 t fenv0 tenv = go fenv0 [] []
   where
-    go fenv acc evs venv [] = Right (fenv, venv, reverse acc, reverse evs)
-    go fenv acc evs venv (s : ss) = case s of
+    go fenv acc evs mem [] = Right (fenv, mem, reverse acc, reverse evs)
+    go fenv acc evs mem (s : ss) = case s of
       SPrint e -> do
-        (e', fenv', ev1) <- repairExprL2 t fenv tenv venv e
-        (_, _, venv1) <- either (Left . show) Right (evalStateWith t fenv' tenv venv e')
-        go fenv' (SPrint e' : acc) (reverse ev1 ++ evs) venv1 ss
+        (e', fenv', ev1) <- repairExprL2 t fenv tenv mem e
+        (_, _, mem1) <- either (Left . show) Right (evalStateWith t fenv' tenv mem e')
+        go fenv' (SPrint e' : acc) (reverse ev1 ++ evs) mem1 ss
       SAssign x e -> case Map.lookup x tenv of
         Just (TInt k) -> do
-          (e', fenv', ev1) <- repairExprL2 t fenv tenv venv e
-          (v, _, venv1) <- either (Left . show) Right (evalStateWith t fenv' tenv venv e')
-          go fenv' (SAssign x e' : acc) (reverse ev1 ++ evs) (Map.insert x (convertTo t k v) venv1) ss
+          (e', fenv', ev1) <- repairExprL2 t fenv tenv mem e
+          (v, _, mem1) <- either (Left . show) Right (evalStateWith t fenv' tenv mem e')
+          go fenv' (SAssign x e' : acc) (reverse ev1 ++ evs) (Map.insert x (MVInt (convertTo t k v)) mem1) ss
         _ -> Left ("assignment to non-integer " ++ x)
+      SIndexAssign a dims idxs e -> case Map.lookup a tenv of
+        Just ty
+          | arrayDims ty == dims
+          , Just k <- baseKindOfC ty -> do
+              (fenv1, mem1, ivIdxs, ev1) <-
+                foldM
+                  ( \(fm, m, accIdx, evsIdx) (d, idx) -> do
+                      (idx', fm', ev') <- repairIndex t fm tenv m d idx
+                      (iv, _, m') <- either (Left . show) Right (evalStateWith t fm' tenv m idx')
+                      Right (fm', m', accIdx ++ [(iv, idx')], evsIdx ++ ev')
+                  )
+                  (fenv, mem, [], [])
+                  (zip dims idxs)
+              (e', fenv2, ev2) <- repairExprL2 t fenv1 tenv mem1 e
+              (v, _, mem2) <- either (Left . show) Right (evalStateWith t fenv2 tenv mem1 e')
+              let flat = sum [iv * product (drop (j + 1) dims) | (j, iv) <- zip [0 ..] (map fst ivIdxs)]
+                  elems = case Map.lookup a mem2 of
+                    Just (MVArr es _) -> es
+                    _ -> Map.empty
+                  mem3 = Map.insert a (MVArr (Map.insert flat (convertTo t k v) elems) (arrayTotal ty)) mem2
+              go fenv2 (SIndexAssign a dims (map snd ivIdxs) e' : acc) (reverse ev2 ++ reverse ev1 ++ evs) mem3 ss
+        _ -> Left ("indexed assignment to non-array " ++ a)
+      SDerefAssign p e -> do
+        (e', fenv', ev1) <- repairExprL2 t fenv tenv mem e
+        (mem1, _) <- evalStmtsWith t fenv' tenv mem [SDerefAssign p e']
+        go fenv' (SDerefAssign p e' : acc) (reverse ev1 ++ evs) mem1 ss
+      SPtrAssign p pe -> do
+        (mem1, _) <- evalStmtsWith t fenv tenv mem [SPtrAssign p pe]
+        go fenv (SPtrAssign p pe : acc) evs mem1 ss
       SIf c ts es -> do
-        (c', fenv1, ev1) <- repairExprL2 t fenv tenv venv c
-        (vc, _, venv1) <- either (Left . show) Right (evalStateWith t fenv1 tenv venv c')
+        (c', fenv1, ev1) <- repairExprL2 t fenv tenv mem c
+        (vc, _, mem1) <- either (Left . show) Right (evalStateWith t fenv1 tenv mem c')
         if vc /= 0
           then do
-            (fenv2, venv', ts', ev2) <- repairStmtsL2 t fenv1 tenv venv1 ts
-            go fenv2 (SIf c' ts' es : acc) (reverse ev2 ++ reverse ev1 ++ evs) venv' ss
+            (fenv2, mem', ts', ev2) <- repairStmtsL2 t fenv1 tenv mem1 ts
+            go fenv2 (SIf c' ts' es : acc) (reverse ev2 ++ reverse ev1 ++ evs) mem' ss
           else do
-            (fenv2, venv', es', ev2) <- repairStmtsL2 t fenv1 tenv venv1 es
-            go fenv2 (SIf c' ts es' : acc) (reverse ev2 ++ reverse ev1 ++ evs) venv' ss
+            (fenv2, mem', es', ev2) <- repairStmtsL2 t fenv1 tenv mem1 es
+            go fenv2 (SIf c' ts es' : acc) (reverse ev2 ++ reverse ev1 ++ evs) mem' ss
       SFor iv n body -> do
-        (fenv', venv', body', ev1) <- repairForLoop t fenv tenv venv iv n body
-        go fenv' (SFor iv n body' : acc) (reverse ev1 ++ evs) venv' ss
+        (fenv', mem', body', ev1) <- repairForLoop t fenv tenv mem iv n body
+        go fenv' (SFor iv n body' : acc) (reverse ev1 ++ evs) mem' ss
 
 -- | Iterate a @for@ loop and escalate any UB hit on any iteration to level 2,
 -- restarting from iteration 0 after each change until a full pass is clean.
@@ -403,59 +556,181 @@ repairForLoop ::
   Target ->
   FuncMap ->
   TypeEnv ->
-  ValueEnv ->
+  MemEnv ->
   String ->
   Int ->
   [Stmt] ->
-  Either String (FuncMap, ValueEnv, [Stmt], [RepairEvent])
-repairForLoop t fenv0 tenv venv0 iv n = go (0 :: Int) [] fenv0
+  Either String (FuncMap, MemEnv, [Stmt], [RepairEvent])
+repairForLoop t fenv0 tenv mem0 iv n = go (0 :: Int) [] fenv0
   where
     tenv' = Map.insert iv (TInt KInt) tenv
     go iter allEvs fenv body
       | iter > 300 = Left "loop UB repair did not converge"
       | otherwise = do
-          (fenv', venv', body', passEvs) <- runPass fenv venv0 body [] 0
+          (fenv', mem', body', passEvs) <- runPass fenv mem0 body [] 0
           if null passEvs
-            then Right (fenv', venv', body', allEvs)
+            then Right (fenv', mem', body', allEvs)
             else go (iter + 1) (allEvs ++ passEvs) fenv' body'
-    runPass fenv venv body evs i
-      | i >= n = Right (fenv, venv, body, evs)
+    runPass fenv mem body evs i
+      | i >= n = Right (fenv, mem, body, evs)
       | otherwise = do
-          (fenv1, venv1, body', ev1) <- repairStmtsL2 t fenv tenv' (Map.insert iv (toInteger i) venv) body
-          runPass fenv1 (Map.delete iv venv1) body' (evs ++ ev1) (i + 1)
+          (fenv1, mem1, body', ev1) <- repairStmtsL2 t fenv tenv' (Map.insert iv (MVInt (toInteger i)) mem) body
+          runPass fenv1 (Map.delete iv mem1) body' (evs ++ ev1) (i + 1)
+
+-- | A random array shape: one-dimensional (weighted) or two-dimensional.
+genDims :: Gen [Integer]
+genDims =
+  frequency
+    [ (3, do n <- choose (3, 6); pure [n])
+    , (2, do n1 <- choose (2, 3); n2 <- choose (2, 4); pure [n1, n2])
+    ]
+
+-- | The array type for a base kind and dimension lengths.
+mkArrayType :: IntKind -> [Integer] -> CType
+mkArrayType k dims = foldr (\n acc -> TArray acc n) (TInt k) dims
+
+-- | All index combinations for the given dims, as literal expressions.
+litIndices :: Target -> [Integer] -> [[Expr]]
+litIndices t dims = [[lit t KInt j | j <- js] | js <- sequence [[0 .. d - 1] | d <- dims]]
+
+-- | Generate small globals: a few scalars with literal initializers (constant
+-- expressions, as static storage requires), a few 1-D/2-D arrays (left
+-- zero-initialized by static storage), and sometimes a pointer global
+-- initialized to an earlier global scalar or a 1-D global array.
+genGlobals ::
+  Env ->
+  Gen ([VarDecl], [(String, IntKind, [Integer])], [(String, IntKind)])
+genGlobals env0 = do
+  let t = envTarget env0
+  nScalars <- choose (1, 3 :: Int)
+  scalarInfos <- forM [0 .. nScalars - 1] $ \i -> do
+    k <- elements allKinds
+    v <- frequency [(6, genValue t k), (1, genValue t KLLong)]
+    ini <- genInitializer env0 v
+    ws <- genSpelling k
+    pure (VarDecl ("g" ++ show i) (TypeName ws (TInt k)) (Just ini) False, ("g" ++ show i, k))
+  nArrs <- choose (2, 3 :: Int)
+  arrInfos <- forM [0 .. nArrs - 1] $ \i -> do
+    ek <- frequency [(1, elements narrowKinds), (1, elements allKinds)]
+    dims <- genDims
+    ws <- genSpelling ek
+    let name = "garr" ++ show i
+    pure (VarDecl name (TypeName ws (mkArrayType ek dims)) Nothing False, (name, ek, dims))
+  let scalarDecls = [d | (d, _) <- scalarInfos]
+      scalarList = [s | (_, s) <- scalarInfos]
+      arrDecls = [d | (d, _) <- arrInfos]
+      arrList = [a | (_, a) <- arrInfos]
+  usePtr <- frequency [(1, pure True), (1, pure False)]
+  let arr1d = [(a, ek, n) | (a, ek, [n]) <- arrList]
+  ptrDecls <-
+    if not usePtr || null arr1d
+      then pure []
+      else do
+        (aname, ek, n) <- elements arr1d
+        ws <- genSpelling ek
+        pure [VarDecl "gp0" (TypeName ws (TPtr (TInt ek))) (Just (Expr (TArray (TInt ek) n) (Var aname))) False]
+  pure (scalarDecls ++ arrDecls ++ ptrDecls, arrList, scalarList)
+
+-- | Generate 3 to 5 local arrays (with element initialization statements) and
+-- 3 to 5 local pointers initialized to local/global scalars or 1-D arrays.
+-- The returned array list also includes the global arrays (indexable and
+-- assignable from main).
+genArraysAndPtrs ::
+  Env ->
+  [(String, IntKind)] ->
+  [(String, IntKind)] ->
+  [(String, IntKind, [Integer])] ->
+  Gen ([VarDecl], [Stmt], [(String, IntKind, [Integer])], [(String, IntKind)], [String])
+genArraysAndPtrs env0 scalars gScalars gArrs = do
+  let t = envTarget env0
+  nArrs <- choose (3, 5 :: Int)
+  arrInfos <- forM [0 .. nArrs - 1] $ \i -> do
+    ek <- frequency [(1, elements narrowKinds), (1, elements allKinds)]
+    dims <- genDims
+    ws <- genSpelling ek
+    let name = "arr" ++ show i
+        decl = VarDecl name (TypeName ws (mkArrayType ek dims)) Nothing False
+    inits <- forM (litIndices t dims) $ \idxs -> do
+      v <- frequency [(6, genValue t ek), (1, genValue t KLLong)]
+      ie <- genInitializer env0 v
+      pure (SIndexAssign name dims idxs ie)
+    pure (decl, inits, (name, ek, dims))
+  let arrDecls = [d | (d, _, _) <- arrInfos]
+      arrInitStmts = concat [is | (_, is, _) <- arrInfos]
+      arrList = [info | (_, _, info) <- arrInfos] ++ gArrs
+      arr1d = [(a, ek, n) | (a, ek, [n]) <- arrList]
+      allScalars = gScalars ++ scalars
+  nPtrs <- choose (3, 5 :: Int)
+  ptrInfos <- forM [0 .. nPtrs - 1] $ \i -> do
+    let name = "pt" ++ show i
+    useArr <- frequency [(1, pure True), (2, pure False)]
+    if useArr && not (null arr1d)
+      then do
+        (aname, ek, n) <- elements arr1d
+        ws <- genSpelling ek
+        let decl = VarDecl name (TypeName ws (TPtr (TInt ek))) (Just (Expr (TArray (TInt ek) n) (Var aname))) False
+        pure (decl, (name, ek), [])
+      else do
+        (x, ek) <- elements allScalars
+        ws <- genSpelling ek
+        let decl = VarDecl name (TypeName ws (TPtr (TInt ek))) (Just (Expr (TPtr (TInt ek)) (AddrOf x))) False
+        pure (decl, (name, ek), [x])
+  let ptrDecls = [d | (d, _, _) <- ptrInfos]
+      ptrList = [info | (_, info, _) <- ptrInfos]
+      addrTaken = nub (concat [xs | (_, _, xs) <- ptrInfos])
+  pure (arrDecls ++ ptrDecls, arrInitStmts, arrList, ptrList, addrTaken)
 
 -- | A runnable program, already UB-repaired, plus its type-probe twin.
 genProgram :: Target -> GenConfig -> Gen (Either String GenResult)
 genProgram t cfg = do
-  let env0 = Env t cfg [] [] False [] (cfgMaxDepth cfg) 0
+  let env0 = Env t cfg [] [] False False [] (cfgMaxDepth cfg) 0
   mFuncs <- genFuncs env0
   case mFuncs of
     Left err -> pure (Left err)
     Right funcs0 -> do
-      vars <- genVars env0
-      let assignable = [(vdName v, k) | v <- vars, TInt k <- [tnType (vdTypeName v)]]
+      (globals, gArrs, gScalars) <- genGlobals env0
+      scalarVars <- genVars env0
+      let assignableLocal = [(vdName v, k) | v <- scalarVars, TInt k <- [tnType (vdTypeName v)]]
+          assignable = gScalars ++ assignableLocal
+      (memVars, arrInitStmts, arrList, ptrList, addrTaken) <- genArraysAndPtrs env0 assignableLocal gScalars gArrs
+      let vars = scalarVars ++ memVars
           fenv = funcEnvOf funcs0
           fenvList = [(fnName f, funcSig f) | f <- funcs0]
           fmap0 = funcMapOf funcs0
           env =
             env0
-              { envVars = [(vdName v, tnType (vdTypeName v)) | v <- vars]
+              { envConfig = cfg {cfgPointers = True}
+              , envVars = [(vdName v, tnType (vdTypeName v)) | v <- globals ++ vars]
               , envMutable = assignable
               , envAllowEffects = True
+              , envAllowDeref = True
               , envFuncs = fenvList
               , envCallBudget = 2
               }
-          tenv = typeEnvOf vars
-      case valueEnvOf t vars of
+          tenv = Map.union (typeEnvOf vars) (typeEnvOf globals)
+      case memEnvOfGlobals t globals >>= \gm -> snd <$> memEnvOfWith t (typeEnvOf globals) gm vars >>= \m0 -> fst <$> evalStmtsWith t fmap0 tenv m0 arrInitStmts of
         Left err -> pure (Left err)
-        Right venv0 -> do
-          res <- genBlock env fenv assignable tenv fmap0 venv0 (0 :: Int) (max 1 (cfgExprs cfg `div` 2))
+        Right mem0 -> do
+          res <- genBlock env fenv assignable arrList ptrList tenv fmap0 mem0 (0 :: Int) (max 1 (cfgExprs cfg `div` 2))
           case res of
             Left err -> pure (Left err)
             Right (fmap1, stmts, evs, mutated) -> do
               let funcs1 = [fromMaybe f (Map.lookup (fnName f) fmap1) | f <- funcs0]
-                  finals = [SPrint (Expr (fromMaybe (TInt KInt) (Map.lookup x tenv)) (Var x)) | x <- nub mutated]
-                  prog = Program funcs1 vars (stmts ++ finals)
+                  scalarPrints =
+                    [ SPrint (Expr (TInt k) (Var x))
+                    | x <- nub (mutated ++ addrTaken)
+                    , Just (TInt k) <- [Map.lookup x tenv]
+                    ]
+                  arrPrints =
+                    [ SPrint (Expr (TInt ek) (Index a dims idxs))
+                    | (a, ek, dims) <- arrList
+                    , idxs <- litIndices t dims
+                    ]
+                  ptrPrints =
+                    [ SPrint (Expr (TInt pk) (Deref (Expr (TPtr (TInt pk)) (Var p))))
+                    | (p, pk) <- ptrList
+                    ]
+                  prog = Program funcs1 globals vars (arrInitStmts ++ stmts ++ scalarPrints ++ arrPrints ++ ptrPrints)
               probe <- genProbeProgram env prog
               pure $ do
                 checkProgram t prog
@@ -475,30 +750,45 @@ genProgram t cfg = do
         >>= either (pure . Left) (repairExprWith t fm te ve (cfgSkipToLevel2 cfg))
     genAssign eenv fenv assignable te fm ve = do
       (x, k) <- elements assignable
-      let eenv' = eenv {envMutable = filter ((/= x) . fst) (envMutable eenv)}
+      let eenv' = (withoutPtrCalls eenv) {envMutable = filter ((/= x) . fst) (envMutable eenv)}
       genRepaired eenv' fenv te fm ve >>= \case
         Left err -> pure (Left err)
         Right (e, fm', ev) ->
           pure $ do
             (v, _, ve') <- either (Left . show) Right (evalStateWith t fm' te ve e)
-            Right (fm', Map.insert x (convertTo t k v) ve', SAssign x e, ev, x : writesOf e)
-    genRawStmt eenv fenv assignable te =
+            Right (fm', Map.insert x (MVInt (convertTo t k v)) ve', SAssign x e, ev, x : writesOf e)
+    genRawIndex eenv fenv te arrList = do
+      (a, _, dims) <- elements arrList
+      let pureE = eenv {envAllowEffects = False, envAllowDeref = False}
+      idxs <- mapM (genDimIndex pureE) dims
+      let idxVars = concatMap varsOf idxs
+          rhsEnv = (withoutPtrCalls eenv) {envMutable = filter ((`notElem` idxVars) . fst) (envMutable eenv)}
+      mrhs <- genChecked rhsEnv fenv te 1 (max 1 (cfgMaxDepth cfg - 1))
+      pure (SIndexAssign a dims idxs <$> mrhs)
+    genRawStmt eenv fenv assignable arrList ptrList te =
       let rawE ee = genChecked ee fenv te 1 (max 1 (cfgMaxDepth cfg - 1))
           rawAssign ee = do
             (x, _) <- elements assignable
-            fmap (SAssign x) <$> rawE ee {envMutable = filter ((/= x) . fst) (envMutable ee)}
-       in frequency
-            [ (4, rawAssign eenv)
-            , (2, fmap SPrint <$> rawE eenv)
-            ,
-              ( 2
-              , do
-                  mc <- rawE eenv
-                  m1 <- rawAssign eenv
-                  m2 <- rawAssign eenv
-                  pure (SIf <$> mc <*> (pure <$> m1) <*> (pure <$> m2))
-              )
-            ]
+            fmap (SAssign x) <$> rawE (withoutPtrCalls ee) {envMutable = filter ((/= x) . fst) (envMutable ee)}
+          rawDeref ee = do
+            (p, _) <- elements ptrList
+            fmap (SDerefAssign p) <$> rawE ee {envAllowEffects = False}
+       in frequency $
+            filter
+              ((> 0) . fst)
+              [ (4, rawAssign eenv)
+              , (if null arrList then 0 else 3, genRawIndex eenv fenv te arrList)
+              , (if null ptrList then 0 else 2, rawDeref eenv)
+              , (2, fmap SPrint <$> rawE eenv)
+              ,
+                ( 2
+                , do
+                    mc <- rawE eenv
+                    m1 <- rawAssign eenv
+                    m2 <- rawAssign eenv
+                    pure (SIf <$> mc <*> (pure <$> m1) <*> (pure <$> m2))
+                )
+              ]
     genArm eenv fenv assignable te fm0 ve0 = go fm0 ve0 [] [] []
       where
         go fm ve acc evs mut 0 = pure (Right (fm, ve, reverse acc, evs, mut))
@@ -506,11 +796,20 @@ genProgram t cfg = do
           genAssign eenv fenv assignable te fm ve >>= \case
             Left err -> pure (Left err)
             Right (fm', ve', s, ev, xs) -> go fm' ve' (s : acc) (evs ++ ev) (xs ++ mut) (k - 1)
-    genBlock eenv fenv assignable te fm0 ve0 li0 = go fm0 ve0 li0 [] [] []
+    genBlock eenv fenv assignable arrList ptrList te fm0 ve0 li0 = go fm0 ve0 li0 [] [] []
       where
         go fm _ _ acc evs mut 0 = pure (Right (fm, reverse acc, evs, mut))
         go fm ve li acc evs mut remN = do
-          choice <- frequency [(4, pure (0 :: Int)), (4, pure 1), (2, pure 2), (2, pure 3)]
+          choice <-
+            frequency
+              [ (4, pure (0 :: Int))
+              , (4, pure 1)
+              , (2, pure 2)
+              , (2, pure 3)
+              , (if null arrList then 0 else 3, pure 4)
+              , (if null ptrList then 0 else 3, pure 5)
+              , (if null ptrList then 0 else 2, pure 6)
+              ]
           case choice of
             0 ->
               genRepaired eenv fenv te fm ve >>= \case
@@ -540,12 +839,12 @@ genProgram t cfg = do
                           Right (fm3, veE, es, evE, mE) ->
                             let (ve', m') = if vc /= 0 then (veT, mT) else (veE, mE)
                              in go fm3 ve' li (SIf c ts es : acc) (evs ++ evc ++ evT ++ evE) (writesOf c ++ m' ++ mut) (remN - 1)
-            _ -> do
+            3 -> do
               let iv = "k" ++ show li
                   eenv' = eenv {envVars = (iv, TInt KInt) : envVars eenv}
                   te' = Map.insert iv (TInt KInt) te
               n <- choose (2, 5)
-              rawRes <- sequence <$> (choose (2, 4) >>= flip replicateM (genRawStmt eenv' fenv assignable te'))
+              rawRes <- sequence <$> (choose (2, 4) >>= flip replicateM (genRawStmt eenv' fenv assignable arrList ptrList te'))
               case rawRes of
                 Left err -> pure (Left err)
                 Right rawBody -> case repairForLoop t fm te ve iv n rawBody of
@@ -553,6 +852,28 @@ genProgram t cfg = do
                   Right (fm', ve', body', evL) ->
                     let mL = concatMap (filter (/= iv) . stmtWrites) body'
                      in go fm' ve' (li + 1) (SFor iv n body' : acc) (evs ++ evL) (mL ++ mut) (remN - 1)
+            4 ->
+              genRawIndex eenv fenv te arrList >>= \case
+                Left err -> pure (Left err)
+                Right s -> case repairStmtsL2 t fm te ve [s] of
+                  Left err -> pure (Left err)
+                  Right (fm', ve', [s'], ev1) -> go fm' ve' li (s' : acc) (evs ++ ev1) (stmtWrites s' ++ mut) (remN - 1)
+                  Right _ -> pure (Left "unexpected repair result for index assign")
+            5 -> do
+              (p, _) <- elements ptrList
+              genRepaired eenv {envAllowEffects = False} fenv te fm ve >>= \case
+                Left err -> pure (Left err)
+                Right (e, fm', ev) -> case evalStmtsWith t fm' te ve [SDerefAssign p e] of
+                  Left err -> pure (Left err)
+                  Right (ve', _) -> go fm' ve' li (SDerefAssign p e : acc) (evs ++ ev) (p : mut) (remN - 1)
+            _ -> do
+              (p, pk) <- elements ptrList
+              pe0 <- genPtrTarget eenv {envDepth = 2} pk
+              case repairExprL2 t fm te ve pe0 of
+                Left err -> pure (Left err)
+                Right (pe, fm', ev1) -> case evalStmtsWith t fm' te ve [SPtrAssign p pe] of
+                  Left err -> pure (Left err)
+                  Right (ve', _) -> go fm' ve' li (SPtrAssign p pe : acc) (evs ++ ev1) (p : mut) (remN - 1)
 
 -- | Probes: every subexpression of the runnable program's (repaired)
 -- expressions, plus some unevaluated expressions over pointers and arrays.
@@ -571,13 +892,14 @@ genProbeProgram env prog = do
         , VarDecl "a1" (typeName (TArray (TInt KLong) 4)) Nothing False
         , VarDecl "a2" (typeName (TArray (TInt KUChar) 5)) Nothing False
         ]
-      vars = progVars prog ++ loopVars ++ ptrVars
+      vars = progGlobals prog ++ progVars prog ++ loopVars ++ ptrVars
       penv =
         env
           { envConfig = (envConfig env) {cfgPointers = True}
           , envVars = [(vdName v, tnType (vdTypeName v)) | v <- vars]
           , envMutable = []
           , envAllowEffects = False
+          , envAllowDeref = False
           , envCallBudget = 0
           }
   extra <- replicateM 8 $ do
@@ -659,6 +981,12 @@ stmtDoc = \case
     printCall (prettyExprAt 1 (Expr (TInt KULLong) (Cast (typeName (TInt KULLong)) e)))
   SAssign x e ->
     pretty x <+> "=" <+> prettyExprAt 1 e <> ";"
+  SIndexAssign a _ idxs e ->
+    pretty a <> foldMap (brackets . prettyExpr) idxs <+> "=" <+> prettyExprAt 1 e <> ";"
+  SDerefAssign p e ->
+    "*" <> pretty p <+> "=" <+> prettyExprAt 1 e <> ";"
+  SPtrAssign p pe ->
+    pretty p <+> "=" <+> prettyExprAt 1 pe <> ";"
   SIf c ts [] ->
     vsep ["if (" <> prettyExpr c <> ") {", indent 4 (vsep (map stmtDoc ts)), "}"]
   SIf c ts es ->
@@ -687,8 +1015,11 @@ stmtDoc = \case
       ]
 
 renderProgram :: Program -> String
-renderProgram (Program fs vs ss) =
-  renderDoc (vsep (prelude ++ map funcDoc fs ++ [mainDoc vs (map stmtDoc ss)]) <> line)
+renderProgram (Program fs gs vs ss) =
+  renderDoc
+    ( vsep (prelude ++ map (\v -> "static" <+> declDoc v) gs ++ [""] ++ map funcDoc fs ++ [mainDoc vs (map stmtDoc ss)])
+        <> line
+    )
 
 renderProbeProgram :: ProbeProgram -> String
 renderProbeProgram pp =

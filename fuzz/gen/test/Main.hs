@@ -30,6 +30,7 @@ main = do
   mapM_ (uncurry check) literalFacts
   mapM_ (uncurry check) funcFacts
   mapM_ (uncurry check) effectFacts
+  mapM_ (uncurry check) memFacts
   mapM_ (uncurry check) exhaustiveLevel2
   prop "generated programs type-check and are UB-free after repair" prop_programsSound
   prop "generated constants spell the intended value and type" prop_literals
@@ -181,6 +182,7 @@ funcFacts =
       Program
         [fnNarrow]
         []
+        []
         [SPrint (Expr (TInt KSChar) (Call "f_sc" [lit t64 KInt 200]))]
     p8 = [("p" ++ show i, typeName (TInt KInt)) | i <- [0 .. 7 :: Int]]
     sumExpr = foldl1 (binary t64 Add) [Expr (TInt KInt) (Var p) | (p, _) <- p8]
@@ -188,6 +190,7 @@ funcFacts =
     wideProg =
       Program
         [fnWide]
+        []
         []
         [SPrint (Expr (TInt KInt) (Call "f_8" [lit t64 KInt i | i <- [1 .. 8]]))]
 
@@ -208,12 +211,153 @@ effectFacts =
     seqComma = Expr (TInt KInt) (Comma postInc (binary t64 Add vSc (lit t64 KInt 1)))
     isLeft = either (const True) (const False)
     isRight = either (const False) (const True)
-    evalEff n = (\(v, _, ve') -> (v, ve' Map.! "sc")) <$> evalStateWith t64 Map.empty te ve (Expr (TInt KSChar) n)
-    evalShort n = (\(v, _, ve') -> (v, ve' Map.! "sc")) <$> evalStateWith t64 Map.empty te ve (Expr (TInt KInt) n)
+    getSc m = case Map.lookup "sc" m of Just (MVInt v) -> v; _ -> -999
+    evalEff n = (\(v, _, ve') -> (v, getSc ve')) <$> evalStateWith t64 Map.empty te (Map.map MVInt ve) (Expr (TInt KSChar) n)
+    evalShort n = (\(v, _, ve') -> (v, getSc ve')) <$> evalStateWith t64 Map.empty te (Map.map MVInt ve) (Expr (TInt KInt) n)
+
+memFacts :: [(String, Bool)]
+memFacts =
+  [ ("deref write updates aliased local", expectedLines t64 aliasProg == Right [42, 42])
+  , ("array element read/write", expectedLines t64 arrProg == Right [250])
+  , ("unsequenced *p + x++ rejected", either (const True) (const False) (checkSequencing unseqDeref))
+  , ("2-D array element read/write (flat offset)", expectedLines t64 arr2Prog == Right [77])
+  , ("global array zero-initialized and writable", expectedLines t64 globProg == Right [0, 99])
+  , ("pointer to array element via row + offset", expectedLines t64 rowPtrProg == Right [55])
+  , ("helper stores through pointer parameter into caller", expectedLines t64 ptrParamProg == Right [0, 123])
+  , ("array passed to helper pointer parameter", expectedLines t64 arrParamProg == Right [9])
+  , ("cross-object pointer equality is defined (unequal)", crossEqOk)
+  , ("cross-object pointer relational is UB", crossRelOk)
+  , ("one-past-the-end pointer arithmetic is defined", onePastOk)
+  , ("pointer arithmetic past one-past-the-end is UB", pastEndOk)
+  , ("unsequenced *p + f(p) rejected", either (const True) (const False) (checkSequencing unseqCall))
+  ]
+  where
+    isUB e = either (const True) (const False) e
+    arrMap = Map.fromList [("a", MVArr (Map.fromList [(0, 10), (1, 20), (2, 30)]) 3)]
+    arrTenv = Map.fromList [("a", TArray (TInt KInt) 3)]
+    ptrVar name ty = Expr (TPtr ty) (Var name)
+    crossEqOk =
+      let e = Expr (TInt KInt) (Binary Eq (ptrVar "a" (TInt KInt)) (Expr (TPtr (TInt KInt)) (AddrOf "x")))
+          te = Map.insert "x" (TInt KInt) arrTenv
+          me = Map.insert "x" (MVInt 5) arrMap
+       in evalWith t64 Map.empty te me e == Right 0
+    crossRelOk =
+      let e = Expr (TInt KInt) (Binary Lt (ptrVar "a" (TInt KInt)) (Expr (TPtr (TInt KInt)) (AddrOf "x")))
+          te = Map.insert "x" (TInt KInt) arrTenv
+          me = Map.insert "x" (MVInt 5) arrMap
+       in isUB (evalWith t64 Map.empty te me e)
+    isPtrUBPtrOutOfBounds e = case evalValStateWith t64 Map.empty arrTenv arrMap e of
+      Left (UB _ PtrOutOfBounds) -> True
+      _ -> False
+    onePastOk =
+      let e = Expr (TPtr (TInt KInt)) (Binary Add (Expr (TArray (TInt KInt) 3) (Var "a")) (lit t64 KInt 3))
+       in either (const False) (const True) (evalValStateWith t64 Map.empty arrTenv arrMap e)
+    pastEndOk =
+      let e = Expr (TPtr (TInt KInt)) (Binary Add (Expr (TArray (TInt KInt) 3) (Var "a")) (lit t64 KInt 4))
+       in isPtrUBPtrOutOfBounds e
+    unseqCall =
+      binary
+        t64
+        Add
+        (Expr (TInt KInt) (Deref (ptrVar "p" (TInt KInt))))
+        (Expr (TInt KInt) (Call "f" [ptrVar "p" (TInt KInt)]))
+    aliasProg =
+      Program
+        []
+        []
+        [ VarDecl "x" (typeName (TInt KInt)) (Just (lit t64 KInt 1)) False
+        , VarDecl "p" (typeName (TPtr (TInt KInt))) (Just (Expr (TPtr (TInt KInt)) (AddrOf "x"))) False
+        ]
+        [ SDerefAssign "p" (lit t64 KInt 42)
+        , SPrint (Expr (TInt KInt) (Var "x"))
+        , SPrint (Expr (TInt KInt) (Deref (Expr (TPtr (TInt KInt)) (Var "p"))))
+        ]
+    arrProg =
+      Program
+        []
+        []
+        [VarDecl "a" (typeName (TArray (TInt KUChar) 3)) Nothing False]
+        [ SIndexAssign "a" [3] [lit t64 KInt 1] (lit t64 KInt 250)
+        , SPrint (Expr (TInt KUChar) (Index "a" [3] [lit t64 KInt 1]))
+        ]
+    arr2Prog =
+      Program
+        []
+        []
+        [VarDecl "a" (typeName (TArray (TArray (TInt KInt) 3) 2)) Nothing False]
+        [ SIndexAssign "a" [2, 3] [lit t64 KInt 1, lit t64 KInt 2] (lit t64 KInt 77)
+        , SPrint (Expr (TInt KInt) (Index "a" [2, 3] [lit t64 KInt 1, lit t64 KInt 2]))
+        ]
+    globProg =
+      Program
+        []
+        [VarDecl "garr" (typeName (TArray (TInt KInt) 2)) Nothing False]
+        []
+        [ SPrint (Expr (TInt KInt) (Index "garr" [2] [lit t64 KInt 0]))
+        , SIndexAssign "garr" [2] [lit t64 KInt 1] (lit t64 KInt 99)
+        , SPrint (Expr (TInt KInt) (Index "garr" [2] [lit t64 KInt 1]))
+        ]
+    rowPtrProg =
+      Program
+        []
+        []
+        [VarDecl "a" (typeName (TArray (TArray (TInt KInt) 3) 2)) Nothing False]
+        [ SIndexAssign "a" [2, 3] [lit t64 KInt 1, lit t64 KInt 0] (lit t64 KInt 55)
+        , SPrint
+            ( Expr
+                (TInt KInt)
+                ( Deref
+                    ( Expr
+                        (TPtr (TInt KInt))
+                        ( Binary
+                            Add
+                            (Expr (TArray (TInt KInt) 3) (Index "a" [2, 3] [lit t64 KInt 1]))
+                            (lit t64 KInt 0)
+                        )
+                    )
+                )
+            )
+        ]
+    ptrParamProg =
+      Program
+        [ FuncDef
+            "fstore"
+            (typeName (TInt KInt))
+            [("p", typeName (TPtr (TInt KInt)))]
+            []
+            [SDerefAssign "p" (lit t64 KInt 123)]
+            (lit t64 KInt 0)
+        ]
+        []
+        [VarDecl "x" (typeName (TInt KInt)) (Just (lit t64 KInt 1)) False]
+        [ SPrint (Expr (TInt KInt) (Call "fstore" [Expr (TPtr (TInt KInt)) (AddrOf "x")]))
+        , SPrint (Expr (TInt KInt) (Var "x"))
+        ]
+    arrParamProg =
+      Program
+        [ FuncDef
+            "fread"
+            (typeName (TInt KInt))
+            [("p", typeName (TPtr (TInt KInt)))]
+            []
+            []
+            (Expr (TInt KInt) (Deref (Expr (TPtr (TInt KInt)) (Var "p"))))
+        ]
+        []
+        [VarDecl "a" (typeName (TArray (TInt KInt) 3)) Nothing False]
+        [ SIndexAssign "a" [3] [lit t64 KInt 0] (lit t64 KInt 9)
+        , SPrint (Expr (TInt KInt) (Call "fread" [Expr (TArray (TInt KInt) 3) (Var "a")]))
+        ]
+    unseqDeref =
+      binary
+        t64
+        Add
+        (Expr (TInt KInt) (Deref (Expr (TPtr (TInt KInt)) (Var "p"))))
+        (Expr (TInt KInt) (IncDec Post Inc "x"))
 
 prop_literals :: Property
 prop_literals = forAll (elements [KInt, KUInt, KLong, KULong, KLLong, KULLong]) $ \k ->
-  let env = Env t64 defaultConfig [] [] False [] 0 0
+  let env = Env t64 defaultConfig [] [] False False [] 0 0
       gen = do
         x <- genValueIn 0 (kindMax t64 k)
         l <- genLiteralOfValue env k x
