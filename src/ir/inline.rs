@@ -355,6 +355,9 @@ fn body_cost(func: &Function) -> usize {
         Terminator::CondBr { .. } => 1,
         Terminator::Switch { cases, .. } => cases.len(),
         Terminator::IndirectBr { targets, .. } => targets.len(),
+        Terminator::AsmGoto { asm, targets, .. } => {
+            (if asm.inline { 1 } else { 4 }) + targets.len()
+        }
     };
     func.blocks
         .iter()

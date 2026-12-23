@@ -675,11 +675,30 @@ impl Parser {
         Ok(clobbers)
     }
 
+    fn parse_asm_goto_labels(&mut self, pending_colon: bool) -> Result<Vec<(String, u32, Span)>> {
+        let mut labels = Vec::new();
+        if self.at_asm_clause_end(pending_colon) {
+            return Ok(labels);
+        }
+        loop {
+            let lbl_lo = self.cursor;
+            let name = self.parse_ident()?;
+            let occ = self.next_label;
+            self.next_label += 1;
+            labels.push((name, occ, self.spanned(lbl_lo)));
+            if !self.eat(TokenKind::Punct(Punct::Comma)) {
+                break;
+            }
+        }
+        Ok(labels)
+    }
+
     fn parse_asm_stmt(&mut self) -> Result<Stmt> {
         let lo = self.cursor;
         self.consume(1); // `asm`
         let mut volatile = false;
         let mut inline = false;
+        let mut goto = false;
         loop {
             match self.peek().map(|t| &t.kind) {
                 Ok(TokenKind::Kw(Kw::volatile)) => {
@@ -697,7 +716,11 @@ impl Parser {
                     self.consume(1);
                 }
                 Ok(TokenKind::Kw(Kw::goto)) => {
-                    return Err(self.error("`asm goto` is not yet supported (TBD)"));
+                    if goto {
+                        return Err(self.error("duplicate `goto` qualifier on `asm`"));
+                    }
+                    goto = true;
+                    self.consume(1);
                 }
                 _ => break,
             }
@@ -709,6 +732,7 @@ impl Parser {
         let mut outputs = Vec::new();
         let mut inputs = Vec::new();
         let mut clobbers = Vec::new();
+        let mut goto_labels = Vec::new();
         if self.eat_asm_colon(&mut pending_colon) {
             extended = true;
             outputs = self.parse_asm_operands(pending_colon)?;
@@ -716,16 +740,28 @@ impl Parser {
                 inputs = self.parse_asm_operands(pending_colon)?;
                 if self.eat_asm_colon(&mut pending_colon) {
                     clobbers = self.parse_asm_clobbers(pending_colon)?;
-                    if pending_colon
-                        || matches!(
-                            self.peek().map(|t| &t.kind),
-                            Ok(TokenKind::Punct(Punct::Colon | Punct::ColonColon))
-                        )
-                    {
-                        return Err(self.error("unexpected `:` in non-goto `asm` statement"));
+                    if self.eat_asm_colon(&mut pending_colon) {
+                        if !goto {
+                            return Err(self.error("unexpected `:` in non-goto `asm` statement"));
+                        }
+                        goto_labels = self.parse_asm_goto_labels(pending_colon)?;
+                        if pending_colon
+                            || matches!(
+                                self.peek().map(|t| &t.kind),
+                                Ok(TokenKind::Punct(Punct::Colon | Punct::ColonColon))
+                            )
+                        {
+                            return Err(self.error("unexpected `:` after `asm goto` label list"));
+                        }
                     }
                 }
             }
+        }
+        if goto {
+            if goto_labels.is_empty() {
+                return Err(self.error("`asm goto` requires at least one target label"));
+            }
+            extended = true;
         }
         self.consume_expect(TokenKind::Punct(Punct::RParen))?;
         self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
@@ -735,9 +771,11 @@ impl Parser {
                 extended,
                 volatile,
                 inline,
+                goto,
                 outputs,
                 inputs,
                 clobbers,
+                goto_labels,
             }),
             attrs: Vec::new(),
             span: self.spanned(lo),

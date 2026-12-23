@@ -280,6 +280,33 @@ impl Elab {
                         .collect();
                     self.set_term(Terminator::IndirectBr { target: value(target), targets });
                 }
+                hir::Item::AsmGoto { asm, args, targets, span } => {
+                    let asm_bb = BlockId(self.current as u32);
+                    let fallthrough = self.new_block();
+                    let mut edge_targets = Vec::with_capacity(targets.len());
+                    for (l, cleanup) in targets {
+                        if cleanup.is_empty() {
+                            edge_targets.push(BlockCall::new(self.labels[l]));
+                        } else {
+                            let tramp = self.new_block();
+                            self.switch_to(tramp);
+                            self.items(cleanup);
+                            if !self.terminated {
+                                self.set_term(Terminator::br(self.labels[l]));
+                            }
+                            edge_targets.push(BlockCall::new(tramp));
+                        }
+                    }
+                    self.switch_to(asm_bb);
+                    self.set_term(Terminator::AsmGoto {
+                        asm: asm.clone(),
+                        args: args.iter().map(value).collect(),
+                        fallthrough: BlockCall::new(fallthrough),
+                        targets: edge_targets,
+                        span: span.clone(),
+                    });
+                    self.switch_to(fallthrough);
+                }
                 hir::Item::Label(l) => {
                     let bb = self.labels[l];
                     // the preceding code falls into the label unless it jumped

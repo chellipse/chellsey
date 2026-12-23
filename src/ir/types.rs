@@ -691,6 +691,13 @@ pub enum Terminator {
         target: Value,
         targets: Vec<BlockCall>,
     },
+    AsmGoto {
+        asm: Box<InlineAsmMeta>,
+        args: Vec<Value>,
+        fallthrough: BlockCall,
+        targets: Vec<BlockCall>,
+        span: Span,
+    },
 }
 
 impl Terminator {
@@ -749,6 +756,9 @@ impl Terminator {
             }
             Terminator::Switch { cases, default, .. } => ([None, None], cases, &[], Some(default)),
             Terminator::IndirectBr { targets, .. } => ([None, None], &[], targets, None),
+            Terminator::AsmGoto { fallthrough, targets, .. } => {
+                ([Some(fallthrough), None], &[], targets, None)
+            }
         };
         fixed
             .into_iter()
@@ -775,6 +785,9 @@ impl Terminator {
                 ([None, None], cases, &mut [], Some(default))
             }
             Terminator::IndirectBr { targets, .. } => ([None, None], &mut [], targets, None),
+            Terminator::AsmGoto { fallthrough, targets, .. } => {
+                ([Some(fallthrough), None], &mut [], targets, None)
+            }
         };
         fixed
             .into_iter()
@@ -787,14 +800,16 @@ impl Terminator {
     // The values the terminator reads: its own operand (returned value,
     // branch condition or switch discriminant), then every edge's arguments.
     pub fn uses(&self) -> impl Iterator<Item = &Value> {
-        let own = match self {
-            Terminator::Ret(v) => v.as_ref(),
-            Terminator::Br(_) => None,
+        let (own, extra): (Option<&Value>, &[Value]) = match self {
+            Terminator::Ret(v) => (v.as_ref(), &[]),
+            Terminator::Br(_) => (None, &[]),
             Terminator::CondBr { cond, .. }
             | Terminator::Switch { scrut: cond, .. }
-            | Terminator::IndirectBr { target: cond, .. } => Some(cond),
+            | Terminator::IndirectBr { target: cond, .. } => (Some(cond), &[]),
+            Terminator::AsmGoto { args, .. } => (None, args),
         };
         own.into_iter()
+            .chain(extra)
             .chain(self.edges().flat_map(|edge| &edge.args))
     }
 
@@ -803,30 +818,46 @@ impl Terminator {
         // Allocation-free, like `edges_mut`: the terminator's own operand
         // first, then every edge's arguments in edge order. Each arm borrows
         // disjoint fields apart.
-        let (own, fixed, cases, targets, default): (
+        let (own, extra, fixed, cases, targets, default): (
             Option<&mut Value>,
+            &mut [Value],
             [Option<&mut BlockCall>; 2],
             &mut [(i128, i128, BlockCall)],
             &mut [BlockCall],
             Option<&mut BlockCall>,
         ) = match self {
-            Terminator::Ret(v) => (v.as_mut(), [None, None], &mut [], &mut [], None),
-            Terminator::Br(edge) => (None, [Some(edge), None], &mut [], &mut [], None),
+            Terminator::Ret(v) => (v.as_mut(), &mut [], [None, None], &mut [], &mut [], None),
+            Terminator::Br(edge) => (None, &mut [], [Some(edge), None], &mut [], &mut [], None),
             Terminator::CondBr { cond, then_bb, else_bb } => (
                 Some(cond),
+                &mut [],
                 [Some(then_bb), Some(else_bb)],
                 &mut [],
                 &mut [],
                 None,
             ),
-            Terminator::Switch { scrut, cases, default, .. } => {
-                (Some(scrut), [None, None], cases, &mut [], Some(default))
-            }
+            Terminator::Switch { scrut, cases, default, .. } => (
+                Some(scrut),
+                &mut [],
+                [None, None],
+                cases,
+                &mut [],
+                Some(default),
+            ),
             Terminator::IndirectBr { target, targets } => {
-                (Some(target), [None, None], &mut [], targets, None)
+                (Some(target), &mut [], [None, None], &mut [], targets, None)
             }
+            Terminator::AsmGoto { args, fallthrough, targets, .. } => (
+                None,
+                args,
+                [Some(fallthrough), None],
+                &mut [],
+                targets,
+                None,
+            ),
         };
         own.into_iter()
+            .chain(extra)
             .chain(fixed.into_iter().flatten().flat_map(|edge| &mut edge.args))
             .chain(cases.iter_mut().flat_map(|(_, _, edge)| &mut edge.args))
             .chain(targets.iter_mut().flat_map(|edge| &mut edge.args))
@@ -1217,6 +1248,16 @@ impl fmt::Display for Terminator {
             }
             Terminator::IndirectBr { target, targets } => {
                 write!(f, "indirectbr {target} [")?;
+                for (i, edge) in targets.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{edge}")?;
+                }
+                f.write_str("]")
+            }
+            Terminator::AsmGoto { asm, fallthrough, targets, .. } => {
+                write!(f, "asm_goto {:?} fall {fallthrough} [", asm.template)?;
                 for (i, edge) in targets.iter().enumerate() {
                     if i > 0 {
                         f.write_str(", ")?;

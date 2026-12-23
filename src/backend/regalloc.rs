@@ -3371,6 +3371,7 @@ mod tests {
                 gpr_mask: (1 << 8) | (1 << 3),
                 xmm_mask: 1 << 2,
             },
+            goto_labels: vec![],
         };
         let f = vfn(vec![VBlock {
             id: BlockId(0),

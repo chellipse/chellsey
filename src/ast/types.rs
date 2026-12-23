@@ -1825,9 +1825,11 @@ pub struct AsmStmt {
     pub extended: bool,
     pub volatile: bool,
     pub inline: bool,
+    pub goto: bool,
     pub outputs: Vec<AsmOperand>,
     pub inputs: Vec<AsmOperand>,
     pub clobbers: Vec<(String, Span)>,
+    pub goto_labels: Vec<(String, u32, Span)>,
 }
 
 #[derive(Clone)]

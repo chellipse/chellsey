@@ -2800,6 +2800,7 @@ pub struct InlineAsmMeta {
     pub outputs: Vec<AsmOperandMeta>,
     pub inputs: Vec<AsmOperandMeta>,
     pub clobbers: AsmClobbers,
+    pub goto_labels: Vec<String>,
 }
 
 #[cfg(test)]

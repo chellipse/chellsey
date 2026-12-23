@@ -316,6 +316,22 @@ fn verify_fn(
             (Terminator::IndirectBr { target, .. }, _) => {
                 check_int_ptr_value(target, &def_shape, "indirect branch target")?;
             }
+            (Terminator::AsmGoto { asm, args, .. }, _) => {
+                let expected = asm.outputs.len() + asm.inputs.len();
+                if args.len() != expected {
+                    return Err(format!(
+                        "asm goto expects {expected} args, got {}",
+                        args.len()
+                    ));
+                }
+                for (op, val) in asm.outputs.iter().chain(&asm.inputs).zip(args) {
+                    if op.is_addr {
+                        check_int_ptr_value(val, &def_shape, "asm goto address operand")?;
+                    } else {
+                        check_store_value(val, op.ty, &def_shape, "asm goto input operand")?;
+                    }
+                }
+            }
             _ => {}
         }
     }

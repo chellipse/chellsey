@@ -1500,6 +1500,7 @@ pub enum StmtKind {
 pub struct CheckedAsm {
     pub meta: crate::types::InlineAsmMeta,
     pub args: Vec<ValExpr>,
+    pub goto_labels: Vec<LabelId>,
 }
 
 /// A checked lvalue designating storage (N3220 6.3.2.1): a storage-bearing

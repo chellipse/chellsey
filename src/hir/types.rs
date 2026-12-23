@@ -410,14 +410,28 @@ pub enum Item {
     Region(Region),
     Break(RegionId),
     Goto(LabelId),
-    IndirectGoto { target: Value, targets: Vec<LabelId> },
+    IndirectGoto {
+        target: Value,
+        targets: Vec<LabelId>,
+    },
+    AsmGoto {
+        asm: Box<InlineAsmMeta>,
+        args: Vec<Value>,
+        targets: Vec<(LabelId, Vec<Item>)>,
+        span: Span,
+    },
     Label(LabelId),
     // `case value:` — a dispatch target of the innermost enclosing switch.
     // Kept as a marker item, not a structured arm: C permits case labels at
     // any statement depth inside the body (Duff's device), and execution
     // falls through markers exactly like labels.
-    Case { value: i128 },
-    CaseRange { lo: i128, hi: i128 },
+    Case {
+        value: i128,
+    },
+    CaseRange {
+        lo: i128,
+        hi: i128,
+    },
     Default,
     Ret(Option<Value>),
 }
@@ -618,6 +632,16 @@ fn fmt_items(
             Item::IndirectGoto { target, targets } => {
                 write!(f, "{:pad$}goto *{target} [", "")?;
                 for (i, l) in targets.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{l}")?;
+                }
+                writeln!(f, "]")?;
+            }
+            Item::AsmGoto { asm, targets, .. } => {
+                write!(f, "{:pad$}asm_goto {:?} [", "", asm.template)?;
+                for (i, (l, _)) in targets.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }

@@ -1321,6 +1321,7 @@ pub(super) fn vcfg_eligible(func: &ir::Function, _decl: &FuncDecl) -> bool {
                 | Terminator::CondBr { .. }
                 | Terminator::Switch { .. }
                 | Terminator::IndirectBr { .. }
+                | Terminator::AsmGoto { .. }
         ) && block
             .term
             .uses()
@@ -1552,6 +1553,7 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                 target: voperand(target, &classes)?,
                 targets: targets.iter().map(vedge).collect::<Option<Vec<_>>>()?,
             },
+            Terminator::AsmGoto { .. } => return None,
         };
         blocks.push(super::regalloc::VBlock {
             id: block.id,

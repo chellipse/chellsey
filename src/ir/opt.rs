@@ -656,7 +656,7 @@ impl Sccp {
         // `None`: every edge; `Some(k)`: only edge k (or none, past the end)
         let only: Option<usize> = match term {
             Terminator::Ret(_) => return,
-            Terminator::Br(_) | Terminator::IndirectBr { .. } => None,
+            Terminator::Br(_) | Terminator::IndirectBr { .. } | Terminator::AsmGoto { .. } => None,
             Terminator::CondBr { cond, .. } => match lat_of(cond, &self.lat) {
                 Lat::Top => return,
                 Lat::Const(Scalar::Int(c)) => Some(usize::from(c == 0)),
@@ -1184,14 +1184,16 @@ pub(super) fn dce(func: &mut Function) {
                 inst.kind.uses().for_each(|v| mark(v, &mut live, &mut work));
             }
         }
-        let own = match &block.term {
-            Terminator::Ret(v) => v.as_ref(),
-            Terminator::Br(_) => None,
-            Terminator::CondBr { cond, .. } => Some(cond),
-            Terminator::Switch { scrut, .. } => Some(scrut),
-            Terminator::IndirectBr { target, .. } => Some(target),
-        };
-        own.into_iter().for_each(|v| mark(v, &mut live, &mut work));
+        match &block.term {
+            Terminator::Ret(v) => v.iter().for_each(|v| mark(v, &mut live, &mut work)),
+            Terminator::Br(_) => {}
+            Terminator::CondBr { cond, .. }
+            | Terminator::Switch { scrut: cond, .. }
+            | Terminator::IndirectBr { target: cond, .. } => mark(cond, &mut live, &mut work),
+            Terminator::AsmGoto { args, .. } => {
+                args.iter().for_each(|v| mark(v, &mut live, &mut work));
+            }
+        }
     }
     while let Some(r) = work.pop() {
         match du.def(r) {

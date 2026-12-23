@@ -3163,11 +3163,34 @@ impl<'a> FnGen<'a> {
             }
             StmtKind::Asm(asm) => {
                 let args = asm.args.iter().map(|e| self.val(items, e)).collect();
-                self.emit(
-                    items,
-                    InstKind::InlineAsm { asm: Box::new(asm.meta.clone()), args },
-                    span,
-                );
+                if asm.goto_labels.is_empty() {
+                    self.emit(
+                        items,
+                        InstKind::InlineAsm { asm: Box::new(asm.meta.clone()), args },
+                        span,
+                    );
+                } else {
+                    let mut targets = Vec::with_capacity(asm.goto_labels.len());
+                    for &label in &asm.goto_labels {
+                        let target_cleanups = self.labels[label].cleanups();
+                        let keep = self
+                            .cleanup_live
+                            .iter()
+                            .zip(target_cleanups)
+                            .take_while(|((a, _), b)| a == *b)
+                            .count();
+                        let mut edge_cleanup = Vec::new();
+                        self.run_cleanups(&mut edge_cleanup, keep);
+                        self.release_vlas(&mut edge_cleanup, self.labels[label].vlas().len(), span);
+                        targets.push((label, edge_cleanup));
+                    }
+                    items.push(Item::AsmGoto {
+                        asm: Box::new(asm.meta.clone()),
+                        args,
+                        targets,
+                        span: span.clone(),
+                    });
+                }
             }
             StmtKind::Empty => {}
         }

@@ -5348,6 +5348,27 @@ impl Sema {
                 }
                 Ok(())
             }
+            StmtKind::Asm(asm) => {
+                for op in asm.outputs.iter().chain(&asm.inputs) {
+                    self.collect_labels_expr(&op.expr, func)?;
+                }
+                for (label, occ, lspan) in &asm.goto_labels {
+                    if let Some(key) = self.local_label_key(label) {
+                        self.local_label_used.insert(key.clone());
+                        let id = self.local_labels[&key];
+                        self.label_resolutions.insert(*occ, id);
+                        self.pending_local_gotos
+                            .push((key, self.se_stack.clone(), lspan.clone()));
+                    } else {
+                        self.pending_gotos.push((
+                            label.clone(),
+                            self.se_stack.clone(),
+                            lspan.clone(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
             StmtKind::Expr(e) | StmtKind::Return(Some(e)) => self.collect_labels_expr(e, func),
             _ => Ok(()),
         }
@@ -8367,7 +8388,7 @@ impl Sema {
     fn check_asm_stmt(&mut self, asm: crate::ast::AsmStmt, span: Span) -> Result<checked::Stmt> {
         use crate::types::{AsmClobbers, AsmDir, AsmOperandMeta, AsmRegClass, InlineAsmMeta, Type};
 
-        let volatile = asm.volatile || !asm.extended || asm.outputs.is_empty();
+        let volatile = asm.volatile || !asm.extended || asm.outputs.is_empty() || asm.goto;
         if !asm.extended {
             return Ok(checked::Stmt::asm(
                 checked::CheckedAsm {
@@ -8379,8 +8400,10 @@ impl Sema {
                         outputs: Vec::new(),
                         inputs: Vec::new(),
                         clobbers: AsmClobbers::default(),
+                        goto_labels: Vec::new(),
                     },
                     args: Vec::new(),
+                    goto_labels: Vec::new(),
                 },
                 span,
             ));
@@ -8570,6 +8593,21 @@ impl Sema {
             }
         }
 
+        let mut goto_label_ids = Vec::with_capacity(asm.goto_labels.len());
+        let mut goto_label_names = Vec::with_capacity(asm.goto_labels.len());
+        for (label, occ, lspan) in asm.goto_labels {
+            let Some(id) = self
+                .label_resolution(occ)
+                .or_else(|| self.labels.get(&label).copied())
+            else {
+                return Err(lspan.into_error(anyhow!("use of undeclared label `{label}`")));
+            };
+            let ids = self.vm_live.iter().map(|&(id, _)| id).collect();
+            self.pending_vm_gotos.push((id, ids, lspan));
+            goto_label_ids.push(id);
+            goto_label_names.push(label);
+        }
+
         Ok(checked::Stmt::asm(
             checked::CheckedAsm {
                 meta: InlineAsmMeta {
@@ -8580,8 +8618,10 @@ impl Sema {
                     outputs,
                     inputs,
                     clobbers,
+                    goto_labels: goto_label_names,
                 },
                 args,
+                goto_labels: goto_label_ids,
             },
             span,
         ))

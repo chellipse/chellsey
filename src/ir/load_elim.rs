@@ -566,7 +566,11 @@ pub(super) fn load_elim(func: &mut Function) -> usize {
     let n = func.blocks.len();
     let mut summaries: Vec<Option<Summary>> = (0..n).map(|_| None).collect();
     for &b in &cfg.rpo {
-        summaries[b] = Some(pass.summary(&func.blocks[b].insts));
+        let mut sum = pass.summary(&func.blocks[b].insts);
+        if matches!(func.blocks[b].term, Terminator::AsmGoto { .. }) {
+            sum.barrier = true;
+        }
+        summaries[b] = Some(sum);
     }
     pass.addrs.fill(None);
     let mut region = Region { cfg: &cfg, summaries, mark: vec![usize::MAX; n] };
@@ -588,6 +592,9 @@ pub(super) fn load_elim(func: &mut Function) -> usize {
             i += 1;
             !dead[i - 1]
         });
+        if matches!(block.term, Terminator::AsmGoto { .. }) {
+            facts.clear();
+        }
         if !doms.children(b).is_empty() {
             out[b] = facts;
         }
