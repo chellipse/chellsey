@@ -986,6 +986,19 @@ pub struct Sema {
     // function, used to reject jumping INTO a GNU statement expression.
     label_se_paths: FxHashMap<String, Vec<u32>>,
     pending_gotos: Vec<(String, Vec<u32>, Span)>,
+    // GNU local labels (`__label__`): the block scopes being collected in
+    // (serial, names declared in that block), innermost last; the labels
+    // themselves keyed by (block serial, name), with the check walk
+    // resolving gotos and label definitions through their spans.
+    local_label_scopes: Vec<(u32, FxHashSet<String>)>,
+    next_label_scope: u32,
+    local_labels: FxHashMap<(u32, String), LabelId>,
+    local_label_se_paths: FxHashMap<(u32, String), Vec<u32>>,
+    local_label_decl_spans: FxHashMap<(u32, String), Span>,
+    local_label_defined: FxHashSet<(u32, String)>,
+    local_label_used: FxHashSet<(u32, String)>,
+    label_resolutions: FxHashMap<(usize, usize), LabelId>,
+    pending_local_gotos: Vec<((u32, String), Vec<u32>, Span)>,
     se_stack: Vec<u32>,
     next_se: u32,
     // what a non-constant array bound means in the declarator being
@@ -999,8 +1012,8 @@ pub struct Sema {
     // ids live at them, so a jump into such a scope is caught (6.8.6.1p1).
     vm_live: Vec<(u32, Option<ObjId>)>,
     next_vm: u32,
-    label_vm: FxHashMap<String, Vec<u32>>,
-    pending_vm_gotos: Vec<(String, Vec<u32>, Span)>,
+    label_vm: FxHashMap<LabelId, Vec<u32>>,
+    pending_vm_gotos: Vec<(LabelId, Vec<u32>, Span)>,
     current_func: Option<(FuncId, Option<CType>)>,
     // Qualified object and prototype-parameter types (6.7.4), kept beside
     // the erased types in `info` so the checked program never carries them.
@@ -1421,6 +1434,14 @@ impl Sema {
             this.labels.clear();
             this.label_se_paths.clear();
             this.pending_gotos.clear();
+            this.local_label_scopes.clear();
+            this.local_labels.clear();
+            this.local_label_se_paths.clear();
+            this.local_label_decl_spans.clear();
+            this.local_label_defined.clear();
+            this.local_label_used.clear();
+            this.label_resolutions.clear();
+            this.pending_local_gotos.clear();
             this.se_stack.clear();
             this.next_se = 0;
             this.vm_live.clear();
@@ -1433,6 +1454,19 @@ impl Sema {
                     && !goto_path.starts_with(target_path)
                 {
                     return Err(goto_span.into_error(anyhow!("jump into statement expression")));
+                }
+            }
+            for (key, goto_path, goto_span) in std::mem::take(&mut this.pending_local_gotos) {
+                if let Some(target_path) = this.local_label_se_paths.get(&key)
+                    && !goto_path.starts_with(target_path)
+                {
+                    return Err(goto_span.into_error(anyhow!("jump into statement expression")));
+                }
+            }
+            for key in &this.local_label_used {
+                if !this.local_label_defined.contains(key) {
+                    let span = this.local_label_decl_spans[key].clone();
+                    return Err(span.into_error(anyhow!("label `{}` used but not defined", key.1)));
                 }
             }
             let body_span = body.span;
@@ -1457,8 +1491,8 @@ impl Sema {
                 }
                 // a goto may leave the scope of a variably modified
                 // identifier, never enter one (6.8.6.1p1)
-                for (name, live, span) in std::mem::take(&mut this.pending_vm_gotos) {
-                    if !live.starts_with(&this.label_vm[&name]) {
+                for (id, live, span) in std::mem::take(&mut this.pending_vm_gotos) {
+                    if !live.starts_with(&this.label_vm[&id]) {
                         return Err(span.into_error(anyhow!(
                             "jump into the scope of an identifier with variably modified type"
                         )));
@@ -3530,6 +3564,20 @@ impl Sema {
 
     // ----- label gathering & statements ------------------------------------
 
+    // The innermost enclosing block that declared `name` a local label,
+    // as its (block serial, name) key.
+    fn local_label_key(&self, name: &str) -> Option<(u32, String)> {
+        self.local_label_scopes
+            .iter()
+            .rev()
+            .find(|(_, scope)| scope.contains(name))
+            .map(|(serial, _)| (*serial, name.to_owned()))
+    }
+
+    fn label_resolution(&self, span: &Span) -> Option<LabelId> {
+        self.label_resolutions.get(&(span.src, span.start)).copied()
+    }
+
     /// Gather every named label in a function body (function scope, not block
     /// scope — 6.2.1p3), assigning each its `LabelId` and diagnosing
     /// redefinitions. Run before the body walk so forward `goto`s resolve.
@@ -3537,35 +3585,85 @@ impl Sema {
         match &stmt.kind {
             StmtKind::Label { kind, body } => {
                 if let ast::LabelKind::Named(name) = kind {
-                    if self.labels.contains_key(name) {
-                        return Err(stmt
-                            .span
-                            .clone()
-                            .into_error(anyhow!("redefinition of label `{name}`")));
+                    if let Some(key) = self.local_label_key(name) {
+                        if !self.local_label_defined.insert(key.clone()) {
+                            return Err(stmt
+                                .span
+                                .clone()
+                                .into_error(anyhow!("redefinition of label `{name}`")));
+                        }
+                        let id = self.local_labels[&key];
+                        self.local_label_se_paths.insert(key, self.se_stack.clone());
+                        self.label_resolutions
+                            .insert((stmt.span.src, stmt.span.start), id);
+                    } else {
+                        if self.labels.contains_key(name) {
+                            return Err(stmt
+                                .span
+                                .clone()
+                                .into_error(anyhow!("redefinition of label `{name}`")));
+                        }
+                        let id = self
+                            .info
+                            .insert_label(name.clone(), func, stmt.span.clone());
+                        self.labels.insert(name.clone(), id);
+                        self.label_se_paths
+                            .insert(name.clone(), self.se_stack.clone());
                     }
-                    let id = self
-                        .info
-                        .insert_label(name.clone(), func, stmt.span.clone());
-                    self.labels.insert(name.clone(), id);
-                    self.label_se_paths
-                        .insert(name.clone(), self.se_stack.clone());
                 }
                 if let Some(body) = body {
                     self.collect_labels(body, func)?;
                 }
                 Ok(())
             }
+            StmtKind::LocalLabels(names) => {
+                let Some((serial, scope)) = self.local_label_scopes.last_mut() else {
+                    unreachable!("__label__ only heads a compound block");
+                };
+                let serial = *serial;
+                for (name, span) in names {
+                    if !scope.insert(name.clone()) {
+                        return Err(span
+                            .clone()
+                            .into_error(anyhow!("duplicate label declaration `{name}`")));
+                    }
+                    let id = self.info.insert_label(name.clone(), func, span.clone());
+                    self.local_labels.insert((serial, name.clone()), id);
+                    self.local_label_decl_spans
+                        .insert((serial, name.clone()), span.clone());
+                }
+                Ok(())
+            }
             StmtKind::Goto { label } => {
-                self.pending_gotos
-                    .push((label.clone(), self.se_stack.clone(), stmt.span.clone()));
+                if let Some(key) = self.local_label_key(label) {
+                    self.local_label_used.insert(key.clone());
+                    let id = self.local_labels[&key];
+                    self.label_resolutions
+                        .insert((stmt.span.src, stmt.span.start), id);
+                    self.pending_local_gotos
+                        .push((key, self.se_stack.clone(), stmt.span.clone()));
+                } else {
+                    self.pending_gotos.push((
+                        label.clone(),
+                        self.se_stack.clone(),
+                        stmt.span.clone(),
+                    ));
+                }
                 Ok(())
             }
             StmtKind::Compound(stmts) => {
                 self.check_block_labels(stmts);
-                for s in stmts {
-                    self.collect_labels(s, func)?;
-                }
-                Ok(())
+                let serial = self.next_label_scope;
+                self.next_label_scope += 1;
+                self.local_label_scopes.push((serial, FxHashSet::default()));
+                let res = (|| {
+                    for s in stmts {
+                        self.collect_labels(s, func)?;
+                    }
+                    Ok(())
+                })();
+                self.local_label_scopes.pop();
+                res
             }
             StmtKind::If { cond, then, els } => {
                 self.collect_labels_expr(cond, func)?;
@@ -6163,10 +6261,13 @@ impl Sema {
                 Ok(Some(LabelKind::Default))
             }
             ast::LabelKind::Named(name) => {
-                let id = self.labels[&name];
+                let id = self
+                    .label_resolution(&span)
+                    .or_else(|| self.labels.get(&name).copied())
+                    .expect("collect_labels resolved every label");
                 let ids = self.vm_live.iter().map(|&(id, _)| id).collect();
                 let vlas = self.vm_live.iter().filter_map(|&(_, vla)| vla).collect();
-                self.label_vm.insert(name, ids);
+                self.label_vm.insert(id, ids);
                 self.info.set_label_vlas(id, vlas);
                 Ok(Some(LabelKind::Named(id)))
             }
@@ -6308,13 +6409,17 @@ impl Sema {
                 Ok(checked::Stmt::continue_(target, span))
             }
             StmtKind::Goto { label } => {
-                let Some(&id) = self.labels.get(&label) else {
+                let Some(id) = self
+                    .label_resolution(&span)
+                    .or_else(|| self.labels.get(&label).copied())
+                else {
                     return Err(span.into_error(anyhow!("use of undeclared label `{label}`")));
                 };
                 let ids = self.vm_live.iter().map(|&(id, _)| id).collect();
-                self.pending_vm_gotos.push((label, ids, span.clone()));
+                self.pending_vm_gotos.push((id, ids, span.clone()));
                 Ok(checked::Stmt::goto(id, span))
             }
+            StmtKind::LocalLabels(_) => Ok(checked::Stmt::empty(span)),
             StmtKind::Label { kind, body } => {
                 let kind = self.check_label(kind, &span)?;
                 let body = match body {
@@ -11497,6 +11602,7 @@ fn stmt_mentions(stmt: &Stmt, name: &str) -> bool {
                 .as_ref()
                 .is_some_and(|i| initializer_mentions(i, name))
         }),
+        StmtKind::LocalLabels(_) => false,
         StmtKind::StaticAssert { expr, .. } => expr_mentions(expr, name),
         StmtKind::EnumDecl(spec) => spec.enumerators.as_ref().is_some_and(|cell| {
             cell.borrow()

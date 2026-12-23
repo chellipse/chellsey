@@ -58,6 +58,8 @@ pub enum Kw {
     #[strum(serialize = "__inline", serialize = "__inline__", to_string = "inline")]
     inline,
     int,
+    #[strum(serialize = "__label__")]
+    label,
     long,
     nullptr,
     register,

@@ -2228,6 +2228,27 @@ impl Parser {
         self.consume_expect(TokenKind::Punct(Punct::LBrace))?;
         self.push_scope();
         let mut stmts = Vec::new();
+        // GNU local-label declarations head a block (gcc rejects them
+        // after any other declaration or statement).
+        while self.at(TokenKind::Kw(Kw::label)) {
+            let dlo = self.cursor;
+            self.consume(1);
+            let mut names = Vec::new();
+            loop {
+                let nlo = self.cursor;
+                let name = self.parse_ident()?;
+                names.push((name, self.tokens[nlo].span.clone()));
+                if !self.eat(TokenKind::Punct(Punct::Comma)) {
+                    break;
+                }
+            }
+            self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
+            stmts.push(Stmt {
+                kind: StmtKind::LocalLabels(names),
+                attrs: Vec::new(),
+                span: self.spanned(dlo),
+            });
+        }
         while let Ok(tok) = self.peek()
             && tok.kind != TokenKind::Punct(Punct::RBrace)
         {

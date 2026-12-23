@@ -1641,6 +1641,9 @@ pub enum StmtKind {
     Goto {
         label: String,
     },
+    // A GNU local-label declaration (`__label__ a, b;`) at a block's head:
+    // each name scopes a label to this block in sema.
+    LocalLabels(Vec<(String, Span)>),
     // N3220 6.8.1–6.8.2: block labels stand alone; a labeled statement
     // outside a block owns its following statement. Named labels have
     // function scope (6.2.1p3).
