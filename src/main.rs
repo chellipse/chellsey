@@ -130,6 +130,8 @@ struct DriverScan {
     link_items: Vec<LinkItem>,
     // Per positional input, whether `-x c` was in force for it.
     forced_c: Vec<bool>,
+    // Per positional input, whether `-x assembler` was in force.
+    forced_asm: Vec<bool>,
     pthread: bool,
     gnu_inline: Option<bool>,
     optimization: OptimizationLevel,
@@ -301,6 +303,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         args: Vec::new(),
         link_items: Vec::new(),
         forced_c: Vec::new(),
+        forced_asm: Vec::new(),
         pthread: false,
         gnu_inline: None,
         optimization: OptimizationLevel::default(),
@@ -318,6 +321,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
     }
     let mut after_dashdash = false;
     let mut x_c = false;
+    let mut x_asm = false;
     let mut positionals = 0usize;
     // `-O<level>`: the last one wins; any nonzero level (or bare `-O`,
     // gcc's `-O1`) selects the default pass pipeline at the end of the
@@ -328,6 +332,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         if after_dashdash || s == "-" || !s.starts_with('-') || s.len() <= 1 {
             scan.link_items.push(LinkItem::Input(positionals));
             scan.forced_c.push(x_c);
+            scan.forced_asm.push(x_asm);
             positionals += 1;
             scan.args.push(arg);
             continue;
@@ -409,13 +414,25 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
             }
             continue;
         }
-        // `-x language`: only C is supported, for the inputs that follow.
+        // `-x language`: only C and assembler are supported, for the
+        // inputs that follow (assembler inputs delegate to `cc`, as
+        // linking does).
         if s == "-x" {
             match iter.next().and_then(|v| v.to_str().map(|v| v.to_owned())) {
-                Some(lang) if matches!(lang.as_str(), "c" | "c-header") => x_c = true,
-                Some(lang) if lang == "none" => x_c = false,
+                Some(lang) if matches!(lang.as_str(), "c" | "c-header") => {
+                    x_c = true;
+                    x_asm = false;
+                }
+                Some(lang) if lang == "assembler" => {
+                    x_asm = true;
+                    x_c = false;
+                }
+                Some(lang) if lang == "none" => {
+                    x_c = false;
+                    x_asm = false;
+                }
                 Some(lang) => scan_error(format!(
-                    "unsupported language `{lang}` for `-x` (only `c` is supported)"
+                    "unsupported language `{lang}` for `-x` (only `c` and `assembler` are supported)"
                 )),
                 None => scan_error("missing argument to `-x`".to_owned()),
             }
@@ -423,10 +440,20 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         }
         if s.starts_with("-x") && s.len() > 2 {
             match &s[2..] {
-                "c" | "c-header" => x_c = true,
-                "none" => x_c = false,
+                "c" | "c-header" => {
+                    x_c = true;
+                    x_asm = false;
+                }
+                "assembler" => {
+                    x_asm = true;
+                    x_c = false;
+                }
+                "none" => {
+                    x_c = false;
+                    x_asm = false;
+                }
                 lang => scan_error(format!(
-                    "unsupported language `{lang}` for `-x` (only `c` is supported)"
+                    "unsupported language `{lang}` for `-x` (only `c` and `assembler` are supported)"
                 )),
             }
             continue;
@@ -668,6 +695,7 @@ fn run() {
         args,
         link_items,
         forced_c,
+        forced_asm,
         pthread,
         gnu_inline,
         optimization,
@@ -719,6 +747,11 @@ fn run() {
     } else {
         vec![false; cli.input.len()]
     };
+    let forced_asm: Vec<bool> = if scan_agrees && forced_asm.len() == cli.input.len() {
+        forced_asm
+    } else {
+        vec![false; cli.input.len()]
+    };
     let link_items: Vec<LinkItem> = if scan_agrees {
         link_items
     } else {
@@ -767,6 +800,31 @@ fn run() {
         }
     }
     for (i, path) in cli.input.iter().enumerate() {
+        // Assembler inputs (`.s`/`.S`, or `-x assembler`) delegate to
+        // the system assembler via `cc`, exactly as linking does:
+        // chellsey has no assembler of its own, and gcc accepts these
+        // inputs (zstd probes for asm support, then builds its .S).
+        let is_asm_input = !cli.preprocess
+            && !cli.dump_macros
+            && (forced_asm[i]
+                || (!forced_c[i] && path.extension().is_some_and(|e| e == "s" || e == "S")));
+        if is_asm_input {
+            let out = match (&objects, &cli.output) {
+                (Some(dir), _) => dir.object(i, path),
+                (None, Some(out)) => out.clone(),
+                (None, None) => {
+                    PathBuf::from(path.file_name().unwrap_or_default()).with_extension("o")
+                }
+            };
+            object_paths[i] = Some(out.clone());
+            // `.S` sources are preprocessed assembly, as gcc treats
+            // them; `-x assembler` inputs are not.
+            let preprocess = !forced_asm[i] && path.extension().is_some_and(|e| e == "S");
+            if !assemble_object(path, &out, preprocess) {
+                failed = true;
+            }
+            continue;
+        }
         // Linker inputs by extension, and by content for versioned
         // library names (`libz.so.1.4`) whose final extension says
         // nothing: gcc passes unrecognized suffixes to the linker.
@@ -958,6 +1016,33 @@ impl ObjectDir {
 impl Drop for ObjectDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// Assemble one `.s`/`.S` input with the system assembler (via `cc`),
+// as gcc runs its own `as` subprocess; returns whether it succeeded.
+fn assemble_object(input: &Path, out: &Path, preprocess: bool) -> bool {
+    // `-x assembler[-with-cpp]` is required: without it `cc` reads an
+    // extensionless input as a linker object and `-c` does nothing.
+    let lang = if preprocess {
+        "assembler-with-cpp"
+    } else {
+        "assembler"
+    };
+    let status = std::process::Command::new("cc")
+        .arg("-x")
+        .arg(lang)
+        .arg("-c")
+        .arg(input)
+        .arg("-o")
+        .arg(out)
+        .status();
+    match status {
+        Ok(status) => status.success(),
+        Err(e) => {
+            eprintln!("error: cannot run the assembler `cc`: {e}");
+            false
+        }
     }
 }
 

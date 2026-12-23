@@ -306,6 +306,41 @@ fn short_option_values_may_start_with_dash() {
     assert!(s.0.join("-dash.o").exists());
 }
 
+#[test]
+fn assembler_inputs_delegate_like_gcc() {
+    // `.s`/`.S` inputs and `-x assembler` go to the system assembler,
+    // as gcc runs its own `as` (zstd probes for asm support, then
+    // builds huf_decompress_amd64.S through the compiler driver).
+    let s = Scratch::new("asm-input");
+    s.write(
+        "main.c",
+        "int get42(void);\nint main(void) { return get42(); }\n",
+    );
+    let asm = ".text\n.globl get42\n.globl _get42\nget42:\n_get42:\n    mov $VAL, %eax\n    ret\n";
+    for (file, value, extra) in [
+        ("code.s", "42", &[][..]),
+        ("code.S", "42", &[][..]),
+        ("code", "42", &["-x", "assembler"][..]),
+    ] {
+        s.write(file, &asm.replace("VAL", value));
+        let obj = format!("{file}.o");
+        let mut args: Vec<&str> = extra.to_vec();
+        args.extend(["-c", file, "-o", &obj]);
+        chellsey(&s.0, &args);
+        assert!(is_relocatable_object(&s.0.join(&obj)), "{file}");
+        chellsey(&s.0, &["main.c", &obj, "-o", "prog"]);
+        assert_eq!(exit_code(&s.0.join("prog")), 42, "{file}");
+    }
+    // `.S` is preprocessed (#define reaches the assembler via cc).
+    s.write(
+        "pp.S",
+        "#define VAL 43\n.globl get42\nget42:\n    mov $VAL, %eax\n    ret\n",
+    );
+    chellsey(&s.0, &["-c", "pp.S", "-o", "pp.o"]);
+    chellsey(&s.0, &["main.c", "pp.o", "-o", "prog"]);
+    assert_eq!(exit_code(&s.0.join("prog")), 43);
+}
+
 // Run the compiler in `dir`, asserting success.
 fn chellsey(dir: &Path, args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_chellsey"))
