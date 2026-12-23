@@ -3754,6 +3754,11 @@ impl<'a> FnGen<'a> {
                     let i = self.val(items, index);
                     (p, i)
                 };
+                let i = if index.ty().machine_ty() == Type::I128 {
+                    self.trunc_from_128(items, i, span)
+                } else {
+                    i
+                };
                 self.emit_ptr_step(items, p, i, dir, elem_size, span)
             }
             ValExprKind::PtrDiff { lhs, rhs, elem_size } => {
@@ -5487,8 +5492,13 @@ impl<'a> FnGen<'a> {
                 let res = self.emit_int_bin(items, *op, cur_c, rhs_val, comp_scalar, span);
                 self.apply_conv(items, res, comp_scalar, comp_scalar.conversion(ty), span)
             }
-            UpdateOp::PtrStep { dir, elem_size, .. } => {
-                self.emit_ptr_step(items, cur, operand, *dir, *elem_size, span)
+            UpdateOp::PtrStep { dir, elem_size, index } => {
+                let idx = if index.ty().machine_ty() == Type::I128 {
+                    self.trunc_from_128(items, operand, span)
+                } else {
+                    operand
+                };
+                self.emit_ptr_step(items, cur, idx, *dir, *elem_size, span)
             }
             UpdateOp::Float { op, comp_ty, .. } => {
                 let cur_c = self.convert(items, cur, ty, *comp_ty, span);
@@ -5697,8 +5707,13 @@ impl<'a> FnGen<'a> {
                     IBinOp::Xor => Some((AtomicRmwOp::Xor, operand)),
                     _ => None,
                 },
-                UpdateOp::PtrStep { dir, elem_size, .. } => {
-                    let delta = self.scale_index(items, operand, *elem_size, span);
+                UpdateOp::PtrStep { dir, elem_size, index } => {
+                    let idx = if index.ty().machine_ty() == Type::I128 {
+                        self.trunc_from_128(items, operand, span)
+                    } else {
+                        operand
+                    };
+                    let delta = self.scale_index(items, idx, *elem_size, span);
                     let rmw = match dir {
                         PtrStepDir::Add => AtomicRmwOp::Add,
                         PtrStepDir::Sub => AtomicRmwOp::Sub,
