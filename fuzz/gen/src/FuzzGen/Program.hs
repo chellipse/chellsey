@@ -43,7 +43,7 @@ import Data.List (findIndex, nub, sort, sortBy)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
-import FuzzGen.Build (binary, constExpr, lit)
+import FuzzGen.Build (binary, castExpr, constExpr, lit)
 import FuzzGen.CType
 import FuzzGen.Expr
 import FuzzGen.Gen
@@ -1251,8 +1251,23 @@ genProgram t cfg = do
               mcond <- genChecked eenv fenv te 1 2
               case mcond of
                 Left err -> pure (Left err)
-                Right condE -> do
-                  let pk = case decay (exprType condE) of
+                Right condE0 -> do
+                  -- A wide bit-field anywhere in the discriminant is a
+                  -- gcc/clang divergence (gcc sees through comma/unary):
+                  -- gcc converts case values to the field's
+                  -- width-truncated type (probed), clang uses the promoted
+                  -- type. Cast it to the promoted kind so both agree; the
+                  -- cast is a no-op value-wise. (Bit-fields that promote
+                  -- to int already agree and are left alone.)
+                  let isWideBfMember (Expr _ (Member base f)) = case fieldTypeOf (pointeeOf (decay (exprType base))) f of
+                        Just (TBitField (TInt dk) w) -> bfPromotedKind t dk w == dk && w < toInteger (intBits t dk)
+                        _ -> False
+                      isWideBfMember _ = False
+                      containsWideBf = any (\(_, s) -> isWideBfMember s) (universe condE0)
+                      condE = case decay (exprType condE0) of
+                        TInt k | containsWideBf -> castExpr k condE0
+                        _ -> condE0
+                      pk = case decay (exprType condE) of
                         TInt k -> promote t k
                         _ -> KInt
                   nCases <- choose (2, 4 :: Int)
