@@ -1,3 +1,5 @@
+use std::{cell::Cell, rc::Rc};
+
 use anyhow::Result;
 
 use super::{HideSet, PPKind, PPToken, Punct, VA_ARGS, VA_OPT, dfa};
@@ -81,6 +83,7 @@ enum Predefined {
     Fixed { kind: PPKind, text: String },
     Line,
     File,
+    Counter(Rc<Cell<u64>>),
 }
 
 /// Canonical token for 6.10.5p2 redefinition equivalence: spelling, kind, and
@@ -398,6 +401,11 @@ pub fn define(macros: &mut Macros, directive: &PPToken, operands: &[PPToken]) ->
     }
 
     let def = MacroDef::parse(cur.rest())?;
+    // gcc lets `__COUNTER__` be redefined (with a warning we do not emit)
+    if macros.get(&name_tok.text).is_some_and(MacroDef::is_counter) {
+        macros.insert(name_tok.text.clone(), def);
+        return Ok(());
+    }
     if let Some(prev) = macros.get(&name_tok.text) {
         if !prev.is_identical_to(&def) {
             return Err(name_tok
@@ -443,8 +451,21 @@ impl MacroDef {
         Self(MacroBody::Predefined(Predefined::File))
     }
 
+    pub fn predefined_counter() -> Self {
+        Self(MacroBody::Predefined(Predefined::Counter(Rc::new(
+            Cell::new(0),
+        ))))
+    }
+
     pub fn is_predefined(&self) -> bool {
-        matches!(self.0, MacroBody::Predefined(_))
+        matches!(
+            &self.0,
+            MacroBody::Predefined(Predefined::Fixed { .. } | Predefined::Line | Predefined::File)
+        )
+    }
+
+    fn is_counter(&self) -> bool {
+        matches!(self.0, MacroBody::Predefined(Predefined::Counter(_)))
     }
 
     /// The definition in gcc `-dM` spelling (`#define NAME body`), or
@@ -457,7 +478,9 @@ impl MacroDef {
             } else {
                 format!("#define {name} {text}\n")
             }),
-            MacroBody::Predefined(Predefined::Line | Predefined::File) => None,
+            MacroBody::Predefined(Predefined::Line | Predefined::File | Predefined::Counter(_)) => {
+                None
+            }
             MacroBody::User { kind: UserKind::Object(items), .. } => {
                 Some(format!("#define {name}{}\n", dump_items(items, &[])))
             }
@@ -1651,6 +1674,11 @@ impl<'a> Expander<'a> {
                     Predefined::Fixed { kind, text } => (*kind, text.clone()),
                     Predefined::Line => (PPKind::PPNumber, self.loc.line(&call_span).to_string()),
                     Predefined::File => (PPKind::StrLit, self.loc.file().to_owned()),
+                    Predefined::Counter(cell) => {
+                        let value = cell.get();
+                        cell.set(value + 1);
+                        (PPKind::PPNumber, value.to_string())
+                    }
                 };
                 let hs = name_tok.hs.with(&name_tok.text);
                 let tok = PPToken {
@@ -1772,6 +1800,27 @@ mod tests {
         let tokens = expand(&tokenize(src), macros, &DummyLoc)?;
         let texts: Vec<_> = tokens.iter().map(|t| t.text.as_str()).collect();
         Ok(texts.join(" "))
+    }
+
+    #[test]
+    fn counter_increments_once_per_expansion() {
+        let mut m = macros_of(&[
+            ("TWICE", "(x) ((x) + (x))"),
+            ("DROP", "(x) 42"),
+            ("S", "(x) #x"),
+            ("C", "__COUNTER__"),
+        ]);
+        m.insert("__COUNTER__".to_owned(), MacroDef::predefined_counter());
+        assert_eq!(expand_str("__COUNTER__ __COUNTER__", &m), "0 1");
+        // a prescanned argument reuses its one value at every use
+        assert_eq!(expand_str("TWICE(__COUNTER__)", &m), "( ( 2 ) + ( 2 ) )");
+        // stringized, pasted, and unused arguments are never expanded
+        assert_eq!(
+            expand_str("S(__COUNTER__) DROP(__COUNTER__) __COUNTER__", &m),
+            r#""__COUNTER__" 42 3"#
+        );
+        // an object-like macro mentioning it expands it afresh at each use
+        assert_eq!(expand_str("C C", &m), "4 5");
     }
 
     #[test]

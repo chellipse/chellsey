@@ -997,6 +997,10 @@ impl<'a> Preprocessor<'a> {
             "__FILE__".to_owned(),
             directive::MacroDef::predefined_file(),
         );
+        macros.insert(
+            "__COUNTER__".to_owned(),
+            directive::MacroDef::predefined_counter(),
+        );
         Self {
             sm,
             mode,
