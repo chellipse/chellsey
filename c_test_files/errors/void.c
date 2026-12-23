@@ -31,7 +31,7 @@ int main(void) { return g(f()); }
 void f(void) {}
 int main(void) { return (int)f(); }
 // ---
-// error: type mismatch in conditional expression (`void` vs `int`)
+// error: void value not ignored as it ought to be
 void f(void) {}
 int main(void) { int x = 1; return x ? f() : 1; }
 // ---

@@ -14785,14 +14785,33 @@ impl Sema {
                     opt_ctype(&t),
                     opt_ctype(&e)
                 ))),
-            (CheckedOptVal::Void(_), CheckedOptVal::Val(v)) => Err(span.into_error(anyhow!(
-                "type mismatch in conditional expression (`void` vs `{}`)",
-                v.to_ctype()
-            ))),
-            (CheckedOptVal::Val(t), CheckedOptVal::Void(_)) => Err(span.into_error(anyhow!(
-                "type mismatch in conditional expression (`{}` vs `void`)",
-                t.to_ctype()
-            ))),
+            // One void arm: gcc's extension types the whole conditional
+            // `void` (both arms evaluated, the value discarded), so it
+            // is usable exactly where a void expression is — a
+            // statement, `sizeof`, a cast to void. Using the result as
+            // a value then fails as any void value does.
+            (CheckedOptVal::Void(t), CheckedOptVal::Val(v)) => {
+                self.warn_pedantic(
+                    span.clone(),
+                    "ISO C forbids conditional expression with only one void side",
+                );
+                let vspan = v.span().clone();
+                Ok(CheckedOptVal::Void(CheckedVoid {
+                    expr: VoidExpr::cond(test, t.expr, VoidExpr::discard(v.val, vspan), span),
+                    const_void: ConstVoid::NotIce,
+                }))
+            }
+            (CheckedOptVal::Val(t), CheckedOptVal::Void(e)) => {
+                self.warn_pedantic(
+                    span.clone(),
+                    "ISO C forbids conditional expression with only one void side",
+                );
+                let tspan = t.span().clone();
+                Ok(CheckedOptVal::Void(CheckedVoid {
+                    expr: VoidExpr::cond(test, VoidExpr::discard(t.val, tspan), e.expr, span),
+                    const_void: ConstVoid::NotIce,
+                }))
+            }
             (CheckedOptVal::Val(t), CheckedOptVal::Val(v)) => {
                 // Pointer arms take the composite pointer type, a null pointer
                 // constant absorbed into the other, or `void *` (6.5.15p6);
