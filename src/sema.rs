@@ -6883,17 +6883,98 @@ impl Sema {
                 out.clear_subobject(ty, offset);
                 self.init_string(ty, offset, &value, enc, &span, &mut out.stores)?;
             }
+            // Brace elision: a string literal for an aggregate descends
+            // through first members/elements to the first character
+            // array it reaches (`{3, "huhu", 43}` for a struct whose
+            // second member is a struct starting with `unsigned char
+            // s[]`); elision then continues in each parent on the way
+            // back up. With no such leaf the generic expression path
+            // diagnoses it against the first scalar member.
+            Initializer::Expr(e)
+                if (ty.record().is_some() || matches!(ty.unqual_top(), CType::Array(..)))
+                    && matches!(e.kind, ExprKind::StrLit { .. }) =>
+            {
+                let ExprKind::StrLit { value, enc } = &e.kind else {
+                    unreachable!("guard checked the literal");
+                };
+                let (value, enc, span) = (value.clone(), *enc, e.span.clone());
+                if !self.init_string_elided(ty, offset, &value, enc, &span, rest, out)? {
+                    let checked = self.check_maybe_void(e)?;
+                    self.init_value(ty, offset, checked, false, &span, rest, out)?;
+                }
+            }
             Initializer::Expr(e) if matches!(e.kind, ExprKind::CompoundLit(..)) => {
                 self.init_compound_sub(ty, offset, e, rest, out)?;
             }
             Initializer::Expr(e) => {
                 let span = e.span.clone();
                 let cmp_derived = self.expr_cmp_derived(&e);
-                let value = self.check_maybe_void(e)?;
-                self.init_value(ty, offset, value, cmp_derived, &span, rest, out)?;
+                // A scalar elided into a static flexible array member
+                // initializes its first element, and elision continues
+                // through the remaining items (the tail is last).
+                if self.static_init != StaticInit::None
+                    && let CType::Array(elem, None) = ty.unqual_top()
+                {
+                    let value = self.check_maybe_void(e)?;
+                    self.init_value(elem, offset, value, cmp_derived, &span, rest, out)?;
+                    self.fill_elided(elem, u64::MAX, offset, 1, rest, out)?;
+                } else {
+                    let value = self.check_maybe_void(e)?;
+                    self.init_value(ty, offset, value, cmp_derived, &span, rest, out)?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Brace-elided string initialization: descend through first
+    /// members/elements to the first character array the literal can
+    /// initialize, store it there, then continue elision in each
+    /// parent on the way back up. Returns false (having stored
+    /// nothing) when no such leaf is reachable.
+    fn init_string_elided(
+        &mut self,
+        ty: &CType,
+        offset: u64,
+        value: &[u8],
+        enc: StrEnc,
+        span: &Span,
+        rest: &mut InitItems,
+        out: &mut InitBuf,
+    ) -> Result<bool> {
+        if can_init_array_from_string(ty, enc) {
+            out.clear_subobject(ty, offset);
+            self.init_string(ty, offset, value, enc, span, &mut out.stores)?;
+            return Ok(true);
+        }
+        match ty.unqual_top() {
+            CType::Record(rec) => {
+                let def = rec.0.def().expect("objects are complete");
+                let Some(index) = def.members.iter().position(|m| !m.is_unnamed_bit_field()) else {
+                    return Ok(false);
+                };
+                let member = &def.members[index];
+                if member.bits.is_some() {
+                    return Ok(false);
+                }
+                let mty = member.ty.add_quals(ty.quals());
+                let moff = offset + member.offset;
+                if self.init_string_elided(&mty, moff, value, enc, span, rest, out)? {
+                    self.fill_record(ty, offset, index + 1, rest, out)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            CType::Array(elem, len) => {
+                if self.init_string_elided(elem, offset, value, enc, span, rest, out)? {
+                    let len = len.map_or(u64::MAX, |n| n);
+                    self.fill_elided(elem, len, offset, 1, rest, out)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
     }
 
     // A compound literal as an initializer (6.7.10p13): of scalar or
@@ -7239,7 +7320,14 @@ impl Sema {
             !member.is_unnamed_bit_field(),
             "unnamed bit-fields are skipped"
         );
-        if matches!(member.ty.unqual_top(), CType::Array(_, None)) {
+        // A flexible array member may be initialized only at static
+        // storage duration, where the values extend the object past
+        // sizeof (gcc); automatic initialization is an error there
+        // too. The image/object sizing grows to fit in
+        // `check_static_initializer`/`define_static_obj`.
+        if matches!(member.ty.unqual_top(), CType::Array(_, None))
+            && self.static_init == StaticInit::None
+        {
             return Err(span.clone().into_error(anyhow!(
                 "non-static initialization of a flexible array member"
             )));
@@ -8227,6 +8315,13 @@ impl Sema {
         let Some(layout) = ty.layout() else {
             return Err(incomplete_static_error(&ty, name, span));
         };
+        // An initialized flexible tail makes the object larger than
+        // sizeof(type); its allocation follows the image.
+        let image_len = match &image {
+            GlobalInit::Zero => layout.size,
+            GlobalInit::Data { chunks, .. } => chunks.iter().map(|c| c.len() as u64).sum(),
+        };
+        let layout = Layout { size: layout.size.max(image_len), ..layout };
         let layout = self.aligned_layout(id, layout, span)?;
         let array = matches!(ty.unqual_top(), CType::Array(..));
         self.info.set_static_layout(id, Some(layout), array);
@@ -8336,7 +8431,17 @@ impl Sema {
                 })();
                 self.static_init = previous;
                 let ty = ty?;
-                let size = layout_of(&ty).size;
+                // A static flexible-array tail extends past the type's
+                // fixed size; the image covers the farthest store.
+                let store_end = stores
+                    .iter()
+                    .map(|(off, v)| {
+                        let (_, end) = v.bit_range(*off);
+                        end.div_ceil(8) as u64
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let size = layout_of(&ty).size.max(store_end);
                 return Ok((ty, static_image(size, stores, self.info.statics(), &span)?));
             }
         };
@@ -15246,6 +15351,21 @@ impl Sema {
         if ty.is_vector() || self.ty_is_vector(&inner) {
             return self.check_vector_cast(ty, inner, span);
         }
+        // A cast to a record type (a GNU extension): the operand must
+        // be a compatible aggregate value, which passes through.
+        if ty.record().is_some() {
+            return match self.check_maybe_void(inner)? {
+                CheckedOptVal::Agg(a) if a.ty.compatible(ty.unatomic()) => {
+                    Ok(CheckedOptVal::Agg(CheckedAgg {
+                        expr: a.expr,
+                        ty: ty.without_top_quals(),
+                    }))
+                }
+                _ => {
+                    Err(span.into_error(anyhow!("conversion to non-scalar type `{ty}` requested")))
+                }
+            };
+        }
         // a floating constant as the immediate operand of a cast (6.6p6)
         let (float_lit, long_double_lit) = match inner.kind {
             ExprKind::FloatLit { value, .. } => (Some(value), None),
@@ -17289,7 +17409,9 @@ struct InitBuf {
 
 impl InitBuf {
     fn clear_subobject(&mut self, ty: &CType, offset: u64) {
-        let size = layout_of(ty).size;
+        // An unknown-bound (flexible) array has no fixed size: clearing
+        // runs to the end of the object, which the tail member is.
+        let size = ty.layout().map_or(u64::MAX - offset, |l| l.size);
         clear_range(&mut self.stores, offset, size);
         self.unions.retain(|&(u_off, u_size, u_id, _)| {
             !(u_off >= offset && u_off + u_size <= offset + size && type_contains_record(ty, u_id))
