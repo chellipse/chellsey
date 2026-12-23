@@ -326,7 +326,7 @@ impl FrameLayout {
                 ty.size()
             };
             let align = ty.align();
-            debug_assert!(size > 0 && align.is_power_of_two());
+            debug_assert!(align.is_power_of_two());
             if align > MAX_LOCAL_ALIGN {
                 return Err(diag(
                     &func.span,

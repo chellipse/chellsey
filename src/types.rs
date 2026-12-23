@@ -1452,9 +1452,8 @@ pub fn verify_globals(
         let Some(init) = &global.init else {
             continue;
         };
-        if global.size == 0 {
-            return Err(format!("defined global @{} has zero size", global.name));
-        }
+        // A GNU zero-size object (`int a[0];`) is defined with an empty
+        // image; the byte-length check below still applies.
         let GlobalInit::Data { chunks, relocs } = init else {
             continue;
         };

@@ -58,10 +58,6 @@ int main(void) { int a[2][3]; int (*p)[2] = a; return 0; }
 // error: incompatible types assigning `int (*)[2][3]` to `int (*)[3]`
 int main(void) { int a[2][3]; int (*p)[3] = a; p = &a; return 0; }
 // ---
-// tbd: zero-length arrays are not yet supported
-int (*g(void))[0];
-int main(void) { return 0; }
-// ---
 // error: size of array is negative
 int main(void) { int (*p)[-1]; return 0; }
 // ---

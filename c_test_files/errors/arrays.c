@@ -13,9 +13,6 @@ int main(void) { int a[3] = 0; return 0; }
 // error: variable-sized object `a` may not be initialized
 int main(void) { int n = 3; int a[n] = {1}; return a[0]; }
 // ---
-// tbd: zero-length arrays are not yet supported
-int main(void) { int a[0]; return 0; }
-// ---
 // error: size of array is negative
 int main(void) { int a[-2]; return 0; }
 // ---

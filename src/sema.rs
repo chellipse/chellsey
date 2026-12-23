@@ -3494,8 +3494,9 @@ impl Sema {
         let ice = std::mem::replace(&mut checked.const_val, ConstVal::NotIce).into_ice()?;
         match ice {
             Some(n) if ity.is_signed() && n < 0 => Err(err("size of array is negative")),
-            Some(0) => Err(err("zero-length arrays are not yet supported (TBD)")),
-            // canonical, so an unsigned size reads back as `u64`
+            // canonical, so an unsigned size reads back as `u64` (a GNU
+            // zero-length array has fixed length 0: size 0, but the usual
+            // element alignment)
             Some(n) => Ok(ArrayLen::Fixed(Some(n as u64))),
             None if self.vla_ctx == VlaCtx::Constant => Err(err(
                 "array size is not an integer constant expression (a variable length \

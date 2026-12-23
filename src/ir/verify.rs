@@ -92,9 +92,8 @@ fn verify_slot_type(slot: usize, ty: Type) -> Result<(), String> {
     if matches!(ty, Type::Void) {
         return Err(format!("stack slot ${slot} has `void` type"));
     }
-    if ty.size() == 0 {
-        return Err(format!("stack slot ${slot} has zero-sized type {ty}"));
-    }
+    // A zero-sized slot (GNU empty struct/union or zero-length array)
+    // occupies no stack bytes; sharing its offset is harmless.
     if !ty.align().is_power_of_two() {
         return Err(format!(
             "stack slot ${slot} has invalid non-power-of-two alignment {}",
@@ -389,12 +388,7 @@ fn verify_inst_contract(
             }
             Ok(None)
         }
-        InstKind::Copy { size, .. } => {
-            if *size == 0 {
-                return Err("copy of zero bytes".into());
-            }
-            Ok(None)
-        }
+        InstKind::Copy { .. } => Ok(None), // a zero-byte copy copies nothing
         InstKind::Trap | InstKind::AtomicFence { .. } | InstKind::StackRestore { .. } => Ok(None),
         InstKind::AtomicLoad { dst, ty, .. }
         | InstKind::AtomicXchg { dst, ty, .. }

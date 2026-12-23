@@ -475,10 +475,8 @@ impl Checker<'_> {
                 self.check_value_shape(val, *ty, "stored value")
             }
             InstKind::StorePtr { .. } => Ok(()),
-            InstKind::Copy { dst, src, size, .. } => {
-                if *size == 0 {
-                    return Err("copy of zero bytes".into());
-                }
+            InstKind::Copy { dst, src, .. } => {
+                // a zero-byte copy (empty/zero-length aggregate) is a no-op
                 self.check_value_shape(dst, Type::Ptr, "copy destination")?;
                 self.check_value_shape(src, Type::Ptr, "copy source")
             }
