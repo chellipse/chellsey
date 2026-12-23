@@ -63,4 +63,14 @@ int main(void) { return 0; }
 int f();
 int main(void) { return f(1); }
 int f() { return 0; }
+// ---
+// error: assignment of read-only lvalue of type `const int`
+// std: c23
+constexpr int cx = 1;
+int main(void) { cx = 2; return cx; }
+// ---
+// error: 'constexpr' requires an initialized data declaration
+// std: c23
+constexpr int noinit;
+int main(void) { return 0; }
 

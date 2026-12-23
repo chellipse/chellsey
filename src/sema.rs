@@ -28,6 +28,14 @@ use crate::types::{
 
 type Result<T> = std::result::Result<T, Error>;
 
+// The constant value of a `constexpr` scalar object recorded at its
+// declaration, for folding uses in constant expressions.
+#[derive(Clone, Copy)]
+enum CxConst {
+    Int(i64, IntTy),
+    Null,
+}
+
 // One binding in a lexical ordinary-identifier scope (N3220 6.2.3). Functions
 // carry the composite type visible in that scope (6.2.7p4), keeping block-scope
 // refinements from leaking past their block while sharing one `FuncId`.
@@ -1277,6 +1285,10 @@ pub struct Sema {
     // Typedef-name uses already warned about, by (source, span start,
     // name): one syntactic use resolves a type several times over.
     deprecated_typedef_warned: FxHashSet<(usize, usize, String)>,
+    // Constant values of `constexpr` scalar objects, for folding
+    // their uses in integer constant expressions (C23).
+    constexpr_objs: FxHashMap<ObjId, CxConst>,
+    constexpr_statics: FxHashMap<GlobalId, CxConst>,
     // `format` attributes carried by function-pointer objects/statics.
     format_objs: FxHashMap<ObjId, FormatAttr>,
     format_statics: FxHashMap<GlobalId, FormatAttr>,
@@ -2284,6 +2296,53 @@ impl Sema {
                 None
             }
         })
+    }
+
+    // The constant value of a `constexpr` object's initializer, for
+    // folding uses in constant expressions. A `constexpr` object must
+    // be initialized, and a pointer one only with a null pointer
+    // constant (as gcc diagnoses both).
+    fn constexpr_value(
+        &mut self,
+        ty: &CType,
+        init: Option<&Initializer>,
+        span: &Span,
+    ) -> Result<Option<CxConst>> {
+        let Some(init) = init else {
+            return Err(span.clone().into_error(anyhow!(
+                "'constexpr' requires an initialized data declaration"
+            )));
+        };
+        match ty.unqual_top() {
+            CType::Ptr(_) => {
+                let ok = match init {
+                    Initializer::Expr(e) => expr_is_null_literal(&e.kind),
+                    Initializer::List { items, .. } => items.is_empty(),
+                };
+                if !ok {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("'constexpr' pointer initializer is not null")));
+                }
+                Ok(Some(CxConst::Null))
+            }
+            CType::Int(i) => Ok(self.constexpr_int(init).map(|v| CxConst::Int(v, *i))),
+            CType::Enum(e) => Ok(self
+                .constexpr_int(init)
+                .map(|v| CxConst::Int(v, e.0.underlying().unwrap_or(IntTy::Int)))),
+            _ => Ok(None),
+        }
+    }
+
+    fn constexpr_int(&mut self, init: &Initializer) -> Option<i64> {
+        let Initializer::Expr(e) = init else {
+            return None;
+        };
+        let v = self.check_unevaluated_val(e.clone()).ok()?;
+        match &v.const_val {
+            ConstVal::Known(iv) => Some(*iv),
+            _ => None,
+        }
     }
 
     fn warn_deprecated(&mut self, span: Span, name: &str, msg: &Option<String>) {
@@ -5209,6 +5268,17 @@ impl Sema {
         );
         let ty = self.resolve_type_in(VlaCtx::Block, item.ty, &item.span)?;
         let ty = self.apply_mode_attrs(ty, &item.attrs)?;
+        let is_constexpr = item.storage.class == Some(StorageClass::Constexpr);
+        let cx_const = if is_constexpr {
+            self.constexpr_value(&ty, item.init.as_ref(), &item.span)?
+        } else {
+            None
+        };
+        let ty = if is_constexpr {
+            CType::qualified(Quals::CONST, ty)
+        } else {
+            ty
+        };
         if ty.is_runtime_array() {
             if let Some((_, align_span)) = attr_align {
                 return Err(align_span.into_error(anyhow!(
@@ -5231,6 +5301,9 @@ impl Sema {
             }
             if let Some(fa) = format_attr {
                 self.format_objs.insert(decl.obj(), fa);
+            }
+            if let Some(cx) = cx_const {
+                self.constexpr_objs.insert(decl.obj(), cx);
             }
             return Ok(decl);
         }
@@ -5410,6 +5483,9 @@ impl Sema {
         if let Some(fa) = format_attr {
             self.format_objs.insert(obj, fa);
         }
+        if let Some(cx) = cx_const {
+            self.constexpr_objs.insert(obj, cx);
+        }
         Ok(decl.with_cleanup(cleanup))
     }
 
@@ -5500,6 +5576,7 @@ impl Sema {
         );
         check_storage_class(item.storage, StorageCtx::Block, false, &item.span)?;
         let register = item.storage.class == Some(StorageClass::Register);
+        let is_constexpr_auto = item.storage.class == Some(StorageClass::Constexpr);
         if register && has_alignas {
             return Err(item.span.into_error(anyhow!(
                 "alignment specifier is not allowed on a `register` declaration"
@@ -5529,6 +5606,11 @@ impl Sema {
             CheckedOptVal::Void(_) => unreachable!("inference rejects void"),
             CheckedOptVal::Agg(a) => {
                 let qual_ty = self.apply_mode_attrs(inferred, &item.attrs)?;
+                let qual_ty = if is_constexpr_auto {
+                    CType::qualified(Quals::CONST, qual_ty)
+                } else {
+                    qual_ty
+                };
                 check_restrict(&qual_ty, &item.span)?;
                 let layout = qual_ty.layout().expect("aggregate initializer is complete");
                 let align =
@@ -5568,6 +5650,11 @@ impl Sema {
             }
         };
         let qual_ty = self.apply_mode_attrs(inferred, &item.attrs)?;
+        let qual_ty = if is_constexpr_auto {
+            CType::qualified(Quals::CONST, qual_ty)
+        } else {
+            qual_ty
+        };
         check_restrict(&qual_ty, &item.span)?;
         // A `mode` may narrow the inferred type; the initializer value
         // converts to it as by assignment.
@@ -5612,6 +5699,12 @@ impl Sema {
         self.bind_auto(name.clone(), obj, gnu_atomic.is_some());
         if let Some(msg) = deprecated {
             self.deprecated_objs.insert(obj, msg);
+        }
+        if is_constexpr_auto
+            && let ConstVal::Known(iv) = &v.const_val
+            && let CType::Int(ity) = qual_ty.unqual_top()
+        {
+            self.constexpr_objs.insert(obj, CxConst::Int(*iv, *ity));
         }
         let cleanup = self.resolve_cleanup_attrs(obj, &name, &qual_ty, register, &cleanup_attrs)?;
         if cleanup.is_some() {
@@ -6486,6 +6579,17 @@ impl Sema {
             (self.resolve_type_in(ctx, parsed, &span)?, init)
         };
         let ty = self.apply_mode_attrs(ty, &attrs)?;
+        let is_constexpr_static = storage == Some(StorageClass::Constexpr);
+        let cx_const = if is_constexpr_static {
+            self.constexpr_value(&ty, init.as_ref(), &span)?
+        } else {
+            None
+        };
+        let ty = if is_constexpr_static {
+            CType::qualified(Quals::CONST, ty)
+        } else {
+            ty
+        };
         if block_static {
             if ty.is_runtime_array() {
                 return Err(err(format!(
@@ -6567,6 +6671,9 @@ impl Sema {
             if let Some(msg) = &deprecated {
                 self.deprecated_statics.insert(id, msg.clone());
             }
+            if let Some(cx) = cx_const {
+                self.constexpr_statics.insert(id, cx);
+            }
             if let Some(fa) = format_attr {
                 self.format_statics.insert(id, fa);
             }
@@ -6630,7 +6737,7 @@ impl Sema {
             Some(_) => return Err(err(format!("redeclaration of `{name}`"))),
         }
         let linkage = match (storage, entity) {
-            (Some(StorageClass::Static), _) => Linkage::Internal,
+            (Some(StorageClass::Static | StorageClass::Constexpr), _) => Linkage::Internal,
             (Some(StorageClass::Extern), Some(id)) if visible.is_some() => {
                 self.info.statics()[id].linkage()
             }
@@ -6698,6 +6805,9 @@ impl Sema {
         }
         if let Some(fa) = format_attr {
             self.format_statics.insert(id, fa);
+        }
+        if let Some(cx) = cx_const {
+            self.constexpr_statics.insert(id, cx);
         }
         let section = self.info.statics()[id].emission.section.clone();
         self.info.static_mut(id).emission.section =
@@ -8643,9 +8753,12 @@ impl Sema {
         if storage == StorageSpecs::default() {
             Ok((self.current_func.is_none(), false))
         } else if storage.class == Some(StorageClass::Constexpr) {
-            Err(span.clone().into_error(anyhow!(
-                "`constexpr` compound literals are not yet supported (TBD)"
-            )))
+            if self.mode.std < Std::C23 {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("`constexpr` compound literals require C23")));
+            }
+            Ok((true, storage.thread_local))
         } else if storage.class.is_none() && storage.thread_local && self.current_func.is_some() {
             // `_Thread_local` alone cannot override the implicit `auto` of
             // a block-scope literal, as gcc diagnoses it
@@ -8922,6 +9035,27 @@ impl Sema {
                 };
                 if let Some(msg) = &enum_deprecated {
                     self.warn_deprecated(span.clone(), &name, msg);
+                }
+                // A `constexpr` object's use folds to its constant value
+                // in every rvalue context (loads through the place path
+                // are unaffected: `&cx` and assignments still see it).
+                let cx_const = match self.scopes.lookup(&name) {
+                    Some(ScopeEntry::Obj(id)) => self.constexpr_objs.get(id).copied(),
+                    Some(ScopeEntry::Static { id, .. }) => self.constexpr_statics.get(id).copied(),
+                    _ => None,
+                };
+                if let Some(cx) = cx_const {
+                    return Ok(CheckedOptVal::Val(match cx {
+                        CxConst::Int(v, ty) => {
+                            let v = ty.wrap().apply(v);
+                            CheckedVal::int(ValExpr::int_lit(v, ty, span), ConstVal::Known(v))
+                        }
+                        CxConst::Null => CheckedVal::nullptr(ValExpr::convert(
+                            ValExpr::int_lit(0, IntTy::Int, span.clone()),
+                            ScalarTy::Ptr,
+                            span,
+                        )),
+                    }));
                 }
                 match self.scopes.lookup(&name) {
                     // An enumerator designates a constant, never storage: its
@@ -13288,10 +13422,13 @@ fn check_storage_class(
         // this is consulted; one reaching here (a parameter, say, is caught
         // above) names no object this context can declare.
         StorageClass::Typedef => err("`typedef` is not allowed in this declaration".into()),
-        StorageClass::Constexpr => err(format!(
-            "`{}` declarations are not yet supported (TBD)",
-            class.name()
-        )),
+        StorageClass::Constexpr => {
+            if is_function {
+                err("`constexpr` is not allowed on a function declaration".into())
+            } else {
+                Ok(())
+            }
+        }
     }
 }
 
