@@ -706,6 +706,7 @@ fn collect_aliases(program: &ir::Program, code: &mut [MFunc]) -> Vec<super::mach
             visibility: f.visibility,
             function: true,
             ifunc: f.emission.ifunc,
+            symver: false,
         })
     });
     let objects = program.globals.values().filter_map(|g| {
@@ -717,9 +718,32 @@ fn collect_aliases(program: &ir::Program, code: &mut [MFunc]) -> Vec<super::mach
             visibility: g.visibility,
             function: false,
             ifunc: false,
+            symver: false,
         })
     });
     let mut aliases: Vec<_> = funcs.chain(objects).collect();
+    let version_sources = program
+        .decls
+        .values()
+        .map(|f| (&f.name, &f.emission.symvers, f.weak, f.visibility, true))
+        .chain(
+            program
+                .globals
+                .values()
+                .map(|g| (&g.name, &g.emission.symvers, g.weak, g.visibility, false)),
+        );
+    for (target, versions, weak, visibility, function) in version_sources {
+        aliases.extend(versions.iter().map(|name| SymbolAlias {
+            name: name.clone(),
+            target: target.clone(),
+            linkage: Linkage::External,
+            weak,
+            visibility,
+            function,
+            ifunc: false,
+            symver: true,
+        }));
+    }
 
     // GCC binds direct calls to an exported inline definition locally in
     // position-independent code. Its address still names the public symbol.
@@ -752,6 +776,7 @@ fn collect_aliases(program: &ir::Program, code: &mut [MFunc]) -> Vec<super::mach
                     visibility: Visibility::Default,
                     function: true,
                     ifunc: false,
+                    symver: false,
                 });
             }
         }

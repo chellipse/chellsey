@@ -241,6 +241,7 @@ elf_snapshot!(
 );
 elf_snapshot!(floats, "c_test_files/float/unary_and_signed_zero.c");
 elf_snapshot!(ifunc, "c_test_files/attributes/ifunc.c", "-O2");
+elf_snapshot!(symver, "c_test_files/attributes/symver.c", "-O2");
 elf_snapshot!(
     common_symbols,
     "c_test_files/attributes/common.c",

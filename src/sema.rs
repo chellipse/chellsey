@@ -2126,6 +2126,23 @@ impl Sema {
         }
         self.finish_tentative()?;
         self.check_ifunc_resolvers()?;
+        for f in self.info.funcs().values() {
+            Self::check_symver_definition(
+                &f.emission,
+                f.linkage(),
+                (f.defined() && f.inline_kind() != crate::types::InlineKind::InlineOnly)
+                    || f.emission.alias.is_some(),
+                f.span(),
+            )?;
+        }
+        for o in self.info.statics().values() {
+            Self::check_symver_definition(
+                &o.emission,
+                o.linkage(),
+                o.init().is_some() || o.emission.alias.is_some(),
+                o.span(),
+            )?;
+        }
         for (&id, qfunc) in &self.qual_funcs {
             self.info.func_mut(id).set_ty(erase_func_ty(qfunc));
         }
@@ -3029,6 +3046,57 @@ impl Sema {
             }
         }
         Ok(value)
+    }
+
+    fn record_symvers(
+        emission: &mut crate::types::EmissionAttrs,
+        attrs: &[ast::Attr],
+        suffix: &[ast::Attr],
+    ) -> Result<()> {
+        for attr in attrs
+            .iter()
+            .chain(suffix)
+            .filter(|a| Self::is_gnu_attr(a, "symver"))
+        {
+            let ast::AttrArgs::StringLit(version) = &attr.args else {
+                return Err(attr
+                    .span
+                    .clone()
+                    .into_error(anyhow!("`symver` attribute requires a string literal")));
+            };
+            let version = version.split('\0').next().unwrap();
+            if !version
+                .split_once('@')
+                .is_some_and(|(_, node)| !node.strip_prefix('@').unwrap_or(node).contains('@'))
+            {
+                return Err(attr.span.clone().into_error(anyhow!(
+                    "symver attribute argument must have format `name@nodename` or `name@@nodename`"
+                )));
+            }
+            if !emission.symvers.iter().any(|v| v == version) {
+                emission.symvers.push(version.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_symver_definition(
+        emission: &crate::types::EmissionAttrs,
+        linkage: Linkage,
+        defined: bool,
+        span: &Span,
+    ) -> Result<()> {
+        if !emission.symvers.is_empty() && linkage != Linkage::External {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("versioned symbol must be public")));
+        }
+        if !emission.symvers.is_empty() && !defined {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("symbol needs to be defined to have a version")));
+        }
+        Ok(())
     }
 
     fn priority_attr(
@@ -4058,6 +4126,7 @@ impl Sema {
         }
         func.emission.alias = alias;
         func.emission.ifunc = ifunc;
+        Self::record_symvers(&mut func.emission, &header.attrs, &header.func_attrs)?;
         func.emission.retain |= Self::has_gnu_attr(&header.attrs, "retain")
             || Self::has_gnu_attr(&header.func_attrs, "retain");
         func.emission.used |= Self::has_gnu_attr(&header.attrs, "used")
@@ -7766,7 +7835,7 @@ impl Sema {
             .attrs
             .iter()
             .filter(|a| {
-                ["section", "alias", "retain", "common", "nocommon"]
+                ["section", "alias", "retain", "common", "nocommon", "symver"]
                     .iter()
                     .any(|name| Self::is_gnu_attr(a, name))
             })
@@ -7921,6 +7990,11 @@ impl Sema {
             self.info.static_mut(id).emission.section =
                 self.string_attr(&emission_attrs, &attrs, "section", None)?;
             self.info.static_mut(id).emission.retain = retain;
+            Self::record_symvers(
+                &mut self.info.static_mut(id).emission,
+                &emission_attrs,
+                &attrs,
+            )?;
             self.note_static_align(id, &explicit_align, &attr_align);
             if self.info.statics()[id].linkage() == Linkage::Internal {
                 if !spec_attrs_for_vis.is_empty() || Self::has_gnu_attr(&attrs, "visibility") {
@@ -8092,6 +8166,7 @@ impl Sema {
         obj.emission.alias = alias;
         obj.emission.retain |= retain;
         obj.emission.common = common;
+        Self::record_symvers(&mut obj.emission, &emission_attrs, &attrs)?;
         if self.info.statics()[id].linkage() == Linkage::Internal {
             if !spec_attrs_for_vis.is_empty() || Self::has_gnu_attr(&attrs, "visibility") {
                 self.warn(span.clone(), "`visibility` attribute ignored");
@@ -17249,6 +17324,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "returns_twice",
     "sentinel",
     "section",
+    "symver",
     "transparent_union",
     "unsequenced",
     "unused",

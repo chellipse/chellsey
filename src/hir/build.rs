@@ -88,6 +88,12 @@ fn function_symbols(
                     .or_else(|| sig.emission.alias.clone());
                 let retain = symbol.emission.retain || sig.emission.retain;
                 let ifunc = symbol.emission.ifunc || sig.emission.ifunc;
+                let mut symvers = std::mem::take(&mut symbol.emission.symvers);
+                for version in &sig.emission.symvers {
+                    if !symvers.contains(version) {
+                        symvers.push(version.clone());
+                    }
+                }
                 let used = symbol.emission.used || sig.emission.used;
                 let flatten = symbol.emission.flatten || sig.emission.flatten;
                 let function_align = symbol
@@ -104,6 +110,7 @@ fn function_symbols(
                 symbol.emission.alias = alias;
                 symbol.emission.retain = retain;
                 symbol.emission.ifunc = ifunc;
+                symbol.emission.symvers = symvers;
                 symbol.emission.used = used;
                 symbol.emission.flatten = flatten;
                 symbol.emission.function_align = function_align;

@@ -863,6 +863,7 @@ pub struct SymbolAlias {
     pub visibility: crate::types::Visibility,
     pub function: bool,
     pub ifunc: bool,
+    pub symver: bool,
 }
 
 /// Single consumer interface over a function's selected instruction stream.
@@ -2379,6 +2380,10 @@ pub fn render_asm(program: &MProgram) -> String {
     }
     for alias in &program.aliases {
         let name = &alias.name;
+        if alias.symver {
+            let _ = writeln!(out, ".symver {}, {name}", alias.target);
+            continue;
+        }
         if alias.weak {
             let _ = writeln!(out, ".weak {name}");
         } else if alias.linkage == Linkage::External {
