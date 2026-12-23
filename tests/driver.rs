@@ -1151,6 +1151,52 @@ fn error_and_warning_attributes_diagnose_surviving_calls() {
 }
 
 #[test]
+fn nonnull_attribute_warns_on_literal_null_arguments() {
+    let s = Scratch::new("nonnull");
+    let run = |file: &str| {
+        Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(["-c", file, "-o", "x.o"])
+            .output()
+            .expect("execute compiler")
+    };
+    s.write(
+        "n.c",
+        "__attribute__((nonnull)) void allnn(const char *a, const char *b);\n\
+         __attribute__((nonnull(2))) void secondnn(const char *a, const char *b);\n\
+         void t(void) {\n\
+         \tallnn((const char *)0, \"x\");\n\
+         \tsecondnn((const char *)0, \"x\");\n\
+         \tsecondnn(\"x\", (const char *)0);\n\
+         \tconst char *q = 0;\n\
+         \tallnn(q, \"x\");\n\
+         }\n\
+         int main(void) { return 0; }\n",
+    );
+    let out = run("n.c");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    // argument 1 via allnn, argument 2 via secondnn; the variable-held
+    // null and the unlisted first parameter of secondnn stay silent.
+    assert_eq!(
+        err.matches("argument 1 null where non-null expected")
+            .count(),
+        1,
+        "{err}"
+    );
+    assert_eq!(
+        err.matches("argument 2 null where non-null expected")
+            .count(),
+        1,
+        "{err}"
+    );
+}
+
+#[test]
 fn pedantic_diagnostics_and_warning_flags() {
     let s = Scratch::new("pedantic");
     let run_raw = |args: &[&str]| {

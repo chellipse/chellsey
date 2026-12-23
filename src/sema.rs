@@ -1836,6 +1836,37 @@ impl Sema {
         Ok(())
     }
 
+    // The `nonnull` attributes over a specifier run and declarator
+    // suffixes: (every parameter, listed 1-based parameters, a `0`
+    // index was present).
+    fn nonnull_attrs(attrs: &[ast::Attr], suffix: &[ast::Attr]) -> (bool, FxHashSet<u32>, bool) {
+        let mut all = false;
+        let mut params = FxHashSet::default();
+        let mut zero = false;
+        for attr in attrs
+            .iter()
+            .chain(suffix)
+            .filter(|a| Self::is_gnu_attr(a, "nonnull"))
+        {
+            match &attr.args {
+                ast::AttrArgs::None | ast::AttrArgs::Empty => all = true,
+                ast::AttrArgs::List(list) => {
+                    for arg in list {
+                        match arg {
+                            ast::AttrArg::Int(0) => zero = true,
+                            ast::AttrArg::Int(i) if *i >= 1 => {
+                                params.insert(*i as u32);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (all, params, zero)
+    }
+
     fn warn_deprecated(&mut self, span: Span, name: &str, msg: &Option<String>) {
         let suffix = match msg {
             Some(msg) => format!(": {msg}"),
@@ -2477,6 +2508,27 @@ impl Sema {
             "warning",
             self.info.funcs()[func_id].warning_attr().map(str::to_owned),
         )?;
+        let (nonnull_all, nonnull_params, nonnull_zero) =
+            Self::nonnull_attrs(&header.attrs, &header.func_attrs);
+        if nonnull_zero {
+            self.warn(
+                span.clone(),
+                "`nonnull` attribute argument value `0` does not refer to a function parameter",
+            );
+        }
+        if visible_ty.prototyped {
+            for i in &nonnull_params {
+                if *i as usize > visible_ty.params.len() {
+                    self.warn(
+                        span.clone(),
+                        format!(
+                            "`nonnull` attribute argument value `{i}` exceeds the number of function parameters {}",
+                            visible_ty.params.len()
+                        ),
+                    );
+                }
+            }
+        }
         let func = self.info.func_mut(func_id);
         func.always_inline |= Self::has_gnu_attr(&header.attrs, "always_inline")
             || Self::has_gnu_attr(&header.func_attrs, "always_inline");
@@ -2487,6 +2539,8 @@ impl Sema {
         }
         func.error_attr = error_attr;
         func.warning_attr = warning_attr;
+        func.nonnull_all |= nonnull_all;
+        func.nonnull_params.extend(nonnull_params);
         let alias = func.emission.alias.clone();
         let alias = if file_scope {
             self.string_attr(&header.attrs, &header.func_attrs, "alias", alias)?
@@ -11415,6 +11469,22 @@ impl Sema {
         }
         if let Callee::Direct(id, _) = &target {
             self.check_call_diag_attrs(*id, &span)?;
+            let (all, nn_params) = {
+                let f = &self.info.funcs()[*id];
+                (f.nonnull_all, f.nonnull_params.clone())
+            };
+            if all || !nn_params.is_empty() {
+                for (i, arg) in args.iter().enumerate() {
+                    if expr_is_null_literal(&arg.kind)
+                        && (all || nn_params.contains(&((i + 1) as u32)))
+                    {
+                        self.warn(
+                            arg.span.clone(),
+                            format!("argument {} null where non-null expected", i + 1),
+                        );
+                    }
+                }
+            }
         }
         let mut checked_args = Vec::with_capacity(args.len());
         for (i, arg) in args.into_iter().enumerate() {
@@ -12786,6 +12856,17 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "vector_size"
             | "weakref"
     )
+}
+
+// A literal null: `0`, `nullptr`, or a cast of one (`(void *)0`, `NULL`).
+// gcc's `-Wnonnull` fires for these, not for variables that merely hold null.
+fn expr_is_null_literal(kind: &ExprKind) -> bool {
+    match kind {
+        ExprKind::Nullptr => true,
+        ExprKind::IntLit { value, .. } => *value == 0,
+        ExprKind::Cast { expr, .. } => expr_is_null_literal(&expr.kind),
+        _ => false,
+    }
 }
 
 fn is_returns_twice_symbol(name: &str) -> bool {

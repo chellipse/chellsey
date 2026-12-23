@@ -438,10 +438,59 @@ impl Parser {
                 _ => string = None,
             }
         }
-        Ok(match string {
-            Some(s) => AttrArgs::StringLit(s),
-            None => AttrArgs::Other,
-        })
+        if let Some(s) = string {
+            return Ok(AttrArgs::StringLit(s));
+        }
+        // A flat comma-separated list of bare idents, integer literals,
+        // and string literals (`nonnull(1, 2)`, `format(printf, 1, 2)`).
+        let mut pieces: Vec<Vec<TokenKind>> = vec![Vec::new()];
+        let mut depth = 0usize;
+        for kind in &kinds {
+            match kind {
+                TokenKind::Punct(Punct::LParen) => depth += 1,
+                TokenKind::Punct(Punct::RParen) => depth -= 1,
+                TokenKind::Punct(Punct::Comma) if depth == 0 => {
+                    pieces.push(Vec::new());
+                    continue;
+                }
+                _ => {}
+            }
+            pieces.last_mut().unwrap().push(kind.clone());
+        }
+        let mut list = Vec::with_capacity(pieces.len());
+        for piece in &pieces {
+            let arg = if piece.len() == 1 {
+                match &piece[0] {
+                    TokenKind::Ident { value } => Some(AttrArg::Ident(value.clone())),
+                    TokenKind::Kw(kw) => Some(AttrArg::Ident(kw.as_ref().to_owned())),
+                    TokenKind::IntConst { value, .. } => {
+                        i64::try_from(*value).ok().map(AttrArg::Int)
+                    }
+                    TokenKind::CharConst { value, .. } => Some(AttrArg::Int(i64::from(*value))),
+                    TokenKind::StrLit { value, enc } => {
+                        Some(AttrArg::Str(enc.decode_lossy_utf8(value)))
+                    }
+                    _ => None,
+                }
+            } else if !piece.is_empty()
+                && piece.iter().all(|k| matches!(k, TokenKind::StrLit { .. }))
+            {
+                let mut s = String::new();
+                for k in piece {
+                    if let TokenKind::StrLit { value, enc } = k {
+                        s.push_str(&enc.decode_lossy_utf8(value));
+                    }
+                }
+                Some(AttrArg::Str(s))
+            } else {
+                None
+            };
+            match arg {
+                Some(arg) => list.push(arg),
+                None => return Ok(AttrArgs::Other),
+            }
+        }
+        Ok(AttrArgs::List(list))
     }
 
     /// Parse one nesting level deeper.

@@ -324,6 +324,10 @@ pub struct FuncSig {
     // a surviving call is an error/warning respectively (sema).
     pub(crate) error_attr: Option<String>,
     pub(crate) warning_attr: Option<String>,
+    // `nonnull` from any declaration (sticky union): either every
+    // parameter (`nonnull_all`) or the listed 1-based parameters.
+    pub(crate) nonnull_all: bool,
+    pub(crate) nonnull_params: crate::types::FxHashSet<u32>,
     span: Span,
 }
 
@@ -675,6 +679,8 @@ impl ProgramInfo {
             deprecated: None,
             error_attr: None,
             warning_attr: None,
+            nonnull_all: false,
+            nonnull_params: Default::default(),
             span,
         });
         debug_assert_eq!(pushed, func_id);

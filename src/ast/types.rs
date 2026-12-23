@@ -1217,7 +1217,17 @@ pub enum AttrArgs {
     // One expression argument (`aligned(N)`), shared so cloned specifier-run
     // attributes evaluate once and cache the resolved value.
     Expr(Rc<RefCell<AttrExpr>>),
+    // A comma-separated list of bare ident/integer/string arguments
+    // (`nonnull(1, 2)`, `format(printf, 1, 2)`); anything richer is `Other`.
+    List(Vec<AttrArg>),
     Other,
+}
+
+#[derive(Debug, Clone)]
+pub enum AttrArg {
+    Ident(String),
+    Int(i64),
+    Str(String),
 }
 
 #[derive(Clone)]
