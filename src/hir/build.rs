@@ -2934,7 +2934,15 @@ impl<'a> FnGen<'a> {
         for (offset, value) in init.stores() {
             match value {
                 InitValue::Scalar(value) => {
-                    let val = self.val(items, value);
+                    let mut val = self.val(items, value);
+                    // an excess-precision `_Float16` lane narrows on store,
+                    // as in `write_place`
+                    if value.ty() == ScalarTy::Float16
+                        && let Value::Temp(t) = val
+                        && self.excess_floats.contains(&t)
+                    {
+                        val = self.convert(items, val, ScalarTy::Float, ScalarTy::Float16, span);
+                    }
                     let offset = Value::Const(*offset as i64);
                     let addr = self.local_offset_addr(items, local, offset, span);
                     let ty = value.ty().machine_ty();
