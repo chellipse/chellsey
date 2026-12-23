@@ -42,6 +42,8 @@ pub struct Parser {
     next_atomic: u32,
     // the next member-declaration `alignas` group id
     next_align_group: u32,
+    // the next label-occurrence id (named labels, `goto`s, `&&label`s)
+    next_label: u32,
     // GNU asm label from the declarator just parsed, taken by the
     // declaration-list parser that owns the declarator (`None` in any
     // context an asm label cannot appear in)
@@ -72,6 +74,7 @@ impl Parser {
             next_enum: 0,
             next_atomic: 0,
             next_align_group: 0,
+            next_label: 0,
             pending_asm: None,
             warnings: Vec::new(),
             extension: 0,
@@ -2203,7 +2206,9 @@ impl Parser {
                 } else {
                     let label = self.parse_ident()?;
                     self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
-                    StmtKind::Goto { label }
+                    let id = self.next_label;
+                    self.next_label += 1;
+                    StmtKind::Goto { label, id }
                 }
             }
             // a labeled statement `ident : stmt`, told apart from an expression
@@ -2215,7 +2220,9 @@ impl Parser {
                 ) =>
             {
                 let name = self.parse_ident()?;
-                self.parse_label(LabelKind::Named(name), block_item)?
+                let id = self.next_label;
+                self.next_label += 1;
+                self.parse_label(LabelKind::Named { name, id }, block_item)?
             }
             // a declaration is a block item, not a statement (6.8.2), so it
             // cannot be the branch of an `if` — C requires the braces.
@@ -2926,8 +2933,10 @@ impl Parser {
                 if matches!(self.peek2().map(|t| &t.kind), Some(TokenKind::Ident { .. })) =>
             {
                 self.consume(1);
-                let label = self.parse_ident()?;
-                Ok(Expr { kind: ExprKind::LabelAddr(label), span: self.spanned(lo) })
+                let name = self.parse_ident()?;
+                let id = self.next_label;
+                self.next_label += 1;
+                Ok(Expr { kind: ExprKind::LabelAddr { name, id }, span: self.spanned(lo) })
             }
             _ => {
                 self.reject_tbd_syntax()?;

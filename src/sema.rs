@@ -1165,7 +1165,11 @@ pub struct Sema {
     local_label_decl_spans: FxHashMap<(u32, String), Span>,
     local_label_defined: FxHashSet<(u32, String)>,
     local_label_used: FxHashSet<(u32, String)>,
-    label_resolutions: FxHashMap<(usize, usize), LabelId>,
+    // Every label occurrence (definition, `goto`, `&&label`) resolved by
+    // `collect_labels` to its `LabelId`, keyed by the occurrence's
+    // parser-assigned id — spans repeat within one macro expansion, so
+    // they cannot key this map.
+    label_resolutions: FxHashMap<u32, LabelId>,
     pending_local_gotos: Vec<((u32, String), Vec<u32>, Span)>,
     se_stack: Vec<u32>,
     next_se: u32,
@@ -3879,8 +3883,8 @@ impl Sema {
             .map(|(serial, _)| (*serial, name.to_owned()))
     }
 
-    fn label_resolution(&self, span: &Span) -> Option<LabelId> {
-        self.label_resolutions.get(&(span.src, span.start)).copied()
+    fn label_resolution(&self, id: u32) -> Option<LabelId> {
+        self.label_resolutions.get(&id).copied()
     }
 
     /// Gather every named label in a function body (function scope, not block
@@ -3889,7 +3893,7 @@ impl Sema {
     fn collect_labels(&mut self, stmt: &Stmt, func: FuncId) -> Result<()> {
         match &stmt.kind {
             StmtKind::Label { kind, body } => {
-                if let ast::LabelKind::Named(name) = kind {
+                if let ast::LabelKind::Named { name, id: occ } = kind {
                     if let Some(key) = self.local_label_key(name) {
                         if !self.local_label_defined.insert(key.clone()) {
                             return Err(stmt
@@ -3899,8 +3903,7 @@ impl Sema {
                         }
                         let id = self.local_labels[&key];
                         self.local_label_se_paths.insert(key, self.se_stack.clone());
-                        self.label_resolutions
-                            .insert((stmt.span.src, stmt.span.start), id);
+                        self.label_resolutions.insert(*occ, id);
                     } else {
                         if self.labels.contains_key(name) {
                             return Err(stmt
@@ -3912,6 +3915,7 @@ impl Sema {
                             .info
                             .insert_label(name.clone(), func, stmt.span.clone());
                         self.labels.insert(name.clone(), id);
+                        self.label_resolutions.insert(*occ, id);
                         self.label_se_paths
                             .insert(name.clone(), self.se_stack.clone());
                     }
@@ -3939,12 +3943,11 @@ impl Sema {
                 }
                 Ok(())
             }
-            StmtKind::Goto { label } => {
+            StmtKind::Goto { label, id: occ } => {
                 if let Some(key) = self.local_label_key(label) {
                     self.local_label_used.insert(key.clone());
                     let id = self.local_labels[&key];
-                    self.label_resolutions
-                        .insert((stmt.span.src, stmt.span.start), id);
+                    self.label_resolutions.insert(*occ, id);
                     self.pending_local_gotos
                         .push((key, self.se_stack.clone(), stmt.span.clone()));
                 } else {
@@ -4068,12 +4071,19 @@ impl Sema {
                 let id = self.next_se;
                 self.next_se += 1;
                 self.se_stack.push(id);
+                // a statement expression is its own block: `__label__` at
+                // its head scopes to it, not to the enclosing compound, so
+                // sibling expansions of one macro may reuse the names
+                let serial = self.next_label_scope;
+                self.next_label_scope += 1;
+                self.local_label_scopes.push((serial, FxHashSet::default()));
                 let res = (|| {
                     for s in stmts {
                         self.collect_labels(s, func)?;
                     }
                     Ok(())
                 })();
+                self.local_label_scopes.pop();
                 self.se_stack.pop();
                 res
             }
@@ -4111,7 +4121,8 @@ impl Sema {
                 }
                 self.collect_labels_expr(els, func)
             }
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { callee, args } => {
+                self.collect_labels_expr(callee, func)?;
                 for a in args {
                     self.collect_labels_expr(a, func)?;
                 }
@@ -4126,12 +4137,11 @@ impl Sema {
                 }
                 Ok(())
             }
-            ExprKind::LabelAddr(name) => {
+            ExprKind::LabelAddr { name, id: occ } => {
                 if let Some(key) = self.local_label_key(name) {
                     self.local_label_used.insert(key.clone());
                     let id = self.local_labels[&key];
-                    self.label_resolutions
-                        .insert((expr.span.src, expr.span.start), id);
+                    self.label_resolutions.insert(*occ, id);
                 }
                 Ok(())
             }
@@ -6568,7 +6578,7 @@ impl Sema {
     }
 
     fn check_label(&mut self, kind: ast::LabelKind, span: &Span) -> Result<Option<LabelKind>> {
-        if !matches!(kind, ast::LabelKind::Named(_)) {
+        if !matches!(kind, ast::LabelKind::Named { .. }) {
             self.check_case_vm(span)?;
         }
         match kind {
@@ -6622,9 +6632,9 @@ impl Sema {
                 acc.has_default = true;
                 Ok(Some(LabelKind::Default))
             }
-            ast::LabelKind::Named(name) => {
+            ast::LabelKind::Named { name, id: occ } => {
                 let id = self
-                    .label_resolution(&span)
+                    .label_resolution(occ)
                     .or_else(|| self.labels.get(&name).copied())
                     .expect("collect_labels resolved every label");
                 let ids = self.vm_live.iter().map(|&(id, _)| id).collect();
@@ -6773,9 +6783,9 @@ impl Sema {
                 };
                 Ok(checked::Stmt::continue_(target, span))
             }
-            StmtKind::Goto { label } => {
+            StmtKind::Goto { label, id: occ } => {
                 let Some(id) = self
-                    .label_resolution(&span)
+                    .label_resolution(occ)
                     .or_else(|| self.labels.get(&label).copied())
                 else {
                     return Err(span.into_error(anyhow!("use of undeclared label `{label}`")));
@@ -7988,13 +7998,13 @@ impl Sema {
                 );
                 Ok(CheckedOptVal::Val(CheckedVal::nullptr(val)))
             }
-            ExprKind::LabelAddr(name) => {
+            ExprKind::LabelAddr { name, id: occ } => {
                 let Some((func, _)) = self.current_func else {
                     return Err(span
                         .into_error(anyhow!("label `{name}` referenced outside of any function")));
                 };
                 let Some(id) = self
-                    .label_resolution(&span)
+                    .label_resolution(occ)
                     .or_else(|| self.labels.get(&name).copied())
                 else {
                     return Err(span.into_error(anyhow!("use of undeclared label `{name}`")));
@@ -12652,7 +12662,7 @@ fn stmt_mentions(stmt: &Stmt, name: &str) -> bool {
                 crate::ast::LabelKind::CaseRange(a, b) => {
                     expr_mentions(a, name) || expr_mentions(b, name)
                 }
-                crate::ast::LabelKind::Named(_) | crate::ast::LabelKind::Default => false,
+                crate::ast::LabelKind::Named { .. } | crate::ast::LabelKind::Default => false,
             };
             hit || body.as_ref().is_some_and(|s| stmt_mentions(s, name))
         }
@@ -12684,7 +12694,7 @@ fn stmt_mentions(stmt: &Stmt, name: &str) -> bool {
 fn expr_mentions(expr: &Expr, name: &str) -> bool {
     match &expr.kind {
         ExprKind::Nullptr
-        | ExprKind::LabelAddr(_)
+        | ExprKind::LabelAddr { .. }
         | ExprKind::IntLit { .. }
         | ExprKind::FloatLit { .. }
         | ExprKind::StrLit { .. }

@@ -1585,7 +1585,10 @@ pub enum Designator {
 // following a block label are siblings reached by fallthrough (6.8.2).
 #[derive(Debug, Clone)]
 pub enum LabelKind {
-    Named(String),
+    // `id` is a parser-assigned occurrence id, unique per label node:
+    // every token of one macro expansion shares a span, so spans cannot
+    // tell label occurrences apart the way sema must.
+    Named { name: String, id: u32 },
     Case(Expr),
     CaseRange(Expr, Expr),
     Default,
@@ -1640,6 +1643,8 @@ pub enum StmtKind {
     // `goto label;` — an unconditional jump to a function-scoped label (6.8.6.1).
     Goto {
         label: String,
+        // parser-assigned occurrence id (see `LabelKind::Named`)
+        id: u32,
     },
     // A GNU local-label declaration (`__label__ a, b;`) at a block's head:
     // each name scopes a label to this block in sema.
@@ -1677,7 +1682,9 @@ pub struct Expr {
 pub enum ExprKind {
     // the `nullptr` constant (N3220 6.4.4.6), of type `nullptr_t`
     Nullptr,
-    LabelAddr(String),
+    // GNU `&&label`; `id` is a parser-assigned occurrence id (see
+    // `LabelKind::Named`)
+    LabelAddr { name: String, id: u32 },
     IntLit { value: u64, ty: IntTy },
     // a floating constant: `ty` is `Float` or `Double`, `value` exact in it
     FloatLit { value: f64, ty: CType },

@@ -43,3 +43,14 @@ int main(void) { struct S s = {0}; goto *s; }
 // ---
 // error: enumerator value for `E` is not an integer constant
 int main(void) { enum { E = &&b - &&a }; a: b: return E; }
+// ---
+// error: duplicate label declaration `a`
+#define DUP(x) ({ __label__ a, a; goto a; a: (x); })
+int main(void) { return DUP(1); }
+// ---
+// error: label `a` used but not defined
+#define NODEF(x) ({ __label__ a; goto a; (x); })
+int main(void) { return NODEF(1); }
+// ---
+// error: jump into statement expression
+int main(void) { __label__ a; goto a; ({ a: 1; }); return 0; }
