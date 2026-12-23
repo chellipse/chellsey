@@ -140,10 +140,191 @@ GNUMAKE = R(
     test=["make", "-j{JOBS}", "check"], expect="Regression PASSED",
 )
 
+CJSON_TESTS = ("parse_examples parse_number parse_hex4 parse_string parse_array "
+               "parse_object parse_value print_string print_number print_array "
+               "print_object print_value misc_tests parse_with_opts "
+               "compare_tests cjson_add readme_examples minify_tests "
+               "misc_utils_tests json_patch_tests old_utils_tests")
+
+CJSON = R(
+    url="https://github.com/DaveGamble/cJSON/archive/refs/tags/v1.7.18.tar.gz",
+    sha256="3aa806844a03442c00769b83e99970be70fbef03735ff898f4811dd03b9f5ee5",
+    tarball="cJSON.tar.gz", top="cJSON-1.7.18",
+    # No cmake on the dev shell: compile the unity tests directly, as
+    # tests/CMakeLists.txt does (unity + unity_setup + cJSON + utils).
+    # tests/common.h includes ../cJSON.c, so those TUs must not also
+    # link cJSON.o (upstream links the shared lib, where this is fine);
+    # the utils tests additionally need cJSON_Utils.o.
+    build=[["sh", "-c",
+            "set -e; INC='-I{SRC} -I{SRC}/tests -I{SRC}/tests/unity/src'; "
+            "$CC {OPT} -g $INC -c {SRC}/cJSON.c -o cJSON.o; "
+            "$CC {OPT} -g $INC -c {SRC}/cJSON_Utils.c -o cJSON_Utils.o; "
+            "$CC {OPT} -g $INC -c {SRC}/tests/unity/src/unity.c -o unity.o; "
+            "$CC {OPT} -g $INC -c {SRC}/tests/unity_setup.c -o unity_setup.o; "
+            "for t in " + CJSON_TESTS + "; do "
+            "extra=cJSON.o; if grep -q '\"common.h\"' {SRC}/tests/$t.c; then extra=; fi; "
+            "utils=''; case $t in misc_utils_tests|json_patch_tests|old_utils_tests) utils=cJSON_Utils.o;; esac; "
+            "$CC {OPT} -g $INC {SRC}/tests/$t.c $extra $utils unity.o unity_setup.o -o $t -lm; done"]],
+    # Fixtures (inputs/, json-patch-tests/) are addressed relative to
+    # the tests/ source dir, so run there.
+    test=["sh", "-c",
+          "cd {SRC}/tests || exit 1; fail=0; for t in " + CJSON_TESTS +
+          "; do {BUILD}/$t > {BUILD}/$t.out 2>&1 || fail=1; done; exit $fail"],
+)
+
+LUA_SCRIPT = '''print(1+2, 2^10, 7//2, 7%3, 1<<8)
+print(255>>4, 5&3, 5|2, 5~3, ~5)
+local t = {3,1,2}; table.sort(t); print(table.concat(t, ","))
+local co = coroutine.wrap(function() for i=1,3 do coroutine.yield(i*i) end end)
+print(co(), co(), co())
+print(string.format("%05d %.2f %s", 42, 3.14159, "hi"))
+print(string.upper("abc"), string.sub("hello", 2, 4))
+print(string.find("hello", "ll"))
+local ok, err = pcall(function() error("boom") end)
+print(ok, err:match("boom") ~= nil)
+local function fib(n) if n < 2 then return n end return fib(n-1) + fib(n-2) end
+print(fib(20))
+math.randomseed(42); print(math.random(1000000))
+print(type(print), os.type)
+'''
+
+LUA = R(
+    url="https://www.lua.org/ftp/lua-5.4.7.tar.gz",
+    sha256="9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30",
+    tarball="lua.tar.gz", top="lua-5.4.7", in_tree=True,
+    # `generic` needs no readline; MYCFLAGS carries our -O past the
+    # -O2 baked into lua's own Makefile. The tarball ships no test
+    # suite, so the test is this script, diffed against gcc's lua.
+    build=[["make", "generic", "MYCFLAGS={OPT} -g"]],
+    files={"smoke.lua": LUA_SCRIPT},
+    test=["./src/lua", "smoke.lua"], compare_gcc=True,
+)
+
+SQLITE_SQL = '''CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c REAL, d BLOB);
+INSERT INTO t VALUES(1,'one',1.5,x'0102'),(2,'two',-2.25,NULL),(3,'',0.0,x''),(9223372036854775807,'max',1e300,NULL);
+SELECT a,b,c,length(d) FROM t ORDER BY a;
+SELECT count(*), sum(a%1000), min(b), max(c), avg(c) FROM t;
+SELECT a, a/3, a%7, a-a%1000 FROM t WHERE a>1 ORDER BY a;
+SELECT 'x'||b||'y', upper(b), lower('ABC'), coalesce(d,'none') FROM t ORDER BY a;
+CREATE INDEX i1 ON t(b);
+SELECT a FROM t WHERE b LIKE 't%';
+UPDATE t SET c=c+1 WHERE a=2;
+DELETE FROM t WHERE a=3;
+SELECT group_concat(b,',') FROM t;
+BEGIN; INSERT INTO t VALUES(4,'four',4.0,NULL); SAVEPOINT s1; INSERT INTO t VALUES(5,'five',5.0,NULL); ROLLBACK TO s1; COMMIT;
+SELECT a,b FROM t ORDER BY a;
+CREATE VIEW v AS SELECT a,b FROM t WHERE a>1;
+SELECT * FROM v ORDER BY a;
+SELECT printf('%d %x %s %.2f', a, a, b, c) FROM t ORDER BY a;
+SELECT CASE WHEN a>100 THEN 'big' WHEN a>1 THEN 'med' ELSE 'small' END, count(*) FROM t GROUP BY 1 ORDER BY 1;
+SELECT abs(-5), typeof(1), typeof(1.0), typeof('x'), typeof(NULL), hex(x'00ff');
+WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt LIMIT 10) SELECT sum(x), group_concat(x,'-') FROM cnt;
+PRAGMA integrity_check;
+'''
+
+SQLITE = R(
+    url="https://www.sqlite.org/2025/sqlite-amalgamation-3500400.zip",
+    sha256="1d3049dd0f830a025a53105fc79fd2ab9431aea99e137809d064d8ee8356b032",
+    tarball="sqlite.zip", top="sqlite-amalgamation-3500400",
+    build=[["{CC}", "{OPT}", "-DSQLITE_THREADSAFE=0", "{SRC}/sqlite3.c", "-c", "-o", "{BUILD}/sqlite3.o"],
+           ["{CC}", "{OPT}", "-DSQLITE_THREADSAFE=0", "{SRC}/shell.c", "-c", "-o", "{BUILD}/shell.o"],
+           ["{CC}", "{BUILD}/shell.o", "{BUILD}/sqlite3.o", "-o", "{BUILD}/sqlite3", "-lm"]],
+    files={"test.sql": SQLITE_SQL},
+    stdin="test.sql", test=["{BUILD}/sqlite3", ":memory:"],
+    expect="ok", compare_gcc=True,
+)
+
+WYHARNESS = '''#include <stdio.h>
+#include <string.h>
+#include "wyhash.h"
+static uint64_t st=0x243f6a8885a308d3ULL;
+static uint64_t rnd(void){ st=st*6364136223846793005ULL+1442695040888963407ULL; uint64_t x=st; x^=x>>33; x*=0xff51afd7ed558ccdULL; x^=x>>33; return x; }
+int main(void){
+ static unsigned char buf[4096];
+ for(unsigned i=0;i<sizeof(buf);i++) buf[i]=(unsigned char)rnd();
+ unsigned lens[]={0,1,2,3,4,5,8,16,17,31,32,33,48,63,64,65,100,128,256,1000,4096};
+ for(unsigned li=0;li<sizeof(lens)/sizeof(lens[0]);li++){
+   unsigned len=lens[li];
+   printf("len=%u h=%016llx hseed=%016llx\\n",len,(unsigned long long)wyhash(buf,len,0,_wyp),(unsigned long long)wyhash(buf,len,42,_wyp));
+ }
+ for(unsigned off=0;off<8;off++) printf("off=%u %016llx\\n",off,(unsigned long long)wyhash(buf+off,500,0,_wyp));
+ uint64_t seed=12345;
+ for(int i=0;i<20;i++){ uint64_t r=wyrand(&seed); printf("rand=%016llx h64=%016llx u0k=%016llx\\n",(unsigned long long)r,(unsigned long long)wyhash64(r,seed),(unsigned long long)wy2u0k(r,1000)); }
+ uint64_t extremes[]={0,~0ULL,0x8000000000000000ULL,0xffffffffffffffffULL,0x123456789abcdefULL};
+ for(unsigned i=0;i<5;i++) for(unsigned j=0;j<5;j++){
+   uint64_t A=extremes[i],B=extremes[j]; _wymum(&A,&B);
+   printf("mum%u,%u=%016llx,%016llx\\n",i,j,(unsigned long long)A,(unsigned long long)B);
+ }
+ return 0;
+}
+'''
+
+WYHASH = R(
+    url="https://github.com/wangyi-fudan/wyhash/archive/e4764a0b637d34d3421a7760affada9288b625a8.tar.gz",
+    sha256="449fd098eb43073471e34de7e50b795562f80d96639954d336d7be1b40bbb3c9",
+    tarball="wyhash.tar.gz", top="wyhash-e4764a0b637d34d3421a7760affada9288b625a8",
+    files={"harness.c": WYHARNESS},
+    build=[["{CC}", "{OPT}", "-I{SRC}", "{BUILD}/harness.c", "-o", "{BUILD}/harness", "-lm"]],
+    test=["{BUILD}/harness"], compare_gcc=True,
+)
+
+DONNAHARNESS = '''#include <stdio.h>
+#include <string.h>
+#include "curve25519.h"
+static int fails;
+static void hex(const char *t, const unsigned char *p, unsigned n){ printf("%s=",t); for(unsigned i=0;i<n;i++) printf("%02x",p[i]); printf("\\n"); }
+int main(void){
+ unsigned char maxk[32], midk[32], zero[32]={0}, one[32]={0};
+ memset(maxk,255,32); memset(midk,127,32); one[0]=1;
+ curve25519_key pk[3], shared[2], base;
+ memset(base,0,32); base[0]=9;
+ const unsigned char *secrets[4]={maxk,midk,zero,one};
+ for(int s=0;s<4;s++){
+   curve25519_donna(pk[0], secrets[s], base); hex("pk_base9",pk[0],32);
+   curve25519_donna_basepoint(pk[1], secrets[s]); hex("pk_basepoint",pk[1],32);
+ }
+ curve25519_donna(pk[0], maxk, maxk);
+ curve25519_donna(pk[1], midk, maxk);
+ curve25519_donna(shared[0], maxk, pk[1]);
+ curve25519_donna(shared[1], midk, pk[0]);
+ hex("shared0",shared[0],32);
+ if(memcmp(shared[0],shared[1],32)) fails++;
+ curve25519_key cur; memset(cur,255,32);
+ unsigned char ff[32]; memset(ff,255,32);
+ for(int i=0;i<256;i++){ curve25519_key nxt; curve25519_donna(nxt, ff, cur); memcpy(cur,nxt,32); }
+ hex("iter256",cur,32);
+ unsigned char st=1;
+ for(int trial=0;trial<20;trial++){
+   unsigned char a[32],b[32],pa[32],pb[32],sa[32],sb[32];
+   for(int i=0;i<32;i++){ st=(unsigned char)(st*31+17+trial); a[i]=st; st=(unsigned char)(st*17+99); b[i]=st; }
+   curve25519_donna_basepoint(pa,a); curve25519_donna_basepoint(pb,b);
+   curve25519_donna(sa,a,pb); curve25519_donna(sb,b,pa);
+   hex("sa",sa,32);
+   if(memcmp(sa,sb,32)) fails++;
+ }
+ printf("fails=%d\\n", fails);
+ return fails != 0;
+}
+'''
+
+DONNA = R(
+    url="https://github.com/floodyberry/curve25519-donna/archive/2fe66b65ea1acb788024f40a3373b8b3e6f4bbb2.tar.gz",
+    sha256="ba57d538c241ad30ff85f49102ab2c8dd996148456ed238a8c319f263b7b149a",
+    tarball="donna.tar.gz", top="curve25519-donna-2fe66b65ea1acb788024f40a3373b8b3e6f4bbb2",
+    files={"harness.c": DONNAHARNESS},
+    build=[["{CC}", "{OPT}", "-I{SRC}", "{BUILD}/harness.c", "{SRC}/curve25519.c", "-o", "{BUILD}/harness", "-lm"]],
+    test=["{BUILD}/harness"], compare_gcc=True, expect="fails=0",
+)
+
 PROJECTS = {
     "zlib": ZLIB,
     "bzip2": BZ2,
     "xxhash": XXHASH,
+    "cjson": CJSON,
+    "lua": LUA,
+    "sqlite": SQLITE,
+    "wyhash": WYHASH,
+    "donna": DONNA,
     "pcre2": PCRE2,
     "libpng": LIBPNG,
     "jq": JQ,
@@ -375,7 +556,6 @@ def main():
             log(f"{name} gcc: {'PASS' if ok_gcc else 'FAIL'} ({secs:.1f}s)")
             if not ok_gcc:
                 failed.append(f"{name} gcc")
-                continue
         for level in levels:
             prefix = ensure_zlib(level, jobs) if recipe["depends_zlib"] else zlib_prefix(level)
             ok, out, secs = run_level(name, recipe, level, jobs, prefix)
