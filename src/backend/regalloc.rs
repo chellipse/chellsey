@@ -249,6 +249,7 @@ pub enum VClass {
     Gpr,
     Xmm,
     X87,
+    I128,
 }
 
 // A virtual register identity: the source IR register number (so homes
@@ -286,6 +287,7 @@ impl From<VReg> for RegId {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VOperand {
     Const(i64),
+    I128Const(i128),
     FConst(f64),
     F80Const(F80),
     F128Const(u128),
@@ -295,7 +297,11 @@ pub enum VOperand {
 impl VOperand {
     pub fn reg(&self) -> Option<VReg> {
         match self {
-            Self::Const(_) | Self::FConst(_) | Self::F80Const(_) | Self::F128Const(_) => None,
+            Self::Const(_)
+            | Self::I128Const(_)
+            | Self::FConst(_)
+            | Self::F80Const(_)
+            | Self::F128Const(_) => None,
             Self::Reg(reg) => Some(*reg),
         }
     }
@@ -619,8 +625,9 @@ pub enum VTerm {
     },
     Switch {
         scrut: VOperand,
+        ty: Type,
         signed: bool,
-        cases: Vec<(i64, i64, VEdge)>,
+        cases: Vec<(i128, i128, VEdge)>,
         default: VEdge,
     },
     IndirectBr {
@@ -649,7 +656,7 @@ impl VTerm {
     pub fn edges(&self) -> impl Iterator<Item = BlockId> {
         let (fixed, cases, targets, default): (
             [Option<BlockId>; 2],
-            &[(i64, i64, VEdge)],
+            &[(i128, i128, VEdge)],
             &[VEdge],
             Option<BlockId>,
         ) = match self {
@@ -673,7 +680,7 @@ impl VTerm {
     pub fn edge_refs(&self) -> impl Iterator<Item = &VEdge> {
         let (fixed, cases, targets, default): (
             [Option<&VEdge>; 2],
-            &[(i64, i64, VEdge)],
+            &[(i128, i128, VEdge)],
             &[VEdge],
             Option<&VEdge>,
         ) = match self {
@@ -739,6 +746,7 @@ impl fmt::Display for VOperand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Const(c) => write!(f, "{c}"),
+            Self::I128Const(c) => write!(f, "{c}i128"),
             Self::FConst(x) => write!(f, "{x:?}"),
             Self::F80Const(x) => write!(f, "{x}"),
             Self::F128Const(b) => write!(f, "0x{b:032x}"),
@@ -866,7 +874,7 @@ impl fmt::Display for VTerm {
             Self::CondBr { cond, then_bb, else_bb } => {
                 write!(f, "condbr {cond}, {then_bb}, {else_bb}")
             }
-            Self::Switch { scrut, signed, cases, default } => {
+            Self::Switch { scrut, signed, cases, default, .. } => {
                 let sign = if *signed { "s" } else { "u" };
                 write!(f, "switch {sign} {scrut}, default {default}")?;
                 for (lo, hi, target) in cases {
@@ -1048,6 +1056,7 @@ fn param_vreg(param: &crate::ir::BlockParam) -> VReg {
         class: match param.ty {
             Type::F32 | Type::F64 | Type::F128 | Type::F16 => VClass::Xmm,
             Type::F80 => VClass::X87,
+            Type::I128 => VClass::I128,
             _ => VClass::Gpr,
         },
     }
@@ -1819,7 +1828,7 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
     for &idx in &order {
         let iv = &intervals[idx];
         let reg = iv.reg;
-        if reg.class == VClass::X87 {
+        if matches!(reg.class, VClass::X87 | VClass::I128) {
             spill_wide.push(idx);
             continue;
         }
@@ -1850,7 +1859,7 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
                     }
                 }
             }
-            VClass::X87 => unreachable!(),
+            VClass::X87 | VClass::I128 => unreachable!(),
         }
         if let Some(&src) = hints.get(&reg) {
             if let Some(loc) = locs.get(&src) {
@@ -2391,6 +2400,7 @@ fn reg_of_param(param: &crate::ir::BlockParam) -> VReg {
         class: match param.ty {
             Type::F32 | Type::F64 | Type::F128 | Type::F16 => VClass::Xmm,
             Type::F80 => VClass::X87,
+            Type::I128 => VClass::I128,
             _ => VClass::Gpr,
         },
     }

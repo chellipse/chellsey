@@ -172,8 +172,12 @@ fn plan_value_homes(
         .flat_map(|b| {
             let params = b.params.iter().map(|p| (p.reg, false));
             params.chain(b.insts.iter().filter_map(|i| {
-                i.dst()
-                    .map(|reg| (reg, i.kind.dst_type() == Some(Type::F80)))
+                i.dst().map(|reg| {
+                    (
+                        reg,
+                        matches!(i.kind.dst_type(), Some(Type::F80 | Type::I128)),
+                    )
+                })
             }))
         })
         .collect();
@@ -1176,22 +1180,23 @@ fn vcfg_int_ty(ty: Type) -> bool {
     matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
 }
 
-// A scalar type the virtual slice carries: integer/pointer, f32/f64, or
-// f80 (x87 values live in wide homes and move through the x87 stack).
+// A scalar type the virtual slice carries: integer/pointer, i128, f32/f64, or
+// f80 (x87 and i128 values live in wide homes).
 fn vcfg_scalar_ty(ty: Type) -> bool {
     vcfg_int_ty(ty)
         || matches!(
             ty,
-            Type::F32 | Type::F64 | Type::F80 | Type::F128 | Type::F16
+            Type::I128 | Type::F32 | Type::F64 | Type::F80 | Type::F128 | Type::F16
         )
 }
 
 // Register classes by defining instruction result type: f32/f64 are XMM,
-// f80 is x87, everything else (including 0/1 comparisons) is a GPR.
+// f80 is x87, i128 is wide GPR-pair, everything else is a GPR.
 fn class_of(ty: Type) -> VClass {
     match ty {
         Type::F32 | Type::F64 | Type::F128 | Type::F16 => VClass::Xmm,
         Type::F80 => VClass::X87,
+        Type::I128 => VClass::I128,
         _ => VClass::Gpr,
     }
 }
@@ -1215,7 +1220,7 @@ fn vclasses(func: &ir::Function) -> HashMap<RegId, VClass> {
 fn voperand(value: &Value, classes: &HashMap<RegId, VClass>) -> Option<VOperand> {
     match *value {
         Value::Const(c) => Some(VOperand::Const(c)),
-        Value::I128Const(_) => None,
+        Value::I128Const(c) => Some(VOperand::I128Const(c)),
         Value::FConst(x) => Some(VOperand::FConst(x)),
         Value::F80Const(x) => Some(VOperand::F80Const(x)),
         Value::F128Const(b) => Some(VOperand::F128Const(b)),
@@ -1236,7 +1241,12 @@ fn vdst(reg: RegId, classes: &HashMap<RegId, VClass>) -> VReg {
 fn vcfg_supported_inst(kind: &InstKind) -> bool {
     match kind {
         InstKind::Inline { .. } => false,
-        InstKind::IBin { ty, .. } | InstKind::ICmp { ty, .. } => vcfg_int_ty(*ty),
+        InstKind::IBin { ty: Type::I128, op, .. } => !matches!(
+            op,
+            IBinOp::SDiv | IBinOp::UDiv | IBinOp::SRem | IBinOp::URem
+        ),
+        InstKind::IBin { ty, .. } => vcfg_int_ty(*ty),
+        InstKind::ICmp { ty, .. } => vcfg_int_ty(*ty) || *ty == Type::I128,
         InstKind::Convert { kind, .. } => {
             let (from, to) = kind.float_sides();
             [from, to]
@@ -1504,12 +1514,13 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                 then_bb: vedge(then_bb)?,
                 else_bb: vedge(else_bb)?,
             },
-            Terminator::Switch { scrut, signed, cases, default, .. } => VTerm::Switch {
+            Terminator::Switch { scrut, ty, signed, cases, default } => VTerm::Switch {
                 scrut: voperand(scrut, &classes)?,
+                ty: *ty,
                 signed: *signed,
                 cases: cases
                     .iter()
-                    .map(|(lo, hi, edge)| Some((*lo as i64, *hi as i64, vedge(edge)?)))
+                    .map(|(lo, hi, edge)| Some((*lo, *hi, vedge(edge)?)))
                     .collect::<Option<Vec<_>>>()?,
                 default: vedge(default)?,
             },
@@ -1639,7 +1650,7 @@ fn plan_folds(
         let inst = &vfunc.blocks[bi].insts[ii];
         match &inst.kind {
             VInstKind::SlotAddr { slot, .. } => Some((local_at(*slot, 0)?, vec![(bi, ii)])),
-            VInstKind::IBin { op: IBinOp::Add, lhs, rhs, .. } => {
+            VInstKind::IBin { op: IBinOp::Add, lhs, rhs, ty, .. } if *ty != Type::I128 => {
                 for (x, y) in [(lhs, rhs), (rhs, lhs)] {
                     // base + const
                     if let VOperand::Const(c) = y
@@ -1668,8 +1679,10 @@ fn plan_folds(
                     if let VOperand::Reg(m) = y
                         && uses.get(m).copied().unwrap_or(0) == 1
                         && let Some(&mii) = defs.get(&(bi, *m))
-                        && let VInstKind::IBin { op: IBinOp::Mul, lhs: ml, rhs: mr, .. } =
-                            &vfunc.blocks[bi].insts[mii].kind
+                        && let VInstKind::IBin {
+                            op: IBinOp::Mul, lhs: ml, rhs: mr, ty: mty, ..
+                        } = &vfunc.blocks[bi].insts[mii].kind
+                        && *mty != Type::I128
                     {
                         let (idx, scale) = match (ml, mr) {
                             (VOperand::Reg(ir), VOperand::Const(s)) => (*ir, *s),
@@ -1732,7 +1745,11 @@ fn plan_folds(
     for (bi, block) in vfunc.blocks.iter().enumerate() {
         for (ii, inst) in block.insts.iter().enumerate() {
             let addr_op = match &inst.kind {
-                VInstKind::LoadPtr { addr, .. } | VInstKind::StorePtr { addr, .. } => Some(addr),
+                VInstKind::LoadPtr { addr, ty, .. } | VInstKind::StorePtr { addr, ty, .. }
+                    if *ty != Type::I128 =>
+                {
+                    Some(addr)
+                }
                 _ => None,
             };
             if let Some(VOperand::Reg(r)) = addr_op
@@ -2132,7 +2149,7 @@ impl VFuncSel<'_> {
                 continue;
             }
             let entry = match &last.kind {
-                VInstKind::ICmp { pred, lhs, rhs, .. } => {
+                VInstKind::ICmp { pred, lhs, rhs, ty, .. } if *ty != Type::I128 => {
                     FusedCmp::Int { pred: *pred, lhs: *lhs, rhs: *rhs }
                 }
                 VInstKind::FCmp { pred, lhs, rhs, ty, .. }
@@ -2203,6 +2220,317 @@ impl VFuncSel<'_> {
         }
     }
 
+    fn home_pair(&self, reg: VReg) -> Result<(Mem, Mem)> {
+        match self.loc_of(reg) {
+            super::regalloc::AllocLoc::Spill(slot) => {
+                let off = self.frame.spill(slot);
+                Ok((
+                    Mem::Frame(off),
+                    Mem::Frame(FrameOffset::new(off.disp() + 8)),
+                ))
+            }
+            _ => Err(diag(
+                &self.func.span,
+                "internal: i128 value has no wide spill home",
+            )),
+        }
+    }
+
+    fn load_i128_half(
+        &self,
+        op: &VOperand,
+        hi_half: bool,
+        dst: Reg,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        match *op {
+            VOperand::I128Const(c) => {
+                let imm = if hi_half {
+                    ((c as u128) >> 64) as u64 as i64
+                } else {
+                    c as u64 as i64
+                };
+                code.push(MInst::MovImm { dst, imm });
+                Ok(())
+            }
+            VOperand::Reg(r) => {
+                let (m0, m8) = self.home_pair(r)?;
+                let addr = if hi_half { m8 } else { m0 };
+                code.push(MInst::Load { dst, addr, mode: LoadMode::Qword });
+                Ok(())
+            }
+            _ => Err(diag(
+                &self.func.span,
+                "internal: non-i128 operand in i128 op",
+            )),
+        }
+    }
+
+    fn load_i128_pair(&self, op: &VOperand, lo: Reg, hi: Reg, code: &mut Vec<MInst>) -> Result<()> {
+        self.load_i128_half(op, false, lo, code)?;
+        self.load_i128_half(op, true, hi, code)
+    }
+
+    fn store_i128_pair(&self, dst: VReg, lo: Reg, hi: Reg, code: &mut Vec<MInst>) -> Result<()> {
+        let (m0, m8) = self.home_pair(dst)?;
+        code.push(MInst::Store { addr: m0, src: lo, width: ScalarWidth::B8 });
+        code.push(MInst::Store { addr: m8, src: hi, width: ScalarWidth::B8 });
+        Ok(())
+    }
+
+    fn vibin_i128(
+        &self,
+        dst: VReg,
+        op: IBinOp,
+        lhs: &VOperand,
+        rhs: &VOperand,
+        span: &Span,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        match op {
+            IBinOp::Add | IBinOp::Sub | IBinOp::And | IBinOp::Or | IBinOp::Xor => {
+                self.load_i128_pair(lhs, Reg::Rax, Reg::Rdx, code)?;
+                self.load_i128_pair(rhs, Reg::Rsi, Reg::Rdi, code)?;
+                let (lo_op, hi_op) = match op {
+                    IBinOp::Add => (AluOp::Add, AluOp::Adc),
+                    IBinOp::Sub => (AluOp::Sub, AluOp::Sbb),
+                    IBinOp::And => (AluOp::And, AluOp::And),
+                    IBinOp::Or => (AluOp::Or, AluOp::Or),
+                    IBinOp::Xor => (AluOp::Xor, AluOp::Xor),
+                    _ => unreachable!(),
+                };
+                code.push(MInst::Alu { op: lo_op, dst: Reg::Rax, src: Reg::Rsi });
+                code.push(MInst::Alu { op: hi_op, dst: Reg::Rdx, src: Reg::Rdi });
+                self.store_i128_pair(dst, Reg::Rax, Reg::Rdx, code)
+            }
+            IBinOp::Mul => {
+                // (a_hi*2^64 + a_lo) * (b_hi*2^64 + b_lo) mod 2^128:
+                // rcx = a_hi*b_lo + a_lo*b_hi; rdx:rax = a_lo*b_lo; rdx += rcx
+                self.load_i128_pair(lhs, Reg::Rax, Reg::Rdx, code)?;
+                self.load_i128_pair(rhs, Reg::Rsi, Reg::Rdi, code)?;
+                code.push(MInst::MovRR { dst: Reg::Rcx, src: Reg::Rdx });
+                code.push(MInst::IMul { dst: Reg::Rcx, src: Reg::Rsi });
+                code.push(MInst::IMul { dst: Reg::Rdi, src: Reg::Rax });
+                code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rcx, src: Reg::Rdi });
+                code.push(MInst::Mul { src: Reg::Rsi });
+                code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rdx, src: Reg::Rcx });
+                self.store_i128_pair(dst, Reg::Rax, Reg::Rdx, code)
+            }
+            IBinOp::Shl => {
+                if let VOperand::Const(c) = *rhs {
+                    let k = (c & 127) as u8;
+                    if k == 0 {
+                        self.load_i128_pair(lhs, Reg::Rax, Reg::Rdx, code)?;
+                    } else if k < 64 {
+                        self.load_i128_pair(lhs, Reg::Rax, Reg::Rdx, code)?;
+                        code.push(MInst::ShldImm { dst: Reg::Rdx, src: Reg::Rax, amount: k });
+                        code.push(MInst::ShiftImm { op: ShiftOp::Shl, dst: Reg::Rax, amount: k });
+                    } else {
+                        self.load_i128_half(lhs, false, Reg::Rdx, code)?;
+                        if k > 64 {
+                            code.push(MInst::ShiftImm {
+                                op: ShiftOp::Shl,
+                                dst: Reg::Rdx,
+                                amount: k - 64,
+                            });
+                        }
+                        code.push(MInst::MovImm { dst: Reg::Rax, imm: 0 });
+                    }
+                    return self.store_i128_pair(dst, Reg::Rax, Reg::Rdx, code);
+                }
+                self.load_i128_pair(lhs, Reg::Rax, Reg::Rdx, code)?;
+                self.load_operand(rhs, Reg::Rcx, code)?;
+                code.push(MInst::ShldCl { dst: Reg::Rdx, src: Reg::Rax });
+                code.push(MInst::Shift { op: ShiftOp::Shl, dst: Reg::Rax });
+                code.push(MInst::MovImm { dst: Reg::Rsi, imm: 0 });
+                code.push(MInst::TestImm { reg: Reg::Rcx, imm: 64 });
+                code.push(MInst::CmovCc { cc: Cc::Ne, dst: Reg::Rdx, src: Reg::Rax });
+                code.push(MInst::CmovCc { cc: Cc::Ne, dst: Reg::Rax, src: Reg::Rsi });
+                self.store_i128_pair(dst, Reg::Rax, Reg::Rdx, code)
+            }
+            IBinOp::LShr => {
+                if let VOperand::Const(c) = *rhs {
+                    let k = (c & 127) as u8;
+                    if k == 0 {
+                        self.load_i128_pair(lhs, Reg::Rax, Reg::Rdx, code)?;
+                    } else if k < 64 {
+                        self.load_i128_pair(lhs, Reg::Rax, Reg::Rdx, code)?;
+                        code.push(MInst::ShrdImm { dst: Reg::Rax, src: Reg::Rdx, amount: k });
+                        code.push(MInst::ShiftImm { op: ShiftOp::Shr, dst: Reg::Rdx, amount: k });
+                    } else {
+                        self.load_i128_half(lhs, true, Reg::Rax, code)?;
+                        if k > 64 {
+                            code.push(MInst::ShiftImm {
+                                op: ShiftOp::Shr,
+                                dst: Reg::Rax,
+                                amount: k - 64,
+                            });
+                        }
+                        code.push(MInst::MovImm { dst: Reg::Rdx, imm: 0 });
+                    }
+                    return self.store_i128_pair(dst, Reg::Rax, Reg::Rdx, code);
+                }
+                self.load_i128_pair(lhs, Reg::Rax, Reg::Rdx, code)?;
+                self.load_operand(rhs, Reg::Rcx, code)?;
+                code.push(MInst::ShrdCl { dst: Reg::Rax, src: Reg::Rdx });
+                code.push(MInst::Shift { op: ShiftOp::Shr, dst: Reg::Rdx });
+                code.push(MInst::MovImm { dst: Reg::Rsi, imm: 0 });
+                code.push(MInst::TestImm { reg: Reg::Rcx, imm: 64 });
+                code.push(MInst::CmovCc { cc: Cc::Ne, dst: Reg::Rax, src: Reg::Rdx });
+                code.push(MInst::CmovCc { cc: Cc::Ne, dst: Reg::Rdx, src: Reg::Rsi });
+                self.store_i128_pair(dst, Reg::Rax, Reg::Rdx, code)
+            }
+            IBinOp::AShr => {
+                if let VOperand::Const(c) = *rhs {
+                    let k = (c & 127) as u8;
+                    if k == 0 {
+                        self.load_i128_pair(lhs, Reg::Rax, Reg::Rdx, code)?;
+                    } else if k < 64 {
+                        self.load_i128_pair(lhs, Reg::Rax, Reg::Rdx, code)?;
+                        code.push(MInst::ShrdImm { dst: Reg::Rax, src: Reg::Rdx, amount: k });
+                        code.push(MInst::ShiftImm { op: ShiftOp::Sar, dst: Reg::Rdx, amount: k });
+                    } else {
+                        self.load_i128_half(lhs, true, Reg::Rax, code)?;
+                        code.push(MInst::Cqo);
+                        if k > 64 {
+                            code.push(MInst::ShiftImm {
+                                op: ShiftOp::Sar,
+                                dst: Reg::Rax,
+                                amount: k - 64,
+                            });
+                        }
+                    }
+                    return self.store_i128_pair(dst, Reg::Rax, Reg::Rdx, code);
+                }
+                self.load_i128_pair(lhs, Reg::Rax, Reg::Rdx, code)?;
+                self.load_operand(rhs, Reg::Rcx, code)?;
+                code.push(MInst::ShrdCl { dst: Reg::Rax, src: Reg::Rdx });
+                code.push(MInst::Shift { op: ShiftOp::Sar, dst: Reg::Rdx });
+                code.push(MInst::MovRR { dst: Reg::Rsi, src: Reg::Rdx });
+                code.push(MInst::ShiftImm { op: ShiftOp::Sar, dst: Reg::Rsi, amount: 63 });
+                code.push(MInst::TestImm { reg: Reg::Rcx, imm: 64 });
+                code.push(MInst::CmovCc { cc: Cc::Ne, dst: Reg::Rax, src: Reg::Rdx });
+                code.push(MInst::CmovCc { cc: Cc::Ne, dst: Reg::Rdx, src: Reg::Rsi });
+                self.store_i128_pair(dst, Reg::Rax, Reg::Rdx, code)
+            }
+            IBinOp::SDiv | IBinOp::UDiv | IBinOp::SRem | IBinOp::URem => Err(diag(
+                span,
+                "internal: 128-bit div/rem must be lowered to libgcc calls in HIR",
+            )),
+        }
+    }
+
+    fn vicmp_i128(
+        &self,
+        dst: VReg,
+        pred: IPred,
+        lhs: &VOperand,
+        rhs: &VOperand,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        let cc = match pred {
+            IPred::Eq | IPred::Ne => {
+                self.load_i128_pair(lhs, Reg::Rax, Reg::Rdx, code)?;
+                self.load_i128_pair(rhs, Reg::Rsi, Reg::Rdi, code)?;
+                code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rax, src: Reg::Rsi });
+                code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rdx, src: Reg::Rdi });
+                code.push(MInst::Alu { op: AluOp::Or, dst: Reg::Rax, src: Reg::Rdx });
+                if pred == IPred::Eq { Cc::E } else { Cc::Ne }
+            }
+            _ => {
+                // `cmp lo; sbb hi` sets CF and SF^OF accurately for < and >=;
+                // swap operands for > and <= so ZF is never consulted.
+                let (a, b, cc) = match pred {
+                    IPred::SLt => (lhs, rhs, Cc::L),
+                    IPred::SGe => (lhs, rhs, Cc::Ge),
+                    IPred::SGt => (rhs, lhs, Cc::L),
+                    IPred::SLe => (rhs, lhs, Cc::Ge),
+                    IPred::ULt => (lhs, rhs, Cc::B),
+                    IPred::UGe => (lhs, rhs, Cc::Ae),
+                    IPred::UGt => (rhs, lhs, Cc::B),
+                    IPred::ULe => (rhs, lhs, Cc::Ae),
+                    IPred::Eq | IPred::Ne => unreachable!(),
+                };
+                self.load_i128_pair(a, Reg::Rax, Reg::Rdx, code)?;
+                self.load_i128_pair(b, Reg::Rsi, Reg::Rdi, code)?;
+                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rsi });
+                code.push(MInst::Alu { op: AluOp::Sbb, dst: Reg::Rdx, src: Reg::Rdi });
+                cc
+            }
+        };
+        let rt = self.result_reg(dst);
+        code.push(MInst::SetCc { cc, dst: rt });
+        code.push(MInst::Extend { dst: rt, src: rt, width: NarrowWidth::B1, ext: Extend::Zero });
+        self.store_result(dst, rt, code)
+    }
+
+    fn vconvert_i128(
+        &self,
+        dst: VReg,
+        kind: CastKind,
+        val: &VOperand,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        match kind {
+            CastKind::Sext64To128 => {
+                self.load_operand(val, Reg::Rax, code)?;
+                code.push(MInst::Cqo);
+                self.store_i128_pair(dst, Reg::Rax, Reg::Rdx, code)
+            }
+            CastKind::Zext64To128 => {
+                self.load_operand(val, Reg::Rax, code)?;
+                code.push(MInst::MovImm { dst: Reg::Rdx, imm: 0 });
+                self.store_i128_pair(dst, Reg::Rax, Reg::Rdx, code)
+            }
+            CastKind::Trunc128To64 => {
+                let rt = self.result_reg(dst);
+                self.load_i128_half(val, false, rt, code)?;
+                self.store_result(dst, rt, code)
+            }
+            _ => unreachable!("non-i128 cast in vconvert_i128"),
+        }
+    }
+
+    fn vswitch_i128(
+        &self,
+        scrut: &VOperand,
+        signed: bool,
+        cases: &[(i128, i128, VEdge)],
+        default: &VEdge,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        let lt_cc = if signed { Cc::L } else { Cc::B };
+        let ge_cc = if signed { Cc::Ge } else { Cc::Ae };
+        for (lo, hi, edge) in cases {
+            let target = self.edge_label_v(edge);
+            if lo == hi {
+                self.load_i128_pair(scrut, Reg::Rax, Reg::Rdx, code)?;
+                self.load_i128_pair(&VOperand::I128Const(*lo), Reg::Rsi, Reg::Rdi, code)?;
+                code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rax, src: Reg::Rsi });
+                code.push(MInst::Alu { op: AluOp::Xor, dst: Reg::Rdx, src: Reg::Rdi });
+                code.push(MInst::Alu { op: AluOp::Or, dst: Reg::Rax, src: Reg::Rdx });
+                code.push(MInst::JmpCc { cc: Cc::E, target });
+            } else {
+                let next = self.new_label();
+                // skip if scrut < lo
+                self.load_i128_pair(scrut, Reg::Rax, Reg::Rdx, code)?;
+                self.load_i128_pair(&VOperand::I128Const(*lo), Reg::Rsi, Reg::Rdi, code)?;
+                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rsi });
+                code.push(MInst::Alu { op: AluOp::Sbb, dst: Reg::Rdx, src: Reg::Rdi });
+                code.push(MInst::JmpCc { cc: lt_cc, target: next });
+                // match if hi >= scrut (i.e. scrut <= hi)
+                self.load_i128_pair(&VOperand::I128Const(*hi), Reg::Rax, Reg::Rdx, code)?;
+                self.load_i128_pair(scrut, Reg::Rsi, Reg::Rdi, code)?;
+                code.push(MInst::Alu { op: AluOp::Cmp, dst: Reg::Rax, src: Reg::Rsi });
+                code.push(MInst::Alu { op: AluOp::Sbb, dst: Reg::Rdx, src: Reg::Rdi });
+                code.push(MInst::JmpCc { cc: ge_cc, target });
+                code.push(MInst::Label(next));
+            }
+        }
+        code.push(MInst::Jmp(self.edge_label_v(default)));
+        Ok(())
+    }
+
     // Secure a GPR operand for a binary operation: its register directly
     // when it lives in one other than `avoid`, else loaded into rcx.
     fn load_rhs(&self, operand: &VOperand, avoid: Reg, code: &mut Vec<MInst>) -> Result<Reg> {
@@ -2266,10 +2594,13 @@ impl VFuncSel<'_> {
                 }),
                 AllocLoc::Xmm(x) => code.push(MInst::MovqFromXmm { dst: reg, src: x }),
             },
-            VOperand::FConst(_) | VOperand::F80Const(_) | VOperand::F128Const(_) => {
+            VOperand::I128Const(_)
+            | VOperand::FConst(_)
+            | VOperand::F80Const(_)
+            | VOperand::F128Const(_) => {
                 return Err(diag(
                     &self.func.span,
-                    "internal: float constant used as a GPR operand",
+                    "internal: non-64-bit constant used as a GPR operand",
                 ));
             }
         }
@@ -2324,7 +2655,7 @@ impl VFuncSel<'_> {
                 let addr = self.materialize_f128(b, code)?;
                 code.push(MInst::FLoad { dst, addr, width: FloatWidth::F128 });
             }
-            VOperand::Const(_) | VOperand::F80Const(_) => {
+            VOperand::Const(_) | VOperand::I128Const(_) | VOperand::F80Const(_) => {
                 return Err(diag(
                     &self.func.span,
                     "internal: integer constant used as a float operand",
@@ -3081,6 +3412,9 @@ impl VFuncSel<'_> {
                 }
                 self.store_result(*dst, rt, code)
             }
+            VInstKind::IBin { dst, op, lhs, rhs, ty, .. } if *ty == Type::I128 => {
+                self.vibin_i128(*dst, *op, lhs, rhs, span, code)
+            }
             VInstKind::IBin { dst, op, lhs, rhs, ty, .. } => {
                 use super::regalloc::AllocLoc;
                 // result register: the assigned GPR, else rax (spilled dst)
@@ -3394,6 +3728,9 @@ impl VFuncSel<'_> {
                 };
                 self.store_result(*dst, result, code)
             }
+            VInstKind::ICmp { dst, pred, lhs, rhs, ty } if *ty == Type::I128 => {
+                self.vicmp_i128(*dst, *pred, lhs, rhs, code)
+            }
             VInstKind::ICmp { dst, pred, lhs, rhs, .. } => {
                 self.int_compare(lhs, rhs, code)?;
                 let rt = match self.loc_of(*dst) {
@@ -3416,6 +3753,9 @@ impl VFuncSel<'_> {
                 ) =>
             {
                 self.vconvert_x87(*dst, *kind, val, code)
+            }
+            VInstKind::Convert { dst, kind, val } if kind.takes_i128() || kind.returns_i128() => {
+                self.vconvert_i128(*dst, *kind, val, code)
             }
             VInstKind::Convert { dst, kind, val } => match *kind {
                 CastKind::UIToF(t) => {
@@ -3526,6 +3866,13 @@ impl VFuncSel<'_> {
                 }
                 Ok(())
             }
+            VInstKind::Load { dst, slot, ty, .. } if *ty == Type::I128 => {
+                let m0 = self.body_local_mem_at(*slot, 0, code)?;
+                code.push(MInst::Load { dst: Reg::Rax, addr: m0, mode: LoadMode::Qword });
+                let m8 = self.body_local_mem_at(*slot, 8, code)?;
+                code.push(MInst::Load { dst: Reg::Rdx, addr: m8, mode: LoadMode::Qword });
+                self.store_i128_pair(*dst, Reg::Rax, Reg::Rdx, code)
+            }
             VInstKind::Load { dst, slot, ty, signed } => {
                 use super::regalloc::AllocLoc;
                 let mode = mem_load_mode(*ty, *signed)
@@ -3597,6 +3944,14 @@ impl VFuncSel<'_> {
                 self.load_xmm_operand(val, FloatWidth::F128, Xmm::X0, code)?;
                 let addr = self.body_local_mem_at(*slot, 0, code)?;
                 code.push(MInst::FStore { addr, src: Xmm::X0, width: FloatWidth::F128 });
+                Ok(())
+            }
+            VInstKind::Store { slot, val, ty } if *ty == Type::I128 => {
+                self.load_i128_pair(val, Reg::Rax, Reg::Rdx, code)?;
+                let m0 = self.body_local_mem_at(*slot, 0, code)?;
+                code.push(MInst::Store { addr: m0, src: Reg::Rax, width: ScalarWidth::B8 });
+                let m8 = self.body_local_mem_at(*slot, 8, code)?;
+                code.push(MInst::Store { addr: m8, src: Reg::Rdx, width: ScalarWidth::B8 });
                 Ok(())
             }
             VInstKind::Store { slot, val, ty } => {
@@ -3726,6 +4081,20 @@ impl VFuncSel<'_> {
                 }
                 Ok(())
             }
+            VInstKind::LoadPtr { dst, addr, ty, .. } if *ty == Type::I128 => {
+                let base = self.operand_reg(addr, Reg::Rcx, code)?;
+                code.push(MInst::Load {
+                    dst: Reg::Rax,
+                    addr: Mem::Indirect(base),
+                    mode: LoadMode::Qword,
+                });
+                code.push(MInst::Load {
+                    dst: Reg::Rdx,
+                    addr: Mem::BaseDisp { base, disp: 8 },
+                    mode: LoadMode::Qword,
+                });
+                self.store_i128_pair(*dst, Reg::Rax, Reg::Rdx, code)
+            }
             VInstKind::LoadPtr { dst, addr, ty, signed } => {
                 use super::regalloc::AllocLoc;
                 let mode = mem_load_mode(*ty, *signed)
@@ -3753,6 +4122,21 @@ impl VFuncSel<'_> {
                 self.fld_operand(val, Type::F80, code)?;
                 let mem = self.ptr_mem(addr, (bi, ii), code)?;
                 code.push(MInst::Fstp { addr: mem, fmt: X87Mem::F80 });
+                Ok(())
+            }
+            VInstKind::StorePtr { addr, val, ty } if *ty == Type::I128 => {
+                self.load_i128_pair(val, Reg::Rax, Reg::Rdx, code)?;
+                let base = self.operand_reg(addr, Reg::Rcx, code)?;
+                code.push(MInst::Store {
+                    addr: Mem::Indirect(base),
+                    src: Reg::Rax,
+                    width: ScalarWidth::B8,
+                });
+                code.push(MInst::Store {
+                    addr: Mem::BaseDisp { base, disp: 8 },
+                    src: Reg::Rdx,
+                    width: ScalarWidth::B8,
+                });
                 Ok(())
             }
             VInstKind::StorePtr { addr, val, ty } => {
@@ -4546,16 +4930,24 @@ impl VFuncSel<'_> {
                     }
                 }
             }
-            VTerm::Switch { scrut, signed, cases, default } => {
-                emit_switch(
-                    cases,
-                    default,
-                    *signed,
-                    |code| self.operand_reg(scrut, Reg::Rax, code),
-                    || self.new_label(),
-                    |edge| self.edge_label_v(edge),
-                    code,
-                )?;
+            VTerm::Switch { scrut, ty, signed, cases, default } => {
+                if *ty == Type::I128 {
+                    self.vswitch_i128(scrut, *signed, cases, default, code)?;
+                } else {
+                    let narrow: Vec<(i64, i64, VEdge)> = cases
+                        .iter()
+                        .map(|(lo, hi, edge)| (*lo as i64, *hi as i64, edge.clone()))
+                        .collect();
+                    emit_switch(
+                        &narrow,
+                        default,
+                        *signed,
+                        |code| self.operand_reg(scrut, Reg::Rax, code),
+                        || self.new_label(),
+                        |edge| self.edge_label_v(edge),
+                        code,
+                    )?;
+                }
             }
             VTerm::IndirectBr { target, .. } => {
                 let reg = self.operand_reg(target, Reg::Rax, code)?;

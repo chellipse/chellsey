@@ -484,7 +484,9 @@ impl fmt::Display for Mem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AluOp {
     Add,
+    Adc,
     Sub,
+    Sbb,
     And,
     Or,
     Xor,
@@ -496,6 +498,8 @@ impl AluOp {
         match self {
             Self::Add => 0,
             Self::Or => 1,
+            Self::Adc => 2,
+            Self::Sbb => 3,
             Self::And => 4,
             Self::Sub => 5,
             Self::Xor => 6,
@@ -506,7 +510,9 @@ impl AluOp {
     fn encoding(self) -> (u8, &'static str) {
         match self {
             AluOp::Add => (0x01, "add"),
+            AluOp::Adc => (0x11, "adc"),
             AluOp::Sub => (0x29, "sub"),
+            AluOp::Sbb => (0x19, "sbb"),
             AluOp::And => (0x21, "and"),
             AluOp::Or => (0x09, "or"),
             AluOp::Xor => (0x31, "xor"),
@@ -621,6 +627,7 @@ pub enum MInst {
     // `imul dst, src, imm`: three-operand multiply by a sign-extended imm32
     IMulImm { dst: Reg, src: Reg, imm: i32 },
     IMulImm32 { dst: Reg, src: Reg, imm: i32 },
+    Mul { src: Reg },
     Neg { dst: Reg },
     Neg32 { dst: Reg },
     Cqo,
@@ -635,6 +642,11 @@ pub enum MInst {
     ShiftImm { op: ShiftOp, dst: Reg, amount: u8 },
     // `OP r32, imm8`: a constant count, 0..=31
     ShiftImm32 { op: ShiftOp, dst: Reg, amount: u8 },
+    ShldCl { dst: Reg, src: Reg },
+    ShrdCl { dst: Reg, src: Reg },
+    ShldImm { dst: Reg, src: Reg, amount: u8 },
+    ShrdImm { dst: Reg, src: Reg, amount: u8 },
+    CmovCc { cc: Cc, dst: Reg, src: Reg },
     SetCc { cc: Cc, dst: Reg },
     Extend { dst: Reg, src: Reg, width: NarrowWidth, ext: Extend },
     Label(LabelId),
@@ -1362,6 +1374,11 @@ impl InstSink for Encoder {
                     self.le32(imm);
                 }
             }
+            MInst::Mul { src } => {
+                self.rex_w(0, src.code());
+                self.b(0xF7);
+                self.modrm(0b11, 4, src.code());
+            }
             MInst::Neg { dst } => {
                 self.rex_w(0, dst.code());
                 self.b(0xF7);
@@ -1426,6 +1443,40 @@ impl InstSink for Encoder {
                 if amount != 1 {
                     self.b(amount);
                 }
+            }
+            MInst::ShldCl { dst, src } => {
+                self.rex_w(src.code(), dst.code());
+                self.b(0x0F);
+                self.b(0xA5);
+                self.modrm(0b11, src.code(), dst.code());
+            }
+            MInst::ShrdCl { dst, src } => {
+                self.rex_w(src.code(), dst.code());
+                self.b(0x0F);
+                self.b(0xAD);
+                self.modrm(0b11, src.code(), dst.code());
+            }
+            MInst::ShldImm { dst, src, amount } => {
+                debug_assert!(amount < 64, "shld count {amount} out of range");
+                self.rex_w(src.code(), dst.code());
+                self.b(0x0F);
+                self.b(0xA4);
+                self.modrm(0b11, src.code(), dst.code());
+                self.b(amount);
+            }
+            MInst::ShrdImm { dst, src, amount } => {
+                debug_assert!(amount < 64, "shrd count {amount} out of range");
+                self.rex_w(src.code(), dst.code());
+                self.b(0x0F);
+                self.b(0xAC);
+                self.modrm(0b11, src.code(), dst.code());
+                self.b(amount);
+            }
+            MInst::CmovCc { cc, dst, src } => {
+                self.rex_w(dst.code(), src.code());
+                self.b(0x0F);
+                self.b(0x40 + cc.encoding().0);
+                self.modrm(0b11, dst.code(), src.code());
             }
             MInst::SetCc { cc, dst } => {
                 self.rex(false, 0, dst.code(), dst.code() >= 4);
@@ -1993,6 +2044,9 @@ impl InstSink for AsmRenderer {
             MInst::IMulImm32 { dst, src, imm } => {
                 let _ = write!(self.out, "imul {}, {}, {imm}", dst.name32(), src.name32());
             }
+            MInst::Mul { src } => {
+                let _ = write!(self.out, "mul {}", src.name64());
+            }
             MInst::Neg { dst } => {
                 let _ = write!(self.out, "neg {}", dst.name64());
             }
@@ -2024,6 +2078,37 @@ impl InstSink for AsmRenderer {
             }
             MInst::ShiftImm32 { op, dst, amount } => {
                 let _ = write!(self.out, "{} {}, {amount}", op.encoding().1, dst.name32());
+            }
+            MInst::ShldCl { dst, src } => {
+                let _ = write!(self.out, "shld {}, {}, cl", dst.name64(), src.name64());
+            }
+            MInst::ShrdCl { dst, src } => {
+                let _ = write!(self.out, "shrd {}, {}, cl", dst.name64(), src.name64());
+            }
+            MInst::ShldImm { dst, src, amount } => {
+                let _ = write!(
+                    self.out,
+                    "shld {}, {}, {amount}",
+                    dst.name64(),
+                    src.name64()
+                );
+            }
+            MInst::ShrdImm { dst, src, amount } => {
+                let _ = write!(
+                    self.out,
+                    "shrd {}, {}, {amount}",
+                    dst.name64(),
+                    src.name64()
+                );
+            }
+            MInst::CmovCc { cc, dst, src } => {
+                let _ = write!(
+                    self.out,
+                    "cmov{} {}, {}",
+                    cc.encoding().1,
+                    dst.name64(),
+                    src.name64()
+                );
             }
             MInst::SetCc { cc, dst } => {
                 let _ = write!(self.out, "set{} {}", cc.encoding().1, dst.name8());
@@ -2959,7 +3044,9 @@ mod tests {
         ];
         let all_alu = [
             AluOp::Add,
+            AluOp::Adc,
             AluOp::Sub,
+            AluOp::Sbb,
             AluOp::And,
             AluOp::Or,
             AluOp::Xor,
@@ -3087,6 +3174,13 @@ mod tests {
                 }
                 insts.push(MInst::IMul { dst, src });
                 insts.push(MInst::IMul32 { dst, src });
+                insts.push(MInst::ShldCl { dst, src });
+                insts.push(MInst::ShrdCl { dst, src });
+                insts.push(MInst::ShldImm { dst, src, amount: 7 });
+                insts.push(MInst::ShrdImm { dst, src, amount: 63 });
+                for &cc in &[Cc::E, Cc::Ne, Cc::L, Cc::Ge, Cc::B, Cc::Ae] {
+                    insts.push(MInst::CmovCc { cc, dst, src });
+                }
                 for imm in [-128, 127, 128, i32::MIN] {
                     insts.push(MInst::IMulImm { dst, src, imm });
                     insts.push(MInst::IMulImm32 { dst, src, imm });
@@ -3096,6 +3190,9 @@ mod tests {
                     insts.push(MInst::Extend { dst, src, width, ext });
                 }
             }
+        }
+        for &r in &all_regs {
+            insts.push(MInst::Mul { src: r });
         }
         insts.push(MInst::Cqo);
         insts.push(MInst::Cdq);
