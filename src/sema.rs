@@ -10034,9 +10034,7 @@ impl Sema {
     }
 
     fn bos_member(place: BosPlace, name: &str) -> Option<BosPlace> {
-        let record = place.ty.record()?;
-        let def = record.0.def()?;
-        let member = def.members.iter().find(|m| member_has_name(m, name))?;
+        let member = place.ty.record()?.0.member(name)?;
         if member.bits.is_some() {
             return None;
         }
