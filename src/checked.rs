@@ -1608,6 +1608,7 @@ pub enum BitOp {
     Bswap16,
     Bswap32,
     Bswap64,
+    Bswap128,
     Clz32,
     Clz64,
     Ctz32,

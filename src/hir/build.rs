@@ -4263,6 +4263,31 @@ impl<'a> FnGen<'a> {
                 let b = self.emit_int_bin(items, IBinOp::LShr, t2, c(32), u64_ty, span);
                 self.emit_int_bin(items, IBinOp::Or, a, b, u64_ty, span)
             }
+            BitOp::Bswap128 => {
+                let u128_ty = ScalarTy::Int(IntTy::UInt128);
+                let c128 = |v: u128| Value::I128Const(v as i128);
+                let m8 = c128(0x00ff_00ff_00ff_00ff_00ff_00ff_00ff_00ffu128);
+                let m16 = c128(0x0000_ffff_0000_ffff_0000_ffff_0000_ffffu128);
+                let m32 = c128(0x0000_0000_ffff_ffff_0000_0000_ffff_ffffu128);
+                let lo = self.emit_int_bin(items, IBinOp::And, x, m8, u128_ty, span);
+                let lo = self.emit_int_bin(items, IBinOp::Shl, lo, c(8), u128_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::LShr, x, c(8), u128_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::And, hi, m8, u128_ty, span);
+                let t1 = self.emit_int_bin(items, IBinOp::Or, lo, hi, u128_ty, span);
+                let lo = self.emit_int_bin(items, IBinOp::And, t1, m16, u128_ty, span);
+                let lo = self.emit_int_bin(items, IBinOp::Shl, lo, c(16), u128_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::LShr, t1, c(16), u128_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::And, hi, m16, u128_ty, span);
+                let t2 = self.emit_int_bin(items, IBinOp::Or, lo, hi, u128_ty, span);
+                let lo = self.emit_int_bin(items, IBinOp::And, t2, m32, u128_ty, span);
+                let lo = self.emit_int_bin(items, IBinOp::Shl, lo, c(32), u128_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::LShr, t2, c(32), u128_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::And, hi, m32, u128_ty, span);
+                let t3 = self.emit_int_bin(items, IBinOp::Or, lo, hi, u128_ty, span);
+                let a = self.emit_int_bin(items, IBinOp::Shl, t3, c(64), u128_ty, span);
+                let b = self.emit_int_bin(items, IBinOp::LShr, t3, c(64), u128_ty, span);
+                self.emit_int_bin(items, IBinOp::Or, a, b, u128_ty, span)
+            }
             BitOp::Popcount32 => {
                 let p = pop32(self, items, x);
                 to_i32(self, items, p, u32_ty)

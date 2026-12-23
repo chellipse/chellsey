@@ -11527,6 +11527,7 @@ impl Sema {
             "__builtin_bswap16" => (UShort, UShort, Bswap16),
             "__builtin_bswap32" => (UInt, UInt, Bswap32),
             "__builtin_bswap64" => (ULong, ULong, Bswap64),
+            "__builtin_bswap128" => (UInt128, UInt128, Bswap128),
             "__builtin_clz" => (UInt, Int, Clz32),
             "__builtin_clzl" => (ULong, Int, Clz64),
             "__builtin_clzll" => (ULongLong, Int, Clz64),
@@ -11558,6 +11559,7 @@ impl Sema {
             BitOp::Bswap16 => i128::from(((x & 0xff) << 8) | ((x >> 8) & 0xff)),
             BitOp::Bswap32 => i128::from((x as u32).swap_bytes()),
             BitOp::Bswap64 => i128::from(x.swap_bytes()),
+            BitOp::Bswap128 => (v as u128).swap_bytes() as i128,
             BitOp::Clz32 | BitOp::Clz64 => {
                 if x == 0 {
                     return None;
