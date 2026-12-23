@@ -17449,10 +17449,20 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
     place.set_volatile(ty.volatile());
     place.set_atomic(ty.atomic());
     match ty {
+        // a `void` designator (`*` on a `void *`) discards its pointer;
+        // a void object (`extern void v;`) has no value to load, so a
+        // discarded read of one discards nothing (using it as a value is
+        // diagnosed by the caller, never by loading it)
         PlaceTy::Void => Ok(CheckedOptVal::Void(CheckedVoid {
             expr: wrap_void(
                 prelude,
-                VoidExpr::discard(place.into_deref_ptr(), span.clone()),
+                VoidExpr::discard(
+                    match place.kind() {
+                        PlaceKind::Deref(ptr) => (**ptr).clone(),
+                        _ => ValExpr::int_lit(0, IntTy::Int, span.clone()),
+                    },
+                    span.clone(),
+                ),
                 &span,
             ),
             const_void: ConstVoid::NotIce,

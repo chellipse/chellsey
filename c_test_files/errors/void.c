@@ -93,3 +93,11 @@ int main(void) { int x = 0; x += f(); return x; }
 // error: case label is not an integer constant expression
 void f(void) {}
 int main(void) { switch (0) { case (f(), 0): return 0; } return 0; }
+// ---
+// error: void value not ignored as it ought to be
+extern void v;
+int main(void) { int x = v; return x; }
+// ---
+// error: void value not ignored as it ought to be
+extern void v;
+int main(void) { return v == 0; }
