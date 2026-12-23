@@ -809,6 +809,171 @@ enum FpClassBuiltin {
     Normal,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GenericBitBuiltin {
+    Clz,
+    Ctz,
+    Clrsb,
+    Ffs,
+    Popcount,
+    Parity,
+    Ceil,
+    Floor,
+    Width,
+    CountZeros,
+    FirstLeadingOne,
+    FirstLeadingZero,
+    FirstTrailingOne,
+    FirstTrailingZero,
+    Single,
+    LeadingOnes,
+    TrailingOnes,
+    RotateLeft,
+    RotateRight,
+}
+
+fn generic_bit_builtin(name: &str) -> Option<GenericBitBuiltin> {
+    use GenericBitBuiltin::*;
+    Some(match name {
+        "__builtin_clzg" | "__builtin_stdc_leading_zeros" => Clz,
+        "__builtin_ctzg" | "__builtin_stdc_trailing_zeros" => Ctz,
+        "__builtin_clrsbg" | "__builtin_clrsb" | "__builtin_clrsbl" | "__builtin_clrsbll" => Clrsb,
+        "__builtin_ffsg" => Ffs,
+        "__builtin_popcountg" | "__builtin_stdc_count_ones" => Popcount,
+        "__builtin_parityg" => Parity,
+        "__builtin_stdc_bit_ceil" => Ceil,
+        "__builtin_stdc_bit_floor" => Floor,
+        "__builtin_stdc_bit_width" => Width,
+        "__builtin_stdc_count_zeros" => CountZeros,
+        "__builtin_stdc_first_leading_one" => FirstLeadingOne,
+        "__builtin_stdc_first_leading_zero" => FirstLeadingZero,
+        "__builtin_stdc_first_trailing_one" => FirstTrailingOne,
+        "__builtin_stdc_first_trailing_zero" => FirstTrailingZero,
+        "__builtin_stdc_has_single_bit" => Single,
+        "__builtin_stdc_leading_ones" => LeadingOnes,
+        "__builtin_stdc_trailing_ones" => TrailingOnes,
+        "__builtin_stdc_rotate_left" => RotateLeft,
+        "__builtin_stdc_rotate_right" => RotateRight,
+        _ => return None,
+    })
+}
+
+fn generic_bit_expr(
+    op: GenericBitBuiltin,
+    x: ValExpr,
+    extra: Option<ValExpr>,
+    width: u32,
+    ret: IntTy,
+    stdc: bool,
+    span: &Span,
+) -> ValExpr {
+    use GenericBitBuiltin::*;
+    let wide = width > 32;
+    let unsigned = if wide { IntTy::ULong } else { IntTy::UInt };
+    let mask = (u64::MAX >> (64 - width)) as i64;
+    let u = |n| ValExpr::int_lit(n, unsigned, span.clone());
+    let i = |n| ValExpr::int_lit(n, IntTy::Int, span.clone());
+    let bin = |op, a, b| ValExpr::int_bin(op, a, b, span.clone());
+    let x = ValExpr::convert(x, ScalarTy::Int(unsigned), span.clone());
+    let x = if width == unsigned.bits() {
+        x
+    } else {
+        bin(IBinOp::And, x, u(mask))
+    };
+    let cmp = |op, a, b| ValExpr::cmp(op, a, b, span.clone());
+    let choose = |test, yes, no| ValExpr::cond(test, yes, no, span.clone());
+    let nonzero = |a| cmp(IPred::Ne, a, u(0));
+    let complement = |a| bin(IBinOp::Xor, a, u(mask));
+    let clz = |a| {
+        let op = if wide { BitOp::Clz64 } else { BitOp::Clz32 };
+        let count = ValExpr::bit_op(op, a, IntTy::Int, span.clone());
+        bin(IBinOp::Sub, count, i(i64::from(unsigned.bits() - width)))
+    };
+    let ctz = |a| {
+        let op = if wide { BitOp::Ctz64 } else { BitOp::Ctz32 };
+        ValExpr::bit_op(op, a, IntTy::Int, span.clone())
+    };
+    let pop = |a| {
+        let op = if wide {
+            BitOp::Popcount64
+        } else {
+            BitOp::Popcount32
+        };
+        ValExpr::bit_op(op, a, IntTy::Int, span.clone())
+    };
+    let count = |a: ValExpr, leading: bool, fallback| {
+        let found = if leading {
+            clz(a.clone())
+        } else {
+            ctz(a.clone())
+        };
+        if let Some(fallback) = fallback {
+            choose(nonzero(a), found, fallback)
+        } else {
+            found
+        }
+    };
+    let w = i64::from(width);
+    let val = match op {
+        Clz | Ctz => count(x, op == Clz, extra.or_else(|| stdc.then(|| i(w)))),
+        Clrsb => {
+            let sign = u(1i64 << (width - 1));
+            let negative = cmp(IPred::UGe, x.clone(), sign);
+            let normal = choose(negative, complement(x.clone()), x);
+            bin(IBinOp::Sub, count(normal, true, Some(i(w))), i(1))
+        }
+        Ffs | FirstLeadingOne | FirstLeadingZero | FirstTrailingOne | FirstTrailingZero => {
+            let a = if matches!(op, FirstLeadingZero | FirstTrailingZero) {
+                complement(x)
+            } else {
+                x
+            };
+            let leading = matches!(op, FirstLeadingOne | FirstLeadingZero);
+            bin(IBinOp::Add, count(a, leading, Some(i(-1))), i(1))
+        }
+        Popcount => pop(x),
+        Parity => bin(IBinOp::And, pop(x), i(1)),
+        CountZeros => bin(IBinOp::Sub, i(w), pop(x)),
+        Single => cmp(IPred::Eq, pop(x), i(1)),
+        LeadingOnes | TrailingOnes => count(complement(x), op == LeadingOnes, Some(i(w))),
+        Width => bin(IBinOp::Sub, i(w), count(x, true, Some(i(w)))),
+        Floor => {
+            let power = bin(IBinOp::Sub, i(w - 1), clz(x.clone()));
+            choose(nonzero(x), bin(IBinOp::Shl, u(1), power), u(0))
+        }
+        Ceil => {
+            let dec = bin(IBinOp::Sub, x.clone(), u(1));
+            let power = bin(IBinOp::Sub, i(w), clz(dec));
+            choose(
+                cmp(IPred::ULe, x, u(1)),
+                u(1),
+                bin(IBinOp::Shl, u(1), power),
+            )
+        }
+        RotateLeft | RotateRight => {
+            let n = ValExpr::convert(extra.unwrap(), ScalarTy::Int(unsigned), span.clone());
+            let wrap = |n| {
+                if width.is_power_of_two() {
+                    bin(IBinOp::And, n, u(w - 1))
+                } else {
+                    bin(IBinOp::URem, n, u(w))
+                }
+            };
+            let n = wrap(n);
+            let other = wrap(bin(IBinOp::Sub, u(w), n.clone()));
+            let (left, right) = if op == RotateLeft {
+                (n, other)
+            } else {
+                (other, n)
+            };
+            let high = bin(IBinOp::Shl, x.clone(), left);
+            let low = bin(IBinOp::LShr, x, right);
+            bin(IBinOp::And, bin(IBinOp::Or, high, low), u(mask))
+        }
+    };
+    ValExpr::convert(val, ScalarTy::Int(ret), span.clone())
+}
+
 fn fp_class_builtin(name: &str) -> Option<(FpClassBuiltin, Option<ScalarTy>)> {
     use FpClassBuiltin::*;
     use ScalarTy::*;
@@ -10148,6 +10313,7 @@ impl Sema {
     pub(crate) fn is_builtin_name(name: &str) -> bool {
         Self::library_builtin(name).is_some()
             || Self::int_builtin_spec(name).is_some()
+            || generic_bit_builtin(name).is_some()
             || Self::overflow_builtin_spec(name).is_some()
             || fp_class_builtin(name).is_some()
             || matches!(
@@ -11010,6 +11176,141 @@ impl Sema {
     // gcc's pure and constant builtins, and the library builtins of
     // `library_builtin` (dispatched by `check_call`); `is_builtin_name`
     // gates entry so unknown `__builtin_` names stay undeclared calls.
+    fn check_generic_bit_builtin(
+        &mut self,
+        name: &str,
+        op: GenericBitBuiltin,
+        args: Vec<Expr>,
+        span: &Span,
+    ) -> Result<CheckedOptVal> {
+        use GenericBitBuiltin::*;
+        let stdc = name.starts_with("__builtin_stdc_");
+        let rotation = matches!(op, RotateLeft | RotateRight);
+        let optional = !stdc && matches!(op, Clz | Ctz);
+        let count = if rotation { 2 } else { 1 };
+        if args.len() != count && !(optional && args.len() == 2) {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("wrong number of arguments to `{name}`")));
+        }
+        let mut args = args.into_iter();
+        let fixed = match name {
+            "__builtin_clrsb" => Some(IntTy::Int),
+            "__builtin_clrsbl" => Some(IntTy::Long),
+            "__builtin_clrsbll" => Some(IntTy::LongLong),
+            _ => None,
+        };
+        let arg = self.resolve_selection(args.next().unwrap())?;
+        // Enum identity is erased when a scalar value is loaded. Check
+        // the type of a place or explicit cast before that conversion.
+        if fixed.is_none() {
+            let declared_ty = match &arg.kind {
+                ExprKind::Ident { .. }
+                | ExprKind::Deref { .. }
+                | ExprKind::Member { .. }
+                | ExprKind::CompoundLit(..) => {
+                    let previous = std::mem::replace(&mut self.unevaluated, true);
+                    let ty = self.type_uneval_operand(arg.clone(), "typeof");
+                    self.unevaluated = previous;
+                    ty.ok()
+                }
+                ExprKind::Cast { ty, .. } => Some(self.resolve_type_name(ty.clone(), &arg.span)?.0),
+                _ => None,
+            };
+            if declared_ty.is_some_and(|ty| matches!(ty.unatomic(), CType::Enum(_))) {
+                return Err(span.clone().into_error(anyhow!(
+                    "argument 1 in call to `{name}` has enumerated type"
+                )));
+            }
+        }
+        let mut x = self.check_val(arg)?;
+        let signed = matches!(op, Clrsb | Ffs);
+        let ty = if let Some(ty) = fixed {
+            x = self.convert_assign(&CType::Int(ty), x)?;
+            ty
+        } else {
+            let error = |reason| {
+                span.clone()
+                    .into_error(anyhow!("argument 1 in call to `{name}` {reason}"))
+            };
+            let CType::Int(ty) = x.to_ctype() else {
+                return Err(error("does not have integral type"));
+            };
+            if ty == IntTy::Bool {
+                return Err(error("has boolean type"));
+            }
+            if x.bit_field.map_or(ty.is_signed(), |bits| bits.signed) != signed {
+                return Err(error(if signed {
+                    "has unsigned type"
+                } else {
+                    "has signed type"
+                }));
+            }
+            ty
+        };
+        let extra = args
+            .next()
+            .map(|arg| {
+                let v = self.check_val(arg)?;
+                if v.scalar_ty().int().is_none() {
+                    return Err(span.clone().into_error(anyhow!(
+                        "argument 2 in call to `{name}` does not have integral type"
+                    )));
+                }
+                Ok(convert_val(
+                    v,
+                    CType::Int(if rotation { IntTy::ULong } else { IntTy::Int }),
+                ))
+            })
+            .transpose()?;
+        let ret = match op {
+            RotateLeft | RotateRight | Ceil | Floor => ty,
+            Single => IntTy::Bool,
+            _ if stdc => IntTy::UInt,
+            _ => IntTy::Int,
+        };
+        let width = x.bit_field.map_or(ty.bits(), |bits| bits.width);
+        let x = convert_val(x, CType::Int(ty.to_unsigned()));
+        let is_known = |arg: &CheckedVal| matches!(arg.const_val, ConstVal::Known(_));
+        let mut declarations = Vec::new();
+        let mut prepare = |arg: CheckedVal| {
+            if let ConstVal::Known(n) = arg.const_val
+                && !self.runtime_fenv()
+            {
+                return ValExpr::int_lit(n, arg.scalar_ty().int().unwrap(), span.clone());
+            }
+            if let Some((func, _)) = self.current_func {
+                let scalar = arg.scalar_ty();
+                let obj = self.info.insert_local(
+                    func,
+                    String::new(),
+                    ObjectTy::Scalar(erase_scalar(&arg.to_ctype())),
+                    span.clone(),
+                );
+                declarations.push(LocalDecl::scalar(obj, scalar, Some(arg.val), span.clone()));
+                return ValExpr::load(Place::local(obj), scalar, span.clone());
+            }
+            arg.val
+        };
+        let fold = is_known(&x) && extra.as_ref().is_none_or(is_known);
+        let x = prepare(x);
+        let extra = extra.map(prepare);
+        let val = generic_bit_expr(op, x, extra, width, ret, stdc, span);
+        if fold
+            && declarations.is_empty()
+            && let Some(StaticConst::Int(n)) = static_const(&val, self.info.statics())
+        {
+            return Ok(CheckedOptVal::Val(CheckedVal::int(
+                ValExpr::int_lit(n, ret, span.clone()),
+                ConstVal::Known(n),
+            )));
+        }
+        Ok(CheckedOptVal::Val(CheckedVal::int(
+            with_bounds(declarations, val, span),
+            ConstVal::NotIce,
+        )))
+    }
+
     fn check_fp_class(
         &mut self,
         builtin: FpClassBuiltin,
@@ -11168,6 +11469,9 @@ impl Sema {
             return self.check_overflow_builtin(name, args, op, predicate, param, span);
         }
         self.warn_string_overflow(name, &args, span);
+        if let Some(op) = generic_bit_builtin(name) {
+            return self.check_generic_bit_builtin(name, op, args, span);
+        }
         let arity = |want: usize, args: &[Expr]| -> Result<()> {
             if args.len() != want {
                 return Err(span.clone().into_error(anyhow!(
