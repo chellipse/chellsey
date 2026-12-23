@@ -107,9 +107,18 @@ fn address_taken(prog: &Program, index: &IdMap<FuncId, usize>) -> Vec<bool> {
             taken[g] = true;
         }
     };
+    let alias_targets: std::collections::HashSet<_> = prog
+        .decls
+        .values()
+        .filter_map(|d| d.emission.alias.as_deref())
+        .collect();
     for func in &prog.funcs {
         let emission = &prog.decls[func.id].emission;
-        if emission.constructor.is_some() || emission.destructor.is_some() {
+        if emission.constructor.is_some()
+            || emission.destructor.is_some()
+            || emission.used
+            || alias_targets.contains(prog.decls[func.id].name.as_str())
+        {
             take(func.id);
         }
         for inst in func.blocks.iter().flat_map(|b| &b.insts) {

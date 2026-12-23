@@ -774,12 +774,23 @@ pub struct EncodedData {
 pub struct MProgram {
     pub funcs: Vec<MFunc>,
     pub data: Vec<EncodedData>,
+    pub aliases: Vec<SymbolAlias>,
     // Names of undefined weak symbols (STB_WEAK with no definition here):
     // references to them must stay weak so the linker resolves a missing
     // definition to zero instead of erroring.
     pub weak_undefined: Vec<String>,
     // Non-default visibilities of undefined external symbols.
     pub undef_visibility: Vec<(String, crate::types::Visibility)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SymbolAlias {
+    pub name: String,
+    pub target: String,
+    pub linkage: Linkage,
+    pub weak: bool,
+    pub visibility: crate::types::Visibility,
+    pub function: bool,
 }
 
 /// Single consumer interface over a function's selected instruction stream.
@@ -834,6 +845,7 @@ pub struct EncodedJumpTable {
 pub struct EncodedProgram {
     pub funcs: Vec<EncodedFunc>,
     pub data: Vec<EncodedData>,
+    pub aliases: Vec<SymbolAlias>,
     pub weak_undefined: Vec<String>,
     pub undef_visibility: Vec<(String, crate::types::Visibility)>,
 }
@@ -1617,6 +1629,7 @@ pub fn encode_program(program: MProgram) -> EncodedProgram {
     EncodedProgram {
         funcs,
         data: program.data,
+        aliases: program.aliases,
         weak_undefined: program.weak_undefined,
         undef_visibility: program.undef_visibility,
     }
@@ -2628,6 +2641,7 @@ mod tests {
             }],
             data: vec![],
             weak_undefined: vec![],
+            aliases: vec![],
             undef_visibility: vec![],
         };
 
@@ -2694,6 +2708,7 @@ mod tests {
             }],
             data: vec![],
             weak_undefined: vec![],
+            aliases: vec![],
             undef_visibility: vec![],
         };
         let bytes = encode_program(prog).funcs.pop().unwrap().bytes;
@@ -2998,6 +3013,7 @@ mod tests {
             }],
             data: vec![],
             weak_undefined: vec![],
+            aliases: vec![],
             undef_visibility: vec![],
         };
         let asm = format!(
@@ -3095,6 +3111,7 @@ mod tests {
             }],
             data: vec![],
             weak_undefined: vec![],
+            aliases: vec![],
             undef_visibility: vec![],
         };
         let asm = render_asm(&prog);

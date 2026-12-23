@@ -1,14 +1,16 @@
 //! Relocatable ELF object writer: consumes encoded machine functions and
 //! relocation records without consulting IR or selecting instructions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 use object::write::elf::{FileHeader, Rel, SectionHeader, SectionIndex, Sym, SymbolIndex, Writer};
 use object::write::{StringId, WritableBuffer};
 use object::{Endianness, elf};
 
-use super::machine::{DataSection, EncodedFunc, EncodedProgram, FrameEvent, Reg, RelocKind};
+use super::machine::{
+    DataSection, EncodedFunc, EncodedProgram, FrameEvent, Reg, RelocKind, SymbolAlias,
+};
 use crate::types::{DataChunk, Linkage, Visibility};
 
 /// Streaming `WritableBuffer` backed by an `io::Write` that writes zero runs
@@ -154,13 +156,16 @@ impl PendingSection {
     }
 }
 
+type SectionSlots = [HashMap<String, usize>; 2];
+
 fn content_section(
     sections: &mut Vec<PendingSection>,
-    slots: &mut HashMap<String, usize>,
+    slots: &mut SectionSlots,
     name: &str,
     ty: u32,
     flags: u32,
 ) -> anyhow::Result<usize> {
+    let slots = &mut slots[usize::from(flags & elf::SHF_GNU_RETAIN != 0)];
     let flags = u64::from(flags);
     if let Some(&slot) = slots.get(name) {
         let section = &sections[slot];
@@ -188,7 +193,7 @@ fn section_family(name: &str, base: &str) -> bool {
 fn data_section(
     item: &super::machine::EncodedData,
     sections: &mut Vec<PendingSection>,
-    slots: &mut HashMap<String, usize>,
+    slots: &mut SectionSlots,
 ) -> anyhow::Result<usize> {
     let alloc = elf::SHF_ALLOC;
     let rw = alloc | elf::SHF_WRITE;
@@ -200,8 +205,14 @@ fn data_section(
         DataSection::Tdata => (".tdata", elf::SHT_PROGBITS, tls),
         DataSection::Tbss => (".tbss", elf::SHT_NOBITS, tls),
     };
+    let retain = if item.emission.retain {
+        elf::SHF_GNU_RETAIN
+    } else {
+        0
+    };
     let Some(name) = item.emission.section.as_deref() else {
-        return content_section(sections, slots, default_name, ty, flags);
+        let name = retained_section_name(default_name, &item.name, item.emission.retain);
+        return content_section(sections, slots, &name, ty, flags | retain);
     };
     let (ty, flags) = if section_family(name, ".bss") {
         (elf::SHT_NOBITS, flags | elf::SHF_WRITE)
@@ -218,7 +229,73 @@ fn data_section(
     {
         anyhow::bail!("only zero initializers are allowed in section `{name}`");
     }
-    content_section(sections, slots, name, ty, flags)
+    content_section(sections, slots, name, ty, flags | retain)
+}
+
+fn retained_section_name<'a>(
+    base: &'a str,
+    symbol: &str,
+    retain: bool,
+) -> std::borrow::Cow<'a, str> {
+    if retain {
+        format!("{base}.{symbol}").into()
+    } else {
+        base.into()
+    }
+}
+
+fn emit_aliases<'a>(
+    aliases: &'a [SymbolAlias],
+    symbols: &mut Vec<PendingSym<'a>>,
+    sym_of: &mut HashMap<&'a str, usize>,
+) -> anyhow::Result<()> {
+    let by_name: HashMap<_, _> = aliases
+        .iter()
+        .map(|alias| (alias.name.as_str(), alias))
+        .collect();
+    for alias in aliases {
+        if sym_of.contains_key(alias.name.as_str()) {
+            anyhow::bail!("`{}` defined both normally and as an alias", alias.name);
+        }
+    }
+    for alias in aliases {
+        let mut unresolved = Vec::new();
+        let mut seen = HashSet::new();
+        let mut name = alias.name.as_str();
+        while !sym_of.contains_key(name) {
+            if !seen.insert(name) {
+                anyhow::bail!("`{name}` is part of an alias cycle");
+            }
+            let Some(next) = by_name.get(name) else {
+                anyhow::bail!("`{}` aliased to undefined symbol `{name}`", alias.name);
+            };
+            unresolved.push(*next);
+            name = next.target.as_str();
+        }
+        let mut slot = sym_of[name];
+        for pending in unresolved.into_iter().rev() {
+            let target = &symbols[slot];
+            if pending.function != (target.st_type == elf::STT_FUNC) {
+                anyhow::bail!(
+                    "`{}` alias between function and variable is not supported",
+                    pending.name
+                );
+            }
+            let symbol = PendingSym {
+                name: Some(&pending.name),
+                section: target.section,
+                st_bind: def_bind(pending.linkage, pending.weak),
+                st_type: target.st_type,
+                st_other: vis_other(pending.visibility),
+                st_value: target.st_value,
+                st_size: target.st_size,
+            };
+            slot = symbols.len();
+            symbols.push(symbol);
+            sym_of.insert(&pending.name, slot);
+        }
+    }
+    Ok(())
 }
 
 fn array_section_type(name: &str) -> Option<u32> {
@@ -269,7 +346,10 @@ fn write_object_buf<'a>(
             SectionBody::Content(Vec::new()),
         ),
     ];
-    let mut slots = HashMap::from([(".text".into(), 0), (".note.GNU-stack".into(), 1)]);
+    let mut slots = [
+        HashMap::from([(".text".into(), 0), (".note.GNU-stack".into(), 1)]),
+        HashMap::new(),
+    ];
 
     // Pass 1: lay out functions and defined data objects and collect symbols
     // so intra-TU relocations resolve in pass 2.
@@ -281,14 +361,14 @@ fn write_object_buf<'a>(
         if sym_of.contains_key(func.name.as_str()) {
             anyhow::bail!("duplicate defined symbol `{}`", func.name);
         }
-        let name = func.emission.section.as_deref().unwrap_or(".text");
-        let text_sec = content_section(
-            &mut sections,
-            &mut slots,
-            name,
-            elf::SHT_PROGBITS,
-            elf::SHF_ALLOC | elf::SHF_EXECINSTR,
-        )?;
+        let retain = func.emission.retain;
+        let name = match func.emission.section.as_deref() {
+            Some(name) => name.into(),
+            None => retained_section_name(".text", &func.name, retain),
+        };
+        let flags =
+            elf::SHF_ALLOC | elf::SHF_EXECINSTR | if retain { elf::SHF_GNU_RETAIN } else { 0 };
+        let text_sec = content_section(&mut sections, &mut slots, &name, elf::SHT_PROGBITS, flags)?;
         let text = &mut sections[text_sec];
         let base = align_up(text.size, 16);
         text.align = text.align.max(16);
@@ -363,6 +443,8 @@ fn write_object_buf<'a>(
         sym_of.insert(&item.name, slot);
         data_places.push((sec_slot, base));
     }
+
+    emit_aliases(&encoded.aliases, &mut symbols, &mut sym_of)?;
 
     // Lazily create STT_SECTION symbols only for sections referenced by relocs.
     let mut section_syms = HashMap::new();
@@ -604,7 +686,11 @@ fn write_object_buf<'a>(
     // Phase 2 of ELF writer: stream headers, section payloads, symbols, and relocations.
     writer
         .write_file_header(&FileHeader {
-            os_abi: elf::ELFOSABI_NONE,
+            os_abi: if slots[1].is_empty() {
+                elf::ELFOSABI_NONE
+            } else {
+                elf::ELFOSABI_GNU
+            },
             abi_version: 0,
             e_type: elf::ET_REL,
             e_machine: elf::EM_X86_64,
@@ -875,6 +961,7 @@ mod tests {
             }],
             data: vec![],
             weak_undefined: vec![],
+            aliases: vec![],
             undef_visibility: vec![],
         });
         let func = &encoded.funcs[0];

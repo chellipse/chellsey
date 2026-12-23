@@ -154,3 +154,7 @@ int main(void) { return x; }
 // error: redeclared with different visibility
 int x __attribute__((visibility("hidden"), visibility("default"))) = 1;
 int main(void) { return x; }
+// ---
+// error: `alias` attribute requires a string literal
+extern int x __attribute__((alias(1)));
+int main(void) { return 0; }

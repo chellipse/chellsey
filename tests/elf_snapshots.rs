@@ -70,6 +70,7 @@ fn sh_flags(flags: u64) -> String {
         (u64::from(elf::SHF_STRINGS), "STRINGS"),
         (u64::from(elf::SHF_INFO_LINK), "INFO_LINK"),
         (u64::from(elf::SHF_TLS), "TLS"),
+        (u64::from(elf::SHF_GNU_RETAIN), "GNU_RETAIN"),
     ];
     let mut parts: Vec<String> = bits
         .iter()
@@ -117,6 +118,9 @@ fn render_elf(bytes: &[u8]) -> String {
             continue;
         }
         let name = String::from_utf8(sections.section_name(e, sh).unwrap().to_vec()).unwrap();
+        if sh.sh_flags(e) & u64::from(elf::SHF_GNU_RETAIN) != 0 {
+            assert_eq!(file.elf_header().e_ident().os_abi, elf::ELFOSABI_GNU);
+        }
         writeln!(
             out,
             "  {name} type={} flags={} size={} align={}",
@@ -241,12 +245,18 @@ elf_snapshot!(
     "c_test_files/attributes/startup_shutdown.c",
     "-O2"
 );
+elf_snapshot!(
+    aliases_and_retain,
+    "c_test_files/attributes/alias_retain.c",
+    "-O2"
+);
 
 #[test]
-fn section_conflicts() {
-    let scratch = Scratch(
-        std::env::temp_dir().join(format!("chellsey-section-conflicts-{}", std::process::id())),
-    );
+fn object_attribute_errors() {
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "chellsey-object-attribute-errors-{}",
+        std::process::id()
+    )));
     fs::create_dir(&scratch.0).unwrap();
     let src = scratch.0.join("test.c");
     for (source, diagnostic) in [
@@ -263,6 +273,19 @@ fn section_conflicts() {
         (
             "int x __attribute__((section(\".bss.probe\"))) = 1;",
             "only zero initializers are allowed",
+        ),
+        (
+            "extern int x __attribute__((alias(\"missing\")));",
+            "aliased to undefined symbol",
+        ),
+        (
+            "extern int x __attribute__((alias(\"y\")));\n\
+             extern int y __attribute__((alias(\"x\")));",
+            "part of an alias cycle",
+        ),
+        (
+            "int x; int f(void) __attribute__((alias(\"x\")));",
+            "alias between function and variable",
         ),
     ] {
         fs::write(&src, source).unwrap();

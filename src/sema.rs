@@ -1293,7 +1293,8 @@ impl Sema {
     // A structure type must be complete by then (6.9.2p2 needs its size).
     fn finish_tentative(&mut self) -> Result<()> {
         for id in std::mem::take(&mut self.tentative) {
-            if self.info.statics()[id].init().is_some() {
+            let obj = &self.info.statics()[id];
+            if obj.init().is_some() || obj.emission.alias.is_some() {
                 continue;
             }
             let ty = match self.qual_statics[&id].unqual_top() {
@@ -2009,6 +2010,23 @@ impl Sema {
             || Self::has_gnu_attr(&header.func_attrs, "always_inline");
         func.no_inline |= Self::has_gnu_attr(&header.attrs, "noinline")
             || Self::has_gnu_attr(&header.func_attrs, "noinline");
+        let alias = func.emission.alias.clone();
+        let alias = if file_scope {
+            self.string_attr(&header.attrs, &header.func_attrs, "alias", alias)?
+        } else {
+            alias
+        };
+        let func = self.info.func_mut(func_id);
+        if alias.is_some() && func.defined() {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("`{name}` defined both normally and as an alias")));
+        }
+        func.emission.alias = alias;
+        func.emission.retain |= Self::has_gnu_attr(&header.attrs, "retain")
+            || Self::has_gnu_attr(&header.func_attrs, "retain");
+        func.emission.used |= Self::has_gnu_attr(&header.attrs, "used")
+            || Self::has_gnu_attr(&header.func_attrs, "used");
         if self.info.funcs()[func_id].linkage() == Linkage::Internal {
             if Self::has_gnu_attr(&header.attrs, "visibility")
                 || Self::has_gnu_attr(&header.func_attrs, "visibility")
@@ -2034,7 +2052,7 @@ impl Sema {
                 } else {
                     func.set_visibility(vis, true);
                 }
-            } else if defined && !func.visibility_explicit() {
+            } else if (defined || func.emission.alias.is_some()) && !func.visibility_explicit() {
                 func.set_visibility(self.default_visibility, false);
             }
         }
@@ -5154,10 +5172,14 @@ impl Sema {
         check_func_specs(func_specs, "variable", Some(&name), &span)?;
         // `weak` and `visibility` may ride the specifier run or trail the declarator.
         let spec_weak = Self::has_gnu_attr(&parsed.attrs, "weak");
-        let section_attrs: Vec<_> = parsed
+        let emission_attrs: Vec<_> = parsed
             .attrs
             .iter()
-            .filter(|a| Self::is_gnu_attr(a, "section"))
+            .filter(|a| {
+                ["section", "alias", "retain"]
+                    .iter()
+                    .any(|name| Self::is_gnu_attr(a, name))
+            })
             .cloned()
             .collect();
         let spec_attrs_for_vis: Vec<ast::Attr> = parsed
@@ -5226,6 +5248,8 @@ impl Sema {
             init => init.map(StaticObjectInit::Parsed),
         };
         let weak = spec_weak || Self::has_gnu_attr(&attrs, "weak");
+        let retain =
+            Self::has_gnu_attr(&emission_attrs, "retain") || Self::has_gnu_attr(&attrs, "retain");
 
         // A block-scope `static` object has no linkage: always a new
         // entity (6.2.2p6). An asm label is its symbol; without one the
@@ -5272,7 +5296,8 @@ impl Sema {
             // in scope from its declarator on, initializer included (6.2.1p7)
             self.scopes.bind_static(name.clone(), id, ty.clone());
             self.info.static_mut(id).emission.section =
-                self.string_attr(&section_attrs, &attrs, "section", None)?;
+                self.string_attr(&emission_attrs, &attrs, "section", None)?;
+            self.info.static_mut(id).emission.retain = retain;
             self.note_static_align(id, &explicit_align, &attr_align);
             if self.info.statics()[id].linkage() == Linkage::Internal {
                 if !spec_attrs_for_vis.is_empty() || Self::has_gnu_attr(&attrs, "visibility") {
@@ -5395,7 +5420,27 @@ impl Sema {
         self.note_static_align(id, &explicit_align, &attr_align);
         let section = self.info.statics()[id].emission.section.clone();
         self.info.static_mut(id).emission.section =
-            self.string_attr(&section_attrs, &attrs, "section", section)?;
+            self.string_attr(&emission_attrs, &attrs, "section", section)?;
+        let previous_alias = self.info.statics()[id].emission.alias.clone();
+        let alias = if file_scope && init.is_none() {
+            self.string_attr(&emission_attrs, &attrs, "alias", previous_alias.clone())?
+        } else {
+            previous_alias.clone()
+        };
+        let obj = self.info.static_mut(id);
+        if alias.is_some()
+            && (init.is_some()
+                || obj.init().is_some()
+                || (previous_alias.is_none()
+                    && storage != Some(StorageClass::Extern)
+                    && linkage != Linkage::Internal))
+        {
+            return Err(err(format!(
+                "`{name}` defined both normally and as an alias"
+            )));
+        }
+        obj.emission.alias = alias;
+        obj.emission.retain |= retain;
         if self.info.statics()[id].linkage() == Linkage::Internal {
             if !spec_attrs_for_vis.is_empty() || Self::has_gnu_attr(&attrs, "visibility") {
                 self.warn(span.clone(), "`visibility` attribute ignored");
@@ -5403,7 +5448,9 @@ impl Sema {
         } else {
             let attr_vis = self.resolve_visibility_attrs(&spec_attrs_for_vis, &attrs, &name)?;
             let decl_vis = attr_vis.or(pragma_visibility);
-            let is_def = storage != Some(StorageClass::Extern) || init.is_some();
+            let is_def = storage != Some(StorageClass::Extern)
+                || init.is_some()
+                || self.info.statics()[id].emission.alias.is_some();
             let obj = self.info.static_mut(id);
             if let Some(vis) = decl_vis {
                 if obj.visibility_explicit() {
@@ -10953,8 +11000,7 @@ fn apply_one_mode(ty: CType, name: &str, attr: &ast::Attr) -> Result<CType> {
 fn gnu_attr_is_tbd(name: &str) -> bool {
     matches!(
         name,
-        "alias"
-            | "alloc_align"
+        "alloc_align"
             | "bnd_instrument"
             | "bnd_legacy"
             | "bnd_legacy_load_bypass"
@@ -10975,7 +11021,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "no_reorder"
             | "optimize"
             | "regparm"
-            | "retain"
             | "stdcall"
             | "sysv_abi"
             | "target"

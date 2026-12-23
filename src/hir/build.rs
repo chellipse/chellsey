@@ -77,12 +77,22 @@ fn function_symbols(
                     .or_else(|| sig.emission.section.clone());
                 let constructor = symbol.emission.constructor.or(sig.emission.constructor);
                 let destructor = symbol.emission.destructor.or(sig.emission.destructor);
+                let alias = symbol
+                    .emission
+                    .alias
+                    .take()
+                    .or_else(|| sig.emission.alias.clone());
+                let retain = symbol.emission.retain || sig.emission.retain;
+                let used = symbol.emission.used || sig.emission.used;
                 if sig.defined() {
                     *symbol = decl();
                 }
                 symbol.emission.section = section;
                 symbol.emission.constructor = constructor;
                 symbol.emission.destructor = destructor;
+                symbol.emission.alias = alias;
+                symbol.emission.retain = retain;
+                symbol.emission.used = used;
                 symbol.weak = weak;
                 symbol.returns_twice = returns_twice;
                 if *visibility_explicit {

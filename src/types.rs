@@ -1304,6 +1304,9 @@ pub struct EmissionAttrs {
     pub section: Option<String>,
     pub constructor: Option<u16>,
     pub destructor: Option<u16>,
+    pub alias: Option<String>,
+    pub retain: bool,
+    pub used: bool,
 }
 
 /// One declared or defined file-scope function in a translation unit,

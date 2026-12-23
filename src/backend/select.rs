@@ -610,7 +610,8 @@ pub fn select_program_cfg<C: CallConv<Reg = Reg>>(
     let weak_undefined = collect_weak_undefined(program);
     let undef_visibility = collect_undef_visibility(program);
     let data = select_data(&program.decls, &program.globals);
-    Ok(MProgram { funcs, data, weak_undefined, undef_visibility })
+    let aliases = collect_aliases(program);
+    Ok(MProgram { funcs, data, aliases, weak_undefined, undef_visibility })
 }
 
 /// Like `select_program_cfg`, consuming `program` so initialized global chunks
@@ -628,7 +629,33 @@ pub fn select_program_owned<C: CallConv<Reg = Reg>>(
     let weak_undefined = collect_weak_undefined(&program);
     let undef_visibility = collect_undef_visibility(&program);
     let data = select_data_owned(&program.decls, &mut program.globals);
-    Ok(MProgram { funcs, data, weak_undefined, undef_visibility })
+    let aliases = collect_aliases(&program);
+    Ok(MProgram { funcs, data, aliases, weak_undefined, undef_visibility })
+}
+
+fn collect_aliases(program: &ir::Program) -> Vec<super::machine::SymbolAlias> {
+    use super::machine::SymbolAlias;
+    let funcs = program.decls.values().filter_map(|f| {
+        Some(SymbolAlias {
+            name: f.name.clone(),
+            target: f.emission.alias.clone()?,
+            linkage: f.linkage,
+            weak: f.weak,
+            visibility: f.visibility,
+            function: true,
+        })
+    });
+    let objects = program.globals.values().filter_map(|g| {
+        Some(SymbolAlias {
+            name: g.name.clone(),
+            target: g.emission.alias.clone()?,
+            linkage: g.linkage,
+            weak: g.weak,
+            visibility: g.visibility,
+            function: false,
+        })
+    });
+    funcs.chain(objects).collect()
 }
 
 // Non-default visibilities of undefined external declarations (defined

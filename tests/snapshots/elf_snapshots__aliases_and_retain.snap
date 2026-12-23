@@ -1,0 +1,50 @@
+---
+source: tests/elf_snapshots.rs
+expression: render_elf(& bytes)
+---
+sections:
+  .text type=PROGBITS flags=ALLOC|EXECINSTR size=148 align=16
+  .rela.text type=RELA flags=INFO_LINK size=168 align=8
+  .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
+  .text.saved_function type=PROGBITS flags=ALLOC|EXECINSTR|GNU_RETAIN size=13 align=16
+  .eh_frame type=X86_64_UNWIND flags=ALLOC size=152 align=8
+  .rela.eh_frame type=RELA flags=INFO_LINK size=72 align=8
+  .data type=PROGBITS flags=WRITE|ALLOC size=4 align=4
+  .data.saved type=PROGBITS flags=WRITE|ALLOC|GNU_RETAIN size=4 align=4
+  .bss.saved_zero type=NOBITS flags=WRITE|ALLOC|GNU_RETAIN size=4 align=4
+  .probe_saved type=PROGBITS flags=WRITE|ALLOC|GNU_RETAIN size=4 align=4
+  .probe_saved type=PROGBITS flags=WRITE|ALLOC size=4 align=4
+  .rodata type=PROGBITS flags=ALLOC size=13 align=1
+  .symtab type=SYMTAB flags=NONE size=408 align=8
+  .strtab type=STRTAB flags=NONE size=139 align=1
+  .shstrtab type=STRTAB flags=NONE size=145 align=1
+
+symbols:
+  real_function LOCAL FUNC DEFAULT .text value=0x0 size=13
+  saved_function LOCAL FUNC DEFAULT .text.saved_function value=0x0 size=13
+  saved LOCAL OBJECT DEFAULT .data.saved value=0x0 size=4
+  named LOCAL OBJECT DEFAULT .probe_saved value=0x0 size=4
+  .Lstr.0 LOCAL OBJECT DEFAULT .rodata value=0x0 size=13
+  .text LOCAL SECTION DEFAULT .text value=0x0 size=0
+  .text.saved_function LOCAL SECTION DEFAULT .text.saved_function value=0x0 size=0
+  main GLOBAL FUNC DEFAULT .text value=0x10 size=132
+  real_data GLOBAL OBJECT DEFAULT .data value=0x0 size=4
+  saved_zero GLOBAL OBJECT DEFAULT .bss.saved_zero value=0x0 size=4
+  discardable GLOBAL OBJECT DEFAULT .probe_saved value=0x0 size=4
+  alternate GLOBAL FUNC DEFAULT .text value=0x0 size=13
+  fallback WEAK FUNC DEFAULT .text value=0x0 size=13
+  alternate_data GLOBAL OBJECT DEFAULT .data value=0x0 size=4
+  weak_data WEAK OBJECT DEFAULT .data value=0x0 size=4
+  printf GLOBAL FUNC DEFAULT UNDEF value=0x0 size=0
+
+relocations:
+  .text+0x26 R_X86_64_REX_GOTPCRELX alternate_data -4
+  .text+0x34 R_X86_64_PC32 .Lstr.0 -4
+  .text+0x39 R_X86_64_PLT32 alternate -4
+  .text+0x44 R_X86_64_PLT32 fallback -4
+  .text+0x51 R_X86_64_PC32 real_data -4
+  .text+0x5b R_X86_64_REX_GOTPCRELX weak_data -4
+  .text+0x79 R_X86_64_PLT32 printf -4
+  .eh_frame+0x20 R_X86_64_PC32 .text +0
+  .eh_frame+0x48 R_X86_64_PC32 .text.saved_function +0
+  .eh_frame+0x70 R_X86_64_PC32 .text +16
