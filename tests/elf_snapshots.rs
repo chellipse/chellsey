@@ -241,6 +241,10 @@ elf_snapshot!(
 elf_snapshot!(floats, "c_test_files/float/unary_and_signed_zero.c");
 elf_snapshot!(named_sections, "c_test_files/attributes/section.c");
 elf_snapshot!(
+    section_alignment,
+    "c_test_files/storage/section_alignment.c"
+);
+elf_snapshot!(
     startup_shutdown,
     "c_test_files/attributes/startup_shutdown.c",
     "-O2"

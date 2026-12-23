@@ -126,13 +126,18 @@ pub fn build(mut program: checked::Program) -> Program {
     let mut globals = IdTable::new();
     for (id, obj) in program.info_mut().statics_mut().iter_mut() {
         let layout = obj.layout().unwrap_or(Layout { size: 0, align: 1 });
-        // psABI §3.1.2: an array variable of 16+ bytes (static or
-        // global) is 16-byte aligned, whatever its element alignment;
-        // the type's own alignment (`_Alignof`) is unchanged.
-        let align = if obj.is_array() && layout.size >= 16 && !obj.explicit_align {
-            layout.align.max(16)
-        } else {
+        // gcc boosts a static object's alignment to the largest power
+        // of two not exceeding its size (capped at 32) once it is at
+        // least 8 bytes, whatever its natural alignment (the psABI
+        // \u00a73.1.2 array rule is the >=16-byte special case); an
+        // explicit alignment overrides the boost, and compiler-generated
+        // string literals are packed at their natural alignment. The
+        // type's own alignment (`_Alignof`) is unchanged.
+        let align = if obj.explicit_align || obj.is_string_literal() || layout.size < 8 {
             layout.align
+        } else {
+            let pow2 = 1u64 << (63 - layout.size.leading_zeros());
+            layout.align.max(pow2.min(32))
         };
         let mut init = obj.take_init();
         if let Some(GlobalInit::Data { relocs, .. }) = &mut init {

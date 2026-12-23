@@ -1,0 +1,62 @@
+---
+source: tests/elf_snapshots.rs
+expression: render_elf(& bytes)
+---
+sections:
+  .text type=PROGBITS flags=ALLOC|EXECINSTR size=250 align=16
+  .rela.text type=RELA flags=INFO_LINK size=336 align=8
+  .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
+  .eh_frame type=X86_64_UNWIND flags=ALLOC size=64 align=8
+  .rela.eh_frame type=RELA flags=INFO_LINK size=24 align=8
+  .s5 type=PROGBITS flags=WRITE|ALLOC size=5 align=1
+  .s7 type=PROGBITS flags=WRITE|ALLOC size=7 align=1
+  .s8 type=PROGBITS flags=WRITE|ALLOC size=8 align=8
+  .s9 type=PROGBITS flags=WRITE|ALLOC size=9 align=8
+  .s12 type=PROGBITS flags=WRITE|ALLOC size=12 align=8
+  .s17 type=PROGBITS flags=WRITE|ALLOC size=17 align=16
+  .s24 type=PROGBITS flags=WRITE|ALLOC size=24 align=16
+  .s33 type=PROGBITS flags=WRITE|ALLOC size=33 align=32
+  .s40 type=PROGBITS flags=WRITE|ALLOC size=40 align=32
+  .s100 type=PROGBITS flags=WRITE|ALLOC size=100 align=32
+  .sbig type=PROGBITS flags=WRITE|ALLOC size=40 align=32
+  .ssa type=PROGBITS flags=WRITE|ALLOC size=24 align=16
+  .s40al type=PROGBITS flags=WRITE|ALLOC size=40 align=2
+  .bss type=NOBITS flags=WRITE|ALLOC size=40 align=32
+  .symtab type=SYMTAB flags=NONE size=408 align=8
+  .strtab type=STRTAB flags=NONE size=64 align=1
+  .shstrtab type=STRTAB flags=NONE size=139 align=1
+
+symbols:
+  .text LOCAL SECTION DEFAULT .text value=0x0 size=0
+  main GLOBAL FUNC DEFAULT .text value=0x0 size=250
+  a5 GLOBAL OBJECT DEFAULT .s5 value=0x0 size=5
+  a7 GLOBAL OBJECT DEFAULT .s7 value=0x0 size=7
+  a8 GLOBAL OBJECT DEFAULT .s8 value=0x0 size=8
+  a9 GLOBAL OBJECT DEFAULT .s9 value=0x0 size=9
+  a12 GLOBAL OBJECT DEFAULT .s12 value=0x0 size=12
+  a17 GLOBAL OBJECT DEFAULT .s17 value=0x0 size=17
+  a24 GLOBAL OBJECT DEFAULT .s24 value=0x0 size=24
+  a33 GLOBAL OBJECT DEFAULT .s33 value=0x0 size=33
+  a40 GLOBAL OBJECT DEFAULT .s40 value=0x0 size=40
+  a100 GLOBAL OBJECT DEFAULT .s100 value=0x0 size=100
+  big GLOBAL OBJECT DEFAULT .sbig value=0x0 size=40
+  sa GLOBAL OBJECT DEFAULT .ssa value=0x0 size=24
+  a40al GLOBAL OBJECT DEFAULT .s40al value=0x0 size=40
+  plain40 GLOBAL OBJECT DEFAULT .bss value=0x0 size=40
+
+relocations:
+  .text+0x7 R_X86_64_PC32 a5 -4
+  .text+0x12 R_X86_64_PC32 a7 -4
+  .text+0x23 R_X86_64_PC32 a8 -4
+  .text+0x34 R_X86_64_PC32 a9 -4
+  .text+0x45 R_X86_64_PC32 a12 -4
+  .text+0x56 R_X86_64_PC32 a17 -4
+  .text+0x67 R_X86_64_PC32 a24 -4
+  .text+0x78 R_X86_64_PC32 a33 -4
+  .text+0x89 R_X86_64_PC32 a40 -4
+  .text+0x9a R_X86_64_PC32 a100 -4
+  .text+0xab R_X86_64_PC32 big -4
+  .text+0xbc R_X86_64_PC32 sa -4
+  .text+0xd6 R_X86_64_PC32 a40al -4
+  .text+0xe7 R_X86_64_PC32 plain40 -4
+  .eh_frame+0x20 R_X86_64_PC32 .text +0

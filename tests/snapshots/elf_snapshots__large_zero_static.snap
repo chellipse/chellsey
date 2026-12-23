@@ -8,7 +8,7 @@ sections:
   .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
   .eh_frame type=X86_64_UNWIND flags=ALLOC size=104 align=8
   .rela.eh_frame type=RELA flags=INFO_LINK size=24 align=8
-  .bss type=NOBITS flags=WRITE|ALLOC size=67108864 align=16
+  .bss type=NOBITS flags=WRITE|ALLOC size=67108864 align=32
   .symtab type=SYMTAB flags=NONE size=96 align=8
   .strtab type=STRTAB flags=NONE size=10 align=1
   .shstrtab type=STRTAB flags=NONE size=74 align=1

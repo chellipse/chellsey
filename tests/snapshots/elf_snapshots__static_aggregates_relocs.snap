@@ -8,7 +8,7 @@ sections:
   .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
   .eh_frame type=X86_64_UNWIND flags=ALLOC size=192 align=8
   .rela.eh_frame type=RELA flags=INFO_LINK size=96 align=8
-  .data type=PROGBITS flags=WRITE|ALLOC size=104 align=16
+  .data type=PROGBITS flags=WRITE|ALLOC size=136 align=32
   .rela.data type=RELA flags=INFO_LINK size=264 align=8
   .rodata type=PROGBITS flags=ALLOC size=12 align=1
   .symtab type=SYMTAB flags=NONE size=360 align=8
@@ -19,16 +19,16 @@ symbols:
   twice LOCAL FUNC DEFAULT .text value=0x0 size=29
   .Lstr.0 LOCAL OBJECT DEFAULT .rodata value=0x0 size=6
   .Lstr.1 LOCAL OBJECT DEFAULT .rodata value=0x6 size=6
-  local.0 LOCAL OBJECT DEFAULT .data value=0x60 size=8
+  local.0 LOCAL OBJECT DEFAULT .data value=0x80 size=8
   .text LOCAL SECTION DEFAULT .text value=0x0 size=0
   negate GLOBAL FUNC DEFAULT .text value=0x20 size=31
   main GLOBAL FUNC DEFAULT .text value=0x40 size=366
   later GLOBAL FUNC DEFAULT .text value=0x1b0 size=29
   pick GLOBAL OBJECT DEFAULT .data value=0x0 size=8
   by_address GLOBAL OBJECT DEFAULT .data value=0x8 size=8
-  table GLOBAL OBJECT DEFAULT .data value=0x10 size=32
-  libc_fn GLOBAL OBJECT DEFAULT .data value=0x30 size=8
-  ops GLOBAL OBJECT DEFAULT .data value=0x40 size=32
+  table GLOBAL OBJECT DEFAULT .data value=0x20 size=32
+  libc_fn GLOBAL OBJECT DEFAULT .data value=0x40 size=8
+  ops GLOBAL OBJECT DEFAULT .data value=0x60 size=32
   strlen GLOBAL NOTYPE DEFAULT UNDEF value=0x0 size=0
 
 relocations:
@@ -47,12 +47,12 @@ relocations:
   .eh_frame+0xa0 R_X86_64_PC32 .text +432
   .data+0x0 R_X86_64_64 twice +0
   .data+0x8 R_X86_64_64 negate +0
-  .data+0x10 R_X86_64_64 twice +0
-  .data+0x18 R_X86_64_64 negate +0
-  .data+0x20 R_X86_64_64 later +0
-  .data+0x30 R_X86_64_64 strlen +0
-  .data+0x40 R_X86_64_64 .Lstr.0 +0
-  .data+0x48 R_X86_64_64 twice +0
-  .data+0x50 R_X86_64_64 .Lstr.1 +0
-  .data+0x58 R_X86_64_64 later +0
-  .data+0x60 R_X86_64_64 later +0
+  .data+0x20 R_X86_64_64 twice +0
+  .data+0x28 R_X86_64_64 negate +0
+  .data+0x30 R_X86_64_64 later +0
+  .data+0x40 R_X86_64_64 strlen +0
+  .data+0x60 R_X86_64_64 .Lstr.0 +0
+  .data+0x68 R_X86_64_64 twice +0
+  .data+0x70 R_X86_64_64 .Lstr.1 +0
+  .data+0x78 R_X86_64_64 later +0
+  .data+0x80 R_X86_64_64 later +0
