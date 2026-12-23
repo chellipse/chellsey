@@ -2543,6 +2543,9 @@ impl<'a> FnGen<'a> {
                 (*bits, *signed, None)
             }
         };
+        if lhs.ty().machine_ty() == Type::I128 || rhs.ty().machine_ty() == Type::I128 || bits > 64 {
+            return self.lower_overflow_128(items, expr, a, b, bits, signed, store, span);
+        }
         let wide = ScalarTy::Int(IntTy::ULong);
         let bin = |this: &mut Self, items: &mut Vec<Item>, op, l, r| {
             this.emit_int_bin(items, op, l, r, wide, span)
@@ -2624,6 +2627,110 @@ impl<'a> FnGen<'a> {
             );
         }
         cmp(self, items, IPred::Ne, overflow, zero)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_overflow_128(
+        &mut self,
+        items: &mut Vec<Item>,
+        expr: &OverflowExpr,
+        a: Value,
+        b: Value,
+        bits: u32,
+        signed: bool,
+        store: Option<(HirPlace, bool, IntTy)>,
+        span: &Span,
+    ) -> Value {
+        let [lhs, rhs] = &expr.args;
+        let widen = |this: &mut Self, items: &mut Vec<Item>, v: Value, from: ScalarTy| {
+            let dst = ScalarTy::Int(if from.is_signed() {
+                IntTy::Int128
+            } else {
+                IntTy::UInt128
+            });
+            this.convert(items, v, from, dst, span)
+        };
+        let a = widen(self, items, a, lhs.ty());
+        let b = widen(self, items, b, rhs.ty());
+        let wide = ScalarTy::Int(IntTy::UInt128);
+        let zero = Value::I128Const(0);
+        let shift = |n| Value::Const(i64::from(n));
+        let hi_a = if lhs.ty().is_signed() {
+            self.ibin128(items, IBinOp::AShr, a, shift(127), span)
+        } else {
+            zero
+        };
+        let hi_b = if rhs.ty().is_signed() {
+            self.ibin128(items, IBinOp::AShr, b, shift(127), span)
+        } else {
+            zero
+        };
+        let op = expr.op.bin_op();
+        let low = self.emit_int_bin(items, op, a, b, wide, span);
+        let overflow = if expr.op == OverflowOp::Mul {
+            let a_mag = self.ibin128(items, IBinOp::Xor, a, hi_a, span);
+            let a_mag = self.ibin128(items, IBinOp::Sub, a_mag, hi_a, span);
+            let b_mag = self.ibin128(items, IBinOp::Xor, b, hi_b, span);
+            let b_mag = self.ibin128(items, IBinOp::Sub, b_mag, hi_b, span);
+            let neg = self.ibin128(items, IBinOp::Xor, hi_a, hi_b, span);
+            let max_u128 = if bits == 128 && !signed {
+                u128::MAX
+            } else {
+                (1u128 << (bits - u32::from(signed))) - 1
+            };
+            let max = Value::I128Const(max_u128 as i128);
+            let limit = if signed {
+                self.ibin128(items, IBinOp::Sub, max, neg, span)
+            } else {
+                let nonneg = self.ibin128(items, IBinOp::Xor, neg, Value::I128Const(-1), span);
+                self.ibin128(items, IBinOp::And, max, nonneg, span)
+            };
+            let is_zero = self.emit_int_cmp(items, IPred::Eq, b_mag, zero, Type::I128, span);
+            let is_zero = self.zext_to_128(items, is_zero, span);
+            let divisor = self.ibin128(items, IBinOp::Or, b_mag, is_zero, span);
+            let threshold = self.emit_int_bin(items, IBinOp::UDiv, limit, divisor, wide, span);
+            let too_large =
+                self.emit_int_cmp(items, IPred::UGt, a_mag, threshold, Type::I128, span);
+            let nonzero = self.emit_int_cmp(items, IPred::Ne, b_mag, zero, Type::I128, span);
+            self.ibin64(items, IBinOp::And, too_large, nonzero, span)
+        } else {
+            let carry = if expr.op == OverflowOp::Add {
+                self.emit_int_cmp(items, IPred::ULt, low, a, Type::I128, span)
+            } else {
+                self.emit_int_cmp(items, IPred::ULt, a, b, Type::I128, span)
+            };
+            let carry = self.zext_to_128(items, carry, span);
+            let high = self.ibin128(items, op, hi_a, hi_b, span);
+            let high = self.ibin128(items, op, high, carry, span);
+            let wrapped = if bits == 128 {
+                low
+            } else {
+                let n = shift(128 - bits);
+                let left = self.ibin128(items, IBinOp::Shl, low, n, span);
+                let right = if signed { IBinOp::AShr } else { IBinOp::LShr };
+                self.ibin128(items, right, left, n, span)
+            };
+            let extended = if signed {
+                self.ibin128(items, IBinOp::AShr, wrapped, shift(127), span)
+            } else {
+                zero
+            };
+            let low_diff = self.emit_int_cmp(items, IPred::Ne, low, wrapped, Type::I128, span);
+            let high_diff = self.emit_int_cmp(items, IPred::Ne, high, extended, Type::I128, span);
+            self.ibin64(items, IBinOp::Or, low_diff, high_diff, span)
+        };
+        if let Some((dest, volatile, ty)) = store {
+            let low = self.convert(items, low, wide, ScalarTy::Int(ty), span);
+            self.write_place(
+                items,
+                &dest,
+                low,
+                ScalarTy::Int(ty).machine_ty(),
+                volatile,
+                span,
+            );
+        }
+        self.emit_int_cmp(items, IPred::Ne, overflow, Value::Const(0), Type::I64, span)
     }
 
     /// The element-scaled byte offset for pointer arithmetic: the index's
