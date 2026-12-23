@@ -39,7 +39,7 @@ module FuzzGen.Program
 where
 
 import Control.Monad (foldM, foldM_, forM, forM_, replicateM, unless, void, when)
-import Data.List (nub, sort)
+import Data.List (findIndex, nub, sort)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
@@ -111,7 +111,7 @@ checkProgram t (Program fs gs vs ss) = do
   checkVars "global" Map.empty gs
   checkVars "main" (typeEnvOf gs) vs
   when (any (`elem` map vdName gs) (map vdName vs)) (Left "global/local name collision")
-  checkStmts fenv True (Map.union (typeEnvOf vs) (typeEnvOf gs)) ss
+  checkStmts fenv True (Map.union (typeEnvOf vs) (typeEnvOf gs)) False False True ss
   where
     reserved = ["main", "print_hex", "putchar", "opaque_zero"]
     showErr what (TypeError p m) = what ++ " at " ++ show p ++ ": " ++ m
@@ -154,77 +154,116 @@ checkProgram t (Program fs gs vs ss) = do
       checkVars name (Map.fromList [(p, tnType tn) | (p, tn) <- fnParams fn]) (fnVars fn)
       when (any ((`elem` pnames) . vdName) (fnVars fn)) (Left (name ++ ": local shadows parameter"))
       let tenv = Map.fromList [(p, tnType tn) | (p, tn) <- fnParams fn] `Map.union` typeEnvOf (fnVars fn)
-      checkStmts fenv False tenv (fnBody fn)
+      checkStmts fenv False tenv False False True (fnBody fn)
       checkE fenv tenv (name ++ " return") (fnReturn fn)
       case decay (exprType (fnReturn fn)) of
         TInt _ -> pure ()
         ty -> Left (name ++ ": return of non-integer " ++ show ty)
       pure (Map.insert name (funcSig fn) fenv)
-    checkStmts fenv allowPrint tenv = mapM_ $ \case
-      SPrint e -> do
-        unless allowPrint (Left "SPrint inside helper function")
-        checkE fenv tenv "print" e
-      SAssign x e -> do
-        case Map.lookup x tenv of
-          Just (TInt _) -> pure ()
-          _ -> Left ("assignment to non-integer " ++ x)
-        checkE fenv tenv ("assign " ++ x) e
-        (_, we, _) <- checkSequencing e
-        when (Set.member x we) (Left ("unsequenced modification of " ++ x ++ " in rhs of assignment"))
-        case decay (exprType e) of
-          TInt _ -> pure ()
-          ty -> Left ("assignment of non-integer " ++ show ty)
-      SIndexAssign a dims idxs e -> do
-        case Map.lookup a tenv of
-          Just ty | arrayDims ty == dims && not (null dims) && length idxs == length dims -> pure ()
-          _ -> Left ("indexed assignment to non-array " ++ a)
-        forM_ idxs $ \idx -> do
-          checkE fenv tenv ("index of " ++ a) idx
-          case decay (exprType idx) of
+    checkStmts fenv allowPrint tenv inLoop inSwitch isTop ss = do
+      let labels = [l | SLabel l _ <- ss]
+      when (isTop && length (nub labels) /= length labels) (Left "duplicate label")
+      mapM_ (checkStmt isTop labels) ss
+      where
+        checkStmt stmtTop labels = \case
+          SPrint e -> do
+            unless allowPrint (Left "SPrint inside helper function")
+            checkE fenv tenv "print" e
+          SAssign x e -> do
+            case Map.lookup x tenv of
+              Just (TInt _) -> pure ()
+              _ -> Left ("assignment to non-integer " ++ x)
+            checkE fenv tenv ("assign " ++ x) e
+            (_, we, _) <- checkSequencing e
+            when (Set.member x we) (Left ("unsequenced modification of " ++ x ++ " in rhs of assignment"))
+            case decay (exprType e) of
+              TInt _ -> pure ()
+              ty -> Left ("assignment of non-integer " ++ show ty)
+          SIndexAssign a dims idxs e -> do
+            case Map.lookup a tenv of
+              Just ty | arrayDims ty == dims && not (null dims) && length idxs == length dims -> pure ()
+              _ -> Left ("indexed assignment to non-array " ++ a)
+            forM_ idxs $ \idx -> do
+              checkE fenv tenv ("index of " ++ a) idx
+              case decay (exprType idx) of
+                TInt _ -> pure ()
+                ti -> Left ("indexed assignment index type error: " ++ show ti)
+            checkE fenv tenv ("assign " ++ a ++ "[...]") e
+            rws <- mapM checkSequencing idxs
+            let (ri, wi, rmi) = (Set.unions [r | (r, _, _) <- rws], Set.unions [w | (_, w, _) <- rws], any (\(_, _, rm) -> rm) rws)
+            (_, we, _) <- checkSequencing e
+            unless (Set.null wi) (Left ("side effect in index of " ++ a))
+            unless (Set.disjoint ri we) (Left ("unsequenced modification of index var in " ++ a ++ "[idx] = rhs"))
+            when (rmi && not (Set.null we)) (Left ("unsequenced deref in index with side effect in rhs of " ++ a))
+            case decay (exprType e) of
+              TInt _ -> pure ()
+              te' -> Left ("indexed assignment type error: " ++ show te')
+          SDerefAssign p e -> do
+            case Map.lookup p tenv of
+              Just (TPtr (TInt _)) -> pure ()
+              _ -> Left ("dereference assignment through non-pointer " ++ p)
+            checkE fenv tenv ("deref assign *" ++ p) e
+            (_, we, _) <- checkSequencing e
+            unless (Set.null we) (Left ("side effect in rhs of *" ++ p ++ " = rhs"))
+            case decay (exprType e) of
+              TInt _ -> pure ()
+              ty -> Left ("dereference assignment of non-integer " ++ show ty)
+          SPtrAssign p pe -> do
+            pty <- case Map.lookup p tenv of
+              Just (TPtr ty) -> Right ty
+              _ -> Left ("pointer assignment to non-pointer " ++ p)
+            checkE fenv tenv ("ptr assign " ++ p) pe
+            (_, we, _) <- checkSequencing pe
+            unless (Set.null we) (Left ("side effect in rhs of pointer assign " ++ p))
+            case decay (exprType pe) of
+              TPtr ty | ty == pty -> pure ()
+              ty -> Left ("pointer assignment type mismatch for " ++ p ++ ": " ++ show ty)
+          SIf c ts es -> do
+            checkE fenv tenv "if condition" c
+            case decay (exprType c) of
+              TInt _ -> pure ()
+              ty -> Left ("if condition has non-integer type " ++ show ty)
+            checkStmts fenv allowPrint tenv inLoop inSwitch False ts
+            checkStmts fenv allowPrint tenv inLoop inSwitch False es
+          SFor iv n body -> do
+            when (n < 0) (Left ("negative loop count " ++ show n))
+            when (Map.member iv tenv) (Left ("loop variable shadows " ++ iv))
+            when (iv `elem` concatMap stmtWrites body) (Left ("loop variable " ++ iv ++ " modified in loop body"))
+            checkStmts fenv allowPrint (Map.insert iv (TInt KInt) tenv) True False False body
+          SSwitch c cases def -> do
+            checkE fenv tenv "switch condition" c
+            pk <- case decay (exprType c) of
+              TInt ck -> Right (promote t ck)
+              ty -> Left ("switch condition has non-integer type " ++ show ty)
+            let vals = [constValueOf t lab | (lab, _) <- cases]
+            when (any isNothing' vals) (Left "case label is not a constant")
+            let vs = [v | Just v <- vals]
+            when (any (not . inRange t pk) vs) (Left "case value out of range of promoted type")
+            when (length (nub (map (convertTo t pk) vs)) /= length vs) (Left "duplicate case value")
+            forM_ cases $ \(_, body) -> checkStmts fenv allowPrint tenv inLoop True False body
+            checkStmts fenv allowPrint tenv inLoop True False def
+          SWhile c body -> do
+            checkCond "while" c
+            checkStmts fenv allowPrint tenv True False False body
+          SDoWhile body c -> do
+            checkStmts fenv allowPrint tenv True False False body
+            checkCond "do-while" c
+          SBreak -> unless (inLoop || inSwitch) (Left "break outside loop or switch")
+          SContinue -> unless inLoop (Left "continue outside loop")
+          SGoto lab -> do
+            unless stmtTop (Left "goto not at top level")
+            unless (lab `elem` labels) (Left ("goto to unknown label " ++ lab))
+          SLabel _ s -> do
+            unless stmtTop (Left "label not at top level")
+            checkStmt False labels s
+        checkCond what c = do
+          checkE fenv tenv (what ++ " condition") c
+          case decay (exprType c) of
             TInt _ -> pure ()
-            ti -> Left ("indexed assignment index type error: " ++ show ti)
-        checkE fenv tenv ("assign " ++ a ++ "[...]") e
-        rws <- mapM checkSequencing idxs
-        let (ri, wi, rmi) = (Set.unions [r | (r, _, _) <- rws], Set.unions [w | (_, w, _) <- rws], any (\(_, _, rm) -> rm) rws)
-        (_, we, _) <- checkSequencing e
-        unless (Set.null wi) (Left ("side effect in index of " ++ a))
-        unless (Set.disjoint ri we) (Left ("unsequenced modification of index var in " ++ a ++ "[idx] = rhs"))
-        when (rmi && not (Set.null we)) (Left ("unsequenced deref in index with side effect in rhs of " ++ a))
-        case decay (exprType e) of
-          TInt _ -> pure ()
-          te' -> Left ("indexed assignment type error: " ++ show te')
-      SDerefAssign p e -> do
-        case Map.lookup p tenv of
-          Just (TPtr (TInt _)) -> pure ()
-          _ -> Left ("dereference assignment through non-pointer " ++ p)
-        checkE fenv tenv ("deref assign *" ++ p) e
-        (_, we, _) <- checkSequencing e
-        unless (Set.null we) (Left ("side effect in rhs of *" ++ p ++ " = rhs"))
-        case decay (exprType e) of
-          TInt _ -> pure ()
-          ty -> Left ("dereference assignment of non-integer " ++ show ty)
-      SPtrAssign p pe -> do
-        pty <- case Map.lookup p tenv of
-          Just (TPtr ty) -> Right ty
-          _ -> Left ("pointer assignment to non-pointer " ++ p)
-        checkE fenv tenv ("ptr assign " ++ p) pe
-        (_, we, _) <- checkSequencing pe
-        unless (Set.null we) (Left ("side effect in rhs of pointer assign " ++ p))
-        case decay (exprType pe) of
-          TPtr ty | ty == pty -> pure ()
-          ty -> Left ("pointer assignment type mismatch for " ++ p ++ ": " ++ show ty)
-      SIf c ts es -> do
-        checkE fenv tenv "if condition" c
-        case decay (exprType c) of
-          TInt _ -> pure ()
-          ty -> Left ("if condition has non-integer type " ++ show ty)
-        checkStmts fenv allowPrint tenv ts
-        checkStmts fenv allowPrint tenv es
-      SFor iv n body -> do
-        when (n < 0) (Left ("negative loop count " ++ show n))
-        when (Map.member iv tenv) (Left ("loop variable shadows " ++ iv))
-        when (iv `elem` concatMap stmtWrites body) (Left ("loop variable " ++ iv ++ " modified in loop body"))
-        checkStmts fenv allowPrint (Map.insert iv (TInt KInt) tenv) body
+            ty -> Left (what ++ " condition has non-integer type " ++ show ty)
+        isNothing' = \case
+          Nothing -> True
+          Just _ -> False
 
 -- | The printed values (before hex formatting).
 expectedLines :: Target -> Program -> Either String [Integer]
@@ -493,19 +532,63 @@ repairStmtsL2 ::
   MemEnv ->
   [Stmt] ->
   Either String (FuncMap, MemEnv, [Stmt], [RepairEvent])
-repairStmtsL2 t fenv0 tenv = go fenv0 [] []
+repairStmtsL2 t fenv0 tenv mem0 ss0 = do
+  (fenv, mem', ss', evs, _) <- repairStmtsL2C t fenv0 tenv mem0 ss0
+  pure (fenv, mem', ss', evs)
+
+-- | Like 'repairStmtsL2', also reporting how the list's execution ended:
+-- a break/continue at this level stops the repair (and the fiction of
+-- sequential execution) there, leaving the rest original.
+repairStmtsL2C ::
+  Target ->
+  FuncMap ->
+  TypeEnv ->
+  MemEnv ->
+  [Stmt] ->
+  Either String (FuncMap, MemEnv, [Stmt], [RepairEvent], Control)
+repairStmtsL2C t fenv0 tenv mem0 ss0 = goIdx 0 fenv0 mem0 Map.empty [] 0
   where
-    go fenv acc evs mem [] = Right (fenv, mem, reverse acc, reverse evs)
-    go fenv acc evs mem (s : ss) = case s of
+    finish fenv mem done evs ctrl =
+      Right (fenv, mem, [Map.findWithDefault s i done | (i, s) <- zip [0 ..] ss0], reverse evs, ctrl)
+    goIdx pc fenv mem done evs steps
+      | pc >= length ss0 = finish fenv mem done evs CNormal
+      | steps > 100000 = Left "repair step limit exceeded"
+      | otherwise = case ss0 !! pc of
+          SGoto lab -> case findIndex (labelIs lab) ss0 of
+            Just j -> goIdx j fenv mem done evs (steps + 1)
+            Nothing -> Left ("goto to unknown label " ++ lab)
+          SBreak -> finish fenv mem (Map.insert pc SBreak done) evs CBreak
+          SContinue -> finish fenv mem (Map.insert pc SContinue done) evs CContinue
+          SLabel lab s -> do
+            (fenv1, mem1, ss', ev1, ctrl) <- repairStmtsL2C t fenv tenv mem [s]
+            let s' = case ss' of
+                  (x : _) -> x
+                  [] -> s
+                done' = Map.insert pc (SLabel lab s') done
+                evs' = reverse ev1 ++ evs
+            if ctrl == CNormal then goIdx (pc + 1) fenv1 mem1 done' evs' (steps + 1) else finish fenv1 mem1 done' evs' ctrl
+          s -> case Map.lookup pc done of
+            Just s' -> do
+              (mem1, _) <- evalStmtsWith t fenv tenv mem [s']
+              goIdx (pc + 1) fenv mem1 done evs (steps + 1)
+            Nothing -> do
+              (fenv1, mem1, s', ev1, ctrl) <- repairOne fenv mem s
+              let done' = Map.insert pc s' done
+                  evs' = reverse ev1 ++ evs
+              if ctrl == CNormal then goIdx (pc + 1) fenv1 mem1 done' evs' (steps + 1) else finish fenv1 mem1 done' evs' ctrl
+    labelIs lab = \case
+      SLabel l _ -> l == lab
+      _ -> False
+    repairOne fenv mem = \case
       SPrint e -> do
         (e', fenv', ev1) <- repairExprL2 t fenv tenv mem e
         (_, _, mem1) <- either (Left . show) Right (evalStateWith t fenv' tenv mem e')
-        go fenv' (SPrint e' : acc) (reverse ev1 ++ evs) mem1 ss
+        Right (fenv', mem1, SPrint e', ev1, CNormal)
       SAssign x e -> case Map.lookup x tenv of
         Just (TInt k) -> do
           (e', fenv', ev1) <- repairExprL2 t fenv tenv mem e
           (v, _, mem1) <- either (Left . show) Right (evalStateWith t fenv' tenv mem e')
-          go fenv' (SAssign x e' : acc) (reverse ev1 ++ evs) (Map.insert x (MVInt (convertTo t k v)) mem1) ss
+          Right (fenv', Map.insert x (MVInt (convertTo t k v)) mem1, SAssign x e', ev1, CNormal)
         _ -> Left ("assignment to non-integer " ++ x)
       SIndexAssign a dims idxs e -> case Map.lookup a tenv of
         Just ty
@@ -527,28 +610,94 @@ repairStmtsL2 t fenv0 tenv = go fenv0 [] []
                     Just (MVArr es _) -> es
                     _ -> Map.empty
                   mem3 = Map.insert a (MVArr (Map.insert flat (convertTo t k v) elems) (arrayTotal ty)) mem2
-              go fenv2 (SIndexAssign a dims (map snd ivIdxs) e' : acc) (reverse ev2 ++ reverse ev1 ++ evs) mem3 ss
+              Right (fenv2, mem3, SIndexAssign a dims (map snd ivIdxs) e', ev1 ++ ev2, CNormal)
         _ -> Left ("indexed assignment to non-array " ++ a)
       SDerefAssign p e -> do
         (e', fenv', ev1) <- repairExprL2 t fenv tenv mem e
         (mem1, _) <- evalStmtsWith t fenv' tenv mem [SDerefAssign p e']
-        go fenv' (SDerefAssign p e' : acc) (reverse ev1 ++ evs) mem1 ss
+        Right (fenv', mem1, SDerefAssign p e', ev1, CNormal)
       SPtrAssign p pe -> do
         (mem1, _) <- evalStmtsWith t fenv tenv mem [SPtrAssign p pe]
-        go fenv (SPtrAssign p pe : acc) evs mem1 ss
+        Right (fenv, mem1, SPtrAssign p pe, [], CNormal)
       SIf c ts es -> do
         (c', fenv1, ev1) <- repairExprL2 t fenv tenv mem c
         (vc, _, mem1) <- either (Left . show) Right (evalStateWith t fenv1 tenv mem c')
         if vc /= 0
           then do
-            (fenv2, mem', ts', ev2) <- repairStmtsL2 t fenv1 tenv mem1 ts
-            go fenv2 (SIf c' ts' es : acc) (reverse ev2 ++ reverse ev1 ++ evs) mem' ss
+            (fenv2, mem', ts', ev2, ctrl) <- repairStmtsL2C t fenv1 tenv mem1 ts
+            Right (fenv2, mem', SIf c' ts' es, ev1 ++ ev2, ctrl)
           else do
-            (fenv2, mem', es', ev2) <- repairStmtsL2 t fenv1 tenv mem1 es
-            go fenv2 (SIf c' ts es' : acc) (reverse ev2 ++ reverse ev1 ++ evs) mem' ss
+            (fenv2, mem', es', ev2, ctrl) <- repairStmtsL2C t fenv1 tenv mem1 es
+            Right (fenv2, mem', SIf c' ts es', ev1 ++ ev2, ctrl)
       SFor iv n body -> do
         (fenv', mem', body', ev1) <- repairForLoop t fenv tenv mem iv n body
-        go fenv' (SFor iv n body' : acc) (reverse ev1 ++ evs) mem' ss
+        Right (fenv', mem', SFor iv n body', ev1, CNormal)
+      SSwitch c cases def -> do
+        (c', fenv1, ev1) <- repairExprL2 t fenv tenv mem c
+        (vc, kc, mem1) <- either (Left . show) Right (evalStateWith t fenv1 tenv mem c')
+        let pk = promote t kc
+            v = convertTo t pk vc
+            matched =
+              [ j
+              | (j, (lab, _)) <- zip [0 ..] cases
+              , Just lv <- [constValueOf t lab]
+              , convertTo t pk lv == v
+              ]
+            start = case matched of
+              j : _ -> j
+              [] -> length cases
+            suffixBodies = map snd (drop start cases) ++ [def]
+            suffixLens = map (length . snd) (drop start cases) ++ [length def]
+        (fenv2, mem2, flat', ev2, ctrl) <- repairStmtsL2C t fenv1 tenv mem1 (concat suffixBodies)
+        let (caseBodies', def') = splitByLens suffixLens flat'
+            cases' = take start cases ++ zip (map fst (drop start cases)) caseBodies'
+        Right (fenv2, mem2, SSwitch c' cases' def', ev1 ++ ev2, if ctrl == CBreak then CNormal else ctrl)
+      SWhile c body -> do
+        (fenv', mem', body', c', ev1) <- repairWhileLike False fenv mem body c
+        Right (fenv', mem', SWhile c' body', ev1, CNormal)
+      SDoWhile body c -> do
+        (fenv', mem', body', c', ev1) <- repairWhileLike True fenv mem body c
+        Right (fenv', mem', SDoWhile body' c', ev1, CNormal)
+      SBreak -> Right (fenv, mem, SBreak, [], CBreak)
+      SContinue -> Right (fenv, mem, SContinue, [], CContinue)
+      SGoto lab -> Right (fenv, mem, SGoto lab, [], CNormal)
+      SLabel lab s -> Right (fenv, mem, SLabel lab s, [], CNormal)
+    splitByLens lens flat = go lens flat
+      where
+        go [] rest = ([], rest)
+        go [_] rest = ([], rest)
+        go (n : ns) rest = let (hd, tl) = splitAt n rest; (hs, d) = go ns tl in (hd : hs, d)
+    repairWhileLike isDo fenv0 mem0 body0 c0 = goRestart 0 [] fenv0 body0 c0
+      where
+        goRestart iter allEvs fenv body c
+          | iter > 300 = Left "loop UB repair did not converge"
+          | otherwise = do
+              (fenv', mem', body', c', passEvs) <- runPass fenv mem0 body c [] 0
+              if null passEvs
+                then Right (fenv', mem', body', c', allEvs)
+                else goRestart (iter + 1) (allEvs ++ passEvs) fenv' body' c'
+        runStep fenv mem body c
+          | isDo = do
+              (fenv1, mem1, body1, ev1, ctrl) <- repairStmtsL2C t fenv tenv mem body
+              case ctrl of
+                CBreak -> Right (fenv1, mem1, body1, c, ev1, False)
+                _ -> do
+                  (c1, fenv2, ev2) <- repairExprL2 t fenv1 tenv mem1 c
+                  (vc, _, mem2) <- either (Left . show) Right (evalStateWith t fenv2 tenv mem1 c1)
+                  Right (fenv2, mem2, body1, c1, ev1 ++ ev2, vc /= 0)
+          | otherwise = do
+              (c1, fenv1, ev1) <- repairExprL2 t fenv tenv mem c
+              (vc, _, mem1) <- either (Left . show) Right (evalStateWith t fenv1 tenv mem c1)
+              if vc == 0
+                then Right (fenv1, mem1, body, c1, ev1, False)
+                else do
+                  (fenv2, mem2, body1, ev2, ctrl) <- repairStmtsL2C t fenv1 tenv mem1 body
+                  Right (fenv2, mem2, body1, c1, ev1 ++ ev2, ctrl /= CBreak)
+        runPass fenv mem body c evs steps
+          | steps > 100000 = Left "loop repair iteration limit exceeded"
+          | otherwise = do
+              (fenv1, mem1, body1, c1, ev1, cont) <- runStep fenv mem body c
+              if cont then runPass fenv1 mem1 body1 c1 (evs ++ ev1) (steps + 1) else Right (fenv1, mem1, body1, c1, evs ++ ev1)
 
 -- | Iterate a @for@ loop and escalate any UB hit on any iteration to level 2,
 -- restarting from iteration 0 after each change until a full pass is clean.
@@ -574,8 +723,11 @@ repairForLoop t fenv0 tenv mem0 iv n = go (0 :: Int) [] fenv0
     runPass fenv mem body evs i
       | i >= n = Right (fenv, mem, body, evs)
       | otherwise = do
-          (fenv1, mem1, body', ev1) <- repairStmtsL2 t fenv tenv' (Map.insert iv (MVInt (toInteger i)) mem) body
-          runPass fenv1 (Map.delete iv mem1) body' (evs ++ ev1) (i + 1)
+          (fenv1, mem1, body', ev1, ctrl) <- repairStmtsL2C t fenv tenv' (Map.insert iv (MVInt (toInteger i)) mem) body
+          let mem2 = Map.delete iv mem1
+          if ctrl == CBreak
+            then Right (fenv1, mem2, body', evs ++ ev1)
+            else runPass fenv1 mem2 body' (evs ++ ev1) (i + 1)
 
 -- | A random array shape: one-dimensional (weighted) or two-dimensional.
 genDims :: Gen [Integer]

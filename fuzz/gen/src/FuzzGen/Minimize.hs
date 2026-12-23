@@ -142,6 +142,16 @@ stmtCands allowEmpty ss =
         [[SFor iv 1 body] | n > 1]
           ++ [[SFor iv (n - 1) body] | n > 2]
           ++ [[SFor iv n b'] | b' <- dropOne body]
+      SSwitch c cases def ->
+        [def | not (null def)]
+          ++ [body | (_, body) <- cases, not (null body)]
+          ++ [[SSwitch c cases' def] | cases' <- dropOneCase]
+          ++ [[SSwitch c cases def'] | def' <- dropOne def]
+        where
+          dropOneCase = [take i cases ++ [(lab, b')] ++ drop (i + 1) cases | (i, (lab, b)) <- zip [0 ..] cases, b' <- dropOne b]
+      SWhile c body -> [body] ++ [[SWhile c b'] | b' <- dropOne body]
+      SDoWhile body c -> [body] ++ [[SDoWhile b' c] | b' <- dropOne body]
+      SLabel _ s -> [[s]]
       _ -> []
     dropOne xs = [take i xs ++ drop (i + 1) xs | length xs > 1, i <- [0 .. length xs - 1]]
 
@@ -169,6 +179,16 @@ mapStmtExprs f ss =
           ++ [SIf c ts' es | ts' <- mapStmtExprs f ts]
           ++ [SIf c ts es' | es' <- mapStmtExprs f es]
       SFor iv n body -> [SFor iv n b' | b' <- mapStmtExprs f body]
+      SSwitch c cases def ->
+        [SSwitch c' cases def | c' <- f c]
+          ++ [SSwitch c cases' def | cases' <- mapCases]
+          ++ [SSwitch c cases def' | def' <- mapStmtExprs f def]
+        where
+          mapCases = [take i cases ++ [(lab, b')] ++ drop (i + 1) cases | (i, (lab, b)) <- zip [0 ..] cases, b' <- mapStmtExprs f b]
+      SWhile c body -> [SWhile c' body | c' <- f c] ++ [SWhile c b' | b' <- mapStmtExprs f body]
+      SDoWhile body c -> [SDoWhile b' c | b' <- mapStmtExprs f body] ++ [SDoWhile body c' | c' <- f c]
+      SLabel lab s -> [SLabel lab s' | s' <- concat (mapStmtExprs f [s])]
+      _ -> []
 
 -- | Smaller replacements for one node of an expression, largest cuts first.
 shrinkExpr :: Target -> Expr -> [Expr]
