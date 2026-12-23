@@ -261,6 +261,13 @@ memFacts =
   , ("one-past-the-end pointer arithmetic is defined", onePastOk)
   , ("pointer arithmetic past one-past-the-end is UB", pastEndOk)
   , ("unsequenced *p + f(p) rejected", either (const True) (const False) (checkSequencing unseqCall))
+  , ("switch fallthrough then break", expectedLines t64 switchProg == Right [20])
+  , ("while loop counts to bound", expectedLines t64 whileProg == Right [3])
+  , ("do-while executes body once", expectedLines t64 doProg == Right [11])
+  , ("forward goto skips a statement", expectedLines t64 gotoFwdProg == Right [1])
+  , ("backward goto loop counts to bound", expectedLines t64 gotoBackProg == Right [3])
+  , ("continue skips one for iteration", expectedLines t64 contProg == Right [4])
+  , ("break outside loop/switch rejected", either (const True) (const False) (checkProgram t64 breakBadProg))
   ]
   where
     isUB e = either (const True) (const False) e
@@ -292,6 +299,43 @@ memFacts =
         Add
         (Expr (TInt KInt) (Deref (ptrVar "p" (TInt KInt))))
         (Expr (TInt KInt) (Call "f" [ptrVar "p" (TInt KInt)]))
+    intVar n = VarDecl n (typeName (TInt KInt)) (Just (lit t64 KInt 0)) False
+    ivar n = Expr (TInt KInt) (Var n)
+    iassign n e = SAssign n e
+    switchProg =
+      Program [] [] [intVar "i", VarDecl "i2" (typeName (TInt KInt)) (Just (lit t64 KInt 1)) False]
+        [ SSwitch (ivar "i2") [(constExpr t64 KInt 1, [iassign "i" (lit t64 KInt 10)]), (constExpr t64 KInt 2, [iassign "i" (lit t64 KInt 20), SBreak]), (constExpr t64 KInt 3, [iassign "i" (lit t64 KInt 30)])] [iassign "i" (lit t64 KInt 40)]
+        , SPrint (ivar "i")
+        ]
+    whileProg =
+      Program [] [] [intVar "i"]
+        [ SWhile (binary t64 Lt (ivar "i") (lit t64 KInt 3)) [iassign "i" (binary t64 Add (ivar "i") (lit t64 KInt 1))]
+        , SPrint (ivar "i")
+        ]
+    doProg =
+      Program [] [] [VarDecl "i" (typeName (TInt KInt)) (Just (lit t64 KInt 10)) False]
+        [ SDoWhile [iassign "i" (binary t64 Add (ivar "i") (lit t64 KInt 1))] (binary t64 Lt (ivar "i") (lit t64 KInt 3))
+        , SPrint (ivar "i")
+        ]
+    gotoFwdProg =
+      Program [] [] [intVar "i"]
+        [ iassign "i" (lit t64 KInt 1)
+        , SGoto "L"
+        , iassign "i" (lit t64 KInt 2)
+        , SLabel "L" (SPrint (ivar "i"))
+        ]
+    gotoBackProg =
+      Program [] [] [intVar "i"]
+        [ SLabel "L" (iassign "i" (binary t64 Add (ivar "i") (lit t64 KInt 1)))
+        , SIf (binary t64 Lt (ivar "i") (lit t64 KInt 3)) [SGoto "L"] []
+        , SPrint (ivar "i")
+        ]
+    contProg =
+      Program [] [] [intVar "i"]
+        [ SFor "k0" 5 [SIf (binary t64 Eq (ivar "k0") (lit t64 KInt 2)) [SContinue] [], iassign "i" (binary t64 Add (ivar "i") (lit t64 KInt 1))]
+        , SPrint (ivar "i")
+        ]
+    breakBadProg = Program [] [] [] [SBreak]
     aliasProg =
       Program
         []

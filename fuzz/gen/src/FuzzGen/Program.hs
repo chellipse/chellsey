@@ -43,7 +43,7 @@ import Data.List (findIndex, nub, sort)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
-import FuzzGen.Build (lit)
+import FuzzGen.Build (binary, constExpr, lit)
 import FuzzGen.CType
 import FuzzGen.Expr
 import FuzzGen.Gen
@@ -53,7 +53,7 @@ import FuzzGen.Repair
 import FuzzGen.TypeCheck
 import Numeric (showHex)
 import Prettyprinter
-import Test.QuickCheck (Gen, choose, elements, frequency)
+import Test.QuickCheck (Gen, choose, elements, frequency, shuffle)
 import Test.QuickCheck.Gen (unGen)
 import Test.QuickCheck.Random (mkQCGen)
 
@@ -111,7 +111,7 @@ checkProgram t (Program fs gs vs ss) = do
   checkVars "global" Map.empty gs
   checkVars "main" (typeEnvOf gs) vs
   when (any (`elem` map vdName gs) (map vdName vs)) (Left "global/local name collision")
-  checkStmts fenv True (Map.union (typeEnvOf vs) (typeEnvOf gs)) False False True ss
+  checkStmts fenv True (Map.union (typeEnvOf vs) (typeEnvOf gs)) False False True [] ss
   where
     reserved = ["main", "print_hex", "putchar", "opaque_zero"]
     showErr what (TypeError p m) = what ++ " at " ++ show p ++ ": " ++ m
@@ -154,14 +154,14 @@ checkProgram t (Program fs gs vs ss) = do
       checkVars name (Map.fromList [(p, tnType tn) | (p, tn) <- fnParams fn]) (fnVars fn)
       when (any ((`elem` pnames) . vdName) (fnVars fn)) (Left (name ++ ": local shadows parameter"))
       let tenv = Map.fromList [(p, tnType tn) | (p, tn) <- fnParams fn] `Map.union` typeEnvOf (fnVars fn)
-      checkStmts fenv False tenv False False True (fnBody fn)
+      checkStmts fenv False tenv False False True [] (fnBody fn)
       checkE fenv tenv (name ++ " return") (fnReturn fn)
       case decay (exprType (fnReturn fn)) of
         TInt _ -> pure ()
         ty -> Left (name ++ ": return of non-integer " ++ show ty)
       pure (Map.insert name (funcSig fn) fenv)
-    checkStmts fenv allowPrint tenv inLoop inSwitch isTop ss = do
-      let labels = [l | SLabel l _ <- ss]
+    checkStmts fenv allowPrint tenv inLoop inSwitch isTop topLabels ss = do
+      let labels = if isTop then [l | SLabel l _ <- ss] else topLabels
       when (isTop && length (nub labels) /= length labels) (Left "duplicate label")
       mapM_ (checkStmt isTop labels) ss
       where
@@ -223,13 +223,13 @@ checkProgram t (Program fs gs vs ss) = do
             case decay (exprType c) of
               TInt _ -> pure ()
               ty -> Left ("if condition has non-integer type " ++ show ty)
-            checkStmts fenv allowPrint tenv inLoop inSwitch False ts
-            checkStmts fenv allowPrint tenv inLoop inSwitch False es
+            checkStmts fenv allowPrint tenv inLoop inSwitch False labels ts
+            checkStmts fenv allowPrint tenv inLoop inSwitch False labels es
           SFor iv n body -> do
             when (n < 0) (Left ("negative loop count " ++ show n))
             when (Map.member iv tenv) (Left ("loop variable shadows " ++ iv))
             when (iv `elem` concatMap stmtWrites body) (Left ("loop variable " ++ iv ++ " modified in loop body"))
-            checkStmts fenv allowPrint (Map.insert iv (TInt KInt) tenv) True False False body
+            checkStmts fenv allowPrint (Map.insert iv (TInt KInt) tenv) True False False labels body
           SSwitch c cases def -> do
             checkE fenv tenv "switch condition" c
             pk <- case decay (exprType c) of
@@ -240,19 +240,17 @@ checkProgram t (Program fs gs vs ss) = do
             let vs = [v | Just v <- vals]
             when (any (not . inRange t pk) vs) (Left "case value out of range of promoted type")
             when (length (nub (map (convertTo t pk) vs)) /= length vs) (Left "duplicate case value")
-            forM_ cases $ \(_, body) -> checkStmts fenv allowPrint tenv inLoop True False body
-            checkStmts fenv allowPrint tenv inLoop True False def
+            forM_ cases $ \(_, body) -> checkStmts fenv allowPrint tenv inLoop True False labels body
+            checkStmts fenv allowPrint tenv inLoop True False labels def
           SWhile c body -> do
             checkCond "while" c
-            checkStmts fenv allowPrint tenv True False False body
+            checkStmts fenv allowPrint tenv True False False labels body
           SDoWhile body c -> do
-            checkStmts fenv allowPrint tenv True False False body
+            checkStmts fenv allowPrint tenv True False False labels body
             checkCond "do-while" c
           SBreak -> unless (inLoop || inSwitch) (Left "break outside loop or switch")
           SContinue -> unless inLoop (Left "continue outside loop")
-          SGoto lab -> do
-            unless stmtTop (Left "goto not at top level")
-            unless (lab `elem` labels) (Left ("goto to unknown label " ++ lab))
+          SGoto lab -> unless (lab `elem` labels) (Left ("goto to unknown label " ++ lab))
           SLabel _ s -> do
             unless stmtTop (Left "label not at top level")
             checkStmt False labels s
@@ -556,26 +554,50 @@ repairStmtsL2C t fenv0 tenv mem0 ss0 = goIdx 0 fenv0 mem0 Map.empty [] 0
       | otherwise = case ss0 !! pc of
           SGoto lab -> case findIndex (labelIs lab) ss0 of
             Just j -> goIdx j fenv mem done evs (steps + 1)
-            Nothing -> Left ("goto to unknown label " ++ lab)
+            Nothing -> finish fenv mem (Map.insert pc (SGoto lab) done) evs (CGoto lab)
           SBreak -> finish fenv mem (Map.insert pc SBreak done) evs CBreak
           SContinue -> finish fenv mem (Map.insert pc SContinue done) evs CContinue
-          SLabel lab s -> do
+          SLabel lab s0 -> do
+            let s = case Map.lookup pc done of
+                  Just (SLabel _ cur) -> cur
+                  _ -> s0
             (fenv1, mem1, ss', ev1, ctrl) <- repairStmtsL2C t fenv tenv mem [s]
             let s' = case ss' of
                   (x : _) -> x
                   [] -> s
                 done' = Map.insert pc (SLabel lab s') done
                 evs' = reverse ev1 ++ evs
-            if ctrl == CNormal then goIdx (pc + 1) fenv1 mem1 done' evs' (steps + 1) else finish fenv1 mem1 done' evs' ctrl
+            case ctrl of
+              CNormal -> goIdx (pc + 1) fenv1 mem1 done' evs' (steps + 1)
+              CGoto lab -> case findIndex (labelIs lab) ss0 of
+                Just j -> goIdx j fenv1 mem1 done' evs' (steps + 1)
+                Nothing -> finish fenv1 mem1 done' evs' (CGoto lab)
+              other -> finish fenv1 mem1 done' evs' other
           s -> case Map.lookup pc done of
             Just s' -> do
-              (mem1, _) <- evalStmtsWith t fenv tenv mem [s']
-              goIdx (pc + 1) fenv mem1 done evs (steps + 1)
+              -- Re-repair on each visit: a backward goto reaches this
+              -- statement with different values than its first repair saw.
+              -- (Level-2 forms are unconditionally safe, so the latest
+              -- repaired version is safe for earlier visits too.)
+              (fenv1, mem1, s'', ev1, ctrl) <- repairOne fenv mem s'
+              let done' = Map.insert pc s'' done
+                  evs' = reverse ev1 ++ evs
+              case ctrl of
+                CNormal -> goIdx (pc + 1) fenv1 mem1 done' evs' (steps + 1)
+                CGoto lab -> case findIndex (labelIs lab) ss0 of
+                  Just j -> goIdx j fenv1 mem1 done' evs' (steps + 1)
+                  Nothing -> finish fenv1 mem1 done' evs' (CGoto lab)
+                other -> finish fenv1 mem1 done' evs' other
             Nothing -> do
               (fenv1, mem1, s', ev1, ctrl) <- repairOne fenv mem s
               let done' = Map.insert pc s' done
                   evs' = reverse ev1 ++ evs
-              if ctrl == CNormal then goIdx (pc + 1) fenv1 mem1 done' evs' (steps + 1) else finish fenv1 mem1 done' evs' ctrl
+              case ctrl of
+                CNormal -> goIdx (pc + 1) fenv1 mem1 done' evs' (steps + 1)
+                CGoto lab -> case findIndex (labelIs lab) ss0 of
+                  Just j -> goIdx j fenv1 mem1 done' evs' (steps + 1)
+                  Nothing -> finish fenv1 mem1 done' evs' (CGoto lab)
+                other -> finish fenv1 mem1 done' evs' other
     labelIs lab = \case
       SLabel l _ -> l == lab
       _ -> False
@@ -960,6 +982,7 @@ genProgram t cfg = do
       where
         go fm _ _ acc evs mut 0 = pure (Right (fm, reverse acc, evs, mut))
         go fm ve li acc evs mut remN = do
+          let counters = [(x, k) | (x, k) <- assignable, k `elem` [KInt, KUInt, KLong, KULong, KLLong, KULLong, KShort, KUShort]]
           choice <-
             frequency
               [ (4, pure (0 :: Int))
@@ -969,6 +992,9 @@ genProgram t cfg = do
               , (if null arrList then 0 else 3, pure 4)
               , (if null ptrList then 0 else 3, pure 5)
               , (if null ptrList then 0 else 2, pure 6)
+              , (3, pure 7)
+              , (if null counters then 0 else 2, pure 8)
+              , (2, pure 9)
               ]
           case choice of
             0 ->
@@ -1026,7 +1052,7 @@ genProgram t cfg = do
                 Right (e, fm', ev) -> case evalStmtsWith t fm' te ve [SDerefAssign p e] of
                   Left err -> pure (Left err)
                   Right (ve', _) -> go fm' ve' li (SDerefAssign p e : acc) (evs ++ ev) (p : mut) (remN - 1)
-            _ -> do
+            6 -> do
               (p, pk) <- elements ptrList
               pe0 <- genPtrTarget eenv {envDepth = 2} pk
               case repairExprL2 t fm te ve pe0 of
@@ -1034,6 +1060,117 @@ genProgram t cfg = do
                 Right (pe, fm', ev1) -> case evalStmtsWith t fm' te ve [SPtrAssign p pe] of
                   Left err -> pure (Left err)
                   Right (ve', _) -> go fm' ve' li (SPtrAssign p pe : acc) (evs ++ ev1) (p : mut) (remN - 1)
+            7 -> do
+              -- switch: dense, sparse or negative case values in the promoted
+              -- type's range, bodies with optional break (fallthrough).
+              let genCaseBody = do
+                    nb <- choose (1, 2)
+                    mbs <- sequence <$> replicateM nb (genRawStmt eenv fenv assignable arrList ptrList te)
+                    brk <- frequency [(1, pure True), (1, pure False)]
+                    pure $ case mbs of
+                      Left err -> Left err
+                      Right bs -> Right (bs, brk)
+                  initBreak = \case
+                    (bs, True) -> bs ++ [SBreak]
+                    (bs, False) -> bs
+              mcond <- genChecked eenv fenv te 1 2
+              case mcond of
+                Left err -> pure (Left err)
+                Right condE -> do
+                  let pk = case decay (exprType condE) of
+                        TInt k -> promote t k
+                        _ -> KInt
+                  nCases <- choose (2, 4 :: Int)
+                  mode <- choose (0, 2 :: Int)
+                  vals0 <-
+                    case mode of
+                      0 -> take nCases <$> shuffle [max (kindMin t pk) (-8) .. min (kindMax t pk) 12]
+                      1 -> do
+                        vs <- replicateM (2 * nCases) (genValueIn (kindMin t pk) (kindMax t pk))
+                        pure (take nCases (nub vs))
+                      _ -> do
+                        vs <- replicateM (2 * nCases) (genValueIn (kindMin t pk) (min (kindMax t pk) 4))
+                        pure (take nCases (nub vs))
+                  let vals = vals0 ++ [v | v <- [kindMin t pk .. min (kindMax t pk) 12], v `notElem` vals0]
+                      chosen = take nCases vals
+                  bodies <- mapM (\_ -> genCaseBody) chosen
+                  hasDef <- frequency [(2, pure True), (1, pure False)]
+                  mdef <- if hasDef then genCaseBody else pure (Right ([], False))
+                  case (sequence bodies, mdef) of
+                    (Left err, _) -> pure (Left err)
+                    (_, Left err) -> pure (Left err)
+                    (Right caseBs, Right defPair) ->
+                      let stmt = SSwitch condE (zip (map (constExpr t pk) chosen) (map initBreak caseBs)) (initBreak defPair)
+                       in case repairStmtsL2 t fm te ve [stmt] of
+                            Left err -> pure (Left err)
+                            Right (fm', ve', [stmt'], ev1) -> go fm' ve' li (stmt' : acc) (evs ++ ev1) (stmtWrites stmt' ++ mut) (remN - 1)
+                            Right _ -> pure (Left "unexpected repair result for switch")
+            8 -> do
+              -- while / do-while over a dedicated counter the body cannot touch.
+              (x, xk) <- elements counters
+              isDo <- frequency [(1, pure True), (1, pure False)]
+              n <- choose (2, 5 :: Int)
+              let assignable' = filter ((/= x) . fst) assignable
+                  ptrList' = [(p, k) | (p, k) <- ptrList, k /= xk]
+                  eenv' =
+                    eenv
+                      { envMutable = filter ((/= x) . fst) (envMutable eenv)
+                      , envVars = [(v, ty) | (v, ty) <- envVars eenv, ty /= TPtr (TInt xk), v /= x]
+                      }
+                  incrStmt = SAssign x (binary t Add (Expr (TInt xk) (Var x)) (lit t KInt 1))
+                  condE = binary t Lt (Expr (TInt xk) (Var x)) (lit t KInt (toInteger n))
+                  initStmt = SAssign x (lit t KInt 0)
+              nb <- choose (1, 3)
+              mbs <- sequence <$> replicateM nb (genRawStmt eenv' fenv assignable' arrList ptrList' te)
+              case mbs of
+                Left err -> pure (Left err)
+                Right body0 ->
+                  let loopStmt = if isDo then SDoWhile (body0 ++ [incrStmt]) condE else SWhile condE (body0 ++ [incrStmt])
+                      pattern = [initStmt, loopStmt]
+                   in case repairStmtsL2 t fm te ve pattern of
+                        Left err -> pure (Left err)
+                        Right (fm', ve', pattern', ev1) -> go fm' ve' li (reverse pattern' ++ acc) (evs ++ ev1) (concatMap stmtWrites pattern' ++ mut) (remN - 1)
+            _ -> do
+              -- goto: forward over skipped statements, or a backward
+              -- counter loop labelled at its first body statement.
+              lab <- pure ("L" ++ show li)
+              backward <- frequency [(1, pure True), (1, pure False)]
+              if backward && not (null counters)
+                then do
+                  (x, xk) <- elements counters
+                  n <- choose (2, 4 :: Int)
+                  let assignable' = filter ((/= x) . fst) assignable
+                      ptrList' = [(p, k) | (p, k) <- ptrList, k /= xk]
+                      eenv' =
+                        eenv
+                          { envMutable = filter ((/= x) . fst) (envMutable eenv)
+                          , envVars = [(v, ty) | (v, ty) <- envVars eenv, ty /= TPtr (TInt xk), v /= x]
+                          }
+                      incrStmt = SAssign x (binary t Add (Expr (TInt xk) (Var x)) (lit t KInt 1))
+                      condE = binary t Lt (Expr (TInt xk) (Var x)) (lit t KInt (toInteger n))
+                      initStmt = SAssign x (lit t KInt 0)
+                  nb <- choose (1, 3)
+                  mbs <- sequence <$> replicateM nb (genRawStmt eenv' fenv assignable' arrList ptrList' te)
+                  case mbs of
+                    Left err -> pure (Left err)
+                    Right (b1 : bs) ->
+                      let pattern = [initStmt, SLabel lab b1] ++ bs ++ [incrStmt, SIf condE [SGoto lab] []]
+                       in case repairStmtsL2 t fm te ve pattern of
+                            Left err -> pure (Left err)
+                            Right (fm', ve', pattern', ev1) -> go fm' ve' (li + 1) (reverse pattern' ++ acc) (evs ++ ev1) (concatMap stmtWrites pattern' ++ mut) (remN - 1)
+                    Right [] -> pure (Left "empty goto body")
+                else do
+                  nSkip <- choose (1, 2)
+                  mskip <- sequence <$> replicateM nSkip (genRawStmt eenv fenv assignable arrList ptrList te)
+                  mhead <- genRawStmt eenv fenv assignable arrList ptrList te
+                  case (mskip, mhead) of
+                    (Right skipped, Right headStmt) ->
+                      let pattern = [SGoto lab] ++ skipped ++ [SLabel lab headStmt]
+                       in case repairStmtsL2 t fm te ve pattern of
+                            Left err -> pure (Left err)
+                            Right (fm', ve', pattern', ev1) -> go fm' ve' (li + 1) (reverse pattern' ++ acc) (evs ++ ev1) (concatMap stmtWrites pattern' ++ mut) (remN - 1)
+                    (Left err, _) -> pure (Left err)
+                    (_, Left err) -> pure (Left err)
 
 -- | Probes: every subexpression of the runnable program's (repaired)
 -- expressions, plus some unevaluated expressions over pointers and arrays.

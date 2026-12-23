@@ -499,8 +499,8 @@ evalStmtsFuel t fuel fenv tenv mem0 mfn ss0 = runList tenv mem0 ss0
                 CNormal -> go acc' mem1 (pc + 1) (steps + 1)
                 CGoto lab -> case findLabel lab ss of
                   Just j -> go acc' mem1 j (steps + 1)
-                  Nothing -> Right (mem1, acc', CGoto lab)
-                other -> Right (mem1, acc', other)
+                  Nothing -> Right (mem1, reverse acc', CGoto lab)
+                other -> Right (mem1, reverse acc', other)
         findLabel lab ss = goIdx 0
           where
             goIdx j
@@ -625,8 +625,8 @@ evalStmtsFuel t fuel fenv tenv mem0 mfn ss0 = runList tenv mem0 ss0
               | otherwise = do
                   (m1, o1, ctrl) <- first (wrapS (AtStmt i . SubDefault)) (runList tenvL m0 def)
                   case ctrl of
-                    CBreak -> Right (m1, reverse o1 ++ acc, CNormal)
-                    other -> Right (m1, reverse o1 ++ acc, other)
+                    CBreak -> Right (m1, reverse acc ++ o1, CNormal)
+                    other -> Right (m1, reverse acc ++ o1, other)
         case matched of
           j : _ -> execFrom mem1 [] j
           [] -> execFrom mem1 [] (length cases)

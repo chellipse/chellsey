@@ -316,6 +316,7 @@ genDeref env ptrsK arrsK mutK k = do
 hasPtrTarget :: Env -> IntKind -> Bool
 hasPtrTarget env k =
   any (\(_, k') -> k' == k) (envMutable env)
+    || any (\(_, ty) -> ty == TInt k) (envVars env)
     || any (\(_, ty) -> baseKindOfC ty == Just k && not (null (arrayDims ty))) (envVars env)
     || any (\(_, ty) -> ty == TPtr (TInt k)) (envVars env)
 
@@ -328,6 +329,7 @@ genPtrTarget env k = do
   let ty = TInt k
       pty = TPtr ty
       scalars = [x | (x, k') <- envMutable env, k' == k]
+      scalarsAll = [x | (x, TInt k') <- envVars env, k' == k, not (isLoopVarName x)]
       arrs = arraysOfKind env k
       arrs1 = [(a, n) | (a, [n]) <- arrs]
       ptrs = [p | (p, TPtr (TInt k')) <- envVars env, k' == k]
@@ -335,8 +337,45 @@ genPtrTarget env k = do
         filter
           ((> 0) . fst)
           [ (if null scalars then 0 else 4, Expr pty . AddrOf <$> elements scalars)
+          , (if null scalars && not (null scalarsAll) then 1 else 0, Expr pty . AddrOf <$> elements scalarsAll)
           , (if null arrs1 then 0 else 3, do (a, n) <- elements arrs1; pure (Expr (TArray ty n) (Var a)))
           , (if null arrs then 0 else 3, arrayElemPtr env k =<< elements arrs)
+          , (if null ptrs then 0 else 2, Expr pty . Var <$> elements ptrs)
+          ]
+  frequency choices
+
+-- | Generator loop variables are named @k<N>@ or @f<I>k<N>@; never form a
+-- pointer to one (a callee storing through it would change trip counts
+-- the counted-loop interpreter does not model).
+isLoopVarName :: String -> Bool
+isLoopVarName n =
+  let r = reverse n
+      ds = dropWhile (\c -> c >= '0' && c <= '9') r
+   in length ds < length n && not (null ds) && head ds == 'k'
+
+-- | A read-free pointer of type @TInt k *@: address of any scalar of kind
+-- @k@, decay of a 1-D array, literal first row of a 2-D array, or an
+-- existing pointer variable. Used for call arguments in unsequenced
+-- positions, where the usual targets may all have been excluded.
+genPtrTargetPure :: Env -> IntKind -> Gen Expr
+genPtrTargetPure env k = do
+  let ty = TInt k
+      pty = TPtr ty
+      scalarsAll = [x | (x, TInt k') <- envVars env, k' == k, not (isLoopVarName x)]
+      arrs1 = [(a, n) | (a, [n]) <- arraysOfKind env k]
+      arrs2 = [(a, n1, n2) | (a, [n1, n2]) <- arraysOfKind env k]
+      ptrs = [p | (p, TPtr (TInt k')) <- envVars env, k' == k]
+      choices =
+        filter
+          ((> 0) . fst)
+          [ (if null scalarsAll then 0 else 4, Expr pty . AddrOf <$> elements scalarsAll)
+          , (if null arrs1 then 0 else 3, do (a, n) <- elements arrs1; pure (Expr (TArray ty n) (Var a)))
+          , ( if null arrs2 then 0 else 2
+            , do
+                (a, n1, n2) <- elements arrs2
+                idx <- genLiteralOfValue (noEffects env) KInt 0
+                pure (Expr (TArray ty n2) (Index a [n1, n2] [idx]))
+            )
           , (if null ptrs then 0 else 2, Expr pty . Var <$> elements ptrs)
           ]
   frequency choices
@@ -404,7 +443,7 @@ genCall env fs0 = do
     genArg aenv (TInt pk) = do
       ak <- frequency [(1, pure pk), (1, genKind)]
       genInt aenv ak
-    genArg aenv (TPtr (TInt pk)) = genPtrTarget aenv pk
+    genArg aenv (TPtr (TInt pk)) = genPtrTargetPure aenv pk
     genArg _ ty = error ("genCall: unsupported param " ++ show ty)
     genArgs _ [] = pure []
     genArgs aenv ps
@@ -416,8 +455,16 @@ genCall env fs0 = do
             else do
               effArg <- genArg aenv (ps !! effIdx)
               let otherEnv = otherSideEnv aenv effArg
+                  -- Pointer arguments are read-free formations; generate them
+                  -- from the full environment (pure choices only), not the
+                  -- excluded other-side environment.
+                  ptrEnv = aenv {envAllowEffects = False, envMutable = [], envAllowDeref = False}
               mapM
-                (\(i, pty) -> if i == effIdx then pure effArg else genArg otherEnv pty)
+                ( \(i, pty) ->
+                    if i == effIdx
+                      then pure effArg
+                      else genArg (case pty of TPtr _ -> ptrEnv; _ -> otherEnv) pty
+                )
                 (zip [0 ..] ps)
 
 genCastCall :: Env -> IntKind -> [(String, FuncSig)] -> Gen Expr
