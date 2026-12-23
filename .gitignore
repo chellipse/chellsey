@@ -8,5 +8,7 @@
 /.claude/
 # fuzz/fuzz.py: fetched corpora, sweep reports, materialized recipes, crash findings
 /fuzz/cache/
+# testing/projects.py: fetched project tarballs and their builds
+/testing/cache/
 /ci-logs/
 /fuzz/findings/

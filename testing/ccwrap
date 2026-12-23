@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Compiler driver wrapper for testing/projects.py: compile with chellsey,
+# link with gcc. Configure/make invoke $CC for both steps, and chellsey
+# only emits objects, so link steps (and driver queries it does not
+# implement) are delegated.
+#
+# CHELLSEY: compiler binary (default: <repo>/target/debug/chellsey,
+# relative to this script). REALGCC: linker driver (default: gcc).
+set -u
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+CHELLSEY="${CHELLSEY:-$SCRIPT_DIR/../target/debug/chellsey}"
+GCC="${REALGCC:-gcc}"
+args=("$@")
+
+# Driver query flags chellsey does not implement: let gcc answer.
+for a in "$@"; do
+  case "$a" in
+    -print-*|-dump*|-print-prog-name*|--version|-v|-###|-dumpspecs|-print-search-dirs)
+      exec "$GCC" "$@" ;;
+  esac
+done
+
+mode=link
+has_shared=0
+for a in "$@"; do
+  case "$a" in
+    -c) mode=compile ;;
+    -E) mode=preprocess ;;
+    -S) mode=assemble ;;
+    -shared) has_shared=1 ;;
+  esac
+done
+
+# Flags forwarded to chellsey compile steps (drop linker-only and
+# flags chellsey rejects; gcc still gets the full set at link time).
+keep_for_compile() {
+  case "$1" in
+    -O*|-g*|-std=*|-I*|-D*|-U*|-iquote*|-isystem*|-idirafter*|--sysroot=*|-nostdinc|-undef|-ansi|-trigraphs|-w|-Wall|-Wextra|-Wno-*|-Werror*|-pedantic*|-fPIC|-fpic|-fPIE|-fpie|-fno-pic|-pthread|-include*|-imacros*)
+      return 0 ;;
+    -I|-D|-U|-include|-imacros|-isystem|-iquote|-idirafter) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+compile_one() {
+  local src="$1" out="$2"; shift 2
+  local cargs=()
+  local skip=0
+  for a in "$@"; do
+    if [ $skip -eq 1 ]; then cargs+=("$a"); skip=0; continue; fi
+    if [ $skip -eq 2 ]; then skip=0; continue; fi
+    case "$a" in
+      -I|-D|-U|-include|-imacros|-isystem|-iquote|-idirafter) cargs+=("$a"); skip=1 ;;
+      -o|-MF|-MT|-Mq|-Xlinker|-Xcompiler|-Xassembler) skip=2 ;;
+      -c|-MD|-MMD|-MP|-M|-MM) ;;
+      -l*|-L*|-Wl,*|-shared|-static|-pie|-no-pie|-rdynamic|-s|-dumpmachine) ;;
+      *) if keep_for_compile "$a"; then cargs+=("$a"); fi ;;
+    esac
+  done
+  if [ "$has_shared" = 1 ]; then cargs+=(-fPIC); fi
+  "$CHELLSEY" "${cargs[@]}" "$src" -c -o "$out"
+}
+
+if [ "$mode" = compile ]; then
+  exec "$CHELLSEY" "$@"
+elif [ "$mode" = preprocess ] || [ "$mode" = assemble ]; then
+  exec "$CHELLSEY" "$@"
+fi
+
+# Link mode: split inputs into sources vs objects/libs.
+srcs=(); linkargs=(); out="a.out"; prev=""
+declare -a linkargs=()
+i=0
+while [ $i -lt ${#args[@]} ]; do
+  a="${args[$i]}"
+  if [ "$prev" = "-o" ]; then out="$a"; prev=""; i=$((i+1)); continue; fi
+  case "$a" in
+    -o) prev="-o" ;;
+    -o*) out="${a#-o}" ;;
+    *.c|*.cc|*.cpp|*.C|*.s|*.S)
+      if [ -f "$a" ]; then srcs+=("$a"); else linkargs+=("$a"); fi ;;
+    *) linkargs+=("$a") ;;
+  esac
+  i=$((i+1))
+done
+
+if [ ${#srcs[@]} -eq 0 ]; then
+  exec "$GCC" "${linkargs[@]}" -o "$out"
+fi
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+objs=()
+n=0
+for s in "${srcs[@]}"; do
+  o="$tmpdir/obj$n.o"; n=$((n+1))
+  if ! compile_one "$s" "$o" "${args[@]}"; then exit 1; fi
+  objs+=("$o")
+done
+# Objects compiled above go first (sources precede libraries in
+# practice). No `exec` here: the EXIT trap must remove the temp dir.
+"$GCC" "${objs[@]}" "${linkargs[@]}" -o "$out"
+exit $?
