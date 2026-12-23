@@ -493,7 +493,7 @@ genFuncStmts t prefix env fenv assignable ptrList tenv allowLoop = go (0 :: Int)
           else frequency [(if null ptrList then 0 else 2, pure True), (3, pure False)]
       if useDeref
         then do
-          let mcands = [(Expr fk (Member base f), fk) | (base, bty) <- memberBases eenv, (f, fk@(TInt _)) <- fieldsOf (pointeeOf bty)]
+          let mcands = [(Expr (TInt fk) (Member base f), fk) | (base, bty) <- memberBases eenv, (f, fty) <- fieldsOf (pointeeOf bty), Just fk <- [fieldValueKind t fty]]
           useMember <- frequency [(if null mcands then 0 else 1, pure True), (1, pure False)]
           if useMember && not (null mcands)
             then do
@@ -852,9 +852,16 @@ fieldInitStmts :: Env -> Expr -> CType -> Gen [Stmt]
 fieldInitStmts env0 base ty0 = go base ty0
   where
     t = envTarget env0
+    memberValueTy = \case
+      TBitField (TInt k) w -> TInt (bfPromotedKind t k w)
+      fty -> fty
     go prefix = \case
-      TStruct fs -> concat <$> mapM (\(f, fty) -> go (Expr fty (Member prefix f)) fty) fs
-      TUnion fs -> concat <$> mapM (\(f, fty) -> go (Expr fty (Member prefix f)) fty) fs
+      TStruct fs -> concat <$> mapM (\(f, fty) -> go (Expr (memberValueTy fty) (Member prefix f)) fty) fs
+      TUnion fs -> concat <$> mapM (\(f, fty) -> go (Expr (memberValueTy fty) (Member prefix f)) fty) fs
+      TBitField (TInt k) _ -> do
+        v <- frequency [(6, genValue t k), (1, genValue t KLLong)]
+        ie <- genInitializer env0 v
+        pure [SLvalueAssign prefix ie]
       TArray e n ->
         let dims = arrayDims (exprType prefix)
          in concat <$> forM [0 .. n - 1] (\j -> go (Expr e (Index prefix dims [lit t KInt j])) e)
@@ -1042,13 +1049,15 @@ genProgram t cfg = do
                     | (p, pk) <- ptrList
                     ]
                   structPrints =
-                    [ SPrint (Expr fty (Member (Expr sty (Var nm)) f))
+                    [ SPrint (Expr (TInt fk) (Member (Expr sty (Var nm)) f))
                     | (nm, sty) <- structVarsAll
-                    , (f, fty@(TInt _)) <- fieldsOf sty
+                    , (f, fty) <- fieldsOf sty
+                    , Just fk <- [fieldValueKind t fty]
                     ]
-                      ++ [ SPrint (Expr fty (Member (Expr sty (Index (Expr (TArray sty n) (Var a)) [n] [lit t KInt 0])) f))
+                      ++ [ SPrint (Expr (TInt fk) (Member (Expr sty (Index (Expr (TArray sty n) (Var a)) [n] [lit t KInt 0])) f))
                          | (a, sty, n) <- structArrsAll
-                         , (f, fty@(TInt _)) <- fieldsOf sty
+                         , (f, fty) <- fieldsOf sty
+                         , Just fk <- [fieldValueKind t fty]
                          ]
                   prog = Program funcs1 globals vars (structInitStmts ++ arrInitStmts ++ stmts ++ scalarPrints ++ arrPrints ++ ptrPrints ++ structPrints)
               probe <- genProbeProgram env prog
@@ -1144,7 +1153,7 @@ genProgram t cfg = do
                 , let others = [x | (x, ty) <- envVars eenv, ty == sty, x /= nm] ++ [x | (x, ty) <- envVars eenv, ty == TPtr sty] ++ [x | (x, TArray ety _) <- envVars eenv, ety == sty]
                 , not (null others)
                 ]
-              memberAssignCands = [(Expr fk (Member base f), fk) | (base, bty) <- memberBases eenv, (f, fk@(TInt _)) <- fieldsOf (pointeeOf bty)]
+              memberAssignCands = [(Expr (TInt fk) (Member base f), fk) | (base, bty) <- memberBases eenv, (f, fty) <- fieldsOf (pointeeOf bty), Just fk <- [fieldValueKind t fty]]
           choice <-
             frequency
               [ (4, pure (0 :: Int))
@@ -1354,7 +1363,20 @@ genProgram t cfg = do
                   eenvRhs = case rootVar of
                     Just rv -> eenv {envVars = filter ((/= rv) . fst) (envVars eenv), envMutable = filter ((/= rv) . fst) (envMutable eenv)}
                     Nothing -> eenv
-              mrhs <- genChecked eenvRhs fenv te 1 (max 1 (cfgMaxDepth cfg - 1))
+              -- Sometimes a compound-style update @lhs = lhs op rhs@ (the
+              -- plain-assignment spelling of @lhs op= rhs@, which the AST
+              -- has no node for on members): the read of @lhs@ in the rhs
+              -- is sequenced before the store, and the other operand is
+              -- pure and cannot touch the root variable. This exercises
+              -- bit-field read-modify-write as well as plain member stores.
+              compound <- frequency [(3, pure False), (2, pure True)]
+              mrhs <-
+                if compound
+                  then do
+                    op <- elements [Mul, Div, Mod, Add, Sub, Shl, Shr, BitAnd, BitXor, BitOr]
+                    moth <- genChecked ((withoutPtrCalls eenvRhs) {envAllowEffects = False}) fenv te 1 (max 1 (cfgMaxDepth cfg - 1))
+                    pure (fmap (binary t op lhs) moth)
+                  else genChecked eenvRhs fenv te 1 (max 1 (cfgMaxDepth cfg - 1))
               case mrhs of
                 Left err -> pure (Left err)
                 Right rhsE -> case repairStmtsL2 t fm te ve [SLvalueAssign lhs rhsE] of
@@ -1393,7 +1415,24 @@ genProbeProgram env prog = do
     ty <- elements (map TInt [KInt, KLong, KULong] ++ pointerTypes penv)
     depth <- choose (1, 4)
     genExpr penv {envDepth = depth} ty
-  let subs = [s | e <- progExprs prog ++ extra, (_, s) <- universe e]
+  let subs = [s | e <- progExprs prog ++ extra, (_, s) <- universe e, not (isBfProbeExcluded s)]
+      -- gcc's _Generic on a bare bit-field (or unary op on one) does not
+      -- report the promoted type for rank>=int declared kinds, so those
+      -- nodes are excluded from the probe set (their parents still match).
+      isBfProbeExcluded e@(Expr _ n) = case n of
+        Member base f -> isBitFieldOfBase base f
+        Unary _ (Expr _ (Member base f)) -> isBitFieldOfBase base f
+        Comma _ r -> containsBfNotFull r
+        _ -> containsWideBf e
+        where
+          containsBfNotFull x = any (\(_, e) -> case e of Expr _ (Member b f) -> isBitFieldOfBase b f; _ -> False) (universe x)
+          containsWideBf x = any (\(_, e) -> case e of Expr _ (Member b f) -> isWideBfOfBase b f; _ -> False) (universe x)
+          isWideBfOfBase base f = case fieldTypeOf (pointeeOf (decay (exprType base))) f of
+            Just (TBitField (TInt dk) w) -> bfPromotedKind (envTarget env) dk w == dk && w < toInteger (intBits (envTarget env) dk)
+            _ -> False
+      isBitFieldOfBase base f = case fieldTypeOf (pointeeOf (decay (exprType base))) f of
+        Just (TBitField _ _) -> True
+        _ -> False
   pure (ProbeProgram (progFuncs prog) vars (nub subs))
 
 -- | The static type each probe should report: its type after lvalue
@@ -1536,6 +1575,7 @@ collectFromType = \case
   sty@(TUnion fs) -> sty : concatMap (collectFromType . snd) fs
   TPtr e -> collectFromType e
   TArray e _ -> collectFromType e
+  TBitField e _ -> collectFromType e
   TInt _ -> []
 
 -- | Definition documents for the given source types' struct/union types,

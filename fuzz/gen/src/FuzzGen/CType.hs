@@ -291,17 +291,21 @@ fieldLayoutOf t ty name = lookup name [(n, (o, b, w, fty)) | (n, o, b, w, fty) <
     (_, _, layoutOffsets) = structLayout t ty
 
 -- | The integer kind a bit-field value promotes to in expressions (gcc's
--- choice, probed): _Bool and sub-int kinds promote as usual; unsigned int
--- bit-fields narrower than 32 bits whose values all fit in int promote to
--- int; everything else keeps its declared kind. (Unsigned long/long long
--- bit-fields are not generated: gcc's load sign-extension for them is a
--- quirk we deliberately do not model.)
+-- choice, probed by _Generic on promoted contexts): to int whenever int
+-- can represent all values of the bit-field (width-based: signed width
+-- <=31 or unsigned width <=31 on x86-64), otherwise the declared kind.
+-- (Unsigned long/long long bit-fields are not generated: gcc's load
+-- sign-extension for them in operations is a quirk we do not model.)
 bfPromotedKind :: Target -> IntKind -> Integer -> IntKind
 bfPromotedKind t k w
-  | k == KBool = KInt
-  | rank k < rank KInt = promote t k
-  | k == KUInt && w < toInteger (intBits t KInt) = KInt
+  | fitsInInt = KInt
   | otherwise = k
+  where
+    (lo, hi)
+      | k == KBool = (0, 1)
+      | isSigned t k = (-(2 ^ (w - 1)), 2 ^ (w - 1) - 1)
+      | otherwise = (0, 2 ^ w - 1)
+    fitsInInt = kindMin t KInt <= lo && hi <= kindMax t KInt
 
 -- | The kind of a field's value when read (declared kind for ordinary
 -- fields, promoted kind for bit-fields); Nothing for non-scalar fields.

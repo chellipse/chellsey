@@ -74,7 +74,16 @@ infer t fenv env path (Expr _ node) = case node of
       _ -> bad ("cast from " ++ show ta ++ " to " ++ show (tnType tn))
   Comma a b -> operand 0 a >> operand 1 b
   SizeofType tn -> either bad (const (Right sizeT)) (checkTypeName tn)
-  SizeofExpr a -> infer t fenv env (path ++ [0]) a >> Right sizeT
+  SizeofExpr a -> do
+    when (isBitFieldOperand a) (bad "sizeof applied to a bit-field")
+    infer t fenv env (path ++ [0]) a >> Right sizeT
+    where
+      isBitFieldOperand (Expr _ (Member base field)) = case infer t fenv env (path ++ [0]) base of
+        Right tb -> case fieldTypeOf (case decay tb of TPtr st -> st; st -> st) field of
+          Just (TBitField _ _) -> True
+          _ -> False
+        Left _ -> False
+      isBitFieldOperand _ = False
   Call f args -> case Map.lookup f fenv of
     Nothing -> bad ("unbound function " ++ f)
     Just (FuncSig ret ps) -> do

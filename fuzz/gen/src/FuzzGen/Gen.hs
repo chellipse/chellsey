@@ -216,7 +216,7 @@ genInt env k
       , (if k == KInt then if eff then 3 else 1 else 0, genLogical sub)
       , (if k == KInt then 1 else 0, node . Unary LogNot <$> (genKind >>= genInt sub))
       , (if k == KULong then 1 else 0, node . SizeofType <$> genTypeName 2)
-      , (if k == KULong then 1 else 0, node . SizeofExpr <$> (genKind >>= genInt (noEffects sub)))
+      , (if k == KULong then 1 else 0, node . SizeofExpr <$> (genKind >>= genSizeofOperand (noEffects sub)))
       , (if k == KLong && not (null ptrs) then 2 else 0, genPtrDiff sub ptrs)
       , (if k == KInt && not (null ptrs) then 2 else 0, genPtrTest sub ptrs)
       , (if k == KULong && not (null ptrs) then 1 else 0, genSizeofPtr sub ptrs)
@@ -329,12 +329,16 @@ genDeref env ptrsK arrsK mutK k = do
   pe <- frequency choices
   pure (Expr ty (Deref pe))
 
--- | Is there any object of element kind @k@ a pointer could be formed to?
+-- | Is there any object of element kind @k@ a read-free pointer could be
+-- formed to (exactly the targets 'genPtrTargetPure' can pick: a non-loop
+-- scalar variable, a 1-D/2-D array decay or its first row, or a pointer
+-- variable)? Call arguments are generated read-free, so the call
+-- feasibility predicate must match this, not the wider 'genPtrTarget'
+-- targets (which include loop variables a callee must never store to).
 hasPtrTarget :: Env -> IntKind -> Bool
 hasPtrTarget env k =
-  any (\(_, k') -> k' == k) (envMutable env)
-    || any (\(_, ty) -> ty == TInt k) (envVars env)
-    || any (\(_, ty) -> baseKindOfC ty == Just k && not (null (arrayDims ty))) (envVars env)
+  any (\(x, ty) -> case ty of TInt k' -> k' == k && not (isLoopVarName x); _ -> False) (envVars env)
+    || any (\(_, ty) -> baseKindOfC ty == Just k && length (arrayDims ty) `elem` [1, 2]) (envVars env)
     || any (\(_, ty) -> ty == TPtr (TInt k)) (envVars env)
 
 -- | Generate a guaranteed-dereferenceable pure pointer expression of type
@@ -419,11 +423,19 @@ genStructTypeD denyBool0 depth = do
     -- would read it back defined). In structs a _Bool field is only ever
     -- written through _Bool stores, so it stays canonical.
     genKindFor denyBool = frequency [(1, pure k) | k <- allKinds, not denyBool || k /= KBool]
+    -- Bit-field kinds we generate: no unsigned long/long long (gcc's load
+    -- sign-extension quirk for wide unsigned bit-fields, probed), _Bool
+    -- only width 1, widths 1..63 and at most the declared type's width.
+    genBitField denyBool = do
+      k <- elements [k | k <- [KBool, KChar, KSChar, KUChar, KShort, KUShort, KInt, KUInt, KLong, KLLong], not denyBool || k /= KBool]
+      w <- if k == KBool then pure 1 else choose (1, min 63 (toInteger (intBits x86_64 k)))
+      pure (TBitField (TInt k) w)
     genFieldType denyBool d
-      | d <= 0 = TInt <$> genKindFor denyBool
+      | d <= 0 = frequency [(5, TInt <$> genKindFor denyBool), (2, genBitField denyBool)]
       | otherwise =
           frequency
             [ (5, TInt <$> genKindFor denyBool)
+            , (2, genBitField denyBool)
             , (1, do ek <- genKindFor denyBool; n <- choose (2, 4); pure (TArray (TInt ek) n))
             , (1, genStructTypeD denyBool d)
             ]
@@ -451,13 +463,15 @@ pointeeOf :: CType -> CType
 pointeeOf (TPtr sty) = sty
 pointeeOf sty = sty
 
--- | (base, field) pairs whose field has integer kind @k@. Arrow bases are
--- dereferences, so they are only offered where dereference is allowed.
-memberCandidates :: Env -> IntKind -> [(Expr, String)]
+-- | (base, field, value kind) triples whose field reads as kind @k@
+-- (bit-fields read as their promoted kind). Arrow bases are dereferences,
+-- so they are only offered where dereference is allowed.
+memberCandidates :: Env -> IntKind -> [(Expr, String, IntKind)]
 memberCandidates env k =
-  [ (base, f)
+  [ (base, f, fk)
   | (base, bty) <- memberBases env
-  , (f, TInt fk) <- fieldsOf (pointeeOf bty)
+  , (f, fty) <- fieldsOf (pointeeOf bty)
+  , Just fk <- [fieldValueKind (envTarget env) fty]
   , fk == k
   , envAllowDeref env || not (isPtrTy bty)
   ]
@@ -466,18 +480,10 @@ memberCandidates env k =
       TPtr _ -> True
       _ -> False
 
-genMember :: [(Expr, String)] -> Gen Expr
+genMember :: [(Expr, String, IntKind)] -> Gen Expr
 genMember cands = do
-  (base, f) <- elements cands
-  let k = case fieldKindOf base f of
-        Just kk -> kk
-        Nothing -> KInt
+  (base, f, k) <- elements cands
   pure (Expr (TInt k) (Member base f))
-  where
-    fieldKindOf base f = case pointeeOf (decay (exprType base)) of
-      sty -> case lookup f (fieldsOf sty) of
-        Just (TInt kk) -> Just kk
-        _ -> Nothing
 
 -- | A struct/union value of exactly type @sty@: a variable, a nested
 -- member, an array element, or (budget permitting) a call returning it.
@@ -493,7 +499,11 @@ genStructValue env sty = do
           ++ [ Expr sty (Index (Expr (TArray sty n) (Var a)) [n] [lit t KInt 0])
              | (a, TArray ety n) <- envVars env, ety == sty
              ]
-      calls = [(f, sig) | (f, sig) <- envFuncs env, fsRet sig == sty]
+      calls = [(f, sig) | (f, sig) <- envFuncs env, fsRet sig == sty, all paramSat (fsParams sig)]
+      paramSat (TPtr (TInt pk)) = hasPtrTarget env pk
+      paramSat (TPtr sty') = hasStructTarget env sty'
+      paramSat (TInt _) = True
+      paramSat sty' = isStructUnion sty' && hasStructTarget env sty'
   frequency $
     filter
       ((> 0) . fst)
@@ -511,6 +521,25 @@ hasStructTarget env sty =
   any (\(_, ty) -> ty == sty) (envVars env)
     || any (\(_, ty) -> ty == TPtr sty) (envVars env)
     || any (\(_, ty) -> case ty of TArray e _ -> e == sty; _ -> False) (envVars env)
+
+-- | Can a read-free argument of this type be formed in the given (possibly
+-- narrowed) environment, by a variable/array/pointer base alone (no call)?
+argSatIn :: Env -> CType -> Bool
+argSatIn e = \case
+  TInt _ -> True
+  TPtr (TInt pk) -> hasPtrTarget e pk
+  TPtr sty -> hasStructTarget e sty
+  sty -> isStructUnion sty && hasStructValueTarget e sty
+
+-- | A struct value base in the environment: a variable, a pointer's
+-- pointee, a nested member, or an array element (the bases of
+-- 'genStructValue', minus the call alternative).
+hasStructValueTarget :: Env -> CType -> Bool
+hasStructValueTarget e sty =
+  any (\(_, ty) -> ty == sty) (envVars e)
+    || any (\(_, ty) -> ty == TPtr sty) (envVars e)
+    || any (\(_, ty) -> isStructUnion ty && any (\(_, fty) -> fty == sty) (fieldsOf ty)) (envVars e)
+    || any (\(_, ty) -> case ty of TArray ety _ -> ety == sty; _ -> False) (envVars e)
 
 genIncDec :: [String] -> IntKind -> Gen Expr
 genIncDec mutK k =
@@ -607,13 +636,27 @@ genCall env fs0 = do
                       , envAllowDeref = False
                       , envVars = [(v, ty) | (v, ty) <- envVars aenv, v `notElem` excluded]
                       }
-              mapM
-                ( \(i, pty) ->
-                    if i == effIdx
-                      then pure effArg
-                      else genArg (if isPtrOrStruct pty then ptrEnv else otherEnv) pty
-                )
-                (zip [0 ..] ps)
+                  -- The narrowed environments may have excluded the only
+                  -- target of some other argument (e.g. the effectful arg
+                  -- writes the sole scalar a pointer argument could point
+                  -- at): fall back to all-pure arguments, which the
+                  -- caller's feasibility predicate covers, instead of
+                  -- generating from an empty choice list.
+                  envFor pty = if isPtrOrStruct pty then ptrEnv else otherEnv
+                  satOther =
+                    all
+                      (\(i, pty) -> i == effIdx || argSatIn (envFor pty) pty)
+                      (zip [0 ..] ps)
+              if satOther
+                then
+                  mapM
+                    ( \(i, pty) ->
+                        if i == effIdx
+                          then pure effArg
+                          else genArg (envFor pty) pty
+                    )
+                    (zip [0 ..] ps)
+                else mapM (genArg (noEffects aenv)) ps
 
 genCastCall :: Env -> IntKind -> [(String, FuncSig)] -> Gen Expr
 genCastCall env k fs = do
@@ -778,6 +821,20 @@ genPtrTest env ptrs = do
     , node . Unary LogNot <$> genPtr env (TPtr (TInt k))
     , node <$> (Binary <$> elements [LogAnd, LogOr] <*> genPtr env (TPtr (TInt k)) <*> (genKind >>= genInt env))
     ]
+
+-- | An operand for @sizeof@: @sizeof@ applied to a bit-field is a
+-- constraint violation (gcc/clang reject it), so a bare bit-field member
+-- is re-rolled. Bit-fields under a cast, comma or operator are rvalues
+-- and are fine (probed against gcc).
+genSizeofOperand :: Env -> IntKind -> Gen Expr
+genSizeofOperand env k = do
+  e <- genInt env k
+  if isBareBitField e then genSizeofOperand env k else pure e
+  where
+    isBareBitField (Expr _ (Member base f)) = case fieldTypeOf (pointeeOf (decay (exprType base))) f of
+      Just (TBitField _ _) -> True
+      _ -> False
+    isBareBitField _ = False
 
 -- | @sizeof@ of a pointer expression or of an undecayed array variable.
 genSizeofPtr :: Env -> [CType] -> Gen Expr

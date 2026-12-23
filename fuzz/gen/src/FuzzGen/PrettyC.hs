@@ -130,6 +130,8 @@ declarator ty inner = case ty of
   TInt _ -> inner
   TPtr t -> declarator t ('*' : inner)
   TArray t n -> declarator t (wrap inner ++ "[" ++ show n ++ "]")
+  TStruct _ -> inner
+  TUnion _ -> inner
   where
     wrap s@('*' : _) = "(" ++ s ++ ")"
     wrap s = s
