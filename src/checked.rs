@@ -1312,6 +1312,23 @@ impl Place {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitOp {
+    Bswap16,
+    Bswap32,
+    Bswap64,
+    Clz32,
+    Clz64,
+    Ctz32,
+    Ctz64,
+    Ffs32,
+    Ffs64,
+    Popcount32,
+    Popcount64,
+    Parity32,
+    Parity64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntUnOp {
     Neg,
     BitNot,
@@ -1472,6 +1489,15 @@ impl ValExpr {
                 yield_val,
             },
             ty: place_ty,
+            span,
+        }
+    }
+
+    pub(crate) fn bit_op(op: BitOp, expr: ValExpr, ret_ty: IntTy, span: Span) -> Self {
+        assert!(expr.ty.int().is_some(), "BitOp operand must be integer");
+        Self {
+            kind: ValExprKind::BitOp { op, expr: Box::new(expr) },
+            ty: ScalarTy::Int(ret_ty),
             span,
         }
     }
@@ -1988,6 +2014,10 @@ pub enum ValExprKind {
     SyncCmpXchg(Box<SyncCmpXchgOp>),
     // a complex value of real type `real` compared against zero: 1 unless
     // both parts are zero (6.3.1.2)
+    BitOp {
+        op: BitOp,
+        expr: Box<ValExpr>,
+    },
     ComplexTest {
         expr: Box<AggExpr>,
         real: ScalarTy,

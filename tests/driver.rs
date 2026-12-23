@@ -1571,3 +1571,38 @@ fn freestanding_hosted_and_no_builtin_flags_match_gcc() {
     assert!(hir_for(&["-ffreestanding"]).contains("call f64 @creal("));
     assert!(!hir_for(&["-ffreestanding", "-fbuiltin"]).contains("call f64 @creal("));
 }
+
+#[test]
+fn bit_builtins_inline_without_libgcc_helper_references() {
+    let s = Scratch::new("inline_bitops");
+    s.write(
+        "bits.c",
+        "unsigned short b16(unsigned short x) { return __builtin_bswap16(x); }\n\
+         unsigned b32(unsigned x) { return __builtin_bswap32(x); }\n\
+         unsigned long b64(unsigned long x) { return __builtin_bswap64(x); }\n\
+         int c32(unsigned x) { return __builtin_clz(x) + __builtin_ctz(x) + __builtin_popcount(x) + __builtin_parity(x); }\n\
+         int c64(unsigned long x) { return __builtin_clzl(x) + __builtin_ctzl(x) + __builtin_popcountl(x) + __builtin_parityl(x); }\n\
+         int c64ll(unsigned long long x) { return __builtin_clzll(x) + __builtin_ctzll(x) + __builtin_popcountll(x) + __builtin_parityll(x); }\n\
+         int f(int x, long y, long long z) { return __builtin_ffs(x) + __builtin_ffsl(y) + __builtin_ffsll(z); }\n",
+    );
+    for opt in ["-O0", "-O2"] {
+        let obj = format!("bits{opt}.o");
+        chellsey(&s.0, &[opt, "-ffreestanding", "-c", "bits.c", "-o", &obj]);
+        let bytes = fs::read(s.0.join(&obj)).unwrap();
+        for helper in [
+            b"__bswapsi2".as_slice(),
+            b"__bswapdi2",
+            b"__clzdi2",
+            b"__ctzdi2",
+            b"__popcountdi2",
+            b"__paritydi2",
+            b"__ffsdi2",
+        ] {
+            assert!(
+                !bytes.windows(helper.len()).any(|w| w == helper),
+                "{opt}: object still references {}",
+                String::from_utf8_lossy(helper)
+            );
+        }
+    }
+}

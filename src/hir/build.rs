@@ -14,8 +14,8 @@ use super::types::*;
 use crate::ast::{CType, Conv, IntTy, Layout};
 use crate::checked::{
     self, AggExpr, AggExprKind, ArrayInit, AtomicCmpXchgOp, AtomicDesired, AtomicFetchOp,
-    AtomicRmwChecked, AtomicVoid, BreakTarget, CallArg, CheckedFuncTy, ComplexExpr, ComplexKind,
-    ComplexOperand, ForInit, InitValue, IntUnOp, LabelInfo, LabelKind,
+    AtomicRmwChecked, AtomicVoid, BitOp, BreakTarget, CallArg, CheckedFuncTy, ComplexExpr,
+    ComplexKind, ComplexOperand, ForInit, InitValue, IntUnOp, LabelInfo, LabelKind,
     LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, OverflowExpr, OverflowTarget, ParamTy,
     Place, PlaceKind, PtrStepDir, ScalarTy, Stmt, StmtKind, SyncCmpXchgOp, UpdateOp, UpdateYield,
     ValExpr, ValExprKind, ValueTy, VoidExpr, VoidExprKind, complex_layout,
@@ -2623,6 +2623,10 @@ impl<'a> FnGen<'a> {
                     Value::Temp(obs)
                 }
             }
+            ValExprKind::BitOp { op, expr } => {
+                let x = self.val(items, expr);
+                self.lower_bit_op(items, *op, x, expr.ty(), span)
+            }
             // nonzero unless both parts are zero (a NaN part is nonzero)
             ValExprKind::ComplexTest { expr, real } => {
                 let (re, im) = self.complex_value(items, expr, *real);
@@ -2686,6 +2690,203 @@ impl<'a> FnGen<'a> {
             span,
         );
         Value::Temp(dst)
+    }
+
+    // Inline SWAR lowering of `__builtin_bswap*`, `__builtin_clz*`,
+    // `__builtin_ctz*`, `__builtin_ffs*`, `__builtin_popcount*`, and
+    // `__builtin_parity*`, avoiding libgcc helper calls.
+    fn lower_bit_op(
+        &mut self,
+        items: &mut Vec<Item>,
+        op: BitOp,
+        x: Value,
+        arg_ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        let u32_ty = ScalarTy::Int(IntTy::UInt);
+        let u64_ty = ScalarTy::Int(IntTy::ULong);
+        let i32_ty = ScalarTy::Int(IntTy::Int);
+        let c = Value::Const;
+        let pop32 = |this: &mut Self, items: &mut Vec<Item>, mut v: Value| {
+            let s1 = this.emit_int_bin(items, IBinOp::LShr, v, c(1), u32_ty, span);
+            let m1 = this.emit_int_bin(items, IBinOp::And, s1, c(0x5555_5555), u32_ty, span);
+            v = this.emit_int_bin(items, IBinOp::Sub, v, m1, u32_ty, span);
+            let a = this.emit_int_bin(items, IBinOp::And, v, c(0x3333_3333), u32_ty, span);
+            let s2 = this.emit_int_bin(items, IBinOp::LShr, v, c(2), u32_ty, span);
+            let b = this.emit_int_bin(items, IBinOp::And, s2, c(0x3333_3333), u32_ty, span);
+            v = this.emit_int_bin(items, IBinOp::Add, a, b, u32_ty, span);
+            let s4 = this.emit_int_bin(items, IBinOp::LShr, v, c(4), u32_ty, span);
+            let sum = this.emit_int_bin(items, IBinOp::Add, v, s4, u32_ty, span);
+            v = this.emit_int_bin(items, IBinOp::And, sum, c(0x0f0f_0f0f), u32_ty, span);
+            let prod = this.emit_int_bin(items, IBinOp::Mul, v, c(0x0101_0101), u32_ty, span);
+            this.emit_int_bin(items, IBinOp::LShr, prod, c(24), u32_ty, span)
+        };
+        let pop64 = |this: &mut Self, items: &mut Vec<Item>, mut v: Value| {
+            let s1 = this.emit_int_bin(items, IBinOp::LShr, v, c(1), u64_ty, span);
+            let m1 = this.emit_int_bin(
+                items,
+                IBinOp::And,
+                s1,
+                c(0x5555_5555_5555_5555u64 as i64),
+                u64_ty,
+                span,
+            );
+            v = this.emit_int_bin(items, IBinOp::Sub, v, m1, u64_ty, span);
+            let a = this.emit_int_bin(
+                items,
+                IBinOp::And,
+                v,
+                c(0x3333_3333_3333_3333u64 as i64),
+                u64_ty,
+                span,
+            );
+            let s2 = this.emit_int_bin(items, IBinOp::LShr, v, c(2), u64_ty, span);
+            let b = this.emit_int_bin(
+                items,
+                IBinOp::And,
+                s2,
+                c(0x3333_3333_3333_3333u64 as i64),
+                u64_ty,
+                span,
+            );
+            v = this.emit_int_bin(items, IBinOp::Add, a, b, u64_ty, span);
+            let s4 = this.emit_int_bin(items, IBinOp::LShr, v, c(4), u64_ty, span);
+            let sum = this.emit_int_bin(items, IBinOp::Add, v, s4, u64_ty, span);
+            v = this.emit_int_bin(
+                items,
+                IBinOp::And,
+                sum,
+                c(0x0f0f_0f0f_0f0f_0f0fu64 as i64),
+                u64_ty,
+                span,
+            );
+            let prod = this.emit_int_bin(
+                items,
+                IBinOp::Mul,
+                v,
+                c(0x0101_0101_0101_0101u64 as i64),
+                u64_ty,
+                span,
+            );
+            this.emit_int_bin(items, IBinOp::LShr, prod, c(56), u64_ty, span)
+        };
+        let to_i32 = |this: &mut Self, items: &mut Vec<Item>, v: Value, from: ScalarTy| {
+            this.convert(items, v, from, i32_ty, span)
+        };
+        match op {
+            BitOp::Bswap16 => {
+                let u = self.convert(items, x, arg_ty, u32_ty, span);
+                let lo = self.emit_int_bin(items, IBinOp::And, u, c(0xff), u32_ty, span);
+                let lo = self.emit_int_bin(items, IBinOp::Shl, lo, c(8), u32_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::LShr, u, c(8), u32_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::And, hi, c(0xff), u32_ty, span);
+                let res = self.emit_int_bin(items, IBinOp::Or, lo, hi, u32_ty, span);
+                self.convert(items, res, u32_ty, ScalarTy::Int(IntTy::UShort), span)
+            }
+            BitOp::Bswap32 => {
+                let m = c(0x00ff_00ff);
+                let lo = self.emit_int_bin(items, IBinOp::And, x, m, u32_ty, span);
+                let lo = self.emit_int_bin(items, IBinOp::Shl, lo, c(8), u32_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::LShr, x, c(8), u32_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::And, hi, m, u32_ty, span);
+                let t = self.emit_int_bin(items, IBinOp::Or, lo, hi, u32_ty, span);
+                let a = self.emit_int_bin(items, IBinOp::Shl, t, c(16), u32_ty, span);
+                let b = self.emit_int_bin(items, IBinOp::LShr, t, c(16), u32_ty, span);
+                self.emit_int_bin(items, IBinOp::Or, a, b, u32_ty, span)
+            }
+            BitOp::Bswap64 => {
+                let m8 = c(0x00ff_00ff_00ff_00ffu64 as i64);
+                let m16 = c(0x0000_ffff_0000_ffffu64 as i64);
+                let lo = self.emit_int_bin(items, IBinOp::And, x, m8, u64_ty, span);
+                let lo = self.emit_int_bin(items, IBinOp::Shl, lo, c(8), u64_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::LShr, x, c(8), u64_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::And, hi, m8, u64_ty, span);
+                let t1 = self.emit_int_bin(items, IBinOp::Or, lo, hi, u64_ty, span);
+                let lo = self.emit_int_bin(items, IBinOp::And, t1, m16, u64_ty, span);
+                let lo = self.emit_int_bin(items, IBinOp::Shl, lo, c(16), u64_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::LShr, t1, c(16), u64_ty, span);
+                let hi = self.emit_int_bin(items, IBinOp::And, hi, m16, u64_ty, span);
+                let t2 = self.emit_int_bin(items, IBinOp::Or, lo, hi, u64_ty, span);
+                let a = self.emit_int_bin(items, IBinOp::Shl, t2, c(32), u64_ty, span);
+                let b = self.emit_int_bin(items, IBinOp::LShr, t2, c(32), u64_ty, span);
+                self.emit_int_bin(items, IBinOp::Or, a, b, u64_ty, span)
+            }
+            BitOp::Popcount32 => {
+                let p = pop32(self, items, x);
+                to_i32(self, items, p, u32_ty)
+            }
+            BitOp::Popcount64 => {
+                let p = pop64(self, items, x);
+                to_i32(self, items, p, u64_ty)
+            }
+            BitOp::Parity32 => {
+                let p = pop32(self, items, x);
+                let bit = self.emit_int_bin(items, IBinOp::And, p, c(1), u32_ty, span);
+                to_i32(self, items, bit, u32_ty)
+            }
+            BitOp::Parity64 => {
+                let p = pop64(self, items, x);
+                let bit = self.emit_int_bin(items, IBinOp::And, p, c(1), u64_ty, span);
+                to_i32(self, items, bit, u64_ty)
+            }
+            BitOp::Clz32 => {
+                let mut v = x;
+                for shift in [1, 2, 4, 8, 16] {
+                    let s = self.emit_int_bin(items, IBinOp::LShr, v, c(shift), u32_ty, span);
+                    v = self.emit_int_bin(items, IBinOp::Or, v, s, u32_ty, span);
+                }
+                let p = pop32(self, items, v);
+                let res = self.emit_int_bin(items, IBinOp::Sub, c(32), p, u32_ty, span);
+                to_i32(self, items, res, u32_ty)
+            }
+            BitOp::Clz64 => {
+                let mut v = x;
+                for shift in [1, 2, 4, 8, 16, 32] {
+                    let s = self.emit_int_bin(items, IBinOp::LShr, v, c(shift), u64_ty, span);
+                    v = self.emit_int_bin(items, IBinOp::Or, v, s, u64_ty, span);
+                }
+                let p = pop64(self, items, v);
+                let res = self.emit_int_bin(items, IBinOp::Sub, c(64), p, u64_ty, span);
+                to_i32(self, items, res, u64_ty)
+            }
+            BitOp::Ctz32 => {
+                let inv = self.emit_int_bin(items, IBinOp::Xor, x, c(0xffff_ffff), u32_ty, span);
+                let dec = self.emit_int_bin(items, IBinOp::Sub, x, c(1), u32_ty, span);
+                let mask = self.emit_int_bin(items, IBinOp::And, inv, dec, u32_ty, span);
+                let p = pop32(self, items, mask);
+                to_i32(self, items, p, u32_ty)
+            }
+            BitOp::Ctz64 => {
+                let inv = self.emit_int_bin(items, IBinOp::Xor, x, c(-1), u64_ty, span);
+                let dec = self.emit_int_bin(items, IBinOp::Sub, x, c(1), u64_ty, span);
+                let mask = self.emit_int_bin(items, IBinOp::And, inv, dec, u64_ty, span);
+                let p = pop64(self, items, mask);
+                to_i32(self, items, p, u64_ty)
+            }
+            BitOp::Ffs32 => {
+                let u = self.convert(items, x, arg_ty, u32_ty, span);
+                let nz = self.emit_icmp(items, IPred::Ne, u, c(0), u32_ty, span);
+                let gate = self.emit_int_bin(items, IBinOp::Sub, c(0), nz, i32_ty, span);
+                let inv = self.emit_int_bin(items, IBinOp::Xor, u, c(0xffff_ffff), u32_ty, span);
+                let dec = self.emit_int_bin(items, IBinOp::Sub, u, c(1), u32_ty, span);
+                let trailing = self.emit_int_bin(items, IBinOp::And, inv, dec, u32_ty, span);
+                let p = pop32(self, items, trailing);
+                let ctz = to_i32(self, items, p, u32_ty);
+                let pos = self.emit_int_bin(items, IBinOp::Add, ctz, c(1), i32_ty, span);
+                self.emit_int_bin(items, IBinOp::And, gate, pos, i32_ty, span)
+            }
+            BitOp::Ffs64 => {
+                let nz = self.emit_icmp(items, IPred::Ne, x, c(0), u64_ty, span);
+                let gate = self.emit_int_bin(items, IBinOp::Sub, c(0), nz, i32_ty, span);
+                let inv = self.emit_int_bin(items, IBinOp::Xor, x, c(-1), u64_ty, span);
+                let dec = self.emit_int_bin(items, IBinOp::Sub, x, c(1), u64_ty, span);
+                let trailing = self.emit_int_bin(items, IBinOp::And, inv, dec, u64_ty, span);
+                let p = pop64(self, items, trailing);
+                let ctz = to_i32(self, items, p, u64_ty);
+                let pos = self.emit_int_bin(items, IBinOp::Add, ctz, c(1), i32_ty, span);
+                self.emit_int_bin(items, IBinOp::And, gate, pos, i32_ty, span)
+            }
+        }
     }
 
     fn emit_fcmp(

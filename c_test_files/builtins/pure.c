@@ -24,6 +24,8 @@ struct S {
 _Static_assert(__builtin_constant_p(1 + 2), "arithmetic constant");
 _Static_assert(__builtin_popcount(0xff) == 8, "popcount folds");
 _Static_assert(__builtin_bswap32(0x12345678U) == 0x78563412U, "bswap32 folds");
+_Static_assert(__builtin_ffs(0) == 0 && __builtin_ffs(0x100) == 9, "ffs folds");
+_Static_assert(__builtin_ffsl(1L << 40) == 41 && __builtin_ffsll(0LL) == 0, "ffsl/ll fold");
 static int static_pop = __builtin_popcount(3);
 
 int main(void) {
@@ -65,6 +67,23 @@ int main(void) {
     if (__builtin_parity(wide()) != 1) return 42;
     if (__builtin_popcount(negative()) != 32) return 43;
     if (__builtin_clz(negative()) != 0) return 44;
+    volatile int z0 = 0;
+    volatile long zl = 1L << 40;
+    volatile long long zll = 1LL << 62;
+    if (__builtin_ffs(z0) != 0) return 45;
+    if (__builtin_ffs(f()) != 1 || calls != 6) return 46;
+    if (__builtin_ffs(wide()) != 3) return 47;
+    if (__builtin_ffs(negative()) != 1) return 48;
+    if (__builtin_ffsl(zl) != 41) return 49;
+    if (__builtin_ffsll(zll) != 63) return 50;
+    if (__builtin_ffsll(0LL) != 0) return 51;
+    volatile unsigned long ul = 0x0123456789abcdefUL;
+    if (__builtin_bswap64(ul) != 0xefcdab8967452301UL) return 52;
+    if (__builtin_clzl(ul) != 7) return 53;
+    if (__builtin_ctzl(ul) != 0) return 54;
+    if (__builtin_popcountl(ul) != 32) return 55;
+    if (__builtin_parityl(ul) != 0) return 56;
+    if (__builtin_parityll(zll) != 1) return 57;
     if (__builtin_inf() <= 0) return 29;
     if (__builtin_huge_val() != __builtin_inf()) return 30;
     if (__builtin_inff() <= 0) return 31;

@@ -47,6 +47,10 @@ int main(void) {
            TY(__builtin_parity(1)), TY(__builtin_parityl(1)), TY(__builtin_parityll(1)));
     printf("parity_rt: %s %s %s\n",
            TY(__builtin_parity(u32)), TY(__builtin_parityl(u64)), TY(__builtin_parityll(ull)));
+    printf("ffs: %s %s %s\n",
+           TY(__builtin_ffs(1)), TY(__builtin_ffsl(1)), TY(__builtin_ffsll(1)));
+    printf("ffs_rt: %s %s %s\n",
+           TY(__builtin_ffs(vi)), TY(__builtin_ffsl(vl)), TY(__builtin_ffsll(vll)));
     printf("abs: %s %s %s\n",
            TY(__builtin_abs(vi)), TY(__builtin_labs(vl)), TY(__builtin_llabs(vll)));
     printf("expect: %s %s %s\n",

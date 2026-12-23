@@ -13,7 +13,7 @@ use crate::ast::{
     StorageClass, StorageSpecs, TranslationUnit, UnOp, VA_LIST,
 };
 use crate::checked::{
-    self, AggExpr, AggExprKind, AtomicDesired, AtomicFetchOp, BreakTarget, CallArg, Callee,
+    self, AggExpr, AggExprKind, AtomicDesired, AtomicFetchOp, BitOp, BreakTarget, CallArg, Callee,
     CheckedFuncTy, ComplexKind, ComplexOperand, ForInit, InitValue, IntUnOp, LabelKind, LocalDecl,
     LogicOp, ObjectTy, OverflowTarget, ParamTy, Place, PlaceKind, Program, ProgramInfo, PtrStepDir,
     ScalarCType, ScalarTy, StaticObj, UpdateYield, ValExpr, ValExprKind, ValueTy, VoidExpr,
@@ -9192,28 +9192,67 @@ impl Sema {
         (id, sig.clone())
     }
 
-    // `__builtin_bswap16/32/64` and `__builtin_clz/ctz/popcount/parity`
-    // (+ `l`/`ll`): (parameter type, libgcc helper, helper parameter type,
-    // helper return type, constant-fold kind). `None` for any other name.
-    fn int_builtin_spec(name: &str) -> Option<(IntTy, &'static str, IntTy, IntTy, &'static str)> {
+    // `__builtin_bswap16/32/64` and `__builtin_clz/ctz/ffs/popcount/parity`
+    // (+ `l`/`ll`): (parameter type, return type, inline op).
+    fn int_builtin_spec(name: &str) -> Option<(IntTy, IntTy, BitOp)> {
+        use BitOp::*;
         use IntTy::*;
         Some(match name {
-            "__builtin_bswap16" => (UShort, "__bswapsi2", UInt, UInt, "bswap16"),
-            "__builtin_bswap32" => (UInt, "__bswapsi2", UInt, UInt, "bswap32"),
-            "__builtin_bswap64" => (ULong, "__bswapdi2", ULong, ULong, "bswap64"),
-            "__builtin_clz" => (UInt, "__clzdi2", ULongLong, Int, "clz32"),
-            "__builtin_clzl" => (ULong, "__clzdi2", ULongLong, Int, "clz64"),
-            "__builtin_clzll" => (ULongLong, "__clzdi2", ULongLong, Int, "clz64"),
-            "__builtin_ctz" => (UInt, "__ctzdi2", ULongLong, Int, "ctz32"),
-            "__builtin_ctzl" => (ULong, "__ctzdi2", ULongLong, Int, "ctz64"),
-            "__builtin_ctzll" => (ULongLong, "__ctzdi2", ULongLong, Int, "ctz64"),
-            "__builtin_popcount" => (UInt, "__popcountdi2", ULongLong, Int, "popcount32"),
-            "__builtin_popcountl" => (ULong, "__popcountdi2", ULongLong, Int, "popcount64"),
-            "__builtin_popcountll" => (ULongLong, "__popcountdi2", ULongLong, Int, "popcount64"),
-            "__builtin_parity" => (UInt, "__paritydi2", ULongLong, Int, "parity32"),
-            "__builtin_parityl" => (ULong, "__paritydi2", ULongLong, Int, "parity64"),
-            "__builtin_parityll" => (ULongLong, "__paritydi2", ULongLong, Int, "parity64"),
+            "__builtin_bswap16" => (UShort, UShort, Bswap16),
+            "__builtin_bswap32" => (UInt, UInt, Bswap32),
+            "__builtin_bswap64" => (ULong, ULong, Bswap64),
+            "__builtin_clz" => (UInt, Int, Clz32),
+            "__builtin_clzl" => (ULong, Int, Clz64),
+            "__builtin_clzll" => (ULongLong, Int, Clz64),
+            "__builtin_ctz" => (UInt, Int, Ctz32),
+            "__builtin_ctzl" => (ULong, Int, Ctz64),
+            "__builtin_ctzll" => (ULongLong, Int, Ctz64),
+            "__builtin_ffs" => (Int, Int, Ffs32),
+            "__builtin_ffsl" => (Long, Int, Ffs64),
+            "__builtin_ffsll" => (LongLong, Int, Ffs64),
+            "__builtin_popcount" => (UInt, Int, Popcount32),
+            "__builtin_popcountl" => (ULong, Int, Popcount64),
+            "__builtin_popcountll" => (ULongLong, Int, Popcount64),
+            "__builtin_parity" => (UInt, Int, Parity32),
+            "__builtin_parityl" => (ULong, Int, Parity64),
+            "__builtin_parityll" => (ULongLong, Int, Parity64),
             _ => return None,
+        })
+    }
+
+    fn eval_bit_op(op: BitOp, param_ty: IntTy, v: i64) -> Option<i64> {
+        let width = param_ty.bits();
+        let mask = if width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        let x = (v as u64) & mask;
+        Some(match op {
+            BitOp::Bswap16 => (((x & 0xff) << 8) | ((x >> 8) & 0xff)) as i64,
+            BitOp::Bswap32 => (x as u32).swap_bytes() as i64,
+            BitOp::Bswap64 => x.swap_bytes() as i64,
+            BitOp::Clz32 | BitOp::Clz64 => {
+                if x == 0 {
+                    return None;
+                }
+                (width as i64) - (64 - x.leading_zeros() as i64)
+            }
+            BitOp::Ctz32 | BitOp::Ctz64 => {
+                if x == 0 {
+                    return None;
+                }
+                x.trailing_zeros() as i64
+            }
+            BitOp::Ffs32 | BitOp::Ffs64 => {
+                if x == 0 {
+                    0
+                } else {
+                    x.trailing_zeros() as i64 + 1
+                }
+            }
+            BitOp::Popcount32 | BitOp::Popcount64 => x.count_ones() as i64,
+            BitOp::Parity32 | BitOp::Parity64 => (x.count_ones() % 2) as i64,
         })
     }
 
@@ -9223,7 +9262,7 @@ impl Sema {
         args: Vec<Expr>,
         span: &Span,
     ) -> Result<CheckedOptVal> {
-        let (param_ty, lib, lib_param, lib_ret, kind) =
+        let (param_ty, ret_ty, op) =
             Self::int_builtin_spec(name).expect("is_builtin_name gates dispatch");
         if args.len() != 1 {
             return Err(span.clone().into_error(anyhow!(
@@ -9232,44 +9271,9 @@ impl Sema {
             )));
         }
         let raw = self.check_val(args.into_iter().next().unwrap())?;
-        let const_v = match &raw.const_val {
-            ConstVal::Known(v) => Some(*v),
+        let folded = match &raw.const_val {
+            ConstVal::Known(v) => Self::eval_bit_op(op, param_ty, *v),
             _ => None,
-        };
-        let folded = const_v.and_then(|v| {
-            let width = param_ty.bits();
-            let mask = if width >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << width) - 1
-            };
-            let x = (v as u64) & mask;
-            Some(match kind {
-                "bswap16" => (((x & 0xff) << 8) | ((x >> 8) & 0xff)) as i64,
-                "bswap32" => (x as u32).swap_bytes() as i64,
-                "bswap64" => x.swap_bytes() as i64,
-                "clz32" | "clz64" => {
-                    if x == 0 {
-                        return None;
-                    }
-                    (width as i64) - (64 - x.leading_zeros() as i64)
-                }
-                "ctz32" | "ctz64" => {
-                    if x == 0 {
-                        return None;
-                    }
-                    x.trailing_zeros() as i64
-                }
-                "popcount32" | "popcount64" => x.count_ones() as i64,
-                "parity32" | "parity64" => (x.count_ones() % 2) as i64,
-                _ => return None,
-            })
-        });
-        let ret_ty = match kind {
-            "bswap16" => IntTy::UShort,
-            "bswap32" => IntTy::UInt,
-            "bswap64" => IntTy::ULong,
-            _ => IntTy::Int,
         };
         if let Some(v) = folded
             && (!self.runtime_fenv() || matches!(raw.val.kind(), ValExprKind::IntLit(_)))
@@ -9279,49 +9283,10 @@ impl Sema {
                 ConstVal::Known(v),
             )));
         }
-        // The argument converts to the builtin's own parameter type first
-        // (so a wider argument's high bits are dropped, as in a call to a
-        // function declared with that parameter), and only then to the
-        // wider type the libgcc helper takes.
+        // Convert the argument to the builtin's own parameter type first so
+        // any wider argument's high bits are dropped.
         let param = self.convert_assign(&CType::Int(param_ty), raw)?;
-        let converted = self.convert_assign(&CType::Int(lib_param), param)?;
-        let qsig = QFuncTy {
-            ret: Some(CType::Int(lib_ret)),
-            params: vec![CType::Int(lib_param)],
-            varargs: false,
-            prototyped: true,
-            kr: false,
-        };
-        let (id, _) = self.builtin_func_id(lib, &qsig, span);
-        let call = ValExpr::call(
-            Callee::Direct(id, erase_func_ty(&qsig)),
-            vec![CallArg::Val(converted.val)],
-            ScalarTy::Int(lib_ret),
-            span.clone(),
-        );
-        // The helpers run wider than some builtins: `clz` on a zero-extended
-        // 32-bit value counts the extra 32 leading zeros, and `bswap16`'s
-        // 32-bit swap puts the swapped bytes in the high half.
-        let adjusted = match kind {
-            "clz32" => ValExpr::int_bin(
-                IBinOp::Sub,
-                call,
-                ValExpr::int_lit(32, IntTy::Int, span.clone()),
-                span.clone(),
-            ),
-            "bswap16" => ValExpr::int_bin(
-                IBinOp::LShr,
-                call,
-                ValExpr::int_lit(16, IntTy::UInt, span.clone()),
-                span.clone(),
-            ),
-            _ => call,
-        };
-        let result = if ret_ty == lib_ret {
-            adjusted
-        } else {
-            ValExpr::convert(adjusted, ScalarTy::Int(ret_ty), span.clone())
-        };
+        let result = ValExpr::bit_op(op, param.val, ret_ty, span.clone());
         Ok(CheckedOptVal::Val(CheckedVal::int(
             result,
             folded.map_or(ConstVal::NotIce, ConstVal::Known),
@@ -14319,6 +14284,11 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
             },
             _ => None,
         },
+        ValExprKind::BitOp { op, expr } => {
+            let v = int(expr)?;
+            let param_ty = expr.ty().int()?;
+            Some(StaticConst::Int(Sema::eval_bit_op(*op, param_ty, v)?))
+        }
         ValExprKind::ComplexTest { expr, .. } => {
             let (_, re, im) = static_complex(expr, statics)?;
             let nonzero = |x| match x {
