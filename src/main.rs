@@ -764,11 +764,11 @@ fn run() {
         // `-` reads the source from stdin, materialised as a temporary
         // file the lexer can open (removed after the loop).
         let effective_path: PathBuf = if path == Path::new("-") {
-            let mut text = String::new();
+            let mut text = Vec::new();
             {
                 use std::io::Read as _;
                 let mut stdin = std::io::stdin().lock();
-                if let Err(e) = stdin.read_to_string(&mut text) {
+                if let Err(e) = stdin.read_to_end(&mut text) {
                     eprintln!("error: cannot read standard input: {e}");
                     failed = true;
                     continue;

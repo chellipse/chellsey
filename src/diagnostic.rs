@@ -22,6 +22,48 @@ struct SourceFile {
     newlines: Box<[usize]>,
 }
 
+/// Base codepoint of the per-byte markers `decode_source_bytes` uses for
+/// bytes that are not part of a valid UTF-8 sequence (see
+/// `SourceManager::add_source_bytes`).
+pub const INVALID_BYTE_BASE: u32 = 0x100000;
+
+/// The original byte a marker char stands for, if `c` is one.
+pub fn invalid_byte_value(c: char) -> Option<u8> {
+    let v = c as u32;
+    (INVALID_BYTE_BASE..INVALID_BYTE_BASE + 0x100)
+        .contains(&v)
+        .then(|| (v - INVALID_BYTE_BASE) as u8)
+}
+
+fn decode_source_bytes(content: &[u8]) -> Vec<char> {
+    let mut out = Vec::with_capacity(content.len());
+    let mut rest = content;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                out.extend(valid.chars());
+                return out;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                out.extend(
+                    std::str::from_utf8(&rest[..valid])
+                        .expect("valid prefix")
+                        .chars(),
+                );
+                let skip = e.error_len().unwrap_or(rest.len() - valid);
+                for &b in &rest[valid..valid + skip] {
+                    out.push(char::from_u32(INVALID_BYTE_BASE + u32::from(b)).expect("PUA-B"));
+                }
+                rest = &rest[valid + skip..];
+                if rest.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SourceManager {
     files: elsa::FrozenVec<Box<SourceFile>>,
@@ -33,7 +75,20 @@ impl SourceManager {
     }
 
     pub fn add_source(&self, content: &str, path: PathBuf) -> SourceId {
-        let chars: Box<[char]> = content.chars().collect::<Vec<_>>().into_boxed_slice();
+        self.add_source_bytes(content.as_bytes(), path)
+    }
+
+    /// Add a source file from raw bytes. Valid UTF-8 decodes as itself;
+    /// each byte that is not part of a valid UTF-8 sequence becomes the
+    /// marker char `INVALID_BYTE_BASE + byte`, so non-UTF-8 source text
+    /// (legacy encodings in comments and string literals, as in
+    /// oniguruma's tests) survives the `Vec<char>` source model and can
+    /// be mapped back to the original byte in narrow literals — gcc
+    /// reads source as bytes. The marker range is Supplementary
+    /// Private Use Area-B, which does not occur in genuine source text
+    /// in practice.
+    pub fn add_source_bytes(&self, content: &[u8], path: PathBuf) -> SourceId {
+        let chars: Box<[char]> = decode_source_bytes(content).into_boxed_slice();
         let newlines: Box<[usize]> = chars
             .iter()
             .enumerate()

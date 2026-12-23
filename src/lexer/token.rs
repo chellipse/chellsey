@@ -2,7 +2,7 @@ use anyhow::anyhow;
 use std::{borrow::Cow, fmt, rc::Rc, str::FromStr as _};
 use strum_macros::{AsRefStr, EnumString};
 
-use crate::diagnostic::{Error, Span};
+use crate::diagnostic::{Error, Span, invalid_byte_value};
 use crate::types::{F80, LangMode, Std};
 
 #[derive(Debug, Clone, PartialEq, EnumString, AsRefStr)]
@@ -1024,7 +1024,13 @@ impl PPToken {
             match (enc, c) {
                 (StrEnc::Plain | StrEnc::Utf8, CChar::Unit(u)) => out.push(u as u8),
                 (StrEnc::Plain | StrEnc::Utf8, CChar::Char(ch)) => {
-                    out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                    // A marker char stands for one raw source byte that
+                    // was not valid UTF-8; emit that byte itself.
+                    if let Some(b) = invalid_byte_value(ch) {
+                        out.push(b);
+                    } else {
+                        out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                    }
                 }
                 (StrEnc::Utf16, CChar::Unit(u)) => {
                     out.extend_from_slice(&(u as u16).to_le_bytes());
@@ -1157,7 +1163,13 @@ impl PPToken {
             for c in &decoded {
                 match c {
                     CChar::Unit(u) => bytes.push(*u as u8),
-                    CChar::Char(ch) => bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes()),
+                    CChar::Char(ch) => {
+                        if let Some(b) = invalid_byte_value(*ch) {
+                            bytes.push(b);
+                        } else {
+                            bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
                 }
             }
             let value = match bytes.as_slice() {

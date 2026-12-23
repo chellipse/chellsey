@@ -1394,8 +1394,8 @@ impl<'a> Preprocessor<'a> {
             self.loaded.insert(path.to_path_buf(), id);
             return Ok(id);
         }
-        let buf = fs::read_to_string(path)?;
-        let id = self.sm.add_source(&buf, path.to_path_buf());
+        let buf = fs::read(path)?;
+        let id = self.sm.add_source_bytes(&buf, path.to_path_buf());
         self.loaded.insert(path.to_path_buf(), id);
         Ok(id)
     }
@@ -4010,15 +4010,16 @@ blt1
     #[test]
     fn robustness_unusual_files_and_nesting() {
         with_temp_dir("robust", |dir| {
-            // Invalid UTF-8 file is rejected cleanly without panicking.
+            // Invalid UTF-8 is accepted without panicking: undecodable
+            // bytes become marker chars (see `add_source_bytes`), so
+            // legacy-encoded source text survives to literal decoding.
             let bad_utf8 = dir.join("bad.c");
             fs::write(&bad_utf8, b"int main(void) { return 0; } \xff\xfe\n").unwrap();
             let sm = SourceManager::new();
-            assert!(
-                Preprocessor::new(&sm, LangMode::default())
-                    .process(&bad_utf8)
-                    .is_err()
-            );
+            let out = Preprocessor::new(&sm, LangMode::default())
+                .process(&bad_utf8)
+                .expect("non-UTF-8 source is accepted");
+            assert!(out.tokens.iter().any(|t| t.text.contains('\u{1000ff}')));
 
             // Self-including file hits include depth bound cleanly.
             let self_inc = dir.join("self.c");

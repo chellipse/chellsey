@@ -2359,6 +2359,38 @@ fn macro_redefinition_warns_and_errors_under_pedantic_errors() {
 }
 
 #[test]
+fn non_utf8_source_bytes_are_preserved_in_literals() {
+    // Legacy-encoded source text (oniguruma's testc.c carries raw
+    // EUC-JP bytes in string literals): gcc reads source as bytes, so
+    // the byte values survive into narrow string literals. A file that
+    // is not valid UTF-8 must not be a hard error.
+    let s = Scratch::new("nonutf8");
+    let mut src = b"int main(void) { const unsigned char *s = (const unsigned char *)\"".to_vec();
+    src.extend([0xa4, 0xa2]);
+    src.extend_from_slice(b"\"; return !(s[0] == 164 && s[1] == 162 && s[2] == 0); }");
+    fs::write(s.0.join("bad.c"), &src).unwrap();
+    let out = chellsey(&s.0, &["-std=gnu23", "bad.c", "-o", "prog"]);
+    assert_eq!(
+        exit_code(&s.0.join("prog")),
+        0,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Invalid bytes in comments are likewise accepted.
+    let mut src = b"/* ".to_vec();
+    src.extend([0xa4, 0xa2, 0xff]);
+    src.extend_from_slice(b" */ int main(void) { return 0; }");
+    fs::write(s.0.join("comment.c"), &src).unwrap();
+    let out = chellsey(&s.0, &["-std=gnu23", "comment.c", "-o", "prog"]);
+    assert_eq!(
+        exit_code(&s.0.join("prog")),
+        0,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn freestanding_hosted_and_no_builtin_flags_match_gcc() {
     let s = Scratch::new("freestanding");
     s.write("empty.c", "");
