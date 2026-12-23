@@ -255,6 +255,7 @@ fn emit_aliases<'a>(
 ) -> anyhow::Result<()> {
     let by_name: HashMap<_, _> = aliases
         .iter()
+        .filter(|alias| !alias.weakref)
         .map(|alias| (alias.name.as_str(), alias))
         .collect();
     for alias in aliases {
@@ -262,7 +263,7 @@ fn emit_aliases<'a>(
             anyhow::bail!("`{}` defined both normally and as an alias", alias.name);
         }
     }
-    for alias in aliases {
+    for alias in aliases.iter().filter(|alias| !alias.weakref) {
         let mut unresolved = Vec::new();
         let mut seen = HashSet::new();
         let mut name = alias.name.as_str();
@@ -306,6 +307,26 @@ fn emit_aliases<'a>(
         }
     }
     Ok(())
+}
+
+fn weakref_targets(aliases: &[SymbolAlias]) -> anyhow::Result<HashMap<&str, &str>> {
+    let mut targets: HashMap<_, _> = aliases
+        .iter()
+        .filter(|alias| alias.weakref)
+        .map(|alias| (alias.name.as_str(), alias.target.as_str()))
+        .collect();
+    for alias in aliases.iter().filter(|alias| alias.weakref) {
+        let mut name = alias.target.as_str();
+        let mut seen = HashSet::from([alias.name.as_str()]);
+        while let Some(&next) = targets.get(name) {
+            if !seen.insert(name) {
+                anyhow::bail!("`{name}` is part of a weakref cycle");
+            }
+            name = next;
+        }
+        targets.insert(&alias.name, name);
+    }
+    Ok(targets)
 }
 
 fn array_section_type(name: &str) -> Option<u32> {
@@ -554,13 +575,37 @@ fn write_object_buf<'a>(
         }
     }
 
+    let weakrefs = weakref_targets(&encoded.aliases)?;
+    // A direct strong reference takes precedence over weak references to the
+    // same eventual undefined symbol, regardless of relocation order.
+    let strong_refs: HashSet<_> = if weakrefs.is_empty() {
+        HashSet::new()
+    } else {
+        encoded
+            .funcs
+            .iter()
+            .flat_map(|f| f.relocs.iter().map(|r| r.symbol.as_str()))
+            .chain(encoded.data.iter().flat_map(|d| {
+                d.relocs.iter().filter_map(|r| match &r.target {
+                    DataRelocTarget::Symbol(name) => Some(name.as_str()),
+                    _ => None,
+                })
+            }))
+            .filter(|name| {
+                !weakrefs.contains_key(name) && !encoded.weak_undefined.iter().any(|w| w == name)
+            })
+            .collect()
+    };
     let undef_sym = |name: &'a str,
                      st_type: u8,
                      sym_of: &mut HashMap<&'a str, usize>,
                      symbols: &mut Vec<PendingSym<'a>>|
      -> usize {
+        let target = weakrefs.get(name).copied();
+        let name = target.unwrap_or(name);
         *sym_of.entry(name).or_insert_with(|| {
-            let weak = encoded.weak_undefined.iter().any(|n| n == name);
+            let weak = (target.is_some() && !strong_refs.contains(name))
+                || encoded.weak_undefined.iter().any(|n| n == name);
             let vis = encoded
                 .undef_visibility
                 .iter()

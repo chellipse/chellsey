@@ -707,6 +707,7 @@ fn collect_aliases(program: &ir::Program, code: &mut [MFunc]) -> Vec<super::mach
             function: true,
             ifunc: f.emission.ifunc,
             symver: false,
+            weakref: f.emission.weakref,
         })
     });
     let objects = program.globals.values().filter_map(|g| {
@@ -719,6 +720,7 @@ fn collect_aliases(program: &ir::Program, code: &mut [MFunc]) -> Vec<super::mach
             function: false,
             ifunc: false,
             symver: false,
+            weakref: g.emission.weakref,
         })
     });
     let mut aliases: Vec<_> = funcs.chain(objects).collect();
@@ -742,6 +744,7 @@ fn collect_aliases(program: &ir::Program, code: &mut [MFunc]) -> Vec<super::mach
             function,
             ifunc: false,
             symver: true,
+            weakref: false,
         }));
     }
 
@@ -777,6 +780,7 @@ fn collect_aliases(program: &ir::Program, code: &mut [MFunc]) -> Vec<super::mach
                     function: true,
                     ifunc: false,
                     symver: false,
+                    weakref: false,
                 });
             }
         }

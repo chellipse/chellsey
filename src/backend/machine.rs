@@ -864,6 +864,7 @@ pub struct SymbolAlias {
     pub function: bool,
     pub ifunc: bool,
     pub symver: bool,
+    pub weakref: bool,
 }
 
 /// Single consumer interface over a function's selected instruction stream.
@@ -2380,6 +2381,10 @@ pub fn render_asm(program: &MProgram) -> String {
     }
     for alias in &program.aliases {
         let name = &alias.name;
+        if alias.weakref {
+            let _ = writeln!(out, ".weakref {name}, {}", alias.target);
+            continue;
+        }
         if alias.symver {
             let _ = writeln!(out, ".symver {}, {name}", alias.target);
             continue;

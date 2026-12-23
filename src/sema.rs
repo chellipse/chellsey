@@ -3080,6 +3080,30 @@ impl Sema {
         Ok(())
     }
 
+    fn weakref_attr(attrs: &[ast::Attr], suffix: &[ast::Attr]) -> Result<(bool, Option<String>)> {
+        let mut present = false;
+        let mut target = None;
+        for attr in attrs
+            .iter()
+            .chain(suffix)
+            .filter(|a| Self::is_gnu_attr(a, "weakref"))
+        {
+            present = true;
+            match &attr.args {
+                ast::AttrArgs::None | ast::AttrArgs::Empty => {}
+                ast::AttrArgs::StringLit(name) if !name.is_empty() => {
+                    target = Some(name.split('\0').next().unwrap().to_owned());
+                }
+                _ => {
+                    return Err(attr.span.clone().into_error(anyhow!(
+                        "`weakref` attribute requires a string literal target"
+                    )));
+                }
+            }
+        }
+        Ok((present, target))
+    }
+
     fn check_symver_definition(
         emission: &crate::types::EmissionAttrs,
         linkage: Linkage,
@@ -4086,6 +4110,13 @@ impl Sema {
         func.format_arg_params.extend(format_arg_params);
         let prior_target = func.emission.alias.clone();
         let prior_ifunc = func.emission.ifunc;
+        let (weakref_attr, weak_target) = Self::weakref_attr(&header.attrs, &header.func_attrs)?;
+        let weakref = func.emission.weakref || weakref_attr;
+        if weakref && func.linkage() != Linkage::Internal {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("weakref symbol `{name}` must have static linkage")));
+        }
         let mut ifunc = prior_ifunc;
         let mut alias = prior_target.clone();
         if file_scope {
@@ -4093,14 +4124,14 @@ impl Sema {
             let new_resolver =
                 self.string_attr(&header.attrs, &header.func_attrs, "ifunc", None)?;
             if (prior_ifunc || new_resolver.is_some())
-                && (new_alias.is_some() || (prior_target.is_some() && !prior_ifunc))
+                && (weakref || new_alias.is_some() || (prior_target.is_some() && !prior_ifunc))
             {
                 return Err(span.clone().into_error(anyhow!(
                     "conflicting alias and ifunc attributes on `{name}`"
                 )));
             }
             ifunc |= new_resolver.is_some();
-            if let Some(target) = new_resolver.or(new_alias) {
+            if let Some(target) = new_resolver.or(weak_target).or(new_alias) {
                 if let Some(prior) = &prior_target {
                     if *prior != target {
                         self.warn(
@@ -4126,6 +4157,7 @@ impl Sema {
         }
         func.emission.alias = alias;
         func.emission.ifunc = ifunc;
+        func.emission.weakref = weakref;
         Self::record_symvers(&mut func.emission, &header.attrs, &header.func_attrs)?;
         func.emission.retain |= Self::has_gnu_attr(&header.attrs, "retain")
             || Self::has_gnu_attr(&header.func_attrs, "retain");
@@ -7835,9 +7867,11 @@ impl Sema {
             .attrs
             .iter()
             .filter(|a| {
-                ["section", "alias", "retain", "common", "nocommon", "symver"]
-                    .iter()
-                    .any(|name| Self::is_gnu_attr(a, name))
+                [
+                    "section", "alias", "retain", "common", "nocommon", "symver", "weakref",
+                ]
+                .iter()
+                .any(|name| Self::is_gnu_attr(a, name))
             })
             .cloned()
             .collect();
@@ -7933,6 +7967,12 @@ impl Sema {
         let weak = spec_weak || Self::has_gnu_attr(&attrs, "weak");
         let retain =
             Self::has_gnu_attr(&emission_attrs, "retain") || Self::has_gnu_attr(&attrs, "retain");
+        let (weakref_attr, weak_target) = Self::weakref_attr(&emission_attrs, &attrs)?;
+        if weakref_attr && (!file_scope || storage != Some(StorageClass::Static)) {
+            return Err(err(format!(
+                "weakref symbol `{name}` must have static linkage"
+            )));
+        }
 
         // A block-scope `static` object has no linkage: always a new
         // entity (6.2.2p6). An asm label is its symbol; without one the
@@ -8128,10 +8168,11 @@ impl Sema {
         self.info.static_mut(id).emission.section =
             self.string_attr(&emission_attrs, &attrs, "section", section)?;
         let previous_alias = self.info.statics()[id].emission.alias.clone();
+        let target = previous_alias.clone().or(weak_target);
         let alias = if file_scope && init.is_none() {
-            self.string_attr(&emission_attrs, &attrs, "alias", previous_alias.clone())?
+            self.string_attr(&emission_attrs, &attrs, "alias", target)?
         } else {
-            previous_alias.clone()
+            target
         };
         let mut common = self.info.statics()[id].emission.common;
         for attr in emission_attrs.iter().chain(&attrs) {
@@ -8164,6 +8205,7 @@ impl Sema {
             )));
         }
         obj.emission.alias = alias;
+        obj.emission.weakref |= weakref_attr;
         obj.emission.retain |= retain;
         obj.emission.common = common;
         Self::record_symvers(&mut obj.emission, &emission_attrs, &attrs)?;
@@ -17334,6 +17376,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "warning",
     "warn_unused_result",
     "weak",
+    "weakref",
 ];
 
 pub(crate) fn is_known_gnu_attribute(name: &str) -> bool {
@@ -17387,7 +17430,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "naked"
             | "no_reorder"
             | "regparm"
-            | "weakref"
     )
 }
 

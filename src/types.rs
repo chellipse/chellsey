@@ -2078,6 +2078,7 @@ pub struct EmissionAttrs {
     pub destructor: Option<u16>,
     pub alias: Option<String>,
     pub ifunc: bool,
+    pub weakref: bool,
     pub symvers: Vec<String>,
     pub retain: bool,
     pub used: bool,

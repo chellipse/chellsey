@@ -549,7 +549,7 @@ impl FuncSig {
     }
 
     pub fn weak(&self) -> bool {
-        self.weak
+        self.weak || (self.emission.weakref && self.emission.alias.is_some())
     }
 
     pub fn visibility(&self) -> Visibility {
@@ -760,7 +760,7 @@ impl StaticObj {
     }
 
     pub fn weak(&self) -> bool {
-        self.weak
+        self.weak || (self.emission.weakref && self.emission.alias.is_some())
     }
 
     pub fn visibility(&self) -> Visibility {

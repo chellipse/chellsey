@@ -1,0 +1,29 @@
+---
+source: tests/elf_snapshots.rs
+expression: render_elf(& bytes)
+---
+sections:
+  .text type=PROGBITS flags=ALLOC|EXECINSTR size=89 align=16
+  .rela.text type=RELA flags=INFO_LINK size=120 align=8
+  .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
+  .eh_frame type=X86_64_UNWIND flags=ALLOC size=80 align=8
+  .rela.eh_frame type=RELA flags=INFO_LINK size=24 align=8
+  .data type=PROGBITS flags=WRITE|ALLOC size=4 align=4
+  .symtab type=SYMTAB flags=NONE size=144 align=8
+  .strtab type=STRTAB flags=NONE size=42 align=1
+  .shstrtab type=STRTAB flags=NONE size=75 align=1
+
+symbols:
+  .text LOCAL SECTION DEFAULT .text value=0x0 size=0
+  main GLOBAL FUNC DEFAULT .text value=0x0 size=89
+  live_data GLOBAL OBJECT DEFAULT .data value=0x0 size=4
+  missing_call WEAK NOTYPE DEFAULT UNDEF value=0x0 size=0
+  missing_data WEAK NOTYPE DEFAULT UNDEF value=0x0 size=0
+
+relocations:
+  .text+0x7 R_X86_64_REX_GOTPCRELX missing_call -4
+  .text+0x15 R_X86_64_PLT32 missing_call -4
+  .text+0x27 R_X86_64_REX_GOTPCRELX missing_data -4
+  .text+0x37 R_X86_64_REX_GOTPCRELX missing_data -4
+  .text+0x46 R_X86_64_REX_GOTPCRELX live_data -4
+  .eh_frame+0x20 R_X86_64_PC32 .text +0
