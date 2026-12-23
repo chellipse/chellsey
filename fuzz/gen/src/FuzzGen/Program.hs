@@ -971,6 +971,15 @@ genProgram t cfg = do
                     pure (SIf <$> mc <*> (pure <$> m1) <*> (pure <$> m2))
                 )
               ]
+    -- An optional @if (c) continue;@ for loop bodies. Callers place it
+    -- after any counter increment so termination is preserved.
+    genContinueIf eenv fenv te = do
+      useIt <- frequency [(1, pure True), (1, pure False)]
+      if not useIt
+        then pure (Right [])
+        else do
+          mc <- genChecked eenv fenv te 1 2
+          pure (fmap (\c -> [SIf c [SContinue] []]) mc)
     genArm eenv fenv assignable te fm0 ve0 = go fm0 ve0 [] [] []
       where
         go fm ve acc evs mut 0 = pure (Right (fm, ve, reverse acc, evs, mut))
@@ -1031,13 +1040,15 @@ genProgram t cfg = do
                   te' = Map.insert iv (TInt KInt) te
               n <- choose (2, 5)
               rawRes <- sequence <$> (choose (2, 4) >>= flip replicateM (genRawStmt eenv' fenv assignable arrList ptrList te'))
-              case rawRes of
-                Left err -> pure (Left err)
-                Right rawBody -> case repairForLoop t fm te ve iv n rawBody of
+              mcont <- genContinueIf eenv' fenv te'
+              case (rawRes, mcont) of
+                (Right rawBody0, Right contStmts) -> case repairForLoop t fm te ve iv n (rawBody0 ++ contStmts) of
                   Left err -> pure (Left err)
                   Right (fm', ve', body', evL) ->
                     let mL = concatMap (filter (/= iv) . stmtWrites) body'
                      in go fm' ve' (li + 1) (SFor iv n body' : acc) (evs ++ evL) (mL ++ mut) (remN - 1)
+                (Left err, _) -> pure (Left err)
+                (_, Left err) -> pure (Left err)
             4 ->
               genRawIndex eenv fenv te arrList >>= \case
                 Left err -> pure (Left err)
@@ -1122,10 +1133,12 @@ genProgram t cfg = do
                   initStmt = SAssign x (lit t KInt 0)
               nb <- choose (1, 3)
               mbs <- sequence <$> replicateM nb (genRawStmt eenv' fenv assignable' arrList ptrList' te)
-              case mbs of
-                Left err -> pure (Left err)
-                Right body0 ->
-                  let loopStmt = if isDo then SDoWhile (body0 ++ [incrStmt]) condE else SWhile condE (body0 ++ [incrStmt])
+              mcont <- genContinueIf eenv' fenv te
+              case (mbs, mcont) of
+                (Left err, _) -> pure (Left err)
+                (_, Left err) -> pure (Left err)
+                (Right body0, Right contStmts) ->
+                  let loopStmt = if isDo then SDoWhile (body0 ++ [incrStmt] ++ contStmts) condE else SWhile condE (body0 ++ [incrStmt] ++ contStmts)
                       pattern = [initStmt, loopStmt]
                    in case repairStmtsL2 t fm te ve pattern of
                         Left err -> pure (Left err)
