@@ -183,3 +183,15 @@ int main(void) { int x __attribute__((cleanup(f))) = 1; return x; }
 // error: incompatible types assigning `int (*)[3]` to `int *`
 void f(int *p);
 int main(void) { int a[3] __attribute__((cleanup(f))) = {1, 2, 3}; return a[0]; }
+// ---
+// error: wrong number of arguments specified for `target` attribute
+__attribute__((target)) int f(void) { return 1; }
+int main(void) { return f(); }
+// ---
+// error: wrong number of arguments specified for `target` attribute
+__attribute__((target())) int f(void) { return 1; }
+int main(void) { return f(); }
+// ---
+// error: attribute `target` argument is not a string
+__attribute__((target(1))) int f(void) { return 1; }
+int main(void) { return f(); }

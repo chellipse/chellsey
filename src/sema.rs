@@ -3358,6 +3358,32 @@ impl Sema {
                     "wrong number of arguments specified for `cleanup` attribute"
                 )));
             }
+            // `target` is accepted and ignored: it only widens the ISA
+            // of one function, and this backend emits the baseline ISA
+            // everywhere, so dispatch clones calling it (zstd's BMI2
+            // bodies, xxhash's SSE2 kernels) stay correct, just slower.
+            // (`target_clones` on a single definition compiles the
+            // same way, as the baseline clone.) The argument shape
+            // is validated as gcc does (string literals).
+            if gnu && attr.name == "target" {
+                match &attr.args {
+                    ast::AttrArgs::StringLit(_) => {}
+                    ast::AttrArgs::List(args)
+                        if !args.is_empty()
+                            && args.iter().all(|a| matches!(a, ast::AttrArg::Str(_))) => {}
+                    ast::AttrArgs::None | ast::AttrArgs::Empty => {
+                        return Err(attr.span.clone().into_error(anyhow!(
+                            "wrong number of arguments specified for `target` attribute"
+                        )));
+                    }
+                    _ => {
+                        return Err(attr
+                            .span
+                            .clone()
+                            .into_error(anyhow!("attribute `target` argument is not a string")));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -16868,7 +16894,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "regparm"
             | "stdcall"
             | "sysv_abi"
-            | "target"
             | "thiscall"
             | "weakref"
     )
