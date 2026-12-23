@@ -77,3 +77,11 @@ int main(void) { v4i a = {1, 2, 3, 4}; v4i b = __builtin_convertvector(a, v2d); 
 // error: which has different size
 typedef int v4i __attribute__((vector_size(16)));
 int main(void) { v4i a = {1, 2, 3, 4}; int *p = (int *)a; return *p; }
+// ---
+// error: wrong number of arguments specified for `vector_size` attribute
+typedef int P __attribute__((vector_size(16, 32)));
+int main(void) { return 0; }
+// ---
+// error: wrong number of arguments specified for `vector_size` attribute
+typedef int Q __attribute__((vector_size()));
+int main(void) { return 0; }

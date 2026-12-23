@@ -394,11 +394,24 @@ impl Parser {
         if self.eat(TokenKind::Punct(Punct::RParen)) {
             return Ok(AttrArgs::Empty);
         }
-        let expr = self.nested("expression", Self::parse_cond)?;
-        self.consume_expect(TokenKind::Punct(Punct::RParen))?;
-        Ok(AttrArgs::Expr(Rc::new(RefCell::new(AttrExpr::Pending(
-            expr,
-        )))))
+        // Parse the whole comma-separated list so a wrong argument count
+        // reaches sema (which diagnoses it per attribute) instead of
+        // failing here on the comma.
+        let mut exprs = Vec::new();
+        loop {
+            exprs.push(self.nested("expression", Self::parse_cond)?);
+            if self.eat(TokenKind::Punct(Punct::RParen)) {
+                break;
+            }
+            self.consume_expect(TokenKind::Punct(Punct::Comma))?;
+        }
+        if exprs.len() == 1 {
+            Ok(AttrArgs::Expr(Rc::new(RefCell::new(AttrExpr::Pending(
+                exprs.pop().unwrap(),
+            )))))
+        } else {
+            Ok(AttrArgs::Other)
+        }
     }
 
     /// A balanced parenthesised argument clause, kept only as far as the
