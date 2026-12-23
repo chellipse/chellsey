@@ -2878,6 +2878,70 @@ impl Sema {
         }
     }
 
+    fn alloc_size_attr(
+        &mut self,
+        attrs: &[ast::Attr],
+        suffix: &[ast::Attr],
+        ty: &QFuncTy,
+        span: &Span,
+    ) -> Result<Option<(usize, Option<usize>)>> {
+        for attr in attrs
+            .iter()
+            .chain(suffix)
+            .filter(|a| Self::is_gnu_attr(a, "alloc_size"))
+        {
+            let bad_count = || {
+                span.clone().into_error(anyhow!(
+                    "wrong number of arguments specified for `alloc_size` attribute"
+                ))
+            };
+            let ast::AttrArgs::List(list) = &attr.args else {
+                return Err(bad_count());
+            };
+            let (first, second) = match list.as_slice() {
+                [first] => (first, None),
+                [first, second] => (first, Some(second)),
+                _ => return Err(bad_count()),
+            };
+            if ty.ret.as_ref().and_then(CType::pointee).is_none() {
+                self.warn(
+                    span.clone(),
+                    "`alloc_size` attribute ignored on a function returning a non-pointer",
+                );
+                continue;
+            }
+            let mut index = |arg: &ast::AttrArg| {
+                let ast::AttrArg::Int(pos) = arg else {
+                    self.warn(
+                        span.clone(),
+                        "`alloc_size` attribute requires an integer parameter index",
+                    );
+                    return None;
+                };
+                let i = usize::try_from(*pos).ok().and_then(|p| p.checked_sub(1));
+                if let Some(i) = i
+                    && (!ty.prototyped || ty.params.get(i).is_some_and(|p| p.int().is_some()))
+                {
+                    return Some(i);
+                }
+                self.warn(span.clone(), format!(
+                    "`alloc_size` attribute argument value `{pos}` does not refer to an integer parameter"
+                ));
+                None
+            };
+            let Some(first) = index(first) else { continue };
+            let second = match second {
+                Some(arg) => {
+                    let Some(second) = index(arg) else { continue };
+                    Some(second)
+                }
+                None => None,
+            };
+            return Ok(Some((first, second)));
+        }
+        Ok(None)
+    }
+
     fn nonnull_attrs(attrs: &[ast::Attr], suffix: &[ast::Attr]) -> (bool, FxHashSet<u32>, bool) {
         let mut all = false;
         let mut params = FxHashSet::default();
@@ -4481,6 +4545,8 @@ impl Sema {
             }
         }
         let alloc_align = Self::alloc_align_attr(&header.attrs, &header.func_attrs, span)?;
+        let alloc_size =
+            self.alloc_size_attr(&header.attrs, &header.func_attrs, &visible_ty, span)?;
         if let Some(pos) = alloc_align {
             if pos == 0 {
                 self.warn(
@@ -4498,6 +4564,9 @@ impl Sema {
             }
         }
         let func = self.info.func_mut(func_id);
+        if func.alloc_size.is_none() {
+            func.alloc_size = alloc_size;
+        }
         if func.alloc_align.is_none()
             && alloc_align.is_some_and(|pos| {
                 pos >= 1 && (!visible_ty.prototyped || pos as usize <= visible_ty.params.len())
@@ -18142,6 +18211,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "aligned",
     "always_inline",
     "alloc_align",
+    "alloc_size",
     "artificial",
     "assume_aligned",
     "cleanup",

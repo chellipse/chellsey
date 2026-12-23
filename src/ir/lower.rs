@@ -517,6 +517,9 @@ impl Elab {
             hir::InstKind::Inline { dst, op, arg } => {
                 InstKind::Inline { dst: RegId(dst.0), op: *op, arg: arg.as_ref().map(value) }
             }
+            hir::InstKind::Allocation { dst, ptr, size } => {
+                InstKind::Allocation { dst: RegId(dst.0), ptr: value(ptr), size: value(size) }
+            }
             hir::InstKind::VaArg { dst, ap, param } => {
                 InstKind::VaArg { dst: RegId(dst.0), ap: value(ap), param: *param }
             }

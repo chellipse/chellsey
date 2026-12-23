@@ -65,7 +65,7 @@ impl Bounds<'_> {
                 }
                 (Value::Const(global.size as i64), ptr)
             }
-            InstKind::Alloca { size, .. } => (size, ptr),
+            InstKind::Alloca { size, .. } | InstKind::Allocation { size, .. } => (size, ptr),
             InstKind::Inline { op: InlineOp::Member(size), arg: Some(base), .. } => {
                 if mode & 1 == 0 {
                     return self.size(base, offset, mode, dynamic, budget);
@@ -110,12 +110,12 @@ impl Bounds<'_> {
 /// original pointer. Strip the subobject annotations before code generation.
 pub fn resolve_object_sizes(prog: &mut Program) {
     for func in &mut prog.funcs {
-        if !func
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .any(|i| matches!(i.kind, InstKind::Inline { .. }))
-        {
+        if !func.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i.kind,
+                InstKind::Inline { .. } | InstKind::Allocation { .. }
+            )
+        }) {
             continue;
         }
         let bounds = Bounds { func, globals: &prog.globals, defs: DefUse::new(func) };
@@ -124,7 +124,8 @@ pub fn resolve_object_sizes(prog: &mut Program) {
         let mut runtime = Vec::new();
         for inst in func.blocks.iter().flat_map(|b| &b.insts) {
             match inst.kind {
-                InstKind::Inline { dst, op: InlineOp::Member(_), arg: Some(addr) } => {
+                InstKind::Inline { dst, op: InlineOp::Member(_), arg: Some(addr) }
+                | InstKind::Allocation { dst, ptr: addr, .. } => {
                     subst.replace(dst, addr);
                 }
                 InstKind::Inline {
@@ -145,6 +146,9 @@ pub fn resolve_object_sizes(prog: &mut Program) {
             block.insts = std::mem::take(&mut block.insts)
                 .into_iter()
                 .flat_map(|inst| {
+                    if matches!(inst.kind, InstKind::Allocation { .. }) {
+                        return Vec::new();
+                    }
                     let InstKind::Inline {
                         dst,
                         arg,

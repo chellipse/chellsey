@@ -477,6 +477,11 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
+            InstKind::Allocation { dst, ptr, size } => {
+                self.check_value_shape(ptr, Type::Ptr, "allocation address")?;
+                self.check_value_shape(size, Type::I64, "allocation size")?;
+                self.define(*dst, ValShape::of_type(Type::Ptr)?)
+            }
             InstKind::Alloca { dst, size, align } => {
                 if !align.is_power_of_two() || *align > crate::types::MAX_STACK_ALIGN {
                     return Err(format!("invalid alloca alignment {align}"));
@@ -687,6 +692,7 @@ impl Checker<'_> {
 fn inst_uses(kind: &InstKind) -> Vec<&Value> {
     match kind {
         InstKind::Inline { arg, .. } => arg.iter().collect(),
+        InstKind::Allocation { ptr, size, .. } => vec![ptr, size],
         InstKind::IBin { lhs, rhs, .. }
         | InstKind::ICmp { lhs, rhs, .. }
         | InstKind::FBin { lhs, rhs, .. }
@@ -754,6 +760,7 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::VaStart { .. }
         | InstKind::VaArg { .. }
         | InstKind::Inline { .. }
+        | InstKind::Allocation { .. }
         | InstKind::Trap
         | InstKind::InlineAsm { .. }
         | InstKind::Alloca { .. }

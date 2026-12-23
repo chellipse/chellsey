@@ -1311,7 +1311,7 @@ fn vdst(reg: RegId, classes: &HashMap<RegId, VClass>) -> VReg {
 
 fn vcfg_supported_inst(kind: &InstKind) -> bool {
     match kind {
-        InstKind::Inline { .. } => false,
+        InstKind::Inline { .. } | InstKind::Allocation { .. } => false,
         InstKind::IBin { ty: Type::I128, op, .. } => !matches!(
             op,
             IBinOp::SDiv | IBinOp::UDiv | IBinOp::SRem | IBinOp::URem
@@ -1401,7 +1401,7 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
             }
             let operand = |value: &Value| voperand(value, &classes);
             let kind = match &inst.kind {
-                InstKind::Inline { .. } => return None,
+                InstKind::Inline { .. } | InstKind::Allocation { .. } => return None,
                 InstKind::IBin { dst, op, lhs, rhs, ty, flags } => VInstKind::IBin {
                     dst: vdst(*dst, &classes),
                     op: *op,

@@ -83,6 +83,7 @@ impl Inst {
             | InstKind::AtomicCmpXchg { dst, .. }
             | InstKind::VaArg { dst, .. }
             | InstKind::Inline { dst, .. }
+            | InstKind::Allocation { dst, .. }
             | InstKind::Alloca { dst, .. }
             | InstKind::StackSave { dst } => Some(*dst),
             InstKind::Call { dst, .. } | InstKind::AtomicRmw { dst, .. } => *dst,
@@ -120,6 +121,7 @@ impl InstKind {
             | InstKind::LabelAddr { .. }
             | InstKind::FrameAddr { .. }
             | InstKind::Inline { .. }
+            | InstKind::Allocation { .. }
             | InstKind::AddrGlobal { .. } => Effect::Pure,
             InstKind::LoadLocal { .. } | InstKind::LoadPtr { .. } => Effect::Read,
             InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } | InstKind::VaStart { .. } => {
@@ -147,6 +149,12 @@ impl InstKind {
 
 #[derive(Debug)]
 pub enum InstKind {
+    // Identity on the address, with the size promised by alloc_size.
+    Allocation {
+        dst: TempId,
+        ptr: Value,
+        size: Value,
+    },
     Inline {
         dst: TempId,
         op: crate::types::InlineOp,
@@ -794,6 +802,7 @@ fn fmt_inst(
             write!(f, "atomic_{kind} {order}")
         }
         InstKind::Inline { dst, op, arg } => write!(f, "{dst} = {op:?} {arg:?}"),
+        InstKind::Allocation { dst, ptr, size } => write!(f, "{dst} = allocation {ptr}, {size}"),
         InstKind::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
         InstKind::Alloca { dst, size, align } => write!(f, "{dst} = alloca {size}, {align}"),
         InstKind::StackSave { dst } => write!(f, "{dst} = stacksave"),

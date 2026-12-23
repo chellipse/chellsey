@@ -3573,6 +3573,17 @@ impl<'a> FnGen<'a> {
             Some((CallArg::Pack, args)) => (args, true),
             _ => (args, false),
         };
+        let allocation = match callee {
+            checked::Callee::Direct(id, ty)
+                if matches!(
+                    ty.ret(),
+                    Some(ValueTy::Scalar(checked::ScalarCType::Ptr(_)))
+                ) =>
+            {
+                self.checked_funcs[*id].alloc_size
+            }
+            _ => None,
+        };
         let callee = match callee {
             checked::Callee::Direct(id, ty) => {
                 let symbol = self.func_symbols[*id];
@@ -3606,12 +3617,50 @@ impl<'a> FnGen<'a> {
                 CallArg::Pack => unreachable!("the pack is stripped before lowering arguments"),
             })
             .collect();
-        let args = self.eval_args(items, args);
+        let values = self.eval_args(items, args);
+        let integer = |index| match args.get(index) {
+            Some(CallArg::Val(v)) if v.ty().int().is_some() => Some((values[index], v.ty())),
+            _ => None,
+        };
+        let bounds = dst.zip(allocation).and_then(|(dst, (first, second))| {
+            let lhs = integer(first)?;
+            let rhs = second.map_or(Some(None), |i| integer(i).map(Some))?;
+            Some((dst, self.new_temp(), lhs, rhs))
+        });
+        let call_dst = bounds.map(|(_, ptr, ..)| ptr).or(dst);
         self.emit(
             items,
-            InstKind::Call { dst, callee, args, varargs, forward_varargs },
+            InstKind::Call { dst: call_dst, callee, args: values, varargs, forward_varargs },
             span,
         );
+        if let Some((dst, ptr, lhs, rhs)) = bounds {
+            let size_ty = ScalarTy::Int(IntTy::ULong);
+            let lhs = self.convert(items, lhs.0, lhs.1, size_ty, span);
+            let size = if let Some(rhs) = rhs {
+                let rhs = self.convert(items, rhs.0, rhs.1, size_ty, span);
+                let dst = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::IBin {
+                        dst,
+                        op: IBinOp::Mul,
+                        lhs,
+                        rhs,
+                        ty: Type::I64,
+                        flags: UbFlags::default(),
+                    },
+                    span,
+                );
+                Value::Temp(dst)
+            } else {
+                lhs
+            };
+            self.emit(
+                items,
+                InstKind::Allocation { dst, ptr: Value::Temp(ptr), size },
+                span,
+            );
+        }
     }
 
     // An aggregate argument travels as the address of storage holding its

@@ -484,6 +484,8 @@ pub struct FuncSig {
     // alignment-assuming accesses), so it is accepted and validated
     // but otherwise only promised.
     pub(crate) alloc_align: Option<u32>,
+    // Zero-based parameters that supply the allocation size or its factors.
+    pub(crate) alloc_size: Option<(usize, Option<usize>)>,
     // `deprecated` from any declaration: `Some(None)` with no message,
     // `Some(Some(msg))` with one; uses warn (sema).
     pub(crate) deprecated: Option<Option<String>>,
@@ -876,6 +878,7 @@ impl ProgramInfo {
             always_inline: false,
             no_inline: false,
             alloc_align: None,
+            alloc_size: None,
             deprecated: None,
             error_attr: None,
             warning_attr: None,

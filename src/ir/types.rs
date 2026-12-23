@@ -89,6 +89,7 @@ impl Inst {
             | InstKind::AtomicCmpXchg { dst, .. }
             | InstKind::VaArg { dst, .. }
             | InstKind::Inline { dst, .. }
+            | InstKind::Allocation { dst, .. }
             | InstKind::Alloca { dst, .. }
             | InstKind::StackSave { dst } => Some(*dst),
             InstKind::Call { dst, .. } | InstKind::AtomicRmw { dst, .. } => *dst,
@@ -136,6 +137,7 @@ impl InstKind {
             }
             InstKind::Copy { dst, src, .. } => ([Some(dst), Some(src), None], &[]),
             InstKind::Inline { arg, .. } => ([arg.as_ref(), None, None], &[]),
+            InstKind::Allocation { ptr, size, .. } => ([Some(ptr), Some(size), None], &[]),
             InstKind::Load { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
@@ -181,6 +183,7 @@ impl InstKind {
             }
             InstKind::Copy { dst, src, .. } => ([Some(dst), Some(src), None], &mut []),
             InstKind::Inline { arg, .. } => ([arg.as_mut(), None, None], &mut []),
+            InstKind::Allocation { ptr, size, .. } => ([Some(ptr), Some(size), None], &mut []),
             InstKind::Load { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
@@ -230,6 +233,7 @@ impl InstKind {
             | InstKind::VaStart { .. }
             | InstKind::VaArg { .. }
             | InstKind::Inline { .. }
+            | InstKind::Allocation { .. }
             | InstKind::Alloca { .. }
             | InstKind::StackSave { .. }
             | InstKind::StackRestore { .. }
@@ -269,6 +273,7 @@ impl InstKind {
             | InstKind::VaStart { .. }
             | InstKind::VaArg { .. }
             | InstKind::Inline { .. }
+            | InstKind::Allocation { .. }
             | InstKind::Alloca { .. }
             | InstKind::StackSave { .. }
             | InstKind::StackRestore { .. }
@@ -300,6 +305,7 @@ impl InstKind {
             | InstKind::AtomicCmpXchg { dst, .. }
             | InstKind::VaArg { dst, .. }
             | InstKind::Inline { dst, .. }
+            | InstKind::Allocation { dst, .. }
             | InstKind::Alloca { dst, .. }
             | InstKind::StackSave { dst } => Some(dst),
             InstKind::Call { dst, .. } | InstKind::AtomicRmw { dst, .. } => dst.as_mut(),
@@ -353,6 +359,7 @@ impl InstKind {
             | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::Alloca { .. }
+            | InstKind::Allocation { .. }
             | InstKind::StackSave { .. } => Some(Type::Ptr),
             InstKind::Call { dst: None, .. } => None,
             InstKind::Call { dst: Some(_), callee, .. } => {
@@ -397,6 +404,7 @@ impl InstKind {
             | InstKind::BlockAddr { .. }
             | InstKind::FrameAddr { .. }
             | InstKind::Inline { .. }
+            | InstKind::Allocation { .. }
             | InstKind::GlobalAddr { .. } => Effect::Pure,
             InstKind::Load { .. } | InstKind::LoadPtr { .. } => Effect::Read,
             // `copy` reads `src` as well, but the write is what orders it
@@ -426,6 +434,11 @@ impl InstKind {
 
 #[derive(Debug, Clone)]
 pub enum InstKind {
+    Allocation {
+        dst: RegId,
+        ptr: Value,
+        size: Value,
+    },
     Inline {
         dst: RegId,
         op: crate::types::InlineOp,
@@ -1153,6 +1166,7 @@ fn fmt_inst(
             write!(f, "atomic_{kind} {order}")
         }
         InstKind::Inline { dst, op, arg } => write!(f, "{dst} = {op:?} {arg:?}"),
+        InstKind::Allocation { dst, ptr, size } => write!(f, "{dst} = allocation {ptr}, {size}"),
         InstKind::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
         InstKind::Alloca { dst, size, align } => write!(f, "{dst} = alloca {size}, {align}"),
         InstKind::StackSave { dst } => write!(f, "{dst} = stacksave"),

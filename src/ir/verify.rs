@@ -469,6 +469,7 @@ fn verify_inst_contract(
             Ok(Some((*dst, ValShape::IntPtr)))
         }
         InstKind::StackSave { dst } => Ok(Some((*dst, ValShape::IntPtr))),
+        InstKind::Allocation { dst, .. } => Ok(Some((*dst, ValShape::IntPtr))),
         InstKind::Inline { dst, op, arg } => {
             let valid = match op {
                 crate::types::InlineOp::VaArgPackLen(_) => {
@@ -649,6 +650,10 @@ fn verify_inst_operands(
         InstKind::Inline { arg, .. } => arg.as_ref().map_or(Ok(()), |v| {
             check_int_ptr_value(v, def_shape, "inline builtin operand")
         }),
+        InstKind::Allocation { ptr, size, .. } => {
+            check_int_ptr_value(ptr, def_shape, "allocation address")?;
+            check_int_ptr_value(size, def_shape, "allocation size")
+        }
         InstKind::Alloca { size, .. } => check_int_ptr_value(size, def_shape, "alloca size"),
         InstKind::StackRestore { val } => {
             check_int_ptr_value(val, def_shape, "stack restore operand")
