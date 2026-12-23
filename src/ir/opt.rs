@@ -1113,7 +1113,7 @@ fn removable(inst: &Inst, slots: &[Slot]) -> bool {
 /// discriminant) or a live value needs, a live parameter needing the
 /// matching argument of each incoming edge. Unmarked removable
 /// instructions go, and so do dead parameters with their arguments.
-fn dce(func: &mut Function) {
+pub(super) fn dce(func: &mut Function) {
     let du = DefUse::new(func);
     let mut live = vec![false; reg_bound(func) as usize];
     let mut work: Vec<RegId> = Vec::new();

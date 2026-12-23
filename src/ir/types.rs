@@ -87,6 +87,7 @@ impl Inst {
             | InstKind::AtomicXchg { dst, .. }
             | InstKind::AtomicCmpXchg { dst, .. }
             | InstKind::VaArg { dst, .. }
+            | InstKind::Inline { dst, .. }
             | InstKind::Alloca { dst, .. }
             | InstKind::StackSave { dst } => Some(*dst),
             InstKind::Call { dst, .. } | InstKind::AtomicRmw { dst, .. } => *dst,
@@ -131,6 +132,7 @@ impl InstKind {
                 ([Some(addr), Some(expected), Some(desired)], &[])
             }
             InstKind::Copy { dst, src, .. } => ([Some(dst), Some(src), None], &[]),
+            InstKind::Inline { arg, .. } => ([arg.as_ref(), None, None], &[]),
             InstKind::Load { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
@@ -173,6 +175,7 @@ impl InstKind {
                 ([Some(addr), Some(expected), Some(desired)], &mut [])
             }
             InstKind::Copy { dst, src, .. } => ([Some(dst), Some(src), None], &mut []),
+            InstKind::Inline { arg, .. } => ([arg.as_mut(), None, None], &mut []),
             InstKind::Load { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
@@ -218,6 +221,7 @@ impl InstKind {
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. }
             | InstKind::VaArg { .. }
+            | InstKind::Inline { .. }
             | InstKind::Alloca { .. }
             | InstKind::StackSave { .. }
             | InstKind::StackRestore { .. }
@@ -254,6 +258,7 @@ impl InstKind {
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. }
             | InstKind::VaArg { .. }
+            | InstKind::Inline { .. }
             | InstKind::Alloca { .. }
             | InstKind::StackSave { .. }
             | InstKind::StackRestore { .. }
@@ -283,6 +288,7 @@ impl InstKind {
             | InstKind::AtomicXchg { dst, .. }
             | InstKind::AtomicCmpXchg { dst, .. }
             | InstKind::VaArg { dst, .. }
+            | InstKind::Inline { dst, .. }
             | InstKind::Alloca { dst, .. }
             | InstKind::StackSave { dst } => Some(dst),
             InstKind::Call { dst, .. } | InstKind::AtomicRmw { dst, .. } => dst.as_mut(),
@@ -340,6 +346,7 @@ impl InstKind {
                 sig.ret.map(|ret| agg_as_ptr(ret.ty()))
             }
             InstKind::VaArg { param, .. } => Some(agg_as_ptr(param.ty())),
+            InstKind::Inline { op, .. } => Some(op.ty()),
             InstKind::Store { .. }
             | InstKind::StorePtr { .. }
             | InstKind::AtomicStore { .. }
@@ -371,6 +378,7 @@ impl InstKind {
             | InstKind::FuncAddr { .. }
             | InstKind::BlockAddr { .. }
             | InstKind::FrameAddr { .. }
+            | InstKind::Inline { .. }
             | InstKind::GlobalAddr { .. } => Effect::Pure,
             InstKind::Load { .. } | InstKind::LoadPtr { .. } => Effect::Read,
             // `copy` reads `src` as well, but the write is what orders it
@@ -401,6 +409,11 @@ pub const MAX_ALLOCA_ALIGN: u32 = 4096;
 
 #[derive(Debug, Clone)]
 pub enum InstKind {
+    Inline {
+        dst: RegId,
+        op: crate::types::InlineOp,
+        arg: Option<Value>,
+    },
     // `%dst = <op> <ty> lhs, rhs`
     IBin {
         dst: RegId,
@@ -1052,6 +1065,7 @@ fn fmt_inst(
             let kind = if *signal { "signal_fence" } else { "fence" };
             write!(f, "atomic_{kind} {order}")
         }
+        InstKind::Inline { dst, op, arg } => write!(f, "{dst} = {op:?} {arg:?}"),
         InstKind::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
         InstKind::Alloca { dst, size, align } => write!(f, "{dst} = alloca {size}, {align}"),
         InstKind::StackSave { dst } => write!(f, "{dst} = stacksave"),

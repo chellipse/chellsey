@@ -462,6 +462,9 @@ impl Elab {
             hir::InstKind::AtomicFence { order, signal } => {
                 InstKind::AtomicFence { order: *order, signal: *signal }
             }
+            hir::InstKind::Inline { dst, op, arg } => {
+                InstKind::Inline { dst: RegId(dst.0), op: *op, arg: arg.as_ref().map(value) }
+            }
             hir::InstKind::VaArg { dst, ap, param } => {
                 InstKind::VaArg { dst: RegId(dst.0), ap: value(ap), param: *param }
             }

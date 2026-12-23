@@ -394,6 +394,11 @@ impl Checker<'_> {
             }
             InstKind::AtomicFence { .. } => Ok(()),
             InstKind::Trap => Ok(()),
+            InstKind::Inline { dst, op, arg } => {
+                let v = arg.as_ref().ok_or("missing inline builtin operand")?;
+                self.check_value_shape(v, Type::Ptr, "inline builtin operand")?;
+                self.define(*dst, ValShape::of_type(op.ty())?)
+            }
             InstKind::Alloca { dst, size, align } => {
                 if !align.is_power_of_two() || *align > 4096 {
                     return Err(format!("alloca alignment {align} is not a power of two"));
@@ -593,6 +598,7 @@ impl Checker<'_> {
 // `InstKind` must teach the verifier where its uses are.
 fn inst_uses(kind: &InstKind) -> Vec<&Value> {
     match kind {
+        InstKind::Inline { arg, .. } => arg.iter().collect(),
         InstKind::IBin { lhs, rhs, .. }
         | InstKind::ICmp { lhs, rhs, .. }
         | InstKind::FBin { lhs, rhs, .. }
@@ -656,6 +662,7 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::Copy { .. }
         | InstKind::VaStart { .. }
         | InstKind::VaArg { .. }
+        | InstKind::Inline { .. }
         | InstKind::Trap
         | InstKind::Alloca { .. }
         | InstKind::StackSave { .. }

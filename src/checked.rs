@@ -1470,7 +1470,7 @@ pub enum PlaceKind {
     Static(GlobalId),
     Deref(Box<ValExpr>),
     // a member at a byte offset within a structure or union place (6.5.3.4)
-    Member { base: Box<Place>, offset: u64 },
+    Member { base: Box<Place>, offset: u64, size: Option<u64> },
     // a bit-field member: its access unit at `offset` within the record
     // place; it has no address (6.5.4.2p1)
     BitField { base: Box<Place>, offset: u64, bits: BitField },
@@ -1493,7 +1493,11 @@ impl Place {
     }
 
     pub(crate) fn member(base: Place, offset: u64) -> Self {
-        Self::new(PlaceKind::Member { base: Box::new(base), offset })
+        Self::sized_member(base, offset, None)
+    }
+
+    pub(crate) fn sized_member(base: Place, offset: u64, size: Option<u64>) -> Self {
+        Self::new(PlaceKind::Member { base: Box::new(base), offset, size })
     }
 
     pub(crate) fn bit_field(base: Place, offset: u64, bits: BitField) -> Self {
@@ -2048,6 +2052,15 @@ impl ValExpr {
         Self { kind: ValExprKind::VaArg(Box::new(ap)), ty, span }
     }
 
+    pub(crate) fn object_size(ptr: ValExpr, mode: u8, dynamic: bool, span: Span) -> Self {
+        let op = crate::types::InlineOp::ObjectSize { mode, dynamic };
+        Self {
+            kind: ValExprKind::Inline(op, Some(Box::new(ptr))),
+            ty: ScalarTy::Int(IntTy::ULong),
+            span,
+        }
+    }
+
     pub(crate) fn alloca(size: ValExpr, span: Span) -> Self {
         assert_eq!(
             size.ty(),
@@ -2188,6 +2201,7 @@ impl ValExpr {
 
 #[derive(Debug, Clone)]
 pub enum ValExprKind {
+    Inline(crate::types::InlineOp, Option<Box<ValExpr>>),
     Overflow(Box<OverflowExpr>),
     IntLit(i64),
     FloatLit(f64),

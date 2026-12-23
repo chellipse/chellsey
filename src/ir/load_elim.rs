@@ -378,6 +378,7 @@ impl LoadElim {
                 | InstKind::FCmp { .. }
                 | InstKind::FNeg { .. }
                 | InstKind::Convert { .. }
+                | InstKind::Inline { .. }
                 | InstKind::SlotAddr { .. }
                 | InstKind::GlobalAddr { .. }
                 | InstKind::FuncAddr { .. }
@@ -487,6 +488,7 @@ impl LoadElim {
             | InstKind::FCmp { .. }
             | InstKind::FNeg { .. }
             | InstKind::Convert { .. }
+            | InstKind::Inline { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::FuncAddr { .. }

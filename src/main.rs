@@ -1090,6 +1090,7 @@ fn compile(
             anyhow::anyhow!("internal compiler error: invalid IR after the passes: {e}")
         })?;
     }
+    ir::resolve_object_sizes(&mut ir);
     // An inline-only definition provides no external definition
     // (6.7.4p7): any body the inliner did not consume (or drop) goes
     // here, unemitted, and remaining uses refer to the external symbol.

@@ -1209,7 +1209,7 @@ impl<'a> FnGen<'a> {
             }
             PlaceKind::Deref(ptr) => HirPlace::Mem(self.val(items, ptr)),
             // `s.f`: the record's address plus the folded member offset
-            PlaceKind::Member { base, offset } => {
+            PlaceKind::Member { base, offset, .. } => {
                 let base = self.place(items, base, span);
                 let addr = self.place_addr(items, &base, span);
                 HirPlace::Mem(self.offset_addr(items, addr, *offset, span))
@@ -3080,7 +3080,20 @@ impl<'a> FnGen<'a> {
             }
             ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => {
                 let p = self.place(items, place, span);
-                self.place_addr(items, &p, span)
+                let addr = self.place_addr(items, &p, span);
+                if let PlaceKind::Member { size: Some(size), .. } = place.kind() {
+                    let dst = self.new_temp();
+                    let op = crate::types::InlineOp::Member(*size);
+                    self.emit(items, InstKind::Inline { dst, op, arg: Some(addr) }, span);
+                    return Value::Temp(dst);
+                }
+                addr
+            }
+            ValExprKind::Inline(op, arg) => {
+                let arg = arg.as_ref().map(|v| self.val(items, v));
+                let dst = self.new_temp();
+                self.emit(items, InstKind::Inline { dst, op: *op, arg }, span);
+                Value::Temp(dst)
             }
             ValExprKind::FuncAddr(func) => {
                 let dst = self.new_temp();

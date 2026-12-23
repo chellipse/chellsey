@@ -1234,6 +1234,7 @@ fn vdst(reg: RegId, classes: &HashMap<RegId, VClass>) -> VReg {
 
 fn vcfg_supported_inst(kind: &InstKind) -> bool {
     match kind {
+        InstKind::Inline { .. } => false,
         InstKind::IBin { ty, .. } | InstKind::ICmp { ty, .. } => vcfg_int_ty(*ty),
         InstKind::Convert { kind, .. } => {
             let (from, to) = kind.float_sides();
@@ -1314,6 +1315,7 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
             }
             let operand = |value: &Value| voperand(value, &classes);
             let kind = match &inst.kind {
+                InstKind::Inline { .. } => return None,
                 InstKind::IBin { dst, op, lhs, rhs, ty, flags } => VInstKind::IBin {
                     dst: vdst(*dst, &classes),
                     op: *op,

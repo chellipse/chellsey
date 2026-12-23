@@ -434,6 +434,7 @@ fn verify_inst_contract(
             Ok(Some((*dst, ValShape::IntPtr)))
         }
         InstKind::StackSave { dst } => Ok(Some((*dst, ValShape::IntPtr))),
+        InstKind::Inline { dst, op, .. } => Ok(Some((*dst, ValShape::of_type(op.ty())?))),
         InstKind::VaStart { .. } => {
             if !decls[func.id].sig.variadic {
                 return Err(format!("va_start in non-variadic @{}", decls[func.id].name));
@@ -548,6 +549,11 @@ fn verify_inst_operands(
         InstKind::VaStart { ap } | InstKind::VaArg { ap, .. } => {
             check_int_ptr_value(ap, def_shape, "va_list operand")
         }
+        InstKind::Inline { arg, .. } => check_int_ptr_value(
+            arg.as_ref().ok_or("missing inline builtin operand")?,
+            def_shape,
+            "inline builtin operand",
+        ),
         InstKind::Alloca { size, .. } => check_int_ptr_value(size, def_shape, "alloca size"),
         InstKind::StackRestore { val } => {
             check_int_ptr_value(val, def_shape, "stack restore operand")

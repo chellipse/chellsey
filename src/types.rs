@@ -1956,6 +1956,23 @@ pub enum FunctionTemperature {
     Cold,
 }
 
+// Operations whose answer depends on the caller. Member preserves the
+// subobject boundary that plain pointer arithmetic would erase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineOp {
+    ObjectSize { mode: u8, dynamic: bool },
+    Member(u64),
+}
+
+impl InlineOp {
+    pub fn ty(self) -> Type {
+        match self {
+            Self::ObjectSize { .. } => Type::I64,
+            Self::Member(_) => Type::Ptr,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum InlineKind {
     #[default]

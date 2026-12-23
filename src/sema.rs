@@ -656,6 +656,47 @@ fn overflow_type_has_effects(expr: &ValExpr) -> bool {
     }
 }
 
+// A deferred object-size query can inspect ordinary values and addresses.
+// Restrict its operand to expressions that can be discarded without
+// executing a call, accessing volatile or indirect memory, or trapping.
+fn object_size_operand(expr: &ValExpr) -> bool {
+    fn address(place: &Place) -> bool {
+        match place.kind() {
+            PlaceKind::Local(_) | PlaceKind::Static(_) => true,
+            PlaceKind::Deref(ptr) => object_size_operand(ptr),
+            PlaceKind::Member { base, .. } => address(base),
+            _ => false,
+        }
+    }
+    match expr.kind() {
+        ValExprKind::Load(place) => {
+            matches!(place.kind(), PlaceKind::Local(_)) && !place.volatile() && !place.atomic()
+        }
+        ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => address(place),
+        ValExprKind::IntLit(_) => true,
+        ValExprKind::Convert(inner) if !inner.ty().is_float() => object_size_operand(inner),
+        ValExprKind::IntUn { expr, .. } | ValExprKind::LogNot(expr) => object_size_operand(expr),
+        ValExprKind::IntBin { op, lhs, rhs }
+            if !matches!(
+                op,
+                IBinOp::SDiv | IBinOp::UDiv | IBinOp::SRem | IBinOp::URem
+            ) =>
+        {
+            object_size_operand(lhs) && object_size_operand(rhs)
+        }
+        ValExprKind::Cmp { lhs, rhs, .. } | ValExprKind::Logic { lhs, rhs, .. } => {
+            object_size_operand(lhs) && object_size_operand(rhs)
+        }
+        ValExprKind::PtrStep { ptr, index, .. } => {
+            object_size_operand(ptr) && object_size_operand(index)
+        }
+        ValExprKind::Cond { cond, then, els } => {
+            object_size_operand(cond) && object_size_operand(then) && object_size_operand(els)
+        }
+        _ => false,
+    }
+}
+
 // The compatible type of an unfixed enumeration (6.7.2.2, gcc's choice):
 // the smallest unsigned type holding every value when none is negative,
 // else the smallest signed type holding them all. Values needing more
@@ -8652,6 +8693,9 @@ impl Sema {
         let mty = found.ty.add_quals(rty.quals());
         let place = match found.bits {
             Some(bits) => Place::bit_field(base.place, found.offset, bits),
+            None if self.optimize => {
+                Place::sized_member(base.place, found.offset, mty.layout().map(|l| l.size))
+            }
             None => Place::member(base.place, found.offset),
         };
         Ok((
@@ -10270,10 +10314,9 @@ impl Sema {
         }
     }
 
-    // `__builtin_object_size(ptr, type)` (gcc): the statically known
-    // remaining/subobject size of the object `ptr` denotes (see `bos_ptr`),
-    // matching gcc's -O0 answers. Neither builtin evaluates the pointer
-    // for side effects. Dynamic sizes can use a saved VLA bound.
+    // Keep the front-end answer in constant expressions. An unresolved
+    // runtime query can learn its argument from a caller after inlining.
+    // Neither builtin evaluates pointer side effects.
     fn check_object_size(
         &mut self,
         ptr: Expr,
@@ -10287,7 +10330,7 @@ impl Sema {
         } else {
             None
         };
-        self.check_unevaluated_val(ptr)?;
+        let ptr = self.check_unevaluated_val(ptr)?.val;
         if let Some(remaining) = remaining {
             return Ok(CheckedOptVal::Val(CheckedVal::int(
                 remaining,
@@ -10295,6 +10338,20 @@ impl Sema {
             )));
         }
         let bits = bos_bits(&info, otype);
+        let unresolved = matches!(info, BosPtr::Unknown)
+            || matches!(info, BosPtr::Known { ref place, .. } if otype & 1 != 0 && place.sub.is_none());
+        if self.optimize
+            && !self.unevaluated
+            && self.static_init == StaticInit::None
+            && unresolved
+            && ptr.ty() == ScalarTy::Ptr
+            && object_size_operand(&ptr)
+        {
+            return Ok(CheckedOptVal::Val(CheckedVal::int(
+                ValExpr::object_size(ptr, otype as u8, dynamic, span.clone()),
+                ConstVal::NotIce,
+            )));
+        }
         Ok(CheckedOptVal::Val(CheckedVal::int(
             ValExpr::int_lit(bits, SIZE_T, span.clone()),
             ConstVal::Known(bits),
@@ -16608,7 +16665,7 @@ fn fold_const(
 }
 
 fn fold_complex_part(place: &Place, statics: &IdTable<GlobalId, StaticObj>) -> Option<StaticConst> {
-    let PlaceKind::Member { base, offset } = place.kind() else {
+    let PlaceKind::Member { base, offset, .. } = place.kind() else {
         return None;
     };
     let PlaceKind::Agg(agg) = base.kind() else {
@@ -16649,7 +16706,7 @@ fn static_place(
             (!statics[*id].thread_local()).then_some(StaticConst::Addr(RelocTarget::Global(*id), 0))
         }
         PlaceKind::Deref(ptr) => fold_const(ptr, statics, probe),
-        PlaceKind::Member { base, offset } => match static_place(base, statics, probe)? {
+        PlaceKind::Member { base, offset, .. } => match static_place(base, statics, probe)? {
             StaticConst::Addr(id, off) => Some(StaticConst::Addr(
                 id,
                 off.checked_add(i64::try_from(*offset).ok()?)?,

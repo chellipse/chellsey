@@ -81,6 +81,7 @@ impl Inst {
             | InstKind::AtomicXchg { dst, .. }
             | InstKind::AtomicCmpXchg { dst, .. }
             | InstKind::VaArg { dst, .. }
+            | InstKind::Inline { dst, .. }
             | InstKind::Alloca { dst, .. }
             | InstKind::StackSave { dst } => Some(*dst),
             InstKind::Call { dst, .. } | InstKind::AtomicRmw { dst, .. } => *dst,
@@ -115,6 +116,7 @@ impl InstKind {
             | InstKind::FuncAddr { .. }
             | InstKind::LabelAddr { .. }
             | InstKind::FrameAddr { .. }
+            | InstKind::Inline { .. }
             | InstKind::AddrGlobal { .. } => Effect::Pure,
             InstKind::LoadLocal { .. } | InstKind::LoadPtr { .. } => Effect::Read,
             InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } | InstKind::VaStart { .. } => {
@@ -140,6 +142,11 @@ impl InstKind {
 
 #[derive(Debug)]
 pub enum InstKind {
+    Inline {
+        dst: TempId,
+        op: crate::types::InlineOp,
+        arg: Option<Value>,
+    },
     // `%dst = <op> <ty> lhs, rhs`
     IBin {
         dst: TempId,
@@ -732,6 +739,7 @@ fn fmt_inst(
             let kind = if *signal { "signal_fence" } else { "fence" };
             write!(f, "atomic_{kind} {order}")
         }
+        InstKind::Inline { dst, op, arg } => write!(f, "{dst} = {op:?} {arg:?}"),
         InstKind::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
         InstKind::Alloca { dst, size, align } => write!(f, "{dst} = alloca {size}, {align}"),
         InstKind::StackSave { dst } => write!(f, "{dst} = stacksave"),
