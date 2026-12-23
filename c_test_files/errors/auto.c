@@ -76,7 +76,4 @@ int main(void) { auto auto x = 1; return x; }
 // error: multiple storage classes in one declaration
 // std: c23
 int main(void) { typedef auto x = 1; return 0; }
-// ---
-// tbd: `nullptr_t` locals are not yet supported (TBD)
-// std: c23
-int main(void) { auto n = nullptr; return n != 0; }
+

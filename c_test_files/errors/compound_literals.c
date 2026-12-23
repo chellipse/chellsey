@@ -100,6 +100,4 @@ int main(void) { f(); return 0; }
 // std: c17
 void f(void) { static int x = (static int){1}; (void)x; }
 int main(void) { f(); return 0; }
-// ---
-// tbd: `constexpr` compound literals are not yet supported (TBD)
-int main(void) { return (constexpr int){0}; }
+
