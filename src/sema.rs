@@ -3365,6 +3365,17 @@ impl Sema {
             // (`target_clones` on a single definition compiles the
             // same way, as the baseline clone.) The argument shape
             // is validated as gcc does (string literals).
+            // `optimize` likewise only retunes per-function flags
+            // (zstd's `no-tree-vectorize` on its decompress loops);
+            // ignoring it cannot change semantics.
+            if gnu
+                && attr.name == "optimize"
+                && matches!(attr.args, ast::AttrArgs::None | ast::AttrArgs::Empty)
+            {
+                return Err(attr.span.clone().into_error(anyhow!(
+                    "wrong number of arguments specified for `optimize` attribute"
+                )));
+            }
             if gnu && attr.name == "target" {
                 match &attr.args {
                     ast::AttrArgs::StringLit(_) => {}
@@ -16890,7 +16901,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "nocommon"
             | "no_icf"
             | "no_reorder"
-            | "optimize"
             | "regparm"
             | "stdcall"
             | "sysv_abi"

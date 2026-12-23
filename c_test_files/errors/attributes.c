@@ -195,3 +195,11 @@ int main(void) { return f(); }
 // error: attribute `target` argument is not a string
 __attribute__((target(1))) int f(void) { return 1; }
 int main(void) { return f(); }
+// ---
+// error: wrong number of arguments specified for `optimize` attribute
+__attribute__((optimize)) int f(void) { return 1; }
+int main(void) { return f(); }
+// ---
+// error: wrong number of arguments specified for `optimize` attribute
+__attribute__((optimize())) int f(void) { return 1; }
+int main(void) { return f(); }
