@@ -74,6 +74,7 @@ pub enum ScalarTy {
     Float32x,
     Float64x,
     Float128,
+    Float16,
 }
 
 impl ScalarTy {
@@ -88,7 +89,8 @@ impl ScalarTy {
             | Self::Float64
             | Self::Float32x
             | Self::Float64x
-            | Self::Float128 => None,
+            | Self::Float128
+            | Self::Float16 => None,
         }
     }
 
@@ -103,6 +105,7 @@ impl ScalarTy {
                 | Self::Float32x
                 | Self::Float64x
                 | Self::Float128
+                | Self::Float16
         )
     }
 
@@ -124,6 +127,7 @@ impl ScalarTy {
             Self::Double | Self::Float64 | Self::Float32x => Type::F64,
             Self::LongDouble | Self::Float64x => Type::F80,
             Self::Float128 => Type::F128,
+            Self::Float16 => Type::F16,
         }
     }
 
@@ -139,7 +143,8 @@ impl ScalarTy {
             | Self::Float64
             | Self::Float32x
             | Self::Float64x
-            | Self::Float128 => Conv::Keep,
+            | Self::Float128
+            | Self::Float16 => Conv::Keep,
         }
     }
 
@@ -157,7 +162,8 @@ impl ScalarTy {
             | Self::Float64
             | Self::Float32x
             | Self::Float64x
-            | Self::Float128 => {
+            | Self::Float128
+            | Self::Float16 => {
                 unreachable!("float conversions have no `Conv`")
             }
         };
@@ -173,7 +179,8 @@ impl ScalarTy {
             | Self::Float64
             | Self::Float32x
             | Self::Float64x
-            | Self::Float128 => {
+            | Self::Float128
+            | Self::Float16 => {
                 unreachable!("float conversions have no `Conv`")
             }
         }
@@ -194,6 +201,7 @@ pub enum ScalarCType {
     Float32x,
     Float64x,
     Float128,
+    Float16,
 }
 
 impl ScalarCType {
@@ -209,6 +217,7 @@ impl ScalarCType {
             Self::Float32x => ScalarTy::Float32x,
             Self::Float64x => ScalarTy::Float64x,
             Self::Float128 => ScalarTy::Float128,
+            Self::Float16 => ScalarTy::Float16,
         }
     }
 
@@ -228,6 +237,7 @@ impl ScalarCType {
             Self::Float32x => CType::Float32x,
             Self::Float64x => CType::Float64x,
             Self::Float128 => CType::Float128,
+            Self::Float16 => CType::Float16,
         }
     }
 
@@ -243,6 +253,7 @@ impl ScalarCType {
             Self::Float32x => CType::Float32x,
             Self::Float64x => CType::Float64x,
             Self::Float128 => CType::Float128,
+            Self::Float16 => CType::Float16,
         }
     }
 
@@ -258,6 +269,7 @@ impl ScalarCType {
             (Self::Float32x, Self::Float32x) => Some(Self::Float32x),
             (Self::Float64x, Self::Float64x) => Some(Self::Float64x),
             (Self::Float128, Self::Float128) => Some(Self::Float128),
+            (Self::Float16, Self::Float16) => Some(Self::Float16),
             _ => None,
         }
     }
@@ -1640,6 +1652,14 @@ impl ValExpr {
         }
     }
 
+    pub(crate) fn float16_lit(bits: u16, span: Span) -> Self {
+        Self {
+            kind: ValExprKind::Float16Lit(bits),
+            ty: ScalarTy::Float16,
+            span,
+        }
+    }
+
     pub(crate) fn float128_lit(bits: u128, span: Span) -> Self {
         Self {
             kind: ValExprKind::Float128Lit(bits),
@@ -2166,6 +2186,7 @@ pub enum ValExprKind {
     FloatLit(f64),
     LongDoubleLit(F80),
     Float128Lit(u128),
+    Float16Lit(u16),
     FloatNeg(Box<ValExpr>),
     FloatBin {
         op: FBinOp,

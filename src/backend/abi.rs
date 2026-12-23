@@ -61,6 +61,7 @@ pub enum FloatWidth {
     F32,
     F64,
     F128,
+    F16,
 }
 
 impl FloatWidth {
@@ -69,6 +70,7 @@ impl FloatWidth {
             Type::F32 => Some(Self::F32),
             Type::F64 => Some(Self::F64),
             Type::F128 => Some(Self::F128),
+            Type::F16 => Some(Self::F16),
             _ => None,
         }
     }
@@ -78,6 +80,7 @@ impl FloatWidth {
     // whole in XMM registers or 16-byte stack slots, never through here.
     pub fn scalar_width(self) -> ScalarWidth {
         match self {
+            Self::F16 => ScalarWidth::B2,
             Self::F32 => ScalarWidth::B4,
             Self::F64 | Self::F128 => ScalarWidth::B8,
         }
@@ -86,6 +89,7 @@ impl FloatWidth {
     /// The bit pattern of `x` at this precision (`x` is exact at `F32`).
     pub fn bits(self, x: f64) -> i64 {
         match self {
+            Self::F16 => i64::from(crate::types::F16::from_f64(x).0),
             Self::F32 => i64::from((x as f32).to_bits()),
             Self::F64 => x.to_bits() as i64,
             Self::F128 => 0,
@@ -111,7 +115,13 @@ impl ScalarWidth {
             Type::I16 => Some(Self::B2),
             Type::I32 => Some(Self::B4),
             Type::I64 | Type::Ptr => Some(Self::B8),
-            Type::Void | Type::F32 | Type::F64 | Type::F80 | Type::F128 | Type::Agg { .. } => None,
+            Type::Void
+            | Type::F32
+            | Type::F64
+            | Type::F80
+            | Type::F128
+            | Type::F16
+            | Type::Agg { .. } => None,
         }
     }
 
@@ -147,6 +157,7 @@ impl ScalarPass {
     // A stack-passed float: its raw bits at their own width, never extended.
     pub const fn float_bits(width: FloatWidth) -> Self {
         match width {
+            FloatWidth::F16 => Self::Narrow { width: NarrowWidth::B2, caller_ext: None },
             FloatWidth::F32 => Self::Narrow { width: NarrowWidth::B4, caller_ext: None },
             FloatWidth::F64 | FloatWidth::F128 => Self::Wide,
         }

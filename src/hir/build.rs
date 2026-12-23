@@ -242,7 +242,7 @@ fn libgcc_complex_decl(op: FBinOp, real: ScalarTy) -> FuncDecl {
                 _ => CType::Float32x,
             },
         ),
-        ScalarTy::Float128 => ("", CType::Float128),
+        ScalarTy::Float128 => ("t", CType::Float128),
         _ => (
             "x",
             match real {
@@ -351,6 +351,7 @@ fn abi_param(ty: ScalarTy) -> AbiParam {
             AbiParam::wide(Type::F80).expect("f80 is a wide ABI slot")
         }
         ScalarTy::Float128 => AbiParam::wide(Type::F128).expect("f128 is a wide ABI slot"),
+        ScalarTy::Float16 => AbiParam::wide(Type::F16).expect("f16 is a wide ABI slot"),
         ScalarTy::Int(i) => {
             let sign = if i.is_signed() {
                 Signedness::Signed
@@ -655,6 +656,10 @@ struct FnGen<'a> {
     loop_cleanups: IdMap<LoopId, usize>,
     switch_cleanups: IdMap<SwitchId, usize>,
     addr_taken_labels: Vec<LabelId>,
+    // Temps holding a `_Float16` value at excess (float) precision:
+    // a float-typed binop result not yet narrowed to binary16, which
+    // conversions out of `_Float16` must not re-extend.
+    excess_floats: FxHashSet<TempId>,
     next_temp: u32,
     next_region: u32,
 }
@@ -685,6 +690,7 @@ impl<'a> FnGen<'a> {
             loop_cleanups: IdMap::new(),
             switch_cleanups: IdMap::new(),
             addr_taken_labels,
+            excess_floats: FxHashSet::default(),
             next_temp: 0,
             next_region: 0,
         }
@@ -1733,6 +1739,15 @@ impl<'a> FnGen<'a> {
         volatile: bool,
         span: &Span,
     ) -> Value {
+        // An excess-precision `_Float16` value narrows on store.
+        let val = if ty == Type::F16
+            && let Value::Temp(t) = val
+            && self.excess_floats.contains(&t)
+        {
+            self.convert(items, val, ScalarTy::Float, ScalarTy::Float16, span)
+        } else {
+            val
+        };
         match place {
             HirPlace::Slot(local)
                 if !matches!(self.locals[local.0 as usize].ty, Type::Agg { .. }) =>
@@ -1815,6 +1830,14 @@ impl<'a> FnGen<'a> {
             return self.apply_conv(items, val, from, from.conversion(to), span);
         }
         if from == to {
+            // An excess-precision `_Float16` temp still narrows on
+            // conversion to `_Float16` (a store, pass, or return).
+            if from == ScalarTy::Float16
+                && let Value::Temp(t) = val
+                && self.excess_floats.contains(&t)
+            {
+                return self.convert_float16(items, val, ScalarTy::Float, to, span);
+            }
             return val;
         }
         // Distinct C types with one representation (`_Float64` and
@@ -1824,6 +1847,9 @@ impl<'a> FnGen<'a> {
         }
         if to == ScalarTy::Float128 || from == ScalarTy::Float128 {
             return self.convert_float128(items, val, from, to, span);
+        }
+        if to == ScalarTy::Float16 || from == ScalarTy::Float16 {
+            return self.convert_float16(items, val, from, to, span);
         }
         let u64_ty = |ty: ScalarTy| matches!(ty.int(), Some(i) if i.bits() == 64 && !i.is_signed());
         let kind = match (from.is_float(), to) {
@@ -1887,6 +1913,23 @@ impl<'a> FnGen<'a> {
         ty: ScalarTy,
         span: &Span,
     ) -> Value {
+        if ty == ScalarTy::Float16 {
+            let val = self.extend_half(items, val, span);
+            let dst = self.new_temp();
+            self.emit(
+                items,
+                InstKind::FCmp {
+                    dst,
+                    pred: FPred::UNe,
+                    lhs: val,
+                    rhs: Value::FConst(0.0),
+                    ty: Type::F32,
+                    mode: FpMode::Strict,
+                },
+                span,
+            );
+            return Value::Temp(dst);
+        }
         if ty == ScalarTy::Float128 {
             return self
                 .tf_call(
@@ -1980,6 +2023,20 @@ impl<'a> FnGen<'a> {
         ty: ScalarTy,
         span: &Span,
     ) -> Value {
+        if ty == ScalarTy::Float16 {
+            // _Float16 arithmetic evaluates in float (excess precision),
+            // narrowing only on store/pass/return (see convert_float16).
+            let l = self.extend_half(items, lhs, span);
+            let r = self.extend_half(items, rhs, span);
+            let dst = self.new_temp();
+            self.emit(
+                items,
+                InstKind::FBin { dst, op, lhs: l, rhs: r, ty: Type::F32, mode: FpMode::Strict },
+                span,
+            );
+            self.excess_floats.insert(dst);
+            return Value::Temp(dst);
+        }
         if ty == ScalarTy::Float128 {
             let name = match op {
                 FBinOp::Add => "__addtf3",
@@ -2434,7 +2491,17 @@ impl<'a> FnGen<'a> {
             StmtKind::Decls(decls) => self.declare_locals(items, decls),
             StmtKind::Expr(expr) => self.void_expr(items, expr),
             StmtKind::Return(expr) => {
-                let val = expr.as_ref().map(|e| self.val(items, e));
+                let val = expr.as_ref().map(|e| {
+                    let v = self.val(items, e);
+                    if e.ty() == ScalarTy::Float16
+                        && let Value::Temp(t) = v
+                        && self.excess_floats.contains(&t)
+                    {
+                        self.convert(items, v, ScalarTy::Float, ScalarTy::Float16, e.span())
+                    } else {
+                        v
+                    }
+                });
                 self.run_cleanups(items, 0);
                 items.push(Item::Ret(val));
             }
@@ -2878,7 +2945,17 @@ impl<'a> FnGen<'a> {
     fn eval_args(&mut self, items: &mut Vec<Item>, args: &[CallArg]) -> Vec<Value> {
         args.iter()
             .map(|a| match a {
-                CallArg::Val(v) => self.val(items, v),
+                CallArg::Val(v) => {
+                    let val = self.val(items, v);
+                    if v.ty() == ScalarTy::Float16
+                        && let Value::Temp(t) = val
+                        && self.excess_floats.contains(&t)
+                    {
+                        self.convert(items, val, ScalarTy::Float, ScalarTy::Float16, v.span())
+                    } else {
+                        val
+                    }
+                }
                 CallArg::Agg(e, _) => self.agg(items, e),
             })
             .collect()
@@ -2892,8 +2969,20 @@ impl<'a> FnGen<'a> {
             ValExprKind::FloatLit(v) => Value::FConst(*v),
             ValExprKind::LongDoubleLit(v) => Value::F80Const(*v),
             ValExprKind::Float128Lit(b) => Value::F128Const(*b),
+            ValExprKind::Float16Lit(b) => Value::FConst(crate::types::F16(*b).to_f64()),
             ValExprKind::FloatNeg(expr) => {
                 let v = self.val(items, expr);
+                if ty == ScalarTy::Float16 {
+                    let v = self.extend_half(items, v, span);
+                    let dst = self.new_temp();
+                    self.emit(
+                        items,
+                        InstKind::FNeg { dst, val: v, ty: Type::F32, mode: FpMode::Strict },
+                        span,
+                    );
+                    self.excess_floats.insert(dst);
+                    return Value::Temp(dst);
+                }
                 if ty == ScalarTy::Float128 {
                     return self
                         .tf_call(
@@ -2923,6 +3012,24 @@ impl<'a> FnGen<'a> {
             ValExprKind::FloatCmp { pred, lhs, rhs } => {
                 let l = self.val(items, lhs);
                 let r = self.val(items, rhs);
+                if lhs.ty() == ScalarTy::Float16 {
+                    let l = self.extend_half(items, l, span);
+                    let r = self.extend_half(items, r, span);
+                    let dst = self.new_temp();
+                    self.emit(
+                        items,
+                        InstKind::FCmp {
+                            dst,
+                            pred: *pred,
+                            lhs: l,
+                            rhs: r,
+                            ty: Type::F32,
+                            mode: FpMode::Strict,
+                        },
+                        span,
+                    );
+                    return Value::Temp(dst);
+                }
                 if lhs.ty() == ScalarTy::Float128 {
                     return self.tf_cmp(items, *pred, l, r, span);
                 }
@@ -2987,6 +3094,9 @@ impl<'a> FnGen<'a> {
             }
             ValExprKind::LogNot(expr) => {
                 let v = self.val(items, expr);
+                if expr.ty() == ScalarTy::Float128 {
+                    return self.tf_cmp(items, FPred::OEq, v, Value::F128Const(0), span);
+                }
                 let dst = self.new_temp();
                 // `!x` is `x == 0` (6.5.4.3p5): false for a NaN
                 let kind = if expr.ty().is_float() {
@@ -3578,6 +3688,9 @@ impl<'a> FnGen<'a> {
         ty: ScalarTy,
         span: &Span,
     ) -> Value {
+        if ty == ScalarTy::Float128 {
+            return self.tf_cmp(items, pred, lhs, rhs, span);
+        }
         let dst = self.new_temp();
         let ty = ty.machine_ty();
         self.emit(
@@ -3676,6 +3789,18 @@ impl<'a> FnGen<'a> {
     }
 
     fn fneg(&mut self, items: &mut Vec<Item>, val: Value, ty: ScalarTy, span: &Span) -> Value {
+        if ty == ScalarTy::Float128 {
+            return self
+                .tf_call(
+                    items,
+                    "__subtf3",
+                    &[ScalarTy::Float128, ScalarTy::Float128],
+                    Some(ScalarTy::Float128),
+                    vec![Value::F128Const(0), val],
+                    span,
+                )
+                .expect("tf negation returns a value");
+        }
         let dst = self.new_temp();
         let ty = ty.machine_ty();
         self.emit(
@@ -4257,6 +4382,95 @@ impl<'a> FnGen<'a> {
             span,
         );
         dst.map(Value::Temp)
+    }
+
+    // Widen a `_Float16` value to `float` for evaluation (FLT_EVAL_METHOD
+    // is 0, but _Float16 arithmetic evaluates in float, as gcc does):
+    // constants and already-excess temps pass through, true binary16
+    // temps go through `__extendhfsf2`.
+    fn extend_half(&mut self, items: &mut Vec<Item>, val: Value, span: &Span) -> Value {
+        match val {
+            Value::FConst(_) => val,
+            Value::Temp(t) if self.excess_floats.contains(&t) => val,
+            _ => {
+                let r = self
+                    .tf_call(
+                        items,
+                        "__extendhfsf2",
+                        &[ScalarTy::Float16],
+                        Some(ScalarTy::Float),
+                        vec![val],
+                        span,
+                    )
+                    .expect("extend returns a value");
+                if let Value::Temp(t) = r {
+                    self.excess_floats.insert(t);
+                }
+                r
+            }
+        }
+    }
+
+    // Conversions to or from `_Float16` through libgcc's half helpers,
+    // with constant folds where the value is already known. Excess
+    // float temps (binop results not yet narrowed) convert as floats.
+    fn convert_float16(
+        &mut self,
+        items: &mut Vec<Item>,
+        val: Value,
+        from: ScalarTy,
+        to: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        if to == ScalarTy::Float16 {
+            return match val {
+                Value::FConst(x) => Value::FConst(crate::types::F16::from_f64(x).to_f64()),
+                Value::F80Const(x) => Value::FConst(crate::types::F16::from_f80(x).to_f64()),
+                Value::F128Const(b) => Value::FConst(
+                    crate::types::F16::from_f64(crate::types::F128(b).to_f64()).to_f64(),
+                ),
+                Value::Const(c) => {
+                    let (neg, mag) = match from.int() {
+                        Some(i) if i.is_signed() && c < 0 => (true, c.unsigned_abs()),
+                        _ => (false, c as u64),
+                    };
+                    Value::FConst(crate::types::F16::from_int(neg, mag).to_f64())
+                }
+                Value::Temp(_) => {
+                    let (v, fromf) = if from.is_float() {
+                        (val, from)
+                    } else {
+                        (
+                            self.convert(items, val, from, ScalarTy::Float, span),
+                            ScalarTy::Float,
+                        )
+                    };
+                    let (name, pty) = match fromf {
+                        ScalarTy::Float128 => ("__truncdfhf2", ScalarTy::Double),
+                        ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => {
+                            ("__truncdfhf2", fromf)
+                        }
+                        ScalarTy::LongDouble | ScalarTy::Float64x => ("__truncxfhf2", fromf),
+                        _ => ("__truncsfhf2", ScalarTy::Float),
+                    };
+                    let v = if fromf == ScalarTy::Float128 {
+                        self.convert(items, v, ScalarTy::Float128, ScalarTy::Double, span)
+                    } else if from == ScalarTy::Float128 {
+                        self.convert(items, v, ScalarTy::Float128, ScalarTy::Double, span)
+                    } else {
+                        v
+                    };
+                    self.tf_call(items, name, &[pty], Some(ScalarTy::Float16), vec![v], span)
+                        .expect("trunc to _Float16 returns a value")
+                }
+            };
+        }
+        let widened = self.extend_half(items, val, span);
+        if to == ScalarTy::Float {
+            widened
+        } else {
+            self.convert(items, widened, ScalarTy::Float, to, span)
+        }
     }
 
     // A `_Float128` comparison through libgcc's `__*tf2` helpers:

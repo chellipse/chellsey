@@ -946,7 +946,8 @@ impl CheckedVal {
             | CType::Float64
             | CType::Float32x
             | CType::Float64x
-            | CType::Float128 => Self { val, ptr: None, quals, const_val, bit_field: None },
+            | CType::Float128
+            | CType::Float16 => Self { val, ptr: None, quals, const_val, bit_field: None },
             CType::Ptr(pointee) => Self {
                 val,
                 ptr: Some(PtrMeta { pointee: *pointee, is_void_ptr_npc: false, is_nullptr: false }),
@@ -996,7 +997,8 @@ impl CheckedVal {
                 | ScalarTy::Float64
                 | ScalarTy::Float32x
                 | ScalarTy::Float64x
-                | ScalarTy::Float128),
+                | ScalarTy::Float128
+                | ScalarTy::Float16),
                 None,
             ) => ValTy::Float(f),
             _ => unreachable!("CheckedVal pointer metadata matches ScalarTy"),
@@ -1109,6 +1111,7 @@ impl PlaceTy {
             | CType::Float32x
             | CType::Float64x
             | CType::Float128
+            | CType::Float16
             | CType::Nullptr => Self::Scalar(ty),
             CType::Func(sig) => Self::Func((**sig).clone()),
             CType::VaListTag => unreachable!("`check_deref` rejects `__va_list_tag` designators"),
@@ -4936,6 +4939,7 @@ impl Sema {
             | ExprKind::FloatLit { .. }
             | ExprKind::LongDoubleLit { .. }
             | ExprKind::Float128Lit { .. }
+            | ExprKind::Float16Lit { .. }
             | ExprKind::Imaginary { .. }
             | ExprKind::StrLit { .. }
             | ExprKind::Ident { .. }
@@ -7398,7 +7402,8 @@ impl Sema {
             | ScalarTy::Float64
             | ScalarTy::Float32x
             | ScalarTy::Float64x
-            | ScalarTy::Float128 => static_const(&v.val, self.info.statics()),
+            | ScalarTy::Float128
+            | ScalarTy::Float16 => static_const(&v.val, self.info.statics()),
         };
         let Some(value) = value else {
             return Err(span.into_error(anyhow!("initializer element is not constant")));
@@ -9044,6 +9049,14 @@ impl Sema {
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                     val,
                     CType::Float128,
+                    ConstVal::NotIce,
+                )))
+            }
+            ExprKind::Float16Lit { bits } => {
+                let val = ValExpr::float16_lit(bits, span);
+                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+                    val,
+                    CType::Float16,
                     ConstVal::NotIce,
                 )))
             }
@@ -12781,7 +12794,8 @@ impl Sema {
                 | CType::Float64
                 | CType::Float32x
                 | CType::Float64x
-                | CType::Float128,
+                | CType::Float128
+                | CType::Float16,
                 ValTy::Int(_) | ValTy::Float(_),
             ) if (rhs.scalar_ty().is_float() || !value_ty.is_integer())
                 && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) =>
@@ -14146,7 +14160,8 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
         | ExprKind::StrLit { .. }
         | ExprKind::Imaginary { .. }
         | ExprKind::LongDoubleLit { .. }
-        | ExprKind::Float128Lit { .. } => false,
+        | ExprKind::Float128Lit { .. }
+        | ExprKind::Float16Lit { .. } => false,
         ExprKind::Ident { name: n } => n == name,
         ExprKind::Unary { expr, .. }
         | ExprKind::Part { expr, .. }
@@ -14586,6 +14601,7 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool, allow_func_void
         | (CType::Float32x, CType::Float32x)
         | (CType::Float64x, CType::Float64x)
         | (CType::Float128, CType::Float128)
+        | (CType::Float16, CType::Float16)
         | (CType::VaListTag, CType::VaListTag) => true,
         (CType::Complex(a), CType::Complex(b)) => a == b,
         (a @ CType::Record(_), b @ CType::Record(_)) => a.compatible(b),
@@ -14677,7 +14693,8 @@ fn convert_assign(dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
             | CType::Float64
             | CType::Float32x
             | CType::Float64x
-            | CType::Float128,
+            | CType::Float128
+            | CType::Float16,
             ValTy::Float(_),
         )
         | (
@@ -14688,7 +14705,8 @@ fn convert_assign(dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
             | CType::Float64
             | CType::Float32x
             | CType::Float64x
-            | CType::Float128,
+            | CType::Float128
+            | CType::Float16,
             ValTy::Int(_),
         ) => true,
         _ => false,
@@ -14820,14 +14838,15 @@ fn float_common(a: ScalarTy, b: ScalarTy) -> ScalarTy {
     // _Float64x < long double (the winner is the higher-ranked type).
     fn rank(t: ScalarTy) -> u8 {
         match t {
-            ScalarTy::Float => 1,
-            ScalarTy::Float32 => 2,
-            ScalarTy::Float32x => 3,
-            ScalarTy::Double => 4,
-            ScalarTy::Float64 => 5,
-            ScalarTy::Float64x => 6,
-            ScalarTy::LongDouble => 7,
-            ScalarTy::Float128 => 8,
+            ScalarTy::Float16 => 1,
+            ScalarTy::Float => 2,
+            ScalarTy::Float32 => 3,
+            ScalarTy::Float32x => 4,
+            ScalarTy::Double => 5,
+            ScalarTy::Float64 => 6,
+            ScalarTy::Float64x => 7,
+            ScalarTy::LongDouble => 8,
+            ScalarTy::Float128 => 9,
             _ => 0,
         }
     }
@@ -14896,6 +14915,7 @@ fn real_ctype(ty: ScalarTy) -> CType {
         ScalarTy::Float => CType::Float,
         ScalarTy::Double => CType::Double,
         ScalarTy::LongDouble => CType::LongDouble,
+        ScalarTy::Float16 => CType::Float16,
         ScalarTy::Float32 => CType::Float32,
         ScalarTy::Float64 => CType::Float64,
         ScalarTy::Float32x => CType::Float32x,
@@ -15065,6 +15085,7 @@ fn float_ctype(ty: ScalarTy) -> CType {
         ScalarTy::Float => CType::Float,
         ScalarTy::Double => CType::Double,
         ScalarTy::LongDouble => CType::LongDouble,
+        ScalarTy::Float16 => CType::Float16,
         ScalarTy::Float32 => CType::Float32,
         ScalarTy::Float64 => CType::Float64,
         ScalarTy::Float32x => CType::Float32x,
@@ -15412,6 +15433,7 @@ fn scalar_ty_of(ty: &CType) -> ScalarTy {
         CType::Float => ScalarTy::Float,
         CType::Double => ScalarTy::Double,
         CType::LongDouble => ScalarTy::LongDouble,
+        CType::Float16 => ScalarTy::Float16,
         CType::Float32 => ScalarTy::Float32,
         CType::Float64 => ScalarTy::Float64,
         CType::Float32x => ScalarTy::Float32x,
@@ -15434,6 +15456,7 @@ fn erase_scalar(ty: &CType) -> ScalarCType {
         CType::Float => ScalarCType::Float,
         CType::Double => ScalarCType::Double,
         CType::LongDouble => ScalarCType::LongDouble,
+        CType::Float16 => ScalarCType::Float16,
         CType::Float32 => ScalarCType::Float32,
         CType::Float64 => ScalarCType::Float64,
         CType::Float32x => ScalarCType::Float32x,
@@ -15507,6 +15530,7 @@ fn into_supported_scalar(ty: CType) -> std::result::Result<CType, CType> {
         | CType::Float32x
         | CType::Float64x
         | CType::Float128
+        | CType::Float16
         | CType::Nullptr => Ok(ty),
         CType::Enum(e) if e.0.underlying().is_some() => Ok(ty),
         CType::Ptr(inner) if supported_pointee(inner) => Ok(ty),
@@ -15530,6 +15554,7 @@ fn supported_object(ty: &CType) -> bool {
         | CType::Float32x
         | CType::Float64x
         | CType::Float128
+        | CType::Float16
         | CType::Complex(_)
         | CType::Record(_)
         | CType::Nullptr
@@ -15932,6 +15957,7 @@ fn fold_const(
     let in_type = |x: f64| match e.ty() {
         ScalarTy::Float | ScalarTy::Float32 => Some(StaticConst::Float(f64::from(x as f32))),
         ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => Some(StaticConst::Float(x)),
+        ScalarTy::Float16 => Some(StaticConst::Float(crate::types::F16::from_f64(x).to_f64())),
         ScalarTy::Int(_)
         | ScalarTy::Ptr
         | ScalarTy::LongDouble
@@ -15948,6 +15974,7 @@ fn fold_const(
         ValExprKind::FloatLit(x) => Some(StaticConst::Float(*x)),
         ValExprKind::LongDoubleLit(x) => Some(StaticConst::LongDouble(*x)),
         ValExprKind::Float128Lit(b) => Some(StaticConst::Float128(*b)),
+        ValExprKind::Float16Lit(b) => Some(StaticConst::Float(crate::types::F16(*b).to_f64())),
         ValExprKind::FloatNeg(expr) if e.ty() == ScalarTy::Float128 => {
             Some(StaticConst::Float128((-float128(expr)?).0))
         }
@@ -16389,6 +16416,7 @@ fn static_const_convert(val: StaticConst, from: ScalarTy, to: ScalarTy) -> Optio
         Some(StaticConst::Float(match to {
             ScalarTy::Float | ScalarTy::Float32 => f64::from(x as f32),
             ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => x,
+            ScalarTy::Float16 => crate::types::F16::from_f64(x).to_f64(),
             _ => return None,
         }))
     };
@@ -16397,6 +16425,9 @@ fn static_const_convert(val: StaticConst, from: ScalarTy, to: ScalarTy) -> Optio
             let x = crate::types::F128(b);
             match to {
                 ScalarTy::Float128 => Some(val),
+                ScalarTy::Float16 => Some(StaticConst::Float(
+                    crate::types::F16::from_f64(x.to_f64()).to_f64(),
+                )),
                 ScalarTy::Float | ScalarTy::Float32 => {
                     Some(StaticConst::Float(f64::from(x.to_f32()) as f64))
                 }
@@ -16443,6 +16474,9 @@ fn static_const_convert(val: StaticConst, from: ScalarTy, to: ScalarTy) -> Optio
                 Some(StaticConst::Float(x.to_float(false)))
             }
             ScalarTy::Float128 => Some(StaticConst::Float128(crate::types::F128::from_f80(x).0)),
+            ScalarTy::Float16 => Some(StaticConst::Float(
+                crate::types::F16::from_f64(x.to_float(false)).to_f64(),
+            )),
             ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int(!x.is_zero() as i64)),
             ScalarTy::Int(i) => {
                 let t = x.trunc_i128()?;
@@ -16477,6 +16511,7 @@ fn static_const_convert(val: StaticConst, from: ScalarTy, to: ScalarTy) -> Optio
             ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int((x != 0.0) as i64)),
             ScalarTy::Int(i) => float_to_int(x, i).map(StaticConst::Int),
             ScalarTy::Ptr | ScalarTy::LongDouble | ScalarTy::Float64x | ScalarTy::Float128 => None,
+            ScalarTy::Float16 => in_type(x),
         },
         addr @ StaticConst::Addr(..) if to.machine_ty().size() == 8 => Some(addr),
         StaticConst::Addr(..) => None,
@@ -16941,6 +16976,9 @@ fn write_scalar(
         StaticConst::Int(v) => v,
         StaticConst::Float(x) if matches!(ty, ScalarTy::Float | ScalarTy::Float32) => {
             i64::from((x as f32).to_bits())
+        }
+        StaticConst::Float(x) if ty == ScalarTy::Float16 => {
+            i64::from(crate::types::F16::from_f64(x).0)
         }
         StaticConst::Float(x) => x.to_bits() as i64,
         StaticConst::LongDouble(_) | StaticConst::Float128(_) => {

@@ -943,8 +943,6 @@ mod tests {
             ("1.0df", "suffix `df` is not yet supported (TBD)"),
             ("1.0DD", "suffix `DD` is not yet supported (TBD)"),
             ("1.0d", "suffix `d` is not yet supported (TBD)"),
-            ("1.0f32", "suffix `f32` is not yet supported (TBD)"),
-            ("1.0f16i", "suffix `f16i` is not yet supported (TBD)"),
             ("1.0di", "suffix `di` is not yet supported (TBD)"),
             ("3ii", "invalid integer constant suffix `ii`"),
             ("3ij", "invalid integer constant suffix `ij`"),

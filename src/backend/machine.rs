@@ -253,6 +253,7 @@ impl X87Mem {
             // `_Float128` never travels the x87 stack; conversions to it
             // are libgcc calls, so this is unreachable in practice.
             FloatWidth::F128 => Self::F80,
+            FloatWidth::F16 => Self::F32,
         }
     }
 
@@ -283,7 +284,7 @@ fn sse_prefix(width: FloatWidth) -> (u8, &'static str) {
         FloatWidth::F32 => (0xF3, "ss"),
         FloatWidth::F64 => (0xF2, "sd"),
         // no prefix: the operand-size prefix is ignored by movups
-        FloatWidth::F128 => (0x66, "ups"),
+        FloatWidth::F128 | FloatWidth::F16 => (0x66, "ups"),
     }
 }
 
@@ -1505,11 +1506,36 @@ impl InstSink for Encoder {
                 self.le32(0);
             }
             // SSE forms: the mandatory prefix precedes REX, then `0F op`.
+            MInst::FLoad { dst, addr, width } if width == FloatWidth::F16 => {
+                // no SSE half load exists: zero the register, insert the word
+                self.b(0x66);
+                self.rex(false, dst.code(), dst.code(), false);
+                self.out.extend_from_slice(&[0x0F, 0xEF]);
+                self.modrm(0b11, dst.code(), dst.code());
+                self.b(0x66);
+                self.rex_mem(false, dst.code(), addr, false);
+                self.out.extend_from_slice(&[0x0F, 0xC4]);
+                self.mem(dst.code(), addr);
+                self.b(0);
+            }
             MInst::FLoad { dst, addr, width } => {
                 self.b(sse_prefix(width).0);
                 self.rex_mem(false, dst.code(), addr, false);
                 self.out.extend_from_slice(&[0x0F, 0x10]);
                 self.mem(dst.code(), addr);
+            }
+            MInst::FStore { addr, src, width } if width == FloatWidth::F16 => {
+                // no store-word form exists: extract to the (reserved,
+                // never-allocated) rax and store its low word
+                self.b(0x66);
+                self.rex(false, 0, src.code(), false);
+                self.out.extend_from_slice(&[0x0F, 0xC5]);
+                self.modrm(0b11, 0, src.code());
+                self.b(0);
+                self.b(0x66);
+                self.rex_mem(false, 0, addr, false);
+                self.out.push(0x89);
+                self.mem(0, addr);
             }
             MInst::FStore { addr, src, width } => {
                 self.b(sse_prefix(width).0);
@@ -1561,7 +1587,7 @@ impl InstSink for Encoder {
                 let from = match to {
                     FloatWidth::F32 => FloatWidth::F64,
                     FloatWidth::F64 => FloatWidth::F32,
-                    FloatWidth::F128 => FloatWidth::F64,
+                    FloatWidth::F128 | FloatWidth::F16 => FloatWidth::F64,
                 };
                 self.b(sse_prefix(from).0);
                 self.rex(false, dst.code(), src.code(), false);
@@ -2078,7 +2104,7 @@ impl InstSink for AsmRenderer {
                 let op = match to {
                     FloatWidth::F64 => "cvtss2sd",
                     FloatWidth::F32 => "cvtsd2ss",
-                    FloatWidth::F128 => "movups",
+                    FloatWidth::F128 | FloatWidth::F16 => "movups",
                 };
                 let _ = write!(self.out, "{op} {dst}, {src}");
             }
@@ -2134,7 +2160,7 @@ fn float_operand(width: FloatWidth) -> (&'static str, &'static str) {
     match width {
         FloatWidth::F32 => ("ss", "dword"),
         FloatWidth::F64 => ("sd", "qword"),
-        FloatWidth::F128 => ("ups", "xmmword"),
+        FloatWidth::F128 | FloatWidth::F16 => ("ups", "xmmword"),
     }
 }
 

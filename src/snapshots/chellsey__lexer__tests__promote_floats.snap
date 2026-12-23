@@ -1,5 +1,6 @@
 ---
 source: src/lexer.rs
+assertion_line: 843
 expression: kinds(&toks)
 ---
 [
@@ -32,6 +33,7 @@ expression: kinds(&toks)
             sign_exp: 16416,
             mant: 16106127360000000000,
         },
+        f64x: false,
     },
     FloatConst {
         value: 1000.5,
@@ -70,5 +72,6 @@ expression: kinds(&toks)
             sign_exp: 16380,
             mant: 13835058055282163712,
         },
+        f64x: false,
     },
 ]

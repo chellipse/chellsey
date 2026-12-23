@@ -2946,6 +2946,7 @@ impl Parser {
                     FloatSuf::F64 => CType::Float64,
                     FloatSuf::F32x => CType::Float32x,
                     FloatSuf::F128 => unreachable!("q suffixes lex as Float128Const"),
+                    FloatSuf::F16 => unreachable!("f16 suffixes lex as Float16Const"),
                 };
                 self.consume(1);
                 Ok(Expr { kind: ExprKind::FloatLit { value, ty }, span: self.spanned(lo) })
@@ -2953,6 +2954,10 @@ impl Parser {
             TokenKind::Float128Const { bits } => {
                 self.consume(1);
                 Ok(Expr { kind: ExprKind::Float128Lit { bits }, span: self.spanned(lo) })
+            }
+            TokenKind::Float16Const { bits } => {
+                self.consume(1);
+                Ok(Expr { kind: ExprKind::Float16Lit { bits }, span: self.spanned(lo) })
             }
             // GNU imaginary constant: its real value times `i`
             TokenKind::ImaginaryConst { real } => {
@@ -2971,6 +2976,7 @@ impl Parser {
                             FloatSuf::F64 => CType::Float64,
                             FloatSuf::F32x => CType::Float32x,
                             FloatSuf::F128 => unreachable!("q suffixes lex as Float128Const"),
+                            FloatSuf::F16 => unreachable!("f16 suffixes lex as Float16Const"),
                         };
                         ExprKind::FloatLit { value, ty }
                     }
@@ -2983,6 +2989,7 @@ impl Parser {
                         },
                     },
                     TokenKind::Float128Const { bits } => ExprKind::Float128Lit { bits },
+                    TokenKind::Float16Const { bits } => ExprKind::Float16Lit { bits },
                     _ => unreachable!("unexpected token inside ImaginaryConst"),
                 };
                 self.consume(1);
@@ -3212,6 +3219,7 @@ fn floatn_base(name: &str) -> Option<CType> {
         "_Float32x" => CType::Float32x,
         "_Float64x" => CType::Float64x,
         "_Float128" | "__float128" => CType::Float128,
+        "_Float16" => CType::Float16,
         _ => return None,
     })
 }

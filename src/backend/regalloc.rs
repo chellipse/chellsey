@@ -1046,7 +1046,7 @@ fn param_vreg(param: &crate::ir::BlockParam) -> VReg {
     VReg {
         idx: param.reg.0,
         class: match param.ty {
-            Type::F32 | Type::F64 | Type::F128 => VClass::Xmm,
+            Type::F32 | Type::F64 | Type::F128 | Type::F16 => VClass::Xmm,
             Type::F80 => VClass::X87,
             _ => VClass::Gpr,
         },
@@ -1334,7 +1334,7 @@ fn vintervals_pc(
         state.defs.extend(block.params.iter().map(|param| VReg {
             idx: param.reg.0,
             class: match param.ty {
-                Type::F32 | Type::F64 | Type::F128 => VClass::Xmm,
+                Type::F32 | Type::F64 | Type::F128 | Type::F16 => VClass::Xmm,
                 Type::F80 => VClass::X87,
                 _ => VClass::Gpr,
             },
@@ -1690,6 +1690,53 @@ fn pack_spill_slots(
 // the allocation order is permuted (splitmix64), which the
 // interference-check formulation tolerates. Spilled intervals are packed
 // by span overlap afterwards, per size class.
+fn vdst_ty(kind: &VInstKind) -> Option<Type> {
+    match kind {
+        VInstKind::IBin { ty, .. }
+        | VInstKind::FBin { ty, .. }
+        | VInstKind::FNeg { ty, .. }
+        | VInstKind::Load { ty, .. }
+        | VInstKind::LoadPtr { ty, .. }
+        | VInstKind::AtomicLoad { ty, .. }
+        | VInstKind::AtomicXchg { ty, .. }
+        | VInstKind::AtomicCmpXchg { ty, .. } => Some(*ty),
+        VInstKind::AtomicRmw { dst: Some(_), ty, .. } => Some(*ty),
+        VInstKind::ICmp { .. } | VInstKind::FCmp { .. } => Some(Type::I32),
+        VInstKind::Convert { kind, .. } => Some(match kind {
+            CastKind::Sext8 | CastKind::Zext8 => Type::I8,
+            CastKind::Sext16 | CastKind::Zext16 => Type::I16,
+            CastKind::Sext32 | CastKind::Zext32 => Type::I32,
+            CastKind::FToSI(_) | CastKind::FToUI(_) => Type::I64,
+            CastKind::SIToF(to)
+            | CastKind::UIToF(to)
+            | CastKind::FExt(_, to)
+            | CastKind::FTrunc(_, to) => *to,
+        }),
+        VInstKind::SlotAddr { .. }
+        | VInstKind::FrameAddr { .. }
+        | VInstKind::FuncAddr { .. }
+        | VInstKind::BlockAddr { .. }
+        | VInstKind::GlobalAddr { .. }
+        | VInstKind::Alloca { .. }
+        | VInstKind::StackSave { .. } => Some(Type::Ptr),
+        VInstKind::Call { dst: Some(_), callee, .. } => {
+            let sig = match callee {
+                VCalflee::Direct(_, sig) | VCalflee::Indirect { sig, .. } => sig,
+            };
+            sig.ret.map(|ret| {
+                let t = ret.ty();
+                if t.is_agg() { Type::Ptr } else { t }
+            })
+        }
+        VInstKind::VaArg { param, .. } => Some(if param.ty().is_agg() {
+            Type::Ptr
+        } else {
+            param.ty()
+        }),
+        _ => None,
+    }
+}
+
 pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
     let freqs = block_freqs(vfunc);
     let intervals = vintervals_pc(vfunc, &opts.folds, &opts.precolored, &freqs);
@@ -1737,6 +1784,27 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
     // In start order, an interval ending before the current one starts
     // can never interfere again and leaves its register's list, so each
     // check only walks the values around the current point.
+    // Defining types by register, so spill homes can be sized: values
+    // wider than eight bytes (x87, _Float128) need wide slots.
+    let reg_tys: HashMap<u32, Type> = {
+        let mut m = HashMap::new();
+        for block in &vfunc.blocks {
+            for p in &block.params {
+                m.insert(p.reg.0, p.ty);
+            }
+            for inst in &block.insts {
+                if let (Some(dst), Some(ty)) = (inst.dst(), vdst_ty(&inst.kind)) {
+                    m.insert(dst.idx, ty);
+                }
+            }
+        }
+        m
+    };
+    let is_wide = |idx: usize| {
+        reg_tys
+            .get(&intervals[idx].reg.idx)
+            .is_some_and(|t| t.size() > 8)
+    };
     let slot_of = |loc: AllocLoc| match loc {
         AllocLoc::Gpr(r) => r.code() as usize,
         AllocLoc::Xmm(x) => 16 + x.code() as usize,
@@ -1828,7 +1896,11 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
                 *list = kept;
                 for j in gone {
                     locs.remove(&intervals[j].reg);
-                    spill_scalar.push(j);
+                    if is_wide(j) {
+                        spill_wide.push(j);
+                    } else {
+                        spill_scalar.push(j);
+                    }
                 }
                 chosen = Some(vloc);
             }
@@ -1838,7 +1910,13 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
                 occ[slot_of(loc)].push(idx);
                 locs.insert(reg, loc);
             }
-            None => spill_scalar.push(idx),
+            None => {
+                if is_wide(idx) {
+                    spill_wide.push(idx);
+                } else {
+                    spill_scalar.push(idx);
+                }
+            }
         }
     }
     // every (parameter, argument) pair an edge copies, with the frequency
@@ -2310,7 +2388,7 @@ fn reg_of_param(param: &crate::ir::BlockParam) -> VReg {
     VReg {
         idx: param.reg.0,
         class: match param.ty {
-            Type::F32 | Type::F64 | Type::F128 => VClass::Xmm,
+            Type::F32 | Type::F64 | Type::F128 | Type::F16 => VClass::Xmm,
             Type::F80 => VClass::X87,
             _ => VClass::Gpr,
         },

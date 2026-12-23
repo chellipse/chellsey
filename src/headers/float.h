@@ -453,6 +453,61 @@
 #define FLT128_IS_IEC_60559 __FLT128_IS_IEC_60559__
 #endif
 
+#ifndef FLT16_MAX
+#define FLT16_MAX __FLT16_MAX__
+#endif
+#ifndef FLT16_MIN
+#define FLT16_MIN __FLT16_MIN__
+#endif
+#ifndef FLT16_EPSILON
+#define FLT16_EPSILON __FLT16_EPSILON__
+#endif
+#ifndef FLT16_MANT_DIG
+#define FLT16_MANT_DIG __FLT16_MANT_DIG__
+#endif
+#ifndef FLT16_MAX_EXP
+#define FLT16_MAX_EXP __FLT16_MAX_EXP__
+#endif
+#ifndef FLT16_MIN_EXP
+#define FLT16_MIN_EXP __FLT16_MIN_EXP__
+#endif
+#ifndef FLT16_MAX_10_EXP
+#define FLT16_MAX_10_EXP __FLT16_MAX_10_EXP__
+#endif
+#ifndef FLT16_MIN_10_EXP
+#define FLT16_MIN_10_EXP __FLT16_MIN_10_EXP__
+#endif
+#ifndef FLT16_DIG
+#define FLT16_DIG __FLT16_DIG__
+#endif
+#ifndef FLT16_DECIMAL_DIG
+#define FLT16_DECIMAL_DIG __FLT16_DECIMAL_DIG__
+#endif
+#ifndef FLT16_DENORM_MIN
+#define FLT16_DENORM_MIN __FLT16_DENORM_MIN__
+#endif
+#ifndef FLT16_TRUE_MIN
+#define FLT16_TRUE_MIN __FLT16_DENORM_MIN__
+#endif
+#ifndef FLT16_NORM_MAX
+#define FLT16_NORM_MAX __FLT16_NORM_MAX__
+#endif
+#ifndef FLT16_HAS_DENORM
+#define FLT16_HAS_DENORM __FLT16_HAS_DENORM__
+#endif
+#ifndef FLT16_HAS_SUBNORM
+#define FLT16_HAS_SUBNORM __FLT16_HAS_DENORM__
+#endif
+#ifndef FLT16_HAS_INFINITY
+#define FLT16_HAS_INFINITY __FLT16_HAS_INFINITY__
+#endif
+#ifndef FLT16_HAS_QUIET_NAN
+#define FLT16_HAS_QUIET_NAN __FLT16_HAS_QUIET_NAN__
+#endif
+#ifndef FLT16_IS_IEC_60559
+#define FLT16_IS_IEC_60559 __FLT16_IS_IEC_60559__
+#endif
+
 #ifndef DECIMAL_DIG
 #define DECIMAL_DIG __DECIMAL_DIG__
 #endif

@@ -291,6 +291,10 @@ pub enum Type {
     // IEEE binary128 (`_Float128`): 16 bytes, passed in one XMM register
     // (SSE class, psABI §3.2.3), arithmetic via libgcc helpers.
     F128,
+    // IEEE binary16 (`_Float16`): 2 bytes in the low half of an XMM
+    // register; arithmetic is evaluated in `float` (FLT_EVAL_METHOD 0)
+    // with results narrowed on store/pass/return, as gcc does.
+    F16,
     Ptr,
     Agg { size: usize, align: usize },
 }
@@ -301,7 +305,7 @@ impl Type {
         match self {
             Type::Void => 0,
             Type::I8 => 1,
-            Type::I16 => 2,
+            Type::I16 | Type::F16 => 2,
             Type::I32 | Type::F32 => 4,
             Type::I64 | Type::F64 | Type::Ptr => 8,
             Type::F80 | Type::F128 => 16,
@@ -322,16 +326,20 @@ impl Type {
     }
 
     pub fn is_float(&self) -> bool {
-        matches!(self, Type::F32 | Type::F64 | Type::F80 | Type::F128)
+        matches!(
+            self,
+            Type::F32 | Type::F64 | Type::F80 | Type::F128 | Type::F16
+        )
     }
 
-    /// The rank of a float type's precision: `f32` < `f64` < `f80` < `f128`.
+    /// The rank of a float type's precision: `f16` < `f32` < `f64` < `f80` < `f128`.
     pub fn float_rank(&self) -> Option<u8> {
         match self {
-            Type::F32 => Some(0),
-            Type::F64 => Some(1),
-            Type::F80 => Some(2),
-            Type::F128 => Some(3),
+            Type::F16 => Some(0),
+            Type::F32 => Some(1),
+            Type::F64 => Some(2),
+            Type::F80 => Some(3),
+            Type::F128 => Some(4),
             _ => None,
         }
     }
@@ -680,6 +688,148 @@ impl F80 {
             mag
         })
     }
+}
+
+/// An IEEE binary16 value as its 16 stored bits (`_Float16`):
+/// 1 sign, 5 exponent, 10 fraction bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct F16(pub u16);
+
+impl F16 {
+    const BIAS: i64 = 15;
+
+    /// `(-1)^neg · (m + sticky) · 2^e2` rounded once to nearest-even.
+    pub fn round(neg: bool, m: u128, e2: i64, sticky: bool) -> Self {
+        let sign = if neg { 0x8000u16 } else { 0 };
+        let (r, q) = round_significand(m, e2, sticky, 11, 1 - Self::BIAS);
+        if r == 0 {
+            return Self(sign);
+        }
+        if r >> 10 == 0 {
+            return Self(sign | r as u16);
+        }
+        let exp = q + 10;
+        if exp > Self::BIAS {
+            return Self(sign | 0x7C00);
+        }
+        Self(sign | (((exp + Self::BIAS) as u16) << 10) | (r as u16 - 0x400))
+    }
+
+    pub fn is_neg(self) -> bool {
+        self.0 >> 15 == 1
+    }
+    pub fn is_nan(self) -> bool {
+        (self.0 >> 10) & 0x1F == 0x1F && self.0 & 0x3FF != 0
+    }
+    pub fn is_zero(self) -> bool {
+        self.0 & 0x7FFF == 0
+    }
+
+    fn finite(self) -> Option<(bool, u128, i64)> {
+        let biased = ((self.0 >> 10) & 0x1F) as i64;
+        if biased == 0x1F {
+            return None;
+        }
+        let frac = u128::from(self.0 & 0x3FF);
+        let mant = if biased == 0 {
+            frac
+        } else {
+            (1u128 << 10) | frac
+        };
+        Some((self.is_neg(), mant, biased.max(1) - Self::BIAS - 10))
+    }
+
+    /// The exact binary16 of a binary64, rounded once.
+    pub fn from_f64(x: f64) -> Self {
+        let bits = x.to_bits();
+        let neg = bits >> 63 == 1;
+        let exp = ((bits >> 52) & 0x7FF) as i64;
+        let frac = bits & ((1 << 52) - 1);
+        if exp == 0x7FF {
+            let sign = if neg { 0x8000u16 } else { 0 };
+            return if frac != 0 {
+                Self(sign | 0x7C00 | ((frac >> 42) as u16) | 0x200)
+            } else {
+                Self(sign | 0x7C00)
+            };
+        }
+        if exp == 0 {
+            Self::round(neg, u128::from(frac), -1074, false)
+        } else {
+            Self::round(neg, u128::from(frac | (1 << 52)), exp - 1023 - 52, false)
+        }
+    }
+
+    /// The exact binary16 of a binary32, rounded once.
+    pub fn from_f32(x: f32) -> Self {
+        Self::from_f64(f64::from(x))
+    }
+
+    /// The binary16 of an x87 extended, rounded once from its parts.
+    pub fn from_f80(x: F80) -> Self {
+        match x.finite() {
+            Some((neg, mant, e2)) => Self::round(neg, u128::from(mant), e2, false),
+            None => {
+                let sign = if x.is_neg() { 0x8000u16 } else { 0 };
+                if x.is_nan() {
+                    Self(sign | 0x7C00 | ((x.mant >> 53) as u16) | 0x200)
+                } else {
+                    Self(sign | 0x7C00)
+                }
+            }
+        }
+    }
+
+    /// The exact binary64 of a binary16.
+    pub fn to_f64(self) -> f64 {
+        let Some((neg, m, e)) = self.finite() else {
+            if self.is_nan() {
+                let frac = (u64::from(self.0 & 0x3FF) << 42) | (1 << 51);
+                return f64::from_bits((u64::from(self.is_neg()) << 63) | 0x7FF << 52 | frac);
+            }
+            return if self.is_neg() {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        };
+        let mag = m as f64 * libm_pow2(e);
+        if neg { -mag } else { mag }
+    }
+
+    pub fn to_f32(self) -> f32 {
+        self.to_f64() as f32
+    }
+
+    /// The exact binary16 of an integer `(-1)^neg · mag`.
+    pub fn from_int(neg: bool, mag: u64) -> Self {
+        Self::round(neg, u128::from(mag), 0, false)
+    }
+
+    /// The value truncated toward zero, if finite and fitting `i128`.
+    pub fn trunc_i128(self) -> Option<i128> {
+        let (neg, m, e) = self.finite()?;
+        let mag: u128 = if e >= 0 {
+            if e >= 128 {
+                return None;
+            }
+            m.checked_shl(e as u32)?
+        } else if e <= -128 {
+            0
+        } else {
+            m >> (-e) as u32
+        };
+        if mag > i128::MAX as u128 + 1 {
+            return None;
+        }
+        let v = mag as i128;
+        Some(if neg { v.wrapping_neg() } else { v })
+    }
+}
+
+fn libm_pow2(e: i64) -> f64 {
+    // exact for the f16 exponent range
+    f64::from_bits(((e + 1023) as u64) << 52)
 }
 
 /// An IEEE binary128 value as its 128 stored bits (sign, 15-bit biased
@@ -2067,6 +2217,7 @@ impl fmt::Display for Type {
             Type::F64 => "f64",
             Type::F80 => "f80",
             Type::F128 => "f128",
+            Type::F16 => "f16",
             Type::Ptr => "ptr",
             Type::Agg { size, align } => return write!(f, "agg({size}, align {align})"),
         })

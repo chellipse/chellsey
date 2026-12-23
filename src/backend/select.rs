@@ -1157,14 +1157,18 @@ fn vcfg_int_ty(ty: Type) -> bool {
 // A scalar type the virtual slice carries: integer/pointer, f32/f64, or
 // f80 (x87 values live in wide homes and move through the x87 stack).
 fn vcfg_scalar_ty(ty: Type) -> bool {
-    vcfg_int_ty(ty) || matches!(ty, Type::F32 | Type::F64 | Type::F80 | Type::F128)
+    vcfg_int_ty(ty)
+        || matches!(
+            ty,
+            Type::F32 | Type::F64 | Type::F80 | Type::F128 | Type::F16
+        )
 }
 
 // Register classes by defining instruction result type: f32/f64 are XMM,
 // f80 is x87, everything else (including 0/1 comparisons) is a GPR.
 fn class_of(ty: Type) -> VClass {
     match ty {
-        Type::F32 | Type::F64 | Type::F128 => VClass::Xmm,
+        Type::F32 | Type::F64 | Type::F128 | Type::F16 => VClass::Xmm,
         Type::F80 => VClass::X87,
         _ => VClass::Gpr,
     }
@@ -3784,7 +3788,7 @@ impl VFuncSel<'_> {
                 let mask = match fwidth(*ty, span)? {
                     FloatWidth::F32 => 0x8000_0000,
                     FloatWidth::F64 => i64::MIN,
-                    FloatWidth::F128 => 0,
+                    FloatWidth::F128 | FloatWidth::F16 => 0,
                 };
                 self.load_bits_operand(val, *ty, Reg::Rax, span, code)?;
                 code.push(MInst::MovImm { dst: Reg::Rcx, imm: mask });

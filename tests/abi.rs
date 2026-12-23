@@ -1732,6 +1732,121 @@ int main(void) {{
     assert_eq!(actual.stderr, expected.stderr);
 }
 
+// `_Float16` crossing the boundary in both directions: values travel
+// in the low half of XMM registers, spilling to 8-byte stack slots
+// past xmm7.
+#[test]
+fn sysv_float16_abi_matches_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    let fns = r#"
+_Float16 PFX_pair16(_Float16 x, _Float16 y) { return x + 2 * y; }
+_Float16 PFX_many16(_Float16 a, _Float16 b, _Float16 c, _Float16 d, _Float16 e,
+                    _Float16 f, _Float16 g, _Float16 h, _Float16 i, _Float16 j) {
+    return a + b + c + d + e + f + g + h + i + j;
+}
+_Float16 PFX_mix16(float a, _Float16 b, double c, int d, _Float16 e, float f,
+                   _Float16 g, double h, _Float16 i, float j, _Float16 k, int l) {
+    if (a != 0.5f || c != 1.5 || d != 3 || f != 2.5f || h != 3.5 || j != 4.5f || l != 9)
+        return -1;
+    return b + e + g + i + k;
+}
+"#;
+    let call_fns = r#"
+int PFX_call_float16(void) {
+    if (OTHER_pair16(1.0f16, 0.25f16) != 1.5f16) return 12;
+    if (OTHER_many16(1.0f16, 2.0f16, 3.0f16, 4.0f16, 5.0f16, 6.0f16, 7.0f16, 8.0f16, 9.0f16,
+                     10.0f16) != 55.0f16)
+        return 13;
+    if (OTHER_mix16(0.5f, 1.0f16, 1.5, 3, 2.0f16, 2.5f, 3.0f16, 3.5, 4.0f16, 4.5f, 5.0f16, 9)
+        != 15.0f16)
+        return 14;
+    return 0;
+}
+"#;
+    let unit = |pfx: &str, other: &str| {
+        format!("{fns}{call_fns}")
+            .replace("PFX_", pfx)
+            .replace("OTHER_", other)
+    };
+
+    fs::write(
+        &chellsey_src,
+        format!(
+            r#"_Float16 gcc_pair16(_Float16, _Float16);
+_Float16 gcc_many16(_Float16, _Float16, _Float16, _Float16, _Float16, _Float16, _Float16,
+                    _Float16, _Float16, _Float16);
+_Float16 gcc_mix16(float, _Float16, double, int, _Float16, float, _Float16, double, _Float16,
+                   float, _Float16, int);
+{}
+"#,
+            unit("chellsey_", "gcc_")
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        &driver_src,
+        format!(
+            r#"
+#include <stdio.h>
+
+#define CHECK(cond) do {{ if (!(cond)) {{ \
+    fprintf(stderr, "line %d: %s\n", __LINE__, #cond); return 1; \
+}} }} while (0)
+_Float16 chellsey_pair16(_Float16, _Float16);
+_Float16 chellsey_many16(_Float16, _Float16, _Float16, _Float16, _Float16, _Float16, _Float16,
+                         _Float16, _Float16, _Float16);
+_Float16 chellsey_mix16(float, _Float16, double, int, _Float16, float, _Float16, double,
+                        _Float16, float, _Float16, int);
+int chellsey_call_float16(void);
+int gcc_call_float16(void);
+{}
+int main(void) {{
+    CHECK(chellsey_pair16(1.0f16, 0.25f16) == 1.5f16);
+    CHECK(chellsey_many16(1.0f16, 2.0f16, 3.0f16, 4.0f16, 5.0f16, 6.0f16, 7.0f16, 8.0f16,
+                          9.0f16, 10.0f16) == 55.0f16);
+    CHECK(chellsey_call_float16() == 0);
+    CHECK(gcc_call_float16() == 0);
+    puts("abi float16 OK");
+    return 0;
+}}
+"#,
+            unit("gcc_", "chellsey_")
+        ),
+    )
+    .unwrap();
+
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg("--std=c23")
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=c23", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(input)
+            .arg("-o")
+            .arg(output));
+    }
+
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}
+
 // Variadic calls and `va_list`s crossing the boundary: GCC calling our
 // variadic functions and we calling GCC's, past the six integer and eight
 // vector registers, and each side consuming a `va_list` the other started.
