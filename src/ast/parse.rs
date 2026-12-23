@@ -1284,7 +1284,7 @@ impl Parser {
         // gated by mode and flags in the driver, as `Sema::warn_pedantic` is
         if plain_complex && !extension {
             self.warnings.push(Warning {
-                span: complex_span.expect("`_Complex` was seen"),
+                span: complex_span.take().expect("`_Complex` was seen"),
                 message: "ISO C does not support plain `_Complex` meaning `double _Complex`".into(),
                 pedantic: true,
                 always: false,
@@ -1319,13 +1319,21 @@ impl Parser {
             None => unreachable!("base.is_none() && !modified handled above"),
             Some(_) => unreachable!("base is only set to a base-type keyword"),
         };
-        // the complex types (6.2.5p11); GNU complex integer types are TBD
+        // the complex types (6.2.5p11) and GNU complex integer types
         let ty = match ty {
             CType::Float | CType::Double | CType::LongDouble if complex => {
                 CType::Complex(Box::new(ty))
             }
             CType::Int(i) if complex && i != IntTy::Bool => {
-                return Err(self.error("complex integer types are not yet supported (TBD)"));
+                if !extension {
+                    self.warnings.push(Warning {
+                        span: complex_span.expect("`_Complex` was seen"),
+                        message: "ISO C does not support complex integer types".into(),
+                        pedantic: true,
+                        always: false,
+                    });
+                }
+                CType::Complex(Box::new(ty))
             }
             _ if complex => return Err(self.error("invalid type specifier combination")),
             ty => ty,
@@ -2835,6 +2843,14 @@ impl Parser {
             // GNU imaginary constant: its real value times `i`
             TokenKind::ImaginaryConst { real } => {
                 let real = match *real {
+                    TokenKind::IntConst { value, suf, decimal } => {
+                        let Some(kind) = int_lit(value, suf, decimal) else {
+                            return Err(self.error(
+                                "integer constant is too large for `long long` (`__int128` is TBD)",
+                            ));
+                        };
+                        kind
+                    }
                     TokenKind::FloatConst { value, suf } => {
                         let ty = match suf {
                             FloatSuf::Double => CType::Double,
@@ -2843,7 +2859,7 @@ impl Parser {
                         ExprKind::FloatLit { value, ty }
                     }
                     TokenKind::LongDoubleConst { value } => ExprKind::LongDoubleLit { value },
-                    _ => unreachable!("the lexer makes only floating constants imaginary"),
+                    _ => unreachable!("unexpected token inside ImaginaryConst"),
                 };
                 self.consume(1);
                 let span = self.spanned(lo);

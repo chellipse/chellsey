@@ -307,8 +307,8 @@ pub enum TokenKind {
     LongDoubleConst {
         value: F80,
     },
-    // a GNU imaginary constant (`2.0i`, `1.5fi`, `3.0jL`): its `FloatConst`
-    // or `LongDoubleConst` real value times the imaginary unit
+    // a GNU imaginary constant (`3i`, `2.0i`, `1.5fi`, `3.0jL`): its
+    // `IntConst`, `FloatConst` or `LongDoubleConst` real value times `i`
     ImaginaryConst {
         real: Box<TokenKind>,
     },
@@ -559,9 +559,18 @@ impl PPToken {
             ParsedPPNumber::LongDouble(value) => Ok(TokenKind::LongDoubleConst { value }),
             ParsedPPNumber::Imaginary(real) => {
                 let real = match *real {
+                    ParsedPPNumber::Int {
+                        value,
+                        unsigned,
+                        len: ParsedIntLen::Std(len),
+                        decimal,
+                    } => TokenKind::IntConst { value, suf: IntSuf { unsigned, len }, decimal },
+                    ParsedPPNumber::Int { len: ParsedIntLen::BitInt, .. } => {
+                        return Err(self.err("`wb` (`_BitInt`) integer constants are TBD"));
+                    }
                     ParsedPPNumber::Float { value, suf } => TokenKind::FloatConst { value, suf },
                     ParsedPPNumber::LongDouble(value) => TokenKind::LongDoubleConst { value },
-                    _ => unreachable!("only floating constants are imaginary"),
+                    ParsedPPNumber::Imaginary(_) => unreachable!("nested imaginary constant"),
                 };
                 Ok(TokenKind::ImaginaryConst { real: Box::new(real) })
             }
@@ -651,14 +660,23 @@ impl PPToken {
         if end == 0 && radix != 8 {
             return Err(self.err("integer constant needs digits"));
         }
-        // GNU `2i` is a `_Complex int` constant: complex integer types are TBD
+        // GNU imaginary integer constant (`3i`, `2uLLj`, `3uil`): one `i`/`j`
+        // beside the real integer suffix, without splitting `ll`/`LL`/`wb`/`WB`
         let suffix = &s[end..];
         if let Some(at) = suffix.find(['i', 'I', 'j', 'J']) {
-            let real = format!("{}{}", &suffix[..at], &suffix[at + 1..]);
-            if self.parse_int_suf(&real).is_ok() {
-                return Err(self.err(format!(
-                    "imaginary integer constants (suffix `{suffix}`) are not yet supported (TBD)"
-                )));
+            let b = suffix.as_bytes();
+            let splits_pair = at > 0
+                && at + 1 < b.len()
+                && matches!(
+                    (b[at - 1], b[at + 1]),
+                    (b'l', b'l') | (b'L', b'L') | (b'w', b'b') | (b'W', b'B')
+                );
+            if !splits_pair {
+                let real = format!("{}{}", &suffix[..at], &suffix[at + 1..]);
+                if let Ok((unsigned, len)) = self.parse_int_suf(&real) {
+                    let inner = ParsedPPNumber::Int { value, unsigned, len, decimal: radix == 10 };
+                    return Ok(ParsedPPNumber::Imaginary(Box::new(inner)));
+                }
             }
         }
         let (unsigned, len) = self.parse_int_suf(suffix)?;

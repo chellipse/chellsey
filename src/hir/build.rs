@@ -2635,24 +2635,57 @@ impl<'a> FnGen<'a> {
             ValExprKind::ComplexCmp { ne, lhs, rhs, real } => {
                 let (a, b) = self.complex_operand(items, lhs, *real);
                 let (c, d) = self.complex_operand(items, rhs, *real);
-                let zero = Value::FConst(0.0);
-                let (pred, join) = if *ne {
-                    (FPred::UNe, IBinOp::Or)
+                let join = if *ne { IBinOp::Or } else { IBinOp::And };
+                let (re, im) = if real.is_float() {
+                    let zero = Value::FConst(0.0);
+                    let pred = if *ne { FPred::UNe } else { FPred::OEq };
+                    (
+                        self.emit_fcmp(items, pred, a, c, *real, span),
+                        self.emit_fcmp(
+                            items,
+                            pred,
+                            b.unwrap_or(zero),
+                            d.unwrap_or(zero),
+                            *real,
+                            span,
+                        ),
+                    )
                 } else {
-                    (FPred::OEq, IBinOp::And)
+                    let zero = Value::Const(0);
+                    let pred = if *ne { IPred::Ne } else { IPred::Eq };
+                    (
+                        self.emit_icmp(items, pred, a, c, *real, span),
+                        self.emit_icmp(
+                            items,
+                            pred,
+                            b.unwrap_or(zero),
+                            d.unwrap_or(zero),
+                            *real,
+                            span,
+                        ),
+                    )
                 };
-                let re = self.emit_fcmp(items, pred, a, c, *real, span);
-                let im = self.emit_fcmp(
-                    items,
-                    pred,
-                    b.unwrap_or(zero),
-                    d.unwrap_or(zero),
-                    *real,
-                    span,
-                );
                 self.emit_int_bin(items, join, re, im, ty, span)
             }
         }
+    }
+
+    fn emit_icmp(
+        &mut self,
+        items: &mut Vec<Item>,
+        pred: IPred,
+        lhs: Value,
+        rhs: Value,
+        ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        let dst = self.new_temp();
+        self.emit(
+            items,
+            InstKind::ICmp { dst, pred, lhs, rhs, ty: ty.machine_ty() },
+            span,
+        );
+        Value::Temp(dst)
     }
 
     fn emit_fcmp(
@@ -2686,10 +2719,11 @@ impl<'a> FnGen<'a> {
         span: &Span,
     ) -> (Value, Value) {
         let ty = real.machine_ty();
+        let signed = real.is_signed();
         let im_addr = self.offset_addr(items, addr, ty.size() as u64, span);
         let mut load = |this: &mut Self, addr| {
             let dst = this.new_temp();
-            let kind = InstKind::LoadPtr { dst, addr, ty, signed: false, volatile };
+            let kind = InstKind::LoadPtr { dst, addr, ty, signed, volatile };
             this.emit(items, kind, span);
             Value::Temp(dst)
         };
@@ -2771,6 +2805,48 @@ impl<'a> FnGen<'a> {
         Value::Temp(dst)
     }
 
+    fn complex_neg_part(
+        &mut self,
+        items: &mut Vec<Item>,
+        val: Value,
+        ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        if ty.is_float() {
+            self.fneg(items, val, ty, span)
+        } else {
+            self.emit_int_bin(items, IBinOp::Sub, Value::Const(0), val, ty, span)
+        }
+    }
+
+    fn complex_bin_part(
+        &mut self,
+        items: &mut Vec<Item>,
+        op: FBinOp,
+        real: ScalarTy,
+        l: Value,
+        r: Value,
+        span: &Span,
+    ) -> Value {
+        if let Some(ity) = real.int() {
+            let ibin = match op {
+                FBinOp::Add => IBinOp::Add,
+                FBinOp::Sub => IBinOp::Sub,
+                FBinOp::Mul => IBinOp::Mul,
+                FBinOp::Div => {
+                    if ity.is_signed() {
+                        IBinOp::SDiv
+                    } else {
+                        IBinOp::UDiv
+                    }
+                }
+            };
+            self.emit_int_bin(items, ibin, l, r, real, span)
+        } else {
+            self.emit_float_bin(items, op, l, r, real, span)
+        }
+    }
+
     // `l op r` at real type `real`, part by part, where a real side (no
     // imaginary part) meets only the parts it must (Annex G.5.1).
     fn complex_arith(
@@ -2782,14 +2858,28 @@ impl<'a> FnGen<'a> {
         (c, d): (Value, Option<Value>),
         span: &Span,
     ) -> (Value, Option<Value>) {
-        match (op, b, d) {
-            (FBinOp::Mul, Some(b), Some(d)) => {
+        match (op, b, d, real.int()) {
+            (FBinOp::Mul, Some(b), Some(d), Some(_)) => {
+                let ac = self.emit_int_bin(items, IBinOp::Mul, a, c, real, span);
+                let bd = self.emit_int_bin(items, IBinOp::Mul, b, d, real, span);
+                let ad = self.emit_int_bin(items, IBinOp::Mul, a, d, real, span);
+                let bc = self.emit_int_bin(items, IBinOp::Mul, b, c, real, span);
+                let re = self.emit_int_bin(items, IBinOp::Sub, ac, bd, real, span);
+                let im = self.emit_int_bin(items, IBinOp::Add, ad, bc, real, span);
+                return (re, Some(im));
+            }
+            (FBinOp::Mul, Some(b), Some(d), None) => {
                 let (re, im) = self.complex_mul(items, real, [a, b, c, d], span);
                 return (re, Some(im));
             }
-            // gcc divides by a complex value only through libgcc, a real
+            (FBinOp::Div, b, Some(d), Some(ity)) => {
+                let b = b.unwrap_or(Value::Const(0));
+                let (re, im) = self.complex_int_div(items, ity, [a, b, c, d], span);
+                return (re, Some(im));
+            }
+            // gcc divides by a complex float only through libgcc, a real
             // dividend's imaginary part a positive zero
-            (FBinOp::Div, b, Some(d)) => {
+            (FBinOp::Div, b, Some(d), None) => {
                 let b = b.unwrap_or(Value::FConst(0.0));
                 let addr = self.libgcc_complex_call(items, op, real, [a, b, c, d], span);
                 let (re, im) = self.complex_parts(items, addr, real, false, span);
@@ -2797,22 +2887,118 @@ impl<'a> FnGen<'a> {
             }
             _ => {}
         }
-        let re = self.emit_float_bin(items, op, a, c, real, span);
+        let re = self.complex_bin_part(items, op, real, a, c, span);
         let im = match (op, b, d) {
             (FBinOp::Add | FBinOp::Sub, Some(b), Some(d)) => {
-                Some(self.emit_float_bin(items, op, b, d, real, span))
+                Some(self.complex_bin_part(items, op, real, b, d, span))
             }
             (FBinOp::Add | FBinOp::Sub, Some(b), None) => Some(b),
             (FBinOp::Add, None, Some(d)) => Some(d),
-            (FBinOp::Sub, None, Some(d)) => Some(self.fneg(items, d, real, span)),
+            (FBinOp::Sub, None, Some(d)) => Some(self.complex_neg_part(items, d, real, span)),
             (FBinOp::Mul | FBinOp::Div, Some(b), None) => {
-                Some(self.emit_float_bin(items, op, b, c, real, span))
+                Some(self.complex_bin_part(items, op, real, b, c, span))
             }
-            (FBinOp::Mul, None, Some(d)) => Some(self.emit_float_bin(items, op, a, d, real, span)),
+            (FBinOp::Mul, None, Some(d)) => {
+                Some(self.complex_bin_part(items, op, real, a, d, span))
+            }
             (_, None, None) => None,
             (FBinOp::Mul | FBinOp::Div, _, Some(_)) => unreachable!("handled above"),
         };
         (re, im)
+    }
+
+    // GCC lowers integer complex division using Smith's algorithm in the
+    // part type (testing `|c| < |d|` for signed, `c < d` for unsigned).
+    fn complex_int_div(
+        &mut self,
+        items: &mut Vec<Item>,
+        ity: IntTy,
+        [a, b, c, d]: [Value; 4],
+        span: &Span,
+    ) -> (Value, Value) {
+        let real = ScalarTy::Int(ity);
+        let div_op = if ity.is_signed() {
+            IBinOp::SDiv
+        } else {
+            IBinOp::UDiv
+        };
+        let cond = if ity.is_signed() {
+            let abs_u64 = |this: &mut Self, items: &mut Vec<Item>, x: Value| {
+                let slot = this.new_local(Type::I64, false);
+                let is_neg = this.emit_icmp(items, IPred::SLt, x, Value::Const(0), real, span);
+                let mut neg_branch = Vec::new();
+                let neg = this.new_temp();
+                this.emit(
+                    &mut neg_branch,
+                    InstKind::IBin {
+                        dst: neg,
+                        op: IBinOp::Sub,
+                        lhs: Value::Const(0),
+                        rhs: x,
+                        ty: Type::I64,
+                        flags: UbFlags::default(),
+                    },
+                    span,
+                );
+                this.store(&mut neg_branch, slot, Value::Temp(neg), Type::I64, span);
+                let mut pos_branch = Vec::new();
+                this.store(&mut pos_branch, slot, x, Type::I64, span);
+                let id = this.new_region_id();
+                items.push(Item::Region(Region {
+                    id,
+                    kind: RegionKind::If { cond: is_neg, then: neg_branch, els: pos_branch },
+                    span: span.clone(),
+                }));
+                Value::Temp(this.load(items, slot, ScalarTy::Int(IntTy::ULongLong), span))
+            };
+            let abs_c = abs_u64(self, items, c);
+            let abs_d = abs_u64(self, items, d);
+            self.emit_icmp(
+                items,
+                IPred::ULt,
+                abs_c,
+                abs_d,
+                ScalarTy::Int(IntTy::ULongLong),
+                span,
+            )
+        } else {
+            self.emit_icmp(items, IPred::ULt, c, d, real, span)
+        };
+        let slot = self.new_local(agg_storage_ty(complex_layout(real)), false);
+        let mut then_items = Vec::new();
+        let r = self.emit_int_bin(&mut then_items, div_op, c, d, real, span);
+        let cr = self.emit_int_bin(&mut then_items, IBinOp::Mul, c, r, real, span);
+        let denom = self.emit_int_bin(&mut then_items, IBinOp::Add, d, cr, real, span);
+        let ar = self.emit_int_bin(&mut then_items, IBinOp::Mul, a, r, real, span);
+        let re_num = self.emit_int_bin(&mut then_items, IBinOp::Add, ar, b, real, span);
+        let re = self.emit_int_bin(&mut then_items, div_op, re_num, denom, real, span);
+        let br = self.emit_int_bin(&mut then_items, IBinOp::Mul, b, r, real, span);
+        let im_num = self.emit_int_bin(&mut then_items, IBinOp::Sub, br, a, real, span);
+        let im = self.emit_int_bin(&mut then_items, div_op, im_num, denom, real, span);
+        let dst = self.place_addr(&mut then_items, &HirPlace::Slot(slot), span);
+        self.store_complex(&mut then_items, dst, (re, im), real, false, span);
+
+        let mut els_items = Vec::new();
+        let r = self.emit_int_bin(&mut els_items, div_op, d, c, real, span);
+        let dr = self.emit_int_bin(&mut els_items, IBinOp::Mul, d, r, real, span);
+        let denom = self.emit_int_bin(&mut els_items, IBinOp::Add, c, dr, real, span);
+        let br = self.emit_int_bin(&mut els_items, IBinOp::Mul, b, r, real, span);
+        let re_num = self.emit_int_bin(&mut els_items, IBinOp::Add, a, br, real, span);
+        let re = self.emit_int_bin(&mut els_items, div_op, re_num, denom, real, span);
+        let ar = self.emit_int_bin(&mut els_items, IBinOp::Mul, a, r, real, span);
+        let im_num = self.emit_int_bin(&mut els_items, IBinOp::Sub, b, ar, real, span);
+        let im = self.emit_int_bin(&mut els_items, div_op, im_num, denom, real, span);
+        let dst = self.place_addr(&mut els_items, &HirPlace::Slot(slot), span);
+        self.store_complex(&mut els_items, dst, (re, im), real, false, span);
+
+        let id = self.new_region_id();
+        items.push(Item::Region(Region {
+            id,
+            kind: RegionKind::If { cond, then: then_items, els: els_items },
+            span: span.clone(),
+        }));
+        let addr = self.place_addr(items, &HirPlace::Slot(slot), span);
+        self.complex_parts(items, addr, real, false, span)
     }
 
     // `(a+bi)(c+di)` (Annex G.5.1), as gcc computes it: the textbook
@@ -2873,17 +3059,17 @@ impl<'a> FnGen<'a> {
             }
             ComplexKind::Neg(expr) => {
                 let (re, im) = self.complex_value(items, expr, real);
-                let re = self.fneg(items, re, real, span);
+                let re = self.complex_neg_part(items, re, real, span);
                 (
                     re,
-                    self.fneg(items, im.expect("a complex value"), real, span),
+                    self.complex_neg_part(items, im.expect("a complex value"), real, span),
                 )
             }
             ComplexKind::Conj(expr) => {
                 let (re, im) = self.complex_value(items, expr, real);
                 (
                     re,
-                    self.fneg(items, im.expect("a complex value"), real, span),
+                    self.complex_neg_part(items, im.expect("a complex value"), real, span),
                 )
             }
             ComplexKind::Bin { op, lhs, rhs } => {
@@ -3812,7 +3998,9 @@ impl<'a> FnGen<'a> {
                 self.libatomic_call(items, LibAtomicFn::Load, size, &[addr, exp, seq], span);
             }
         }
-        let env = self.hold_atomic_fenv(items, span);
+        let env = saved_ty
+            .is_float()
+            .then(|| self.hold_atomic_fenv(items, span));
 
         let loop_id = self.new_region_id();
         let mut body = Vec::new();
@@ -3867,7 +4055,9 @@ impl<'a> FnGen<'a> {
                     .expect("bool result")
             }
         };
-        self.atomic_fenv(&mut els_items, AtomicFenv::Clear, env, span);
+        if let Some(env) = env {
+            self.atomic_fenv(&mut els_items, AtomicFenv::Clear, env, span);
+        }
         let if_id = self.new_region_id();
         body.push(Item::Region(Region {
             id: if_id,
@@ -3879,7 +4069,9 @@ impl<'a> FnGen<'a> {
             kind: RegionKind::Loop { body },
             span: span.clone(),
         }));
-        self.atomic_fenv(items, AtomicFenv::Update, env, span);
+        if let Some(env) = env {
+            self.atomic_fenv(items, AtomicFenv::Update, env, span);
+        }
         let exp = self.place_addr(items, &HirPlace::Slot(exp_slot), span);
         let des = self.place_addr(items, &HirPlace::Slot(des_slot), span);
         (exp, des)

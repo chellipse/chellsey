@@ -6917,11 +6917,25 @@ impl Sema {
                 r.ctype()
             )));
         }
-        let real = float_common(l.real_sty(), r.real_sty());
+        let real = complex_common(
+            matches!(l, Operand::Complex(_)),
+            l.real_sty(),
+            matches!(r, Operand::Complex(_)),
+            r.real_sty(),
+        );
         let (lhs, rhs) = (complex_operand(l, real), complex_operand(r, real));
         let Some(fop) = fop else {
+            let const_val = if real.int().is_some()
+                && let (Some((a, b)), Some((c, d))) =
+                    (ice_complex_operand(&lhs), ice_complex_operand(&rhs))
+            {
+                let eq = a == c && b == d;
+                ConstVal::Known(i64::from(eq != (op == BinOp::Ne)))
+            } else {
+                ConstVal::NotIce
+            };
             let val = ValExpr::complex_cmp(op == BinOp::Ne, lhs, rhs, real, span);
-            return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
+            return Ok(CheckedOptVal::Val(CheckedVal::int(val, const_val)));
         };
         let expr = AggExpr::complex(ComplexKind::Bin { op: fop, lhs, rhs }, real, span);
         Ok(CheckedOptVal::Agg(CheckedAgg {
@@ -6983,7 +6997,12 @@ impl Sema {
         };
         let place_real = value_ty.complex_real().map(scalar_ty_of);
         let place_sty = place_real.unwrap_or_else(|| scalar_ty_of(&value_ty));
-        let comp = float_common(place_sty, rhs.real_sty());
+        let comp = complex_common(
+            place_real.is_some(),
+            place_sty,
+            matches!(rhs, Operand::Complex(_)),
+            rhs.real_sty(),
+        );
         let bits = target.place.bits();
         let CheckedPlace { place, prelude, .. } = target;
         match place_real {
@@ -7081,6 +7100,13 @@ impl Sema {
         match self.check_operand(expr)? {
             Operand::Complex(c) => {
                 let real = complex_real_sty(&c.ty);
+                let const_val = if real.int().is_some()
+                    && let Some((re, im)) = ice_complex(&c.expr)
+                {
+                    ConstVal::Known(if imag { im } else { re })
+                } else {
+                    ConstVal::NotIce
+                };
                 let offset = if imag {
                     complex_layout(real).size / 2
                 } else {
@@ -7090,8 +7116,8 @@ impl Sema {
                 let val = ValExpr::load(place, real, span);
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
                     val,
-                    float_ctype(real),
-                    ConstVal::NotIce,
+                    real_ctype(real),
+                    const_val,
                 )))
             }
             Operand::Real(v) if !v.is_arithmetic() => Err(span.into_error(anyhow!(
@@ -11172,7 +11198,12 @@ impl Sema {
                     "type mismatch in conditional expression (`{t_ty}` vs `{e_ty}`)"
                 )));
             };
-            let real = float_common(t.real_sty(), e.real_sty());
+            let real = complex_common(
+                matches!(t, Operand::Complex(_)),
+                t.real_sty(),
+                matches!(e, Operand::Complex(_)),
+                e.real_sty(),
+            );
             let expr = AggExpr::cond(test, to_complex(t, real), to_complex(e, real), span);
             return Ok(CheckedOptVal::Agg(CheckedAgg {
                 expr,
@@ -11608,8 +11639,13 @@ impl Sema {
                     return Err(span.into_error(anyhow!("cannot convert `{}` to `{target}`", c.ty)));
                 }
                 let v = complex_to_real(c, &target);
+                let const_val = if bounds.is_empty() {
+                    v.const_val
+                } else {
+                    ConstVal::NotIce
+                };
                 let val = ValExpr::with_span(v.val, span);
-                let checked = CheckedVal::from_scalar(val, target, ConstVal::NotIce);
+                let checked = CheckedVal::from_scalar(val, target, const_val);
                 return Ok(CheckedOptVal::Val(checked));
             }
         };
@@ -13122,9 +13158,16 @@ fn operand_test(operand: Operand) -> CheckedVal {
         Operand::Real(v) => v,
         Operand::Complex(c) => {
             let real = complex_real_sty(&c.ty);
+            let const_val = if real.int().is_some()
+                && let Some((re, im)) = ice_complex(&c.expr)
+            {
+                ConstVal::Known(i64::from(re != 0 || im != 0))
+            } else {
+                ConstVal::NotIce
+            };
             let span = c.expr.span.clone();
             let test = ValExpr::complex_test(c.expr, real, span);
-            CheckedVal::int(test, ConstVal::NotIce)
+            CheckedVal::int(test, const_val)
         }
     }
 }
@@ -13158,13 +13201,51 @@ fn complex_real_sty(ty: &CType) -> ScalarTy {
     scalar_ty_of(ty.complex_real().expect("a complex type"))
 }
 
-fn complex_of(real: ScalarTy) -> CType {
-    CType::Complex(Box::new(float_ctype(real)))
+fn real_ctype(ty: ScalarTy) -> CType {
+    match ty {
+        ScalarTy::Float => CType::Float,
+        ScalarTy::Double => CType::Double,
+        ScalarTy::LongDouble => CType::LongDouble,
+        ScalarTy::Int(i) => CType::Int(i),
+        other => unreachable!("real_ctype takes an arithmetic type, not `{other:?}`"),
+    }
 }
 
-// a positive zero of the real floating type `real`
+fn complex_of(real: ScalarTy) -> CType {
+    CType::Complex(Box::new(real_ctype(real)))
+}
+
+// Common real type for a complex operation: if either side is floating, the
+// usual floating common type; otherwise both are integers, where a real
+// operand undergoes integer promotions while a complex one keeps its part type.
+fn complex_common(l_complex: bool, l: ScalarTy, r_complex: bool, r: ScalarTy) -> ScalarTy {
+    if l.is_float() || r.is_float() {
+        return float_common(l, r);
+    }
+    let (ScalarTy::Int(li), ScalarTy::Int(ri)) = (l, r) else {
+        unreachable!("complex_common takes arithmetic types");
+    };
+    let a = if l_complex { li } else { li.promote() };
+    let b = if r_complex { ri } else { ri.promote() };
+    let common = if a.is_signed() == b.is_signed() {
+        if a.rank() > b.rank() { a } else { b }
+    } else {
+        let (s, u) = if a.is_signed() { (a, b) } else { (b, a) };
+        if u.rank() >= s.rank() {
+            u
+        } else if s.holds(u) {
+            s
+        } else {
+            s.to_unsigned()
+        }
+    };
+    ScalarTy::Int(common)
+}
+
+// a positive zero of the arithmetic type `real`
 fn zero_of(real: ScalarTy, span: &Span) -> ValExpr {
     match real {
+        ScalarTy::Int(i) => ValExpr::int_lit(0, i, span.clone()),
         ScalarTy::LongDouble => ValExpr::long_double_lit(F80::from_f64(0.0), span.clone()),
         _ => ValExpr::float_lit(0.0, real, span.clone()),
     }
@@ -13177,7 +13258,7 @@ fn to_complex(src: Operand, real: ScalarTy) -> AggExpr {
     match src {
         Operand::Real(v) => {
             let span = v.span().clone();
-            let re = convert_val(v, float_ctype(real)).val;
+            let re = convert_val(v, real_ctype(real)).val;
             let im = zero_of(real, &span);
             AggExpr::complex(ComplexKind::Make { re, im }, real, span)
         }
@@ -13196,7 +13277,7 @@ fn to_complex(src: Operand, real: ScalarTy) -> AggExpr {
 /// converts to `real` only, not to complex (6.3.1.8p1).
 fn complex_operand(src: Operand, real: ScalarTy) -> ComplexOperand {
     match src {
-        Operand::Real(v) => ComplexOperand::Real(convert_val(v, float_ctype(real)).val),
+        Operand::Real(v) => ComplexOperand::Real(convert_val(v, real_ctype(real)).val),
         complex => ComplexOperand::Complex(to_complex(complex, real)),
     }
 }
@@ -13208,12 +13289,21 @@ fn complex_to_real(c: CheckedAgg, dst: &CType) -> CheckedVal {
     let real = complex_real_sty(&c.ty);
     let span = c.expr.span.clone();
     let dst = dst.unatomic().clone();
+    let known = if real.int().is_some() {
+        ice_complex(&c.expr)
+    } else {
+        None
+    };
     if dst.int() == Some(IntTy::Bool) {
+        let const_val = known.map_or(ConstVal::NotIce, |(re, im)| {
+            ConstVal::Known(i64::from(re != 0 || im != 0))
+        });
         let test = ValExpr::complex_test(c.expr, real, span);
-        return convert_val(CheckedVal::int(test, ConstVal::NotIce), dst);
+        return convert_val(CheckedVal::int(test, const_val), dst);
     }
+    let const_val = known.map_or(ConstVal::NotIce, |(re, _)| ConstVal::Known(re));
     let part = ValExpr::load(Place::member(Place::agg(c.expr), 0), real, span);
-    let part = CheckedVal::from_scalar(part, float_ctype(real), ConstVal::NotIce);
+    let part = CheckedVal::from_scalar(part, real_ctype(real), const_val);
     convert_val(part, dst)
 }
 
@@ -14157,55 +14247,9 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
             Some(StaticConst::Int(holds as i64))
         }
         ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => static_place(place, statics),
-        ValExprKind::Convert(inner) => match static_const(inner, statics)? {
-            // every 64-bit integer and every `f64` is exact in `f80`
-            StaticConst::Int(v) if e.ty() == ScalarTy::LongDouble => {
-                let neg = inner.ty().is_signed() && v < 0;
-                let mag = if neg { v.unsigned_abs() } else { v as u64 };
-                Some(StaticConst::LongDouble(F80::from_int(neg, mag)))
-            }
-            StaticConst::Float(x) if e.ty() == ScalarTy::LongDouble => {
-                Some(StaticConst::LongDouble(F80::from_f64(x)))
-            }
-            // from `long double`, rounded once straight to the target
-            StaticConst::LongDouble(x) => match e.ty() {
-                ScalarTy::LongDouble => Some(StaticConst::LongDouble(x)),
-                ScalarTy::Float => Some(StaticConst::Float(x.to_float(true))),
-                ScalarTy::Double => Some(StaticConst::Float(x.to_float(false))),
-                ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int(!x.is_zero() as i64)),
-                ScalarTy::Int(i) => {
-                    let t = x.trunc_i128()?;
-                    let (lo, hi) = i.range();
-                    (lo <= t && t <= hi).then_some(StaticConst::Int(t as i64))
-                }
-                ScalarTy::Ptr => None,
-            },
-            // to `float` directly, never through `double`: one rounding
-            StaticConst::Int(v) => match (inner.ty(), e.ty()) {
-                (ScalarTy::Int(i), ScalarTy::Float) if !i.is_signed() => {
-                    Some(StaticConst::Float(f64::from(v as u64 as f32)))
-                }
-                (ScalarTy::Int(_), ScalarTy::Float) => {
-                    Some(StaticConst::Float(f64::from(v as f32)))
-                }
-                (ScalarTy::Int(i), ScalarTy::Double) if !i.is_signed() => {
-                    Some(StaticConst::Float(v as u64 as f64))
-                }
-                (ScalarTy::Int(_), ScalarTy::Double) => Some(StaticConst::Float(v as f64)),
-                (from, to) => Some(StaticConst::Int(from.conversion(to).apply(v))),
-            },
-            StaticConst::Float(x) => match e.ty() {
-                ScalarTy::Float | ScalarTy::Double => in_type(x),
-                ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int((x != 0.0) as i64)),
-                ScalarTy::Int(i) => float_to_int(x, i).map(StaticConst::Int),
-                ScalarTy::Ptr | ScalarTy::LongDouble => None,
-            },
-            // an address survives a cast to a pointer, or (GNU C) to an
-            // integer type wide enough to hold it; a narrowing cast truncates
-            // it to bits only the loader knows
-            addr @ StaticConst::Addr(..) if e.ty().machine_ty().size() == 8 => Some(addr),
-            StaticConst::Addr(..) => None,
-        },
+        ValExprKind::Convert(inner) => {
+            static_const_convert(static_const(inner, statics)?, inner.ty(), e.ty())
+        }
         ValExprKind::PtrStep { ptr, index, dir, elem_size, .. } => {
             let step = int(index)?.checked_mul(*elem_size)?;
             let step = match dir {
@@ -14271,9 +14315,10 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
         ValExprKind::ComplexTest { expr, .. } => {
             let (_, re, im) = static_complex(expr, statics)?;
             let nonzero = |x| match x {
+                StaticConst::Int(x) => Some(x != 0),
                 StaticConst::Float(x) => Some(x != 0.0),
                 StaticConst::LongDouble(x) => Some(!x.is_zero()),
-                _ => None,
+                StaticConst::Addr(..) => None,
             };
             Some(StaticConst::Int((nonzero(re)? || nonzero(im)?) as i64))
         }
@@ -14281,6 +14326,7 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
             let parts = |o: &ComplexOperand| match o {
                 ComplexOperand::Real(v) => {
                     let zero = match real {
+                        ScalarTy::Int(_) => StaticConst::Int(0),
                         ScalarTy::LongDouble => StaticConst::LongDouble(F80::from_f64(0.0)),
                         _ => StaticConst::Float(0.0),
                     };
@@ -14291,6 +14337,7 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
                 }
             };
             let equal = |a, b| match (a, b) {
+                (StaticConst::Int(a), StaticConst::Int(b)) => Some(a == b),
                 (StaticConst::Float(a), StaticConst::Float(b)) => Some(a == b),
                 (StaticConst::LongDouble(a), StaticConst::LongDouble(b)) => {
                     Some(a.compare(b) == Some(Ordering::Equal))
@@ -14355,20 +14402,53 @@ fn static_complex(
         ComplexKind::Convert { expr, from } => {
             let (re, im) = parts(expr)?;
             (
-                float_const_as(re, *from, real)?,
-                float_const_as(im, *from, real)?,
+                static_const_convert(re, *from, real)?,
+                static_const_convert(im, *from, real)?,
             )
         }
         ComplexKind::Neg(expr) => {
             let (re, im) = parts(expr)?;
-            (float_const_neg(re)?, float_const_neg(im)?)
+            if let Some(ity) = real.int() {
+                let (StaticConst::Int(re), StaticConst::Int(im)) = (re, im) else {
+                    return None;
+                };
+                (
+                    StaticConst::Int(ity.wrap().apply(re.wrapping_neg())),
+                    StaticConst::Int(ity.wrap().apply(im.wrapping_neg())),
+                )
+            } else {
+                (float_const_neg(re)?, float_const_neg(im)?)
+            }
         }
         ComplexKind::Conj(expr) => {
             let (re, im) = parts(expr)?;
-            (re, float_const_neg(im)?)
+            if let Some(ity) = real.int() {
+                let StaticConst::Int(im) = im else {
+                    return None;
+                };
+                (re, StaticConst::Int(ity.wrap().apply(im.wrapping_neg())))
+            } else {
+                (re, float_const_neg(im)?)
+            }
         }
         // with a real operand on one side, only the parts it meets change
         // (Annex G.5.1)
+        ComplexKind::Bin { op, lhs, rhs } if real.int().is_some() => {
+            let ity = real.int().unwrap();
+            let int_op =
+                |(a, b): (StaticConst, Option<StaticConst>)| -> Option<(i64, Option<i64>)> {
+                    let StaticConst::Int(a) = a else { return None };
+                    let b = match b {
+                        Some(StaticConst::Int(v)) => Some(v),
+                        Some(_) => return None,
+                        None => None,
+                    };
+                    Some((a, b))
+                };
+            let (l, r) = (int_op(operand(lhs)?)?, int_op(operand(rhs)?)?);
+            let (re, im) = complex_int_const_bin(*op, ity, l, r)?;
+            (StaticConst::Int(re), StaticConst::Int(im))
+        }
         ComplexKind::Bin { op, lhs, rhs } => {
             let bin = |op, l, r| float_const_bin(op, real, l, r);
             match (operand(lhs)?, operand(rhs)?, *op) {
@@ -14413,19 +14493,191 @@ fn static_complex(
     Some((real, re, im))
 }
 
-// A floating constant of type `from` converted to the floating type `to`,
-// rounded once.
-fn float_const_as(x: StaticConst, from: ScalarTy, to: ScalarTy) -> Option<StaticConst> {
-    Some(match (x, to) {
-        (StaticConst::LongDouble(x), ScalarTy::LongDouble) => StaticConst::LongDouble(x),
-        (StaticConst::LongDouble(x), _) => StaticConst::Float(x.to_float(to == ScalarTy::Float)),
-        (StaticConst::Float(x), ScalarTy::LongDouble) => StaticConst::LongDouble(F80::from_f64(x)),
-        (StaticConst::Float(x), ScalarTy::Float) if from != ScalarTy::Float => {
-            StaticConst::Float(f64::from(x as f32))
+fn static_const_convert(val: StaticConst, from: ScalarTy, to: ScalarTy) -> Option<StaticConst> {
+    let in_type = |x: f64| {
+        Some(StaticConst::Float(match to {
+            ScalarTy::Float => f64::from(x as f32),
+            ScalarTy::Double => x,
+            _ => return None,
+        }))
+    };
+    match val {
+        StaticConst::Int(v) if to == ScalarTy::LongDouble => {
+            let neg = from.is_signed() && v < 0;
+            let mag = if neg { v.unsigned_abs() } else { v as u64 };
+            Some(StaticConst::LongDouble(F80::from_int(neg, mag)))
         }
-        (StaticConst::Float(x), _) => StaticConst::Float(x),
-        _ => return None,
+        StaticConst::Float(x) if to == ScalarTy::LongDouble => {
+            Some(StaticConst::LongDouble(F80::from_f64(x)))
+        }
+        StaticConst::LongDouble(x) => match to {
+            ScalarTy::LongDouble => Some(StaticConst::LongDouble(x)),
+            ScalarTy::Float => Some(StaticConst::Float(x.to_float(true))),
+            ScalarTy::Double => Some(StaticConst::Float(x.to_float(false))),
+            ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int(!x.is_zero() as i64)),
+            ScalarTy::Int(i) => {
+                let t = x.trunc_i128()?;
+                let (lo, hi) = i.range();
+                (lo <= t && t <= hi).then_some(StaticConst::Int(t as i64))
+            }
+            ScalarTy::Ptr => None,
+        },
+        StaticConst::Int(v) => match (from, to) {
+            (ScalarTy::Int(i), ScalarTy::Float) if !i.is_signed() => {
+                Some(StaticConst::Float(f64::from(v as u64 as f32)))
+            }
+            (ScalarTy::Int(_), ScalarTy::Float) => Some(StaticConst::Float(f64::from(v as f32))),
+            (ScalarTy::Int(i), ScalarTy::Double) if !i.is_signed() => {
+                Some(StaticConst::Float(v as u64 as f64))
+            }
+            (ScalarTy::Int(_), ScalarTy::Double) => Some(StaticConst::Float(v as f64)),
+            (from, to) => Some(StaticConst::Int(from.conversion(to).apply(v))),
+        },
+        StaticConst::Float(x) => match to {
+            ScalarTy::Float | ScalarTy::Double => in_type(x),
+            ScalarTy::Int(IntTy::Bool) => Some(StaticConst::Int((x != 0.0) as i64)),
+            ScalarTy::Int(i) => float_to_int(x, i).map(StaticConst::Int),
+            ScalarTy::Ptr | ScalarTy::LongDouble => None,
+        },
+        addr @ StaticConst::Addr(..) if to.machine_ty().size() == 8 => Some(addr),
+        StaticConst::Addr(..) => None,
+    }
+}
+
+fn int_const_div(a: i64, b: i64, ity: IntTy) -> Option<i64> {
+    if b == 0 {
+        return None;
+    }
+    let wrap = ity.wrap();
+    if ity.is_signed() {
+        let min = ity.range().0 as i64;
+        if a == min && b == -1 {
+            return None;
+        }
+        Some(wrap.apply(a.wrapping_div(b)))
+    } else {
+        Some(wrap.apply(((a as u64) / (b as u64)) as i64))
+    }
+}
+
+fn complex_int_const_bin(
+    op: FBinOp,
+    ity: IntTy,
+    (a, b): (i64, Option<i64>),
+    (c, d): (i64, Option<i64>),
+) -> Option<(i64, i64)> {
+    let w = |v: i64| ity.wrap().apply(v);
+    let add = |x: i64, y: i64| w(x.wrapping_add(y));
+    let sub = |x: i64, y: i64| w(x.wrapping_sub(y));
+    let mul = |x: i64, y: i64| w(x.wrapping_mul(y));
+    let div = |x: i64, y: i64| int_const_div(x, y, ity);
+    Some(match (op, b, d) {
+        (FBinOp::Add, Some(b), Some(d)) => (add(a, c), add(b, d)),
+        (FBinOp::Add, Some(b), None) => (add(a, c), b),
+        (FBinOp::Add, None, Some(d)) => (add(a, c), d),
+        (FBinOp::Sub, Some(b), Some(d)) => (sub(a, c), sub(b, d)),
+        (FBinOp::Sub, Some(b), None) => (sub(a, c), b),
+        (FBinOp::Sub, None, Some(d)) => (sub(a, c), w(d.wrapping_neg())),
+        (FBinOp::Mul, Some(b), Some(d)) => (sub(mul(a, c), mul(b, d)), add(mul(a, d), mul(b, c))),
+        (FBinOp::Mul, Some(b), None) => (mul(a, c), mul(b, c)),
+        (FBinOp::Mul, None, Some(d)) => (mul(a, c), mul(a, d)),
+        (FBinOp::Div, Some(b), None) => (div(a, c)?, div(b, c)?),
+        (FBinOp::Div, b, Some(d)) => {
+            let b = b.unwrap_or(0);
+            let lt = if ity.is_signed() {
+                c.unsigned_abs() < d.unsigned_abs()
+            } else {
+                (c as u64) < (d as u64)
+            };
+            if lt {
+                let r = div(c, d)?;
+                let denom = add(d, mul(c, r));
+                (
+                    div(add(mul(a, r), b), denom)?,
+                    div(sub(mul(b, r), a), denom)?,
+                )
+            } else {
+                let r = div(d, c)?;
+                let denom = add(c, mul(d, r));
+                (
+                    div(add(a, mul(b, r)), denom)?,
+                    div(sub(b, mul(a, r)), denom)?,
+                )
+            }
+        }
+        (_, None, None) => return None,
     })
+}
+
+fn is_int_ice_val(e: &ValExpr) -> bool {
+    e.ty().int().is_some()
+        && match e.kind() {
+            ValExprKind::IntLit(_) => true,
+            ValExprKind::Convert(inner)
+            | ValExprKind::IntUn { expr: inner, .. }
+            | ValExprKind::LogNot(inner) => is_int_ice_val(inner),
+            ValExprKind::IntBin { lhs, rhs, .. }
+            | ValExprKind::Cmp { lhs, rhs, .. }
+            | ValExprKind::Logic { lhs, rhs, .. } => is_int_ice_val(lhs) && is_int_ice_val(rhs),
+            ValExprKind::Cond { cond, then, els } => {
+                is_int_ice_val(cond) && is_int_ice_val(then) && is_int_ice_val(els)
+            }
+            ValExprKind::Load(p) => matches!(
+                p.kind(),
+                PlaceKind::Member { base, .. } if matches!(base.kind(), PlaceKind::Agg(a) if is_int_ice_complex(a))
+            ),
+            ValExprKind::ComplexTest { expr, real } => {
+                real.int().is_some() && is_int_ice_complex(expr)
+            }
+            ValExprKind::ComplexCmp { lhs, rhs, real, .. } => {
+                real.int().is_some() && is_int_ice_operand(lhs) && is_int_ice_operand(rhs)
+            }
+            _ => false,
+        }
+}
+
+fn is_int_ice_operand(o: &ComplexOperand) -> bool {
+    match o {
+        ComplexOperand::Real(v) => is_int_ice_val(v),
+        ComplexOperand::Complex(e) => is_int_ice_complex(e),
+    }
+}
+
+fn is_int_ice_complex(e: &AggExpr) -> bool {
+    match e.kind() {
+        AggExprKind::Cond { cond, then, els } => {
+            is_int_ice_val(cond) && is_int_ice_complex(then) && is_int_ice_complex(els)
+        }
+        AggExprKind::Complex(c) if c.real().int().is_some() => match c.kind() {
+            ComplexKind::Make { re, im } => is_int_ice_val(re) && is_int_ice_val(im),
+            ComplexKind::Convert { expr, from } => from.int().is_some() && is_int_ice_complex(expr),
+            ComplexKind::Neg(expr) | ComplexKind::Conj(expr) => is_int_ice_complex(expr),
+            ComplexKind::Bin { lhs, rhs, .. } => is_int_ice_operand(lhs) && is_int_ice_operand(rhs),
+            ComplexKind::Update { .. } => false,
+        },
+        _ => false,
+    }
+}
+
+fn ice_complex_operand(o: &ComplexOperand) -> Option<(i64, i64)> {
+    match o {
+        ComplexOperand::Real(v) if is_int_ice_val(v) => match static_const(v, &IdTable::new())? {
+            StaticConst::Int(x) => Some((x, 0)),
+            _ => None,
+        },
+        ComplexOperand::Complex(e) => ice_complex(e),
+        _ => None,
+    }
+}
+
+fn ice_complex(e: &AggExpr) -> Option<(i64, i64)> {
+    if !is_int_ice_complex(e) {
+        return None;
+    }
+    match static_complex(e, &IdTable::new())? {
+        (ScalarTy::Int(_), StaticConst::Int(re), StaticConst::Int(im)) => Some((re, im)),
+        _ => None,
+    }
 }
 
 // a finite floating constant, or `None`

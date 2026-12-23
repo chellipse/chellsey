@@ -2238,7 +2238,10 @@ impl AggExpr {
 /// The layout of a complex value whose parts have the real type `real`:
 /// an array of two of them (N3220 6.2.5p13).
 pub fn complex_layout(real: ScalarTy) -> Layout {
-    assert!(real.is_float(), "a complex type has a floating real type");
+    assert!(
+        real != ScalarTy::Ptr && real != ScalarTy::Int(IntTy::Bool),
+        "a complex type has an arithmetic real type"
+    );
     let size = real.machine_ty().size() as u64;
     Layout { size: 2 * size, align: size }
 }

@@ -871,6 +871,45 @@ mod tests {
                 other => panic!("{s}: {other:?}"),
             }
         }
+        for (s, want_val, want_suf, want_dec) in [
+            ("2i", 2, IntSuf { unsigned: false, len: IntLen::Int }, true),
+            ("2j", 2, IntSuf { unsigned: false, len: IntLen::Int }, true),
+            ("2I", 2, IntSuf { unsigned: false, len: IntLen::Int }, true),
+            (
+                "2uLLj",
+                2,
+                IntSuf { unsigned: true, len: IntLen::LongLong },
+                true,
+            ),
+            (
+                "3uil",
+                3,
+                IntSuf { unsigned: true, len: IntLen::Long },
+                true,
+            ),
+            (
+                "3ilu",
+                3,
+                IntSuf { unsigned: true, len: IntLen::Long },
+                true,
+            ),
+            (
+                "0x10i",
+                16,
+                IntSuf { unsigned: false, len: IntLen::Int },
+                false,
+            ),
+        ] {
+            match &lex_str(s)[0].kind {
+                TokenKind::ImaginaryConst { real } => match **real {
+                    TokenKind::IntConst { value, suf, decimal } => {
+                        assert_eq!((value, suf, decimal), (want_val, want_suf, want_dec), "{s}");
+                    }
+                    ref other => panic!("{s}: {other:?}"),
+                },
+                other => panic!("{s}: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -907,11 +946,9 @@ mod tests {
             ("1.0f32", "suffix `f32` is not yet supported (TBD)"),
             ("1.0f16i", "suffix `f16i` is not yet supported (TBD)"),
             ("1.0di", "suffix `di` is not yet supported (TBD)"),
-            (
-                "2i",
-                "imaginary integer constants (suffix `i`) are not yet supported (TBD)",
-            ),
-            ("2uLLj", "imaginary integer constants (suffix `uLLj`)"),
+            ("3ii", "invalid integer constant suffix `ii`"),
+            ("3ij", "invalid integer constant suffix `ij`"),
+            ("3lIl", "invalid integer constant suffix `lIl`"),
             ("1.0fil", "invalid suffix `fil` on floating constant"),
             ("1.0fl", "invalid suffix `fl` on floating constant"),
             ("1.0ii", "invalid suffix `ii` on floating constant"),

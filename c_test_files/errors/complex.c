@@ -93,11 +93,15 @@ int main(void) { int *p = 0; return __real__ p != 0; }
 struct S { int a; } s;
 int main(void) { return __imag__ s != 0; }
 // ---
-// tbd: complex integer types are not yet supported (TBD)
-int main(void) { _Complex int z = 1; return __real__ z - 1; }
+// error: invalid type specifier combination
+_Complex _Bool z;
+int main(void) { return 0; }
 // ---
-// tbd: imaginary integer constants (suffix `i`) are not yet supported (TBD)
-int main(void) { return __imag__ 3i != 3; }
+// error: invalid integer constant suffix `ii`
+int main(void) { return __imag__ 3ii; }
+// ---
+// error: invalid integer constant suffix `lIl`
+int main(void) { return __imag__ 3lIl; }
 // ---
 // error: invalid operands to binary `<`
 _Atomic double _Complex z = 1;
