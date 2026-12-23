@@ -4537,10 +4537,24 @@ impl Sema {
         while let Some(item) = rest.next() {
             let mut designators = item.designators.into_iter();
             if let Some(d) = designators.next() {
-                let index = self.designator_index(d, elem_size, *len)?;
-                let sub = offset + index * elem_size;
-                self.designate(elem, sub, designators, item.init, &mut rest, out)?;
-                next = index + 1;
+                if let Designator::Range(lo_expr, hi_expr) = d {
+                    next = self.designate_range(
+                        elem,
+                        *len,
+                        offset,
+                        lo_expr,
+                        hi_expr,
+                        designators,
+                        item.init,
+                        &mut rest,
+                        out,
+                    )?;
+                } else {
+                    let index = self.designator_index(d, elem_size, *len)?;
+                    let sub = offset + index * elem_size;
+                    self.designate(elem, sub, designators, item.init, &mut rest, out, true)?;
+                    next = index + 1;
+                }
             } else {
                 let in_bounds = match len {
                     Some(len) => next < *len,
@@ -4894,6 +4908,7 @@ impl Sema {
                     item.init,
                     rest,
                     out,
+                    true,
                 )?;
                 next = index + 1;
                 continue;
@@ -5562,6 +5577,7 @@ impl Sema {
         init: Initializer,
         rest: &mut InitItems,
         out: &mut InitBuf,
+        fill: bool,
     ) -> Result<usize> {
         let record = ty.record().expect("a record type");
         let def = record.0.def().expect("objects are complete");
@@ -5586,7 +5602,7 @@ impl Sema {
         } else {
             designators
         };
-        self.designate(&mty, moffset, designators, init, rest, out)?;
+        self.designate(&mty, moffset, designators, init, rest, out, fill)?;
         Ok(index)
     }
 
@@ -5624,6 +5640,7 @@ impl Sema {
         init: Initializer,
         rest: &mut InitItems,
         out: &mut InitBuf,
+        fill: bool,
     ) -> Result<()> {
         let Some(d) = designators.next() else {
             return self.init_sub_buf(ty, offset, init, rest, out);
@@ -5633,26 +5650,48 @@ impl Sema {
                 return Err(designator_mismatch(d));
             };
             let index =
-                self.designate_member(ty, offset, name, span, designators, init, rest, out)?;
-            return self.fill_record(ty, offset, index + 1, rest, out);
+                self.designate_member(ty, offset, name, span, designators, init, rest, out, fill)?;
+            return if fill {
+                self.fill_record(ty, offset, index + 1, rest, out)
+            } else {
+                Ok(())
+            };
         }
         let CType::Array(elem, Some(len)) = ty.unqual_top() else {
             return Err(designator_mismatch(d));
         };
+        if let Designator::Range(lo_expr, hi_expr) = d {
+            let next = self.designate_range(
+                elem,
+                Some(*len),
+                offset,
+                lo_expr,
+                hi_expr,
+                designators,
+                init,
+                rest,
+                out,
+            )?;
+            return if fill {
+                self.fill_elided(elem, *len, offset, next, rest, out)
+            } else {
+                Ok(())
+            };
+        }
         let elem_size = layout_of(elem).size;
         let index = self.designator_index(d, elem_size, Some(*len))?;
         let sub = offset + index * elem_size;
-        self.designate(elem, sub, designators, init, rest, out)?;
-        self.fill_elided(elem, *len, offset, index + 1, rest, out)
+        self.designate(elem, sub, designators, init, rest, out, fill)?;
+        if fill {
+            self.fill_elided(elem, *len, offset, index + 1, rest, out)
+        } else {
+            Ok(())
+        }
     }
 
-    /// Fold an array designator `[index]` (6.7.10p6): an integer constant
-    /// expression within the bound, or — for an unknown bound — within the
-    /// largest object size.
-    fn designator_index(&mut self, d: Designator, elem_size: u64, len: Option<u64>) -> Result<u64> {
-        let Designator::Index(expr) = d else {
-            return Err(designator_mismatch(d));
-        };
+    /// Fold one end of an array designator (6.7.10p6) to its nonnegative
+    /// constant value, with the expression's span for diagnostics.
+    fn designator_const(&mut self, expr: Expr) -> Result<(u64, Span)> {
         let checked = self.check_unevaluated_val(expr)?;
         let span = checked.span().clone();
         let err = |msg: &str| span.clone().into_error(anyhow!("{msg}"));
@@ -5666,15 +5705,129 @@ impl Sema {
             return Err(err("array index in initializer exceeds array bounds"));
         }
         // canonical, so an unsigned index reads back as `u64`
-        let index = index as u64;
+        Ok((index as u64, span))
+    }
+
+    /// Fold an array designator `[index]` (6.7.10p6): an integer constant
+    /// expression within the bound, or — for an unknown bound — within the
+    /// largest object size.
+    fn designator_index(&mut self, d: Designator, elem_size: u64, len: Option<u64>) -> Result<u64> {
+        let Designator::Index(expr) = d else {
+            return Err(designator_mismatch(d));
+        };
+        let (index, span) = self.designator_const(expr)?;
         let in_bounds = match len {
             Some(len) => index < len,
             None => fits_unknown_bound(index, elem_size),
         };
         if !in_bounds {
-            return Err(err("array index in initializer exceeds array bounds"));
+            return Err(span.into_error(anyhow!("array index in initializer exceeds array bounds")));
         }
         Ok(index)
+    }
+
+    /// Initialize elements `lo..=hi` of an array at `offset` from one
+    /// initializer (GNU range designator): the initializer is designated
+    /// (and so evaluated) once for the first element, and the resulting
+    /// stores are replicated over the rest, each clearing what it replaces
+    /// (6.7.10p20). Returns one past `hi`, where brace-elided
+    /// initialization continues.
+    #[allow(clippy::too_many_arguments)]
+    fn designate_range(
+        &mut self,
+        elem: &CType,
+        len: Option<u64>,
+        offset: u64,
+        lo_expr: Expr,
+        hi_expr: Expr,
+        designators: std::vec::IntoIter<Designator>,
+        init: Initializer,
+        rest: &mut InitItems,
+        out: &mut InitBuf,
+    ) -> Result<u64> {
+        let elem_size = layout_of(elem).size;
+        let (lo, lo_span) = self.designator_const(lo_expr)?;
+        let (hi, hi_span) = self.designator_const(hi_expr)?;
+        if hi < lo {
+            return Err(lo_span.into_error(anyhow!("empty index range in initializer")));
+        }
+        let in_bounds = match len {
+            Some(len) => hi < len,
+            None => fits_unknown_bound(hi, elem_size),
+        };
+        if !in_bounds {
+            return Err(hi_span.into_error(anyhow!(
+                "array index range in initializer exceeds array bounds"
+            )));
+        }
+        // The initializer is evaluated once (gcc): in an automatic
+        // initializer its value is materialized into a hidden object
+        // (sequenced before the enclosing declaration like a VLA bound)
+        // and copied into each element; a static initializer is constant,
+        // so designating the first element and replicating its stores
+        // (cloned checked values) is equivalent and simpler.
+        if self.static_init == StaticInit::None
+            && let Some((func, _)) = self.current_func.clone()
+        {
+            let (qual_ty, obj_ty) =
+                self.resolve_complete_object(elem.clone(), "range designator", &lo_span)?;
+            let obj = self
+                .info
+                .insert_local(func, String::new(), obj_ty.clone(), lo_span.clone());
+            self.qual_objs.insert(obj, qual_ty);
+            let mut tmp = InitBuf::default();
+            self.designate(elem, 0, designators, init, rest, &mut tmp, false)?;
+            let decl = match &obj_ty {
+                ObjectTy::Scalar(scalar) => {
+                    let mut stores = tmp.stores;
+                    match stores.pop() {
+                        Some((_, InitValue::Scalar(value))) if stores.is_empty() => {
+                            LocalDecl::scalar(obj, scalar.scalar_ty(), Some(value), lo_span.clone())
+                        }
+                        _ => unreachable!("a scalar range initializer takes one scalar store"),
+                    }
+                }
+                ObjectTy::Array { layout, .. } => {
+                    LocalDecl::array(obj, *layout, Some(tmp.stores), lo_span.clone())
+                }
+                ObjectTy::Record { layout, .. } => {
+                    LocalDecl::record(obj, *layout, Some(tmp.stores), lo_span.clone())
+                }
+                ObjectTy::RuntimeArray(_) => unreachable!("rejected as a runtime array"),
+            };
+            self.vla_bounds.push(decl);
+            let layout = layout_of(elem);
+            for index in lo..=hi {
+                let sub = offset + index * elem_size;
+                out.clear_subobject(elem, sub);
+                out.stores.push((
+                    sub,
+                    InitValue::Agg(AggExpr::place(Place::local(obj), layout, lo_span.clone())),
+                ));
+            }
+            return Ok(hi + 1);
+        }
+        let mark = out.stores.len();
+        self.designate(
+            elem,
+            offset + lo * elem_size,
+            designators,
+            init,
+            rest,
+            out,
+            false,
+        )?;
+        let template: Vec<(u64, InitValue)> = out.stores.drain(mark..).collect();
+        for index in lo + 1..=hi {
+            let sub = offset + index * elem_size;
+            out.clear_subobject(elem, sub);
+            for (off, value) in &template {
+                out.stores
+                    .push((off + (index - lo) * elem_size, value.clone()));
+            }
+        }
+        out.stores.splice(mark..mark, template);
+        Ok(hi + 1)
     }
 
     /// A scalar initializer expression, converted as by assignment (6.7.10p12).
@@ -11282,7 +11435,7 @@ fn fits_unknown_bound(index: u64, elem_size: u64) -> bool {
 /// into a non-array, or a member of a non-structure (no structures yet).
 fn designator_mismatch(d: Designator) -> Error {
     match d {
-        Designator::Index(expr) => expr
+        Designator::Index(expr) | Designator::Range(expr, _) => expr
             .span
             .into_error(anyhow!("array index in non-array initializer")),
         Designator::Member { span, .. } => {
@@ -11296,7 +11449,7 @@ fn designator_mismatch(d: Designator) -> Error {
 /// unknown-size array out of its own initializer.
 fn init_item_mentions(item: &InitItem, name: &str) -> bool {
     item.designators.iter().any(|d| match d {
-        Designator::Index(e) => expr_mentions(e, name),
+        Designator::Index(e) | Designator::Range(e, _) => expr_mentions(e, name),
         Designator::Member { .. } => false,
     }) || match &item.init {
         Initializer::Expr(e) => expr_mentions(e, name),

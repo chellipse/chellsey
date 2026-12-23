@@ -1572,10 +1572,12 @@ pub struct InitItem {
     pub init: Initializer,
 }
 
-// `[constant-expression]` or `.identifier` (6.7.10p1)
+// `[constant-expression]`, `[lo ... hi]` (GNU range), or `.identifier`
+// (6.7.10p1)
 #[derive(Debug, Clone)]
 pub enum Designator {
     Index(Expr),
+    Range(Expr, Expr),
     Member { name: String, span: Span },
 }
 

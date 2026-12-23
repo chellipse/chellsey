@@ -871,7 +871,7 @@ impl Param {
 /// Storage shape of a checked local declaration (N3220 6.2.5): scalar with
 /// optional converted initializer, or complete array with resolved layout and
 /// optional flattened initializer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum LocalKind {
     Scalar { ty: ScalarTy, init: Option<ValExpr> },
     Array { layout: Layout, init: Option<ArrayInit> },
@@ -887,7 +887,7 @@ pub enum LocalKind {
 /// value evaluated exactly once; a later store over the same bytes overrides
 /// an earlier one (6.7.10p20). `zero_fill` is set when some byte has no
 /// store, all of which are then implicitly zero (6.7.10p22).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ArrayInit {
     stores: Vec<(u64, InitValue)>,
     zero_fill: bool,
@@ -927,7 +927,7 @@ impl ArrayInit {
 /// One store of a flattened initializer: a converted scalar, a copy of a
 /// structure or union value (6.7.10p13), or a bit-field's value (of its
 /// declared type) into its access unit.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum InitValue {
     Scalar(ValExpr),
     Agg(AggExpr),
@@ -948,7 +948,7 @@ impl InitValue {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LocalDecl {
     obj: ObjId,
     kind: LocalKind,
@@ -1049,7 +1049,7 @@ pub enum BreakTarget {
 }
 
 /// The init clause of a `for` statement (N3220 6.8.5.3).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ForInit {
     Decls(Vec<LocalDecl>),
     Expr(VoidExpr),
@@ -1057,7 +1057,7 @@ pub enum ForInit {
 
 /// A resolved statement label: named `goto` target, folded `case` value
 /// converted to the switch's promoted type (N3220 6.8.4.2p5), or `default`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum LabelKind {
     Named(LabelId),
     Case(i64),
@@ -1065,7 +1065,7 @@ pub enum LabelKind {
     Default,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Stmt {
     kind: StmtKind,
     pub(crate) span: Span,
@@ -1168,7 +1168,7 @@ impl Stmt {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum StmtKind {
     Compound(Vec<Stmt>),
     FenvAccess(bool),
@@ -1220,14 +1220,14 @@ pub enum StmtKind {
 /// array decay, and address-taking are explicit `ValExprKind` nodes.
 /// `volatile` is the access's own qualification (its lvalue type's, 6.7.4p8),
 /// which every load and store through the place carries.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Place {
     kind: PlaceKind,
     volatile: bool,
     atomic: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum PlaceKind {
     Local(ObjId),
     Static(GlobalId),
@@ -1340,7 +1340,7 @@ pub enum UpdateYield {
 
 /// Resolved computation for a read-modify-write update (`lhs op= rhs`,
 /// `++lhs`, `--lhs`, `lhs++`, `lhs--`; N3220 6.5.2.4, 6.5.3.1, 6.5.16.2).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum UpdateOp {
     Int { op: IBinOp, comp_ty: IntTy, rhs: Box<ValExpr> },
     PtrStep { dir: PtrStepDir, elem_size: i64, index: Box<ValExpr> },
@@ -1370,7 +1370,7 @@ fn assert_int_op_signedness(op: IBinOp, ty: IntTy) {
 }
 
 /// A checked value expression: always produces a scalar of type `ty`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ValExpr {
     kind: ValExprKind,
     ty: ScalarTy,
@@ -1886,7 +1886,7 @@ impl ValExpr {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ValExprKind {
     Overflow(Box<OverflowExpr>),
     IntLit(i64),
@@ -2002,20 +2002,20 @@ pub enum ValExprKind {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct OverflowExpr {
     pub op: OverflowOp,
     pub args: [ValExpr; 2],
     pub target: OverflowTarget,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum OverflowTarget {
     Store { place: Place, ty: IntTy },
     Test { bits: u32, signed: bool, effect: Option<ValExpr> },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AtomicCmpXchgOp {
     pub ptr: ValExpr,
     pub expected: ValExpr,
@@ -2024,7 +2024,7 @@ pub struct AtomicCmpXchgOp {
     pub failure: AtomicOrder,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AtomicRmwChecked {
     pub ptr: ValExpr,
     pub op: AtomicFetchOp,
@@ -2034,7 +2034,7 @@ pub struct AtomicRmwChecked {
     pub order: AtomicOrder,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SyncCmpXchgOp {
     pub ptr: ValExpr,
     pub expected: ValExpr,
@@ -2052,7 +2052,7 @@ pub enum AtomicFetchOp {
     Nand,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum AtomicDesired {
     Val(Box<ValExpr>),
     Agg(Box<AggExpr>),
@@ -2067,7 +2067,7 @@ pub enum AtomicDesired {
 /// arguments unchecked even if a later prototyped declaration or
 /// definition gives the entity a different signature, so the entity's
 /// composite type alone cannot describe the call.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Callee {
     Direct(FuncId, CheckedFuncTy),
     Indirect { ptr: Box<ValExpr>, ty: CheckedFuncTy },
@@ -2086,7 +2086,7 @@ impl Callee {
 
 /// One converted call argument: a scalar value, or a structure or union
 /// passed by value (with its type, which the ABI classifies by).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum CallArg {
     Val(ValExpr),
     Agg(AggExpr, CType),
@@ -2097,7 +2097,7 @@ pub enum CallArg {
 /// parts — never flows as a value: it evaluates to the address of storage
 /// holding it — the object itself for an lvalue, otherwise the storage its
 /// producer wrote — which a copy, member access, or discard consumes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AggExpr {
     kind: AggExprKind,
     layout: Layout,
@@ -2246,7 +2246,7 @@ pub fn complex_layout(real: ScalarTy) -> Layout {
 /// One operand of a complex operation (N3220 6.3.1.8p1): a complex value,
 /// or a real one, which is not converted to complex first; either has the
 /// operation's corresponding real type.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ComplexOperand {
     Real(ValExpr),
     Complex(AggExpr),
@@ -2269,7 +2269,7 @@ impl ComplexOperand {
 
 /// A complex-valued operation whose result has the corresponding real type
 /// `real` (N3220 6.2.5p11).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ComplexExpr {
     kind: ComplexKind,
     real: ScalarTy,
@@ -2285,7 +2285,7 @@ impl ComplexExpr {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ComplexKind {
     // `re + im·i` (a real value converted to complex, 6.3.1.7p1, with `im`
     // a zero; `__builtin_complex`; an imaginary constant)
@@ -2319,7 +2319,7 @@ pub enum ComplexKind {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum AggExprKind {
     Union(ArrayInit),
     Place(Place),
@@ -2336,7 +2336,7 @@ pub enum AggExprKind {
 
 /// A checked expression evaluated strictly for side effects, yielding no value
 /// (N3220 6.3.2.2).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VoidExpr {
     kind: VoidExprKind,
     pub(crate) span: Span,
@@ -2502,7 +2502,7 @@ impl VoidExpr {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum VoidExprKind {
     Discard(ValExpr),
     DiscardAgg(AggExpr),
@@ -2519,7 +2519,7 @@ pub enum VoidExprKind {
     Atomic(Box<AtomicVoid>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum AtomicVoid {
     StoreVal {
         ptr: ValExpr,

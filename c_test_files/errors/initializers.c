@@ -71,8 +71,11 @@ int main(void) { int a[2] = {[0] 1}; return a[0]; }
 // error: expected '='
 int main(void) { int a[2] = {[0]}; return a[0]; }
 // ---
-// tbd: designator ranges are not yet supported (TBD)
-int main(void) { int a[4] = {[0 ... 3] = 1}; return a[0]; }
+// error: empty index range
+int main(void) { int a[4] = {[3 ... 1] = 1}; return a[0]; }
+// ---
+// error: range in initializer exceeds array bounds
+int main(void) { int a[4] = {[0 ... 4] = 1}; return a[0]; }
 // ---
 // error: invalid application of `sizeof` to incomplete type `unsigned long[]`
 int main(void) { unsigned long a[] = {sizeof a}; return a[0] != 0; }

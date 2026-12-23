@@ -836,8 +836,11 @@ impl Parser {
         loop {
             if self.eat(TokenKind::Punct(Punct::LBracket)) {
                 let index = self.parse_cond()?;
-                if self.at(TokenKind::Punct(Punct::Ellipsis)) {
-                    return Err(self.error("designator ranges are not yet supported (TBD)"));
+                if self.eat(TokenKind::Punct(Punct::Ellipsis)) {
+                    let hi = self.parse_cond()?;
+                    self.consume_expect(TokenKind::Punct(Punct::RBracket))?;
+                    designators.push(Designator::Range(index, hi));
+                    continue;
                 }
                 self.consume_expect(TokenKind::Punct(Punct::RBracket))?;
                 designators.push(Designator::Index(index));
