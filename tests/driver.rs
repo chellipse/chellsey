@@ -1403,6 +1403,60 @@ fn predefined_macro_families_match_gcc() {
 }
 
 #[test]
+fn versioned_shared_library_is_a_linker_input() {
+    // `libfoo.so.1.4` has no recognized extension; gcc passes it to
+    // the linker. chellsey must not try to compile it as source
+    // (found linking zlib's examples against libz.so.1.4).
+    let Some(_) = Command::new("gcc")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+    else {
+        return;
+    };
+    let s = Scratch::new("versioned-so");
+    s.write("lib.c", "int foo(void) { return 42; }\n");
+    let out = Command::new("gcc")
+        .args(["-shared", "-fPIC"])
+        .arg(s.0.join("lib.c"))
+        .arg("-o")
+        .arg(s.0.join("libfoo.so.1.4"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "gcc lib build: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    s.write(
+        "main.c",
+        "int foo(void); int main(void) { return foo() == 42 ? 0 : 1; }\n",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg(s.0.join("main.c"))
+        .arg(s.0.join("libfoo.so.1.4"))
+        .arg("-o")
+        .arg(s.0.join("prog"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "chellsey link: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = Command::new(s.0.join("prog"))
+        .env("LD_LIBRARY_PATH", &s.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "prog run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn glibc_headers_compile_at_claimed_gnu_version() {
     // chellsey claims gcc 16.2.0; glibc's headers steer by that claim.
     // The eight surveyed headers must compile plain and with

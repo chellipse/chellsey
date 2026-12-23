@@ -160,6 +160,18 @@ fn remove_std_args(args: &mut Vec<std::ffi::OsString>) {
     }
 }
 
+fn has_object_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    buf[..n.min(4)] == *b"\x7fELF" || buf[..n.min(8)] == *b"!<arch>\n"
+}
+
 fn scan_error(message: String) -> ! {
     eprintln!("error: {message}");
     std::process::exit(1);
@@ -673,10 +685,14 @@ fn run() {
         }
     }
     for (i, path) in cli.input.iter().enumerate() {
+        // Linker inputs by extension, and by content for versioned
+        // library names (`libz.so.1.4`) whose final extension says
+        // nothing: gcc passes unrecognized suffixes to the linker.
         let is_linker_input = !forced_c[i]
-            && path
+            && (path
                 .extension()
-                .is_some_and(|e| ["o", "a", "so"].map(OsStr::new).contains(&e));
+                .is_some_and(|e| ["o", "a", "so"].map(OsStr::new).contains(&e))
+                || has_object_magic(path));
         if is_linker_input {
             if !link && !diag.inhibit_warnings {
                 eprintln!(
