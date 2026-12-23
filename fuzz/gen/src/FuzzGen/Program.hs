@@ -553,9 +553,17 @@ genFuncStmts t prefix env fenv assignable ptrList tenv allowLoop = go (0 :: Int)
           n <- choose (2, 4)
           k <- choose (2, 3)
           rawBody <- sequence <$> replicateM k (frequency [(3, genSimple env' te'), (1, genIf env' te')])
-          case rawBody of
-            Left err -> pure (Left err)
-            Right body -> go (li + 1) (SFor iv n body : acc) (remN - 1)
+          -- Optional conditional break/continue at the body end (the
+          -- for-loop increment is implicit, so termination is preserved).
+          useBc <- elements [0, 1, 2 :: Int]
+          mbc <-
+            if useBc == 0
+              then pure (Right [])
+              else fmap (\c -> [SIf c [if useBc == 1 then SBreak else SContinue] []]) <$> rawE env' te' 1 2
+          case (rawBody, mbc) of
+            (Left err, _) -> pure (Left err)
+            (_, Left err) -> pure (Left err)
+            (Right body, Right bcStmts) -> go (li + 1) (SFor iv n (body ++ bcStmts) : acc) (remN - 1)
 
 -- | Repair an expression with level-2 rewrites only (monotone: never
 -- introduces new UB on other inputs), also repairing any helper function
@@ -1227,6 +1235,15 @@ genProgram t cfg = do
         else do
           mc <- genChecked eenv fenv te 1 2
           pure (fmap (\c -> [SIf c [SContinue] []]) mc)
+    -- An optional @if (c) break;@ for loop bodies (break needs no
+    -- placement care: it exits the loop outright).
+    genBreakIf eenv fenv te = do
+      useIt <- frequency [(1, pure True), (1, pure False)]
+      if not useIt
+        then pure (Right [])
+        else do
+          mc <- genChecked eenv fenv te 1 2
+          pure (fmap (\c -> [SIf c [SBreak] []]) mc)
     genArm eenv fenv assignable te fm0 ve0 = go fm0 ve0 [] [] []
       where
         go fm ve acc evs mut 0 = pure (Right (fm, ve, reverse acc, evs, mut))
@@ -1301,14 +1318,16 @@ genProgram t cfg = do
               n <- choose (2, 5)
               rawRes <- sequence <$> (choose (2, 4) >>= flip replicateM (genRawStmt eenv' fenv assignable arrList ptrList te'))
               mcont <- genContinueIf eenv' fenv te'
-              case (rawRes, mcont) of
-                (Right rawBody0, Right contStmts) -> case repairForLoop t fm te ve iv n (rawBody0 ++ contStmts) of
+              mbreak <- genBreakIf eenv' fenv te'
+              case (rawRes, mcont, mbreak) of
+                (Right rawBody0, Right contStmts, Right breakStmts) -> case repairForLoop t fm te ve iv n (rawBody0 ++ breakStmts ++ contStmts) of
                   Left err -> pure (Left err)
                   Right (fm', ve', body', evL) ->
                     let mL = concatMap (filter (/= iv) . stmtWrites) body'
                      in go fm' ve' (li + 1) (SFor iv n body' : acc) (evs ++ evL) (mL ++ mut) (remN - 1)
-                (Left err, _) -> pure (Left err)
-                (_, Left err) -> pure (Left err)
+                (Left err, _, _) -> pure (Left err)
+                (_, Left err, _) -> pure (Left err)
+                (_, _, Left err) -> pure (Left err)
             4 ->
               genRawIndex eenv fenv te arrList >>= \case
                 Left err -> pure (Left err)
@@ -1409,11 +1428,14 @@ genProgram t cfg = do
               nb <- choose (1, 3)
               mbs <- sequence <$> replicateM nb (genRawStmt eenv' fenv assignable' arrList ptrList' te)
               mcont <- genContinueIf eenv' fenv te
-              case (mbs, mcont) of
-                (Left err, _) -> pure (Left err)
-                (_, Left err) -> pure (Left err)
-                (Right body0, Right contStmts) ->
-                  let loopStmt = if isDo then SDoWhile (body0 ++ [incrStmt] ++ contStmts) condE else SWhile condE (body0 ++ [incrStmt] ++ contStmts)
+              mbreak <- genBreakIf eenv' fenv te
+              case (mbs, mcont, mbreak) of
+                (Left err, _, _) -> pure (Left err)
+                (_, Left err, _) -> pure (Left err)
+                (_, _, Left err) -> pure (Left err)
+                (Right body0, Right contStmts, Right breakStmts) ->
+                  let fullBody = breakStmts ++ body0 ++ [incrStmt] ++ contStmts
+                      loopStmt = if isDo then SDoWhile fullBody condE else SWhile condE fullBody
                       pattern = [initStmt, loopStmt]
                    in case repairStmtsL2 t fm te ve pattern of
                         Left err -> pure (Left err)
