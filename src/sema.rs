@@ -9737,9 +9737,53 @@ impl Sema {
                     false,
                 ),
             ),
+            "__builtin_memchr" => (
+                "memchr",
+                q(
+                    Some(ptr(void.clone())),
+                    vec![cptr(void.clone()), int(Int), size.clone()],
+                    false,
+                ),
+            ),
+            "__builtin_bcmp" => (
+                "bcmp",
+                q(
+                    Some(int(Int)),
+                    vec![cptr(void.clone()), cptr(void.clone()), size.clone()],
+                    false,
+                ),
+            ),
+            "__builtin_bcopy" => (
+                "bcopy",
+                q(
+                    None,
+                    vec![cptr(void.clone()), ptr(void.clone()), size.clone()],
+                    false,
+                ),
+            ),
+            "__builtin_bzero" => (
+                "bzero",
+                q(None, vec![ptr(void.clone()), size.clone()], false),
+            ),
             "__builtin_strlen" => (
                 "strlen",
                 q(Some(size.clone()), vec![cptr(int(Char))], false),
+            ),
+            "__builtin_strnlen" => (
+                "strnlen",
+                q(
+                    Some(size.clone()),
+                    vec![cptr(int(Char)), size.clone()],
+                    false,
+                ),
+            ),
+            "__builtin_strncmp" => (
+                "strncmp",
+                q(
+                    Some(int(Int)),
+                    vec![cptr(int(Char)), cptr(int(Char)), size.clone()],
+                    false,
+                ),
             ),
             "__builtin_strcmp" => (
                 "strcmp",
@@ -9781,9 +9825,53 @@ impl Sema {
                     false,
                 ),
             ),
-            "__builtin_strchr" => (
-                "strchr",
-                q(Some(ptr(int(Char))), vec![cptr(int(Char)), int(Int)], false),
+            "__builtin_strchr" | "__builtin_strrchr" | "__builtin_index" | "__builtin_rindex" => {
+                let plain = match name {
+                    "__builtin_strchr" => "strchr",
+                    "__builtin_strrchr" => "strrchr",
+                    "__builtin_index" => "index",
+                    _ => "rindex",
+                };
+                (
+                    plain,
+                    q(Some(ptr(int(Char))), vec![cptr(int(Char)), int(Int)], false),
+                )
+            }
+            "__builtin_strstr" | "__builtin_strpbrk" => (
+                if name == "__builtin_strstr" {
+                    "strstr"
+                } else {
+                    "strpbrk"
+                },
+                q(
+                    Some(ptr(int(Char))),
+                    vec![cptr(int(Char)), cptr(int(Char))],
+                    false,
+                ),
+            ),
+            "__builtin_strspn" | "__builtin_strcspn" => (
+                if name == "__builtin_strspn" {
+                    "strspn"
+                } else {
+                    "strcspn"
+                },
+                q(
+                    Some(size.clone()),
+                    vec![cptr(int(Char)), cptr(int(Char))],
+                    false,
+                ),
+            ),
+            "__builtin_strdup" => (
+                "strdup",
+                q(Some(ptr(int(Char))), vec![cptr(int(Char))], false),
+            ),
+            "__builtin_strndup" => (
+                "strndup",
+                q(
+                    Some(ptr(int(Char))),
+                    vec![cptr(int(Char)), size.clone()],
+                    false,
+                ),
             ),
             "__builtin_printf" => ("printf", q(Some(int(Int)), vec![cptr(int(Char))], true)),
             "__builtin_puts" => ("puts", q(Some(int(Int)), vec![cptr(int(Char))], false)),
@@ -9874,6 +9962,22 @@ impl Sema {
                 ),
             ),
             "__builtin_free" => ("free", q(None, vec![ptr(void.clone())], false)),
+            "__builtin_realloc" => (
+                "realloc",
+                q(
+                    Some(ptr(void.clone())),
+                    vec![ptr(void.clone()), size.clone()],
+                    false,
+                ),
+            ),
+            "__builtin_aligned_alloc" => (
+                "aligned_alloc",
+                q(
+                    Some(ptr(void.clone())),
+                    vec![size.clone(), size.clone()],
+                    false,
+                ),
+            ),
             "__builtin_abs" => ("abs", q(Some(int(Int)), vec![int(Int)], false)),
             "__builtin_labs" => ("labs", q(Some(int(Long)), vec![int(Long)], false)),
             "__builtin_llabs" => ("llabs", q(Some(int(LongLong)), vec![int(LongLong)], false)),
