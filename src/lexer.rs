@@ -13,7 +13,7 @@ pub use preprocess::{MacroOption, OptimizationLevel, PPOptions};
 pub use token::*;
 
 use crate::diagnostic::{SourceId, SourceManager, Span};
-use crate::types::{LangMode, Std};
+use crate::types::{FxHashMap, LangMode, Std};
 
 // 6.4.2
 
@@ -54,6 +54,13 @@ pub struct TokenStream {
     pub pack: Vec<(usize, Option<u64>)>,
     pub visibility: Vec<(usize, Option<crate::types::Visibility>)>,
     pub fenv_access: Vec<(usize, (bool, Span))>,
+    pub location_builtins: FxHashMap<usize, LocationBuiltin>,
+}
+
+#[derive(Debug, Clone)]
+pub enum LocationBuiltin {
+    Line(u64),
+    File(Vec<u8>),
 }
 
 pub struct Lexer<'a> {
@@ -82,6 +89,9 @@ impl<'a> Lexer<'a> {
         let out = self.preprocessor().process(path)?;
         let pack = promoted_positions(&out.tokens, out.pack);
         let visibility = promoted_positions(&out.tokens, out.visibility);
+        let location_builtins = promoted_positions(&out.tokens, out.location_builtins)
+            .into_iter()
+            .collect();
         let fenv_access = promoted_positions(
             &out.tokens,
             out.fenv_access
@@ -95,6 +105,7 @@ impl<'a> Lexer<'a> {
             pack,
             visibility,
             fenv_access,
+            location_builtins,
         })
     }
 

@@ -24,6 +24,7 @@ pub struct Parser {
     pack: Vec<(usize, Option<u64>)>,
     visibility: Vec<(usize, Option<crate::types::Visibility>)>,
     fenv_access: std::iter::Peekable<std::vec::IntoIter<(usize, (bool, Span))>>,
+    location_builtins: FxHashMap<usize, crate::lexer::LocationBuiltin>,
     file_fenv_access: bool,
     // nesting levels open at the cursor, bounded by MAX_NESTING_DEPTH
     depth: usize,
@@ -62,6 +63,7 @@ impl Parser {
             pack: stream.pack,
             visibility: stream.visibility,
             fenv_access: stream.fenv_access.into_iter().peekable(),
+            location_builtins: stream.location_builtins,
             file_fenv_access: false,
             cursor: 0,
             depth: 0,
@@ -2943,7 +2945,11 @@ impl Parser {
             }
             TokenKind::Ident { value } => {
                 self.consume(1);
-                Ok(Expr { kind: ExprKind::Ident { name: value }, span: self.spanned(lo) })
+                let kind = match self.location_builtins.get(&lo) {
+                    Some(builtin) => ExprKind::LocationBuiltin(builtin.clone()),
+                    None => ExprKind::Ident { name: value },
+                };
+                Ok(Expr { kind, span: self.spanned(lo) })
             }
             // A floating constant is `double`, or `float` with `f` (6.4.4.2p4);
             // the lexer already rounded its value to that type.

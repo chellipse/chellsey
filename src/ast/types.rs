@@ -1732,6 +1732,7 @@ pub struct Expr {
 
 #[derive(Debug, Clone)]
 pub enum ExprKind {
+    LocationBuiltin(crate::lexer::LocationBuiltin),
     // the `nullptr` constant (N3220 6.4.4.6), of type `nullptr_t`
     Nullptr,
     // GNU `&&label`; `id` is a parser-assigned occurrence id (see

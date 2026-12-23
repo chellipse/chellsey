@@ -15,8 +15,8 @@ use std::{
 use anyhow::{Result, anyhow};
 
 use super::{
-    CharEnc, HideSet, LexMode, LogicalSource, PPKind, PPToken, Punct, Token, TokenKind,
-    TokenizedSource,
+    CharEnc, HideSet, LexMode, LocationBuiltin, LogicalSource, PPKind, PPToken, Punct, Token,
+    TokenKind, TokenizedSource,
     directive::{self, ExpansionLoc as _},
     lex_pp_token,
 };
@@ -1004,6 +1004,7 @@ pub struct Preprocessor<'a> {
     pack: Option<PackPragmas>,
     visibility: Option<VisibilityPragmas>,
     fenv_access: Vec<(usize, bool, Span)>,
+    location_builtins: Vec<(usize, LocationBuiltin)>,
     // gcc's include search chain: the `-iquote` directories, then from
     // `angle_start` on those `<...>` names search (`-I`, `-isystem`, the
     // standard directory, `-idirafter`).
@@ -1077,6 +1078,7 @@ pub struct PPOutput {
     pub pack: Vec<(usize, Option<u64>)>,
     pub visibility: Vec<(usize, Option<crate::types::Visibility>)>,
     pub fenv_access: Vec<(usize, bool, Span)>,
+    pub location_builtins: Vec<(usize, LocationBuiltin)>,
 }
 
 // gcc's `#pragma GCC visibility push(...)` / `pop` stack.
@@ -1163,6 +1165,7 @@ impl<'a> Preprocessor<'a> {
             pack: None,
             visibility: None,
             fenv_access: Vec::new(),
+            location_builtins: Vec::new(),
             // The standard directories for `<...>` names: the built-in
             // freestanding headers, then the cwd, then the system tier.
             // `with_options` splices the user's `-I`/`-isystem` ahead of
@@ -1235,6 +1238,7 @@ impl<'a> Preprocessor<'a> {
             pack,
             visibility,
             fenv_access: self.fenv_access,
+            location_builtins: self.location_builtins,
         })
     }
 
@@ -1444,7 +1448,34 @@ impl<'a> Preprocessor<'a> {
                     if conds.is_active() {
                         let mut text = directive::TextExpansion::new(tokens, &mut lines, &presumed);
                         loop {
-                            match text.run(&self.macros, out)? {
+                            let from = out.len();
+                            let step = text.run(&self.macros, out)?;
+                            if self.pack.is_some() {
+                                for (i, token) in out.iter().enumerate().skip(from) {
+                                    if token.kind != PPKind::Ident {
+                                        continue;
+                                    }
+                                    let builtin = match token.text.as_str() {
+                                        "__builtin_LINE" => {
+                                            LocationBuiltin::Line(presumed.line(&token.span))
+                                        }
+                                        "__builtin_FILE" => {
+                                            let mut literal = token.clone();
+                                            literal.text = presumed.file.clone();
+                                            literal.kind = PPKind::StrLit;
+                                            let TokenKind::StrLit { value, .. } =
+                                                literal.promote(self.mode)?.kind
+                                            else {
+                                                unreachable!("promoted string literal");
+                                            };
+                                            LocationBuiltin::File(value)
+                                        }
+                                        _ => continue,
+                                    };
+                                    self.location_builtins.push((i, builtin));
+                                }
+                            }
+                            match step {
                                 directive::TextStep::Done => break,
                                 directive::TextStep::Pragma(op) => {
                                     self.pragma_operator(src, op, &presumed, out.len())?;

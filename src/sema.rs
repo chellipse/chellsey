@@ -20,6 +20,7 @@ use crate::checked::{
     ValExprKind, ValueTy, VoidExpr, complex_layout,
 };
 use crate::diagnostic::{DiagOptions, Error, Span, Warning};
+use crate::lexer::LocationBuiltin;
 use crate::types::{
     AtomicOrder, BitField, DataChunk, DataReloc, DeclId, F80, FBinOp, FPred, FuncId, FxHashMap,
     FxHashSet, GlobalId, GlobalInit, IBinOp, IPred, Id, IdTable, LabelId, LangMode, Linkage,
@@ -5107,6 +5108,7 @@ impl Sema {
                 Ok(())
             }
             ExprKind::Nullptr
+            | ExprKind::LocationBuiltin(_)
             | ExprKind::IntLit { .. }
             | ExprKind::FloatLit { .. }
             | ExprKind::LongDoubleLit { .. }
@@ -8959,6 +8961,13 @@ impl Sema {
         }
     }
 
+    fn builtin_source_string(&mut self, value: Vec<u8>, span: &Span) -> CheckedOptVal {
+        let literal = self.string_literal(value, StrEnc::Plain, span.clone());
+        let ptr = ValExpr::array_decay(literal.place, span.clone());
+        let char_const = CType::qualified(Quals::CONST, CType::Int(IntTy::Char));
+        CheckedOptVal::Val(CheckedVal::ptr(ptr, char_const, false))
+    }
+
     // A compound literal (N3220 6.5.2.5): resolve its type name in the
     // enclosing scope, then build the designated object.
     fn check_compound_place(
@@ -9441,6 +9450,9 @@ impl Sema {
                     ValExpr::int_lit(v, IntTy::Int, span),
                     ConstVal::Known(v),
                 )))
+            }
+            ExprKind::LocationBuiltin(_) => {
+                Err(span.into_error(anyhow!("builtin must be called directly")))
             }
             ExprKind::Assign { lhs, rhs } => {
                 let mut target =
@@ -10107,6 +10119,9 @@ impl Sema {
             || matches!(
                 name,
                 "__builtin_expect"
+                    | "__builtin_LINE"
+                    | "__builtin_FILE"
+                    | "__builtin_FUNCTION"
                     | "__builtin_expect_with_probability"
                     | "__builtin_assume_aligned"
                     | "__builtin_unreachable"
@@ -11162,6 +11177,13 @@ impl Sema {
             return self.check_fp_class(class, codes, arg, span);
         }
         match name {
+            "__builtin_FUNCTION" => {
+                arity(0, &args)?;
+                let value = self.current_func.as_ref().map_or_else(Vec::new, |(id, _)| {
+                    self.info.funcs()[*id].name().as_bytes().to_vec()
+                });
+                Ok(self.builtin_source_string(value, span))
+            }
             "__builtin_object_size" => {
                 arity(2, &args)?;
                 let mut args = args.into_iter();
@@ -12690,6 +12712,28 @@ impl Sema {
         // `_Generic(x, float: sinf, ...)(x)`) calls the selected one, as
         // if it were written there
         let callee = self.resolve_selection(callee)?;
+        if let ExprKind::LocationBuiltin(builtin) = callee.kind {
+            if !args.is_empty() {
+                let name = match builtin {
+                    LocationBuiltin::Line(_) => "__builtin_LINE",
+                    LocationBuiltin::File(_) => "__builtin_FILE",
+                };
+                return Err(span.into_error(anyhow!(
+                    "`{name}` takes 0 argument(s), but {} given",
+                    args.len()
+                )));
+            }
+            return Ok(match builtin {
+                LocationBuiltin::Line(line) => {
+                    let value = i64::from(line as i32);
+                    CheckedOptVal::Val(CheckedVal::int(
+                        ValExpr::int_lit(value, IntTy::Int, span),
+                        ConstVal::Known(value),
+                    ))
+                }
+                LocationBuiltin::File(value) => self.builtin_source_string(value, &span),
+            });
+        }
         let name = match &callee.kind {
             ExprKind::Ident { name } => Some(name.clone()),
             _ => None,
@@ -14854,6 +14898,7 @@ fn stmt_mentions(stmt: &Stmt, name: &str) -> bool {
 fn expr_mentions(expr: &Expr, name: &str) -> bool {
     match &expr.kind {
         ExprKind::Nullptr
+        | ExprKind::LocationBuiltin(_)
         | ExprKind::LabelAddr { .. }
         | ExprKind::IntLit { .. }
         | ExprKind::FloatLit { .. }
