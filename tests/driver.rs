@@ -1151,6 +1151,21 @@ fn error_and_warning_attributes_diagnose_surviving_calls() {
 }
 
 #[test]
+fn valid_attribute_calls_are_warning_free() {
+    let s = Scratch::new("validattrs");
+    for fixture in ["nonnull_zero"] {
+        let src = format!("c_test_files/attributes/{fixture}.c");
+        let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .args(["-std=gnu17", "-c", &src, "-o"])
+            .arg(s.0.join("test.o"))
+            .output()
+            .expect("execute compiler");
+        let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && !err.contains("warning:"), "{err}");
+    }
+}
+
+#[test]
 fn nonnull_attribute_warns_on_literal_null_arguments() {
     let s = Scratch::new("nonnull");
     let run = |file: &str| {

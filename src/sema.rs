@@ -12028,25 +12028,13 @@ impl Sema {
                 args.len()
             )));
         }
-        if let Callee::Direct(id, _) = &target {
+        let nonnull = if let Callee::Direct(id, _) = &target {
             self.check_call_diag_attrs(*id, &span)?;
-            let (all, nn_params) = {
-                let f = &self.info.funcs()[*id];
-                (f.nonnull_all, f.nonnull_params.clone())
-            };
-            if all || !nn_params.is_empty() {
-                for (i, arg) in args.iter().enumerate() {
-                    if expr_is_null_literal(&arg.kind)
-                        && (all || nn_params.contains(&((i + 1) as u32)))
-                    {
-                        self.warn(
-                            arg.span.clone(),
-                            format!("argument {} null where non-null expected", i + 1),
-                        );
-                    }
-                }
-            }
-        }
+            let f = &self.info.funcs()[*id];
+            (f.nonnull_all || !f.nonnull_params.is_empty()).then_some(*id)
+        } else {
+            None
+        };
         let fmt_attr = fmt_override.or_else(|| match &target {
             Callee::Direct(id, _) => {
                 let f = &self.info.funcs()[*id];
@@ -12065,14 +12053,29 @@ impl Sema {
         let mut checked_args = Vec::with_capacity(args.len());
         let mut arg_tys: Vec<CType> = Vec::with_capacity(args.len());
         for (i, arg) in args.into_iter().enumerate() {
+            let null = nonnull.is_some_and(|id| {
+                let f = &self.info.funcs()[id];
+                (f.nonnull_all || f.nonnull_params.contains(&((i + 1) as u32)))
+                    && expr_is_null_literal(&arg.kind)
+            });
+            let warn_null = |this: &mut Self, ty: &CType| {
+                if null && ty.pointee().is_some() {
+                    this.warn(
+                        arg_spans[i].clone(),
+                        format!("argument {} null where non-null expected", i + 1),
+                    );
+                }
+            };
             let Some(pty) = params.get(i) else {
                 // past the `...`, the default argument promotions (6.5.2.2p7)
                 let (call_arg, ty) = self.check_variadic_arg_typed(arg)?;
+                warn_null(self, &ty);
                 arg_tys.push(ty);
                 checked_args.push(call_arg);
                 continue;
             };
             // each argument converts to its parameter's type as if by assignment (6.5.2.2p4)
+            warn_null(self, pty);
             if pty.is_agg_value() {
                 let expr = match pty.record().and_then(RecordRef::transparent_union) {
                     Some(def) => self.transparent_arg(arg, pty, def)?,
