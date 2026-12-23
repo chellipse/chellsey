@@ -2755,6 +2755,15 @@ impl<'t, 'p> Eval<'t, 'p> {
         Ok(PPInt::Signed(directive::has_attribute_value(op, inner)?))
     }
 
+    fn eval_has_builtin(&mut self, op: &PPToken) -> Result<PPInt> {
+        let inner = self.take_balanced_parens(op)?;
+        Ok(PPInt::Signed(directive::has_builtin_value(
+            op,
+            inner,
+            self.pp.mode,
+        )?))
+    }
+
     /// Fold an expression whose operators all bind at least as tightly as
     /// `min_bp`. `live` is false inside unevaluated operands (the untaken arm
     /// of `?:`, the short-circuited side of `&&`/`||`): parsing continues but
@@ -2877,6 +2886,7 @@ impl<'t, 'p> Eval<'t, 'p> {
                 "__has_include" => self.eval_has_include(t, live),
                 "__has_embed" => self.eval_has_embed(t, live),
                 "__has_c_attribute" | "__has_attribute" => self.eval_has_c_attribute(t),
+                "__has_builtin" => self.eval_has_builtin(t),
                 _ => Ok(PPInt::Signed(0)),
             },
             _ => Err(t.err("unexpected token in `#if` expression").into()),
@@ -3192,6 +3202,12 @@ yes\n#endif\n",
             "#if __has_attribute(a::b::c)\n#endif\n",
             "#define __has_attribute 1\n",
             "#undef __has_attribute\n",
+            "#if __has_builtin\n#endif\n",
+            "#if __has_builtin()\n#endif\n",
+            "#if __has_builtin(123)\n#endif\n",
+            "#if __has_builtin(a b)\n#endif\n",
+            "#define __has_builtin 1\n",
+            "#undef __has_builtin\n",
         ] {
             assert!(
                 try_preprocess_str(src).is_err(),
@@ -3578,14 +3594,16 @@ ok
             let src = format!(
                 "\
 #if defined(__has_include) && defined(__has_embed) && defined(__has_c_attribute) \
-    && defined(__has_attribute)
+    && defined(__has_attribute) && defined(__has_builtin)
 d1
 #endif
 #ifdef __has_include
 #ifdef __has_embed
 #ifdef __has_c_attribute
 #ifdef __has_attribute
+#ifdef __has_builtin
 d2
+#endif
 #endif
 #endif
 #endif
@@ -3647,6 +3665,20 @@ attr0
 attr1
 #endif
 __has_attribute(section) __has_c_attribute(nodiscard)
+#define BI __builtin_expect
+#if __has_builtin(__builtin_expect) && __has_builtin(BI) \
+    && __has_builtin(__builtin_va_arg) && __has_builtin(__builtin_offsetof) \
+    && __has_builtin(__builtin_types_compatible_p) \
+    && __has_builtin(__builtin_choose_expr) && __has_builtin(__builtin_va_start) \
+    && __has_builtin(__builtin_c23_va_start) \
+    && __has_builtin(__builtin_bswap64) && __has_builtin(__builtin_add_overflow) \
+    && __has_builtin(__builtin_sadd_overflow) \
+    && __has_builtin(__builtin_memcpy) && __has_builtin(__builtin_fmax) \
+    && __has_builtin(__builtin_creal) && __has_builtin(__atomic_load_n) \
+    && !__has_builtin(__builtin_wibble_xyz) && !__has_builtin(expect) \
+    && !__has_builtin(__builtin_va_list)
+blt1
+#endif
 "
             );
             fs::write(&main, src).unwrap();
@@ -3659,7 +3691,7 @@ __has_attribute(section) __has_c_attribute(nodiscard)
                 texts(&toks),
                 [
                     "d1", "d2", "inc1", "inc_lit", "inc0", "emb1", "emb2", "emb0", "attr0",
-                    "attr1", "1", "202311"
+                    "attr1", "1", "202311", "blt1"
                 ]
             );
         });

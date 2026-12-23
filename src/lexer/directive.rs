@@ -19,10 +19,34 @@ const COND_OPS: &[&str] = &[
     "__has_embed",
     "__has_c_attribute",
     "__has_attribute",
+    "__has_builtin",
 ];
 
 const HAS_ATTRIBUTE: &str = "__has_attribute";
 const HAS_C_ATTRIBUTE: &str = "__has_c_attribute";
+const HAS_BUILTIN: &str = "__has_builtin";
+
+// The value of a `__has_builtin` clause over its (already macro-expanded)
+// operand tokens: 1 exactly when sema implements the named builtin
+// (`crate::sema::is_known_builtin`), else 0.
+pub(crate) fn has_builtin_value(op: &PPToken, inner: &[PPToken], mode: LangMode) -> Result<i64> {
+    let [name] = inner else {
+        return Err(match inner.split_first() {
+            Some((first, _)) if first.kind == PPKind::Ident => first.err(format!(
+                "expected `)` after `{}` in `__has_builtin`",
+                first.text
+            )),
+            _ => op.err("macro `__has_builtin` requires an identifier"),
+        }
+        .into());
+    };
+    if name.kind != PPKind::Ident {
+        return Err(name
+            .err("macro `__has_builtin` requires an identifier")
+            .into());
+    }
+    Ok(crate::sema::is_known_builtin(&name.text, mode) as i64)
+}
 
 // The value of a `__has_attribute` / `__has_c_attribute` clause over its
 // (already macro-expanded) operand tokens: gcc's 202311 for a supported C
@@ -1722,15 +1746,23 @@ impl<'a> Expander<'a> {
         if name_tok.kind != PPKind::Ident || name_tok.hs.hides(&name_tok.text) {
             return Ok(Some(name_tok));
         }
-        // gcc evaluates `__has_attribute` / `__has_c_attribute` during macro
-        // expansion, in text lines as well as directives.
-        if matches!(name_tok.text.as_str(), HAS_ATTRIBUTE | HAS_C_ATTRIBUTE) {
+        // gcc evaluates `__has_attribute` / `__has_c_attribute` /
+        // `__has_builtin` during macro expansion, in text lines as well
+        // as directives.
+        if matches!(
+            name_tok.text.as_str(),
+            HAS_ATTRIBUTE | HAS_C_ATTRIBUTE | HAS_BUILTIN
+        ) {
             let CallScan::Complete(call) = self.take_call_args(&name_tok)? else {
                 return Ok(Some(name_tok));
             };
             // The operand is macro-expanded first, as in gcc.
             let inner = expand_seq(&call.inner, macros, self.loc, self.depth + 1)?;
-            let value = has_attribute_value(&name_tok, &inner.tokens)?;
+            let value = if name_tok.text == HAS_BUILTIN {
+                has_builtin_value(&name_tok, &inner.tokens, self.loc.mode())?
+            } else {
+                has_attribute_value(&name_tok, &inner.tokens)?
+            };
             let leading_ws = name_tok.ws;
             let hs = name_tok.hs.intersect(&call.rparen_hs).with(&name_tok.text);
             let mut produced = TokenSeq::single(PPToken {

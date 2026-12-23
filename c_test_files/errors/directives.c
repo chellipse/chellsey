@@ -277,3 +277,22 @@ int main(void) { return 0; }
 #if __has_attribute(a b)
 #endif
 int main(void) { return 0; }
+// ---
+// error: cannot be used as a macro name
+#define __has_builtin 1
+int main(void) { return 0; }
+// ---
+// error: requires an identifier
+#if __has_builtin()
+#endif
+int main(void) { return 0; }
+// ---
+// error: requires an identifier
+#if __has_builtin(123)
+#endif
+int main(void) { return 0; }
+// ---
+// error: expected `)` after
+#if __has_builtin(a b)
+#endif
+int main(void) { return 0; }

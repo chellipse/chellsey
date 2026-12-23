@@ -7901,7 +7901,7 @@ impl Sema {
         Some((plain, ty))
     }
 
-    fn is_builtin_name(name: &str) -> bool {
+    pub(crate) fn is_builtin_name(name: &str) -> bool {
         Self::library_builtin(name).is_some()
             || Self::int_builtin_spec(name).is_some()
             || Self::overflow_builtin_spec(name).is_some()
@@ -8625,7 +8625,7 @@ impl Sema {
         })
     }
 
-    fn is_atomic_builtin(name: &str) -> bool {
+    pub(crate) fn is_atomic_builtin(name: &str) -> bool {
         Self::atomic_fetch_spec(name).is_some()
             || matches!(
                 name,
@@ -11119,6 +11119,26 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
 
 pub(crate) fn is_known_gnu_attribute(name: &str) -> bool {
     KNOWN_GNU_ATTRIBUTES.contains(&name) && !gnu_attr_is_tbd(name)
+}
+
+// The single answer to `__has_builtin`: every builtin dispatch table in
+// sema (`is_builtin_name` over the library/int/overflow/math specs and
+// the `matches!` list, plus the atomic builtins), the keyword-like
+// builtins the parser handles directly, and `__builtin_c23_va_start` in
+// C23 modes. New builtins added to those tables show up here for free.
+pub(crate) fn is_known_builtin(name: &str, mode: LangMode) -> bool {
+    Sema::is_builtin_name(name)
+        || Sema::is_atomic_builtin(name)
+        || matches!(
+            name,
+            "__builtin_offsetof"
+                | "__builtin_va_arg"
+                | "__builtin_types_compatible_p"
+                | "__builtin_va_start"
+                | "__builtin_va_end"
+                | "__builtin_va_copy"
+        )
+        || (name == "__builtin_c23_va_start" && mode.std >= Std::C23)
 }
 
 // The GNU attributes whose meaning would change layout, ABI, or codegen if
