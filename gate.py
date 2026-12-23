@@ -39,6 +39,8 @@ def main():
     parser.add_argument("--fetch", action="store_true", help="fetch pinned fuzz corpora")
     parser.add_argument("--matrix", action="store_true", help="run the CI compiler matrix")
     parser.add_argument("--o2", action="store_true", help="rerun the C suite with -O2")
+    parser.add_argument("--projects", action="store_true",
+                        help="build pinned real projects with chellsey at -O0/-O2 and run their suites")
     parser.add_argument("--no-ref-cache", action="store_true",
                         help="rebuild every gcc reference, as CI does (default: use target/ref-cache)")
     args = parser.parse_args()
@@ -76,6 +78,8 @@ def main():
          None if args.matrix else "enable with --matrix"),
         ("C suite (-O2)", [*suite, "--failed-only", "--cflags=-O2"], suite_env,
          None if args.o2 else "enable with --o2"),
+        ("Real projects", ["python3", "testing/projects.py", *jobs], env,
+         None if args.projects else "enable with --projects"),
     ]
 
     failed = False

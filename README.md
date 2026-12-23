@@ -50,6 +50,10 @@ gcc/clang are exactly the ones `flake.lock` pins:
 Run `./gate.py` for the local CI checks. It enters Nix as needed and defaults to four jobs.
 Fuzz recipes require cached pinned corpora (`--fetch` populates the cache).
 Use `--matrix` for the push-to-main matrix and `--o2` for a second C suite run with `-O2`.
+Use `--projects` to also build the pinned real projects in `testing/projects.py`
+(zlib, pcre2, libpng, jq, libxml2, GNU make, …) with chellsey at `-O0`/`-O2`
+and run their own test suites; tarballs are fetched into the gitignored
+`testing/cache/` on first use, and `--only NAME` selects one project.
 It reuses cached gcc reference results (`target/ref-cache`); `--no-ref-cache` rebuilds them as CI does.
 
 The rule for a new test when a bug is found, so it stays fixed:
