@@ -293,12 +293,12 @@ memFacts =
     arrTenv = Map.fromList [("a", TArray (TInt KInt) 3)]
     ptrVar name ty = Expr (TPtr ty) (Var name)
     crossEqOk =
-      let e = Expr (TInt KInt) (Binary Eq (ptrVar "a" (TInt KInt)) (Expr (TPtr (TInt KInt)) (AddrOf "x")))
+      let e = Expr (TInt KInt) (Binary Eq (ptrVar "a" (TInt KInt)) (Expr (TPtr (TInt KInt)) (AddrOf (Expr (TInt KInt) (Var "x")))))
           te = Map.insert "x" (TInt KInt) arrTenv
           me = Map.insert "x" (MVInt 5) arrMap
        in evalWith t64 Map.empty te me e == Right 0
     crossRelOk =
-      let e = Expr (TInt KInt) (Binary Lt (ptrVar "a" (TInt KInt)) (Expr (TPtr (TInt KInt)) (AddrOf "x")))
+      let e = Expr (TInt KInt) (Binary Lt (ptrVar "a" (TInt KInt)) (Expr (TPtr (TInt KInt)) (AddrOf (Expr (TInt KInt) (Var "x")))))
           te = Map.insert "x" (TInt KInt) arrTenv
           me = Map.insert "x" (MVInt 5) arrMap
        in isUB (evalWith t64 Map.empty te me e)
@@ -359,7 +359,7 @@ memFacts =
         []
         []
         [ VarDecl "x" (typeName (TInt KInt)) (Just (lit t64 KInt 1)) False
-        , VarDecl "p" (typeName (TPtr (TInt KInt))) (Just (Expr (TPtr (TInt KInt)) (AddrOf "x"))) False
+        , VarDecl "p" (typeName (TPtr (TInt KInt))) (Just (Expr (TPtr (TInt KInt)) (AddrOf (Expr (TInt KInt) (Var "x"))))) False
         ]
         [ SDerefAssign "p" (lit t64 KInt 42)
         , SPrint (Expr (TInt KInt) (Var "x"))
@@ -371,7 +371,7 @@ memFacts =
         []
         [VarDecl "a" (typeName (TArray (TInt KUChar) 3)) Nothing False]
         [ SIndexAssign "a" [3] [lit t64 KInt 1] (lit t64 KInt 250)
-        , SPrint (Expr (TInt KUChar) (Index "a" [3] [lit t64 KInt 1]))
+        , SPrint (Expr (TInt KUChar) (Index (Expr (TArray (TInt KUChar) 3) (Var "a")) [3] [lit t64 KInt 1]))
         ]
     arr2Prog =
       Program
@@ -379,16 +379,16 @@ memFacts =
         []
         [VarDecl "a" (typeName (TArray (TArray (TInt KInt) 3) 2)) Nothing False]
         [ SIndexAssign "a" [2, 3] [lit t64 KInt 1, lit t64 KInt 2] (lit t64 KInt 77)
-        , SPrint (Expr (TInt KInt) (Index "a" [2, 3] [lit t64 KInt 1, lit t64 KInt 2]))
+        , SPrint (Expr (TInt KInt) (Index (Expr (TArray (TArray (TInt KInt) 3) 2) (Var "a")) [2, 3] [lit t64 KInt 1, lit t64 KInt 2]))
         ]
     globProg =
       Program
         []
         [VarDecl "garr" (typeName (TArray (TInt KInt) 2)) Nothing False]
         []
-        [ SPrint (Expr (TInt KInt) (Index "garr" [2] [lit t64 KInt 0]))
+        [ SPrint (Expr (TInt KInt) (Index (Expr (TArray (TInt KInt) 2) (Var "garr")) [2] [lit t64 KInt 0]))
         , SIndexAssign "garr" [2] [lit t64 KInt 1] (lit t64 KInt 99)
-        , SPrint (Expr (TInt KInt) (Index "garr" [2] [lit t64 KInt 1]))
+        , SPrint (Expr (TInt KInt) (Index (Expr (TArray (TInt KInt) 2) (Var "garr")) [2] [lit t64 KInt 1]))
         ]
     rowPtrProg =
       Program
@@ -404,7 +404,7 @@ memFacts =
                         (TPtr (TInt KInt))
                         ( Binary
                             Add
-                            (Expr (TArray (TInt KInt) 3) (Index "a" [2, 3] [lit t64 KInt 1]))
+                            (Expr (TArray (TInt KInt) 3) (Index (Expr (TArray (TArray (TInt KInt) 3) 2) (Var "a")) [2, 3] [lit t64 KInt 1]))
                             (lit t64 KInt 0)
                         )
                     )
@@ -423,7 +423,7 @@ memFacts =
         ]
         []
         [VarDecl "x" (typeName (TInt KInt)) (Just (lit t64 KInt 1)) False]
-        [ SPrint (Expr (TInt KInt) (Call "fstore" [Expr (TPtr (TInt KInt)) (AddrOf "x")]))
+        [ SPrint (Expr (TInt KInt) (Call "fstore" [Expr (TPtr (TInt KInt)) (AddrOf (Expr (TInt KInt) (Var "x")))]))
         , SPrint (Expr (TInt KInt) (Var "x"))
         ]
     arrParamProg =

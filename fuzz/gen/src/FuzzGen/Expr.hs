@@ -109,10 +109,10 @@ data Node
   | IncDec Fixity IncOp String
   | Assign String Expr
   | CompoundAssign String BinOp Expr
-  | AddrOf String
+  | AddrOf Expr
   | Deref Expr
   | Member Expr String
-  | Index String [Integer] [Expr]
+  | Index Expr [Integer] [Expr]
   deriving (Eq, Show)
 
 data VarDecl = VarDecl
@@ -197,10 +197,10 @@ children (Expr _ n) = case n of
   IncDec {} -> []
   Assign _ a -> [a]
   CompoundAssign _ _ a -> [a]
-  AddrOf _ -> []
+  AddrOf a -> [a]
   Deref a -> [a]
   Member a _ -> [a]
-  Index _ _ as -> as
+  Index base _ as -> base : as
 
 -- | Replace the children (same count, same order as 'children').
 withChildren :: Expr -> [Expr] -> Expr
@@ -215,8 +215,9 @@ withChildren e@(Expr ty n) cs = case (n, cs) of
   (Assign x _, [a]) -> Expr ty (Assign x a)
   (CompoundAssign x op _, [a]) -> Expr ty (CompoundAssign x op a)
   (Deref _, [a]) -> Expr ty (Deref a)
+  (AddrOf _, [a]) -> Expr ty (AddrOf a)
   (Member _ f, [a]) -> Expr ty (Member a f)
-  (Index a dims _, as) | length dims >= length as -> Expr ty (Index a dims as)
+  (Index _ dims _, b : as) | length dims >= length as -> Expr ty (Index b dims as)
   (_, []) -> e
   _ -> error "withChildren: arity mismatch"
 
@@ -255,8 +256,6 @@ varsOf e =
         IncDec _ _ x -> [x]
         Assign x _ -> [x]
         CompoundAssign x _ _ -> [x]
-        AddrOf x -> [x]
-        Index a _ _ -> [a]
         _ -> []
     ]
 

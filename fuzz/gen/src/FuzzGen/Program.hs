@@ -377,7 +377,7 @@ genFuncs env0 = do
           then pure []
           else do
             let targets =
-                  [(x, ek, Expr (TPtr (TInt ek)) (AddrOf x)) | (x, ek) <- scalarLocals]
+                  [(x, ek, Expr (TPtr (TInt ek)) (AddrOf (Expr (TInt ek) (Var x)))) | (x, ek) <- scalarLocals]
                     ++ [(an, ek, Expr (TArray (TInt ek) n) (Var an)) | Just (an, ek, [n]) <- [arrInfo]]
             if null targets
               then pure []
@@ -847,7 +847,7 @@ genArraysAndPtrs env0 scalars gScalars gArrs = do
       else do
         (x, ek) <- elements allScalars
         ws <- genSpelling ek
-        let decl = VarDecl name (TypeName ws (TPtr (TInt ek))) (Just (Expr (TPtr (TInt ek)) (AddrOf x))) False
+        let decl = VarDecl name (TypeName ws (TPtr (TInt ek))) (Just (Expr (TPtr (TInt ek)) (AddrOf (Expr (TInt ek) (Var x))))) False
         pure (decl, (name, ek), [x])
   let ptrDecls = [d | (d, _, _) <- ptrInfos]
       ptrList = [info | (_, info, _) <- ptrInfos]
@@ -896,7 +896,7 @@ genProgram t cfg = do
                     , Just (TInt k) <- [Map.lookup x tenv]
                     ]
                   arrPrints =
-                    [ SPrint (Expr (TInt ek) (Index a dims idxs))
+                    [ SPrint (Expr (TInt ek) (Index (Expr (mkArrayType ek dims) (Var a)) dims idxs))
                     | (a, ek, dims) <- arrList
                     , idxs <- litIndices t dims
                     ]

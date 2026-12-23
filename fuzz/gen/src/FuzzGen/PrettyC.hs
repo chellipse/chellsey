@@ -99,7 +99,7 @@ raw (Expr _ node) = case node of
   IncDec Post op x -> pretty x <> pretty (incOpSymbol op)
   Assign x a -> pretty x <+> "=" <+> prettyExprAt 1 a
   CompoundAssign x op a -> pretty x <+> pretty (binOpSymbol op ++ "=") <+> prettyExprAt 1 a
-  AddrOf x -> "&" <> pretty x
+  AddrOf a -> "&" <> prettyExprAt 14 a
   Deref a -> "*" <> prettyExprAt 14 a
   Member base field ->
     prettyExprAt 15 base
@@ -109,7 +109,7 @@ raw (Expr _ node) = case node of
       isPtrBase e = case decay (exprType e) of
         TPtr _ -> True
         _ -> False
-  Index a _ idxs -> pretty a <> foldMap (brackets . prettyExpr) idxs
+  Index base _ idxs -> prettyExprAt 15 base <> foldMap (brackets . prettyExpr) idxs
   where
     spaceIfSame op = \case
       Expr _ (Unary op2 _) | op == op2 && op `elem` [Neg, Plus] -> " "

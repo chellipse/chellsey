@@ -146,9 +146,9 @@ level2 t e@(Expr ty node) = case (ty, node) of
                         then Expr ty (Assign x (castExpr pl (binary t Shl (castExpr (unsignedOf pl) vx) n)))
                         else Expr ty (CompoundAssign x op n)
           _ -> Nothing
-  (_, Index a dims idxs)
+  (_, Index base dims idxs)
     | not (null dims) && length idxs <= length dims ->
-        Just (Expr ty (Index a dims (zipWith (wrapIndexSafe t) dims idxs)))
+        Just (Expr ty (Index base dims (zipWith (wrapIndexSafe t) dims idxs)))
   _ -> Nothing
 
 wrapIndexSafe :: Target -> Integer -> Expr -> Expr

@@ -230,7 +230,7 @@ leafInt env k = frequency (filter ((> 0) . fst) choices)
     leafIndex as = do
       (a, dims) <- elements as
       idxs <- mapM (\d -> choose (0, d - 1) >>= genLiteralOfValue env KInt) dims
-      pure (Expr (TInt k) (Index a dims idxs))
+      pure (Expr (TInt k) (Index (Expr (arrayTyOf k dims) (Var a)) dims idxs))
     leafDeref ps = do
       p <- elements ps
       pure (Expr (TInt k) (Deref (Expr (TPtr (TInt k)) (Var p))))
@@ -262,7 +262,11 @@ genIndex :: Env -> [(String, [Integer])] -> IntKind -> Gen Expr
 genIndex env arrsK k = do
   (a, dims) <- elements arrsK
   idxs <- mapM (genDimIndex env) dims
-  pure (Expr (TInt k) (Index a dims idxs))
+  pure (Expr (TInt k) (Index (Expr (arrayTyOf k dims) (Var a)) dims idxs))
+
+-- | The (possibly nested) array type for an element kind and dimensions.
+arrayTyOf :: IntKind -> [Integer] -> CType
+arrayTyOf k dims = foldr (\n acc -> TArray acc n) (TInt k) dims
 
 -- | A wrapped index into a dimension: in [0, d) for every value of the
 -- raw expression, so pointer arithmetic built on it stays in the object.
@@ -288,7 +292,7 @@ arrayElemPtr env k (a, dims) = case dims of
   [n1, n2] -> do
     i <- genWrappedIndex env n1
     j <- genWrappedIndex env n2
-    pure (Expr (TPtr (TInt k)) (Binary Add (Expr (TArray (TInt k) n2) (Index a [n1, n2] [i])) j))
+    pure (Expr (TPtr (TInt k)) (Binary Add (Expr (TArray (TInt k) n2) (Index (Expr (arrayTyOf k [n1, n2]) (Var a)) [n1, n2] [i])) j))
   _ -> error ("arrayElemPtr: unsupported dims " ++ show dims)
 
 genDeref :: Env -> [String] -> [(String, [Integer])] -> [String] -> IntKind -> Gen Expr
@@ -307,7 +311,7 @@ genDeref env ptrsK arrsK mutK k = do
           [ (if null ptrsK then 0 else 5, Expr pty . Var <$> elements ptrsK)
           , (if length ptrsK < 2 then 0 else 2, condPtr)
           , (if null arrsK then 0 else 3, arrayElemPtr env k =<< elements arrsK)
-          , (if null mutK then 0 else 1, Expr pty . AddrOf <$> elements mutK)
+          , (if null mutK then 0 else 1, (\x -> Expr pty (AddrOf (Expr (TInt k) (Var x)))) <$> elements mutK)
           ]
   pe <- frequency choices
   pure (Expr ty (Deref pe))
@@ -336,8 +340,8 @@ genPtrTarget env k = do
       choices =
         filter
           ((> 0) . fst)
-          [ (if null scalars then 0 else 4, Expr pty . AddrOf <$> elements scalars)
-          , (if null scalars && not (null scalarsAll) then 1 else 0, Expr pty . AddrOf <$> elements scalarsAll)
+          [ (if null scalars then 0 else 4, (\x -> Expr pty (AddrOf (Expr (TInt k) (Var x)))) <$> elements scalars)
+          , (if null scalars && not (null scalarsAll) then 1 else 0, (\x -> Expr pty (AddrOf (Expr (TInt k) (Var x)))) <$> elements scalarsAll)
           , (if null arrs1 then 0 else 3, do (a, n) <- elements arrs1; pure (Expr (TArray ty n) (Var a)))
           , (if null arrs then 0 else 3, arrayElemPtr env k =<< elements arrs)
           , (if null ptrs then 0 else 2, Expr pty . Var <$> elements ptrs)
@@ -370,13 +374,13 @@ genPtrTargetPure env k = do
       choices =
         filter
           ((> 0) . fst)
-          [ (if null scalarsAll then 0 else 4, Expr pty . AddrOf <$> elements scalarsAll)
+          [ (if null scalarsAll then 0 else 4, (\x -> Expr pty (AddrOf (Expr (TInt k) (Var x)))) <$> elements scalarsAll)
           , (if null arrs1 then 0 else 3, do (a, n) <- elements arrs1; pure (Expr (TArray ty n) (Var a)))
           , ( if null arrs2 then 0 else 2
             , do
                 (a, n1, n2) <- elements arrs2
                 idx <- genLiteralOfValue (noEffects env) KInt 0
-                pure (Expr (TArray ty n2) (Index a [n1, n2] [idx]))
+                pure (Expr (TArray ty n2) (Index (Expr (arrayTyOf k [n1, n2]) (Var a)) [n1, n2] [idx]))
             )
           , (if null ptrs then 0 else 2, Expr pty . Var <$> elements ptrs)
           ]
@@ -561,14 +565,14 @@ sameBasePair env k = do
   gen
   where
     envVarsFrom e = [(x, k') | (x, TInt k') <- envVars e]
-    addr x = Expr (TPtr (TInt k)) (AddrOf x)
+    addr x = Expr (TPtr (TInt k)) (AddrOf (Expr (TInt k) (Var x)))
     pairForArray a [n] = do
       l <- arrayElemPtr env k (a, [n])
       r <- arrayElemPtr env k (a, [n])
       pure (l, r)
     pairForArray a [n1, n2] = do
       i <- genWrappedIndex env n1
-      let row = Expr (TArray (TInt k) n2) (Index a [n1, n2] [i])
+      let row = Expr (TArray (TInt k) n2) (Index (Expr (arrayTyOf k [n1, n2]) (Var a)) [n1, n2] [i])
       j1 <- genWrappedIndex env n2
       j2 <- genWrappedIndex env n2
       pure (Expr (TPtr (TInt k)) (Binary Add row j1), Expr (TPtr (TInt k)) (Binary Add row j2))
@@ -600,7 +604,7 @@ genPtr env ty@(TPtr (TInt k))
     leaf =
       elements
         ( [Expr vty (Var x) | (x, vty) <- envVars env, decay vty == ty]
-            ++ [Expr ty (AddrOf x) | (x, TInt k') <- envVars env, k' == k]
+            ++ [Expr ty (AddrOf (Expr (TInt k) (Var x))) | (x, TInt k') <- envVars env, k' == k]
         )
 genPtr _ ty = error ("genPtr: unsupported pointer type " ++ show ty)
 

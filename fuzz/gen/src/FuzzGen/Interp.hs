@@ -47,11 +47,14 @@ import FuzzGen.TypeCheck
 type ValueEnv = Map String Integer
 
 -- | Runtime storage for local objects: scalar integers, pointers to local
--- objects, and fixed-size integer arrays.
+-- objects (object name + byte offset), fixed-size integer arrays (element
+-- map), and byte-addressed objects for structs/unions/arrays of them
+-- (sparse byte map; absent bytes are uninitialized).
 data MemVal
   = MVInt Integer
   | MVPtr String Integer
   | MVArr (Map Integer Integer) Integer
+  | MVBytes (Map Integer Integer) Integer
   deriving (Eq, Show)
 
 type MemEnv = Map String MemVal
@@ -59,6 +62,7 @@ type MemEnv = Map String MemVal
 data EvalVal
   = EVInt Integer IntKind
   | EVPtr String Integer CType
+  | EVBytes (Map Integer Integer) CType
   deriving (Eq, Show)
 
 type FuncMap = Map String FuncDef
@@ -98,8 +102,15 @@ memEnvOfWith t te0 mem0 vs = foldM step (te0, mem0) vs
         Right (EVInt v _, mem') -> Right (Map.insert x ty te, Map.insert x (MVInt (convertTo t k v)) mem')
         Right _ -> Left ("non-integer initializer for " ++ x)
         Left f -> Left ("initializer of " ++ x ++ ": " ++ show f)
-      (TArray _ _, Nothing) ->
-        Right (Map.insert x ty te, Map.insert x (MVArr Map.empty (arrayTotal ty)) mem)
+      (TArray _ _, Nothing)
+        | Just _ <- baseKindOfC ty ->
+            Right (Map.insert x ty te, Map.insert x (MVArr Map.empty (arrayTotal ty)) mem)
+        | otherwise ->
+            Right (Map.insert x ty te, Map.insert x (MVBytes Map.empty (sizeOf t ty)) mem)
+      (TStruct _, Nothing) ->
+        Right (Map.insert x ty te, Map.insert x (MVBytes Map.empty (sizeOf t ty)) mem)
+      (TUnion _, Nothing) ->
+        Right (Map.insert x ty te, Map.insert x (MVBytes Map.empty (sizeOf t ty)) mem)
       (TPtr _, Just e) -> case evalValFuel t 64 Map.empty te mem e of
         Right (EVPtr obj off _, mem') -> Right (Map.insert x ty te, Map.insert x (MVPtr obj off) mem')
         Right _ -> Left ("non-pointer initializer for " ++ x)
@@ -112,6 +123,11 @@ memEnvOfGlobals :: Target -> [VarDecl] -> Either String MemEnv
 memEnvOfGlobals t vs = snd <$> foldM step (Map.empty, Map.empty) vs
   where
     step (te, mem) vd@(VarDecl x (TypeName _ ty) ini _)
+      | isBytesTy ty
+      , Nothing <- ini =
+          let total = sizeOf t ty
+              zeros = Map.fromList [(i, 0) | i <- [0 .. total - 1]]
+           in Right (Map.insert x ty te, Map.insert x (MVBytes zeros total) mem)
       | TArray _ _ <- ty
       , Nothing <- ini =
           let total = arrayTotal ty
@@ -120,6 +136,11 @@ memEnvOfGlobals t vs = snd <$> foldM step (Map.empty, Map.empty) vs
       | otherwise = case memEnvOfWith t te mem [vd] of
           Right (te', mem') -> Right (te', mem')
           Left err -> Left err
+    isBytesTy = \case
+      TStruct _ -> True
+      TUnion _ -> True
+      TArray e _ -> isBytesTy e
+      _ -> False
 
 valueEnvOf :: Target -> [VarDecl] -> Either String ValueEnv
 valueEnvOf t vs = do
@@ -146,26 +167,54 @@ evalStateWith t fenv tenv mem e = do
   case ev of
     EVInt v k -> Right (v, k, mem')
     EVPtr {} -> Left (Unsupported [] "expected integer value, got pointer")
+    EVBytes {} -> Left (Unsupported [] "expected integer value, got struct value")
 
 evalValStateWith :: Target -> FuncMap -> TypeEnv -> MemEnv -> Expr -> Either Fault (EvalVal, MemEnv)
 evalValStateWith t = evalValFuel t 64
 
-objLength :: MemEnv -> String -> Maybe Integer
-objLength mem obj = case Map.lookup obj mem of
-  Just (MVInt _) -> Just 1
-  Just (MVArr _ n) -> Just n
-  _ -> Nothing
+-- | Total size in bytes of an object (for pointer-arithmetic bounds).
+objByteSize :: Target -> TypeEnv -> MemEnv -> String -> Integer
+objByteSize t tenv mem obj = case Map.lookup obj tenv of
+  Just ty -> sizeOf t ty
+  Nothing -> case Map.lookup obj mem of
+    Just (MVBytes _ n) -> n
+    _ -> 0
 
-readMem :: Path -> MemEnv -> String -> Integer -> Either Fault Integer
-readMem path mem obj off = case Map.lookup obj mem of
+-- | Little-endian encoding of a converted integer value.
+encodeInt :: Target -> IntKind -> Integer -> [(Integer, Integer)]
+encodeInt t k v =
+  let sz = sizeOf t (TInt k)
+      u = convertTo t k v `mod` (256 ^ sz)
+   in [(i, (u `div` (256 ^ i)) `mod` 256) | i <- [0 .. sz - 1]]
+
+decodeInt :: Target -> Path -> String -> Integer -> IntKind -> Map Integer Integer -> Either Fault Integer
+decodeInt t path obj off k bytes =
+  let sz = sizeOf t (TInt k)
+      bs = traverse (\i -> Map.lookup (off + i) bytes) [0 .. sz - 1]
+   in case bs of
+        Nothing -> Left (Unsupported path ("uninitialized byte of " ++ obj ++ " at offset " ++ show off))
+        Just bs' ->
+          let mag = sum [b * 256 ^ i | (i, b) <- zip [0 ..] bs']
+              bits = toInteger (intBits t k)
+              signedVal = if isSigned t k && mag >= 2 ^ (bits - 1) then mag - 2 ^ bits else mag
+           in Right (convertTo t k signedVal)
+
+readMem :: Target -> Path -> MemEnv -> String -> Integer -> IntKind -> Either Fault Integer
+readMem t path mem obj off ek = case Map.lookup obj mem of
   Just (MVInt v)
     | off == 0 -> Right v
     | otherwise -> Left (UB path PtrOutOfBounds)
-  Just (MVArr elems n)
-    | off < 0 || off >= n -> Left (UB path PtrOutOfBounds)
-    | otherwise -> case Map.lookup off elems of
-        Just v -> Right v
-        Nothing -> Left (Unsupported path ("uninitialized element " ++ obj ++ "[" ++ show off ++ "]"))
+  Just (MVArr elems n) ->
+    let sz = sizeOf t (TInt ek)
+     in if off < 0 || off >= n * sz
+          then Left (UB path PtrOutOfBounds)
+          else
+            if off `mod` sz /= 0
+              then Left (Unsupported path ("misaligned dereference of " ++ obj))
+              else case Map.lookup (off `div` sz) elems of
+                Just v -> Right v
+                Nothing -> Left (Unsupported path ("uninitialized element " ++ obj ++ " at byte " ++ show off))
+  Just (MVBytes bytes _) -> decodeInt t path obj off ek bytes
   _ -> Left (Unsupported path ("invalid dereference target " ++ obj))
 
 -- | Store through a pointer: the conversion kind is the pointer's pointee
@@ -176,9 +225,16 @@ writeMem path t k mem obj off val = case Map.lookup obj mem of
   Just (MVInt _)
     | off == 0 -> Right (Map.insert obj (MVInt (convertTo t k val)) mem)
     | otherwise -> Left (UB path PtrOutOfBounds)
-  Just (MVArr elems n)
-    | off < 0 || off >= n -> Left (UB path PtrOutOfBounds)
-    | otherwise -> Right (Map.insert obj (MVArr (Map.insert off (convertTo t k val) elems) n) mem)
+  Just (MVArr elems n) ->
+    let sz = sizeOf t (TInt k)
+     in if off < 0 || off >= n * sz || off `mod` sz /= 0
+          then Left (UB path PtrOutOfBounds)
+          else Right (Map.insert obj (MVArr (Map.insert (off `div` sz) (convertTo t k val) elems) n) mem)
+  Just (MVBytes bytes total) ->
+    let sz = sizeOf t (TInt k)
+     in if off < 0 || off + sz > total
+          then Left (UB path PtrOutOfBounds)
+          else Right (Map.insert obj (MVBytes (foldl (\m (i, b) -> Map.insert (off + i) b m) bytes (encodeInt t k val)) total) mem)
   _ -> Left (Unsupported path ("invalid write target " ++ obj))
 
 evalValFuel ::
@@ -197,12 +253,15 @@ evalValFuel t fuel fenv tenv = ev []
       case v of
         EVInt n k -> Right (n, k, mem1)
         EVPtr {} -> Left (Unsupported path "expected integer operand")
+        EVBytes {} -> Left (Unsupported path "expected integer operand")
     ev :: Path -> MemEnv -> Expr -> Either Fault (EvalVal, MemEnv)
     ev path mem (Expr _ node) = case node of
       Var x -> case (Map.lookup x tenv, Map.lookup x mem) of
         (Just (TInt k), Just (MVInt v)) -> Right (EVInt v k, mem)
         (Just (TPtr pty), Just (MVPtr obj off)) -> Right (EVPtr obj off pty, mem)
         (Just (TArray ety _), Just (MVArr _ _)) -> Right (EVPtr x 0 ety, mem)
+        (Just ty@(TStruct _), Just (MVBytes bytes _)) -> Right (EVBytes bytes ty, mem)
+        (Just ty@(TUnion _), Just (MVBytes bytes _)) -> Right (EVBytes bytes ty, mem)
         _ -> unsupported ("no value for " ++ x)
       Lit s -> case literalTypeOf t s of
         Just (v, k) -> Right (EVInt v k, mem)
@@ -299,42 +358,24 @@ evalValFuel t fuel fenv tenv = ev []
             let newV = convertTo t kx res
             Right (EVInt newV kx, Map.insert x (MVInt newV) mem1)
           _ -> unsupported ("compound assignment to non-integer " ++ x)
-      AddrOf x -> case (Map.lookup x tenv, Map.lookup x mem) of
-        (Just ty@(TInt _), Just (MVInt _)) -> Right (EVPtr x 0 ty, mem)
-        _ -> unsupported ("address-of non-scalar " ++ x)
+      AddrOf a -> do
+        ((obj, off), ty, mem1) <- evalAddr (path ++ [0]) mem a
+        Right (EVPtr obj off ty, mem1)
       Deref a -> do
         (vp, mem1) <- ev (path ++ [0]) mem a
         case vp of
-          EVPtr obj off (TInt ek) -> do
-            v <- readMem path mem1 obj off
-            Right (EVInt v ek, mem1)
-          _ -> unsupported "dereference of non-integer pointer"
-      Member _ _ -> unsupported "struct member access not yet modeled"
-      Index a dims idxs -> case (Map.lookup a tenv, Map.lookup a mem) of
-        (Just ty, Just (MVArr elems total))
-          | arrayDims ty == dims && total == arrayTotal ty && length idxs <= length dims && not (null dims) -> do
-              (ivs, mem1) <-
-                foldM
-                  ( \(acc, m) (i, idx) -> do
-                      (v, _, m') <- evInt (path ++ [i]) m idx
-                      Right (v : acc, m')
-                  )
-                  ([], mem)
-                  (zip [0 ..] idxs)
-              let ivs' = reverse ivs
-              case [i | (i, d) <- zip ivs' dims, i < 0 || i >= d] of
-                _ : _ -> ub IndexOutOfBounds
-                [] ->
-                  let flat = sum [iv * product (drop (i + 1) dims) | (i, iv) <- zip [0 ..] ivs']
-                      ek = case baseKindOfC ty of
-                        Just k -> k
-                        Nothing -> KInt
-                   in if length idxs == length dims
-                        then case Map.lookup flat elems of
-                          Just v -> Right (EVInt v ek, mem1)
-                          Nothing -> unsupported ("uninitialized element " ++ a ++ " at flat offset " ++ show flat)
-                        else Right (EVPtr a flat (TInt ek), mem1)
-        _ -> unsupported ("subscript on non-array " ++ a)
+          EVPtr obj off pty -> do
+            v <- decodeAddrValue path mem1 obj off pty
+            Right (v, mem1)
+          _ -> unsupported "dereference of a non-pointer"
+      Member base field -> do
+        ((obj, off), fty, mem1) <- evalAddr path mem (Expr (TInt KInt) (Member base field))
+        v <- decodeAddrValue path mem1 obj off fty
+        Right (v, mem1)
+      Index base dims idxs -> do
+        ((obj, off), ety, mem1) <- evalAddr path mem (Expr (TInt KInt) (Index base dims idxs))
+        v <- decodeAddrValue path mem1 obj off ety
+        Right (v, mem1)
       where
         unsupported msg = Left (Unsupported path msg)
         ub kind = Left (UB path kind)
@@ -342,9 +383,73 @@ evalValFuel t fuel fenv tenv = ev []
         isZeroVal = \case
           EVInt n _ -> n == 0
           EVPtr {} -> False
+          EVBytes {} -> False
         staticTy i x = case decay <$> inferTypeWith t fsigs tenv x of
           Right ty -> Right ty
           Left err -> Left (Unsupported (path ++ [i]) (teMessage err))
+        -- | The address (object, byte offset) and type of an lvalue.
+        evalAddr :: Path -> MemEnv -> Expr -> Either Fault ((String, Integer), CType, MemEnv)
+        evalAddr apath mem (Expr _ node) = case node of
+          Var x -> case Map.lookup x tenv of
+            Just ty -> Right ((x, 0), ty, mem)
+            Nothing -> Left (Unsupported apath ("address of unbound variable " ++ x))
+          Deref p -> do
+            (v, mem1) <- ev (apath ++ [0]) mem p
+            case v of
+              EVPtr obj off pty -> Right ((obj, off), pty, mem1)
+              _ -> Left (Unsupported apath "dereference of a non-pointer")
+          Index base dims idxs -> do
+            ((obj, off), aty, mem1) <- evalAddr (apath ++ [0]) mem base
+            (ivs, mem2) <-
+              foldM
+                ( \(acc, m) (i, idx) -> do
+                    (v, _, m') <- evInt (apath ++ [i + 1]) m idx
+                    Right (v : acc, m')
+                )
+                ([], mem1)
+                (zip [0 ..] idxs)
+            let ivs' = reverse ivs
+            if arrayDims aty /= dims || null dims || length idxs > length dims
+              then Left (Unsupported apath "subscript of non-array or wrong dimensions")
+              else
+                if any (\(iv, d) -> iv < 0 || iv >= d) (zip ivs' dims)
+                  then Left (UB apath IndexOutOfBounds)
+                  else
+                    let flat = sum [iv * product (drop (i + 1) dims) | (i, iv) <- zip [0 ..] ivs']
+                     in Right ((obj, off + flat * sizeOf t (peelAll aty)), peelDimsN aty (length idxs), mem2)
+          Member base field -> do
+            tb <- case inferTypeWith t fsigs tenv base of
+              Right ty -> Right ty
+              Left err -> Left (Unsupported (apath ++ [0]) (teMessage err))
+            ((obj, off), sty, mem1) <- case decay tb of
+              TPtr st -> do
+                (v, mem1) <- ev (apath ++ [0]) mem base
+                case v of
+                  EVPtr o o2 _ -> Right ((o, o2), st, mem1)
+                  _ -> Left (Unsupported apath "member of a non-pointer")
+              _ -> evalAddr (apath ++ [0]) mem base
+            case (fieldTypeOf sty field, fieldOffsetOf t sty field) of
+              (Just fty, Just foff) -> Right ((obj, off + foff), fty, mem1)
+              _ -> Left (Unsupported apath ("no member " ++ field))
+          _ -> Left (Unsupported apath "not an lvalue")
+          where
+            peelAll = \case
+              TArray e _ -> peelAll e
+              ty -> ty
+            peelDimsN ty 0 = ty
+            peelDimsN (TArray e _) n = peelDimsN e (n - 1)
+            peelDimsN ty _ = ty
+        decodeAddrValue :: Path -> MemEnv -> String -> Integer -> CType -> Either Fault EvalVal
+        decodeAddrValue dpath mem obj off = \case
+          TInt ek -> (\v -> EVInt v ek) <$> readMem t dpath mem obj off ek
+          TArray e _ -> Right (EVPtr obj off e)
+          sty@(TStruct _) -> (\b -> EVBytes b sty) <$> sliceBytes dpath mem obj off (sizeOf t sty)
+          sty@(TUnion _) -> (\b -> EVBytes b sty) <$> sliceBytes dpath mem obj off (sizeOf t sty)
+          TPtr _ -> Left (Unsupported dpath "pointer stored inside an object is not modeled")
+        sliceBytes :: Path -> MemEnv -> String -> Integer -> Integer -> Either Fault (Map Integer Integer)
+        sliceBytes dpath mem obj off sz = case Map.lookup obj mem of
+          Just (MVBytes bytes _) -> Right (Map.fromList [(i, b) | i <- [0 .. sz - 1], Just b <- [Map.lookup (off + i) bytes]])
+          _ -> Left (Unsupported dpath "struct value from a non-byte object")
         arith k v
           | isSigned t k = if inRange t k v then Right (v, k) else ub SignedOverflow
           | otherwise = Right (convertTo t k v, k)
@@ -356,9 +461,9 @@ evalValFuel t fuel fenv tenv = ev []
           (EVInt d _, EVPtr obj off pty)
             | op == Add ->
                 ptrShift memCur obj off pty d
-          (EVPtr o1 off1 _, EVPtr o2 off2 _)
+          (EVPtr o1 off1 pty1, EVPtr o2 off2 _)
             | op == Sub ->
-                if o1 == o2 then Right (EVInt (off1 - off2) KLong) else ub PtrOutOfBounds
+                if o1 == o2 then Right (EVInt ((off1 - off2) `div` sizeOf t pty1) KLong) else ub PtrOutOfBounds
             | isComparisonOp op ->
                 if o1 == o2
                   then Right (EVInt (if compareOp op off1 off2 then 1 else 0) KInt)
@@ -370,13 +475,12 @@ evalValFuel t fuel fenv tenv = ev []
                     Ne -> Right (EVInt 1 KInt)
                     _ -> ub PtrOutOfBounds
           _ -> unsupported ("binary " ++ binOpSymbol op ++ " on incompatible values")
-        ptrShift memCur obj off pty delta = case objLength memCur obj of
-          Just len
-            | off' >= 0 && off' <= len -> Right (EVPtr obj off' pty)
-            | otherwise -> ub PtrOutOfBounds
-            where
-              off' = off + delta
-          Nothing -> unsupported ("pointer arithmetic on unknown object " ++ obj)
+        ptrShift memCur obj off pty delta =
+          let off' = off + delta * sizeOf t pty
+              total = objByteSize t tenv memCur obj
+           in if off' >= 0 && off' <= total
+                then Right (EVPtr obj off' pty)
+                else ub PtrOutOfBounds
         binaryInt op va ka vb kb
           | isShiftOp op = shift op (convertTo t pl va) pl (convertTo t (promote t kb) vb)
           | isComparisonOp op = Right (truth (compareOp op x y))

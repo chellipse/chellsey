@@ -112,10 +112,14 @@ infer t fenv env path (Expr _ node) = case node of
     case ta of
       TInt _ -> Right (TInt kx)
       _ -> bad ("compound assignment of non-integer " ++ show ta ++ " to " ++ x)
-  AddrOf x -> case Map.lookup x env of
-    Just ty@(TInt _) -> Right (TPtr ty)
-    Just ty -> bad ("address-of non-scalar " ++ x ++ " of type " ++ show ty)
-    Nothing -> bad ("unbound variable " ++ x)
+  AddrOf a -> do
+    ta <- infer t fenv env (path ++ [0]) a
+    case exprNode a of
+      Var _ -> Right (TPtr ta)
+      Index _ _ _ -> Right (TPtr ta)
+      Member _ _ -> Right (TPtr ta)
+      Deref _ -> Right (TPtr ta)
+      _ -> bad ("address of non-lvalue")
   Deref a -> do
     ta <- operand 0 a
     case ta of
@@ -132,13 +136,11 @@ infer t fenv env path (Expr _ node) = case node of
       (TStruct _, Just fty) -> Right fty
       (TUnion _, Just fty) -> Right fty
       _ -> bad ("member " ++ field ++ " of " ++ show tb)
-  Index a dims idxs -> do
-    ty0 <- case Map.lookup a env of
-      Just ty | arrayDims ty == dims && not (null dims) -> Right ty
-      Just ty -> bad ("subscript on " ++ a ++ " of type " ++ show ty ++ " (expected dims " ++ show dims ++ ")")
-      Nothing -> bad ("unbound array " ++ a)
-    when (length idxs > length dims) (bad ("too many subscripts on " ++ a))
-    tis <- zipWithM (\i idx -> operand i idx) [0 ..] idxs
+  Index base dims idxs -> do
+    ty0 <- infer t fenv env (path ++ [0]) base
+    when (arrayDims ty0 /= dims || null dims) (bad ("subscript of " ++ show ty0 ++ " (expected dims " ++ show dims ++ ")"))
+    when (length idxs > length dims) (bad "too many subscripts")
+    tis <- zipWithM (\i idx -> operand (i + 1) idx) [0 ..] idxs
     forM_ tis $ \ti -> case ti of
       TInt _ -> Right ()
       _ -> bad ("non-integer array subscript " ++ show ti)
@@ -248,13 +250,22 @@ checkSequencing (Expr _ node) = case node of
     (ra, wa, rm) <- checkSequencing a
     unless (Set.null wa) (Left ("nested side effect in rhs of compound assignment to " ++ x))
     Right (Set.insert x ra, Set.singleton x, rm)
-  AddrOf _ -> Right (Set.empty, Set.empty, False)
+  AddrOf a -> case exprNode a of
+    Var _ -> Right (Set.empty, Set.empty, False)
+    _ -> checkSequencing a
+  Member base _ -> do
+    (r, w, _) <- checkSequencing base
+    let derefBase = case decay (exprType base) of
+          TPtr _ -> True
+          _ -> False
+    Right (r, w, derefBase)
   Deref a -> do
     (ra, wa, _) <- checkSequencing a
     Right (ra, wa, True)
-  Index a _ idxs -> do
+  Index base _ idxs -> do
+    (rb, wb, rmb) <- checkSequencing base
     rws <- mapM checkSequencing idxs
-    Right (Set.insert a (Set.unions [r | (r, _, _) <- rws]), Set.unions [w | (_, w, _) <- rws], any (\(_, _, rm) -> rm) rws)
+    Right (Set.union rb (Set.unions [r | (r, _, _) <- rws]), Set.union wb (Set.unions [w | (_, w, _) <- rws]), rmb || any (\(_, _, rm) -> rm) rws)
   Unary _ a -> checkSequencing a
   Cast _ a -> checkSequencing a
   Comma a b -> seqTwo a b
