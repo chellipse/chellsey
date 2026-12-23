@@ -1,0 +1,60 @@
+---
+source: tests/elf_snapshots.rs
+expression: render_elf(& bytes)
+---
+sections:
+  .text type=PROGBITS flags=ALLOC|EXECINSTR size=162 align=16
+  .rela.text type=RELA flags=INFO_LINK size=240 align=8
+  .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
+  .eh_frame type=X86_64_UNWIND flags=ALLOC size=224 align=8
+  .rela.eh_frame type=RELA flags=INFO_LINK size=120 align=8
+  .rodata type=PROGBITS flags=ALLOC size=33 align=1
+  .init_array.00101 type=INIT_ARRAY flags=WRITE|ALLOC size=8 align=8
+  .rela.init_array.00101 type=RELA flags=INFO_LINK size=24 align=8
+  .init_array type=INIT_ARRAY flags=WRITE|ALLOC size=8 align=8
+  .rela.init_array type=RELA flags=INFO_LINK size=24 align=8
+  .fini_array type=FINI_ARRAY flags=WRITE|ALLOC size=8 align=8
+  .rela.fini_array type=RELA flags=INFO_LINK size=24 align=8
+  .init_array.00102 type=INIT_ARRAY flags=WRITE|ALLOC size=8 align=8
+  .rela.init_array.00102 type=RELA flags=INFO_LINK size=24 align=8
+  .fini_array.00101 type=FINI_ARRAY flags=WRITE|ALLOC size=8 align=8
+  .rela.fini_array.00101 type=RELA flags=INFO_LINK size=24 align=8
+  .symtab type=SYMTAB flags=NONE size=312 align=8
+  .strtab type=STRTAB flags=NONE size=74 align=1
+  .shstrtab type=STRTAB flags=NONE size=180 align=1
+
+symbols:
+  begin LOCAL FUNC DEFAULT .text value=0x0 size=27
+  around_main LOCAL FUNC DEFAULT .text value=0x20 size=27
+  setup LOCAL FUNC DEFAULT .text value=0x40 size=27
+  end LOCAL FUNC DEFAULT .text value=0x60 size=27
+  .Lstr.0 LOCAL OBJECT DEFAULT .rodata value=0x0 size=6
+  .Lstr.1 LOCAL OBJECT DEFAULT .rodata value=0x6 size=12
+  .Lstr.2 LOCAL OBJECT DEFAULT .rodata value=0x12 size=6
+  .Lstr.3 LOCAL OBJECT DEFAULT .rodata value=0x18 size=4
+  .Lstr.4 LOCAL OBJECT DEFAULT .rodata value=0x1c size=5
+  .text LOCAL SECTION DEFAULT .text value=0x0 size=0
+  main GLOBAL FUNC DEFAULT .text value=0x80 size=34
+  puts GLOBAL FUNC DEFAULT UNDEF value=0x0 size=0
+
+relocations:
+  .text+0x7 R_X86_64_PC32 .Lstr.0 -4
+  .text+0xf R_X86_64_PLT32 puts -4
+  .text+0x27 R_X86_64_PC32 .Lstr.1 -4
+  .text+0x2f R_X86_64_PLT32 puts -4
+  .text+0x47 R_X86_64_PC32 .Lstr.2 -4
+  .text+0x4f R_X86_64_PLT32 puts -4
+  .text+0x67 R_X86_64_PC32 .Lstr.3 -4
+  .text+0x6f R_X86_64_PLT32 puts -4
+  .text+0x87 R_X86_64_PC32 .Lstr.4 -4
+  .text+0x8f R_X86_64_PLT32 puts -4
+  .eh_frame+0x20 R_X86_64_PC32 .text +0
+  .eh_frame+0x48 R_X86_64_PC32 .text +32
+  .eh_frame+0x70 R_X86_64_PC32 .text +64
+  .eh_frame+0x98 R_X86_64_PC32 .text +96
+  .eh_frame+0xc0 R_X86_64_PC32 .text +128
+  .init_array.00101+0x0 R_X86_64_64 begin +0
+  .init_array+0x0 R_X86_64_64 around_main +0
+  .fini_array+0x0 R_X86_64_64 around_main +0
+  .init_array.00102+0x0 R_X86_64_64 setup +0
+  .fini_array.00101+0x0 R_X86_64_64 end +0

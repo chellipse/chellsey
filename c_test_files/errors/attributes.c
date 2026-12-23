@@ -73,9 +73,13 @@ int main(void) { return sx; }
 __attribute__((weak)) static int f(void) { return 1; }
 int main(void) { return f(); }
 // ---
-// tbd: `constructor` attribute is not yet supported (TBD)
-__attribute__((constructor)) int f(void) { return 0; }
-int main(void) { return f(); }
+// error: constructor priorities must be integers from 0 to 65535 inclusive
+__attribute__((constructor(-1))) void f(void) {}
+int main(void) { return 0; }
+// ---
+// error: destructor priorities must be integers from 0 to 65535 inclusive
+__attribute__((destructor(65536))) void f(void) {}
+int main(void) { return 0; }
 // ---
 // error: unknown machine mode `BOGUS`
 typedef int A __attribute__((mode(BOGUS)));

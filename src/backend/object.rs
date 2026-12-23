@@ -208,7 +208,7 @@ fn data_section(
     } else if section_family(name, ".tbss") {
         (elf::SHT_NOBITS, flags | elf::SHF_WRITE | elf::SHF_TLS)
     } else {
-        (elf::SHT_PROGBITS, flags)
+        (array_section_type(name).unwrap_or(elf::SHT_PROGBITS), flags)
     };
     if ty == elf::SHT_NOBITS
         && (!item.relocs.is_empty()
@@ -219,6 +219,18 @@ fn data_section(
         anyhow::bail!("only zero initializers are allowed in section `{name}`");
     }
     content_section(sections, slots, name, ty, flags)
+}
+
+fn array_section_type(name: &str) -> Option<u32> {
+    if section_family(name, ".init_array") {
+        Some(elf::SHT_INIT_ARRAY)
+    } else if section_family(name, ".fini_array") {
+        Some(elf::SHT_FINI_ARRAY)
+    } else if section_family(name, ".preinit_array") {
+        Some(elf::SHT_PREINIT_ARRAY)
+    } else {
+        None
+    }
 }
 
 pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
@@ -411,6 +423,41 @@ fn write_object_buf<'a>(
 
     // Pass 2: emit relocations for functions, jump tables, and initialized data.
     for ((func, func_base), text_sec) in encoded.funcs.iter().zip(func_bases).zip(func_sections) {
+        for (priority, name, ty) in [
+            (
+                func.emission.constructor,
+                ".init_array",
+                elf::SHT_INIT_ARRAY,
+            ),
+            (func.emission.destructor, ".fini_array", elf::SHT_FINI_ARRAY),
+        ] {
+            let Some(priority) = priority else { continue };
+            let name = if priority == u16::MAX {
+                name.to_owned()
+            } else {
+                format!("{name}.{priority:05}")
+            };
+            let slot = content_section(
+                &mut sections,
+                &mut slots,
+                &name,
+                ty,
+                elf::SHF_ALLOC | elf::SHF_WRITE,
+            )?;
+            let section = &mut sections[slot];
+            section.align = section.align.max(8);
+            let offset = align_up(section.size, 8);
+            section.size = offset + 8;
+            if let SectionBody::Content(items) = &mut section.body {
+                items.push((offset, SectionItem::Zero(8)));
+            }
+            section.relocs.push(PendingReloc {
+                offset,
+                sym_slot: sym_of[func.name.as_str()],
+                r_type: elf::R_X86_64_64,
+                addend: 0,
+            });
+        }
         if !func.jump_tables.is_empty() {
             let rodata = content_section(
                 &mut sections,
@@ -664,7 +711,10 @@ fn write_object_buf<'a>(
             sh_link: 0,
             sh_info: 0,
             sh_addralign: sec.align,
-            sh_entsize: 0,
+            sh_entsize: match sec.sh_type {
+                elf::SHT_INIT_ARRAY | elf::SHT_FINI_ARRAY | elf::SHT_PREINIT_ARRAY => 8,
+                _ => 0,
+            },
         });
         if !sec.relocs.is_empty() {
             writer.write_relocation_section_header(

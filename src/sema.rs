@@ -1536,6 +1536,55 @@ impl Sema {
         Ok(value)
     }
 
+    fn priority_attr(
+        &mut self,
+        attrs: &[ast::Attr],
+        suffix: &[ast::Attr],
+        name: &str,
+    ) -> Result<Option<u16>> {
+        let mut priority = None;
+        for attr in attrs
+            .iter()
+            .chain(suffix)
+            .filter(|a| Self::is_gnu_attr(a, name))
+        {
+            let err = || {
+                attr.span.clone().into_error(anyhow!(
+                    "{name} priorities must be integers from 0 to 65535 inclusive"
+                ))
+            };
+            let value = match &attr.args {
+                ast::AttrArgs::None | ast::AttrArgs::Empty => u16::MAX,
+                ast::AttrArgs::Expr(cell) => {
+                    let expr =
+                        std::mem::replace(&mut *cell.borrow_mut(), ast::AttrExpr::Resolved(0));
+                    match expr {
+                        ast::AttrExpr::Resolved(value) => value as u16,
+                        ast::AttrExpr::Pending(expr) => {
+                            let checked = self.check_unevaluated_val(expr)?;
+                            let ty = checked.scalar_ty().int().ok_or_else(err)?;
+                            let raw = checked.const_val.into_ice()?.ok_or_else(err)?;
+                            if (ty.is_signed() && raw < 0) || raw as u64 > u64::from(u16::MAX) {
+                                return Err(err());
+                            }
+                            *cell.borrow_mut() = ast::AttrExpr::Resolved(raw as u64);
+                            raw as u16
+                        }
+                    }
+                }
+                _ => return Err(err()),
+            };
+            if value <= 100 {
+                self.warn(
+                    attr.span.clone(),
+                    format!("{name} priorities from 0 to 100 are reserved for the implementation"),
+                );
+            }
+            priority = Some(value);
+        }
+        Ok(priority)
+    }
+
     // Is this a GNU `mode` attribute (`__attribute__((mode(...)))`,
     // `__attribute__((__mode__(...)))`, or `[[gnu::mode(...))]]`)?
     fn is_mode_attr(attr: &ast::Attr) -> bool {
@@ -1992,6 +2041,11 @@ impl Sema {
         let section = self.info.funcs()[func_id].emission.section.clone();
         self.info.func_mut(func_id).emission.section =
             self.string_attr(&header.attrs, &header.func_attrs, "section", section)?;
+        let constructor = self.priority_attr(&header.attrs, &header.func_attrs, "constructor")?;
+        let destructor = self.priority_attr(&header.attrs, &header.func_attrs, "destructor")?;
+        let emission = &mut self.info.func_mut(func_id).emission;
+        emission.constructor = emission.constructor.or(constructor);
+        emission.destructor = emission.destructor.or(destructor);
         self.scopes.bind_func(name, func_id, visible_ty.clone());
         Ok((func_id, visible_ty, proto_params, proto_enums))
     }
@@ -10906,9 +10960,7 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "bnd_legacy_load_bypass"
             | "cleanup"
             | "common"
-            | "constructor"
             | "copy"
-            | "destructor"
             | "error"
             | "fastcall"
             | "gnu_inline"

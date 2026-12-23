@@ -1302,6 +1302,8 @@ impl Visibility {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EmissionAttrs {
     pub section: Option<String>,
+    pub constructor: Option<u16>,
+    pub destructor: Option<u16>,
 }
 
 /// One declared or defined file-scope function in a translation unit,

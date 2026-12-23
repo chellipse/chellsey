@@ -298,11 +298,11 @@ impl Parser {
                 (None, first)
             };
             let name = normalize_attr_name(name);
-            let is_aligned =
-                name == "aligned" && matches!(prefix.as_deref(), Some("gnu" | "__gnu__"));
+            let integer_arg = matches!(name.as_str(), "aligned" | "constructor" | "destructor")
+                && matches!(prefix.as_deref(), Some("gnu" | "__gnu__"));
             let args = if self.at(TokenKind::Punct(Punct::LParen)) {
-                if is_aligned {
-                    self.parse_aligned_attr_args()?
+                if integer_arg {
+                    self.parse_integer_attr_args()?
                 } else {
                     self.parse_attr_args()?
                 }
@@ -333,8 +333,8 @@ impl Parser {
             let lo = self.cursor;
             let name = normalize_attr_name(self.parse_gnu_attr_name()?);
             let args = if self.at(TokenKind::Punct(Punct::LParen)) {
-                if name == "aligned" {
-                    self.parse_aligned_attr_args()?
+                if matches!(name.as_str(), "aligned" | "constructor" | "destructor") {
+                    self.parse_integer_attr_args()?
                 } else {
                     self.parse_attr_args()?
                 }
@@ -380,7 +380,7 @@ impl Parser {
         Ok(name)
     }
 
-    fn parse_aligned_attr_args(&mut self) -> Result<AttrArgs> {
+    fn parse_integer_attr_args(&mut self) -> Result<AttrArgs> {
         self.consume_expect(TokenKind::Punct(Punct::LParen))?;
         if self.eat(TokenKind::Punct(Punct::RParen)) {
             return Ok(AttrArgs::Empty);

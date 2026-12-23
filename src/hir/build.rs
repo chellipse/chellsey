@@ -75,10 +75,14 @@ fn function_symbols(
                     .section
                     .take()
                     .or_else(|| sig.emission.section.clone());
+                let constructor = symbol.emission.constructor.or(sig.emission.constructor);
+                let destructor = symbol.emission.destructor.or(sig.emission.destructor);
                 if sig.defined() {
                     *symbol = decl();
                 }
                 symbol.emission.section = section;
+                symbol.emission.constructor = constructor;
+                symbol.emission.destructor = destructor;
                 symbol.weak = weak;
                 symbol.returns_twice = returns_twice;
                 if *visibility_explicit {

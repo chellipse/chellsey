@@ -20,7 +20,7 @@ impl Drop for Scratch {
     }
 }
 
-fn compile_to_object(rel_c_path: &str) -> Vec<u8> {
+fn compile_to_object(rel_c_path: &str, flags: &[&str]) -> Vec<u8> {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let scratch = Scratch(std::env::temp_dir().join(format!(
         "{}-elf-snap-{}-{n}",
@@ -32,6 +32,7 @@ fn compile_to_object(rel_c_path: &str) -> Vec<u8> {
     let obj = scratch.0.join("out.o");
     let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
         .args(["-c"])
+        .args(flags)
         .arg(&src)
         .arg("-o")
         .arg(&obj)
@@ -52,6 +53,8 @@ fn sh_type(ty: u32) -> String {
         elf::SHT_STRTAB => "STRTAB".into(),
         elf::SHT_RELA => "RELA".into(),
         elf::SHT_NOBITS => "NOBITS".into(),
+        elf::SHT_INIT_ARRAY => "INIT_ARRAY".into(),
+        elf::SHT_FINI_ARRAY => "FINI_ARRAY".into(),
         elf::SHT_X86_64_UNWIND => "X86_64_UNWIND".into(),
         elf::SHT_SYMTAB_SHNDX => "SYMTAB_SHNDX".into(),
         other => format!("0x{other:x}"),
@@ -210,10 +213,10 @@ fn render_elf(bytes: &[u8]) -> String {
 }
 
 macro_rules! elf_snapshot {
-    ($name:ident, $path:literal) => {
+    ($name:ident, $path:literal $(, $flag:literal)*) => {
         #[test]
         fn $name() {
-            let bytes = compile_to_object($path);
+            let bytes = compile_to_object($path, &[$($flag),*]);
             insta::assert_snapshot!(render_elf(&bytes));
         }
     };
@@ -233,6 +236,11 @@ elf_snapshot!(
 );
 elf_snapshot!(floats, "c_test_files/float/unary_and_signed_zero.c");
 elf_snapshot!(named_sections, "c_test_files/attributes/section.c");
+elf_snapshot!(
+    startup_shutdown,
+    "c_test_files/attributes/startup_shutdown.c",
+    "-O2"
+);
 
 #[test]
 fn section_conflicts() {
