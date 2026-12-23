@@ -90,7 +90,7 @@ impl FloatWidth {
     pub fn bits(self, x: f64) -> i64 {
         match self {
             Self::F16 => i64::from(crate::types::F16::from_f64(x).0),
-            Self::F32 => i64::from((x as f32).to_bits()),
+            Self::F32 => i64::from(crate::types::f32_bits(x)),
             Self::F64 => x.to_bits() as i64,
             Self::F128 => 0,
         }

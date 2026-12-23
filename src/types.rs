@@ -406,6 +406,18 @@ pub struct F80 {
     pub mant: u64,
 }
 
+/// Narrow a binary32 value carried in an f64 without quieting a NaN.
+pub fn f32_bits(value: f64) -> u32 {
+    if value.is_nan() {
+        let bits = value.to_bits();
+        let sign = ((bits >> 32) as u32) & 0x8000_0000;
+        let payload = ((bits >> 29) as u32) & 0x007f_ffff;
+        sign | 0x7f80_0000 | payload.max(1)
+    } else {
+        (value as f32).to_bits()
+    }
+}
+
 impl F80 {
     const BIAS: i64 = 16383;
     const INF_EXP: u16 = 0x7FFF;

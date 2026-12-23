@@ -974,6 +974,75 @@ fn generic_bit_expr(
     ValExpr::convert(val, ScalarTy::Int(ret), span.clone())
 }
 
+fn nan_builtin(name: &str) -> Option<(&'static str, ScalarTy, bool)> {
+    use ScalarTy::*;
+    Some(match name {
+        "__builtin_nan" => ("nan", Double, false),
+        "__builtin_nanf" => ("nanf", Float, false),
+        "__builtin_nanl" => ("nanl", LongDouble, false),
+        "__builtin_nans" => ("__builtin_nans", Double, true),
+        "__builtin_nansf" => ("__builtin_nansf", Float, true),
+        "__builtin_nansl" => ("__builtin_nansl", LongDouble, true),
+        _ => return None,
+    })
+}
+
+fn fold_nan_builtin(name: &str, args: &[Expr], span: &Span) -> Option<(ValExpr, CType)> {
+    let (_, ty, signaling) = nan_builtin(name)?;
+    let [Expr { kind: ExprKind::StrLit { value, enc: StrEnc::Plain }, .. }] = args else {
+        return None;
+    };
+    let tag = value.split(|&byte| byte == 0).next()?;
+    let tag = std::str::from_utf8(tag)
+        .ok()?
+        .trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let tag = tag.strip_prefix(['+', '-']).unwrap_or(tag);
+    let (digits, radix) =
+        if let Some(digits) = tag.strip_prefix("0x").or_else(|| tag.strip_prefix("0X")) {
+            (digits, 16)
+        } else if tag.starts_with('0') {
+            (tag, 8)
+        } else {
+            (tag, 10)
+        };
+    let payload = digits.chars().try_fold(0u64, |n, ch| {
+        Some(
+            n.wrapping_mul(u64::from(radix))
+                .wrapping_add(u64::from(ch.to_digit(radix)?)),
+        )
+    })?;
+    let mantissa = |quiet_bit| {
+        let quiet = 1u64 << quiet_bit;
+        let payload = payload & (quiet - 1u64);
+        if signaling {
+            if payload == 0u64 { quiet >> 1 } else { payload }
+        } else {
+            payload | quiet
+        }
+    };
+    let val = match ty {
+        ScalarTy::LongDouble => ValExpr::long_double_lit(
+            F80 { sign_exp: 0x7fff, mant: (1u64 << 63) | mantissa(62) },
+            span.clone(),
+        ),
+        _ => {
+            // Binary32 constants are carried in f64 with their payload in
+            // the high mantissa bits. Narrowing restores the original bits.
+            let bits = if ty == ScalarTy::Float {
+                mantissa(22) << 29
+            } else {
+                mantissa(51)
+            };
+            ValExpr::float_lit(
+                f64::from_bits(0x7ff0_0000_0000_0000u64 | bits),
+                ty,
+                span.clone(),
+            )
+        }
+    };
+    Some((val, float_ctype(ty)))
+}
+
 fn fp_class_builtin(name: &str) -> Option<(FpClassBuiltin, Option<ScalarTy>)> {
     use FpClassBuiltin::*;
     use ScalarTy::*;
@@ -9933,6 +10002,10 @@ impl Sema {
         let (plain, ty) = match name {
             "__builtin_abort" => ("abort", q(None, vec![], false)),
             "__builtin_exit" => ("exit", q(None, vec![int(Int)], false)),
+            _ if let Some((symbol, ty, _)) = nan_builtin(name) => (
+                symbol,
+                q(Some(float_ctype(ty)), vec![cptr(int(Char))], false),
+            ),
             "__builtin_memcpy" => (
                 "memcpy",
                 q(
@@ -10342,9 +10415,6 @@ impl Sema {
                     | "__builtin_huge_val"
                     | "__builtin_huge_valf"
                     | "__builtin_huge_vall"
-                    | "__builtin_nan"
-                    | "__builtin_nanf"
-                    | "__builtin_nanl"
                     | "__builtin_isgreater"
                     | "__builtin_isgreaterequal"
                     | "__builtin_isless"
@@ -11819,63 +11889,36 @@ impl Sema {
                 let val = ValExpr::alloca(size.val, align, span.clone());
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, CType::Void, false)))
             }
-            "__builtin_inf" | "__builtin_huge_val" | "__builtin_nan" => {
-                if name == "__builtin_nan" {
-                    arity(1, &args)?;
-                    let arg = args.into_iter().next().unwrap();
-                    self.check_unevaluated_val(arg)?;
-                } else {
-                    arity(0, &args)?;
-                }
-                let value = if name == "__builtin_nan" {
-                    f64::NAN
-                } else {
-                    f64::INFINITY
+            "__builtin_inf"
+            | "__builtin_huge_val"
+            | "__builtin_inff"
+            | "__builtin_huge_valf"
+            | "__builtin_infl"
+            | "__builtin_huge_vall" => {
+                arity(0, &args)?;
+                let (val, ty) = match name {
+                    "__builtin_inff" | "__builtin_huge_valf" => (
+                        ValExpr::float_lit(f64::INFINITY, ScalarTy::Float, span.clone()),
+                        CType::Float,
+                    ),
+                    "__builtin_infl" | "__builtin_huge_vall" => (
+                        ValExpr::long_double_lit(F80::from_f64(f64::INFINITY), span.clone()),
+                        CType::LongDouble,
+                    ),
+                    _ => (
+                        ValExpr::float_lit(f64::INFINITY, ScalarTy::Double, span.clone()),
+                        CType::Double,
+                    ),
                 };
                 Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
-                    ValExpr::float_lit(value, ScalarTy::Double, span.clone()),
-                    CType::Double,
+                    val,
+                    ty,
                     ConstVal::NotIce,
                 )))
             }
-            "__builtin_inff" | "__builtin_huge_valf" | "__builtin_nanf" => {
-                if name == "__builtin_nanf" {
-                    arity(1, &args)?;
-                    let arg = args.into_iter().next().unwrap();
-                    self.check_unevaluated_val(arg)?;
-                } else {
-                    arity(0, &args)?;
-                }
-                let value = if name == "__builtin_nanf" {
-                    f64::NAN
-                } else {
-                    f64::INFINITY
-                };
-                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
-                    ValExpr::float_lit(value, ScalarTy::Float, span.clone()),
-                    CType::Float,
-                    ConstVal::NotIce,
-                )))
-            }
-            "__builtin_infl" | "__builtin_huge_vall" | "__builtin_nanl" => {
-                if name == "__builtin_nanl" {
-                    arity(1, &args)?;
-                    let arg = args.into_iter().next().unwrap();
-                    self.check_unevaluated_val(arg)?;
-                } else {
-                    arity(0, &args)?;
-                }
-                let value = if name == "__builtin_nanl" {
-                    f64::NAN
-                } else {
-                    f64::INFINITY
-                };
-                Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
-                    ValExpr::long_double_lit(F80::from_f64(value), span.clone()),
-                    CType::LongDouble,
-                    ConstVal::NotIce,
-                )))
-            }
+            _ if let Some((val, ty)) = fold_nan_builtin(name, &args, span) => Ok(
+                CheckedOptVal::Val(CheckedVal::from_scalar(val, ty, ConstVal::NotIce)),
+            ),
             // The `<math.h>` quiet comparisons (7.12.14): glibc's macros
             // expand to these builtins. Both operands undergo the usual
             // arithmetic conversions to a floating common type (an integer
@@ -18103,7 +18146,7 @@ fn write_scalar(
         }
         StaticConst::Int(v) => v,
         StaticConst::Float(x) if matches!(ty, ScalarTy::Float | ScalarTy::Float32) => {
-            i64::from((x as f32).to_bits())
+            i64::from(crate::types::f32_bits(x))
         }
         StaticConst::Float(x) if ty == ScalarTy::Float16 => {
             i64::from(crate::types::F16::from_f64(x).0)
