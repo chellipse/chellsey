@@ -1179,6 +1179,7 @@ pub struct Sema {
     // whose storage leaving the scope releases. Labels and gotos keep the
     // ids live at them, so a jump into such a scope is caught (6.8.6.1p1).
     vm_live: Vec<(u32, Option<ObjId>)>,
+    cleanup_live: Vec<ObjId>,
     next_vm: u32,
     label_vm: FxHashMap<LabelId, Vec<u32>>,
     pending_vm_gotos: Vec<(LabelId, Vec<u32>, Span)>,
@@ -1621,6 +1622,7 @@ impl Sema {
             this.se_stack.clear();
             this.next_se = 0;
             this.vm_live.clear();
+            this.cleanup_live.clear();
             this.label_vm.clear();
             this.pending_vm_gotos.clear();
             this.variadic_body = this.qual_funcs[&func].varargs;
@@ -1986,8 +1988,122 @@ impl Sema {
                     attr.name
                 )));
             }
+            if gnu
+                && attr.name == "cleanup"
+                && matches!(attr.args, ast::AttrArgs::None | ast::AttrArgs::Empty)
+            {
+                return Err(attr.span.clone().into_error(anyhow!(
+                    "wrong number of arguments specified for `cleanup` attribute"
+                )));
+            }
         }
         Ok(())
+    }
+
+    fn resolve_cleanup_attrs(
+        &mut self,
+        obj: ObjId,
+        var_name: &str,
+        qual_ty: &CType,
+        register: bool,
+        attrs: &[ast::Attr],
+    ) -> Result<Option<checked::Cleanup>> {
+        let mut resolved = None;
+        for attr in attrs {
+            let fn_name = match &attr.args {
+                ast::AttrArgs::None | ast::AttrArgs::Empty => {
+                    return Err(attr.span.clone().into_error(anyhow!(
+                        "wrong number of arguments specified for `cleanup` attribute"
+                    )));
+                }
+                ast::AttrArgs::Ident(name) => name.as_str(),
+                _ => {
+                    return Err(attr
+                        .span
+                        .clone()
+                        .into_error(anyhow!("cleanup argument not an identifier")));
+                }
+            };
+            let (id, qfty) = match self.scopes.lookup(fn_name) {
+                Some(ScopeEntry::Func { id, ty }) => (*id, ty.clone()),
+                _ => {
+                    return Err(attr
+                        .span
+                        .clone()
+                        .into_error(anyhow!("cleanup argument not a function")));
+                }
+            };
+            if register {
+                return Err(attr.span.clone().into_error(anyhow!(
+                    "address of register variable `{var_name}` requested"
+                )));
+            }
+            let mut sig = qfty.func_ty();
+            if qfty.prototyped {
+                if qfty.kr {
+                    sig.params = sig.params.iter().map(promoted_param_ty).collect();
+                }
+            } else {
+                sig.varargs = true;
+                sig.params.clear();
+            }
+            let what = format!("`{fn_name}`");
+            if *sig.ret.unatomic() != CType::Void && sig.ret.layout().is_none() {
+                return Err(attr.span.clone().into_error(anyhow!(
+                    "calling {what} with incomplete return type `{}`",
+                    sig.ret
+                )));
+            }
+            if let Some((i, p)) = sig
+                .params
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.layout().is_none())
+            {
+                return Err(attr.span.clone().into_error(anyhow!(
+                    "parameter {} of {what} has incomplete type `{p}`",
+                    i + 1
+                )));
+            }
+            if sig.params.len() > 1 || (!sig.varargs && sig.params.is_empty()) {
+                return Err(attr.span.clone().into_error(anyhow!(
+                    "{what} takes {}{} argument(s), but 1 given",
+                    if sig.varargs { "at least " } else { "" },
+                    sig.params.len()
+                )));
+            }
+            let arg_ty = CType::Ptr(Box::new(qual_ty.clone()));
+            if let Some(pty) = sig.params.first() {
+                if pty.is_agg_value() {
+                    let ok = pty
+                        .record()
+                        .and_then(RecordRef::transparent_union)
+                        .is_some_and(|def| {
+                            def.members.iter().any(|m| {
+                                !m.is_unnamed_bit_field()
+                                    && matches!(m.ty.unqual_top(), CType::Ptr(dp) if pointee_assignable(dp.unqual_top(), qual_ty.unqual_top(), true, true))
+                            })
+                        });
+                    if !ok {
+                        return Err(attr.span.clone().into_error(anyhow!(
+                            "passing argument 1 of {what} from incompatible type `{arg_ty}`"
+                        )));
+                    }
+                } else {
+                    let place = Place::local(obj);
+                    let addr = ValExpr::addr_of(place, attr.span.clone());
+                    let arg_val = CheckedVal::from_scalar(addr, arg_ty, ConstVal::NotIce);
+                    self.convert_assign(pty, arg_val)?;
+                }
+            }
+            let call_ty = if qfty.prototyped {
+                erase_func_ty(&qfty)
+            } else {
+                erase_sig(&sig)
+            };
+            resolved = Some(checked::Cleanup { func: id, sig: call_ty, span: attr.span.clone() });
+        }
+        Ok(resolved)
     }
 
     fn declare_func(
@@ -4337,6 +4453,14 @@ impl Sema {
             )));
         }
         let name = item.name;
+        let cleanup_attrs: Vec<ast::Attr> = item
+            .ty
+            .attrs
+            .iter()
+            .chain(&item.attrs)
+            .filter(|a| Self::is_gnu_attr(a, "cleanup"))
+            .cloned()
+            .collect();
         let attr_align = merge_opt_align(
             self.resolve_aligned_attrs(&item.ty.attrs)?,
             self.resolve_aligned_attrs(&item.attrs)?,
@@ -4350,7 +4474,16 @@ impl Sema {
                 )));
             }
             let (init, span) = (item.init, item.span);
-            return self.declare_vla(func, name, ty, init, register, explicit_align, span);
+            return self.declare_vla(
+                func,
+                name,
+                ty,
+                init,
+                register,
+                explicit_align,
+                &cleanup_attrs,
+                span,
+            );
         }
         if ty.is_vm() {
             self.enter_vm(None);
@@ -4437,7 +4570,7 @@ impl Sema {
                 let obj =
                     self.info
                         .insert_local(func, name.clone(), obj_ty.clone(), item.span.clone());
-                self.scopes.bind(name, ScopeEntry::Obj(obj));
+                self.scopes.bind(name.clone(), ScopeEntry::Obj(obj));
                 obj
             }
         };
@@ -4450,7 +4583,7 @@ impl Sema {
         self.qual_objs.insert(obj, qual_ty.clone());
 
         let volatile = is_volatile_object(&qual_ty);
-        match obj_ty {
+        let decl = match obj_ty {
             ObjectTy::Array { layout, .. } => {
                 let stores = match (early_stores, init) {
                     (Some(stores), _) => Some(stores),
@@ -4478,9 +4611,9 @@ impl Sema {
                     }
                     (None, None) => None,
                 };
-                Ok(LocalDecl::array(obj, layout, stores, item.span)
+                LocalDecl::array(obj, layout, stores, item.span)
                     .with_align(align)
-                    .with_volatile(volatile))
+                    .with_volatile(volatile)
             }
             ObjectTy::Record { layout, .. } => {
                 let stores = match init {
@@ -4495,9 +4628,9 @@ impl Sema {
                     }
                     None => None,
                 };
-                Ok(LocalDecl::record(obj, layout, stores, item.span)
+                LocalDecl::record(obj, layout, stores, item.span)
                     .with_align(align)
-                    .with_volatile(volatile))
+                    .with_volatile(volatile)
             }
             ObjectTy::RuntimeArray(_) => unreachable!("`declare_vla` declares runtime arrays"),
             ObjectTy::Scalar(scalar) => {
@@ -4513,11 +4646,16 @@ impl Sema {
                     }
                     None => None,
                 };
-                Ok(LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span)
+                LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span)
                     .with_align(align)
-                    .with_volatile(volatile))
+                    .with_volatile(volatile)
             }
+        };
+        let cleanup = self.resolve_cleanup_attrs(obj, &name, &qual_ty, register, &cleanup_attrs)?;
+        if cleanup.is_some() {
+            self.cleanup_live.push(obj);
         }
+        Ok(decl.with_cleanup(cleanup))
     }
 
     // A variable length array object (6.7.6.2p4): no initializer (6.7.10p4),
@@ -4532,6 +4670,7 @@ impl Sema {
         init: Option<Initializer>,
         register: bool,
         explicit_align: Option<&(u64, Span)>,
+        cleanup_attrs: &[ast::Attr],
         span: Span,
     ) -> Result<LocalDecl> {
         if init.is_some() {
@@ -4560,10 +4699,16 @@ impl Sema {
             self.register_objs.insert(obj);
         }
         let volatile = is_volatile_object(&qual_ty);
-        self.qual_objs.insert(obj, qual_ty);
-        self.scopes.bind(name, ScopeEntry::Obj(obj));
+        self.qual_objs.insert(obj, qual_ty.clone());
+        self.scopes.bind(name.clone(), ScopeEntry::Obj(obj));
         self.enter_vm(Some(obj));
-        Ok(LocalDecl::vla(obj, size, align, span).with_volatile(volatile))
+        let cleanup = self.resolve_cleanup_attrs(obj, &name, &qual_ty, register, cleanup_attrs)?;
+        if cleanup.is_some() {
+            self.cleanup_live.push(obj);
+        }
+        Ok(LocalDecl::vla(obj, size, align, span)
+            .with_volatile(volatile)
+            .with_cleanup(cleanup))
     }
 
     fn declare_auto_local(
@@ -4585,6 +4730,14 @@ impl Sema {
         };
         self.check_attrs(&item.attrs)?;
         self.check_attrs(&item.ty.attrs)?;
+        let cleanup_attrs: Vec<ast::Attr> = item
+            .ty
+            .attrs
+            .iter()
+            .chain(&item.attrs)
+            .filter(|a| Self::is_gnu_attr(a, "cleanup"))
+            .cloned()
+            .collect();
         check_func_specs(item.func_specs, "variable", Some(&item.name), &item.span)?;
         let attr_align = merge_opt_align(
             self.resolve_aligned_attrs(&item.ty.attrs)?,
@@ -4637,8 +4790,13 @@ impl Sema {
                     self.local_aligns.insert(obj, a);
                 }
                 let volatile = is_volatile_object(&qual_ty);
-                self.qual_objs.insert(obj, qual_ty);
-                self.bind_auto(name, obj, gnu_atomic.is_some());
+                self.qual_objs.insert(obj, qual_ty.clone());
+                self.bind_auto(name.clone(), obj, gnu_atomic.is_some());
+                let cleanup =
+                    self.resolve_cleanup_attrs(obj, &name, &qual_ty, register, &cleanup_attrs)?;
+                if cleanup.is_some() {
+                    self.cleanup_live.push(obj);
+                }
                 return Ok(LocalDecl::record(
                     obj,
                     layout,
@@ -4646,7 +4804,8 @@ impl Sema {
                     item.span,
                 )
                 .with_align(align)
-                .with_volatile(volatile));
+                .with_volatile(volatile)
+                .with_cleanup(cleanup));
             }
         };
         let qual_ty = self.apply_mode_attrs(inferred, &item.attrs)?;
@@ -4690,11 +4849,16 @@ impl Sema {
         if qual_ty.is_vm() {
             self.enter_vm(None);
         }
-        self.qual_objs.insert(obj, qual_ty);
-        self.bind_auto(name, obj, gnu_atomic.is_some());
+        self.qual_objs.insert(obj, qual_ty.clone());
+        self.bind_auto(name.clone(), obj, gnu_atomic.is_some());
+        let cleanup = self.resolve_cleanup_attrs(obj, &name, &qual_ty, register, &cleanup_attrs)?;
+        if cleanup.is_some() {
+            self.cleanup_live.push(obj);
+        }
         Ok(LocalDecl::scalar(obj, scalar_ty, Some(v.val), item.span)
             .with_align(align)
-            .with_volatile(volatile))
+            .with_volatile(volatile)
+            .with_cleanup(cleanup))
     }
 
     fn bind_auto(&mut self, name: String, obj: ObjId, gnu: bool) {
@@ -6457,6 +6621,7 @@ impl Sema {
                 let vlas = self.vm_live.iter().filter_map(|&(_, vla)| vla).collect();
                 self.label_vm.insert(id, ids);
                 self.info.set_label_vlas(id, vlas);
+                self.info.set_label_cleanups(id, self.cleanup_live.clone());
                 Ok(Some(LabelKind::Named(id)))
             }
         }
@@ -6490,6 +6655,7 @@ impl Sema {
             StmtKind::Compound(stmts) => {
                 // a block opens a scope; its declarations vanish at the `}`
                 let vm_depth = self.vm_live.len();
+                let cleanup_depth = self.cleanup_live.len();
                 let checked = self.in_scope(|this| {
                     let mut out = Vec::with_capacity(stmts.len());
                     let mut iter = stmts.into_iter().peekable();
@@ -6520,6 +6686,7 @@ impl Sema {
                     Ok(out)
                 })?;
                 self.vm_live.truncate(vm_depth);
+                self.cleanup_live.truncate(cleanup_depth);
                 Ok(checked::Stmt::compound(checked, span))
             }
             StmtKind::AttrDecl => {
@@ -6650,6 +6817,7 @@ impl Sema {
     ) -> Result<checked::Stmt> {
         let id = self.next_loop_id();
         let vm_depth = self.vm_live.len();
+        let cleanup_depth = self.cleanup_live.len();
         // The for clause opens a scope enclosing cond, step, and body
         // (6.8.5.3); the body's own block still nests inside it.
         let res = self.in_scope(|this| {
@@ -6736,6 +6904,7 @@ impl Sema {
             Ok(checked::Stmt::for_(id, init, cond, step, body, span))
         });
         self.vm_live.truncate(vm_depth);
+        self.cleanup_live.truncate(cleanup_depth);
         res
     }
 
@@ -8023,6 +8192,7 @@ impl Sema {
         };
         self.cf.push(CfEntry::StmtExpr);
         let vm_depth = self.vm_live.len();
+        let cleanup_depth = self.cleanup_live.len();
         let res = self.in_scope(|this| {
             let mut checked = Vec::with_capacity(stmts.len());
             for stmt in stmts {
@@ -8061,6 +8231,7 @@ impl Sema {
             }
         });
         self.vm_live.truncate(vm_depth);
+        self.cleanup_live.truncate(cleanup_depth);
         self.cf.pop();
         res
     }
@@ -12184,6 +12355,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "aligned",
     "always_inline",
     "artificial",
+    "cleanup",
     "cold",
     "const",
     "constructor",
@@ -12248,7 +12420,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "bnd_instrument"
             | "bnd_legacy"
             | "bnd_legacy_load_bypass"
-            | "cleanup"
             | "common"
             | "copy"
             | "error"

@@ -3753,7 +3753,8 @@ attr0
     && __has_attribute(gnu::deprecated) == 1 \
     && __has_attribute(frobnicate) == 0 \
     && __has_attribute(clang::unused) == 0 \
-    && __has_attribute(cleanup) == 0
+    && __has_attribute(cleanup) == 1 \
+    && __has_attribute(gnu_inline) == 0
 attr1
 #endif
 __has_attribute(section) __has_c_attribute(nodiscard)

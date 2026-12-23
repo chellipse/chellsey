@@ -146,3 +146,48 @@ int main(void) { return x; }
 // error: `alias` attribute requires a string literal
 extern int x __attribute__((alias(1)));
 int main(void) { return 0; }
+// ---
+// error: wrong number of arguments specified for `cleanup` attribute
+int main(void) { int x __attribute__((cleanup())) = 1; return x; }
+// ---
+// error: wrong number of arguments specified for `cleanup` attribute
+int main(void) { int x __attribute__((cleanup)) = 1; return x; }
+// ---
+// error: cleanup argument not an identifier
+void f(int *p);
+int main(void) { int x __attribute__((cleanup("f"))) = 1; return x; }
+// ---
+// error: cleanup argument not a function
+int main(void) { int x __attribute__((cleanup(missing))) = 1; return x; }
+// ---
+// error: cleanup argument not a function
+int not_a_func;
+int main(void) { int x __attribute__((cleanup(not_a_func))) = 1; return x; }
+// ---
+// error: cleanup argument not a function
+void (*fp)(int *);
+int main(void) { int x __attribute__((cleanup(fp))) = 1; return x; }
+// ---
+// error: cleanup argument not a function
+void f(int *p);
+int main(void) { int f = 1; int x __attribute__((cleanup(f))) = f; return x; }
+// ---
+// error: address of register variable `x` requested
+void f(int *p);
+int main(void) { register int x __attribute__((cleanup(f))) = 1; return x; }
+// ---
+// error: `f` takes 0 argument(s), but 1 given
+void f(void);
+int main(void) { int x __attribute__((cleanup(f))) = 1; return x; }
+// ---
+// error: `f` takes 2 argument(s), but 1 given
+void f(int *p, int y);
+int main(void) { int x __attribute__((cleanup(f))) = 1; return x; }
+// ---
+// error: incompatible types assigning `int *` to `double *`
+void f(double *p);
+int main(void) { int x __attribute__((cleanup(f))) = 1; return x; }
+// ---
+// error: incompatible types assigning `int (*)[3]` to `int *`
+void f(int *p);
+int main(void) { int a[3] __attribute__((cleanup(f))) = {1, 2, 3}; return a[0]; }

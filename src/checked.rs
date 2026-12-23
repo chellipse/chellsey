@@ -469,6 +469,8 @@ pub struct LabelInfo {
     // the variable length array objects live at the label, outermost
     // first: a `goto` from where more are live leaves the rest's scopes
     vlas: Vec<ObjId>,
+    // block-scope objects with `cleanup` live at the label, outermost first
+    cleanups: Vec<ObjId>,
 }
 
 impl LabelInfo {
@@ -478,6 +480,10 @@ impl LabelInfo {
 
     pub fn vlas(&self) -> &[ObjId] {
         &self.vlas
+    }
+
+    pub fn cleanups(&self) -> &[ObjId] {
+        &self.cleanups
     }
 
     pub fn func(&self) -> FuncId {
@@ -782,12 +788,16 @@ impl ProgramInfo {
     }
 
     pub(crate) fn insert_label(&mut self, name: String, func: FuncId, span: Span) -> LabelId {
-        let vlas = Vec::new();
-        self.labels.push(LabelInfo { name, func, span, vlas })
+        self.labels
+            .push(LabelInfo { name, func, span, vlas: Vec::new(), cleanups: Vec::new() })
     }
 
     pub(crate) fn set_label_vlas(&mut self, label: LabelId, vlas: Vec<ObjId>) {
         self.labels[label].vlas = vlas;
+    }
+
+    pub(crate) fn set_label_cleanups(&mut self, label: LabelId, cleanups: Vec<ObjId>) {
+        self.labels[label].cleanups = cleanups;
     }
 }
 
@@ -949,10 +959,18 @@ impl InitValue {
 }
 
 #[derive(Debug, Clone)]
+pub struct Cleanup {
+    pub func: FuncId,
+    pub sig: CheckedFuncTy,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct LocalDecl {
     obj: ObjId,
     kind: LocalKind,
     align: Option<u64>,
+    cleanup: Option<Cleanup>,
     pub(crate) volatile: bool,
     pub(crate) span: Span,
 }
@@ -966,6 +984,7 @@ impl LocalDecl {
             obj,
             kind: LocalKind::Scalar { ty, init },
             align: None,
+            cleanup: None,
             volatile: false,
             span,
         }
@@ -984,6 +1003,7 @@ impl LocalDecl {
             obj,
             kind: LocalKind::Array { layout, init },
             align: None,
+            cleanup: None,
             volatile: false,
             span,
         }
@@ -1002,6 +1022,7 @@ impl LocalDecl {
             obj,
             kind: LocalKind::Record { layout, init },
             align: None,
+            cleanup: None,
             volatile: false,
             span,
         }
@@ -1013,6 +1034,7 @@ impl LocalDecl {
             obj,
             kind: LocalKind::Vla { size, align },
             align: None,
+            cleanup: None,
             volatile: false,
             span,
         }
@@ -1020,6 +1042,11 @@ impl LocalDecl {
 
     pub(crate) fn with_align(mut self, align: Option<u64>) -> Self {
         self.align = align;
+        self
+    }
+
+    pub(crate) fn with_cleanup(mut self, cleanup: Option<Cleanup>) -> Self {
+        self.cleanup = cleanup;
         self
     }
 
@@ -1038,6 +1065,10 @@ impl LocalDecl {
 
     pub fn align(&self) -> Option<u64> {
         self.align
+    }
+
+    pub fn cleanup(&self) -> Option<&Cleanup> {
+        self.cleanup.as_ref()
     }
 }
 

@@ -483,6 +483,10 @@ fn function(
     // returns the same fixed 0 (a null pointer for a pointer return type).
     // (A structure or union result is an indeterminate object instead.)
     let mut items = g.block_items(func.body());
+    if !matches!(items.last(), Some(Item::Ret(_))) {
+        g.run_cleanups(&mut items, 0);
+    }
+    g.cleanup_live.clear();
     match decl.sig.ret {
         _ if matches!(items.last(), Some(Item::Ret(_))) => {}
         Some(ret) if ret.ty().is_agg() => {
@@ -522,6 +526,9 @@ struct FnGen<'a> {
     vla_live: Vec<ObjId>,
     loop_vlas: IdMap<LoopId, usize>,
     switch_vlas: IdMap<SwitchId, usize>,
+    cleanup_live: Vec<(ObjId, checked::Cleanup)>,
+    loop_cleanups: IdMap<LoopId, usize>,
+    switch_cleanups: IdMap<SwitchId, usize>,
     next_temp: u32,
     next_region: u32,
 }
@@ -547,6 +554,9 @@ impl<'a> FnGen<'a> {
             vla_live: Vec::new(),
             loop_vlas: IdMap::new(),
             switch_vlas: IdMap::new(),
+            cleanup_live: Vec::new(),
+            loop_cleanups: IdMap::new(),
+            switch_cleanups: IdMap::new(),
             next_temp: 0,
             next_region: 0,
         }
@@ -562,6 +572,50 @@ impl<'a> FnGen<'a> {
         let save = self.vla_saves[first];
         let val = Value::Temp(self.load(items, save, ScalarTy::Ptr, span));
         self.emit(items, InstKind::StackRestore { val }, span);
+    }
+
+    fn run_cleanups(&mut self, items: &mut Vec<Item>, keep: usize) {
+        for i in (keep..self.cleanup_live.len()).rev() {
+            let (obj, cleanup) = self.cleanup_live[i].clone();
+            let span = &cleanup.span;
+            let addr = if self.vla_saves.get(obj).is_some() {
+                let slot = self.local_slots[obj];
+                Value::Temp(self.load(items, slot, ScalarTy::Ptr, span))
+            } else {
+                self.place_addr(items, &HirPlace::Slot(self.local_slots[obj]), span)
+            };
+            let sig = lower_sig(&cleanup.sig);
+            let dst = sig.ret.map(|_| self.new_temp());
+            let arg = match sig.params.first() {
+                Some(p) if p.ty().is_agg() => {
+                    let slot = self.new_local(p.ty(), false);
+                    let dst_addr = self.place_addr(items, &HirPlace::Slot(slot), span);
+                    self.emit(
+                        items,
+                        InstKind::StorePtr {
+                            addr: dst_addr,
+                            val: addr,
+                            ty: Type::Ptr,
+                            volatile: false,
+                        },
+                        span,
+                    );
+                    dst_addr
+                }
+                _ => addr,
+            };
+            let varargs = if sig.params.is_empty() {
+                vec![AbiParam::ptr()]
+            } else {
+                Vec::new()
+            };
+            let callee = Callee::Direct(self.func_symbols[cleanup.func], sig);
+            self.emit(
+                items,
+                InstKind::Call { dst, callee, args: vec![arg], varargs },
+                span,
+            );
+        }
     }
 
     fn new_temp(&mut self) -> TempId {
@@ -866,6 +920,7 @@ impl<'a> FnGen<'a> {
             }
             AggExprKind::StmtExpr { stmts, tail } => {
                 let live = self.vla_live.len();
+                let clive = self.cleanup_live.len();
                 let layout = e.layout();
                 let (mut body, src) = self.block_with_tail(stmts, |g, body| g.agg(body, tail));
                 let slot = self.new_local(
@@ -874,6 +929,8 @@ impl<'a> FnGen<'a> {
                 );
                 let dst = self.place_addr(&mut body, &HirPlace::Slot(slot), span);
                 self.copy(&mut body, dst, src, layout, span);
+                self.run_cleanups(&mut body, clive);
+                self.cleanup_live.truncate(clive);
                 self.release_vlas(&mut body, live, span);
                 self.vla_live.truncate(live);
                 let id = self.new_region_id();
@@ -1686,6 +1743,9 @@ impl<'a> FnGen<'a> {
                 }
                 _ => {}
             }
+            if let Some(cleanup) = decl.cleanup() {
+                self.cleanup_live.push((decl.obj(), cleanup.clone()));
+            }
         }
     }
 
@@ -1821,7 +1881,15 @@ impl<'a> FnGen<'a> {
             // leaving the block's end releases its arrays' storage
             StmtKind::Compound(stmts) => {
                 let live = self.vla_live.len();
+                let clive = self.cleanup_live.len();
                 let mut body = self.block_items(stmts);
+                if !matches!(
+                    body.last(),
+                    Some(Item::Ret(_) | Item::Goto(_) | Item::Break(_))
+                ) {
+                    self.run_cleanups(&mut body, clive);
+                }
+                self.cleanup_live.truncate(clive);
                 self.release_vlas(&mut body, live, span);
                 self.vla_live.truncate(live);
                 let id = self.new_region_id();
@@ -1835,14 +1903,26 @@ impl<'a> FnGen<'a> {
             StmtKind::Expr(expr) => self.void_expr(items, expr),
             StmtKind::Return(expr) => {
                 let val = expr.as_ref().map(|e| self.val(items, e));
+                self.run_cleanups(items, 0);
                 items.push(Item::Ret(val));
             }
             StmtKind::ReturnVoid(expr) => {
                 self.void_expr(items, expr);
+                self.run_cleanups(items, 0);
                 items.push(Item::Ret(None));
             }
             StmtKind::ReturnAgg(expr) => {
                 let addr = self.agg(items, expr);
+                let addr = if self.cleanup_live.is_empty() {
+                    addr
+                } else {
+                    let layout = expr.layout();
+                    let slot = self.new_local(agg_storage_ty(layout), false);
+                    let dst = self.place_addr(items, &HirPlace::Slot(slot), span);
+                    self.copy(items, dst, addr, layout, span);
+                    dst
+                };
+                self.run_cleanups(items, 0);
                 items.push(Item::Ret(Some(addr)));
             }
             StmtKind::If { cond, then, els } => {
@@ -1879,18 +1959,36 @@ impl<'a> FnGen<'a> {
             // a jump releases the arrays of every scope it leaves (sema
             // rejects jumps into one)
             StmtKind::Break(target) => {
-                let (region, live) = match target {
-                    BreakTarget::Loop(id) => (self.loop_regions[*id].0, self.loop_vlas[*id]),
-                    BreakTarget::Switch(id) => (self.switch_regions[*id], self.switch_vlas[*id]),
+                let (region, live, clive) = match target {
+                    BreakTarget::Loop(id) => (
+                        self.loop_regions[*id].0,
+                        self.loop_vlas[*id],
+                        self.loop_cleanups[*id],
+                    ),
+                    BreakTarget::Switch(id) => (
+                        self.switch_regions[*id],
+                        self.switch_vlas[*id],
+                        self.switch_cleanups[*id],
+                    ),
                 };
+                self.run_cleanups(items, clive);
                 self.release_vlas(items, live, span);
                 items.push(Item::Break(region));
             }
             StmtKind::Continue(id) => {
+                self.run_cleanups(items, self.loop_cleanups[*id]);
                 self.release_vlas(items, self.loop_vlas[*id], span);
                 items.push(Item::Break(self.loop_regions[*id].1));
             }
             StmtKind::Goto(label) => {
+                let target = self.labels[*label].cleanups();
+                let keep = self
+                    .cleanup_live
+                    .iter()
+                    .zip(target)
+                    .take_while(|((a, _), b)| a == *b)
+                    .count();
+                self.run_cleanups(items, keep);
                 self.release_vlas(items, self.labels[*label].vlas().len(), span);
                 items.push(Item::Goto(*label));
             }
@@ -1923,6 +2021,7 @@ impl<'a> FnGen<'a> {
         let body_id = self.new_region_id();
         self.loop_regions.insert(id, (loop_id, body_id));
         self.loop_vlas.insert(id, self.vla_live.len());
+        self.loop_cleanups.insert(id, self.cleanup_live.len());
         let mut li = Vec::new();
         if body_first {
             self.push_loop_body(&mut li, body_id, body);
@@ -1952,6 +2051,7 @@ impl<'a> FnGen<'a> {
         span: &Span,
     ) {
         let live = self.vla_live.len();
+        let clive = self.cleanup_live.len();
         let mut oi = Vec::new();
         match init {
             Some(ForInit::Decls(decls)) => self.declare_locals(&mut oi, decls),
@@ -1963,6 +2063,7 @@ impl<'a> FnGen<'a> {
         let body_id = self.new_region_id();
         self.loop_regions.insert(id, (loop_id, body_id));
         self.loop_vlas.insert(id, self.vla_live.len());
+        self.loop_cleanups.insert(id, self.cleanup_live.len());
         let mut li = Vec::new();
         if let Some(cond) = cond {
             let c = self.cond_val(&mut li, cond);
@@ -1977,6 +2078,8 @@ impl<'a> FnGen<'a> {
             kind: RegionKind::Loop { body: li },
             span: span.clone(),
         }));
+        self.run_cleanups(&mut oi, clive);
+        self.cleanup_live.truncate(clive);
         self.release_vlas(&mut oi, live, span);
         self.vla_live.truncate(live);
 
@@ -2000,6 +2103,7 @@ impl<'a> FnGen<'a> {
         let switch_id = self.new_region_id();
         self.switch_regions.insert(id, switch_id);
         self.switch_vlas.insert(id, self.vla_live.len());
+        self.switch_cleanups.insert(id, self.cleanup_live.len());
         let mut bi = Vec::new();
         self.stmt(&mut bi, body);
         items.push(Item::Region(Region {
@@ -2080,7 +2184,15 @@ impl<'a> FnGen<'a> {
             }
             VoidExprKind::StmtExpr(stmts) => {
                 let live = self.vla_live.len();
+                let clive = self.cleanup_live.len();
                 let mut body = self.block_items(stmts);
+                if !matches!(
+                    body.last(),
+                    Some(Item::Ret(_) | Item::Goto(_) | Item::Break(_))
+                ) {
+                    self.run_cleanups(&mut body, clive);
+                }
+                self.cleanup_live.truncate(clive);
                 self.release_vlas(&mut body, live, span);
                 self.vla_live.truncate(live);
                 let id = self.new_region_id();
@@ -2431,10 +2543,13 @@ impl<'a> FnGen<'a> {
             }
             ValExprKind::StmtExpr { stmts, tail } => {
                 let live = self.vla_live.len();
+                let clive = self.cleanup_live.len();
                 let mty = ty.machine_ty();
                 let (mut body, res) = self.block_with_tail(stmts, |g, body| g.val(body, tail));
                 let slot = self.new_local(mty, false);
                 self.store(&mut body, slot, res, mty, span);
+                self.run_cleanups(&mut body, clive);
+                self.cleanup_live.truncate(clive);
                 self.release_vlas(&mut body, live, span);
                 self.vla_live.truncate(live);
                 let id = self.new_region_id();

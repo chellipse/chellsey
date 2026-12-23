@@ -62,7 +62,8 @@ int main(void) {
 #if __has_attribute(transparent_union) && __has_attribute(packed) \
     && __has_attribute(mode) && __has_attribute(alias) \
     && __has_attribute(constructor) && __has_attribute(weak) \
-    && __has_attribute(visibility) && __has_attribute(always_inline)
+    && __has_attribute(visibility) && __has_attribute(always_inline) \
+    && __has_attribute(cleanup) && __has_attribute(__cleanup__)
     ok += 512;
 #endif
 #if __has_attribute(nodiscard) == 202311L && __has_attribute(gnu::nodiscard) == 0 \
