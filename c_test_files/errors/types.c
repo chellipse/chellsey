@@ -13,6 +13,3 @@ int main(void) { return 0; }
 void g(char c);
 void g(signed char c);
 int main(void) { return 0; }
-// ---
-// tbd: integer constant is too large for `long long`
-int main(void) { return 18446744073709551615 != 0; }

@@ -1472,3 +1472,36 @@ fn links_libatomic_only_when_a_unit_needs_it() {
     assert!(needs("prog"));
     assert!(!needs("plain"));
 }
+
+#[test]
+fn oversized_decimal_constant_warns_and_errors_under_pedantic_errors() {
+    let s = Scratch::new("oversized_decimal");
+    s.write(
+        "big.c",
+        "int main(void) {\n\
+             return _Generic(18446744073709551615, unsigned long long: 0, default: 1)\n\
+                 + _Generic(9223372036854775808L, unsigned long long: 0, default: 1)\n\
+                 + _Generic(18446744073709551615LL, unsigned long long: 0, default: 1);\n\
+         }\n",
+    );
+    for std in ["-std=gnu17", "-std=c17"] {
+        let out = chellsey(&s.0, &[std, "big.c", "-o", "prog"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("integer constant is so large that it is unsigned"),
+            "{std}: {stderr}"
+        );
+        assert_eq!(exit_code(&s.0.join("prog")), 0);
+        let err = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args([std, "-pedantic-errors", "-c", "big.c"])
+            .output()
+            .expect("execute compiler");
+        assert!(!err.status.success(), "{std} -pedantic-errors should fail");
+        let err_stderr = String::from_utf8_lossy(&err.stderr);
+        assert!(
+            err_stderr.contains("integer constant is so large that it is unsigned"),
+            "{std} -pedantic-errors: {err_stderr}"
+        );
+    }
+}

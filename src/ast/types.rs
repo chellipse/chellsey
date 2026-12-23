@@ -1910,7 +1910,10 @@ impl fmt::Debug for GenericAssoc {
 /// constants try each rank's unsigned type after its signed one, and a `u`
 /// suffix only unsigned types. `None` when no candidate fits — a decimal
 /// constant past `LLONG_MAX`, which GCC types as its `__int128` extension.
-pub fn int_lit(value: u64, suf: IntSuf, decimal: bool) -> Option<ExprKind> {
+/// Choose the type of an integer constant (6.4.4.1p5). Returns `(expr, true)`
+/// when a signed decimal constant past `long long` falls back to
+/// `unsigned long long` with the "so large that it is unsigned" diagnostic.
+pub fn int_lit(value: u64, suf: IntSuf, decimal: bool) -> (ExprKind, bool) {
     let ranks: &[(IntTy, IntTy)] = match suf.len {
         IntLen::Int => &[
             (IntTy::Int, IntTy::UInt),
@@ -1930,8 +1933,11 @@ pub fn int_lit(value: u64, suf: IntSuf, decimal: bool) -> Option<ExprKind> {
             (false, true) => vec![s],
             (false, false) => vec![s, u],
         });
-    let ty = cands.find(|t| value as i128 <= t.range().1)?;
-    Some(ExprKind::IntLit { value, ty })
+    if let Some(ty) = cands.find(|t| value as i128 <= t.range().1) {
+        (ExprKind::IntLit { value, ty }, false)
+    } else {
+        (ExprKind::IntLit { value, ty: IntTy::ULongLong }, true)
+    }
 }
 
 #[cfg(test)]
@@ -2062,21 +2068,29 @@ mod tests {
     #[test]
     fn literals_take_the_first_fitting_candidate() {
         let ty = |value, unsigned, len, decimal| {
-            let lit = int_lit(value, IntSuf { unsigned, len }, decimal);
+            let (lit, warned) = int_lit(value, IntSuf { unsigned, len }, decimal);
             match lit {
-                Some(ExprKind::IntLit { ty, .. }) => Some(ty),
-                _ => None,
+                ExprKind::IntLit { ty, .. } => (ty, warned),
+                _ => unreachable!(),
             }
         };
-        assert_eq!(ty(1, false, IntLen::Int, true), Some(Int));
-        assert_eq!(ty(0xFFFF_FFFF, false, IntLen::Int, false), Some(UInt));
-        assert_eq!(ty(0xFFFF_FFFF, false, IntLen::Int, true), Some(Long));
-        assert_eq!(ty(1, false, IntLen::LongLong, true), Some(LongLong));
-        assert_eq!(ty(1, true, IntLen::Long, true), Some(ULong));
-        assert_eq!(ty(1, true, IntLen::LongLong, true), Some(ULongLong));
-        assert_eq!(ty(u64::MAX, false, IntLen::Int, false), Some(ULong));
+        assert_eq!(ty(1, false, IntLen::Int, true), (Int, false));
+        assert_eq!(ty(0xFFFF_FFFF, false, IntLen::Int, false), (UInt, false));
+        assert_eq!(ty(0xFFFF_FFFF, false, IntLen::Int, true), (Long, false));
+        assert_eq!(ty(1, false, IntLen::LongLong, true), (LongLong, false));
+        assert_eq!(ty(1, true, IntLen::Long, true), (ULong, false));
+        assert_eq!(ty(1, true, IntLen::LongLong, true), (ULongLong, false));
+        assert_eq!(ty(u64::MAX, false, IntLen::Int, false), (ULong, false));
         let max = u64::MAX;
-        assert_eq!(ty(max, false, IntLen::LongLong, false), Some(ULongLong));
-        assert_eq!(ty(u64::MAX, false, IntLen::Int, true), None);
+        assert_eq!(ty(max, false, IntLen::LongLong, false), (ULongLong, false));
+        assert_eq!(ty(u64::MAX, false, IntLen::Int, true), (ULongLong, true));
+        assert_eq!(
+            ty(i64::MAX as u64 + 1, false, IntLen::Long, true),
+            (ULongLong, true)
+        );
+        assert_eq!(
+            ty(u64::MAX, false, IntLen::LongLong, true),
+            (ULongLong, true)
+        );
     }
 }

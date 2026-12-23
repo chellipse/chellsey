@@ -2750,13 +2750,18 @@ impl Parser {
         let lo = self.cursor;
         match self.peek()?.kind.clone() {
             TokenKind::IntConst { value, suf, decimal } => {
-                let Some(kind) = int_lit(value, suf, decimal) else {
-                    return Err(self.error(
-                        "integer constant is too large for `long long` (`__int128` is TBD)",
-                    ));
-                };
+                let (kind, implicitly_unsigned) = int_lit(value, suf, decimal);
                 self.consume(1);
-                Ok(Expr { kind, span: self.spanned(lo) })
+                let span = self.spanned(lo);
+                if implicitly_unsigned {
+                    self.warnings.push(Warning {
+                        span: span.clone(),
+                        message: "integer constant is so large that it is unsigned".into(),
+                        pedantic: false,
+                        always: true,
+                    });
+                }
+                Ok(Expr { kind, span })
             }
             // parentheses don't create a node — the inner expression's own span
             // stands in for the group.
@@ -2842,13 +2847,11 @@ impl Parser {
             }
             // GNU imaginary constant: its real value times `i`
             TokenKind::ImaginaryConst { real } => {
+                let mut implicitly_unsigned = false;
                 let real = match *real {
                     TokenKind::IntConst { value, suf, decimal } => {
-                        let Some(kind) = int_lit(value, suf, decimal) else {
-                            return Err(self.error(
-                                "integer constant is too large for `long long` (`__int128` is TBD)",
-                            ));
-                        };
+                        let (kind, warn) = int_lit(value, suf, decimal);
+                        implicitly_unsigned = warn;
                         kind
                     }
                     TokenKind::FloatConst { value, suf } => {
@@ -2863,6 +2866,14 @@ impl Parser {
                 };
                 self.consume(1);
                 let span = self.spanned(lo);
+                if implicitly_unsigned {
+                    self.warnings.push(Warning {
+                        span: span.clone(),
+                        message: "integer constant is so large that it is unsigned".into(),
+                        pedantic: false,
+                        always: true,
+                    });
+                }
                 let real = Box::new(Expr { kind: real, span: span.clone() });
                 let extension = self.extension > 0;
                 Ok(Expr { kind: ExprKind::Imaginary { real, extension }, span })
