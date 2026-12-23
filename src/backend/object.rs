@@ -279,7 +279,8 @@ fn emit_aliases<'a>(
         let mut slot = sym_of[name];
         for pending in unresolved.into_iter().rev() {
             let target = &symbols[slot];
-            if pending.function != (target.st_type == elf::STT_FUNC) {
+            let function = matches!(target.st_type, elf::STT_FUNC | elf::STT_GNU_IFUNC);
+            if pending.function != function {
                 anyhow::bail!(
                     "`{}` alias between function and variable is not supported",
                     pending.name
@@ -290,7 +291,11 @@ fn emit_aliases<'a>(
                 section: target.section,
                 common: target.common,
                 st_bind: def_bind(pending.linkage, pending.weak),
-                st_type: target.st_type,
+                st_type: if pending.ifunc {
+                    elf::STT_GNU_IFUNC
+                } else {
+                    target.st_type
+                },
                 st_other: vis_other(pending.visibility),
                 st_value: target.st_value,
                 st_size: target.st_size,
@@ -790,7 +795,9 @@ fn write_object_buf<'a>(
     // Phase 2 of ELF writer: stream headers, section payloads, symbols, and relocations.
     writer
         .write_file_header(&FileHeader {
-            os_abi: if slots[1].is_empty() {
+            os_abi: if slots[1].is_empty()
+                && !symbols.iter().any(|s| s.st_type == elf::STT_GNU_IFUNC)
+            {
                 elf::ELFOSABI_NONE
             } else {
                 elf::ELFOSABI_GNU

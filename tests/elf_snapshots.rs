@@ -165,6 +165,7 @@ fn render_elf(bytes: &[u8]) -> String {
             elf::STT_NOTYPE => "NOTYPE",
             elf::STT_OBJECT => "OBJECT",
             elf::STT_FUNC => "FUNC",
+            elf::STT_GNU_IFUNC => "IFUNC",
             elf::STT_SECTION => "SECTION",
             elf::STT_FILE => "FILE",
             elf::STT_TLS => "TLS",
@@ -239,6 +240,7 @@ elf_snapshot!(
     "c_test_files/storage/large_zero_static.c"
 );
 elf_snapshot!(floats, "c_test_files/float/unary_and_signed_zero.c");
+elf_snapshot!(ifunc, "c_test_files/attributes/ifunc.c", "-O2");
 elf_snapshot!(
     common_symbols,
     "c_test_files/attributes/common.c",
@@ -305,6 +307,15 @@ fn object_attribute_errors() {
         (
             "int x; int f(void) __attribute__((alias(\"x\")));",
             "alias between function and variable",
+        ),
+        (
+            "int f(void) __attribute__((ifunc(\"missing\")));",
+            "aliased to undefined resolver",
+        ),
+        (
+            "static int r(void) { return 0; }
+             int f(void) __attribute__((ifunc(\"r\")));",
+            "must return a function pointer",
         ),
     ] {
         fs::write(&src, source).unwrap();

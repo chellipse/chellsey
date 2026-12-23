@@ -2125,6 +2125,7 @@ impl Sema {
             }
         }
         self.finish_tentative()?;
+        self.check_ifunc_resolvers()?;
         for (&id, qfunc) in &self.qual_funcs {
             self.info.func_mut(id).set_ty(erase_func_ty(qfunc));
         }
@@ -2134,6 +2135,52 @@ impl Sema {
             funcs,
             file_asm,
         ))
+    }
+
+    fn check_ifunc_resolvers(&mut self) -> Result<()> {
+        let mut resolvers = Vec::new();
+        for (id, func) in self.info.funcs().iter() {
+            if !func.emission.ifunc {
+                continue;
+            }
+            let name = func
+                .emission
+                .alias
+                .as_deref()
+                .expect("ifunc has a resolver");
+            let target = self.info.funcs().iter().find(|(_, f)| {
+                f.symbol() == name
+                    && f.defined()
+                    && f.inline_kind() != crate::types::InlineKind::InlineOnly
+            });
+            let Some((target_id, target)) = target else {
+                return Err(func.span().clone().into_error(anyhow!(
+                    "`{}` aliased to undefined resolver `{name}`",
+                    func.name()
+                )));
+            };
+            let Some(ptr) = self.qual_funcs[&target_id]
+                .ret
+                .as_ref()
+                .and_then(CType::pointee)
+            else {
+                return Err(target.span().clone().into_error(anyhow!(
+                    "ifunc resolver for `{}` must return a function pointer",
+                    func.name()
+                )));
+            };
+            let expected = CType::Func(Box::new(self.qual_funcs[&id].func_ty()));
+            if *ptr.unqual_top() != CType::Void && !ptr.unqual_top().compatible(&expected) {
+                resolvers.push((target.span().clone(), func.name().to_owned()));
+            }
+        }
+        for (span, name) in resolvers {
+            self.warn(
+                span,
+                format!("ifunc resolver for `{name}` returns an incompatible pointer type"),
+            );
+        }
+        Ok(())
     }
 
     // N3220 6.9.2p2: a tentatively defined entity still undefined at the end
@@ -3969,19 +4016,48 @@ impl Sema {
             func.format_attr = format_attr;
         }
         func.format_arg_params.extend(format_arg_params);
-        let alias = func.emission.alias.clone();
-        let alias = if file_scope {
-            self.string_attr(&header.attrs, &header.func_attrs, "alias", alias)?
-        } else {
-            alias
-        };
+        let prior_target = func.emission.alias.clone();
+        let prior_ifunc = func.emission.ifunc;
+        let mut ifunc = prior_ifunc;
+        let mut alias = prior_target.clone();
+        if file_scope {
+            let new_alias = self.string_attr(&header.attrs, &header.func_attrs, "alias", None)?;
+            let new_resolver =
+                self.string_attr(&header.attrs, &header.func_attrs, "ifunc", None)?;
+            if (prior_ifunc || new_resolver.is_some())
+                && (new_alias.is_some() || (prior_target.is_some() && !prior_ifunc))
+            {
+                return Err(span.clone().into_error(anyhow!(
+                    "conflicting alias and ifunc attributes on `{name}`"
+                )));
+            }
+            ifunc |= new_resolver.is_some();
+            if let Some(target) = new_resolver.or(new_alias) {
+                if let Some(prior) = &prior_target {
+                    if *prior != target {
+                        self.warn(
+                            span.clone(),
+                            format!("conflicting alias target on `{name}`"),
+                        );
+                    }
+                } else {
+                    alias = Some(target);
+                }
+            }
+        }
         let func = self.info.func_mut(func_id);
+        if ifunc && func.weak() {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("weak `{name}` cannot be defined ifunc")));
+        }
         if alias.is_some() && func.defined() {
             return Err(span
                 .clone()
                 .into_error(anyhow!("`{name}` defined both normally and as an alias")));
         }
         func.emission.alias = alias;
+        func.emission.ifunc = ifunc;
         func.emission.retain |= Self::has_gnu_attr(&header.attrs, "retain")
             || Self::has_gnu_attr(&header.func_attrs, "retain");
         func.emission.used |= Self::has_gnu_attr(&header.attrs, "used")
@@ -17155,6 +17231,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "format_arg",
     "gnu_inline",
     "hot",
+    "ifunc",
     "malloc",
     "may_alias",
     "mode",
@@ -17224,7 +17301,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "bnd_legacy"
             | "bnd_legacy_load_bypass"
             | "copy"
-            | "ifunc"
             | "interrupt"
             | "model"
             | "ms_abi"

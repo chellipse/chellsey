@@ -2077,6 +2077,7 @@ pub struct EmissionAttrs {
     pub constructor: Option<u16>,
     pub destructor: Option<u16>,
     pub alias: Option<String>,
+    pub ifunc: bool,
     pub retain: bool,
     pub used: bool,
     pub common: Option<bool>,

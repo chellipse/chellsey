@@ -705,6 +705,7 @@ fn collect_aliases(program: &ir::Program, code: &mut [MFunc]) -> Vec<super::mach
             weak: f.weak,
             visibility: f.visibility,
             function: true,
+            ifunc: f.emission.ifunc,
         })
     });
     let objects = program.globals.values().filter_map(|g| {
@@ -715,6 +716,7 @@ fn collect_aliases(program: &ir::Program, code: &mut [MFunc]) -> Vec<super::mach
             weak: g.weak,
             visibility: g.visibility,
             function: false,
+            ifunc: false,
         })
     });
     let mut aliases: Vec<_> = funcs.chain(objects).collect();
@@ -749,6 +751,7 @@ fn collect_aliases(program: &ir::Program, code: &mut [MFunc]) -> Vec<super::mach
                     weak: false,
                     visibility: Visibility::Default,
                     function: true,
+                    ifunc: false,
                 });
             }
         }
@@ -4771,7 +4774,7 @@ impl VFuncSel<'_> {
                 };
                 let decl = &self.decls[*func];
                 let sym = decl.name.clone();
-                if !decl.weak && decl.visibility.is_local_to_dso() {
+                if !decl.weak && !decl.emission.ifunc && decl.visibility.is_local_to_dso() {
                     code.push(MInst::LeaSymbol { dst: rt, sym });
                 } else {
                     code.push(MInst::LoadGot { dst: rt, sym });

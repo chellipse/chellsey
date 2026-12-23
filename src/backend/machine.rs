@@ -862,6 +862,7 @@ pub struct SymbolAlias {
     pub weak: bool,
     pub visibility: crate::types::Visibility,
     pub function: bool,
+    pub ifunc: bool,
 }
 
 /// Single consumer interface over a function's selected instruction stream.
@@ -2375,6 +2376,21 @@ pub fn render_asm(program: &MProgram) -> String {
     }
     for item in &program.data {
         render_data_asm(&mut out, item);
+    }
+    for alias in &program.aliases {
+        let name = &alias.name;
+        if alias.weak {
+            let _ = writeln!(out, ".weak {name}");
+        } else if alias.linkage == Linkage::External {
+            let _ = writeln!(out, ".globl {name}");
+        }
+        if let Some(dir) = alias.visibility.asm_directive() {
+            let _ = writeln!(out, "{dir} {name}");
+        }
+        let _ = writeln!(out, ".set {name}, {}", alias.target);
+        if alias.ifunc {
+            let _ = writeln!(out, ".type {name}, @gnu_indirect_function");
+        }
     }
     for (name, vis) in &program.undef_visibility {
         if let Some(dir) = vis.asm_directive() {

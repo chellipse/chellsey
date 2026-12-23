@@ -87,6 +87,7 @@ fn function_symbols(
                     .take()
                     .or_else(|| sig.emission.alias.clone());
                 let retain = symbol.emission.retain || sig.emission.retain;
+                let ifunc = symbol.emission.ifunc || sig.emission.ifunc;
                 let used = symbol.emission.used || sig.emission.used;
                 let flatten = symbol.emission.flatten || sig.emission.flatten;
                 let function_align = symbol
@@ -102,6 +103,7 @@ fn function_symbols(
                 symbol.emission.destructor = destructor;
                 symbol.emission.alias = alias;
                 symbol.emission.retain = retain;
+                symbol.emission.ifunc = ifunc;
                 symbol.emission.used = used;
                 symbol.emission.flatten = flatten;
                 symbol.emission.function_align = function_align;
