@@ -1553,7 +1553,16 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                 target: voperand(target, &classes)?,
                 targets: targets.iter().map(vedge).collect::<Option<Vec<_>>>()?,
             },
-            Terminator::AsmGoto { .. } => return None,
+            Terminator::AsmGoto { asm, args, fallthrough, targets, span } => VTerm::AsmGoto {
+                asm: asm.clone(),
+                args: args
+                    .iter()
+                    .map(|a| voperand(a, &classes))
+                    .collect::<Option<Vec<_>>>()?,
+                fallthrough: vedge(fallthrough)?,
+                targets: targets.iter().map(vedge).collect::<Option<Vec<_>>>()?,
+                span: span.clone(),
+            },
         };
         blocks.push(super::regalloc::VBlock {
             id: block.id,
@@ -1965,19 +1974,21 @@ fn precolored_slots(
         return Vec::new();
     }
     let has_clobbering_inst = vfunc.blocks.iter().any(|b| {
-        matches!(b.term, VTerm::Switch { ty: Type::I128, .. })
-            || b.insts.iter().any(|inst| {
-                matches!(
-                    inst.kind,
-                    VInstKind::Call { .. }
-                        | VInstKind::Copy { .. }
-                        | VInstKind::VaStart { .. }
-                        | VInstKind::VaArg { .. }
-                        | VInstKind::IBin { ty: Type::I128, .. }
-                        | VInstKind::ICmp { ty: Type::I128, .. }
-                        | VInstKind::InlineAsm { .. }
-                )
-            })
+        matches!(
+            b.term,
+            VTerm::Switch { ty: Type::I128, .. } | VTerm::AsmGoto { .. }
+        ) || b.insts.iter().any(|inst| {
+            matches!(
+                inst.kind,
+                VInstKind::Call { .. }
+                    | VInstKind::Copy { .. }
+                    | VInstKind::VaStart { .. }
+                    | VInstKind::VaArg { .. }
+                    | VInstKind::IBin { ty: Type::I128, .. }
+                    | VInstKind::ICmp { ty: Type::I128, .. }
+                    | VInstKind::InlineAsm { .. }
+            )
+        })
     });
     if has_clobbering_inst {
         return Vec::new();
@@ -3266,7 +3277,8 @@ impl VFuncSel<'_> {
             AsmOrigin::Global(gid, off) => {
                 let g = self.globals.get(gid)?;
                 if !g.thread_local
-                    && (g.init.is_some() || (!g.weak && g.visibility.is_local_to_dso()))
+                    && ((!self.pic && g.init.is_some())
+                        || (!g.weak && g.visibility.is_local_to_dso()))
                 {
                     let text = if off == 0 {
                         format!("{}(%rip)", g.name)
@@ -5671,6 +5683,28 @@ impl VFuncSel<'_> {
             VTerm::IndirectBr { target, .. } => {
                 let reg = self.operand_reg(target, Reg::Rax, code)?;
                 code.push(MInst::JmpIndirect { target: reg });
+            }
+            VTerm::AsmGoto { asm, args, fallthrough, targets, span } => {
+                let mut tramps = Vec::with_capacity(targets.len());
+                let mut goto_targets = Vec::with_capacity(targets.len());
+                for i in 0..targets.len() {
+                    let lbl_id = self.new_label();
+                    let internal = format!(".L__asm_goto_{i}");
+                    let name = asm.goto_labels.get(i).cloned();
+                    tramps.push(lbl_id);
+                    goto_targets.push((name, internal, lbl_id));
+                }
+                let (writebacks, reserved_gprs) =
+                    self.prepare_inline_asm(asm, args, &goto_targets, span, code)?;
+                self.emit_asm_writebacks(&writebacks, reserved_gprs, code)?;
+                self.edge_moves_v(fallthrough, code)?;
+                code.push(MInst::Jmp(LabelId::from(fallthrough.block)));
+                for (tramp_id, edge) in tramps.into_iter().zip(targets) {
+                    code.push(MInst::Label(tramp_id));
+                    self.emit_asm_writebacks(&writebacks, reserved_gprs, code)?;
+                    self.edge_moves_v(edge, code)?;
+                    code.push(MInst::Jmp(LabelId::from(edge.block)));
+                }
             }
         }
         // the copies of edges branched to through stubs, each on its own

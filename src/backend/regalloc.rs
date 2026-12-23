@@ -575,13 +575,21 @@ pub fn asm_reserved_regs(asm: &crate::types::InlineAsmMeta) -> (RegSet, Vec<Xmm>
 /// Union of callee-saved GPRs clobbered or reserved by inline asm in `vfunc`.
 pub fn asm_callee_saved(vfunc: &VFunc) -> RegSet {
     let mut saved = RegSet::EMPTY;
-    for inst in vfunc.blocks.iter().flat_map(|b| &b.insts) {
-        if let VInstKind::InlineAsm { asm, .. } = &inst.kind {
-            for r in asm_reserved_regs(asm).0.iter() {
-                if matches!(r, Reg::Rbx | Reg::R12 | Reg::R13 | Reg::R14 | Reg::R15) {
-                    saved = saved.union(r);
-                }
+    let mut add = |asm: &crate::types::InlineAsmMeta| {
+        for r in asm_reserved_regs(asm).0.iter() {
+            if matches!(r, Reg::Rbx | Reg::R12 | Reg::R13 | Reg::R14 | Reg::R15) {
+                saved = saved.union(r);
             }
+        }
+    };
+    for block in &vfunc.blocks {
+        for inst in &block.insts {
+            if let VInstKind::InlineAsm { asm, .. } = &inst.kind {
+                add(asm);
+            }
+        }
+        if let VTerm::AsmGoto { asm, .. } = &block.term {
+            add(asm);
         }
     }
     saved
@@ -737,6 +745,13 @@ pub enum VTerm {
         target: VOperand,
         targets: Vec<VEdge>,
     },
+    AsmGoto {
+        asm: Box<crate::types::InlineAsmMeta>,
+        args: Vec<VOperand>,
+        fallthrough: VEdge,
+        targets: Vec<VEdge>,
+        span: Span,
+    },
 }
 
 // One CFG edge: the successor block and the values it passes to the
@@ -770,6 +785,9 @@ impl VTerm {
             }
             Self::Switch { cases, default, .. } => ([None, None], cases, &[], Some(default.block)),
             Self::IndirectBr { targets, .. } => ([None, None], &[], targets, None),
+            Self::AsmGoto { fallthrough, targets, .. } => {
+                ([Some(fallthrough.block), None], &[], targets, None)
+            }
         };
         fixed
             .into_iter()
@@ -794,6 +812,9 @@ impl VTerm {
             }
             Self::Switch { cases, default, .. } => ([None, None], cases, &[], Some(default)),
             Self::IndirectBr { targets, .. } => ([None, None], &[], targets, None),
+            Self::AsmGoto { fallthrough, targets, .. } => {
+                ([Some(fallthrough), None], &[], targets, None)
+            }
         };
         fixed
             .into_iter()
@@ -806,14 +827,16 @@ impl VTerm {
     // The values the terminator reads: its own operand, then every
     // edge's arguments in edge order.
     pub fn uses(&self) -> impl Iterator<Item = &VOperand> {
-        let own = match self {
-            Self::Ret(v) => v.as_ref(),
-            Self::Br(_) => None,
+        let (own, extra): (Option<&VOperand>, &[VOperand]) = match self {
+            Self::Ret(v) => (v.as_ref(), &[]),
+            Self::Br(_) => (None, &[]),
             Self::CondBr { cond, .. }
             | Self::Switch { scrut: cond, .. }
-            | Self::IndirectBr { target: cond, .. } => Some(cond),
+            | Self::IndirectBr { target: cond, .. } => (Some(cond), &[]),
+            Self::AsmGoto { args, .. } => (None, args),
         };
         own.into_iter()
+            .chain(extra)
             .chain(self.edge_refs().flat_map(|edge| &edge.args))
     }
 }
@@ -992,6 +1015,16 @@ impl fmt::Display for VTerm {
             }
             Self::IndirectBr { target, targets } => {
                 write!(f, "indirectbr {target} [")?;
+                for (i, edge) in targets.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{edge}")?;
+                }
+                f.write_str("]")
+            }
+            Self::AsmGoto { asm, fallthrough, targets, .. } => {
+                write!(f, "asm_goto {:?} fall {fallthrough} [", asm.template)?;
                 for (i, edge) in targets.iter().enumerate() {
                     if i > 0 {
                         f.write_str(", ")?;
@@ -1563,6 +1596,10 @@ fn vintervals_pc(
                 }
                 _ => {}
             }
+        }
+        if let VTerm::AsmGoto { asm, .. } = &block.term {
+            let (gprs, xmms) = asm_reserved_regs(asm);
+            asm_at.push((pt, gprs, xmms));
         }
         for param in &block.params {
             count(param_vreg(param));
@@ -2416,6 +2453,28 @@ pub fn check_assignment(
             }
         }
         // terminator operand check
+        if let VTerm::AsmGoto { asm, args, .. } = &block.term {
+            for op in args {
+                if let Some(reg) = op.reg() {
+                    let loc = loc_of(reg)?;
+                    match sym_get(&state, loc) {
+                        Some(v) if v == reg => {}
+                        other => {
+                            return Err(format!(
+                                "asm goto: use of {reg} reads {other:?} from {loc:?} in block {b}"
+                            ));
+                        }
+                    }
+                }
+            }
+            let (gprs, xmms) = asm_reserved_regs(asm);
+            for r in gprs.iter() {
+                sym_clear(&mut state, AllocLoc::Gpr(r));
+            }
+            for x in xmms {
+                sym_clear(&mut state, AllocLoc::Xmm(x));
+            }
+        }
         for operand in block.term.uses() {
             if let Some(reg) = operand.reg() {
                 // edge args are checked by the transfer below; the
