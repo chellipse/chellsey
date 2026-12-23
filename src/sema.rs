@@ -17101,6 +17101,10 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "interrupt"
             | "model"
             | "ms_abi"
+            // `ms_struct` (MSVC bit-field allocation) is TBD rather
+            // than silently laying out with SysV rules; `gcc_struct`
+            // names this backend's default and is accepted.
+            | "ms_struct"
             | "naked"
             | "nocommon"
             | "no_icf"
