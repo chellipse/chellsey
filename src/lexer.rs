@@ -342,7 +342,10 @@ fn is_header_name_context(line_tokens: &[PPToken]) -> bool {
                 && dir.kind == PPKind::Ident
                 && matches!(dir.text.as_str(), "if" | "elif")
                 && op.kind == PPKind::Ident
-                && matches!(op.text.as_str(), "__has_include" | "__has_embed")
+                && matches!(
+                    op.text.as_str(),
+                    "__has_include" | "__has_include_next" | "__has_embed"
+                )
                 && lparen.is_punct(Punct::LParen) =>
         {
             true

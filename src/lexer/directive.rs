@@ -16,6 +16,7 @@ const PRAGMA_OP: &str = "_Pragma";
 // defined under `defined`/`#ifdef` and may not be `#define`d or `#undef`ed.
 const COND_OPS: &[&str] = &[
     "__has_include",
+    "__has_include_next",
     "__has_embed",
     "__has_c_attribute",
     "__has_attribute",

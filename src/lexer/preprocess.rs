@@ -2717,12 +2717,18 @@ impl<'t, 'p> Eval<'t, 'p> {
     }
 
     fn eval_has_include(&mut self, op: &PPToken, live: bool) -> Result<PPInt> {
+        self.eval_has_include_next(op, live, false)
+    }
+
+    // `__has_include_next` resumes the search after the directory the
+    // current file was found in, like `#include_next` (`find_include`).
+    fn eval_has_include_next(&mut self, op: &PPToken, live: bool, next: bool) -> Result<PPInt> {
         let inner = self.take_balanced_parens(op)?;
         let (header, trailing) = Preprocessor::header_operand(op, inner)?;
         if let Some(extra) = trailing.first() {
-            return Err(extra.err("extra tokens in `__has_include`").into());
+            return Err(extra.err(format!("extra tokens in `{}`", op.text)).into());
         }
-        let (path, _) = self.pp.find_include(self.current_src, &header, false);
+        let (path, _) = self.pp.find_include(self.current_src, &header, next);
         let found = live && (is_builtin_path(&path) || open_readable_file(&path).is_ok());
         Ok(PPInt::Signed(found as i64))
     }
@@ -2884,6 +2890,7 @@ impl<'t, 'p> Eval<'t, 'p> {
                     })
                     .into()),
                 "__has_include" => self.eval_has_include(t, live),
+                "__has_include_next" => self.eval_has_include_next(t, live, true),
                 "__has_embed" => self.eval_has_embed(t, live),
                 "__has_c_attribute" | "__has_attribute" => self.eval_has_c_attribute(t),
                 "__has_builtin" => self.eval_has_builtin(t),
@@ -3175,6 +3182,11 @@ yes\n#endif\n",
             "#if \"s\"\n#endif\n",
             "#if 1 << 64\n#endif\n",
             "#if __has_include\n#endif\n",
+            "#if __has_include_next\n#endif\n",
+            "#if __has_include_next()\n#endif\n",
+            "#if __has_include_next(\"a.h\" extra)\n#endif\n",
+            "#define __has_include_next 1\n",
+            "#undef __has_include_next\n",
             "#if __has_include()\n#endif\n",
             "#if __has_include(\"a.h\" extra)\n#endif\n",
             "#if __has_include(\"a.h\"\n#endif\n",
@@ -3693,6 +3705,43 @@ blt1
                     "d1", "d2", "inc1", "inc_lit", "inc0", "emb1", "emb2", "emb0", "attr0",
                     "attr1", "1", "202311", "blt1"
                 ]
+            );
+        });
+    }
+
+    #[test]
+    fn has_include_next_follows_search_chain() {
+        with_temp_dir("has-include-next", |dir| {
+            let i1 = dir.join("i1");
+            let i2 = dir.join("i2");
+            fs::create_dir_all(&i1).unwrap();
+            fs::create_dir_all(&i2).unwrap();
+            fs::write(
+                i1.join("p.h"),
+                "#if __has_include_next(<p.h>)\nfirst_has_next\n#include_next <p.h>\n#else\nfirst_no_next\n#endif\n",
+            )
+            .unwrap();
+            fs::write(
+                i2.join("p.h"),
+                "#if __has_include_next(<p.h>)\nsecond_has_next\n#else\nsecond_no_next\n#endif\n",
+            )
+            .unwrap();
+            let main = dir.join("main.c");
+            fs::write(
+                &main,
+                "#include <p.h>\n#if defined(__has_include_next)\nhas_next_defined\n#endif\n",
+            )
+            .unwrap();
+            let sm = SourceManager::new();
+            let options = PPOptions { include: vec![i1, i2], ..PPOptions::default() };
+            let toks = Preprocessor::new(&sm, LangMode::default())
+                .with_options(&options)
+                .process(&main)
+                .unwrap()
+                .tokens;
+            assert_eq!(
+                texts(&toks),
+                ["first_has_next", "second_no_next", "has_next_defined"]
             );
         });
     }

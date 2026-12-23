@@ -296,3 +296,17 @@ int main(void) { return 0; }
 #if __has_builtin(a b)
 #endif
 int main(void) { return 0; }
+// ---
+// error: cannot be used as a macro name
+#define __has_include_next 1
+int main(void) { return 0; }
+// ---
+// error: header name
+#if __has_include_next()
+#endif
+int main(void) { return 0; }
+// ---
+// error: extra tokens
+#if __has_include_next("a.h" extra)
+#endif
+int main(void) { return 0; }
