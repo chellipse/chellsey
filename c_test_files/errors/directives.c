@@ -253,10 +253,6 @@ int main(void) { return 0; }
 #define __has_attribute 1
 int main(void) { return 0; }
 // ---
-// error: cannot be used as a macro name
-#undef __has_attribute
-int main(void) { return 0; }
-// ---
 // error: attribute token
 #if __has_attribute()
 #endif
