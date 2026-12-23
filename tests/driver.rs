@@ -1936,6 +1936,50 @@ fn flexible_array_member_misuse_is_pedantic_only() {
 }
 
 #[test]
+fn empty_braced_unsized_array_is_pedantic_only() {
+    // `int a[] = {};` is a GNU zero-length array: gcc accepts it at block
+    // and file scope and rejects it only under -pedantic-errors, so the
+    // two cases that lived in c_test_files/errors/ are checked here.
+    let s = Scratch::new("emptyarr");
+    let cases = [
+        (
+            "local.c",
+            "int main(void) { int a[] = {}; return (int)sizeof a; }\n",
+        ),
+        (
+            "global.c",
+            "int a[] = {};\nint main(void) { return (int)sizeof a; }\n",
+        ),
+    ];
+    let want = "zero or negative size array";
+    for (name, src) in cases {
+        s.write(name, src);
+        let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(["-pedantic-errors", "-c", name, "-o", "case.o"])
+            .output()
+            .expect("execute compiler");
+        let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "{name}: {err}");
+        assert!(err.contains(want), "{name}: {err}");
+        assert!(!err.to_lowercase().contains("internal"), "{name}: {err}");
+        // Plain GNU mode accepts it, with size 0.
+        let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args([name, "-o", "case"])
+            .output()
+            .expect("execute compiler");
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let run = Command::new(s.0.join("case")).output().expect("run case");
+        assert_eq!(run.status.code(), Some(0), "{name}");
+    }
+}
+
+#[test]
 fn main_signature_deviations_are_pedantic_only() {
     // The sixteen cases that used to live in c_test_files/errors/
     // main.c: gcc accepts every deviant `main` signature with a

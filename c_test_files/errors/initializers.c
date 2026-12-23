@@ -49,9 +49,6 @@ int main(void) { int a[2] = 5; return a[0]; }
 // error: invalid initializer
 int main(void) { int a[2]; int b[2] = a; return b[0]; }
 // ---
-// error: zero or negative size array
-int main(void) { int a[] = {}; return 0; }
-// ---
 // error: incompatible types assigning `int *` to `int`
 int main(void) { int x = 0; int a[2] = {&x}; return a[0]; }
 // ---

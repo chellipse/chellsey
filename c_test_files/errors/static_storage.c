@@ -108,10 +108,6 @@ int main(void) { return b.z; }
 int a[2] = {1, 2, 3};
 int main(void) { return a[0]; }
 // ---
-// error: zero or negative size array `a`
-int a[] = {};
-int main(void) { return 0; }
-// ---
 // error: storage size of `s` isn't known
 struct never;
 struct never s;
