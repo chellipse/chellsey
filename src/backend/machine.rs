@@ -948,6 +948,10 @@ impl CodeBuf {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
 
+    pub(super) fn le64(&mut self, v: i64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
     pub(super) fn rex_bits(&mut self, wide: bool, reg: u8, index: u8, rm: u8, force: bool) {
         let rex = 0x40 | ((wide as u8) << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (rm >> 3);
         if rex != 0x40 || force {

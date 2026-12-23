@@ -341,6 +341,199 @@ fn emit_data_directive(
     Ok(true)
 }
 
+fn split_operands(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, b) in s.bytes().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    out.push(s[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() || !out.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Width {
+    B1,
+    B2,
+    B4,
+    B8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsmReg {
+    Gpr { code: u8, width: Width, high8: bool },
+}
+
+#[derive(Debug, Clone)]
+struct SymExpr {
+    sym: Option<String>,
+    addend: i64,
+}
+
+#[derive(Debug, Clone)]
+enum Operand {
+    Reg(AsmReg),
+    Imm(SymExpr),
+    Direct(SymExpr),
+}
+
+fn parse_reg(s: &str) -> Option<AsmReg> {
+    let r = s.strip_prefix('%')?.to_ascii_lowercase();
+    let gpr = |code, width| Some(AsmReg::Gpr { code, width, high8: false });
+    let high = |code| Some(AsmReg::Gpr { code, width: Width::B1, high8: true });
+    match r.as_str() {
+        "rax" => gpr(0, Width::B8),
+        "rcx" => gpr(1, Width::B8),
+        "rdx" => gpr(2, Width::B8),
+        "rbx" => gpr(3, Width::B8),
+        "rsp" => gpr(4, Width::B8),
+        "rbp" => gpr(5, Width::B8),
+        "rsi" => gpr(6, Width::B8),
+        "rdi" => gpr(7, Width::B8),
+        "eax" => gpr(0, Width::B4),
+        "ecx" => gpr(1, Width::B4),
+        "edx" => gpr(2, Width::B4),
+        "ebx" => gpr(3, Width::B4),
+        "esp" => gpr(4, Width::B4),
+        "ebp" => gpr(5, Width::B4),
+        "esi" => gpr(6, Width::B4),
+        "edi" => gpr(7, Width::B4),
+        "ax" => gpr(0, Width::B2),
+        "cx" => gpr(1, Width::B2),
+        "dx" => gpr(2, Width::B2),
+        "bx" => gpr(3, Width::B2),
+        "sp" => gpr(4, Width::B2),
+        "bp" => gpr(5, Width::B2),
+        "si" => gpr(6, Width::B2),
+        "di" => gpr(7, Width::B2),
+        "al" => gpr(0, Width::B1),
+        "cl" => gpr(1, Width::B1),
+        "dl" => gpr(2, Width::B1),
+        "bl" => gpr(3, Width::B1),
+        "spl" => gpr(4, Width::B1),
+        "bpl" => gpr(5, Width::B1),
+        "sil" => gpr(6, Width::B1),
+        "dil" => gpr(7, Width::B1),
+        "ah" => high(4),
+        "ch" => high(5),
+        "dh" => high(6),
+        "bh" => high(7),
+        _ => {
+            let rest = r.strip_prefix('r')?;
+            let (digits, width) = if let Some(d) = rest.strip_suffix('d') {
+                (d, Width::B4)
+            } else if let Some(d) = rest.strip_suffix('w') {
+                (d, Width::B2)
+            } else if let Some(d) = rest.strip_suffix('b') {
+                (d, Width::B1)
+            } else {
+                (rest, Width::B8)
+            };
+            let code: u8 = digits.parse().ok()?;
+            (8..=15)
+                .contains(&code)
+                .then(|| AsmReg::Gpr { code, width, high8: false })
+        }
+    }
+}
+
+fn parse_sym_expr(s: &str, span: &Span) -> Result<SymExpr, Error> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(SymExpr { sym: None, addend: 0 });
+    }
+    if let Ok(v) = parse_int_expr(s, span) {
+        return Ok(SymExpr { sym: None, addend: v });
+    }
+    let bytes = s.as_bytes();
+    let mut sym: Option<String> = None;
+    let mut addend: i64 = 0;
+    let mut i = 0;
+    let mut sign: i64 = 1;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'+' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'-' {
+            sign = -sign;
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'+' && bytes[i] != b'-' {
+            i += 1;
+        }
+        let term = s[start..i].trim();
+        if let Ok(v) = parse_int_expr(term, span) {
+            addend = addend.wrapping_add(v.wrapping_mul(sign));
+        } else {
+            if sign < 0 || sym.is_some() {
+                return Err(err(span, format!("unsupported expression `{s}` in `asm`")));
+            }
+            let name = term
+                .strip_suffix("@PLT")
+                .or_else(|| term.strip_suffix("@plt"))
+                .unwrap_or(term);
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
+            {
+                return Err(err(span, format!("invalid symbol `{term}` in `asm`")));
+            }
+            sym = Some(name.to_owned());
+        }
+        sign = 1;
+    }
+    Ok(SymExpr { sym, addend })
+}
+
+fn parse_operand(s: &str, branch: bool, span: &Span) -> Result<Operand, Error> {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix('$') {
+        return Ok(Operand::Imm(parse_sym_expr(rest.trim(), span)?));
+    }
+    if let Some(r) = parse_reg(s) {
+        return Ok(Operand::Reg(r));
+    }
+    if branch {
+        return Ok(Operand::Direct(parse_sym_expr(s, span)?));
+    }
+    Err(err(span, format!("unsupported operand `{s}` in `asm`")))
+}
+
 fn parse_cc(s: &str) -> Option<u8> {
     Some(match s {
         "o" => 0x0,
@@ -432,22 +625,13 @@ impl AsmStream {
         Ok(())
     }
 
-    fn record_branch(&mut self, target: &str, span: &Span) -> Result<(), Error> {
-        let sym = target
-            .trim()
-            .strip_suffix("@PLT")
-            .or_else(|| target.trim().strip_suffix("@plt"))
-            .unwrap_or(target.trim());
-        if sym.is_empty()
-            || !sym
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
-        {
+    fn record_branch(&mut self, expr: &SymExpr, span: &Span) -> Result<(), Error> {
+        let Some(sym) = &expr.sym else {
             return Err(err(
                 span,
-                format!("invalid branch target `{target}` in `asm`"),
+                "branch target must be a label or symbol in `asm`",
             ));
-        }
+        };
         let pos = self.buf.len();
         self.buf.le32(0);
         let bytes = sym.as_bytes();
@@ -459,35 +643,120 @@ impl AsmStream {
             });
         } else {
             self.branches
-                .push(PendingBranch::Named { pos, sym: sym.to_owned() });
+                .push(PendingBranch::Named { pos, sym: sym.clone() });
         }
         Ok(())
     }
 }
 
 fn emit_instruction(stream: &mut AsmStream, stmt: &str, span: &Span) -> Result<(), Error> {
-    let (raw_mnem, rest) = match stmt.find(|c: char| c.is_ascii_whitespace()) {
-        Some(pos) => (&stmt[..pos], stmt[pos..].trim()),
-        None => (stmt, ""),
+    let mut cur = stmt.trim();
+    let mut lock = false;
+    loop {
+        let first = cur.split_ascii_whitespace().next().unwrap_or("");
+        match first.to_ascii_lowercase().as_str() {
+            "lock" => {
+                lock = true;
+                cur = cur[first.len()..].trim_start();
+            }
+            "data16" => {
+                stream.buf.b(0x66);
+                cur = cur[first.len()..].trim_start();
+            }
+            _ => break,
+        }
+    }
+    let (raw_mnem, rest) = match cur.find(|c: char| c.is_ascii_whitespace()) {
+        Some(pos) => (&cur[..pos], cur[pos..].trim()),
+        None => (cur, ""),
     };
     let mnem = raw_mnem.to_ascii_lowercase();
     if rest.is_empty()
+        && !lock
         && let Some(op) = zero_op_bytes(&mnem)
     {
         stream.buf.bytes(op);
         return Ok(());
     }
+    let is_branch = mnem == "jmp"
+        || mnem == "jmpq"
+        || mnem == "call"
+        || mnem == "callq"
+        || (mnem.starts_with('j') && parse_cc(&mnem[1..]).is_some());
+    let op_strs = if rest.is_empty() {
+        vec![]
+    } else {
+        split_operands(rest)
+    };
+    let ops: Vec<Operand> = op_strs
+        .iter()
+        .map(|s| parse_operand(s, is_branch, span))
+        .collect::<Result<_, _>>()?;
+
+    emit_encoded(stream, lock, &mnem, &ops, stmt, span)
+}
+
+fn emit_encoded(
+    s: &mut AsmStream,
+    lock: bool,
+    mnem: &str,
+    ops: &[Operand],
+    stmt: &str,
+    span: &Span,
+) -> Result<(), Error> {
     if mnem == "jmp" || mnem == "jmpq" {
-        stream.buf.b(0xE9);
-        return stream.record_branch(rest, span);
+        if lock || ops.len() != 1 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        let Operand::Direct(expr) = &ops[0] else {
+            return Err(err(span, format!("invalid `{mnem}` target in `asm`")));
+        };
+        s.buf.b(0xE9);
+        return s.record_branch(expr, span);
     }
     if mnem == "call" || mnem == "callq" {
-        stream.buf.b(0xE8);
-        return stream.record_branch(rest, span);
+        if lock || ops.len() != 1 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        let Operand::Direct(expr) = &ops[0] else {
+            return Err(err(span, format!("invalid `{mnem}` target in `asm`")));
+        };
+        s.buf.b(0xE8);
+        return s.record_branch(expr, span);
     }
     if let Some(cc) = mnem.strip_prefix('j').and_then(parse_cc) {
-        stream.buf.bytes(&[0x0F, 0x80 + cc]);
-        return stream.record_branch(rest, span);
+        if lock || ops.len() != 1 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        let Operand::Direct(expr) = &ops[0] else {
+            return Err(err(span, format!("invalid `{mnem}` target in `asm`")));
+        };
+        s.buf.bytes(&[0x0F, 0x80 + cc]);
+        return s.record_branch(expr, span);
+    }
+    if mnem == "movabs" || mnem == "movabsq" {
+        if lock || ops.len() != 2 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        let (Operand::Imm(imm), Operand::Reg(AsmReg::Gpr { code, width: Width::B8, high8: false })) =
+            (&ops[0], &ops[1])
+        else {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        };
+        s.buf.rex_bits(true, 0, 0, *code, false);
+        s.buf.b(0xB8 + (*code & 7));
+        if let Some(sym) = &imm.sym {
+            s.relocs.push(Reloc {
+                offset: s.buf.len(),
+                symbol: sym.clone(),
+                kind: RelocKind::Abs64,
+                addend: imm.addend,
+            });
+            s.buf.le64(0);
+        } else {
+            s.buf.le64(imm.addend);
+        }
+        return Ok(());
     }
     Err(err(
         span,
@@ -827,5 +1096,9 @@ mod tests {
         assert_eq!(a.relocs[0].symbol, "foo");
         assert_eq!(a.relocs[0].kind, RelocKind::PltRel32);
         assert_eq!(a.relocs[0].addend, -4);
+        assert_eq!(
+            hex("movabsq $0x1122334455667788, %rax"),
+            "48 b8 88 77 66 55 44 33 22 11"
+        );
     }
 }
