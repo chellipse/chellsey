@@ -486,6 +486,41 @@ fn empty_asm_label_is_a_clean_error() {
     }
 }
 
+// gcc rejects non-constant builtin depths and prefetch hints only when it
+// expands them (`-c`), so `-fsyntax-only` cross-checks can't cover them.
+#[test]
+fn non_constant_builtin_arguments_are_clean_errors() {
+    for (name, text) in [
+        (
+            "prefetch_rw",
+            "void f(int *p, int n) { __builtin_prefetch(p, n); }\n",
+        ),
+        (
+            "frame_address",
+            "void *f(int n) { return __builtin_frame_address(n); }\n",
+        ),
+        (
+            "return_address",
+            "void *f(int n) { return __builtin_return_address(n); }\n",
+        ),
+    ] {
+        let s = Scratch::new(name);
+        s.write("m.c", text);
+        let output = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(["m.c", "-c", "-o", "case.o"])
+            .output()
+            .expect("execute compiler");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "case {name}: {stderr}");
+        assert!(
+            stderr.contains("must be an integer constant"),
+            "case {name}: {stderr}"
+        );
+        assert!(!stderr.contains("internal"), "case {name}: {stderr}");
+    }
+}
+
 #[test]
 fn multi_tu_extern_thread_local_works_across_threads() {
     let s = Scratch::new("tls-multi-tu");
