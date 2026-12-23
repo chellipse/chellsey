@@ -3073,47 +3073,86 @@ impl Sema {
             if bytes == 0 {
                 return Err(err("zero vector size".into()));
             }
-            let elem = ty.unqual_top().clone();
-            // gcc also accepts _Float128 and pointer elements; those stay
-            // rejected here (their lowering is not implemented) rather
-            // than being silently miscompiled
-            let valid_elem = !ty.is_vector()
-                && (matches!(
-                    elem.unatomic(),
-                    CType::Float
-                        | CType::Double
-                        | CType::Float32
-                        | CType::Float64
-                        | CType::Float16
-                        | CType::LongDouble
-                ) || matches!(elem.unatomic(), CType::Int(i) if *i != IntTy::Bool));
-            if !valid_elem {
-                return Err(err("invalid vector type for attribute `vector_size`".into()));
-            }
-            let elem_size = elem.layout().expect("vector element is complete").size;
             let bytes = bytes as u64;
-            if !bytes.is_multiple_of(elem_size) {
-                return Err(err(
-                    "vector size not an integral multiple of component size".into(),
-                ));
-            }
-            let count = bytes / elem_size;
-            if count > 2_147_483_646 {
-                return Err(err(format!(
-                    "number of vector components {count} exceeds 2147483646"
-                )));
-            }
-            if !count.is_power_of_two() {
-                return Err(err(format!(
-                    "number of vector components {count} not a power of two"
-                )));
-            }
-            ty = CType::qualified(
-                ty.quals(),
-                CType::Vector(Box::new(elem.erase_quals()), bytes),
-            );
+            ty = self.vectorize_base(ty, bytes, &attr.span)?;
         }
         Ok(ty)
+    }
+
+    // Apply one `vector_size(N)` to the base type of `ty`, rebuilding any
+    // pointer/array/function derivation around the vector: gcc applies
+    // the attribute declarator-wide to the base type, so `int *p` with
+    // the attribute is a pointer to a vector (a vector of pointers
+    // cannot be spelled in gcc). Qualifiers and alignment overrides on
+    // the layers between stay where they were.
+    fn vectorize_base(&self, ty: CType, bytes: u64, span: &Span) -> Result<CType> {
+        let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
+        match ty {
+            CType::Ptr(inner) => Ok(CType::Ptr(Box::new(
+                self.vectorize_base(*inner, bytes, span)?,
+            ))),
+            CType::Array(elem, len) => Ok(CType::Array(
+                Box::new(self.vectorize_base(*elem, bytes, span)?),
+                len,
+            )),
+            CType::Vla(elem, bound) => Ok(CType::Vla(
+                Box::new(self.vectorize_base(*elem, bytes, span)?),
+                bound,
+            )),
+            CType::Qual(q, inner) => Ok(CType::qualified(
+                q,
+                self.vectorize_base(*inner, bytes, span)?,
+            )),
+            CType::Aligned(a, inner) => Ok(CType::Aligned(
+                a,
+                Box::new(self.vectorize_base(*inner, bytes, span)?),
+            )),
+            CType::Atomic(inner) => Ok(CType::Atomic(Box::new(
+                self.vectorize_base(*inner, bytes, span)?,
+            ))),
+            CType::Func(f) => {
+                let mut f = *f;
+                f.ret = self.vectorize_base(f.ret, bytes, span)?;
+                Ok(CType::Func(Box::new(f)))
+            }
+            base => {
+                let elem = base.unqual_top().clone();
+                // gcc also accepts _Float128 and pointer elements; those
+                // stay rejected here (their lowering is not implemented)
+                // rather than being silently miscompiled
+                let valid_elem = !base.is_vector()
+                    && (matches!(
+                        elem.unatomic(),
+                        CType::Float
+                            | CType::Double
+                            | CType::Float32
+                            | CType::Float64
+                            | CType::Float16
+                            | CType::LongDouble
+                    ) || matches!(elem.unatomic(), CType::Int(i) if *i != IntTy::Bool));
+                if !valid_elem {
+                    return Err(err("invalid vector type for attribute `vector_size`".into()));
+                }
+                let elem_size = elem.layout().expect("vector element is complete").size;
+                if !bytes.is_multiple_of(elem_size) {
+                    return Err(err(
+                        "vector size not an integral multiple of component size".into(),
+                    ));
+                }
+                let count = bytes / elem_size;
+                if count > 2_147_483_646 {
+                    return Err(err(format!(
+                        "number of vector components {count} exceeds 2147483646"
+                    )));
+                }
+                if !count.is_power_of_two() {
+                    return Err(err(format!(
+                        "number of vector components {count} not a power of two"
+                    )));
+                }
+                Ok(CType::Vector(Box::new(elem.erase_quals()), bytes))
+            }
+        }
     }
 
     fn is_visibility_attr(attr: &ast::Attr) -> bool {
@@ -3915,6 +3954,9 @@ impl Sema {
                 Derived::Ptr(quals, atomic, pattrs) => {
                     self.check_attrs(&pattrs)?;
                     self.reject_aligned_attrs(&pattrs)?;
+                    // A `vector_size` after the `*` names the pointee type
+                    // (gcc), as does one trailing the whole declarator.
+                    let ty = self.apply_vector_attrs(ty, &pattrs)?;
                     // A `mode` after the `*` names the pointer type itself:
                     // only the 64-bit modes are valid there.
                     let ptr = CType::Ptr(Box::new(ty));
@@ -3932,6 +3974,9 @@ impl Sema {
                     self.check_attrs(&fattrs)?;
                     self.reject_mode_attrs(&fattrs)?;
                     self.reject_aligned_attrs(&fattrs)?;
+                    // A `vector_size` trailing the declarator names the
+                    // return type's base (gcc), as for a pointer declarator.
+                    let ty = self.apply_vector_attrs(ty, &fattrs)?;
                     if !kr_names.is_empty() {
                         return Err(span.into_error(anyhow!(
                             "parameter names without types in a function declaration"
@@ -17548,6 +17593,9 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool, allow_func_void
         | (CType::Float16, CType::Float16)
         | (CType::VaListTag, CType::VaListTag) => true,
         (CType::Complex(a), CType::Complex(b)) => a == b,
+        (CType::Vector(a, n), CType::Vector(b, m)) => {
+            n == m && pointee_assignable(a, b, add_quals, allow_func_void)
+        }
         (a @ CType::Record(_), b @ CType::Record(_)) => a.compatible(b),
         // function types carry no qualifiers of their own; their returns and
         // (adjusted) parameters must be compatible (6.7.7.4p14)
