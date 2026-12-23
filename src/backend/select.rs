@@ -4616,7 +4616,12 @@ impl VFuncSel<'_> {
                         .clone()
                         .into_error(anyhow!("extended `asm` operands are not yet implemented")));
                 }
-                let assembled = super::asm::assemble_inline(&asm.template, span)?;
+                let text = if asm.extended {
+                    super::asm::expand_template(&asm.template, &[], &[], &[], 0, span)?
+                } else {
+                    asm.template.clone()
+                };
+                let assembled = super::asm::assemble_inline(&text, span)?;
                 code.push(MInst::RawAsm(Box::new(super::machine::RawAsm {
                     text: assembled.text,
                     bytes: assembled.bytes,

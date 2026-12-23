@@ -5,13 +5,352 @@
 //! span-carrying diagnostics for unsupported mnemonics or directives.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::anyhow;
 use object::elf;
 
 use super::machine::{AsmDefinedSym, AsmFragment, CodeBuf, LabelId, Reloc, RelocKind};
 use crate::diagnostic::{Error, Span};
-use crate::types::{FileAsm, Linkage, Visibility};
+use crate::types::{FileAsm, Linkage, Type, Visibility};
+
+pub enum BoundOperand {
+    Gpr { code: u8, ty: Type },
+    Xmm { code: u8, ty: Type },
+    Mem { text: String, ty: Type },
+    Imm { sym: Option<String>, addend: i64, ty: Type },
+}
+
+static ASM_UID: AtomicU64 = AtomicU64::new(0);
+
+fn format_gpr(code: u8, width: Width, high8: bool, span: &Span) -> Result<String, Error> {
+    if high8 {
+        return Ok(match code {
+            0 => "%ah",
+            1 => "%ch",
+            2 => "%dh",
+            3 => "%bh",
+            _ => {
+                return Err(err(
+                    span,
+                    "modifier `%h` requires register `a`, `b`, `c`, or `d`",
+                ));
+            }
+        }
+        .to_owned());
+    }
+    const R64: [&str; 16] = [
+        "%rax", "%rcx", "%rdx", "%rbx", "%rsp", "%rbp", "%rsi", "%rdi", "%r8", "%r9", "%r10",
+        "%r11", "%r12", "%r13", "%r14", "%r15",
+    ];
+    const R32: [&str; 16] = [
+        "%eax", "%ecx", "%edx", "%ebx", "%esp", "%ebp", "%esi", "%edi", "%r8d", "%r9d", "%r10d",
+        "%r11d", "%r12d", "%r13d", "%r14d", "%r15d",
+    ];
+    const R16: [&str; 16] = [
+        "%ax", "%cx", "%dx", "%bx", "%sp", "%bp", "%si", "%di", "%r8w", "%r9w", "%r10w", "%r11w",
+        "%r12w", "%r13w", "%r14w", "%r15w",
+    ];
+    const R8: [&str; 16] = [
+        "%al", "%cl", "%dl", "%bl", "%spl", "%bpl", "%sil", "%dil", "%r8b", "%r9b", "%r10b",
+        "%r11b", "%r12b", "%r13b", "%r14b", "%r15b",
+    ];
+    let i = usize::from(code);
+    if i >= 16 {
+        return Err(err(span, "internal: invalid GPR code in `asm`"));
+    }
+    Ok(match width {
+        Width::B1 => R8[i],
+        Width::B2 => R16[i],
+        Width::B4 => R32[i],
+        Width::B8 => R64[i],
+    }
+    .to_owned())
+}
+
+fn default_width_of(ty: Type) -> Width {
+    match ty {
+        Type::I8 => Width::B1,
+        Type::I16 => Width::B2,
+        Type::I32 | Type::F32 => Width::B4,
+        _ => Width::B8,
+    }
+}
+
+fn format_bare_imm(sym: Option<&str>, addend: i64) -> String {
+    match sym {
+        Some(s) if addend == 0 => s.to_owned(),
+        Some(s) if addend > 0 => format!("{s}+{addend}"),
+        Some(s) => format!("{s}{addend}"),
+        None => addend.to_string(),
+    }
+}
+
+fn format_bound(op: &BoundOperand, modifier: Option<char>, span: &Span) -> Result<String, Error> {
+    match modifier {
+        None => match op {
+            BoundOperand::Gpr { code, ty } => format_gpr(*code, default_width_of(*ty), false, span),
+            BoundOperand::Xmm { code, .. } => Ok(format!("%xmm{code}")),
+            BoundOperand::Mem { text, .. } => Ok(text.clone()),
+            BoundOperand::Imm { sym, addend, .. } => {
+                Ok(format!("${}", format_bare_imm(sym.as_deref(), *addend)))
+            }
+        },
+        Some(m @ ('q' | 'k' | 'w' | 'b' | 'h')) => {
+            let BoundOperand::Gpr { code, .. } = *op else {
+                return Err(err(
+                    span,
+                    format!("operand modifier `%{m}` requires a general-purpose register"),
+                ));
+            };
+            match m {
+                'q' => format_gpr(code, Width::B8, false, span),
+                'k' => format_gpr(code, Width::B4, false, span),
+                'w' => format_gpr(code, Width::B2, false, span),
+                'b' => format_gpr(code, Width::B1, false, span),
+                'h' => format_gpr(code, Width::B1, true, span),
+                _ => unreachable!(),
+            }
+        }
+        Some('c') => match op {
+            BoundOperand::Imm { sym, addend, .. } => Ok(format_bare_imm(sym.as_deref(), *addend)),
+            BoundOperand::Mem { text, .. } => {
+                Ok(text.strip_suffix("(%rip)").unwrap_or(text).to_owned())
+            }
+            _ => Err(err(
+                span,
+                "operand modifier `%c` requires a constant or symbol operand",
+            )),
+        },
+        Some('n') => match op {
+            BoundOperand::Imm { sym: None, addend, .. } => Ok(addend.wrapping_neg().to_string()),
+            _ => Err(err(
+                span,
+                "operand modifier `%n` requires an integer constant operand",
+            )),
+        },
+        Some('P' | 'p') => match op {
+            BoundOperand::Imm { sym, addend, .. } => Ok(format_bare_imm(sym.as_deref(), *addend)),
+            BoundOperand::Mem { text, .. } => {
+                Ok(text.strip_suffix("(%rip)").unwrap_or(text).to_owned())
+            }
+            BoundOperand::Gpr { code, .. } => format_gpr(*code, Width::B8, false, span),
+            BoundOperand::Xmm { code, .. } => Ok(format!("%xmm{code}")),
+        },
+        Some('a') => match op {
+            BoundOperand::Gpr { code, .. } => {
+                Ok(format!("({})", format_gpr(*code, Width::B8, false, span)?))
+            }
+            BoundOperand::Mem { text, .. } => Ok(text.clone()),
+            BoundOperand::Imm { sym, addend, .. } => Ok(format_bare_imm(sym.as_deref(), *addend)),
+            BoundOperand::Xmm { .. } => Err(err(
+                span,
+                "operand modifier `%a` is invalid for XMM register",
+            )),
+        },
+        Some('z') => {
+            let ty = match op {
+                BoundOperand::Gpr { ty, .. }
+                | BoundOperand::Xmm { ty, .. }
+                | BoundOperand::Mem { ty, .. }
+                | BoundOperand::Imm { ty, .. } => *ty,
+            };
+            Ok(match ty {
+                Type::I8 => "b",
+                Type::I16 => "w",
+                Type::I32 | Type::F32 => "l",
+                Type::I64 | Type::Ptr | Type::F64 => "q",
+                _ => {
+                    return Err(err(
+                        span,
+                        "operand modifier `%z` requires a scalar operand of known width",
+                    ));
+                }
+            }
+            .to_owned())
+        }
+        Some(other) => Err(err(
+            span,
+            format!("unsupported operand modifier `%{other}` in `asm`"),
+        )),
+    }
+}
+
+pub fn expand_template(
+    template: &str,
+    operands: &[BoundOperand],
+    names: &[Option<String>],
+    goto_labels: &[(Option<String>, String)],
+    extra_inout_count: usize,
+    span: &Span,
+) -> Result<String, Error> {
+    let uid = ASM_UID.fetch_add(1, Ordering::Relaxed);
+    expand_template_with_uid(
+        template,
+        operands,
+        names,
+        goto_labels,
+        extra_inout_count,
+        uid,
+        span,
+    )
+}
+
+fn expand_template_with_uid(
+    template: &str,
+    operands: &[BoundOperand],
+    names: &[Option<String>],
+    goto_labels: &[(Option<String>, String)],
+    extra_inout_count: usize,
+    uid: u64,
+    span: &Span,
+) -> Result<String, Error> {
+    let mut out = String::with_capacity(template.len());
+    let b = template.as_bytes();
+    let mut i = 0;
+    // 0 = normal, 1 = inside `%{` keeping AT&T branch, 2 = skipping Intel branch until `%}`
+    let mut dialect = 0u8;
+    while i < b.len() {
+        if dialect == 2 {
+            if b[i] == b'%' && i + 1 < b.len() && b[i + 1] == b'}' {
+                dialect = 0;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if dialect == 1 && b[i] == b'|' {
+            dialect = 2;
+            i += 1;
+            continue;
+        }
+        if b[i] != b'%' {
+            out.push(b[i] as char);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= b.len() {
+            return Err(err(span, "trailing `%` in extended `asm` template"));
+        }
+        match b[i] {
+            b'%' => {
+                out.push('%');
+                i += 1;
+            }
+            b'=' => {
+                out.push_str(&uid.to_string());
+                i += 1;
+            }
+            b'{' => {
+                dialect = 1;
+                i += 1;
+            }
+            b'}' => {
+                dialect = 0;
+                i += 1;
+            }
+            b'|' => {
+                if dialect == 1 {
+                    dialect = 2;
+                } else {
+                    out.push('|');
+                }
+                i += 1;
+            }
+            _ => {
+                let modifier = if b[i].is_ascii_alphabetic() {
+                    let m = b[i] as char;
+                    i += 1;
+                    Some(m)
+                } else {
+                    None
+                };
+                if i >= b.len() {
+                    return Err(err(span, "incomplete operand reference in `asm` template"));
+                }
+                if modifier == Some('l') {
+                    let target = if b[i] == b'[' {
+                        let start = i + 1;
+                        let Some(rel_end) = template[start..].find(']') else {
+                            return Err(err(span, "unterminated `%l[...]` in `asm` template"));
+                        };
+                        let name = &template[start..start + rel_end];
+                        i = start + rel_end + 1;
+                        goto_labels
+                            .iter()
+                            .find(|(n, _)| n.as_deref() == Some(name))
+                            .map(|(_, lbl)| lbl.as_str())
+                            .ok_or_else(|| {
+                                err(span, format!("unknown `asm goto` label `[{name}]`"))
+                            })?
+                    } else if b[i].is_ascii_digit() {
+                        let start = i;
+                        while i < b.len() && b[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        let num: usize = template[start..i]
+                            .parse()
+                            .map_err(|_| err(span, "invalid operand number in `asm` template"))?;
+                        let base = operands.len() + extra_inout_count;
+                        let idx = num.checked_sub(base).ok_or_else(|| {
+                            err(span, format!("`%l{num}` does not refer to a goto label"))
+                        })?;
+                        goto_labels
+                            .get(idx)
+                            .map(|(_, lbl)| lbl.as_str())
+                            .ok_or_else(|| {
+                                err(span, format!("`%l{num}` is out of range for goto labels"))
+                            })?
+                    } else {
+                        return Err(err(span, "expected label index or `[name]` after `%l`"));
+                    };
+                    out.push_str(target);
+                    continue;
+                }
+                let idx = if b[i] == b'[' {
+                    let start = i + 1;
+                    let Some(rel_end) = template[start..].find(']') else {
+                        return Err(err(span, "unterminated `%[...]` in `asm` template"));
+                    };
+                    let name = &template[start..start + rel_end];
+                    i = start + rel_end + 1;
+                    names
+                        .iter()
+                        .position(|n| n.as_deref() == Some(name))
+                        .ok_or_else(|| {
+                            err(span, format!("undefined named `asm` operand `[{name}]`"))
+                        })?
+                } else if b[i].is_ascii_digit() {
+                    let start = i;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    let num: usize = template[start..i]
+                        .parse()
+                        .map_err(|_| err(span, "invalid operand number in `asm` template"))?;
+                    if num >= operands.len() {
+                        return Err(err(
+                            span,
+                            format!("`asm` operand number `{num}` out of range"),
+                        ));
+                    }
+                    num
+                } else {
+                    return Err(err(
+                        span,
+                        format!(
+                            "invalid `%` escape in extended `asm` template (use `%%` for literal `%`)"
+                        ),
+                    ));
+                };
+                out.push_str(&format_bound(&operands[idx], modifier, span)?);
+            }
+        }
+    }
+    Ok(out)
+}
 
 pub struct AssembledAsm {
     pub text: String,
@@ -2606,6 +2945,34 @@ mod tests {
         assert_eq!(a.relocs[0].symbol, "foo");
         assert_eq!(a.relocs[0].kind, RelocKind::Abs64);
         assert_eq!(a.relocs[0].addend, 8);
+    }
+
+    #[test]
+    fn expands_template_modifiers_and_names() {
+        let ops = vec![
+            BoundOperand::Gpr { code: 0, ty: Type::I32 },
+            BoundOperand::Gpr { code: 8, ty: Type::I64 },
+            BoundOperand::Imm { sym: None, addend: 7, ty: Type::I32 },
+            BoundOperand::Mem { text: "foo(%rip)".into(), ty: Type::I64 },
+        ];
+        let names = vec![Some("dst".into()), None, Some("imm".into()), None];
+        let gotos = vec![(Some("hit".into()), ".L__asm_goto_0".into())];
+        let got = expand_template_with_uid(
+            "add%z0 %[imm], %k0; mov%z1 %q0, %1; movb %h0, %b0; jmp .L%=; %{movl $1, %%eax|mov eax, 1%}; addl $%c2, %k0; subl $%n2, %k0; call %P3; jz %l[hit]; jnz %l5",
+            &ops,
+            &names,
+            &gotos,
+            1,
+            42,
+            &sp(),
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            "addl $7, %eax; movq %rax, %r8; movb %ah, %al; jmp .L42; movl $1, %eax; addl $7, %eax; subl $-7, %eax; call foo; jz .L__asm_goto_0; jnz .L__asm_goto_0"
+        );
+        assert!(expand_template_with_uid("movb %h1, %al", &ops, &names, &[], 0, 0, &sp()).is_err());
+        assert!(expand_template_with_uid("movl %9, %eax", &ops, &names, &[], 0, 0, &sp()).is_err());
     }
 
     #[test]
