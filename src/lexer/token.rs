@@ -305,6 +305,10 @@ pub enum TokenKind {
         // false for octal/hex/binary, which also admit the unsigned types when
         // the value overflows the signed candidate during typing (6.4.4.1).
         decimal: bool,
+        // the literal's true value does not fit in `u64`: gcc wraps it
+        // modulo 2^64 (with a pedantic warning) and types the wrapped
+        // value, so `value` here is the wrapped one.
+        overflow: bool,
     },
     FloatConst {
         value: f64,
@@ -569,8 +573,14 @@ impl PPToken {
     /// until downstream types model them.
     fn convert_pp_number(&self) -> Result<TokenKind, Error> {
         match self.parse_pp_number()? {
-            ParsedPPNumber::Int { value, unsigned, len: ParsedIntLen::Std(len), decimal } => {
-                Ok(TokenKind::IntConst { value, suf: IntSuf { unsigned, len }, decimal })
+            ParsedPPNumber::Int {
+                value,
+                unsigned,
+                len: ParsedIntLen::Std(len),
+                decimal,
+                overflow,
+            } => {
+                Ok(TokenKind::IntConst { value, suf: IntSuf { unsigned, len }, decimal, overflow })
             }
             ParsedPPNumber::Int { len: ParsedIntLen::BitInt, .. } => {
                 Err(self.err("`wb` (`_BitInt`) integer constants are TBD"))
@@ -588,7 +598,13 @@ impl PPToken {
                         unsigned,
                         len: ParsedIntLen::Std(len),
                         decimal,
-                    } => TokenKind::IntConst { value, suf: IntSuf { unsigned, len }, decimal },
+                        overflow,
+                    } => TokenKind::IntConst {
+                        value,
+                        suf: IntSuf { unsigned, len },
+                        decimal,
+                        overflow,
+                    },
                     ParsedPPNumber::Int { len: ParsedIntLen::BitInt, .. } => {
                         return Err(self.err("`wb` (`_BitInt`) integer constants are TBD"));
                     }
@@ -676,13 +692,14 @@ impl PPToken {
     /// `s` is digits-then-suffix, radix prefix already stripped.
     fn convert_int(&self, s: &str, radix: u32) -> Result<ParsedPPNumber, Error> {
         let mut value: u64 = 0;
+        let mut overflow = false;
         let mut end = 0;
         for (i, c) in s.char_indices() {
             let Some(d) = c.to_digit(radix) else { break };
-            value = value
-                .checked_mul(radix as u64)
-                .and_then(|v| v.checked_add(d as u64))
-                .ok_or_else(|| self.err("integer constant is too large"))?;
+            let (v, mul_overflow) = value.overflowing_mul(radix as u64);
+            let (v, add_overflow) = v.overflowing_add(d as u64);
+            overflow |= mul_overflow || add_overflow;
+            value = v;
             end = i + c.len_utf8();
         }
         // an empty digit run is only valid for octal: `0` and e.g. `0U`
@@ -704,13 +721,19 @@ impl PPToken {
             if !splits_pair {
                 let real = format!("{}{}", &suffix[..at], &suffix[at + 1..]);
                 if let Ok((unsigned, len)) = self.parse_int_suf(&real) {
-                    let inner = ParsedPPNumber::Int { value, unsigned, len, decimal: radix == 10 };
+                    let inner = ParsedPPNumber::Int {
+                        value,
+                        unsigned,
+                        len,
+                        decimal: radix == 10,
+                        overflow,
+                    };
                     return Ok(ParsedPPNumber::Imaginary(Box::new(inner)));
                 }
             }
         }
         let (unsigned, len) = self.parse_int_suf(suffix)?;
-        Ok(ParsedPPNumber::Int { value, unsigned, len, decimal: radix == 10 })
+        Ok(ParsedPPNumber::Int { value, unsigned, len, decimal: radix == 10, overflow })
     }
 
     fn convert_float(&self, t: &str, hex: bool) -> Result<ParsedPPNumber, Error> {
@@ -1504,8 +1527,17 @@ enum ParsedIntLen {
 }
 
 enum ParsedPPNumber {
-    Int { value: u64, unsigned: bool, len: ParsedIntLen, decimal: bool },
-    Float { value: f64, suf: FloatSuf },
+    Int {
+        value: u64,
+        unsigned: bool,
+        len: ParsedIntLen,
+        decimal: bool,
+        overflow: bool,
+    },
+    Float {
+        value: f64,
+        suf: FloatSuf,
+    },
     Float128(u128),
     Float16(u16),
     LongDouble(F80, bool),

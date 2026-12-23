@@ -840,7 +840,7 @@ mod tests {
     fn promote_ints() {
         let toks = lex_str(
             "0 42 1000000 1U 1l 1UL 1LL 1ull 1LLu 0777 010U 0x1F 0Xff 0xDEADBEEFuLL \
-             0b1010 0B1 1'000'000 0xFF'FFu 18446744073709551615",
+             0b1010 0B1 1'000'000 0xFF'FFu 18446744073709551615 18446744073709551616",
         );
         insta::assert_debug_snapshot!(kinds(&toks));
     }
@@ -913,7 +913,7 @@ mod tests {
         ] {
             match &lex_str(s)[0].kind {
                 TokenKind::ImaginaryConst { real } => match **real {
-                    TokenKind::IntConst { value, suf, decimal } => {
+                    TokenKind::IntConst { value, suf, decimal, .. } => {
                         assert_eq!((value, suf, decimal), (want_val, want_suf, want_dec), "{s}");
                     }
                     ref other => panic!("{s}: {other:?}"),
@@ -1085,28 +1085,10 @@ mod tests {
     #[test]
     fn promote_rejects_invalid() {
         for src in [
-            "09",
-            "0128",
-            "0x",
-            "0b",
-            "0b2",
-            "1e",
-            "1e+",
-            "123abc",
-            "1ULLULL",
-            "1lL",
-            "1.0.0f",
-            "1.2.3",
-            "0x1.8",
-            "0x1p",
-            "1wb2",
-            "1uwbu",
-            "18446744073709551616",
-            r"'\777'",
+            "09", "0128", "0x", "0b", "0b2", "1e", "1e+", "123abc", "1ULLULL", "1lL", "1.0.0f",
+            "1.2.3", "0x1.8", "0x1p", "1wb2", "1uwbu", r"'\777'",
             // valid C23, but `_BitInt` is TBD — must error, not demote to int
-            "1wb",
-            "1uwb",
-            "0x1Fwb",
+            "1wb", "1uwb", "0x1Fwb",
         ] {
             let pp = tokenize(src);
             assert_eq!(pp.len(), 1, "{src} should be one pp-token");

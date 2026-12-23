@@ -2244,9 +2244,9 @@ fn oversized_decimal_constant_warns_and_errors_under_pedantic_errors() {
     s.write(
         "big.c",
         "int main(void) {\n\
-             return _Generic(18446744073709551615, unsigned long long: 0, default: 1)\n\
-                 + _Generic(9223372036854775808L, unsigned long long: 0, default: 1)\n\
-                 + _Generic(18446744073709551615LL, unsigned long long: 0, default: 1);\n\
+             return _Generic(18446744073709551615, __int128: 0, default: 1)\n\
+                 + _Generic(9223372036854775808L, __int128: 0, default: 1)\n\
+                 + _Generic(18446744073709551615LL, __int128: 0, default: 1);\n\
          }\n",
     );
     for std in ["-std=gnu17", "-std=c17"] {

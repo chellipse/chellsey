@@ -2084,23 +2084,29 @@ impl fmt::Debug for GenericAssoc {
 /// can represent it. The list starts at the suffixed rank; an unsuffixed
 /// decimal constant tries only signed types, while octal/hex/binary
 /// constants try each rank's unsigned type after its signed one, and a `u`
-/// suffix only unsigned types. `None` when no candidate fits — a decimal
-/// constant past `LLONG_MAX`, which GCC types as its `__int128` extension.
+/// suffix only unsigned types. The lists run through the `__int128` pair:
+/// gcc types a signed decimal constant past `long long` as `__int128`
+/// (its extension), which is also where a signed-suffixed decimal ends up.
 /// Choose the type of an integer constant (6.4.4.1p5). Returns `(expr, true)`
-/// when a signed decimal constant past `long long` falls back to
-/// `unsigned long long` with the "so large that it is unsigned" diagnostic.
+/// when a signed decimal constant past `long long` took the `__int128`
+/// type with the "so large that it is unsigned" diagnostic.
 pub fn int_lit(value: u64, suf: IntSuf, decimal: bool) -> (ExprKind, bool) {
     let ranks: &[(IntTy, IntTy)] = match suf.len {
         IntLen::Int => &[
             (IntTy::Int, IntTy::UInt),
             (IntTy::Long, IntTy::ULong),
             (IntTy::LongLong, IntTy::ULongLong),
+            (IntTy::Int128, IntTy::UInt128),
         ],
         IntLen::Long => &[
             (IntTy::Long, IntTy::ULong),
             (IntTy::LongLong, IntTy::ULongLong),
+            (IntTy::Int128, IntTy::UInt128),
         ],
-        IntLen::LongLong => &[(IntTy::LongLong, IntTy::ULongLong)],
+        IntLen::LongLong => &[
+            (IntTy::LongLong, IntTy::ULongLong),
+            (IntTy::Int128, IntTy::UInt128),
+        ],
     };
     let mut cands = ranks
         .iter()
@@ -2109,8 +2115,11 @@ pub fn int_lit(value: u64, suf: IntSuf, decimal: bool) -> (ExprKind, bool) {
             (false, true) => vec![s],
             (false, false) => vec![s, u],
         });
-    if let Some(ty) = cands.find(|t| value as i128 <= t.range().1) {
-        (ExprKind::IntLit { value, ty }, false)
+    // `value` is a `u64`, so every 128-bit candidate can represent it
+    // (and `range()` does not cover those types).
+    if let Some(ty) = cands.find(|t| t.bits() > 64 || value as i128 <= t.range().1) {
+        let warned = decimal && !suf.unsigned && ty == IntTy::Int128;
+        (ExprKind::IntLit { value, ty }, warned)
     } else {
         (ExprKind::IntLit { value, ty: IntTy::ULongLong }, true)
     }
@@ -2259,14 +2268,13 @@ mod tests {
         assert_eq!(ty(u64::MAX, false, IntLen::Int, false), (ULong, false));
         let max = u64::MAX;
         assert_eq!(ty(max, false, IntLen::LongLong, false), (ULongLong, false));
-        assert_eq!(ty(u64::MAX, false, IntLen::Int, true), (ULongLong, true));
+        assert_eq!(ty(u64::MAX, false, IntLen::Int, true), (Int128, true));
         assert_eq!(
             ty(i64::MAX as u64 + 1, false, IntLen::Long, true),
-            (ULongLong, true)
+            (Int128, true)
         );
-        assert_eq!(
-            ty(u64::MAX, false, IntLen::LongLong, true),
-            (ULongLong, true)
-        );
+        assert_eq!(ty(u64::MAX, false, IntLen::LongLong, true), (Int128, true));
+        assert_eq!(ty(u64::MAX, true, IntLen::Int, true), (ULong, false));
+        assert_eq!(ty(1, false, IntLen::Int, true), (Int, false));
     }
 }

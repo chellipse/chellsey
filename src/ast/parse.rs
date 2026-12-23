@@ -3097,11 +3097,18 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr> {
         let lo = self.cursor;
         match self.peek()?.kind.clone() {
-            TokenKind::IntConst { value, suf, decimal } => {
+            TokenKind::IntConst { value, suf, decimal, overflow } => {
                 let (kind, implicitly_unsigned) = int_lit(value, suf, decimal);
                 self.consume(1);
                 let span = self.spanned(lo);
-                if implicitly_unsigned {
+                if overflow {
+                    self.warnings.push(Warning {
+                        span: span.clone(),
+                        message: "integer constant is too large for its type".into(),
+                        pedantic: false,
+                        always: true,
+                    });
+                } else if implicitly_unsigned {
                     self.warnings.push(Warning {
                         span: span.clone(),
                         message: "integer constant is so large that it is unsigned".into(),
@@ -3222,10 +3229,12 @@ impl Parser {
             // GNU imaginary constant: its real value times `i`
             TokenKind::ImaginaryConst { real } => {
                 let mut implicitly_unsigned = false;
+                let mut overflow = false;
                 let real = match *real {
-                    TokenKind::IntConst { value, suf, decimal } => {
+                    TokenKind::IntConst { value, suf, decimal, overflow: ov } => {
                         let (kind, warn) = int_lit(value, suf, decimal);
                         implicitly_unsigned = warn;
+                        overflow = ov;
                         kind
                     }
                     TokenKind::FloatConst { value, suf } => {
@@ -3254,7 +3263,14 @@ impl Parser {
                 };
                 self.consume(1);
                 let span = self.spanned(lo);
-                if implicitly_unsigned {
+                if overflow {
+                    self.warnings.push(Warning {
+                        span: span.clone(),
+                        message: "integer constant is too large for its type".into(),
+                        pedantic: false,
+                        always: true,
+                    });
+                } else if implicitly_unsigned {
                     self.warnings.push(Warning {
                         span: span.clone(),
                         message: "integer constant is so large that it is unsigned".into(),
