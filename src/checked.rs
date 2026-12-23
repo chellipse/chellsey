@@ -558,6 +558,7 @@ pub struct StaticObj {
     // type layout, then gets the psABI 16-byte variable alignment)
     array: bool,
     readonly: bool,
+    string_literal: bool,
     thread_local: bool,
     // any declaration carried GNU `weak`: the entity's symbol is STB_WEAK
     weak: bool,
@@ -591,6 +592,14 @@ impl StaticObj {
 
     pub fn readonly(&self) -> bool {
         self.readonly
+    }
+
+    pub(crate) fn mark_string_literal(&mut self) {
+        self.string_literal = true;
+    }
+
+    pub(crate) fn is_string_literal(&self) -> bool {
+        self.string_literal
     }
 
     pub fn thread_local(&self) -> bool {
@@ -734,6 +743,7 @@ impl ProgramInfo {
             layout: None,
             array: false,
             readonly,
+            string_literal: false,
             thread_local,
             weak,
             visibility: Visibility::Default,

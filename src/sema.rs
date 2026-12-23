@@ -1324,9 +1324,11 @@ pub struct Sema {
     // braces, gcc also accepts a constant scalar/complex compound literal
     // of a different type and converts it as by assignment.
     static_init: StaticInit,
+    in_static_initializer: bool,
     fenv_access: bool,
     checking_constant_p: bool,
     no_builtin: bool,
+    optimize: bool,
     default_visibility: crate::types::Visibility,
     diag: DiagOptions,
     warnings: Vec<Warning>,
@@ -1355,6 +1357,11 @@ impl Sema {
 
     pub fn with_diag(mut self, diag: DiagOptions) -> Self {
         self.diag = diag;
+        self
+    }
+
+    pub fn with_optimization(mut self, optimize: bool) -> Self {
+        self.optimize = optimize;
         self
     }
 
@@ -7038,7 +7045,9 @@ impl Sema {
         name: &str,
     ) -> Result<(CType, GlobalInit)> {
         let previous = std::mem::replace(&mut self.fenv_access, false);
+        let previous_init = std::mem::replace(&mut self.in_static_initializer, true);
         let result = self.check_static_initializer(ty, init, name);
+        self.in_static_initializer = previous_init;
         self.fenv_access = previous;
         result
     }
@@ -8296,8 +8305,9 @@ impl Sema {
         // An unevaluated use (`sizeof`, a `_Generic` controlling
         // expression) needs only the type: the placeholder place is
         // confined to discarded expressions, exactly like a prototype
-        // parameter's below, so no string is emitted for it.
-        if self.unevaluated {
+        // parameter's below, so no string is emitted for it. A constancy
+        // probe needs the actual object's identity.
+        if self.unevaluated && !self.checking_constant_p {
             return Ok(Some(CheckedPlace {
                 place: Place::deref(ValExpr::convert(
                     ValExpr::int_lit(0, IntTy::Int, span.clone()),
@@ -8451,6 +8461,7 @@ impl Sema {
                     span.clone(),
                 );
                 self.deferred_symbols.push((id, ".Lstr".to_owned()));
+                self.info.static_mut(id).mark_string_literal();
                 self.info.set_static_layout(id, ty.layout(), true);
                 self.info
                     .define_static(id, GlobalInit::bytes(key.1.clone(), Vec::new()));
@@ -10441,11 +10452,30 @@ impl Sema {
                 );
                 let previous = std::mem::replace(&mut self.unevaluated, true);
                 let previous_probe = std::mem::replace(&mut self.checking_constant_p, true);
+                // GCC folds literal element loads in optimized runtime code.
+                let probe = ConstantProbe {
+                    fold_string_loads: self.optimize
+                        && !previous
+                        && !self.in_static_initializer
+                        && self.static_init == StaticInit::None,
+                    fenv: self.runtime_fenv(),
+                };
                 let checked = self.check_operand(arg);
                 self.checking_constant_p = previous_probe;
                 self.unevaluated = previous;
                 let folds = match checked? {
-                    Operand::Real(v) => !matches!(v.const_val, ConstVal::NotIce),
+                    Operand::Real(v) => {
+                        let statics = self.info.statics();
+                        matches!(v.const_val, ConstVal::Known(_))
+                            || match fold_const(&v.val, statics, Some(probe)) {
+                                Some(StaticConst::Addr(RelocTarget::Global(id), 0)) => {
+                                    statics[id].is_string_literal()
+                                }
+                                Some(StaticConst::Addr(..) | StaticConst::LabelDiff { .. })
+                                | None => false,
+                                _ => true,
+                            }
+                    }
                     Operand::Complex(_) => false,
                 };
                 let v = (float_const || folds) as i64;
@@ -15498,26 +15528,42 @@ impl StaticConst {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ConstantProbe {
+    fold_string_loads: bool,
+    fenv: bool,
+}
+
 /// Fold a static initializer to an arithmetic or address constant, or
 /// `None` if it is not one. Integer operations fold through the same
 /// `ConstVal` rules as integer constant expressions; floating ones are
 /// evaluated in their own type with IEEE round-to-nearest, as at run time
 /// (FLT_EVAL_METHOD 0); anything reading an object's value is not constant.
 fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<StaticConst> {
-    let int = |e: &ValExpr| match static_const(e, statics)? {
+    fold_const(e, statics, None)
+}
+
+fn fold_const(
+    e: &ValExpr,
+    statics: &IdTable<GlobalId, StaticObj>,
+    probe: Option<ConstantProbe>,
+) -> Option<StaticConst> {
+    let fold = |e: &ValExpr| fold_const(e, statics, probe);
+    let fenv = probe.is_some_and(|p| p.fenv);
+    let int = |e: &ValExpr| match fold(e)? {
         StaticConst::Int(v) => Some(v),
         _ => None,
     };
-    let float = |e: &ValExpr| match static_const(e, statics)? {
+    let float = |e: &ValExpr| match fold(e)? {
         StaticConst::Float(x) => Some(x),
         _ => None,
     };
-    let long_double = |e: &ValExpr| match static_const(e, statics)? {
+    let long_double = |e: &ValExpr| match fold(e)? {
         StaticConst::LongDouble(x) => Some(x),
         _ => None,
     };
     // a scalar tested against zero (`!`, `&&`, `||`, `?:`); a NaN is true
-    let truth = |e: &ValExpr| static_const(e, statics)?.truth();
+    let truth = |e: &ValExpr| fold(e)?.truth();
     let known = |c: ConstVal| match c {
         ConstVal::Known(v) => Some(StaticConst::Int(v)),
         _ => None,
@@ -15542,8 +15588,11 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
         }
         ValExprKind::FloatNeg(expr) => Some(StaticConst::Float(-float(expr)?)),
         // `long double` arithmetic rounds once, from the exact result
-        ValExprKind::FloatBin { op, lhs, rhs } if e.ty() == ScalarTy::LongDouble => {
+        ValExprKind::FloatBin { op, lhs, rhs } if !fenv && e.ty() == ScalarTy::LongDouble => {
             let (l, r) = (long_double(lhs)?, long_double(rhs)?);
+            if probe.is_some() && *op == FBinOp::Div && r.is_zero() {
+                return None;
+            }
             Some(StaticConst::LongDouble(match op {
                 FBinOp::Add => l + r,
                 FBinOp::Sub => l - r,
@@ -15551,7 +15600,7 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
                 FBinOp::Div => l / r,
             }))
         }
-        ValExprKind::FloatCmp { pred, lhs, rhs } if lhs.ty() == ScalarTy::LongDouble => {
+        ValExprKind::FloatCmp { pred, lhs, rhs } if !fenv && lhs.ty() == ScalarTy::LongDouble => {
             let order = long_double(lhs)?.compare(long_double(rhs)?);
             let holds = match pred {
                 FPred::UNe => order != Some(Ordering::Equal),
@@ -15569,8 +15618,11 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
         }
         // `f32` operands are exact in `f64`, whose 53 bits make one more
         // rounding to `f32` of a +, -, *, / result innocuous
-        ValExprKind::FloatBin { op, lhs, rhs } => {
+        ValExprKind::FloatBin { op, lhs, rhs } if !fenv => {
             let (l, r) = (float(lhs)?, float(rhs)?);
+            if probe.is_some() && *op == FBinOp::Div && r == 0.0 {
+                return None;
+            }
             in_type(match op {
                 FBinOp::Add => l + r,
                 FBinOp::Sub => l - r,
@@ -15578,14 +15630,16 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
                 FBinOp::Div => l / r,
             })
         }
-        ValExprKind::FloatCmp { pred, lhs, rhs } => {
+        ValExprKind::FloatCmp { pred, lhs, rhs } if !fenv => {
             let (l, r) = (float(lhs)?, float(rhs)?);
             let holds = pred.eval(l, r);
             Some(StaticConst::Int(holds as i64))
         }
-        ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => static_place(place, statics),
-        ValExprKind::Convert(inner) => {
-            static_const_convert(static_const(inner, statics)?, inner.ty(), e.ty())
+        ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => {
+            static_place(place, statics, probe)
+        }
+        ValExprKind::Convert(inner) if !fenv || (!e.ty().is_float() && !inner.ty().is_float()) => {
+            static_const_convert(fold(inner)?, inner.ty(), e.ty())
         }
         ValExprKind::PtrStep { ptr, index, dir, elem_size, .. } => {
             let step = int(index)?.checked_mul(*elem_size)?;
@@ -15593,7 +15647,7 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
                 PtrStepDir::Add => step,
                 PtrStepDir::Sub => step.checked_neg()?,
             };
-            match static_const(ptr, statics)? {
+            match fold(ptr)? {
                 StaticConst::Int(v) => Some(StaticConst::Int(v.wrapping_add(step))),
                 StaticConst::Addr(id, off) => Some(StaticConst::Addr(id, off.checked_add(step)?)),
                 StaticConst::Float(_)
@@ -15603,25 +15657,23 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
         }
         // GNU C folds the distance between two addresses in one object
         // or between two labels in one function.
-        ValExprKind::PtrDiff { lhs, rhs, elem_size } => {
-            match (static_const(lhs, statics)?, static_const(rhs, statics)?) {
-                (StaticConst::Addr(a, x), StaticConst::Addr(b, y)) if a == b => {
-                    let bytes = x.checked_sub(y)?;
-                    (bytes % elem_size == 0).then_some(StaticConst::Int(bytes / elem_size))
-                }
-                (
-                    StaticConst::Addr(RelocTarget::Label(f1, l1), o1),
-                    StaticConst::Addr(RelocTarget::Label(f2, l2), o2),
-                ) if f1 == f2 && *elem_size == 1 => Some(StaticConst::LabelDiff {
-                    func: f1,
-                    lhs: l1,
-                    rhs: l2,
-                    addend: o1.checked_sub(o2)?,
-                }),
-                _ => None,
+        ValExprKind::PtrDiff { lhs, rhs, elem_size } => match (fold(lhs)?, fold(rhs)?) {
+            (StaticConst::Addr(a, x), StaticConst::Addr(b, y)) if a == b => {
+                let bytes = x.checked_sub(y)?;
+                (bytes % elem_size == 0).then_some(StaticConst::Int(bytes / elem_size))
             }
-        }
-        ValExprKind::IntUn { op, expr } => match (op, static_const(expr, statics)?) {
+            (
+                StaticConst::Addr(RelocTarget::Label(f1, l1), o1),
+                StaticConst::Addr(RelocTarget::Label(f2, l2), o2),
+            ) if f1 == f2 && *elem_size == 1 => Some(StaticConst::LabelDiff {
+                func: f1,
+                lhs: l1,
+                rhs: l2,
+                addend: o1.checked_sub(o2)?,
+            }),
+            _ => None,
+        },
+        ValExprKind::IntUn { op, expr } => match (op, fold(expr)?) {
             (IntUnOp::Neg, StaticConst::LabelDiff { func, lhs, rhs, addend }) => {
                 Some(StaticConst::LabelDiff {
                     func,
@@ -15636,53 +15688,47 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
             _ => None,
         },
         ValExprKind::LogNot(expr) => Some(StaticConst::Int(!truth(expr)? as i64)),
-        ValExprKind::IntBin { op, lhs, rhs } => {
-            match (op, static_const(lhs, statics)?, static_const(rhs, statics)?) {
-                (
-                    IBinOp::Add,
-                    StaticConst::LabelDiff { func, lhs, rhs, addend },
-                    StaticConst::Int(c),
-                )
-                | (
-                    IBinOp::Add,
-                    StaticConst::Int(c),
-                    StaticConst::LabelDiff { func, lhs, rhs, addend },
-                ) => {
-                    Some(StaticConst::LabelDiff { func, lhs, rhs, addend: addend.checked_add(c)? })
+        ValExprKind::IntBin { op, lhs, rhs } => match (op, fold(lhs)?, fold(rhs)?) {
+            (
+                IBinOp::Add,
+                StaticConst::LabelDiff { func, lhs, rhs, addend },
+                StaticConst::Int(c),
+            )
+            | (
+                IBinOp::Add,
+                StaticConst::Int(c),
+                StaticConst::LabelDiff { func, lhs, rhs, addend },
+            ) => Some(StaticConst::LabelDiff { func, lhs, rhs, addend: addend.checked_add(c)? }),
+            (
+                IBinOp::Sub,
+                StaticConst::LabelDiff { func, lhs, rhs, addend },
+                StaticConst::Int(c),
+            ) => Some(StaticConst::LabelDiff { func, lhs, rhs, addend: addend.checked_sub(c)? }),
+            (
+                IBinOp::Sub,
+                StaticConst::Addr(RelocTarget::Label(f1, l1), o1),
+                StaticConst::Addr(RelocTarget::Label(f2, l2), o2),
+            ) if f1 == f2 => {
+                if l1 == l2 {
+                    Some(StaticConst::Int(o1.checked_sub(o2)?))
+                } else {
+                    Some(StaticConst::LabelDiff {
+                        func: f1,
+                        lhs: l1,
+                        rhs: l2,
+                        addend: o1.checked_sub(o2)?,
+                    })
                 }
-                (
-                    IBinOp::Sub,
-                    StaticConst::LabelDiff { func, lhs, rhs, addend },
-                    StaticConst::Int(c),
-                ) => {
-                    Some(StaticConst::LabelDiff { func, lhs, rhs, addend: addend.checked_sub(c)? })
-                }
-                (
-                    IBinOp::Sub,
-                    StaticConst::Addr(RelocTarget::Label(f1, l1), o1),
-                    StaticConst::Addr(RelocTarget::Label(f2, l2), o2),
-                ) if f1 == f2 => {
-                    if l1 == l2 {
-                        Some(StaticConst::Int(o1.checked_sub(o2)?))
-                    } else {
-                        Some(StaticConst::LabelDiff {
-                            func: f1,
-                            lhs: l1,
-                            rhs: l2,
-                            addend: o1.checked_sub(o2)?,
-                        })
-                    }
-                }
-                (_, StaticConst::Int(l), StaticConst::Int(r)) => known(ConstVal::Known(l).int_bin(
-                    ConstVal::Known(r),
-                    *op,
-                    e.ty().int()?,
-                    rhs.ty().int()?,
-                    e.span(),
-                )),
-                _ => None,
             }
-        }
+            (_, StaticConst::Int(l), StaticConst::Int(r)) => known(ConstVal::Known(l).int_bin(
+                ConstVal::Known(r),
+                *op,
+                e.ty().int()?,
+                rhs.ty().int()?,
+                e.span(),
+            )),
+            _ => None,
+        },
         ValExprKind::Cmp { pred, lhs, rhs } => {
             known(ConstVal::Known(int(lhs)?).cmp(ConstVal::Known(int(rhs)?), *pred))
         }
@@ -15696,28 +15742,32 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
         }
         ValExprKind::Cond { cond, then, els } => {
             if truth(cond)? {
-                static_const(then, statics)
+                fold(then)
             } else {
-                static_const(els, statics)
+                fold(els)
             }
         }
+        ValExprKind::Load(place)
+            if probe.is_some_and(|p| p.fold_string_loads)
+                && !place.volatile()
+                && !place.atomic() =>
+        {
+            if let Some(StaticConst::Addr(RelocTarget::Global(id), offset)) =
+                static_place(place, statics, probe)
+                && statics[id].is_string_literal()
+            {
+                return fold_string_load(&statics[id], offset, e.ty().int()?);
+            }
+            fold_complex_part(place, statics)
+        }
         // a part of a complex constant (`(double) z`, `__real__ z`)
-        ValExprKind::Load(place) => match place.kind() {
-            PlaceKind::Member { base, offset } => match base.kind() {
-                PlaceKind::Agg(agg) => {
-                    let (_, re, im) = static_complex(agg, statics)?;
-                    Some(if *offset == 0 { re } else { im })
-                }
-                _ => None,
-            },
-            _ => None,
-        },
+        ValExprKind::Load(place) => fold_complex_part(place, statics),
         ValExprKind::BitOp { op, expr } => {
             let v = int(expr)?;
             let param_ty = expr.ty().int()?;
             Some(StaticConst::Int(Sema::eval_bit_op(*op, param_ty, v)?))
         }
-        ValExprKind::ComplexTest { expr, .. } => {
+        ValExprKind::ComplexTest { expr, .. } if !fenv => {
             let (_, re, im) = static_complex(expr, statics)?;
             let nonzero = |x| match x {
                 StaticConst::Int(x) => Some(x != 0),
@@ -15727,7 +15777,7 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
             };
             Some(StaticConst::Int((nonzero(re)? || nonzero(im)?) as i64))
         }
-        ValExprKind::ComplexCmp { ne, lhs, rhs, real } => {
+        ValExprKind::ComplexCmp { ne, lhs, rhs, real } if !fenv => {
             let parts = |o: &ComplexOperand| match o {
                 ComplexOperand::Real(v) => {
                     let zero = match real {
@@ -15735,7 +15785,7 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
                         ScalarTy::LongDouble => StaticConst::LongDouble(F80::from_f64(0.0)),
                         _ => StaticConst::Float(0.0),
                     };
-                    Some((static_const(v, statics)?, zero))
+                    Some((fold(v)?, zero))
                 }
                 ComplexOperand::Complex(e) => {
                     static_complex(e, statics).map(|(_, re, im)| (re, im))
@@ -15757,17 +15807,49 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
     }
 }
 
+fn fold_complex_part(place: &Place, statics: &IdTable<GlobalId, StaticObj>) -> Option<StaticConst> {
+    let PlaceKind::Member { base, offset } = place.kind() else {
+        return None;
+    };
+    let PlaceKind::Agg(agg) = base.kind() else {
+        return None;
+    };
+    let (_, re, im) = static_complex(agg, statics)?;
+    Some(if *offset == 0 { re } else { im })
+}
+
+fn fold_string_load(obj: &StaticObj, offset: i64, ty: IntTy) -> Option<StaticConst> {
+    let GlobalInit::Data { chunks, .. } = obj.init()? else {
+        return None;
+    };
+    let [DataChunk::Bytes(bytes)] = chunks.as_slice() else {
+        return None;
+    };
+    let start = usize::try_from(offset).ok()?;
+    let width = (ty.bits() / 8) as usize;
+    if obj.layout()?.align != width as u64 || !start.is_multiple_of(width) {
+        return None;
+    }
+    let mut word = [0; 8];
+    word[..width].copy_from_slice(bytes.get(start..start.checked_add(width)?)?);
+    Some(StaticConst::Int(ty.wrap().apply(i64::from_le_bytes(word))))
+}
+
 /// The address a place designates, if it is an address constant: a static
 /// object (not thread-local — a thread-local address is a run-time per-thread
 /// value, 6.6p9), `*p` / `p[i]` of an address constant `p`, or a member of
 /// either at its byte offset (`&s.m`, 6.6p9).
-fn static_place(place: &Place, statics: &IdTable<GlobalId, StaticObj>) -> Option<StaticConst> {
+fn static_place(
+    place: &Place,
+    statics: &IdTable<GlobalId, StaticObj>,
+    probe: Option<ConstantProbe>,
+) -> Option<StaticConst> {
     match place.kind() {
         PlaceKind::Static(id) => {
             (!statics[*id].thread_local()).then_some(StaticConst::Addr(RelocTarget::Global(*id), 0))
         }
-        PlaceKind::Deref(ptr) => static_const(ptr, statics),
-        PlaceKind::Member { base, offset } => match static_place(base, statics)? {
+        PlaceKind::Deref(ptr) => fold_const(ptr, statics, probe),
+        PlaceKind::Member { base, offset } => match static_place(base, statics, probe)? {
             StaticConst::Addr(id, off) => Some(StaticConst::Addr(
                 id,
                 off.checked_add(i64::try_from(*offset).ok()?)?,

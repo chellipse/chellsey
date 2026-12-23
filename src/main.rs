@@ -924,6 +924,7 @@ fn compile(
     // generation accepts nothing else.
     let mut sema = sema::Sema::new(mode)
         .with_diag(diag)
+        .with_optimization(options.optimization != OptimizationLevel::Disabled)
         .with_default_visibility(default_visibility)
         .with_no_builtin(no_builtin);
     let checked = match sema.analyze(ast) {
