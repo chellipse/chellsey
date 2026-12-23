@@ -16889,7 +16889,7 @@ fn same_content(a: &RecordRef, b: &RecordRef) -> bool {
 fn place_bit_field(start: u128, width: u32, ty: &CType, size: u64) -> (u64, BitField) {
     let first = (start / 8) as u64;
     let last = ((start + u128::from(width) - 1) / 8) as u64;
-    let (offset, bytes) = [1, 2, 4, 8]
+    let (offset, bytes) = [1, 2, 4, 8, 16]
         .into_iter()
         .find(|s| first / s == last / s)
         .map(|s| (first / s * s, s))
@@ -16924,7 +16924,8 @@ impl NarrowBits {
             0..=8 => IntTy::UChar,
             9..=16 => IntTy::UShort,
             17..=32 => IntTy::UInt,
-            _ => IntTy::ULong,
+            33..=64 => IntTy::ULong,
+            _ => IntTy::UInt128,
         })
     }
 }
@@ -18116,11 +18117,26 @@ fn static_image(
             let Some(StaticConst::Int(raw)) = static_const(v, statics) else {
                 return Err(not_constant(v.span()));
             };
-            // a unit may be nine bytes
-            let field = u128::from(bits.mask()) << bits.shift;
-            let placed = (u128::from(raw as u64) << bits.shift) & field;
+            // A unit may be up to 17 bytes (a packed 128-bit field starting
+            // mid-byte): split the shifted mask and value across the low 16
+            // bytes (`u128`) and an optional 17th byte (`u8`).
+            let mask = bits.mask_128();
+            let val = (raw as u128) & mask;
+            let shift = bits.shift;
+            let field_lo = mask << shift;
+            let placed_lo = val << shift;
+            let (field_hi, placed_hi) = if shift > 0 && shift + bits.width > 128 {
+                let r = 128 - shift;
+                ((mask >> r) as u8, (val >> r) as u8)
+            } else {
+                (0u8, 0u8)
+            };
             for i in 0..u64::from(bits.size) {
-                let m = (field >> (8 * i)) as u8;
+                let (m, b) = if i < 16 {
+                    ((field_lo >> (8 * i)) as u8, (placed_lo >> (8 * i)) as u8)
+                } else {
+                    (field_hi, placed_hi)
+                };
                 if m == 0 {
                     continue;
                 }
@@ -18135,7 +18151,7 @@ fn static_image(
                     relocs.remove(&r);
                 }
                 let old = sparse.get(&at).copied().unwrap_or(0);
-                let new = (old & !m) | ((placed >> (8 * i)) as u8 & m);
+                let new = (old & !m) | (b & m);
                 if new == 0 {
                     sparse.remove(&at);
                 } else {

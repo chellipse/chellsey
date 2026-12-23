@@ -1754,6 +1754,271 @@ impl<'a> FnGen<'a> {
         self.extend_bits(items, val, bits, span)
     }
 
+    fn ibin128(
+        &mut self,
+        items: &mut Vec<Item>,
+        op: IBinOp,
+        lhs: Value,
+        rhs: Value,
+        span: &Span,
+    ) -> Value {
+        let dst = self.new_temp();
+        self.emit(
+            items,
+            InstKind::IBin { dst, op, lhs, rhs, ty: Type::I128, flags: UbFlags::default() },
+            span,
+        );
+        Value::Temp(dst)
+    }
+
+    fn zext_to_128(&mut self, items: &mut Vec<Item>, val: Value, span: &Span) -> Value {
+        if let Value::Const(c) = val {
+            return Value::I128Const(i128::from(c as u64));
+        }
+        let dst = self.new_temp();
+        self.emit(
+            items,
+            InstKind::Convert { dst, kind: CastKind::Zext64To128, val },
+            span,
+        );
+        Value::Temp(dst)
+    }
+
+    fn trunc_from_128(&mut self, items: &mut Vec<Item>, val: Value, span: &Span) -> Value {
+        if let Value::I128Const(c) = val {
+            return Value::Const(c as i64);
+        }
+        let dst = self.new_temp();
+        self.emit(
+            items,
+            InstKind::Convert { dst, kind: CastKind::Trunc128To64, val },
+            span,
+        );
+        Value::Temp(dst)
+    }
+
+    fn extend_bits_128(
+        &mut self,
+        items: &mut Vec<Item>,
+        val: Value,
+        bits: BitField,
+        span: &Span,
+    ) -> Value {
+        if let Value::I128Const(c) = val {
+            return Value::I128Const(bits.truncate_128(c));
+        }
+        let up = 128 - bits.width;
+        if up == 0 {
+            return val;
+        }
+        let high = self.ibin128(items, IBinOp::Shl, val, Value::Const(i64::from(up)), span);
+        let down = if bits.signed {
+            IBinOp::AShr
+        } else {
+            IBinOp::LShr
+        };
+        self.ibin128(items, down, high, Value::Const(i64::from(up)), span)
+    }
+
+    fn load_unit_128(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        bits: BitField,
+        volatile: bool,
+        span: &Span,
+    ) -> Value {
+        if bits.size == 16 {
+            let dst = self.new_temp();
+            self.emit(
+                items,
+                InstKind::LoadPtr { dst, addr, ty: Type::I128, signed: false, volatile },
+                span,
+            );
+            return Value::Temp(dst);
+        }
+        let mut unit = None;
+        for (at, ty) in bits.pieces() {
+            let addr = self.offset_addr(items, addr, at, span);
+            let dst = self.new_temp();
+            let kind = InstKind::LoadPtr { dst, addr, ty, signed: false, volatile };
+            self.emit(items, kind, span);
+            let piece = self.zext_to_128(items, Value::Temp(dst), span);
+            unit = Some(match unit {
+                None => piece,
+                Some(low) => {
+                    let shift = Value::Const(8 * at as i64);
+                    let high = self.ibin128(items, IBinOp::Shl, piece, shift, span);
+                    self.ibin128(items, IBinOp::Or, low, high, span)
+                }
+            });
+        }
+        unit.expect("a bit-field's unit has a byte")
+    }
+
+    fn load_seventeen(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        volatile: bool,
+        span: &Span,
+    ) -> (Value, Value) {
+        let lo = self.new_temp();
+        self.emit(
+            items,
+            InstKind::LoadPtr { dst: lo, addr, ty: Type::I128, signed: false, volatile },
+            span,
+        );
+        let hi_addr = self.offset_addr(items, addr, 16, span);
+        let hi = self.new_temp();
+        self.emit(
+            items,
+            InstKind::LoadPtr { dst: hi, addr: hi_addr, ty: Type::I8, signed: false, volatile },
+            span,
+        );
+        (Value::Temp(lo), Value::Temp(hi))
+    }
+
+    fn write_seventeen(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        val: Value,
+        bits: BitField,
+        volatile: bool,
+        span: &Span,
+    ) {
+        let (lo, hi64) = self.load_seventeen(items, addr, volatile, span);
+        let keep = Value::I128Const(((1u128 << bits.shift) - 1) as i128);
+        let shift = Value::Const(i64::from(bits.shift));
+        let kept = self.ibin128(items, IBinOp::And, lo, keep, span);
+        let placed = self.ibin128(items, IBinOp::Shl, val, shift, span);
+        let lo = self.ibin128(items, IBinOp::Or, kept, placed, span);
+        let high_mask = (1i64 << (bits.shift + bits.width - 128)) - 1;
+        let kept_hi = self.ibin64(items, IBinOp::And, hi64, Value::Const(!high_mask), span);
+        let rest = Value::Const(i64::from(128 - bits.shift));
+        let high = self.ibin128(items, IBinOp::LShr, val, rest, span);
+        let high = self.trunc_from_128(items, high, span);
+        let high = self.ibin64(items, IBinOp::And, high, Value::Const(high_mask), span);
+        let hi = self.ibin64(items, IBinOp::Or, kept_hi, high, span);
+        self.emit(
+            items,
+            InstKind::StorePtr { addr, val: lo, ty: Type::I128, volatile },
+            span,
+        );
+        let hi_addr = self.offset_addr(items, addr, 16, span);
+        self.emit(
+            items,
+            InstKind::StorePtr { addr: hi_addr, val: hi, ty: Type::I8, volatile },
+            span,
+        );
+    }
+
+    fn read_bits_128(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        bits: BitField,
+        volatile: bool,
+        span: &Span,
+    ) -> Value {
+        let (unit, shift) = if bits.size == 17 {
+            let (lo, hi64) = self.load_seventeen(items, addr, volatile, span);
+            let hi = self.zext_to_128(items, hi64, span);
+            let rest = Value::Const(i64::from(128 - bits.shift));
+            let low = self.ibin128(
+                items,
+                IBinOp::LShr,
+                lo,
+                Value::Const(i64::from(bits.shift)),
+                span,
+            );
+            let high = self.ibin128(items, IBinOp::Shl, hi, rest, span);
+            (self.ibin128(items, IBinOp::Or, low, high, span), 0)
+        } else {
+            (
+                self.load_unit_128(items, addr, bits, volatile, span),
+                bits.shift,
+            )
+        };
+        let top = 128 - shift - bits.width;
+        let high = if top == 0 {
+            unit
+        } else {
+            self.ibin128(items, IBinOp::Shl, unit, Value::Const(i64::from(top)), span)
+        };
+        let down = 128 - bits.width;
+        if down == 0 {
+            return high;
+        }
+        let op = if bits.signed {
+            IBinOp::AShr
+        } else {
+            IBinOp::LShr
+        };
+        self.ibin128(items, op, high, Value::Const(i64::from(down)), span)
+    }
+
+    fn write_bits_128(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        val: Value,
+        bits: BitField,
+        volatile: bool,
+        span: &Span,
+    ) -> Value {
+        if bits.size == 17 {
+            self.write_seventeen(items, addr, val, bits, volatile, span);
+            return self.extend_bits_128(items, val, bits, span);
+        }
+        let unit_bits = u32::from(bits.size) * 8;
+        let merged = if bits.width == unit_bits {
+            val
+        } else {
+            let mask = bits.mask_128();
+            let keep = !(mask << bits.shift) as i128;
+            let unit = self.load_unit_128(items, addr, bits, volatile, span);
+            let cleared = self.ibin128(items, IBinOp::And, unit, Value::I128Const(keep), span);
+            let field = self.ibin128(
+                items,
+                IBinOp::And,
+                val,
+                Value::I128Const(mask as i128),
+                span,
+            );
+            let shift = Value::Const(i64::from(bits.shift));
+            let placed = self.ibin128(items, IBinOp::Shl, field, shift, span);
+            self.ibin128(items, IBinOp::Or, cleared, placed, span)
+        };
+        if bits.size == 16 {
+            self.emit(
+                items,
+                InstKind::StorePtr { addr, val: merged, ty: Type::I128, volatile },
+                span,
+            );
+        } else {
+            for (at, ty) in bits.pieces() {
+                let piece_addr = self.offset_addr(items, addr, at, span);
+                let shifted = if at == 0 {
+                    merged
+                } else {
+                    self.ibin128(
+                        items,
+                        IBinOp::LShr,
+                        merged,
+                        Value::Const(8 * at as i64),
+                        span,
+                    )
+                };
+                let piece = self.trunc_from_128(items, shifted, span);
+                let kind = InstKind::StorePtr { addr: piece_addr, val: piece, ty, volatile };
+                self.emit(items, kind, span);
+            }
+        }
+        self.extend_bits_128(items, val, bits, span)
+    }
+
     fn read_place(
         &mut self,
         items: &mut Vec<Item>,
@@ -1770,9 +2035,19 @@ impl<'a> FnGen<'a> {
                 Value::Temp(self.load(items, *local, ty, span))
             }
             HirPlace::Bits(addr, bits) => {
-                let v = self.read_bits(items, *addr, *bits, volatile, span);
-                let wide = ScalarTy::Int(IntTy::LongLong);
-                self.apply_conv(items, v, wide, ty.wrap(), span)
+                if ty.machine_ty() == Type::I128 || bits.width > 64 || bits.size > 9 {
+                    let v = self.read_bits_128(items, *addr, *bits, volatile, span);
+                    let wide = ScalarTy::Int(if bits.signed {
+                        IntTy::Int128
+                    } else {
+                        IntTy::UInt128
+                    });
+                    self.apply_conv(items, v, wide, wide.conversion(ty), span)
+                } else {
+                    let v = self.read_bits(items, *addr, *bits, volatile, span);
+                    let wide = ScalarTy::Int(IntTy::LongLong);
+                    self.apply_conv(items, v, wide, ty.wrap(), span)
+                }
             }
             _ => {
                 let addr = self.place_addr(items, place, span);
@@ -1820,6 +2095,9 @@ impl<'a> FnGen<'a> {
                 self.store(items, *local, val, ty, span)
             }
             HirPlace::Bits(addr, bits) => {
+                if ty == Type::I128 || bits.width > 64 || bits.size > 9 {
+                    return self.write_bits_128(items, *addr, val, *bits, volatile, span);
+                }
                 let stored = self.write_bits(items, *addr, val, *bits, volatile, span);
                 // back to the declared type's width (its value is unchanged)
                 let kind = match (ty, bits.signed) {
@@ -2524,7 +2802,11 @@ impl<'a> FnGen<'a> {
                     let val = self.val(items, value);
                     let offset = Value::Const(*offset as i64);
                     let addr = self.local_offset_addr(items, local, offset, span);
-                    self.write_bits(items, addr, val, *bits, volatile, span);
+                    if value.ty().machine_ty() == Type::I128 || bits.width > 64 || bits.size > 9 {
+                        self.write_bits_128(items, addr, val, *bits, volatile, span);
+                    } else {
+                        self.write_bits(items, addr, val, *bits, volatile, span);
+                    }
                 }
                 // a structure or union value, copied whole
                 InitValue::Agg(value) => {
@@ -3596,6 +3878,25 @@ impl<'a> FnGen<'a> {
                 let exp = self.val(items, expected);
                 let des = self.val(items, desired);
                 let mty = expected.ty().machine_ty();
+                if !lock_free_size(mty.size()) {
+                    let exp_buf = self.scalar_buf(items, exp, expected.ty(), span);
+                    let des_buf = self.scalar_buf(items, des, desired.ty(), span);
+                    let seq = atomic_order_arg(AtomicOrder::SeqCst);
+                    let ok = self
+                        .libatomic_call(
+                            items,
+                            LibAtomicFn::CompareExchange,
+                            mty.size(),
+                            &[addr, exp_buf, des_buf, seq, seq],
+                            span,
+                        )
+                        .expect("bool result");
+                    return if *return_bool {
+                        ok
+                    } else {
+                        self.load_ptr_raw(items, exp_buf, mty, span)
+                    };
+                }
                 let signed = expected.ty().is_signed();
                 let obs = self.new_temp();
                 self.emit(
@@ -5108,6 +5409,9 @@ impl<'a> FnGen<'a> {
         let raw_v = self.val(items, val);
         let v = self.scale_index(items, raw_v, scale, span);
         let mty = ty.machine_ty();
+        if !lock_free_size(mty.size()) {
+            return self.generic_atomic_rmw(items, addr, v, op, ty, fetch_first, order, span);
+        }
         let signed = ty.is_signed();
         if op != AtomicFetchOp::Nand && ty != ScalarTy::Int(IntTy::Bool) {
             let (rmw_op, ibin) = match op {
@@ -5271,9 +5575,12 @@ impl<'a> FnGen<'a> {
         };
         let place = self.place(items, lhs, span);
         let addr = self.place_addr(items, &place, span);
-        // Direct RMW fast path for integer add/sub/and/or/xor (excluding `_Bool`)
-        // and pointer `+=`/`-=`/`++`/`--`.
-        if !ty.is_float() && ty != ScalarTy::Int(IntTy::Bool) {
+        // Direct RMW fast path for lock-free integer add/sub/and/or/xor
+        // (excluding `_Bool`) and pointer `+=`/`-=`/`++`/`--`.
+        if !ty.is_float()
+            && ty != ScalarTy::Int(IntTy::Bool)
+            && lock_free_size(ty.machine_ty().size())
+        {
             let direct = match op {
                 UpdateOp::Int { op: ibin, .. } => match ibin {
                     IBinOp::Add => Some((AtomicRmwOp::Add, operand)),
@@ -5456,7 +5763,7 @@ impl<'a> FnGen<'a> {
         let exp = self.place_addr(items, &HirPlace::Slot(exp_slot), span);
         let seq = atomic_order_arg(AtomicOrder::SeqCst);
         self.libatomic_call(items, LibAtomicFn::Load, size, &[addr, exp, seq], span);
-        let env = self.hold_atomic_fenv(items, span);
+        let env = matches!(op, UpdateOp::Float { .. }).then(|| self.hold_atomic_fenv(items, span));
 
         let loop_id = self.new_region_id();
         let mut body = Vec::new();
@@ -5479,7 +5786,9 @@ impl<'a> FnGen<'a> {
         self.store(&mut then_items, res_slot, out_val, mty, span);
         then_items.push(Item::Break(loop_id));
         let mut els_items = Vec::new();
-        self.atomic_fenv(&mut els_items, AtomicFenv::Clear, env, span);
+        if let Some(env) = env {
+            self.atomic_fenv(&mut els_items, AtomicFenv::Clear, env, span);
+        }
         let if_id = self.new_region_id();
         body.push(Item::Region(Region {
             id: if_id,
@@ -5491,7 +5800,81 @@ impl<'a> FnGen<'a> {
             kind: RegionKind::Loop { body },
             span: span.clone(),
         }));
-        self.atomic_fenv(items, AtomicFenv::Update, env, span);
+        if let Some(env) = env {
+            self.atomic_fenv(items, AtomicFenv::Update, env, span);
+        }
+        Value::Temp(self.load(items, res_slot, ty, span))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generic_atomic_rmw(
+        &mut self,
+        items: &mut Vec<Item>,
+        addr: Value,
+        v: Value,
+        op: AtomicFetchOp,
+        ty: ScalarTy,
+        fetch_first: bool,
+        order: AtomicOrder,
+        span: &Span,
+    ) -> Value {
+        let layout = Self::scalar_layout(ty);
+        let size = layout.size as usize;
+        let mty = ty.machine_ty();
+        let addr_slot = self.new_local(Type::Ptr, false);
+        let val_slot = self.new_local(mty, false);
+        let res_slot = self.new_local(mty, false);
+        let exp_slot = self.new_local(agg_storage_ty(layout), false);
+        let des_slot = self.new_local(agg_storage_ty(layout), false);
+        self.store(items, addr_slot, addr, Type::Ptr, span);
+        self.store(items, val_slot, v, mty, span);
+        let exp = self.place_addr(items, &HirPlace::Slot(exp_slot), span);
+        let relaxed = atomic_order_arg(AtomicOrder::Relaxed);
+        self.libatomic_call(items, LibAtomicFn::Load, size, &[addr, exp, relaxed], span);
+
+        let loop_id = self.new_region_id();
+        let mut body = Vec::new();
+        let l_addr = Value::Temp(self.load(&mut body, addr_slot, ScalarTy::Ptr, span));
+        let l_val = Value::Temp(self.load(&mut body, val_slot, ty, span));
+        let exp = self.place_addr(&mut body, &HirPlace::Slot(exp_slot), span);
+        let des = self.place_addr(&mut body, &HirPlace::Slot(des_slot), span);
+        let cur = self.load_ptr_raw(&mut body, exp, mty, span);
+        let next = match op {
+            AtomicFetchOp::Add => self.emit_int_bin(&mut body, IBinOp::Add, cur, l_val, ty, span),
+            AtomicFetchOp::Sub => self.emit_int_bin(&mut body, IBinOp::Sub, cur, l_val, ty, span),
+            AtomicFetchOp::And => self.emit_int_bin(&mut body, IBinOp::And, cur, l_val, ty, span),
+            AtomicFetchOp::Or => self.emit_int_bin(&mut body, IBinOp::Or, cur, l_val, ty, span),
+            AtomicFetchOp::Xor => self.emit_int_bin(&mut body, IBinOp::Xor, cur, l_val, ty, span),
+            AtomicFetchOp::Nand => {
+                let a = self.emit_int_bin(&mut body, IBinOp::And, cur, l_val, ty, span);
+                let all_ones = if mty == Type::I128 {
+                    Value::I128Const(-1)
+                } else {
+                    Value::Const(-1)
+                };
+                self.emit_int_bin(&mut body, IBinOp::Xor, a, all_ones, ty, span)
+            }
+        };
+        self.store_ptr_raw(&mut body, des, next, mty, span);
+        let args = [l_addr, exp, des, atomic_order_arg(order), relaxed];
+        let ok = self
+            .libatomic_call(&mut body, LibAtomicFn::CompareExchange, size, &args, span)
+            .expect("bool result");
+        let mut then_items = Vec::new();
+        let out_val = if fetch_first { cur } else { next };
+        self.store(&mut then_items, res_slot, out_val, mty, span);
+        then_items.push(Item::Break(loop_id));
+        let if_id = self.new_region_id();
+        body.push(Item::Region(Region {
+            id: if_id,
+            kind: RegionKind::If { cond: ok, then: then_items, els: Vec::new() },
+            span: span.clone(),
+        }));
+        items.push(Item::Region(Region {
+            id: loop_id,
+            kind: RegionKind::Loop { body },
+            span: span.clone(),
+        }));
         Value::Temp(self.load(items, res_slot, ty, span))
     }
 

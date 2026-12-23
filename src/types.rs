@@ -365,19 +365,29 @@ pub struct BitField {
 
 impl BitField {
     /// The accesses that make up the unit, low bytes first: one for a
-    /// power-of-two size, else the power-of-two pieces of its bytes, each
-    /// as its byte offset within the unit and its type.
+    /// power-of-two size up to 8, else greedy power-of-two pieces (`<= 8`
+    /// bytes each) as `(byte_offset, Type)`.
     pub fn pieces(self) -> impl Iterator<Item = (u64, Type)> {
         let mut at = 0u64;
-        [Type::I64, Type::I32, Type::I16, Type::I8]
-            .into_iter()
-            .filter_map(move |ty| {
-                let size = ty.size() as u64;
-                (u64::from(self.size) - at >= size).then(|| {
-                    at += size;
-                    (at - size, ty)
-                })
-            })
+        let total = u64::from(self.size);
+        std::iter::from_fn(move || {
+            let rem = total - at;
+            if rem == 0 {
+                return None;
+            }
+            let ty = if rem >= 8 {
+                Type::I64
+            } else if rem >= 4 {
+                Type::I32
+            } else if rem >= 2 {
+                Type::I16
+            } else {
+                Type::I8
+            };
+            let off = at;
+            at += ty.size() as u64;
+            Some((off, ty))
+        })
     }
 
     /// The field's value bits, right-aligned.
