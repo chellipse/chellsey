@@ -357,6 +357,9 @@ pub struct FuncSig {
     pub(crate) nonnull_params: crate::types::FxHashSet<u32>,
     // `format(kind, fmt, first)` / `format_arg(n)` from any declaration.
     pub(crate) format_attr: Option<FormatAttr>,
+    // `nodiscard` / `warn_unused_result` from any declaration: the
+    // attribute name, for the discarded-call warning (sema).
+    pub(crate) nodiscard: Option<&'static str>,
     pub(crate) format_arg_params: crate::types::FxHashSet<u32>,
     span: Span,
 }
@@ -735,6 +738,7 @@ impl ProgramInfo {
             nonnull_all: false,
             nonnull_params: Default::default(),
             format_attr: None,
+            nodiscard: None,
             format_arg_params: Default::default(),
             span,
         });

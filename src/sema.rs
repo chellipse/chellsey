@@ -1200,6 +1200,9 @@ pub struct Sema {
     // survives dead-code elimination, so those diagnostics (only)
     // suppress here; other diagnostics are front-end and still fire.
     dead: usize,
+    // Inside a `(void)` cast: a discarded `nodiscard` call there is
+    // explicitly silenced, as gcc does.
+    nodiscard_suppress: usize,
     scopes: OrdinaryScopes,
     // Function entities across the translation unit by C identifier
     // (N3220 6.2.2p5, 6.2.7p2): every declaration of a name denotes one
@@ -2264,6 +2267,25 @@ impl Sema {
         }
     }
 
+    // `nodiscard` (either spelling) or `warn_unused_result` over a
+    // specifier run and declarator suffixes.
+    fn nodiscard_attr(attrs: &[ast::Attr], suffix: &[ast::Attr]) -> Option<&'static str> {
+        attrs.iter().chain(suffix).find_map(|attr| {
+            // gcc ignores the `__attribute__((nodiscard))` spelling;
+            // the standard and `gnu::` scoped forms are the ones that warn.
+            if attr.name == "nodiscard"
+                && (attr.standard_name().is_some()
+                    || matches!(attr.prefix.as_deref(), Some("gnu" | "__gnu__")))
+            {
+                Some("nodiscard")
+            } else if Self::is_gnu_attr(attr, "warn_unused_result") {
+                Some("warn_unused_result")
+            } else {
+                None
+            }
+        })
+    }
+
     fn warn_deprecated(&mut self, span: Span, name: &str, msg: &Option<String>) {
         let suffix = match msg {
             Some(msg) => format!(": {msg}"),
@@ -2972,6 +2994,9 @@ impl Sema {
         }
         func.error_attr = error_attr;
         func.warning_attr = warning_attr;
+        if func.nodiscard.is_none() {
+            func.nodiscard = Self::nodiscard_attr(&header.attrs, &header.func_attrs);
+        }
         func.nonnull_all |= nonnull_all;
         func.nonnull_params.extend(nonnull_params);
         if format_attr.is_some() {
@@ -8139,7 +8164,45 @@ impl Sema {
     }
 
     /// Check an expression evaluated strictly for its side effects (N3220 6.3.2.2).
+    // Warn on a call to a `nodiscard`/`warn_unused_result` function
+    // whose result is discarded here (a statement, a comma operand):
+    // casts to void do not recurse, so `(void)f()` stays silent.
+    fn check_discarded_nodiscard(&mut self, expr: &Expr) {
+        if self.nodiscard_suppress > 0 {
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Call { callee, .. } => {
+                let name_id = match &callee.kind {
+                    ExprKind::Ident { name } => Some((name.clone(), name.as_str())),
+                    ExprKind::AddrOf { expr: inner } => match &inner.kind {
+                        ExprKind::Ident { name } => Some((name.clone(), name.as_str())),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let hit = name_id.and_then(|(owned, name)| match self.scopes.lookup(name) {
+                    Some(ScopeEntry::Func { id, .. }) => {
+                        self.info.funcs()[*id].nodiscard.map(|a| (owned, a))
+                    }
+                    _ => None,
+                });
+                if let Some((name, attr)) = hit {
+                    self.warn(
+                        expr.span.clone(),
+                        format!(
+                            "ignoring return value of `{name}`, declared with attribute `{attr}`"
+                        ),
+                    );
+                }
+            }
+            ExprKind::Comma { rhs, .. } => self.check_discarded_nodiscard(rhs),
+            _ => {}
+        }
+    }
+
     fn check_void(&mut self, expr: Expr) -> Result<CheckedVoid> {
+        self.check_discarded_nodiscard(&expr);
         match self.check_maybe_void(expr)? {
             CheckedOptVal::Void(v) => Ok(v),
             CheckedOptVal::Agg(a) => {
@@ -12696,7 +12759,10 @@ impl Sema {
         }
         // a cast to `void` discards its operand's value, if any (6.3.2.2)
         if *ty.unqual_top() == CType::Void {
-            let inner = self.check_void(inner)?;
+            self.nodiscard_suppress += 1;
+            let inner = self.check_void(inner);
+            self.nodiscard_suppress -= 1;
+            let inner = inner?;
             return Ok(CheckedOptVal::Void(CheckedVoid {
                 expr: VoidExpr::cast(inner.expr, span),
                 const_void: ConstVoid::NotIce,

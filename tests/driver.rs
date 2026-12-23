@@ -1378,6 +1378,49 @@ fn format_and_nonnull_warnings_agree_with_gcc_over_corpus() {
 }
 
 #[test]
+fn nodiscard_warns_on_discarded_calls() {
+    let s = Scratch::new("nodiscard");
+    s.write(
+        "n.c",
+        "[[nodiscard]] int f(void);\n\
+         __attribute__((warn_unused_result)) int g(void);\n\
+         void t(void) {\n\
+         \tf();\n\
+         \tg();\n\
+         \t(void)f();\n\
+         \tint x = g();\n\
+         \t(void)x;\n\
+         }\n\
+         int f(void) { return 0; }\n\
+         int g(void) { return 0; }\n\
+         int main(void) { t(); return f() + g(); }\n",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .current_dir(&s.0)
+        .args(["--std=c23", "-c", "n.c", "-o", "n.o"])
+        .output()
+        .expect("execute compiler");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        err.matches("ignoring return value of `f`, declared with attribute `nodiscard`")
+            .count(),
+        1,
+        "{err}"
+    );
+    assert_eq!(
+        err.matches("ignoring return value of `g`, declared with attribute `warn_unused_result`")
+            .count(),
+        1,
+        "{err}"
+    );
+}
+
+#[test]
 fn pedantic_diagnostics_and_warning_flags() {
     let s = Scratch::new("pedantic");
     let run_raw = |args: &[&str]| {
