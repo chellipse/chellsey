@@ -241,14 +241,9 @@ impl Parser {
         Ok(())
     }
 
-    /// Reject the not-yet-supported constructs that can start at the cursor
-    /// wherever a declaration, declarator, or expression may continue: `asm`.
+    /// Reject not-yet-supported syntax if any starts at the cursor.
     fn reject_tbd_syntax(&self) -> Result<()> {
-        let msg = match self.peek().map(|t| &t.kind) {
-            Ok(TokenKind::Kw(Kw::asm)) => "`asm` is not yet supported (TBD)",
-            _ => return Ok(()),
-        };
-        Err(self.error(msg))
+        Ok(())
     }
 
     // ----- attributes (6.7.13, GNU `__attribute__`) -------------------------
@@ -562,6 +557,94 @@ impl Parser {
         Ok(out)
     }
 
+    /// One or more adjacent plain string literals for an `asm` template or
+    /// operand string (GCC rejects wide/UTF-prefixed literals here).
+    fn parse_asm_string(&mut self) -> Result<String> {
+        let mut out = String::new();
+        let mut seen = false;
+        while let TokenKind::StrLit { value: part, enc } = &self.peek()?.kind {
+            if *enc != StrEnc::Plain {
+                return Err(self.error("wide string literal is not allowed in `asm`"));
+            }
+            out.push_str(&String::from_utf8_lossy(part));
+            seen = true;
+            self.consume(1);
+        }
+        if !seen {
+            return Err(self.error("expected a string literal in `asm`"));
+        }
+        Ok(out)
+    }
+
+    fn parse_file_asm(&mut self) -> Result<ExtDecl> {
+        let lo = self.cursor;
+        self.consume(1); // `asm`
+        if matches!(
+            self.peek().map(|t| &t.kind),
+            Ok(TokenKind::Kw(Kw::volatile | Kw::inline | Kw::goto))
+        ) {
+            return Err(self.error("qualifiers are not allowed on file-scope `asm`"));
+        }
+        self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+        let template = self.parse_asm_string()?;
+        if matches!(
+            self.peek().map(|t| &t.kind),
+            Ok(TokenKind::Punct(Punct::Colon | Punct::ColonColon))
+        ) {
+            return Err(self.error("extended `asm` is not allowed at file scope"));
+        }
+        self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+        self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
+        Ok(ExtDecl {
+            kind: ExtDeclKind::FileAsm { template },
+            span: self.spanned(lo),
+        })
+    }
+
+    fn parse_asm_stmt(&mut self) -> Result<Stmt> {
+        let lo = self.cursor;
+        self.consume(1); // `asm`
+        let mut volatile = false;
+        let mut inline = false;
+        loop {
+            match self.peek().map(|t| &t.kind) {
+                Ok(TokenKind::Kw(Kw::volatile)) => {
+                    if volatile {
+                        return Err(self.error("duplicate `volatile` qualifier on `asm`"));
+                    }
+                    volatile = true;
+                    self.consume(1);
+                }
+                Ok(TokenKind::Kw(Kw::inline)) => {
+                    if inline {
+                        return Err(self.error("duplicate `inline` qualifier on `asm`"));
+                    }
+                    inline = true;
+                    self.consume(1);
+                }
+                Ok(TokenKind::Kw(Kw::goto)) => {
+                    return Err(self.error("`asm goto` is not yet supported (TBD)"));
+                }
+                _ => break,
+            }
+        }
+        self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+        let template = self.parse_asm_string()?;
+        if matches!(
+            self.peek().map(|t| &t.kind),
+            Ok(TokenKind::Punct(Punct::Colon | Punct::ColonColon))
+        ) {
+            return Err(self.error("extended `asm` is not yet supported (TBD)"));
+        }
+        self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+        self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
+        Ok(Stmt {
+            kind: StmtKind::Asm(AsmStmt { template, extended: false, volatile, inline }),
+            attrs: Vec::new(),
+            span: self.spanned(lo),
+        })
+    }
+
     fn parse_ext_decl(&mut self) -> Result<ExtDecl> {
         let lo = self.cursor;
         // A bare `;` is an empty declaration (gcc accepts it with at
@@ -572,6 +655,15 @@ impl Parser {
                 kind: ExtDeclKind::AttrDecl(Vec::new()),
                 span: self.spanned(lo),
             });
+        }
+        if self.at(TokenKind::Kw(Kw::asm)) {
+            return self.parse_file_asm();
+        }
+        if self.at(TokenKind::Kw(Kw::extension))
+            && matches!(self.peek2().map(|t| &t.kind), Some(TokenKind::Kw(Kw::asm)))
+        {
+            self.consume(1);
+            return self.parse_file_asm();
         }
         if self.at(TokenKind::Kw(Kw::static_assert)) {
             let (expr, message) = self.parse_static_assert()?;
@@ -2319,6 +2411,7 @@ impl Parser {
                     StmtKind::Goto { label, id }
                 }
             }
+            TokenKind::Kw(Kw::asm) => return self.parse_asm_stmt(),
             // a labeled statement `ident : stmt`, told apart from an expression
             // statement by the `:` that follows the identifier (6.8.1).
             TokenKind::Ident { .. }

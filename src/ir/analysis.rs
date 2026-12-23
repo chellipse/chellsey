@@ -844,7 +844,12 @@ pub(crate) mod build {
                 no_inline: false,
                 inline: Default::default(),
             });
-            Program { decls, globals: IdTable::new(), funcs: vec![self.func] }
+            Program {
+                decls,
+                globals: IdTable::new(),
+                funcs: vec![self.func],
+                file_asm: vec![],
+            }
         }
     }
 }

@@ -20,8 +20,8 @@ use crate::diagnostic::Span;
 // import for HIR consumers.
 pub use crate::types::{
     AbiParam, AtomicOrder, AtomicRmwOp, CastKind, DataChunk, DataReloc, Effect, F80, FBinOp, FPred,
-    FpMode, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable,
-    LabelId, Linkage, NarrowInt, Signature, Signedness, Type, UbFlags,
+    FileAsm, FpMode, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdMap,
+    IdTable, InlineAsmMeta, LabelId, Linkage, NarrowInt, Signature, Signedness, Type, UbFlags,
 };
 
 /// A single-assignment temporary, `%n`.
@@ -92,6 +92,7 @@ impl Inst {
             | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::Trap
+            | InstKind::InlineAsm { .. }
             | InstKind::VaStart { .. }
             | InstKind::StackRestore { .. } => None,
         }
@@ -128,6 +129,7 @@ impl InstKind {
             InstKind::Call { .. }
             | InstKind::VaArg { .. }
             | InstKind::Trap
+            | InstKind::InlineAsm { .. }
             | InstKind::AtomicLoad { .. }
             | InstKind::AtomicStore { .. }
             | InstKind::AtomicXchg { .. }
@@ -288,6 +290,10 @@ pub enum InstKind {
     },
     // `trap` — `__builtin_unreachable`/`__builtin_trap` (ud2)
     Trap,
+    InlineAsm {
+        asm: Box<InlineAsmMeta>,
+        args: Vec<Value>,
+    },
     // Atomic 1/2/4/8-byte scalar memory operations and fences (C17 7.17).
     // Allowed types are `I8`, `I16`, `I32`, `I64`, `Ptr`.
     #[allow(dead_code)]
@@ -465,6 +471,7 @@ pub struct Program {
     pub decls: IdTable<FuncId, FuncDecl>,
     pub globals: IdTable<GlobalId, GlobalDecl>,
     pub funcs: Vec<Function>,
+    pub file_asm: Vec<FileAsm>,
 }
 
 // ----- textual form (--dump-hir) -------------------------------------------
@@ -715,6 +722,20 @@ fn fmt_inst(
         },
         InstKind::VaStart { ap } => write!(f, "va_start [{ap}]"),
         InstKind::Trap => write!(f, "trap"),
+        InstKind::InlineAsm { asm, args } => {
+            write!(f, "asm {:?}", asm.template)?;
+            if !args.is_empty() {
+                write!(f, " (")?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{a}")?;
+                }
+                write!(f, ")")?;
+            }
+            Ok(())
+        }
         InstKind::AtomicLoad { dst, addr, ty, signed, order } => {
             let ext = ext_label(*ty, *signed);
             write!(f, "{dst} = atomic_load {order} {ext}{ty} [{addr}]")

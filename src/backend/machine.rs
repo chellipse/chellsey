@@ -676,6 +676,8 @@ pub enum MInst {
     RepMovsb,
     // `ud2`: the `__builtin_unreachable` trap
     Ud2,
+    // Assembled inline assembly bytes with relocations and label fixups
+    RawAsm(Box<RawAsm>),
     // `mfence`: full memory barrier for seq_cst thread fences
     Mfence,
     // `xchg <width> ptr addr, reg`: implicit lock atomic exchange
@@ -803,6 +805,14 @@ pub struct EncodedData {
     pub size: usize,
     pub chunks: Vec<DataChunk>,
     pub relocs: Vec<DataRelocRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawAsm {
+    pub text: String,
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<Reloc>,
+    pub fixups: Vec<(usize, LabelId)>,
 }
 
 /// Selected machine code for a whole translation unit.
@@ -1088,6 +1098,21 @@ impl InstSink for Encoder {
             MInst::Ud2 => {
                 self.b(0x0F);
                 self.b(0x0B);
+            }
+            MInst::RawAsm(ref raw) => {
+                let base = self.out.len();
+                self.out.extend_from_slice(&raw.bytes);
+                for r in &raw.relocs {
+                    self.relocs.push(Reloc {
+                        offset: base + r.offset,
+                        symbol: r.symbol.clone(),
+                        kind: r.kind,
+                        addend: r.addend,
+                    });
+                }
+                for &(off, label) in &raw.fixups {
+                    self.fixups.push((base + off, label));
+                }
             }
             MInst::Mfence => {
                 self.out.extend_from_slice(&[0x0F, 0xAE, 0xF0]);
@@ -1892,6 +1917,9 @@ impl InstSink for AsmRenderer {
             MInst::Leave => self.out.push_str("leave"),
             MInst::RepMovsb => self.out.push_str("rep movsb"),
             MInst::Ud2 => self.out.push_str("ud2"),
+            MInst::RawAsm(raw) => {
+                let _ = write!(self.out, "#APP\n    {}\n    #NO_APP", raw.text);
+            }
             MInst::Mfence => self.out.push_str("mfence"),
             MInst::XchgMem { addr, reg, width } => {
                 let (size_name, r) = width_reg(*width, *reg);

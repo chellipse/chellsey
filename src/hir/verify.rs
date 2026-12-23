@@ -439,6 +439,7 @@ impl Checker<'_> {
                 }
                 self.define(*dst, ValShape::of_type(op.ty())?)
             }
+            InstKind::InlineAsm { .. } => Ok(()),
             InstKind::Alloca { dst, size, align } => {
                 if !align.is_power_of_two() || *align > crate::types::MAX_STACK_ALIGN {
                     return Err(format!("invalid alloca alignment {align}"));
@@ -677,6 +678,7 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::AtomicFence { .. }
         | InstKind::StackSave { .. }
         | InstKind::AddrGlobal { .. } => vec![],
+        InstKind::InlineAsm { args, .. } => args.iter().collect(),
         InstKind::Call { callee, args, .. } => match callee {
             Callee::Direct(..) | Callee::Symbol(..) => args.iter().collect(),
             Callee::Indirect { ptr, .. } => std::iter::once(ptr).chain(args).collect(),
@@ -714,6 +716,7 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::VaArg { .. }
         | InstKind::Inline { .. }
         | InstKind::Trap
+        | InstKind::InlineAsm { .. }
         | InstKind::Alloca { .. }
         | InstKind::StackSave { .. }
         | InstKind::StackRestore { .. }
@@ -781,7 +784,12 @@ mod tests {
             .map(|_| LocalDecl { ty: Type::I32, addr_taken: false, volatile: false })
             .collect();
         let f = Function { id, locals, temps: 8, addr_taken_labels: vec![], body };
-        Program { decls, globals: IdTable::new(), funcs: vec![f] }
+        Program {
+            decls,
+            globals: IdTable::new(),
+            file_asm: vec![],
+            funcs: vec![f],
+        }
     }
 
     #[test]
@@ -1008,6 +1016,7 @@ mod tests {
         let prog = Program {
             decls,
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 locals: vec![LocalDecl { ty: Type::I8, addr_taken: false, volatile: false }],
@@ -1083,6 +1092,7 @@ mod tests {
         let wrong_arity = Program {
             decls: decls.clone(),
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 locals: vec![],
@@ -1110,6 +1120,7 @@ mod tests {
         let missing_dst = Program {
             decls: decls.clone(),
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 locals: vec![],
@@ -1137,6 +1148,7 @@ mod tests {
         let wide_to_narrow = Program {
             decls: decls.clone(),
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 locals: vec![LocalDecl { ty: Type::I64, addr_taken: false, volatile: false }],
@@ -1177,6 +1189,7 @@ mod tests {
         let float_to_int = Program {
             decls: decls.clone(),
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 locals: vec![],
@@ -1204,6 +1217,7 @@ mod tests {
         let bad_param_local = Program {
             decls: decls.clone(),
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: ext,
                 locals: vec![
@@ -1221,6 +1235,7 @@ mod tests {
         let dup_def = Program {
             decls,
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![
                 Function {
                     id: f_id,
@@ -1298,6 +1313,7 @@ mod tests {
         Program {
             decls,
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function { id, locals, temps, addr_taken_labels: vec![], body }],
         }
     }
@@ -1348,6 +1364,7 @@ mod tests {
         Program {
             decls,
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function { id: f_id, locals, temps, addr_taken_labels: vec![], body }],
         }
     }

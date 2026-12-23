@@ -11,6 +11,8 @@ use std::marker::PhantomData;
 use std::ops::{Index, IndexMut};
 use std::str::FromStr;
 
+use crate::diagnostic::Span;
+
 /// A dense index into an `IdTable` or `IdMap`. Each name space defines its own
 /// newtype so an id from one name space cannot index another's table.
 pub trait Id: Copy + Eq + Hash {
@@ -2739,6 +2741,27 @@ impl Hasher for FxHasher {
 pub type FxBuildHasher = BuildHasherDefault<FxHasher>;
 pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 pub type FxHashSet<K> = HashSet<K, FxBuildHasher>;
+
+#[derive(Debug, Clone)]
+pub struct FileAsm {
+    pub template: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AsmClobbers {
+    pub memory: bool,
+    pub cc: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineAsmMeta {
+    pub template: String,
+    pub extended: bool,
+    pub volatile: bool,
+    pub inline: bool,
+    pub clobbers: AsmClobbers,
+}
 
 #[cfg(test)]
 mod tests {

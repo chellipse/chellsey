@@ -331,6 +331,13 @@ fn body_cost(func: &Function) -> usize {
         InstKind::Convert { kind, .. } if int_ext(*kind).is_some() => 0,
         InstKind::IBin { op: IBinOp::Add, ty: Type::Ptr, rhs, .. } if constant(rhs) => 0,
         InstKind::Call { args, .. } => 1 + args.len(),
+        InstKind::InlineAsm { asm, .. } => {
+            if asm.inline {
+                1
+            } else {
+                4
+            }
+        }
         InstKind::IBin { .. }
         | InstKind::ICmp { .. }
         | InstKind::FBin { .. }
@@ -708,7 +715,7 @@ mod tests {
             func.id = decls.push(decl);
             out.push(func);
         }
-        Program { decls, globals: IdTable::new(), funcs: out }
+        Program { decls, globals: IdTable::new(), funcs: out, file_asm: vec![] }
     }
 
     fn call(dst: Option<u32>, callee: usize, sig: &Signature, args: Vec<Value>) -> InstKind {

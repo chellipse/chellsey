@@ -638,6 +638,7 @@ pub fn select_program_cfg<C: CallConv<Reg = Reg>>(
     let undef_visibility = collect_undef_visibility(program);
     let data = select_data(&program.decls, &program.globals);
     let aliases = collect_aliases(program, &mut funcs);
+    super::asm::check_file_basic(&program.file_asm)?;
     Ok(MProgram { funcs, data, aliases, weak_undefined, undef_visibility })
 }
 
@@ -657,6 +658,7 @@ pub fn select_program_owned<C: CallConv<Reg = Reg>>(
     let undef_visibility = collect_undef_visibility(&program);
     let data = select_data_owned(&program.decls, &mut program.globals);
     let aliases = collect_aliases(&program, &mut funcs);
+    super::asm::check_file_basic(&program.file_asm)?;
     Ok(MProgram { funcs, data, aliases, weak_undefined, undef_visibility })
 }
 
@@ -1266,7 +1268,8 @@ fn vcfg_supported_inst(kind: &InstKind) -> bool {
         | InstKind::FrameAddr { .. }
         | InstKind::GlobalAddr { .. }
         | InstKind::Copy { .. }
-        | InstKind::Trap => true,
+        | InstKind::Trap
+        | InstKind::InlineAsm { .. } => true,
         // Scalar and aggregate callees alike: marshalling goes through the
         // same TransportPlan (stage/outgoing) whatever the argument kinds.
         InstKind::Call { .. } => true,
@@ -1427,6 +1430,13 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                     VInstKind::VaArg { dst: vdst(*dst, &classes), ap: operand(ap)?, param: *param }
                 }
                 InstKind::Trap => VInstKind::Trap,
+                InstKind::InlineAsm { asm, args } => VInstKind::InlineAsm {
+                    asm: asm.clone(),
+                    args: args
+                        .iter()
+                        .map(|arg| operand(arg))
+                        .collect::<Option<Vec<_>>>()?,
+                },
                 InstKind::AtomicLoad { dst, addr, ty, signed, order } => VInstKind::AtomicLoad {
                     dst: vdst(*dst, &classes),
                     addr: operand(addr)?,
@@ -4586,6 +4596,16 @@ impl VFuncSel<'_> {
                 code.push(MInst::Ud2);
                 Ok(())
             }
+            VInstKind::InlineAsm { asm, .. } => {
+                let assembled = super::asm::assemble_inline(&asm.template, span)?;
+                code.push(MInst::RawAsm(Box::new(super::machine::RawAsm {
+                    text: assembled.text,
+                    bytes: assembled.bytes,
+                    relocs: assembled.relocs,
+                    fixups: assembled.fixups,
+                })));
+                Ok(())
+            }
             VInstKind::AtomicLoad { dst, addr, ty, signed, .. } => {
                 use super::regalloc::AllocLoc;
                 let width = atomic_width(*ty, span)?;
@@ -6015,7 +6035,12 @@ mod tests {
             span: span(),
             label_blocks: vec![],
         };
-        let prog = Program { decls, globals: IdTable::new(), funcs: vec![func] };
+        let prog = Program {
+            decls,
+            globals: IdTable::new(),
+            file_asm: vec![],
+            funcs: vec![func],
+        };
         let machine = select_program_cfg(&prog, &SysV64, &CodegenMode::virtual_cfg())
             .expect("vcfg selection");
         let encoded = crate::backend::encode(machine);
@@ -6247,7 +6272,12 @@ mod tests {
             label_blocks: vec![],
             span: span(),
         };
-        let mut prog = Program { decls, globals: IdTable::new(), funcs: vec![func] };
+        let mut prog = Program {
+            decls,
+            globals: IdTable::new(),
+            file_asm: vec![],
+            funcs: vec![func],
+        };
         let frame_size = |prog: &Program| {
             select_program_with(prog, &SysV64).unwrap().funcs[0]
                 .frame_size()
@@ -6373,6 +6403,7 @@ mod tests {
         let prog = select_program(&Program {
             decls,
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![callee, caller],
         })
         .unwrap();
@@ -6450,8 +6481,13 @@ mod tests {
             span: span(),
             label_blocks: vec![],
         };
-        let prog =
-            select_program(&Program { decls, globals: IdTable::new(), funcs: vec![func] }).unwrap();
+        let prog = select_program(&Program {
+            decls,
+            globals: IdTable::new(),
+            file_asm: vec![],
+            funcs: vec![func],
+        })
+        .unwrap();
         assert_eq!(prog.funcs[0].frame_size().map(FrameSize::bytes), Some(16));
     }
 
@@ -6523,6 +6559,7 @@ mod tests {
         let prog = select_program(&Program {
             decls,
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![callee, caller],
         })
         .unwrap();
@@ -6606,8 +6643,13 @@ mod tests {
             span: span(),
             label_blocks: vec![],
         };
-        let prog =
-            select_program(&Program { decls, globals: IdTable::new(), funcs: vec![func] }).unwrap();
+        let prog = select_program(&Program {
+            decls,
+            globals: IdTable::new(),
+            file_asm: vec![],
+            funcs: vec![func],
+        })
+        .unwrap();
         let ext_count = prog.funcs[0]
             .insts
             .iter()
@@ -6743,8 +6785,13 @@ mod tests {
             span: span(),
             label_blocks: vec![],
         };
-        let prog =
-            select_program(&Program { decls, globals: IdTable::new(), funcs: vec![func] }).unwrap();
+        let prog = select_program(&Program {
+            decls,
+            globals: IdTable::new(),
+            file_asm: vec![],
+            funcs: vec![func],
+        })
+        .unwrap();
         let insts = &prog.funcs[0].insts;
         let sext_rdi = insts
             .iter()
@@ -6837,6 +6884,7 @@ mod tests {
         let sparse = Program {
             decls: decls.clone(),
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![huge_reg],
         };
         assert_eq!(
@@ -6866,6 +6914,7 @@ mod tests {
             select_program(&Program {
                 decls: decls.clone(),
                 globals: IdTable::new(),
+                file_asm: vec![],
                 funcs: vec![huge_agg],
             })
             .is_err()
@@ -6912,6 +6961,7 @@ mod tests {
         let with_data = Program {
             decls: decls.clone(),
             globals,
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -6962,6 +7012,7 @@ mod tests {
         let bad_slot = Program {
             decls: decls.clone(),
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -6984,6 +7035,7 @@ mod tests {
         let bad_arity = Program {
             decls,
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -7068,6 +7120,7 @@ mod tests {
         let prog = Program {
             decls,
             globals,
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -7132,7 +7185,7 @@ mod tests {
             func.id = decls.push(decl);
             out.push(func);
         }
-        Program { decls, globals: IdTable::new(), funcs: out }
+        Program { decls, globals: IdTable::new(), file_asm: vec![], funcs: out }
     }
 
     // Select, encode and link `prog` against a C `driver`, run the result

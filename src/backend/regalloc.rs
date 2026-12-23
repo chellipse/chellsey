@@ -416,6 +416,10 @@ pub enum VInstKind {
         param: AbiParam,
     },
     Trap,
+    InlineAsm {
+        asm: Box<crate::types::InlineAsmMeta>,
+        args: Vec<VOperand>,
+    },
     AtomicLoad {
         dst: VReg,
         addr: VOperand,
@@ -527,7 +531,8 @@ impl VInst {
             | VInstKind::Copy { .. }
             | VInstKind::VaStart { .. }
             | VInstKind::StackRestore { .. }
-            | VInstKind::Trap => None,
+            | VInstKind::Trap
+            | VInstKind::InlineAsm { .. } => None,
         }
     }
 
@@ -546,9 +551,8 @@ impl VInst {
                 ([Some(addr), Some(expected), Some(desired)], &[])
             }
             VInstKind::Copy { dst, src, .. } => ([Some(dst), Some(src), None], &[]),
-            VInstKind::Call { callee: VCalflee::Direct(..), args, .. } => {
-                ([None, None, None], args)
-            }
+            VInstKind::Call { callee: VCalflee::Direct(..), args, .. }
+            | VInstKind::InlineAsm { args, .. } => ([None, None, None], args),
             VInstKind::Call { callee: VCalflee::Indirect { ptr, .. }, args, .. } => {
                 ([Some(ptr), None, None], args)
             }
@@ -827,6 +831,7 @@ impl fmt::Display for VInstKind {
             Self::VaStart { ap } => write!(f, "va_start [{ap}]"),
             Self::VaArg { dst, ap, param } => write!(f, "{dst} = va_arg {param} [{ap}]"),
             Self::Trap => f.write_str("trap"),
+            Self::InlineAsm { asm, .. } => write!(f, "asm {:?}", asm.template),
             Self::AtomicLoad { dst, addr, ty, order, .. } => {
                 write!(f, "{dst} = atomic_load {order} {ty} [{addr}]")
             }

@@ -13,7 +13,12 @@ use crate::hir;
 
 pub fn lower(prog: hir::Program) -> Program {
     let funcs = prog.funcs.iter().map(function).collect();
-    Program { decls: prog.decls, globals: prog.globals, funcs }
+    Program {
+        decls: prog.decls,
+        globals: prog.globals,
+        funcs,
+        file_asm: prog.file_asm,
+    }
 }
 
 fn function(func: &hir::Function) -> Function {
@@ -409,6 +414,9 @@ impl Elab {
             }
             hir::InstKind::VaStart { ap } => InstKind::VaStart { ap: value(ap) },
             hir::InstKind::Trap => InstKind::Trap,
+            hir::InstKind::InlineAsm { asm, args } => {
+                InstKind::InlineAsm { asm: asm.clone(), args: args.iter().map(value).collect() }
+            }
             hir::InstKind::AtomicLoad { dst, addr, ty, signed, order } => InstKind::AtomicLoad {
                 dst: RegId(dst.0),
                 addr: value(addr),

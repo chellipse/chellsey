@@ -1032,11 +1032,16 @@ impl ProgramInfo {
 pub struct Program {
     info: ProgramInfo,
     funcs: Vec<Function>,
+    file_asm: Vec<crate::types::FileAsm>,
 }
 
 impl Program {
-    pub(crate) fn new(info: ProgramInfo, funcs: Vec<Function>) -> Self {
-        Self { info, funcs }
+    pub(crate) fn new(
+        info: ProgramInfo,
+        funcs: Vec<Function>,
+        file_asm: Vec<crate::types::FileAsm>,
+    ) -> Self {
+        Self { info, funcs, file_asm }
     }
 
     pub fn info(&self) -> &ProgramInfo {
@@ -1049,6 +1054,10 @@ impl Program {
 
     pub fn funcs(&self) -> &[Function] {
         &self.funcs
+    }
+
+    pub fn file_asm(&self) -> &[crate::types::FileAsm] {
+        &self.file_asm
     }
 }
 
@@ -1425,6 +1434,10 @@ impl Stmt {
         Self { kind: StmtKind::Label { kind, body: body.map(Box::new) }, span }
     }
 
+    pub(crate) fn asm(asm: crate::types::InlineAsmMeta, span: Span) -> Self {
+        Self { kind: StmtKind::Asm(Box::new(asm)), span }
+    }
+
     pub(crate) fn empty(span: Span) -> Self {
         Self { kind: StmtKind::Empty, span }
     }
@@ -1479,6 +1492,7 @@ pub enum StmtKind {
         kind: LabelKind,
         body: Option<Box<Stmt>>,
     },
+    Asm(Box<crate::types::InlineAsmMeta>),
     Empty,
 }
 

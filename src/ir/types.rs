@@ -6,8 +6,8 @@ use crate::diagnostic::Span;
 // import for IR consumers.
 pub use crate::types::{
     AbiParam, AtomicOrder, AtomicRmwOp, CastKind, DataChunk, DataReloc, Effect, F80, FBinOp, FPred,
-    FpMode, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdMap, IdTable,
-    Linkage, NarrowInt, Signature, Signedness, Type, UbFlags,
+    FileAsm, FpMode, FuncDecl, FuncId, GlobalDecl, GlobalId, GlobalInit, IBinOp, IPred, IdMap,
+    IdTable, InlineAsmMeta, Linkage, NarrowInt, Signature, Signedness, Type, UbFlags,
 };
 
 /// An SSA register identity (`%{n}`) within one function.
@@ -98,6 +98,7 @@ impl Inst {
             | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::Trap
+            | InstKind::InlineAsm { .. }
             | InstKind::VaStart { .. }
             | InstKind::StackRestore { .. } => None,
         }
@@ -143,9 +144,8 @@ impl InstKind {
             | InstKind::AtomicFence { .. }
             | InstKind::StackSave { .. }
             | InstKind::Trap => ([None, None, None], &[]),
-            InstKind::Call { callee: Callee::Direct(..) | Callee::Symbol(..), args, .. } => {
-                ([None, None, None], args)
-            }
+            InstKind::Call { callee: Callee::Direct(..) | Callee::Symbol(..), args, .. }
+            | InstKind::InlineAsm { args, .. } => ([None, None, None], args),
             InstKind::Call { callee: Callee::Indirect { ptr, .. }, args, .. } => {
                 ([Some(ptr), None, None], args)
             }
@@ -188,9 +188,8 @@ impl InstKind {
             | InstKind::AtomicFence { .. }
             | InstKind::StackSave { .. }
             | InstKind::Trap => ([None, None, None], &mut []),
-            InstKind::Call { callee: Callee::Direct(..) | Callee::Symbol(..), args, .. } => {
-                ([None, None, None], args)
-            }
+            InstKind::Call { callee: Callee::Direct(..) | Callee::Symbol(..), args, .. }
+            | InstKind::InlineAsm { args, .. } => ([None, None, None], args),
             InstKind::Call { callee: Callee::Indirect { ptr, .. }, args, .. } => {
                 ([Some(ptr), None, None], args)
             }
@@ -231,6 +230,7 @@ impl InstKind {
             | InstKind::StackSave { .. }
             | InstKind::StackRestore { .. }
             | InstKind::Trap
+            | InstKind::InlineAsm { .. }
             | InstKind::Call { .. } => None,
         }
     }
@@ -268,6 +268,7 @@ impl InstKind {
             | InstKind::StackSave { .. }
             | InstKind::StackRestore { .. }
             | InstKind::Trap
+            | InstKind::InlineAsm { .. }
             | InstKind::Call { .. } => None,
         }
     }
@@ -303,6 +304,7 @@ impl InstKind {
             | InstKind::AtomicFence { .. }
             | InstKind::Copy { .. }
             | InstKind::Trap
+            | InstKind::InlineAsm { .. }
             | InstKind::VaStart { .. }
             | InstKind::StackRestore { .. } => None,
         }
@@ -362,7 +364,8 @@ impl InstKind {
             | InstKind::Copy { .. }
             | InstKind::VaStart { .. }
             | InstKind::StackRestore { .. }
-            | InstKind::Trap => None,
+            | InstKind::Trap
+            | InstKind::InlineAsm { .. } => None,
         }
     }
 
@@ -399,6 +402,7 @@ impl InstKind {
             InstKind::Call { .. }
             | InstKind::VaArg { .. }
             | InstKind::Trap
+            | InstKind::InlineAsm { .. }
             | InstKind::AtomicLoad { .. }
             | InstKind::AtomicStore { .. }
             | InstKind::AtomicXchg { .. }
@@ -551,6 +555,10 @@ pub enum InstKind {
     },
     // `trap` — `__builtin_unreachable`/`__builtin_trap` (ud2)
     Trap,
+    InlineAsm {
+        asm: Box<InlineAsmMeta>,
+        args: Vec<Value>,
+    },
     // Atomic 1/2/4/8-byte scalar memory operations and fences.
     AtomicLoad {
         dst: RegId,
@@ -878,6 +886,7 @@ pub struct Program {
     pub decls: IdTable<FuncId, FuncDecl>,
     pub globals: IdTable<GlobalId, GlobalDecl>,
     pub funcs: Vec<Function>,
+    pub file_asm: Vec<FileAsm>,
 }
 
 // ----- textual form (--dump-ir) --------------------------------------------
@@ -1057,6 +1066,20 @@ fn fmt_inst(
         InstKind::Copy { dst, src, size } => write!(f, "copy {size}, [{dst}], [{src}]"),
         InstKind::VaStart { ap } => write!(f, "va_start [{ap}]"),
         InstKind::Trap => write!(f, "trap"),
+        InstKind::InlineAsm { asm, args } => {
+            write!(f, "asm {:?}", asm.template)?;
+            if !args.is_empty() {
+                write!(f, " (")?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{a}")?;
+                }
+                write!(f, ")")?;
+            }
+            Ok(())
+        }
         InstKind::AtomicLoad { dst, addr, ty, signed, order } => {
             let ext = ext_label(*ty, *signed);
             write!(f, "{dst} = atomic_load {order} {ext}{ty} [{addr}]")

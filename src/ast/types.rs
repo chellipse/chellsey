@@ -1653,6 +1653,8 @@ pub enum ExtDeclKind {
     TagDecl(Rc<RecordSpec>, Vec<Attr>),
     // `enum-specifier ;`: declares or defines only the tag (6.7.2.2)
     EnumDecl(Rc<EnumSpec>, Vec<Attr>),
+    // file-scope basic `asm ( string-literal ) ;`
+    FileAsm { template: String },
 }
 
 #[derive(Clone)]
@@ -1804,7 +1806,17 @@ pub enum StmtKind {
     Expr(Expr),
     // an attribute declaration (`[[fallthrough]];`, `__attribute__((fallthrough));`)
     AttrDecl,
+    // GNU inline assembly statement (`asm [qualifiers] ( ... ) ;`)
+    Asm(AsmStmt),
     Empty,
+}
+
+#[derive(Debug, Clone)]
+pub struct AsmStmt {
+    pub template: String,
+    pub extended: bool,
+    pub volatile: bool,
+    pub inline: bool,
 }
 
 #[derive(Clone)]

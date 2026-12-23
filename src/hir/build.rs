@@ -177,7 +177,8 @@ pub fn build(mut program: checked::Program) -> Program {
     for decl in runtime.used.into_inner() {
         decls.push(decl);
     }
-    Program { decls, globals, funcs }
+    let file_asm = program.file_asm().to_vec();
+    Program { decls, globals, funcs, file_asm }
 }
 
 // The functions generated code calls without a declaration in the
@@ -3159,6 +3160,13 @@ impl<'a> FnGen<'a> {
                 if let Some(body) = body {
                     self.stmt(items, body);
                 }
+            }
+            StmtKind::Asm(asm) => {
+                self.emit(
+                    items,
+                    InstKind::InlineAsm { asm: Box::new((**asm).clone()), args: Vec::new() },
+                    span,
+                );
             }
             StmtKind::Empty => {}
         }

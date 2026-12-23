@@ -424,7 +424,10 @@ fn verify_inst_contract(
             Ok(None)
         }
         InstKind::Copy { .. } => Ok(None), // a zero-byte copy copies nothing
-        InstKind::Trap | InstKind::AtomicFence { .. } | InstKind::StackRestore { .. } => Ok(None),
+        InstKind::Trap
+        | InstKind::InlineAsm { .. }
+        | InstKind::AtomicFence { .. }
+        | InstKind::StackRestore { .. } => Ok(None),
         InstKind::AtomicLoad { dst, ty, .. }
         | InstKind::AtomicXchg { dst, ty, .. }
         | InstKind::AtomicCmpXchg { dst, ty, .. } => {
@@ -581,7 +584,10 @@ fn verify_inst_operands(
             check_int_ptr_value(dst, def_shape, "copy destination")?;
             check_int_ptr_value(src, def_shape, "copy source")
         }
-        InstKind::Trap | InstKind::AtomicFence { .. } | InstKind::StackSave { .. } => Ok(()),
+        InstKind::Trap
+        | InstKind::InlineAsm { .. }
+        | InstKind::AtomicFence { .. }
+        | InstKind::StackSave { .. } => Ok(()),
         InstKind::AtomicLoad { addr, .. } => {
             check_int_ptr_value(addr, def_shape, "atomic_load address")
         }
@@ -987,7 +993,12 @@ mod tests {
             span: span(),
             label_blocks: vec![],
         };
-        Program { decls, globals: IdTable::new(), funcs: vec![f] }
+        Program {
+            decls,
+            globals: IdTable::new(),
+            file_asm: vec![],
+            funcs: vec![f],
+        }
     }
 
     #[test]
@@ -1536,7 +1547,15 @@ mod tests {
             span: span(),
             label_blocks: vec![],
         };
-        assert!(verify(&Program { decls, globals: IdTable::new(), funcs: vec![f] }).is_err());
+        assert!(
+            verify(&Program {
+                decls,
+                globals: IdTable::new(),
+                file_asm: vec![],
+                funcs: vec![f]
+            })
+            .is_err()
+        );
 
         let bad_load = Inst {
             fenv_access: false,
@@ -1614,6 +1633,7 @@ mod tests {
         let bad_callee = Program {
             decls: decls.clone(),
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -1646,6 +1666,7 @@ mod tests {
         let wrong_arity = Program {
             decls: decls.clone(),
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -1675,6 +1696,7 @@ mod tests {
         let void_with_dst = Program {
             decls: decls.clone(),
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -1704,6 +1726,7 @@ mod tests {
         let wide_to_narrow = Program {
             decls: decls.clone(),
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![Type::I64.into()],
@@ -1747,6 +1770,7 @@ mod tests {
         let float_to_int = Program {
             decls: decls.clone(),
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 slots: vec![],
@@ -1776,6 +1800,7 @@ mod tests {
         let dup_def = Program {
             decls,
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![
                 Function {
                     id: f_id,
@@ -1860,6 +1885,7 @@ mod tests {
         Program {
             decls,
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id,
                 slots: slots.into_iter().map(Into::into).collect(),
@@ -1907,6 +1933,7 @@ mod tests {
         Program {
             decls,
             globals: IdTable::new(),
+            file_asm: vec![],
             funcs: vec![Function {
                 id: f_id,
                 slots: f_slots.into_iter().map(Into::into).collect(),
@@ -2961,12 +2988,13 @@ mod tests {
             verify(&Program {
                 decls: empty_name_decls,
                 globals: IdTable::new(),
+                file_asm: vec![],
                 funcs: vec![Function {
                     id: eid,
                     slots: vec![],
                     blocks: empty_ret,
                     label_blocks: vec![],
-                    span: span()
+                    span: span(),
                 }],
             })
             .is_err()
@@ -2998,8 +3026,13 @@ mod tests {
             inline: Default::default(),
         });
         assert!(
-            verify(&Program { decls: dup_name_decls, globals: IdTable::new(), funcs: vec![] })
-                .is_err()
+            verify(&Program {
+                decls: dup_name_decls,
+                globals: IdTable::new(),
+                file_asm: vec![],
+                funcs: vec![]
+            })
+            .is_err()
         );
     }
 }

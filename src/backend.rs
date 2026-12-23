@@ -2,6 +2,7 @@
 //! assembly rendering / byte encoding → relocatable ELF object.
 
 pub mod abi;
+pub mod asm;
 pub mod machine;
 pub mod object;
 pub mod regalloc;

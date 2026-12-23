@@ -1915,9 +1915,13 @@ impl Sema {
     // at that point, not declarations later in the translation unit.
     pub fn analyze(&mut self, unit: TranslationUnit) -> Result<Program> {
         let mut funcs = Vec::new();
+        let mut file_asm = Vec::new();
         for decl in unit.decls {
             let span = decl.span;
             match decl.kind {
+                ExtDeclKind::FileAsm { template } => {
+                    file_asm.push(crate::types::FileAsm { template, span });
+                }
                 ExtDeclKind::StaticAssert { expr, message } => {
                     self.check_static_assert(expr, message, &span)?;
                 }
@@ -2064,7 +2068,11 @@ impl Sema {
             self.info.func_mut(id).set_ty(erase_func_ty(qfunc));
         }
         self.assign_deferred_symbols()?;
-        Ok(Program::new(std::mem::take(&mut self.info), funcs))
+        Ok(Program::new(
+            std::mem::take(&mut self.info),
+            funcs,
+            file_asm,
+        ))
     }
 
     // N3220 6.9.2p2: a tentatively defined entity still undefined at the end
@@ -8351,6 +8359,20 @@ impl Sema {
                 }
             }
             StmtKind::Return(expr) => self.check_return(expr, ret, span),
+            StmtKind::Asm(asm) => {
+                // GCC treats basic asm as implicitly volatile.
+                let volatile = asm.volatile || !asm.extended;
+                Ok(checked::Stmt::asm(
+                    crate::types::InlineAsmMeta {
+                        template: asm.template,
+                        extended: asm.extended,
+                        volatile,
+                        inline: asm.inline,
+                        clobbers: crate::types::AsmClobbers::default(),
+                    },
+                    span,
+                ))
+            }
             StmtKind::Empty => Ok(checked::Stmt::empty(span)),
         }
     }
@@ -15419,6 +15441,7 @@ fn stmt_mentions(stmt: &Stmt, name: &str) -> bool {
         | StmtKind::AttrDecl
         | StmtKind::Return(None)
         | StmtKind::FenvAccess(_)
+        | StmtKind::Asm(_)
         | StmtKind::Empty => false,
     }
 }
