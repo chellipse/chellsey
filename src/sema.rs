@@ -3117,9 +3117,10 @@ impl Sema {
             }
             base => {
                 let elem = base.unqual_top().clone();
-                // gcc also accepts _Float128 and pointer elements; those
-                // stay rejected here (their lowering is not implemented)
-                // rather than being silently miscompiled
+                // a vector of pointers cannot be spelled in gcc (the
+                // attribute names the base type — see the peeling above);
+                // one formed any other way stays rejected here rather
+                // than being silently miscompiled
                 let valid_elem = !base.is_vector()
                     && (matches!(
                         elem.unatomic(),
@@ -3129,6 +3130,7 @@ impl Sema {
                             | CType::Float64
                             | CType::Float16
                             | CType::LongDouble
+                            | CType::Float128
                     ) || matches!(elem.unatomic(), CType::Int(i) if *i != IntTy::Bool));
                 if !valid_elem {
                     return Err(err("invalid vector type for attribute `vector_size`".into()));
@@ -15739,6 +15741,7 @@ impl Sema {
                 | CType::Float64
                 | CType::Float16
                 | CType::LongDouble
+                | CType::Float128
         );
         let r_is_vec = r_ty.is_vector();
         let r_elem = if r_is_vec {
@@ -15755,6 +15758,7 @@ impl Sema {
                 | CType::Float64
                 | CType::Float16
                 | CType::LongDouble
+                | CType::Float128
         );
         let invalid = || Self::invalid_vector_operands(op, vec_ty, r_ty, span);
         let lane = |elems: &[CheckedVal], i: usize| -> CheckedVal {
@@ -15789,8 +15793,9 @@ impl Sema {
                 CType::Float | CType::Float32 => CType::Int(IntTy::Int),
                 CType::Double | CType::Float64 => CType::Int(IntTy::Long),
                 CType::Float16 => CType::Int(IntTy::Short),
-                // long double's same-size signed integer is __int128
-                CType::LongDouble => CType::Int(IntTy::Int128),
+                // long double's and _Float128's same-size signed integer
+                // is __int128
+                CType::LongDouble | CType::Float128 => CType::Int(IntTy::Int128),
                 CType::Int(i) => CType::Int(match i {
                     IntTy::Char | IntTy::SChar | IntTy::UChar => IntTy::SChar,
                     IntTy::Short | IntTy::UShort => IntTy::Short,
@@ -15917,6 +15922,7 @@ impl Sema {
                 | CType::Float64
                 | CType::Float16
                 | CType::LongDouble
+                | CType::Float128
         );
         if is_float && op == UnOp::BitNot {
             return Err(span.into_error(anyhow!("wrong type argument (`{ty}`) to unary `-`/`~`")));
