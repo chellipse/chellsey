@@ -718,6 +718,115 @@ impl BosPtr {
     }
 }
 
+// The `_chk` family table: (glibc symbol, plain builtin, index of the
+// object-size argument in the chk call, argument indices dropped for
+// the plain call, (position, type) of parameters the chk signature
+// inserts into the plain signature).
+fn chk_spec(
+    name: &str,
+) -> Option<(
+    &'static str,
+    &'static str,
+    usize,
+    &'static [usize],
+    Vec<(usize, IntTy)>,
+)> {
+    let size = IntTy::ULong;
+    let flag = IntTy::Int;
+    Some(match name {
+        "__builtin___memcpy_chk" => ("__memcpy_chk", "__builtin_memcpy", 3, &[3], vec![(3, size)]),
+        "__builtin___memmove_chk" => (
+            "__memmove_chk",
+            "__builtin_memmove",
+            3,
+            &[3],
+            vec![(3, size)],
+        ),
+        "__builtin___mempcpy_chk" => (
+            "__mempcpy_chk",
+            "__builtin_mempcpy",
+            3,
+            &[3],
+            vec![(3, size)],
+        ),
+        "__builtin___memset_chk" => ("__memset_chk", "__builtin_memset", 3, &[3], vec![(3, size)]),
+        "__builtin___strcpy_chk" => ("__strcpy_chk", "__builtin_strcpy", 2, &[2], vec![(2, size)]),
+        "__builtin___stpcpy_chk" => ("__stpcpy_chk", "__builtin_stpcpy", 2, &[2], vec![(2, size)]),
+        "__builtin___strncpy_chk" => (
+            "__strncpy_chk",
+            "__builtin_strncpy",
+            3,
+            &[3],
+            vec![(3, size)],
+        ),
+        "__builtin___strcat_chk" => ("__strcat_chk", "__builtin_strcat", 2, &[2], vec![(2, size)]),
+        "__builtin___strncat_chk" => (
+            "__strncat_chk",
+            "__builtin_strncat",
+            3,
+            &[3],
+            vec![(3, size)],
+        ),
+        "__builtin___sprintf_chk" => (
+            "__sprintf_chk",
+            "__builtin_sprintf",
+            2,
+            &[1, 2],
+            vec![(1, flag), (2, size)],
+        ),
+        "__builtin___snprintf_chk" => (
+            "__snprintf_chk",
+            "__builtin_snprintf",
+            3,
+            &[2, 3],
+            vec![(2, flag), (3, size)],
+        ),
+        "__builtin___vsprintf_chk" => (
+            "__vsprintf_chk",
+            "__builtin_vsprintf",
+            2,
+            &[1, 2],
+            vec![(1, flag), (2, size)],
+        ),
+        "__builtin___vsnprintf_chk" => (
+            "__vsnprintf_chk",
+            "__builtin_vsnprintf",
+            3,
+            &[2, 3],
+            vec![(2, flag), (3, size)],
+        ),
+        _ => return None,
+    })
+}
+
+// The `__builtin_object_size` answer for one analysis result and type:
+// types 0/2 report the remaining size, 1/3 the subobject size (unknown
+// is -1 for 0/1 and 0 for 2/3).
+fn bos_bits(info: &BosPtr, otype: u64) -> i64 {
+    match info {
+        BosPtr::Null | BosPtr::Unknown => {
+            if otype >= 2 {
+                0
+            } else {
+                -1
+            }
+        }
+        BosPtr::Known { place, .. } => match otype {
+            0 | 2 => place.total.saturating_sub(place.offset) as i64,
+            _ => match place.sub {
+                Some((_, end)) => end.saturating_sub(place.offset) as i64,
+                None => {
+                    if otype == 3 {
+                        0
+                    } else {
+                        -1
+                    }
+                }
+            },
+        },
+    }
+}
+
 // A checked scalar value paired only with pointer-pointee metadata (present iff
 // `ValExpr::ty(&val) == ScalarTy::Ptr`); integer types live solely in `val`.
 struct CheckedVal {
@@ -8137,6 +8246,14 @@ impl Sema {
                     false,
                 ),
             ),
+            "__builtin_strncat" => (
+                "strncat",
+                q(
+                    Some(ptr(int(Char))),
+                    vec![ptr(int(Char)), cptr(int(Char)), size.clone()],
+                    false,
+                ),
+            ),
             "__builtin_strchr" => (
                 "strchr",
                 q(Some(ptr(int(Char))), vec![cptr(int(Char)), int(Int)], false),
@@ -8154,6 +8271,43 @@ impl Sema {
                     Some(int(Int)),
                     vec![ptr(int(Char)), size.clone(), cptr(int(Char))],
                     true,
+                ),
+            ),
+            "__builtin_mempcpy" => (
+                "mempcpy",
+                q(
+                    Some(ptr(void.clone())),
+                    vec![ptr(void.clone()), cptr(void.clone()), size.clone()],
+                    false,
+                ),
+            ),
+            "__builtin_stpcpy" => (
+                "stpcpy",
+                q(
+                    Some(ptr(int(Char))),
+                    vec![ptr(int(Char)), cptr(int(Char))],
+                    false,
+                ),
+            ),
+            "__builtin_vsprintf" => (
+                "vsprintf",
+                q(
+                    Some(int(Int)),
+                    vec![ptr(int(Char)), cptr(int(Char)), ptr(CType::VaListTag)],
+                    false,
+                ),
+            ),
+            "__builtin_vsnprintf" => (
+                "vsnprintf",
+                q(
+                    Some(int(Int)),
+                    vec![
+                        ptr(int(Char)),
+                        size.clone(),
+                        cptr(int(Char)),
+                        ptr(CType::VaListTag),
+                    ],
+                    false,
                 ),
             ),
             "__builtin_malloc" => (
@@ -8269,6 +8423,19 @@ impl Sema {
                     | "__builtin_complex"
                     | "__builtin_object_size"
                     | "__builtin_dynamic_object_size"
+                    | "__builtin___memcpy_chk"
+                    | "__builtin___memmove_chk"
+                    | "__builtin___mempcpy_chk"
+                    | "__builtin___memset_chk"
+                    | "__builtin___strcpy_chk"
+                    | "__builtin___stpcpy_chk"
+                    | "__builtin___strncpy_chk"
+                    | "__builtin___strcat_chk"
+                    | "__builtin___strncat_chk"
+                    | "__builtin___sprintf_chk"
+                    | "__builtin___snprintf_chk"
+                    | "__builtin___vsprintf_chk"
+                    | "__builtin___vsnprintf_chk"
             )
             || name
                 .strip_prefix("__builtin_")
@@ -8423,6 +8590,172 @@ impl Sema {
         )))
     }
 
+    // gcc's -Wstringop-overflow for the string/memory builtins (and
+    // their `_chk` forms): warn when the destination's remaining size
+    // and the write length are both statically known and the write
+    // overflows. `snprintf` instead warns on an oversized bound.
+    fn warn_string_overflow(&mut self, name: &str, args: &[Expr], span: &Span) {
+        let (len, is_bound) = match name {
+            "__builtin_memcpy"
+            | "__builtin_memmove"
+            | "__builtin_mempcpy"
+            | "__builtin_memset"
+            | "__builtin___memcpy_chk"
+            | "__builtin___memmove_chk"
+            | "__builtin___mempcpy_chk"
+            | "__builtin___memset_chk"
+            | "__builtin_strncpy"
+            | "__builtin___strncpy_chk" => (args.get(2).and_then(|a| self.bos_const(a)), false),
+            "__builtin_strcpy"
+            | "__builtin_stpcpy"
+            | "__builtin___strcpy_chk"
+            | "__builtin___stpcpy_chk" => {
+                let len = match args.get(1).map(|a| &a.kind) {
+                    Some(ExprKind::StrLit { value, enc }) => {
+                        string_literal_type(value, *enc, self.mode)
+                            .layout()
+                            .map(|l| l.size)
+                    }
+                    _ => None,
+                };
+                (len, false)
+            }
+            "__builtin_snprintf"
+            | "__builtin_vsnprintf"
+            | "__builtin___snprintf_chk"
+            | "__builtin___vsnprintf_chk" => (args.get(1).and_then(|a| self.bos_const(a)), true),
+            _ => return,
+        };
+        let (Some(len), Some(dest)) = (len, args.first()) else {
+            return;
+        };
+        let size = bos_bits(&self.bos_ptr(dest), 0);
+        if size < 0 || len <= size as u64 {
+            return;
+        }
+        let msg = if is_bound {
+            format!("`{name}` specified bound {len} exceeds destination size {size}")
+        } else {
+            format!(
+                "`{name}` writing {len} bytes into a region of size {size} overflows the destination"
+            )
+        };
+        self.warn(span.clone(), msg);
+    }
+
+    // The statically known write length for a `_chk` call (the same
+    // quantities `warn_string_overflow` uses), for the plain-call
+    // folding decision in `check_chk_builtin`.
+    fn chk_len(&mut self, name: &str, args: &[Expr]) -> Option<u64> {
+        match name {
+            "__builtin___memcpy_chk"
+            | "__builtin___memmove_chk"
+            | "__builtin___mempcpy_chk"
+            | "__builtin___memset_chk"
+            | "__builtin___strncpy_chk"
+            | "__builtin___strncat_chk" => args.get(2).and_then(|a| self.bos_const(a)),
+            "__builtin___strcpy_chk" | "__builtin___stpcpy_chk" => {
+                match args.get(1).map(|a| &a.kind) {
+                    Some(ExprKind::StrLit { value, enc }) => {
+                        string_literal_type(value, *enc, self.mode)
+                            .layout()
+                            .map(|l| l.size)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    // A `_chk` builtin (gcc's fortified forms): lower to the glibc
+    // `__*_chk` symbol with the size argument, or to the plain function
+    // when gcc folds the check away — a literal (size_t)-1 size, or a
+    // known size the known length fits (an unknown
+    // `__builtin_object_size` stays checked, as in gcc).
+    fn check_chk_builtin(
+        &mut self,
+        name: &str,
+        args: Vec<Expr>,
+        span: &Span,
+    ) -> Result<CheckedOptVal> {
+        let (symbol, plain_builtin, osz_idx, drops, inserts) =
+            chk_spec(name).expect("chk dispatch");
+        let (plain_name, plain_sig) = Self::library_builtin(plain_builtin).expect("plain sig");
+        // The decision needs the size argument; a short argument list
+        // falls through to the checked call, which reports the arity.
+        let drop_to_plain = args.get(osz_idx).is_some_and(|osz| {
+            let len = self.chk_len(name, &args);
+            // gcc folds to the plain function when the size is a plain
+            // (size_t)-1 constant, or a known size the known length fits;
+            // an unknown `__builtin_object_size` stays a checked call.
+            enum SizeArg {
+                Known(u64),
+                FoldsToPlain,
+                Checked,
+            }
+            let size_arg = {
+                let is_osize_call = matches!(
+                    &osz.kind,
+                    ExprKind::Call { callee, args: call_args }
+                        if matches!(&callee.kind, ExprKind::Ident { name } if name == "__builtin_object_size" || name == "__builtin_dynamic_object_size")
+                            && call_args.len() >= 2
+                );
+                if is_osize_call {
+                    let ExprKind::Call { args: call_args, .. } = &osz.kind else {
+                        unreachable!()
+                    };
+                    let otype = self.bos_const(&call_args[1]).unwrap_or(0);
+                    match bos_bits(&self.bos_ptr(&args[0]), otype) {
+                        bits if bits >= 0 => SizeArg::Known(bits as u64),
+                        _ => SizeArg::Checked,
+                    }
+                } else {
+                    match self.bos_const(osz) {
+                        Some(u64::MAX) => SizeArg::FoldsToPlain,
+                        Some(v) => SizeArg::Known(v),
+                        None => SizeArg::Checked,
+                    }
+                }
+            };
+            match size_arg {
+                SizeArg::FoldsToPlain => true,
+                SizeArg::Known(size) => len.is_some_and(|l| l <= size),
+                SizeArg::Checked => false,
+            }
+        });
+        let (symbol, sig, args) = if drop_to_plain {
+            let plain_args: Vec<Expr> = args
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| !drops.contains(i))
+                .map(|(_, a)| a)
+                .collect();
+            (plain_name, plain_sig, plain_args)
+        } else {
+            let mut sig = plain_sig.clone();
+            for (pos, ty) in inserts {
+                sig.params.insert(pos, CType::Int(ty));
+            }
+            (symbol, sig, args)
+        };
+        let (id, visible) = self.builtin_func_id(symbol, &sig, span);
+        let mut fsig = visible.func_ty();
+        fsig.varargs = fsig.varargs || !visible.prototyped;
+        if visible.kr && visible.prototyped {
+            fsig.params = fsig.params.iter().map(promoted_param_ty).collect();
+        }
+        let what = format!("`{name}`");
+        let call_ty = erase_func_ty(&visible);
+        self.finish_call(
+            Callee::Direct(id, call_ty),
+            &fsig,
+            &what,
+            args,
+            span.clone(),
+        )
+    }
+
     // The `type` operand of `__builtin_object_size`: an integer constant
     // expression in 0..=3, as gcc requires.
     fn object_size_type(&mut self, name: &str, arg: Expr, span: &Span) -> Result<u64> {
@@ -8472,28 +8805,7 @@ impl Sema {
             );
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, ConstVal::NotIce)));
         }
-        let bits: i64 = match info {
-            BosPtr::Null | BosPtr::Unknown => {
-                if otype >= 2 {
-                    0
-                } else {
-                    -1
-                }
-            }
-            BosPtr::Known { place, .. } => match otype {
-                0 | 2 => place.total.saturating_sub(place.offset) as i64,
-                _ => match place.sub {
-                    Some((_, end)) => end.saturating_sub(place.offset) as i64,
-                    None => {
-                        if otype == 3 {
-                            0
-                        } else {
-                            -1
-                        }
-                    }
-                },
-            },
-        };
+        let bits: i64 = bos_bits(&info, otype);
         // A function designator's address needs no evaluation (and may
         // name an undefined function gcc does not reference here).
         let discard_val = if self.bos_is_func_ident(&ptr) {
@@ -8996,6 +9308,7 @@ impl Sema {
         if let Some((op, predicate, param)) = Self::overflow_builtin_spec(name) {
             return self.check_overflow_builtin(name, args, op, predicate, param, span);
         }
+        self.warn_string_overflow(name, &args, span);
         let arity = |want: usize, args: &[Expr]| -> Result<()> {
             if args.len() != want {
                 return Err(span.clone().into_error(anyhow!(
@@ -9028,6 +9341,19 @@ impl Sema {
                 };
                 self.check_object_size(ptr, otype, span, true)
             }
+            "__builtin___memcpy_chk"
+            | "__builtin___memmove_chk"
+            | "__builtin___mempcpy_chk"
+            | "__builtin___memset_chk"
+            | "__builtin___strcpy_chk"
+            | "__builtin___stpcpy_chk"
+            | "__builtin___strncpy_chk"
+            | "__builtin___strcat_chk"
+            | "__builtin___strncat_chk"
+            | "__builtin___sprintf_chk"
+            | "__builtin___snprintf_chk"
+            | "__builtin___vsprintf_chk"
+            | "__builtin___vsnprintf_chk" => self.check_chk_builtin(name, args, span),
             "__builtin_prefetch" => {
                 let mut args = args.into_iter();
                 let Some(addr) = args.next() else {
@@ -14522,6 +14848,61 @@ mod tests {
         // but the call itself analyzes (and evaluates at run time)
         let call = "int f(int n) { int a[n]; return (int)__builtin_dynamic_object_size(a, 0); }";
         analyze(call).unwrap();
+    }
+
+    // `_chk` overflow warnings fire when the destination size and the
+    // write length are both statically known (gcc -Wstringop-overflow).
+    #[test]
+    fn chk_overflow_warnings() {
+        fn warnings_of(source: &str) -> Vec<String> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "chellsey-sema-chk-{}-{}.c",
+                std::process::id(),
+                NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, source).unwrap();
+            let sources = SourceManager::new();
+            let tokens = Lexer::new(&sources, LangMode::default())
+                .lex(&path)
+                .unwrap();
+            std::fs::remove_file(path).unwrap();
+            let unit = Parser::new(tokens).parse().unwrap();
+            let mut sema = Sema::new(LangMode::default());
+            sema.analyze(unit).unwrap();
+            sema.warnings().iter().map(|w| w.message.clone()).collect()
+        }
+        let over = warnings_of(
+            "int f(char *s) { char buf[16]; __builtin___memcpy_chk(buf, s, 20, __builtin_object_size(buf, 0)); return buf[0]; }",
+        );
+        assert!(
+            over.iter()
+                .any(|m| m.contains("writing 20 bytes into a region of size 16")),
+            "{over:?}"
+        );
+        let plain = warnings_of(
+            "int f(char *s) { char buf[16]; __builtin_memcpy(buf, s, 20); return buf[0]; }",
+        );
+        assert!(
+            plain
+                .iter()
+                .any(|m| m.contains("overflows the destination")),
+            "{plain:?}"
+        );
+        let fit = warnings_of(
+            "int f(char *s) { char buf[16]; __builtin___memcpy_chk(buf, s, 3, __builtin_object_size(buf, 0)); return buf[0]; }",
+        );
+        assert!(fit.iter().all(|m| !m.contains("overflows")), "{fit:?}");
+        let bound = warnings_of(
+            "int f(void) { char buf[16]; return __builtin___snprintf_chk(buf, 20, 0, __builtin_object_size(buf, 0), \"x\"); }",
+        );
+        assert!(
+            bound
+                .iter()
+                .any(|m| m.contains("specified bound 20 exceeds destination size 16")),
+            "{bound:?}"
+        );
     }
 
     fn analyze(source: &str) -> Result<Program> {
