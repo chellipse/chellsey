@@ -437,6 +437,21 @@ pub struct FormatAttr {
     pub first_vararg: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccessMode {
+    ReadOnly,
+    ReadWrite,
+    WriteOnly,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AccessAttr {
+    pub mode: AccessMode,
+    pub pointer: usize,
+    pub size: Option<usize>,
+}
+
 #[derive(Debug)]
 pub struct FuncSig {
     decl: DeclId,
@@ -483,6 +498,7 @@ pub struct FuncSig {
     // `format(kind, fmt, first)` / `format_arg(n)` from any declaration.
     pub(crate) format_attr: Option<FormatAttr>,
     pub(crate) sentinel: Option<u64>,
+    pub(crate) access: Vec<AccessAttr>,
     // `nodiscard` / `warn_unused_result` from any declaration: the
     // attribute name, for the discarded-call warning (sema).
     pub(crate) nodiscard: Option<&'static str>,
@@ -866,6 +882,7 @@ impl ProgramInfo {
             nonnull_params: Default::default(),
             format_attr: None,
             sentinel: None,
+            access: Vec::new(),
             nodiscard: None,
             format_arg_params: Default::default(),
             span,

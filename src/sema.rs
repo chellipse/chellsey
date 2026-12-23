@@ -2561,6 +2561,124 @@ impl Sema {
         Ok(None)
     }
 
+    fn access_attr(attr: &ast::Attr, params: &[CType]) -> Result<checked::AccessAttr> {
+        use checked::{AccessAttr, AccessMode};
+        let err = |message: &str| attr.span.clone().into_error(anyhow!("{message}"));
+        let ast::AttrArgs::List(args) = &attr.args else {
+            return Err(err(
+                "wrong number of arguments specified for `access` attribute",
+            ));
+        };
+        if !(2..=3).contains(&args.len()) {
+            return Err(err(
+                "wrong number of arguments specified for `access` attribute",
+            ));
+        }
+        let ast::AttrArg::Ident(mode) = &args[0] else {
+            return Err(err("`access` attribute mode must be an identifier"));
+        };
+        let mode = match mode.trim_matches('_') {
+            "read_only" => AccessMode::ReadOnly,
+            "read_write" => AccessMode::ReadWrite,
+            "write_only" => AccessMode::WriteOnly,
+            "none" => AccessMode::None,
+            _ => return Err(err("`access` attribute has an invalid mode")),
+        };
+        let index = |arg: &ast::AttrArg| -> Result<usize> {
+            match arg {
+                ast::AttrArg::Int(i) if *i > 0 => {
+                    let i = (*i - 1) as usize;
+                    if i >= params.len() {
+                        return Err(err("`access` index exceeds number of function arguments"));
+                    }
+                    Ok(i)
+                }
+                _ => Err(err("`access` attribute has an invalid positional argument")),
+            }
+        };
+        let pointer = index(&args[1])?;
+        let pointee = params[pointer]
+            .pointee()
+            .filter(|p| !matches!(p.unqual_top(), CType::Func(_)))
+            .ok_or_else(|| err("`access` attribute references a non-object pointer parameter"))?;
+        if matches!(mode, AccessMode::ReadWrite | AccessMode::WriteOnly)
+            && pointee.quals().contains(Quals::CONST)
+        {
+            return Err(err("`access` mode would write to a const-qualified object"));
+        }
+        let size = args.get(2).map(index).transpose()?;
+        if size.is_some_and(|i| !params[i].is_integer()) {
+            return Err(err("`access` size parameter is not an integer"));
+        }
+        Ok(AccessAttr { mode, pointer, size })
+    }
+
+    fn check_access_call(
+        &mut self,
+        access: checked::AccessAttr,
+        params: &[CType],
+        args: &[CallArg],
+        extent: i64,
+        spans: &[Span],
+    ) {
+        let value = |i| match args.get(i) {
+            Some(CallArg::Val(v)) => match static_const(v, self.info.statics()) {
+                Some(StaticConst::Int(value)) => Some(value),
+                _ => None,
+            },
+            _ => None,
+        };
+        let count = if let Some(i) = access.size {
+            let Some(n) = value(i) else { return };
+            if n < 0 && params[i].int().is_some_and(IntTy::is_signed) {
+                self.warn(
+                    spans[i].clone(),
+                    format!("argument {} value {n} is negative", i + 1),
+                );
+                return;
+            }
+            if n != 0 && value(access.pointer) == Some(0) {
+                self.warn(
+                    spans[access.pointer].clone(),
+                    format!(
+                        "argument {} is null but the corresponding size argument {} is nonzero",
+                        access.pointer + 1,
+                        i + 1,
+                    ),
+                );
+                return;
+            }
+            n as u64
+        } else {
+            1
+        };
+        if extent < 0 {
+            return;
+        }
+        let Some(pointee) = params[access.pointer].pointee() else {
+            return;
+        };
+        let stride = if *pointee.unqual_top() == CType::Void {
+            1
+        } else if let Some(layout) = pointee.layout() {
+            layout.size
+        } else {
+            return;
+        };
+        let bytes = u128::from(count) * u128::from(stride);
+        if bytes > extent as u128 {
+            let action = match access.mode {
+                checked::AccessMode::ReadOnly => "reading",
+                checked::AccessMode::ReadWrite | checked::AccessMode::WriteOnly => "writing",
+                checked::AccessMode::None => "expecting",
+            };
+            self.warn(spans[access.pointer].clone(), format!(
+                "`access` contract: argument {} is {action} {bytes} bytes in a region of size {extent}",
+                access.pointer + 1,
+            ));
+        }
+    }
+
     fn nonnull_attrs(attrs: &[ast::Attr], suffix: &[ast::Attr]) -> (bool, FxHashSet<u32>, bool) {
         let mut all = false;
         let mut params = FxHashSet::default();
@@ -4045,11 +4163,25 @@ impl Sema {
         )?;
         let format_arg_params = Self::format_arg_attrs(&header.attrs, &header.func_attrs);
         let mut sentinel = self.info.funcs()[func_id].sentinel;
+        let mut access = self.info.funcs()[func_id].access.clone();
         let mut noreturn =
             self.info.funcs()[func_id].emission.noreturn || header.func_specs.noreturn;
         let mut readonly = self.info.funcs()[func_id].emission.call_readonly;
         let mut returns_nonnull = self.info.funcs()[func_id].emission.returns_nonnull;
         for attr in header.attrs.iter().chain(&header.func_attrs) {
+            if Self::is_gnu_attr(attr, "access") {
+                let next = Self::access_attr(attr, &visible_ty.params)?;
+                if let Some(previous) = access.iter_mut().find(|a| a.pointer == next.pointer) {
+                    if previous.mode != next.mode || previous.size != next.size {
+                        self.warn(
+                            attr.span.clone(),
+                            "conflicting `access` specification on parameter",
+                        );
+                    }
+                } else {
+                    access.push(next);
+                }
+            }
             if Self::is_gnu_attr(attr, "noreturn") || attr.standard_name() == Some("noreturn") {
                 if readonly {
                     self.warn(
@@ -4174,6 +4306,7 @@ impl Sema {
         func.nonnull_all |= nonnull_all;
         func.nonnull_params.extend(nonnull_params);
         func.sentinel = sentinel;
+        func.access = access;
         if format_attr.is_some() {
             func.format_attr = format_attr;
         }
@@ -14968,6 +15101,19 @@ impl Sema {
             Callee::Direct(id, _) => self.info.funcs()[*id].sentinel,
             _ => None,
         };
+        let mut access_checks = Vec::new();
+        if let Callee::Direct(id, _) = &target {
+            let access = self.info.funcs()[*id].access.clone();
+            for attr in access {
+                if let Some(arg) = args.get(attr.pointer)
+                    && attr.pointer < params.len()
+                    && attr.size.is_none_or(|i| i < params.len())
+                {
+                    let extent = bos_bits(&self.bos_ptr(arg), 0);
+                    access_checks.push((attr, extent));
+                }
+            }
+        }
         let fmt_attr = fmt_override.or_else(|| match &target {
             Callee::Direct(id, _) => {
                 let f = &self.info.funcs()[*id];
@@ -15027,6 +15173,9 @@ impl Sema {
         }
         if let Some(fa) = fmt_attr.filter(|_| !forward_varargs) {
             self.check_format_call(fa, &arg_tys, &fmt_sources, &arg_spans, &span);
+        }
+        for (access, extent) in access_checks {
+            self.check_access_call(access, params, &checked_args, extent, &arg_spans);
         }
         if forward_varargs {
             checked_args.push(CallArg::Pack);
@@ -17488,6 +17637,7 @@ fn apply_one_mode(ty: CType, name: &str, attr: &ast::Attr) -> Result<CType> {
 // (no leading/trailing `__`) spelling. Add an attribute here when sema
 // starts honoring or accepting it; the TBD list below stays disjoint.
 pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
+    "access",
     "alias",
     "aligned",
     "always_inline",

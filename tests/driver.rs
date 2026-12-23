@@ -1118,6 +1118,31 @@ fn warning_flags_control_preprocessor_warnings() {
 }
 
 #[test]
+fn access_attribute_checks_buffer_extent_and_size() {
+    let s = Scratch::new("access");
+    s.write(
+        "access.c",
+        "void f(int *, int) __attribute__((access(write_only, 1, 2)));\n\
+         void g(void) { int a[2]; f(a, 2); f(0, 0); f(a, 3); f(0, 1); f(a, -1); }\n",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .current_dir(&s.0)
+        .args(["-c", "access.c", "-o", "access.o"])
+        .output()
+        .expect("execute compiler");
+    assert!(out.status.success());
+    let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert_eq!(err.matches("warning:").count(), 3, "{err}");
+    for expected in [
+        "12 bytes in a region of size 8",
+        "is null",
+        "value -1 is negative",
+    ] {
+        assert!(err.contains(expected), "missing {expected:?} in {err}");
+    }
+}
+
+#[test]
 fn deprecated_attribute_warns_on_use_not_declaration() {
     let s = Scratch::new("deprecated");
     s.write(
