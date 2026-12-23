@@ -63,7 +63,3 @@ int main(void) { return 0; }
 int f();
 int main(void) { return f(1); }
 int f() { return 0; }
-// ---
-// tbd: this type specifier is not yet supported (TBD)
-// std: gnu11
-int main(void) { typeof(1) x = 0; return x; }
