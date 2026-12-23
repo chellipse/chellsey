@@ -959,6 +959,17 @@ impl ProgramInfo {
             .push(DeclInfo { name, kind: DeclKind::ProtoParam { ty }, span })
     }
 
+    /// Rewrite a prototype parameter's object type: a K&R definition
+    /// that composes with an earlier prototype receives that
+    /// prototype's parameter types as its arrivals, not the promoted
+    /// forms its own header would suggest.
+    pub(crate) fn set_proto_param_ty(&mut self, decl: DeclId, ty: ObjectTy) {
+        let DeclKind::ProtoParam { ty: slot } = &mut self.decls[decl].kind else {
+            panic!("set_proto_param_ty requires a prototype parameter declaration");
+        };
+        *slot = ty;
+    }
+
     /// Promote a prototype parameter declaration into a storage-bearing
     /// function-definition parameter (N3220 6.2.1p4, 6.9.2p6).
     pub(crate) fn promote_param(&mut self, decl: DeclId, func: FuncId, index: usize) -> ObjId {

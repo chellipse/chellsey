@@ -177,7 +177,15 @@ impl QFuncTy {
                         promoted_param_ty(d).composite(p).is_some()
                             || (kr_is_new && d.composite(p).is_some())
                     });
-                    ok.then(|| make(proto.params.clone(), proto.varargs, true, true))
+                    // When the prototype is the older declaration
+                    // (kr_is_new), the composite is a plain prototype:
+                    // calls convert to its parameter types and the
+                    // definition receives those arrivals, so no
+                    // promotion is applied at either end. When the
+                    // K&R definition is older, the prototype had to
+                    // match the promoted forms, and arrivals stay
+                    // promoted.
+                    ok.then(|| make(proto.params.clone(), proto.varargs, true, !kr_is_new))
                 } else if proto.params.is_empty() && !proto.varargs {
                     Some(make(Vec::new(), false, true, proto.kr))
                 } else if unproto_defined || proto.varargs {
@@ -3579,7 +3587,8 @@ impl Sema {
                 }
             }
         }
-        let (param_tys, proto_params, proto_enums) = self.resolve_func_params(header_params, kr)?;
+        let (param_tys, mut proto_params, proto_enums) =
+            self.resolve_func_params(header_params, kr)?;
         let ret_scalar = resolve_return_type(ret, span)?;
         if defined {
             check_complete_signature(ret_scalar.as_ref(), &param_tys, span)?;
@@ -3705,6 +3714,25 @@ impl Sema {
                         .into_error(anyhow!("conflicting declaration of `{name}`")));
                 };
                 self.qual_funcs.insert(func_id, entity_comp.clone());
+                // A K&R definition composing with an earlier prototype
+                // receives the prototype's parameter types as arrivals
+                // (the composite prototype governs both ends; see
+                // `composite`). Records arrive unchanged either way.
+                if defined && ty.kr && prev.prototyped && !prev.kr {
+                    for (index, p) in proto_params.iter_mut().enumerate() {
+                        let Some(krp) = &p.kr else { continue };
+                        if krp.record {
+                            continue;
+                        }
+                        let Some(arrival) = prev.params.get(index) else {
+                            continue;
+                        };
+                        p.ty = ParamTy::Scalar(scalar_ty_of(arrival));
+                        self.info
+                            .set_proto_param_ty(p.decl, ObjectTy::Scalar(erase_scalar(arrival)));
+                        self.qual_decls.insert(p.decl, arrival.clone());
+                    }
+                }
                 if weak && self.info.funcs()[func_id].linkage() == Linkage::Internal {
                     return Err(span
                         .clone()
