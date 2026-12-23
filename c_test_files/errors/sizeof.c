@@ -9,20 +9,6 @@ int main(void) {
     return sizeof(*p);
 }
 // ---
-// error: function type
-int main(void) { return sizeof(int(void)); }
-// ---
-// error: function type
-int main(void) { return sizeof(int(int)); }
-// ---
-// error: function type
-int f(void) { return 0; }
-int main(void) { return sizeof f; }
-// ---
-// error: function type
-int f(void) { return 0; }
-int main(void) { return sizeof(f); }
-// ---
 // error: undeclared identifier
 int main(void) { return sizeof(missing); }
 // ---
@@ -40,9 +26,6 @@ int main(void) { return sizeof(int) 0; }
 // ---
 // error: incomplete type `int[]`
 int main(void) { return alignof(int[]); }
-// ---
-// error: function type
-int main(void) { return alignof(int(void)); }
 // ---
 // error: expected '('
 int main(void) { return alignof int; }

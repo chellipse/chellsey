@@ -1,7 +1,3 @@
-// tbd: arithmetic on a pointer to a function is not yet supported
-int f(void);
-int main(void) { int (*p)(void) = f; p++; return 0; }
-// ---
 // error: incompatible types assigning `int (*)(int)` to `int (*)(void)`
 int g(int);
 int main(void) { int (*p)(void) = g; return 0; }
@@ -17,10 +13,6 @@ int main(void) { *f = 0; return 0; }
 // error: operand of `++`/`--` is not a modifiable lvalue
 int f(void);
 int main(void) { int (*p)(void) = f; (*p)++; return 0; }
-// ---
-// error: invalid application of `sizeof` to a function type
-int f(void);
-int main(void) { return sizeof *f; }
 // ---
 // error: incompatible types assigning `int (*)(void)` to `int`
 int f(void);

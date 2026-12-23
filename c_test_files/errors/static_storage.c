@@ -131,10 +131,6 @@ int g;
 extern T g;
 int main(void) { return 0; }
 // ---
-// tbd: `extern void` objects are not yet supported
-extern void v;
-int main(void) { return 0; }
-// ---
 // tbd: object too large to initialize
 /* A nonzero initializer of an object far past the size this compiler
    materializes for initialized data is a clean diagnostic, not an

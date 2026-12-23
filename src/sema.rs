@@ -5367,13 +5367,12 @@ impl Sema {
                 "`{name}` with static storage or linkage cannot have a variably modified type"
             )));
         }
-        // GNU C lets `extern void v;` name an object only to take its address
-        if *ty.unqual_top() == CType::Void && storage == Some(StorageClass::Extern) {
-            return Err(err(
-                "`extern void` objects are not yet supported (TBD)".into()
-            ));
+        // GNU C lets `extern void v;` name an object only to take its
+        // address: an undefined declaration with no layout, no storage.
+        let extern_void = *ty.unatomic() == CType::Void && storage == Some(StorageClass::Extern);
+        if !extern_void {
+            check_static_type(&ty, &name, &span)?;
         }
-        check_static_type(&ty, &name, &span)?;
         if !file_scope && !block_static && init.is_some() {
             return Err(err(format!("`{name}` has both `extern` and initializer")));
         }
@@ -7362,7 +7361,11 @@ impl Sema {
             Err(span.clone().into_error(anyhow!(
                 "compound literal implicitly auto and declared `_Thread_local`"
             )))
-        } else if self.mode.std < Std::C23 {
+        } else if self.mode.std < Std::C23
+            && !(self.mode.gnu && storage.class == Some(StorageClass::Static))
+        {
+            // GNU modes accept `static` (and `static _Thread_local`)
+            // compound literals before C23, as gcc does
             let what = match storage.class {
                 Some(class) => class.name(),
                 None => "thread_local",
@@ -9639,11 +9642,6 @@ impl Sema {
             Some((a, _)) => CType::aligned(a, ty),
             None => ty,
         };
-        if matches!(ty.unqual_top(), CType::Func(_)) {
-            return Err(
-                span.into_error(anyhow!("invalid application of `{op}` to a function type"))
-            );
-        }
         // an array's alignment is its element's, a constant; `alignof`
         // evaluates nothing
         if align && ty.is_runtime_array() {
@@ -11128,12 +11126,24 @@ impl Sema {
         if *ty.unqual_top() == CType::Void {
             self.warn_pedantic(span.clone(), format!("ISO C forbids `{op}` on `void`"));
         }
+        if matches!(ty.unqual_top(), CType::Func(_)) && op != "alignas" {
+            self.warn_pedantic(
+                span.clone(),
+                format!("ISO C forbids `{op}` on a function type"),
+            );
+        }
         require_layout(ty, op, span)
     }
 
     fn resolve_ptr_step(&mut self, pointee: &CType, span: &Span) -> Result<i64> {
         if *pointee.unqual_top() == CType::Void {
             self.warn_pedantic(span.clone(), "ISO C forbids arithmetic on `void *`");
+        }
+        if matches!(pointee.unqual_top(), CType::Func(_)) {
+            self.warn_pedantic(
+                span.clone(),
+                "ISO C forbids arithmetic on a pointer to a function",
+            );
         }
         resolve_ptr_step(pointee, span)
     }
@@ -12479,6 +12489,12 @@ fn resolve_cmp_pred(op: BinOp, signed: bool) -> IPred {
 /// function types and incomplete types (`int[]`). GNU treats `void` as
 /// having size and alignment 1 across all `-std` modes (pedwarn only in gcc).
 fn require_layout(ty: &CType, op: &str, span: &Span) -> Result<Layout> {
+    // GNU gives a function type size and alignment 1 for `sizeof`/
+    // `alignof`, as it does `void` (a pedantic warning in strict modes,
+    // issued by the caller); `alignas` on a function stays an error.
+    if matches!(ty.unqual_top(), CType::Func(_)) && op != "alignas" {
+        return Ok(Layout { size: 1, align: 1 });
+    }
     if matches!(ty, CType::Func(_)) {
         return Err(span
             .clone()
@@ -12508,11 +12524,10 @@ fn resolve_ptr_step(pointee: &CType, span: &Span) -> Result<i64> {
     if *pointee.unatomic() == CType::Void {
         return Ok(1);
     }
-    // GNU C steps a function pointer by 1 byte, like `void *`
+    // GNU C steps a function pointer by 1 byte, like `void *` (a pedantic
+    // warning in strict modes, issued by the caller)
     if matches!(pointee.unqual_top(), CType::Func(_)) {
-        return Err(span.clone().into_error(anyhow!(
-            "arithmetic on a pointer to a function is not yet supported (TBD)"
-        )));
+        return Ok(1);
     }
     let Some(layout) = pointee.layout() else {
         return Err(span
