@@ -43,3 +43,12 @@ int main(void) { v4i a = {1, 2, 3, 4}; int x = 1, y = 2; v4u m = a + (x < y); re
 typedef int v4i __attribute__((vector_size(16)));
 typedef unsigned int v4u __attribute__((vector_size(16)));
 int main(void) { v4i a = {1, 2, 3, 4}, b = {2, 2, 2, 2}; v4u m = a + (a < b); return (int)m[0]; }
+// ---
+// error: incompatible types assigning
+typedef int v4i __attribute__((vector_size(16)));
+typedef unsigned int v4u __attribute__((vector_size(16)));
+int main(void) { v4i a = {1, 2, 3, 4}, b = {2, 2, 2, 2}; v4u m = __builtin_shufflevector(a < b, a >= b, 0, 1, 2, 3); return (int)m[0]; }
+// ---
+// error: value used where a scalar is required
+typedef int v4i __attribute__((vector_size(16)));
+int main(void) { v4i mask = {-1, 0, -1, 0}; v4i a = {1, 2, 3, 4}, b = {10, 20, 30, 40}; v4i r = mask ? a : b; return r[0]; }

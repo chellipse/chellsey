@@ -11180,6 +11180,7 @@ impl Sema {
                     | "__builtin_isunordered"
                     | "__builtin_complex"
                     | "__builtin_shuffle"
+                    | "__builtin_shufflevector"
                     | "__builtin_object_size"
                     | "__builtin_dynamic_object_size"
                     | "__builtin___memcpy_chk"
@@ -12421,6 +12422,7 @@ impl Sema {
             | "__builtin___vsprintf_chk"
             | "__builtin___vsnprintf_chk" => self.check_chk_builtin(name, args, span),
             "__builtin_shuffle" => self.check_shuffle(args, span),
+            "__builtin_shufflevector" => self.check_shufflevector(args, span),
             "__builtin_prefetch" => {
                 let mut args = args.into_iter();
                 let Some(addr) = args.next() else {
@@ -15121,12 +15123,15 @@ impl Sema {
                     Err(_) => false,
                 }
             }
-            // shuffle propagates from its source vectors, not its mask
+            // `__builtin_shuffle` propagates from its source vectors,
+            // not its mask (and not in the 2-argument form, whose second
+            // argument is the mask); `__builtin_shufflevector` does not
+            // propagate at all (gcc)
             ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Ident { name } if name == "__builtin_shuffle") =>
             {
                 let mut it = args.iter();
                 let first = it.next().is_some_and(|a| self.expr_cmp_derived(a));
-                first || it.next().is_some_and(|a| self.expr_cmp_derived(a))
+                first || (args.len() == 3 && it.next().is_some_and(|a| self.expr_cmp_derived(a)))
             }
             _ => false,
         };
@@ -15525,6 +15530,83 @@ impl Sema {
             };
             out.push(convert_val(picked, elem.clone()));
         }
+        let expr = wrap_agg(
+            prelude,
+            Self::agg_from_elems(out, result_ty.clone(), span),
+            span,
+        );
+        Ok(CheckedOptVal::Agg(CheckedAgg {
+            expr,
+            ty: result_ty.unqual_top().clone(),
+        }))
+    }
+
+    // `__builtin_shufflevector(v1, v2, idx...)` (clang-style, accepted by
+    // gcc): the result has one lane per index argument, each a constant
+    // index into the concatenated sources; -1 yields a zero lane (gcc
+    // leaves it undefined).
+    fn check_shufflevector(&mut self, args: Vec<Expr>, span: &Span) -> Result<CheckedOptVal> {
+        if args.len() < 3 {
+            return Err(span.clone().into_error(anyhow!(
+                "`__builtin_shufflevector` requires at least three arguments, but {} given",
+                args.len()
+            )));
+        }
+        let mut args = args.into_iter();
+        let agg_of = |this: &mut Self, e: Expr| -> Result<CheckedAgg> {
+            match this.check_maybe_void(e)? {
+                CheckedOptVal::Agg(a) if a.ty.is_vector() => Ok(a),
+                _ => Err(span.clone().into_error(anyhow!(
+                    "`__builtin_shufflevector` arguments must be vectors"
+                ))),
+            }
+        };
+        let agg1 = agg_of(self, args.next().unwrap())?;
+        let agg2 = agg_of(self, args.next().unwrap())?;
+        let (elem1, _) = agg1.ty.vector().unwrap();
+        let (elem2, _) = agg2.ty.vector().unwrap();
+        if !elem1.compatible(elem2) {
+            return Err(span.clone().into_error(anyhow!(
+                "`__builtin_shufflevector` argument vectors must have the same element type"
+            )));
+        }
+        let elem = elem1.clone();
+        let elem_size = elem.layout().expect("element complete").size;
+        let (mut sources, mut prelude) = self.vector_elems(agg1, span)?;
+        let (elems2, p2) = self.vector_elems(agg2, span)?;
+        let total = sources.len() + elems2.len();
+        sources.extend(elems2);
+        prelude.extend(p2);
+        let mut out = Vec::with_capacity(args.len());
+        for idx_expr in args {
+            let idx_span = idx_expr.span.clone();
+            let checked = self.check_unevaluated_val(idx_expr)?;
+            let Some(idx) = checked
+                .scalar_ty()
+                .int()
+                .and_then(|_| checked.const_val.into_ice().ok().flatten())
+            else {
+                return Err(idx_span.into_error(anyhow!(
+                    "`__builtin_shufflevector` element index is not an integer constant"
+                )));
+            };
+            let picked = if idx == -1 {
+                zero_elem(&elem, span)
+            } else if idx >= 0 && (idx as usize) < total {
+                let s = &sources[idx as usize];
+                let const_val = match s.const_val {
+                    ConstVal::Known(v) => ConstVal::Known(v),
+                    _ => ConstVal::NotIce,
+                };
+                CheckedVal::from_scalar(s.val.clone(), elem.clone(), const_val)
+            } else {
+                return Err(idx_span.into_error(anyhow!(
+                    "invalid element index `{idx}` to `__builtin_shufflevector`"
+                )));
+            };
+            out.push(convert_val(picked, elem.clone()));
+        }
+        let result_ty = CType::Vector(Box::new(elem), out.len() as u64 * elem_size);
         let expr = wrap_agg(
             prelude,
             Self::agg_from_elems(out, result_ty.clone(), span),
