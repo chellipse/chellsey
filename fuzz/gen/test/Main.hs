@@ -501,7 +501,7 @@ memFacts =
 
 prop_literals :: Property
 prop_literals = forAll (elements [KInt, KUInt, KLong, KULong, KLLong, KULLong]) $ \k ->
-  let env = Env t64 defaultConfig [] [] False False [] 0 0
+  let env = Env t64 defaultConfig [] [] False False [] 0 0 [] []
       gen = do
         x <- genValueIn 0 (kindMax t64 k)
         l <- genLiteralOfValue env k x

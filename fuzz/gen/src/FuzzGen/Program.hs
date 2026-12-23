@@ -463,6 +463,7 @@ genFuncs env0 = do
               , envAllowEffects = True
               , envAllowDeref = True
               , envFuncs = fenvList
+              , envAllFuncs = fenvList
               , envCallBudget = callBudget
               }
       nStmts <-
@@ -520,7 +521,7 @@ genFuncStmts t prefix env fenv assignable ptrList tenv allowLoop = go (0 :: Int)
                 <$> rawE ((withoutPtrCalls eenv) {envAllowEffects = False}) te 1 (min 2 (cfgMaxDepth (envConfig env)))
         else do
           (x, _) <- elements assignable
-          let eenv' = (withoutPtrCalls eenv) {envMutable = filter ((/= x) . fst) (envMutable eenv), envVars = filter ((/= x) . fst) (envVars eenv)}
+          let eenv' = (withoutPtrCalls eenv) {envMutable = filter ((/= x) . fst) (envMutable eenv), envVars = filter ((/= x) . fst) (envVars eenv), envNoIndirectWrites = [x]}
           fmap (SAssign x) <$> rawE eenv' te 1 (min 2 (cfgMaxDepth (envConfig env)))
     genIf eenv te = do
       mc <- rawE eenv {envAllowEffects = False} te 1 2
@@ -1089,7 +1090,7 @@ genFuncPtrs t sigs = do
 -- | A runnable program, already UB-repaired, plus its type-probe twin.
 genProgram :: Target -> GenConfig -> Gen (Either String GenResult)
 genProgram t cfg = do
-  let env0 = Env t cfg [] [] False False [] (cfgMaxDepth cfg) 0
+  let env0 = Env t cfg [] [] False False [] (cfgMaxDepth cfg) 0 [] []
   -- Globals are generated first so helper functions can read and write
   -- them (their bodies see the global variables in scope).
   (globals, gArrs, gScalars, gStructs, gStructArrs) <- genGlobals env0
@@ -1119,6 +1120,7 @@ genProgram t cfg = do
               , envAllowEffects = True
               , envAllowDeref = True
               , envFuncs = fenvList
+              , envAllFuncs = fenvList
               , envCallBudget = 2
               }
           tenv = Map.union (typeEnvOf vars) (typeEnvOf globals)
@@ -1178,8 +1180,9 @@ genProgram t cfg = do
       -- The rhs must not touch the target at all: withoutPtrCalls removes
       -- pointer-parameter direct calls, but indirect calls bypass that
       -- filter (their targets are not in envFuncs), so the variable is
-      -- removed from envVars too, blocking &x arguments and reads.
-      let eenv' = (withoutPtrCalls eenv) {envMutable = filter ((/= x) . fst) (envMutable eenv), envVars = filter ((/= x) . fst) (envVars eenv)}
+      -- removed from envVars too, blocking &x arguments and reads, and
+      -- indirect-call targets that write it are banned outright.
+      let eenv' = (withoutPtrCalls eenv) {envMutable = filter ((/= x) . fst) (envMutable eenv), envVars = filter ((/= x) . fst) (envVars eenv), envNoIndirectWrites = [x]}
       genRepaired eenv' fenv te fm ve >>= \case
         Left err -> pure (Left err)
         Right (e0, fm', ev) -> do
@@ -1199,14 +1202,14 @@ genProgram t cfg = do
       let pureE = eenv {envAllowEffects = False, envAllowDeref = False}
       idxs <- mapM (genDimIndex pureE) dims
       let idxVars = concatMap varsOf idxs
-          rhsEnv = (withoutPtrCalls eenv) {envMutable = filter ((`notElem` idxVars) . fst) (envMutable eenv), envVars = filter ((`notElem` idxVars) . fst) (envVars eenv)}
+          rhsEnv = (withoutPtrCalls eenv) {envMutable = filter ((`notElem` idxVars) . fst) (envMutable eenv), envVars = filter ((`notElem` idxVars) . fst) (envVars eenv), envNoIndirectWrites = idxVars}
       mrhs <- genChecked rhsEnv fenv te 1 (max 1 (cfgMaxDepth cfg - 1))
       pure (SIndexAssign a dims idxs <$> mrhs)
     genRawStmt eenv fenv assignable arrList ptrList te =
       let rawE ee = genChecked ee fenv te 1 (max 1 (cfgMaxDepth cfg - 1))
           rawAssign ee = do
             (x, _) <- elements assignable
-            fmap (SAssign x) <$> rawE (withoutPtrCalls ee) {envMutable = filter ((/= x) . fst) (envMutable ee), envVars = filter ((/= x) . fst) (envVars ee)}
+            fmap (SAssign x) <$> rawE (withoutPtrCalls ee) {envMutable = filter ((/= x) . fst) (envMutable ee), envVars = filter ((/= x) . fst) (envVars ee), envNoIndirectWrites = [x]}
           rawDeref ee = do
             (p, _) <- elements ptrList
             fmap (SDerefAssign p) <$> rawE ee {envAllowEffects = False}

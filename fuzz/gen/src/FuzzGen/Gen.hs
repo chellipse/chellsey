@@ -71,6 +71,8 @@ data Env = Env
   , envFuncs :: [(String, FuncSig)]
   , envDepth :: Int
   , envCallBudget :: Int
+  , envNoIndirectWrites :: [String]
+  , envAllFuncs :: [(String, FuncSig)]
   }
 
 deeper :: Env -> Env
@@ -725,6 +727,21 @@ genCallArgs aenv ps
                 (zip [0 ..] ps)
             else mapM (genCallArg (noEffects aenv)) ps
 
+-- | An indirect call through a callee of this signature may only be
+-- generated if every possible target (matching signature in the
+-- environment) avoids writing the banned variables: unlike direct
+-- calls it cannot be filtered by withoutPtrCalls, so assignment-RHS
+-- environments ban the vars the store's sequencing must not disturb
+-- (the assignment target / index variables).
+indirectOkFor env ret ps =
+  all (\sig -> null [w | w <- fsWrites sig, w `elem` envNoIndirectWrites env])
+    [sig | (_, sig) <- allFuncsOf env, fsRet sig == ret, fsParams sig == ps]
+  where
+    -- The unfiltered function list: withoutPtrCalls filters envFuncs, and
+    -- a target filtered out there can still be called indirectly, so the
+    -- ban must be checked against every function.
+    allFuncsOf e = if null (envAllFuncs e) then envFuncs e else envAllFuncs e
+
 -- | Function-pointer callees of return kind @k@ in this environment:
 -- function-pointer variables, function-pointer struct/union members,
 -- and elements of function-pointer arrays. Arrow bases are dereferences
@@ -734,16 +751,19 @@ fpCalleeCandidates env k =
   [ (Expr ty (Var x), ret, ps)
   | (x, ty@(TFunPtr ret ps)) <- envVars env
   , ret == TInt k
+  , indirectOkFor env ret ps
   ]
     ++ [ (Expr (TFunPtr ret ps) (Member base f), ret, ps)
        | (base, bty) <- memberBases env
        , (f, TFunPtr ret ps) <- fieldsOf (pointeeOf bty)
        , ret == TInt k
+       , indirectOkFor env ret ps
        , case bty of TPtr _ -> envAllowDeref env; _ -> True
        ]
     ++ [ (Expr (TFunPtr ret ps) (Index (Expr (TArray (TFunPtr ret ps) n) (Var a)) [n] [lit (envTarget env) KInt j]), ret, ps)
        | (a, TArray (TFunPtr ret ps) n) <- envVars env
        , ret == TInt k
+       , indirectOkFor env ret ps
        , j <- [0 .. n - 1]
        ]
 
