@@ -116,6 +116,7 @@ enum SectionBody {
 enum SectionItem {
     Func(usize),
     Data(usize),
+    Asm(usize),
     Zero(u64),
 }
 
@@ -311,6 +312,21 @@ fn array_section_type(name: &str) -> Option<u32> {
     }
 }
 
+fn reloc_elf_type(kind: RelocKind) -> (u8, u32) {
+    match kind {
+        // GCC leaves undefined call targets untyped, including
+        // calls to an extern inline body that was not inlined.
+        RelocKind::PltRel32 => (elf::STT_NOTYPE, elf::R_X86_64_PLT32),
+        RelocKind::PcRel32 => (elf::STT_OBJECT, elf::R_X86_64_PC32),
+        RelocKind::GotPcRelX => (elf::STT_NOTYPE, elf::R_X86_64_REX_GOTPCRELX),
+        RelocKind::Tpoff32 => (elf::STT_TLS, elf::R_X86_64_TPOFF32),
+        RelocKind::GotTpoff => (elf::STT_TLS, elf::R_X86_64_GOTTPOFF),
+        RelocKind::Abs32 => (elf::STT_NOTYPE, elf::R_X86_64_32),
+        RelocKind::Abs32S => (elf::STT_NOTYPE, elf::R_X86_64_32S),
+        RelocKind::Abs64 => (elf::STT_NOTYPE, elf::R_X86_64_64),
+    }
+}
+
 pub fn emit_object(encoded: &EncodedProgram) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
     write_object_buf(encoded, &mut out)?;
@@ -444,6 +460,45 @@ fn write_object_buf<'a>(
         });
         sym_of.insert(&item.name, slot);
         data_places.push((sec_slot, base));
+    }
+
+    let mut asm_places: Vec<(usize, u64)> = Vec::with_capacity(encoded.asm_fragments.len());
+    for (frag_idx, frag) in encoded.asm_fragments.iter().enumerate() {
+        let sec_slot = content_section(
+            &mut sections,
+            &mut slots,
+            &frag.section,
+            frag.sh_type,
+            frag.sh_flags as u32,
+        )?;
+        let sec = &mut sections[sec_slot];
+        let base = align_up(sec.size, frag.align);
+        sec.align = sec.align.max(frag.align);
+        sec.size = base + frag.bytes.len() as u64;
+        if let SectionBody::Content(items) = &mut sec.body {
+            items.push((base, SectionItem::Asm(frag_idx)));
+        }
+        for sym in &frag.symbols {
+            if sym_of.contains_key(sym.name.as_str()) {
+                anyhow::bail!("duplicate defined symbol `{}`", sym.name);
+            }
+            let slot = symbols.len();
+            symbols.push(PendingSym {
+                name: Some(&sym.name),
+                section: Some(sec_slot),
+                st_bind: def_bind(sym.linkage, sym.weak),
+                st_type: if sym.function {
+                    elf::STT_FUNC
+                } else {
+                    elf::STT_NOTYPE
+                },
+                st_other: vis_other(sym.visibility),
+                st_value: base + sym.offset as u64,
+                st_size: sym.size,
+            });
+            sym_of.insert(&sym.name, slot);
+        }
+        asm_places.push((sec_slot, base));
     }
 
     emit_aliases(&encoded.aliases, &mut symbols, &mut sym_of)?;
@@ -585,21 +640,8 @@ fn write_object_buf<'a>(
             }
         }
         for reloc in &func.relocs {
-            // GCC leaves undefined call targets untyped, including
-            // calls to an extern inline body that was not inlined.
-            let undef_type = match reloc.kind {
-                RelocKind::PltRel32 | RelocKind::GotPcRelX => elf::STT_NOTYPE,
-                RelocKind::PcRel32 => elf::STT_OBJECT,
-                RelocKind::Tpoff32 | RelocKind::GotTpoff => elf::STT_TLS,
-            };
+            let (undef_type, r_type) = reloc_elf_type(reloc.kind);
             let target = undef_sym(&reloc.symbol, undef_type, &mut sym_of, &mut symbols);
-            let r_type = match reloc.kind {
-                RelocKind::PltRel32 => elf::R_X86_64_PLT32,
-                RelocKind::PcRel32 => elf::R_X86_64_PC32,
-                RelocKind::GotPcRelX => elf::R_X86_64_REX_GOTPCRELX,
-                RelocKind::Tpoff32 => elf::R_X86_64_TPOFF32,
-                RelocKind::GotTpoff => elf::R_X86_64_GOTTPOFF,
-            };
             sections[text_sec].relocs.push(PendingReloc {
                 offset: func_base + reloc.offset as u64,
                 sym_slot: target,
@@ -616,6 +658,19 @@ fn write_object_buf<'a>(
         .zip(&func_sections)
         .map(|((f, &base), &sec)| (f.name.as_str(), (sec, base, f.label_offsets.as_slice())))
         .collect();
+
+    for (frag, (sec_slot, base)) in encoded.asm_fragments.iter().zip(asm_places) {
+        for reloc in &frag.relocs {
+            let (undef_type, r_type) = reloc_elf_type(reloc.kind);
+            let target = undef_sym(&reloc.symbol, undef_type, &mut sym_of, &mut symbols);
+            sections[sec_slot].relocs.push(PendingReloc {
+                offset: base + reloc.offset as u64,
+                sym_slot: target,
+                r_type,
+                addend: reloc.addend,
+            });
+        }
+    }
     for (item, (sec_slot, base)) in encoded.data.iter().zip(data_places) {
         for reloc in &item.relocs {
             match &reloc.target {
@@ -745,6 +800,7 @@ fn write_object_buf<'a>(
                     writer.pad_until(start);
                     match *item {
                         SectionItem::Func(idx) => writer.write(&encoded.funcs[idx].bytes),
+                        SectionItem::Asm(idx) => writer.write(&encoded.asm_fragments[idx].bytes),
                         SectionItem::Zero(len) => writer.pad_until(start + len as usize),
                         SectionItem::Data(idx) => {
                             let data = &encoded.data[idx];
@@ -995,6 +1051,7 @@ mod tests {
             data: vec![],
             weak_undefined: vec![],
             aliases: vec![],
+            asm_fragments: vec![],
             undef_visibility: vec![],
         });
         let func = &encoded.funcs[0];

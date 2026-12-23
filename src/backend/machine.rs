@@ -815,12 +815,35 @@ pub struct RawAsm {
     pub fixups: Vec<(usize, LabelId)>,
 }
 
+#[derive(Debug, Clone)]
+pub struct AsmDefinedSym {
+    pub name: String,
+    pub offset: usize,
+    pub size: u64,
+    pub linkage: Linkage,
+    pub weak: bool,
+    pub visibility: crate::types::Visibility,
+    pub function: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AsmFragment {
+    pub section: String,
+    pub sh_type: u32,
+    pub sh_flags: u64,
+    pub align: u64,
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<Reloc>,
+    pub symbols: Vec<AsmDefinedSym>,
+}
+
 /// Selected machine code for a whole translation unit.
 #[derive(Debug, Clone)]
 pub struct MProgram {
     pub funcs: Vec<MFunc>,
     pub data: Vec<EncodedData>,
     pub aliases: Vec<SymbolAlias>,
+    pub asm_fragments: Vec<AsmFragment>,
     // Names of undefined weak symbols (STB_WEAK with no definition here):
     // references to them must stay weak so the linker resolves a missing
     // definition to zero instead of erroring.
@@ -858,6 +881,9 @@ pub enum RelocKind {
     PcRel32,
     Tpoff32,
     GotTpoff,
+    Abs32,
+    Abs32S,
+    Abs64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -893,6 +919,7 @@ pub struct EncodedProgram {
     pub funcs: Vec<EncodedFunc>,
     pub data: Vec<EncodedData>,
     pub aliases: Vec<SymbolAlias>,
+    pub asm_fragments: Vec<AsmFragment>,
     pub weak_undefined: Vec<String>,
     pub undef_visibility: Vec<(String, crate::types::Visibility)>,
 }
@@ -1854,6 +1881,7 @@ pub fn encode_program(program: MProgram) -> EncodedProgram {
         funcs,
         data,
         aliases: program.aliases,
+        asm_fragments: program.asm_fragments,
         weak_undefined: program.weak_undefined,
         undef_visibility: program.undef_visibility,
     }
@@ -2940,6 +2968,7 @@ mod tests {
             data: vec![],
             weak_undefined: vec![],
             aliases: vec![],
+            asm_fragments: vec![],
             undef_visibility: vec![],
         };
 
@@ -3008,6 +3037,7 @@ mod tests {
             data: vec![],
             weak_undefined: vec![],
             aliases: vec![],
+            asm_fragments: vec![],
             undef_visibility: vec![],
         };
         let bytes = encode_program(prog).funcs.pop().unwrap().bytes;
@@ -3326,6 +3356,7 @@ mod tests {
             data: vec![],
             weak_undefined: vec![],
             aliases: vec![],
+            asm_fragments: vec![],
             undef_visibility: vec![],
         };
         let asm = format!(
@@ -3425,6 +3456,7 @@ mod tests {
             data: vec![],
             weak_undefined: vec![],
             aliases: vec![],
+            asm_fragments: vec![],
             undef_visibility: vec![],
         };
         let asm = render_asm(&prog);

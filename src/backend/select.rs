@@ -638,8 +638,15 @@ pub fn select_program_cfg<C: CallConv<Reg = Reg>>(
     let undef_visibility = collect_undef_visibility(program);
     let data = select_data(&program.decls, &program.globals);
     let aliases = collect_aliases(program, &mut funcs);
-    super::asm::check_file_basic(&program.file_asm)?;
-    Ok(MProgram { funcs, data, aliases, weak_undefined, undef_visibility })
+    let asm_fragments = super::asm::assemble_file(&program.file_asm)?;
+    Ok(MProgram {
+        funcs,
+        data,
+        aliases,
+        asm_fragments,
+        weak_undefined,
+        undef_visibility,
+    })
 }
 
 /// Like `select_program_cfg`, consuming `program` so initialized global chunks
@@ -658,8 +665,15 @@ pub fn select_program_owned<C: CallConv<Reg = Reg>>(
     let undef_visibility = collect_undef_visibility(&program);
     let data = select_data_owned(&program.decls, &mut program.globals);
     let aliases = collect_aliases(&program, &mut funcs);
-    super::asm::check_file_basic(&program.file_asm)?;
-    Ok(MProgram { funcs, data, aliases, weak_undefined, undef_visibility })
+    let asm_fragments = super::asm::assemble_file(&program.file_asm)?;
+    Ok(MProgram {
+        funcs,
+        data,
+        aliases,
+        asm_fragments,
+        weak_undefined,
+        undef_visibility,
+    })
 }
 
 fn collect_aliases(program: &ir::Program, code: &mut [MFunc]) -> Vec<super::machine::SymbolAlias> {
