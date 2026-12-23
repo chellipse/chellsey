@@ -2196,12 +2196,15 @@ impl Parser {
             }
             TokenKind::Kw(Kw::goto) => {
                 self.consume(1);
-                if self.at(TokenKind::Punct(Punct::Star)) {
-                    return Err(self.error("computed `goto` is not yet supported (TBD)"));
+                if self.eat(TokenKind::Punct(Punct::Star)) {
+                    let target = self.parse_expr()?;
+                    self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
+                    StmtKind::ComputedGoto(target)
+                } else {
+                    let label = self.parse_ident()?;
+                    self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
+                    StmtKind::Goto { label }
                 }
-                let label = self.parse_ident()?;
-                self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
-                StmtKind::Goto { label }
             }
             // a labeled statement `ident : stmt`, told apart from an expression
             // statement by the `:` that follows the identifier (6.8.1).
@@ -2922,7 +2925,9 @@ impl Parser {
             TokenKind::Punct(Punct::AmpAmp)
                 if matches!(self.peek2().map(|t| &t.kind), Some(TokenKind::Ident { .. })) =>
             {
-                Err(self.error("labels as values are not yet supported (TBD)"))
+                self.consume(1);
+                let label = self.parse_ident()?;
+                Ok(Expr { kind: ExprKind::LabelAddr(label), span: self.spanned(lo) })
             }
             _ => {
                 self.reject_tbd_syntax()?;

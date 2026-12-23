@@ -71,6 +71,7 @@ impl Inst {
             | InstKind::LoadLocal { dst, .. }
             | InstKind::AddrLocal { dst, .. }
             | InstKind::FuncAddr { dst, .. }
+            | InstKind::LabelAddr { dst, .. }
             | InstKind::FrameAddr { dst }
             | InstKind::AddrGlobal { dst, .. }
             | InstKind::LoadPtr { dst, .. }
@@ -110,6 +111,7 @@ impl InstKind {
             | InstKind::Convert { .. }
             | InstKind::AddrLocal { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::LabelAddr { .. }
             | InstKind::FrameAddr { .. }
             | InstKind::AddrGlobal { .. } => Effect::Pure,
             InstKind::LoadLocal { .. } | InstKind::LoadPtr { .. } => Effect::Read,
@@ -219,6 +221,10 @@ pub enum InstKind {
     FuncAddr {
         dst: TempId,
         func: FuncId,
+    },
+    LabelAddr {
+        dst: TempId,
+        label: LabelId,
     },
     // `%dst = addr @global` — the address of a static-storage object or string
     // literal in `Program.globals`.
@@ -385,6 +391,7 @@ pub enum Item {
     Region(Region),
     Break(RegionId),
     Goto(LabelId),
+    IndirectGoto { target: Value, targets: Vec<LabelId> },
     Label(LabelId),
     // `case value:` — a dispatch target of the innermost enclosing switch.
     // Kept as a marker item, not a structured arm: C permits case labels at
@@ -436,6 +443,7 @@ pub struct Function {
     // how many temps hir-gen handed out; elaboration numbers its own fresh
     // values from here
     pub temps: u32,
+    pub addr_taken_labels: Vec<LabelId>,
     pub body: Region,
 }
 
@@ -587,6 +595,16 @@ fn fmt_items(
             }
             Item::Break(r) => writeln!(f, "{:pad$}break {r}", "")?,
             Item::Goto(l) => writeln!(f, "{:pad$}goto {l}", "")?,
+            Item::IndirectGoto { target, targets } => {
+                write!(f, "{:pad$}goto *{target} [", "")?;
+                for (i, l) in targets.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{l}")?;
+                }
+                writeln!(f, "]")?;
+            }
             // labels and case markers out-dent, like C convention
             Item::Label(l) => writeln!(f, "{:pad$}{l}:", "", pad = pad - INDENT / 2)?,
             Item::Case { value } => {
@@ -675,6 +693,7 @@ fn fmt_inst(
             Some(decl) => write!(f, "{dst} = addr @{}", decl.name),
             None => write!(f, "{dst} = addr {func}"),
         },
+        InstKind::LabelAddr { dst, label } => write!(f, "{dst} = addr {label}"),
         InstKind::AddrGlobal { dst, global } => match globals.get(*global) {
             Some(g) => write!(f, "{dst} = addr @{}", g.name),
             None => write!(f, "{dst} = addr {global}"),

@@ -16,3 +16,30 @@ int main(void) { int x = 0; __label__ a; goto a; a: return x; }
 // error: called object `f` is not a function
 int f(void) { return 0; }
 int main(void) { int f = 1; return f(); }
+// ---
+// error: label `L` referenced outside of any function
+void *p = &&L;
+int main(void) { return p != 0; }
+// ---
+// error: use of undeclared label `missing`
+int main(void) { void *p = &&missing; return p != 0; }
+// ---
+// error: computed goto must be pointer type
+int main(void) { goto *1; }
+// ---
+// error: computed goto must be pointer type
+int main(void) { double d = 0.0; goto *d; }
+// ---
+// error: computed goto must be pointer type
+int main(void) { char a[4] = {0}; goto *a; }
+// ---
+// error: computed goto must be pointer type
+void helper(void) {}
+int main(void) { goto *helper; }
+// ---
+// error: computed goto must be pointer type
+struct S { int x; };
+int main(void) { struct S s = {0}; goto *s; }
+// ---
+// error: enumerator value for `E` is not an integer constant
+int main(void) { enum { E = &&b - &&a }; a: b: return E; }

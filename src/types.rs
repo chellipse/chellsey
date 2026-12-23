@@ -1342,15 +1342,25 @@ pub struct DataReloc {
     pub addend: i64,
 }
 
-/// The symbol a data relocation addresses: a static-storage object, or a
-/// function (an address constant may designate either, N3220 6.6p9).
+/// The symbol a data relocation addresses: a static-storage object, a
+/// function, a function's label (`&&label`), or the byte difference between
+/// two labels in one function (`&&a - &&b`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RelocTarget {
     Global(GlobalId),
     Func(FuncId),
+    Label(FuncId, LabelId),
+    LabelDiff { func: FuncId, lhs: LabelId, rhs: LabelId, width: u8 },
 }
 
 impl RelocTarget {
+    pub fn width(self) -> usize {
+        match self {
+            RelocTarget::Global(_) | RelocTarget::Func(_) | RelocTarget::Label(..) => 8,
+            RelocTarget::LabelDiff { width, .. } => usize::from(width),
+        }
+    }
+
     /// The target's symbol name, if it exists in these tables.
     pub fn symbol<'a>(
         self,
@@ -1359,7 +1369,9 @@ impl RelocTarget {
     ) -> Option<&'a str> {
         match self {
             RelocTarget::Global(id) => globals.get(id).map(|g| g.name.as_str()),
-            RelocTarget::Func(id) => decls.get(id).map(|d| d.name.as_str()),
+            RelocTarget::Func(id)
+            | RelocTarget::Label(id, _)
+            | RelocTarget::LabelDiff { func: id, .. } => decls.get(id).map(|d| d.name.as_str()),
         }
     }
 }
@@ -1369,6 +1381,10 @@ impl fmt::Display for RelocTarget {
         match self {
             RelocTarget::Global(id) => write!(f, "{id}"),
             RelocTarget::Func(id) => write!(f, "{id}"),
+            RelocTarget::Label(func, label) => write!(f, "{func}:{label}"),
+            RelocTarget::LabelDiff { func, lhs, rhs, width } => {
+                write!(f, "{func}:({lhs}-{rhs}):{width}")
+            }
         }
     }
 }
@@ -1468,9 +1484,16 @@ pub fn verify_globals(
             ));
         }
         for reloc in relocs {
+            let width = reloc.target.width();
+            if !matches!(width, 1 | 2 | 4 | 8) {
+                return Err(format!(
+                    "relocation at offset {} has invalid width {width} in global @{}",
+                    reloc.offset, global.name
+                ));
+            }
             if reloc
                 .offset
-                .checked_add(8)
+                .checked_add(width)
                 .is_none_or(|end| end > global.size)
             {
                 return Err(format!(

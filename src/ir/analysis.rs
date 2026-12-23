@@ -553,11 +553,27 @@ pub(crate) fn remove_unreachable(func: &mut Function) -> bool {
     }
     let mut new_id = vec![None; func.blocks.len()];
     let mut next = 0;
+    let mut changed = false;
     for (b, id) in new_id.iter_mut().enumerate() {
         if cfg.reachable(b) {
             *id = Some(BlockId(next));
             next += 1;
+        } else if func.is_addr_taken(BlockId(b as u32)) {
+            let block = &func.blocks[b];
+            if !block.params.is_empty()
+                || !block.insts.is_empty()
+                || !matches!(block.term, Terminator::Ret(None))
+            {
+                changed = true;
+            }
+            *id = Some(BlockId(next));
+            next += 1;
+        } else {
+            changed = true;
         }
+    }
+    if !changed {
+        return false;
     }
     let blocks = std::mem::take(&mut func.blocks);
     for (b, mut block) in blocks.into_iter().enumerate() {
@@ -565,10 +581,24 @@ pub(crate) fn remove_unreachable(func: &mut Function) -> bool {
             continue;
         };
         block.id = id;
-        for edge in block.term.edges_mut() {
-            edge.block = new_id[edge.block.0 as usize].expect("a reachable block's successor");
+        if !cfg.reachable(b) {
+            block.params.clear();
+            block.insts.clear();
+            block.term = Terminator::Ret(None);
+        } else {
+            for inst in &mut block.insts {
+                if let InstKind::BlockAddr { block: target, .. } = &mut inst.kind {
+                    *target = new_id[target.0 as usize].expect("an addressed block survives");
+                }
+            }
+            for edge in block.term.edges_mut() {
+                edge.block = new_id[edge.block.0 as usize].expect("a reachable block's successor");
+            }
         }
         func.blocks.push(block);
+    }
+    for (_, block) in &mut func.label_blocks {
+        *block = new_id[block.0 as usize].expect("an addressed block survives");
     }
     true
 }
@@ -714,6 +744,7 @@ pub(crate) mod build {
                 id: FuncId::from_index(0),
                 slots,
                 blocks: Vec::new(),
+                label_blocks: Vec::new(),
                 span: Span { start: 0, end: 0, src: 0 },
             };
             let mut b = Builder { sig, func, cur: 0 };
@@ -1086,6 +1117,7 @@ mod tests {
             id: crate::types::Id::from_index(0),
             slots: vec![],
             blocks,
+            label_blocks: Vec::new(),
             span,
         }
     }

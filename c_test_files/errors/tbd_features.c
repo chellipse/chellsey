@@ -1,9 +1,3 @@
-// tbd: labels as values are not yet supported (TBD)
-int main(void) { void *p = &&out; goto *p; out: return 0; }
-// ---
-// tbd: computed `goto` is not yet supported (TBD)
-int main(void) { void *p = 0; if (p) goto *p; return 0; }
-// ---
 // tbd: `asm` is not yet supported (TBD)
 int main(void) { asm("nop"); return 0; }
 // ---

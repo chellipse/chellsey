@@ -130,8 +130,11 @@ fn address_taken(prog: &Program, index: &IdMap<FuncId, usize>) -> Vec<bool> {
     for (_, global) in prog.globals.iter() {
         if let Some(GlobalInit::Data { relocs, .. }) = &global.init {
             for reloc in relocs {
-                if let RelocTarget::Func(id) = reloc.target {
-                    take(id);
+                match reloc.target {
+                    RelocTarget::Func(id)
+                    | RelocTarget::Label(id, _)
+                    | RelocTarget::LabelDiff { func: id, .. } => take(id),
+                    RelocTarget::Global(_) => {}
                 }
             }
         }
@@ -292,6 +295,11 @@ fn copyable(prog: &Program, f: usize, always: bool) -> bool {
         && sig.ret.is_none_or(|ret| ret.ty() != Type::F80)
         && func.slots.iter().all(|slot| slot.ty.align() <= 16)
         && !func.calls_returns_twice(&prog.decls)
+        && func.label_blocks.is_empty()
+        && !func
+            .blocks
+            .iter()
+            .any(|b| matches!(b.term, Terminator::IndirectBr { .. }))
         && !func.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
             matches!(
                 inst.kind,
@@ -328,6 +336,7 @@ fn body_cost(func: &Function) -> usize {
         Terminator::Ret(_) | Terminator::Br(_) => 0,
         Terminator::CondBr { .. } => 1,
         Terminator::Switch { cases, .. } => cases.len(),
+        Terminator::IndirectBr { targets, .. } => targets.len(),
     };
     func.blocks
         .iter()

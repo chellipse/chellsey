@@ -3956,6 +3956,7 @@ impl Sema {
                 }
                 Ok(())
             }
+            StmtKind::ComputedGoto(target) => self.collect_labels_expr(target, func),
             StmtKind::Compound(stmts) => {
                 self.check_block_labels(stmts);
                 let serial = self.next_label_scope;
@@ -4126,6 +4127,7 @@ impl Sema {
                 Ok(())
             }
             ExprKind::Nullptr
+            | ExprKind::LabelAddr(_)
             | ExprKind::IntLit { .. }
             | ExprKind::FloatLit { .. }
             | ExprKind::LongDoubleLit { .. }
@@ -6775,6 +6777,26 @@ impl Sema {
                 Ok(checked::Stmt::goto(id, span))
             }
             StmtKind::LocalLabels(_) => Ok(checked::Stmt::empty(span)),
+            StmtKind::ComputedGoto(expr) => {
+                let is_addr_of = matches!(expr.kind, ExprKind::AddrOf { .. });
+                let v = match self.check_maybe_void(expr)? {
+                    CheckedOptVal::Val(v) => v,
+                    CheckedOptVal::Void(_) | CheckedOptVal::Agg(_) => {
+                        return Err(span.into_error(anyhow!("computed goto must be pointer type")));
+                    }
+                };
+                let target = if v.is_npc() {
+                    ValExpr::convert(v.val, ScalarTy::Ptr, span.clone())
+                } else if v.scalar_ty() == ScalarTy::Ptr
+                    && !matches!(v.val.kind(), ValExprKind::ArrayDecay(_))
+                    && (is_addr_of || !matches!(v.val.kind(), ValExprKind::FuncAddr(_)))
+                {
+                    v.val
+                } else {
+                    return Err(span.into_error(anyhow!("computed goto must be pointer type")));
+                };
+                Ok(checked::Stmt::computed_goto(target, span))
+            }
             StmtKind::Label { kind, body } => {
                 let kind = self.check_label(kind, &span)?;
                 let body = match body {
@@ -7957,6 +7979,20 @@ impl Sema {
                     span,
                 );
                 Ok(CheckedOptVal::Val(CheckedVal::nullptr(val)))
+            }
+            ExprKind::LabelAddr(name) => {
+                let Some((func, _)) = self.current_func else {
+                    return Err(span
+                        .into_error(anyhow!("label `{name}` referenced outside of any function")));
+                };
+                let Some(&id) = self.labels.get(&name) else {
+                    return Err(span.into_error(anyhow!("use of undeclared label `{name}`")));
+                };
+                if !self.unevaluated {
+                    self.info.mark_label_addr_taken(id);
+                }
+                let val = ValExpr::label_addr(func, id, span);
+                Ok(CheckedOptVal::Val(CheckedVal::ptr(val, CType::Void, false)))
             }
             ExprKind::IntLit { value, ty } => {
                 let v = value as i64;
@@ -11228,6 +11264,7 @@ impl Sema {
                         {
                             Some(true)
                         }
+                        Some(StaticConst::Addr(RelocTarget::Label(..), _)) => Some(true),
                         other => other.and_then(StaticConst::truth),
                     }
                 };
@@ -12614,7 +12651,9 @@ fn stmt_mentions(stmt: &Stmt, name: &str) -> bool {
                 .is_some_and(|i| initializer_mentions(i, name))
         }),
         StmtKind::LocalLabels(_) => false,
-        StmtKind::StaticAssert { expr, .. } => expr_mentions(expr, name),
+        StmtKind::StaticAssert { expr, .. } | StmtKind::ComputedGoto(expr) => {
+            expr_mentions(expr, name)
+        }
         StmtKind::EnumDecl(spec) => spec.enumerators.as_ref().is_some_and(|cell| {
             cell.borrow()
                 .iter()
@@ -12634,6 +12673,7 @@ fn stmt_mentions(stmt: &Stmt, name: &str) -> bool {
 fn expr_mentions(expr: &Expr, name: &str) -> bool {
     match &expr.kind {
         ExprKind::Nullptr
+        | ExprKind::LabelAddr(_)
         | ExprKind::IntLit { .. }
         | ExprKind::FloatLit { .. }
         | ExprKind::StrLit { .. }
@@ -14294,6 +14334,7 @@ enum StaticConst {
     Float(f64),
     LongDouble(F80),
     Addr(RelocTarget, i64),
+    LabelDiff { func: FuncId, lhs: LabelId, rhs: LabelId, addend: i64 },
 }
 
 impl StaticConst {
@@ -14302,7 +14343,7 @@ impl StaticConst {
             Self::Int(v) => Some(v != 0),
             Self::Float(x) => Some(x != 0.0),
             Self::LongDouble(x) => Some(!x.is_zero()),
-            Self::Addr(..) => None,
+            Self::Addr(..) | Self::LabelDiff { .. } => None,
         }
     }
 }
@@ -14341,6 +14382,9 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
         ValExprKind::IntLit(v) => Some(StaticConst::Int(*v)),
         // a function designator's address (6.3.2.1p4)
         ValExprKind::FuncAddr(id) => Some(StaticConst::Addr(RelocTarget::Func(*id), 0)),
+        ValExprKind::LabelAddr(func, label) => {
+            Some(StaticConst::Addr(RelocTarget::Label(*func, *label), 0))
+        }
         ValExprKind::FloatLit(x) => Some(StaticConst::Float(*x)),
         ValExprKind::LongDoubleLit(x) => Some(StaticConst::LongDouble(*x)),
         ValExprKind::FloatNeg(expr) if e.ty() == ScalarTy::LongDouble => {
@@ -14402,30 +14446,93 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
             match static_const(ptr, statics)? {
                 StaticConst::Int(v) => Some(StaticConst::Int(v.wrapping_add(step))),
                 StaticConst::Addr(id, off) => Some(StaticConst::Addr(id, off.checked_add(step)?)),
-                StaticConst::Float(_) | StaticConst::LongDouble(_) => None,
+                StaticConst::Float(_)
+                | StaticConst::LongDouble(_)
+                | StaticConst::LabelDiff { .. } => None,
             }
         }
         // GNU C folds the distance between two addresses in one object
+        // or between two labels in one function.
         ValExprKind::PtrDiff { lhs, rhs, elem_size } => {
             match (static_const(lhs, statics)?, static_const(rhs, statics)?) {
                 (StaticConst::Addr(a, x), StaticConst::Addr(b, y)) if a == b => {
                     let bytes = x.checked_sub(y)?;
                     (bytes % elem_size == 0).then_some(StaticConst::Int(bytes / elem_size))
                 }
+                (
+                    StaticConst::Addr(RelocTarget::Label(f1, l1), o1),
+                    StaticConst::Addr(RelocTarget::Label(f2, l2), o2),
+                ) if f1 == f2 && *elem_size == 1 => Some(StaticConst::LabelDiff {
+                    func: f1,
+                    lhs: l1,
+                    rhs: l2,
+                    addend: o1.checked_sub(o2)?,
+                }),
                 _ => None,
             }
         }
-        ValExprKind::IntUn { op, expr } => {
-            known(ConstVal::Known(int(expr)?).int_un(*op, e.ty().int()?, e.span()))
-        }
+        ValExprKind::IntUn { op, expr } => match (op, static_const(expr, statics)?) {
+            (IntUnOp::Neg, StaticConst::LabelDiff { func, lhs, rhs, addend }) => {
+                Some(StaticConst::LabelDiff {
+                    func,
+                    lhs: rhs,
+                    rhs: lhs,
+                    addend: addend.checked_neg()?,
+                })
+            }
+            (_, StaticConst::Int(v)) => {
+                known(ConstVal::Known(v).int_un(*op, e.ty().int()?, e.span()))
+            }
+            _ => None,
+        },
         ValExprKind::LogNot(expr) => Some(StaticConst::Int(!truth(expr)? as i64)),
-        ValExprKind::IntBin { op, lhs, rhs } => known(ConstVal::Known(int(lhs)?).int_bin(
-            ConstVal::Known(int(rhs)?),
-            *op,
-            e.ty().int()?,
-            rhs.ty().int()?,
-            e.span(),
-        )),
+        ValExprKind::IntBin { op, lhs, rhs } => {
+            match (op, static_const(lhs, statics)?, static_const(rhs, statics)?) {
+                (
+                    IBinOp::Add,
+                    StaticConst::LabelDiff { func, lhs, rhs, addend },
+                    StaticConst::Int(c),
+                )
+                | (
+                    IBinOp::Add,
+                    StaticConst::Int(c),
+                    StaticConst::LabelDiff { func, lhs, rhs, addend },
+                ) => {
+                    Some(StaticConst::LabelDiff { func, lhs, rhs, addend: addend.checked_add(c)? })
+                }
+                (
+                    IBinOp::Sub,
+                    StaticConst::LabelDiff { func, lhs, rhs, addend },
+                    StaticConst::Int(c),
+                ) => {
+                    Some(StaticConst::LabelDiff { func, lhs, rhs, addend: addend.checked_sub(c)? })
+                }
+                (
+                    IBinOp::Sub,
+                    StaticConst::Addr(RelocTarget::Label(f1, l1), o1),
+                    StaticConst::Addr(RelocTarget::Label(f2, l2), o2),
+                ) if f1 == f2 => {
+                    if l1 == l2 {
+                        Some(StaticConst::Int(o1.checked_sub(o2)?))
+                    } else {
+                        Some(StaticConst::LabelDiff {
+                            func: f1,
+                            lhs: l1,
+                            rhs: l2,
+                            addend: o1.checked_sub(o2)?,
+                        })
+                    }
+                }
+                (_, StaticConst::Int(l), StaticConst::Int(r)) => known(ConstVal::Known(l).int_bin(
+                    ConstVal::Known(r),
+                    *op,
+                    e.ty().int()?,
+                    rhs.ty().int()?,
+                    e.span(),
+                )),
+                _ => None,
+            }
+        }
         ValExprKind::Cmp { pred, lhs, rhs } => {
             known(ConstVal::Known(int(lhs)?).cmp(ConstVal::Known(int(rhs)?), *pred))
         }
@@ -14466,7 +14573,7 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
                 StaticConst::Int(x) => Some(x != 0),
                 StaticConst::Float(x) => Some(x != 0.0),
                 StaticConst::LongDouble(x) => Some(!x.is_zero()),
-                StaticConst::Addr(..) => None,
+                StaticConst::Addr(..) | StaticConst::LabelDiff { .. } => None,
             };
             Some(StaticConst::Int((nonzero(re)? || nonzero(im)?) as i64))
         }
@@ -14516,7 +14623,9 @@ fn static_place(place: &Place, statics: &IdTable<GlobalId, StaticObj>) -> Option
                 off.checked_add(i64::try_from(*offset).ok()?)?,
             )),
             StaticConst::Int(v) => Some(StaticConst::Int(v.wrapping_add(*offset as i64))),
-            StaticConst::Float(_) | StaticConst::LongDouble(_) => None,
+            StaticConst::Float(_) | StaticConst::LongDouble(_) | StaticConst::LabelDiff { .. } => {
+                None
+            }
         },
         PlaceKind::Local(_) | PlaceKind::Agg(_) | PlaceKind::BitField { .. } => None,
     }
@@ -14689,6 +14798,10 @@ fn static_const_convert(val: StaticConst, from: ScalarTy, to: ScalarTy) -> Optio
         },
         addr @ StaticConst::Addr(..) if to.machine_ty().size() == 8 => Some(addr),
         StaticConst::Addr(..) => None,
+        diff @ StaticConst::LabelDiff { .. } if matches!(to, ScalarTy::Int(i) if i != IntTy::Bool) => {
+            Some(diff)
+        }
+        StaticConst::LabelDiff { .. } => None,
     }
 }
 
@@ -14977,7 +15090,12 @@ fn static_image(
                 }
                 let at = offset + i;
                 let reloc_from = at.saturating_sub(7);
-                while let Some(r) = relocs.range(reloc_from..=at).next().map(|(&r, _)| r) {
+                let overlapping: Vec<u64> = relocs
+                    .range(reloc_from..=at)
+                    .filter(|&(&r, rel)| r + rel.target.width() as u64 > at)
+                    .map(|(&r, _)| r)
+                    .collect();
+                for r in overlapping {
                     relocs.remove(&r);
                 }
                 let old = sparse.get(&at).copied().unwrap_or(0);
@@ -15080,10 +15198,13 @@ fn store_static_scalar(
     while let Some(at) = sparse.range(offset..end).next().map(|(&at, _)| at) {
         sparse.remove(&at);
     }
-    // A relocation spans 8 bytes, so one starting up to 7 bytes before
-    // this store also overlaps it.
     let reloc_from = offset.saturating_sub(7);
-    while let Some(at) = relocs.range(reloc_from..end).next().map(|(&at, _)| at) {
+    let overlapping: Vec<u64> = relocs
+        .range(reloc_from..end)
+        .filter(|&(&r, rel)| r + rel.target.width() as u64 > offset)
+        .map(|(&r, _)| r)
+        .collect();
+    for at in overlapping {
         relocs.remove(&at);
     }
     for (i, b) in buf.iter().enumerate() {
@@ -15107,7 +15228,7 @@ fn write_scalar(
     value: StaticConst,
 ) {
     let size = ty.machine_ty().size();
-    relocs.retain(|r| r.offset + 8 <= offset || r.offset >= offset + size);
+    relocs.retain(|r| r.offset + r.target.width() <= offset || r.offset >= offset + size);
     // x87 extended: the significand, then sign and exponent, then six zero
     // bytes of padding (as gcc emits them)
     if let StaticConst::LongDouble(x) = value {
@@ -15120,6 +15241,14 @@ fn write_scalar(
     let bits = match value {
         StaticConst::Addr(target, addend) => {
             relocs.push(DataReloc { offset, target, addend });
+            0
+        }
+        StaticConst::LabelDiff { func, lhs, rhs, addend } => {
+            relocs.push(DataReloc {
+                offset,
+                target: RelocTarget::LabelDiff { func, lhs, rhs, width: size as u8 },
+                addend,
+            });
             0
         }
         StaticConst::Int(v) => v,

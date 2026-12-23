@@ -78,6 +78,7 @@ impl Inst {
             | InstKind::Load { dst, .. }
             | InstKind::SlotAddr { dst, .. }
             | InstKind::FuncAddr { dst, .. }
+            | InstKind::BlockAddr { dst, .. }
             | InstKind::FrameAddr { dst }
             | InstKind::GlobalAddr { dst, .. }
             | InstKind::LoadPtr { dst, .. }
@@ -132,6 +133,7 @@ impl InstKind {
             InstKind::Load { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::BlockAddr { .. }
             | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::AtomicFence { .. }
@@ -173,6 +175,7 @@ impl InstKind {
             InstKind::Load { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::BlockAddr { .. }
             | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::AtomicFence { .. }
@@ -200,6 +203,7 @@ impl InstKind {
             | InstKind::FNeg { .. }
             | InstKind::Convert { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::BlockAddr { .. }
             | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::LoadPtr { .. }
@@ -235,6 +239,7 @@ impl InstKind {
             | InstKind::FNeg { .. }
             | InstKind::Convert { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::BlockAddr { .. }
             | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::LoadPtr { .. }
@@ -269,6 +274,7 @@ impl InstKind {
             | InstKind::Load { dst, .. }
             | InstKind::SlotAddr { dst, .. }
             | InstKind::FuncAddr { dst, .. }
+            | InstKind::BlockAddr { dst, .. }
             | InstKind::FrameAddr { dst }
             | InstKind::GlobalAddr { dst, .. }
             | InstKind::LoadPtr { dst, .. }
@@ -322,6 +328,7 @@ impl InstKind {
             }),
             InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::BlockAddr { .. }
             | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::Alloca { .. }
@@ -361,6 +368,7 @@ impl InstKind {
             | InstKind::Convert { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::BlockAddr { .. }
             | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. } => Effect::Pure,
             InstKind::Load { .. } | InstKind::LoadPtr { .. } => Effect::Read,
@@ -470,6 +478,10 @@ pub enum InstKind {
     FuncAddr {
         dst: RegId,
         func: FuncId,
+    },
+    BlockAddr {
+        dst: RegId,
+        block: BlockId,
     },
     // `%dst = addr @global` — the address of a static-storage object or string
     // literal in `Program.globals`.
@@ -646,6 +658,10 @@ pub enum Terminator {
         cases: Vec<(i64, i64, BlockCall)>,
         default: BlockCall,
     },
+    IndirectBr {
+        target: Value,
+        targets: Vec<BlockCall>,
+    },
 }
 
 impl Terminator {
@@ -678,45 +694,51 @@ impl Terminator {
     // The edges leaving the block, in successor order (a switch's cases in
     // order, then its default): the one enumeration of a block's successors.
     pub fn edges(&self) -> impl Iterator<Item = &BlockCall> {
-        // Allocation-free: the fixed slots hold Ret/Br/CondBr's edges, the
-        // slice and trailing slot a Switch's cases and default.
-        let (fixed, cases, default): (
+        let (fixed, cases, targets, default): (
             [Option<&BlockCall>; 2],
             &[(i64, i64, BlockCall)],
+            &[BlockCall],
             Option<&BlockCall>,
         ) = match self {
-            Terminator::Ret(_) => ([None, None], &[], None),
-            Terminator::Br(edge) => ([Some(edge), None], &[], None),
+            Terminator::Ret(_) => ([None, None], &[], &[], None),
+            Terminator::Br(edge) => ([Some(edge), None], &[], &[], None),
             Terminator::CondBr { then_bb, else_bb, .. } => {
-                ([Some(then_bb), Some(else_bb)], &[], None)
+                ([Some(then_bb), Some(else_bb)], &[], &[], None)
             }
-            Terminator::Switch { cases, default, .. } => ([None, None], cases, Some(default)),
+            Terminator::Switch { cases, default, .. } => ([None, None], cases, &[], Some(default)),
+            Terminator::IndirectBr { targets, .. } => ([None, None], &[], targets, None),
         };
         fixed
             .into_iter()
             .flatten()
             .chain(cases.iter().map(|(_, _, edge)| edge))
+            .chain(targets)
             .chain(default)
     }
 
     #[allow(dead_code)]
     pub fn edges_mut(&mut self) -> impl Iterator<Item = &mut BlockCall> {
-        let (fixed, cases, default): (
+        let (fixed, cases, targets, default): (
             [Option<&mut BlockCall>; 2],
             &mut [(i64, i64, BlockCall)],
+            &mut [BlockCall],
             Option<&mut BlockCall>,
         ) = match self {
-            Terminator::Ret(_) => ([None, None], &mut [], None),
-            Terminator::Br(edge) => ([Some(edge), None], &mut [], None),
+            Terminator::Ret(_) => ([None, None], &mut [], &mut [], None),
+            Terminator::Br(edge) => ([Some(edge), None], &mut [], &mut [], None),
             Terminator::CondBr { then_bb, else_bb, .. } => {
-                ([Some(then_bb), Some(else_bb)], &mut [], None)
+                ([Some(then_bb), Some(else_bb)], &mut [], &mut [], None)
             }
-            Terminator::Switch { cases, default, .. } => ([None, None], cases, Some(default)),
+            Terminator::Switch { cases, default, .. } => {
+                ([None, None], cases, &mut [], Some(default))
+            }
+            Terminator::IndirectBr { targets, .. } => ([None, None], &mut [], targets, None),
         };
         fixed
             .into_iter()
             .flatten()
             .chain(cases.iter_mut().map(|(_, _, edge)| edge))
+            .chain(targets)
             .chain(default)
     }
 
@@ -726,7 +748,9 @@ impl Terminator {
         let own = match self {
             Terminator::Ret(v) => v.as_ref(),
             Terminator::Br(_) => None,
-            Terminator::CondBr { cond, .. } | Terminator::Switch { scrut: cond, .. } => Some(cond),
+            Terminator::CondBr { cond, .. }
+            | Terminator::Switch { scrut: cond, .. }
+            | Terminator::IndirectBr { target: cond, .. } => Some(cond),
         };
         own.into_iter()
             .chain(self.edges().flat_map(|edge| &edge.args))
@@ -737,24 +761,33 @@ impl Terminator {
         // Allocation-free, like `edges_mut`: the terminator's own operand
         // first, then every edge's arguments in edge order. Each arm borrows
         // disjoint fields apart.
-        let (own, fixed, cases, default): (
+        let (own, fixed, cases, targets, default): (
             Option<&mut Value>,
             [Option<&mut BlockCall>; 2],
             &mut [(i64, i64, BlockCall)],
+            &mut [BlockCall],
             Option<&mut BlockCall>,
         ) = match self {
-            Terminator::Ret(v) => (v.as_mut(), [None, None], &mut [], None),
-            Terminator::Br(edge) => (None, [Some(edge), None], &mut [], None),
-            Terminator::CondBr { cond, then_bb, else_bb } => {
-                (Some(cond), [Some(then_bb), Some(else_bb)], &mut [], None)
-            }
+            Terminator::Ret(v) => (v.as_mut(), [None, None], &mut [], &mut [], None),
+            Terminator::Br(edge) => (None, [Some(edge), None], &mut [], &mut [], None),
+            Terminator::CondBr { cond, then_bb, else_bb } => (
+                Some(cond),
+                [Some(then_bb), Some(else_bb)],
+                &mut [],
+                &mut [],
+                None,
+            ),
             Terminator::Switch { scrut, cases, default, .. } => {
-                (Some(scrut), [None, None], cases, Some(default))
+                (Some(scrut), [None, None], cases, &mut [], Some(default))
+            }
+            Terminator::IndirectBr { target, targets } => {
+                (Some(target), [None, None], &mut [], targets, None)
             }
         };
         own.into_iter()
             .chain(fixed.into_iter().flatten().flat_map(|edge| &mut edge.args))
             .chain(cases.iter_mut().flat_map(|(_, _, edge)| &mut edge.args))
+            .chain(targets.iter_mut().flat_map(|edge| &mut edge.args))
             .chain(default.into_iter().flat_map(|edge| &mut edge.args))
     }
 }
@@ -785,11 +818,15 @@ pub struct Function {
     // `decls[id].sig.params.len()` slots are the parameters, in order.
     pub slots: Vec<Slot>,
     pub blocks: Vec<Block>,
+    pub label_blocks: Vec<(crate::types::LabelId, BlockId)>,
     // the definition's body, for function-level diagnostics (e.g. frame size)
     pub span: Span,
 }
 
 impl Function {
+    pub fn is_addr_taken(&self, block: BlockId) -> bool {
+        self.label_blocks.iter().any(|&(_, b)| b == block)
+    }
     /// Whether this function directly calls a declaration marked returns_twice.
     pub fn calls_returns_twice(&self, decls: &IdTable<FuncId, FuncDecl>) -> bool {
         self.blocks
@@ -961,6 +998,7 @@ fn fmt_inst(
             Some(decl) => write!(f, "{dst} = addr @{}", decl.name),
             None => write!(f, "{dst} = addr {func}"),
         },
+        InstKind::BlockAddr { dst, block } => write!(f, "{dst} = addr {block}"),
         InstKind::GlobalAddr { dst, global } => match globals.get(*global) {
             Some(g) => write!(f, "{dst} = addr @{}", g.name),
             None => write!(f, "{dst} = addr {global}"),
@@ -1111,6 +1149,16 @@ impl fmt::Display for Terminator {
                     }
                 }
                 Ok(())
+            }
+            Terminator::IndirectBr { target, targets } => {
+                write!(f, "indirectbr {target} [")?;
+                for (i, edge) in targets.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{edge}")?;
+                }
+                f.write_str("]")
             }
         }
     }

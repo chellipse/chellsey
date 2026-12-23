@@ -38,6 +38,11 @@ fn function(func: &hir::Function) -> Function {
     e.collect_labels(&func.body);
     e.region(&func.body);
 
+    let label_blocks = func
+        .addr_taken_labels
+        .iter()
+        .map(|&l| (l, e.labels[&l]))
+        .collect();
     Function {
         id: func.id,
         slots: func
@@ -46,6 +51,7 @@ fn function(func: &hir::Function) -> Function {
             .map(|l| Slot { ty: l.ty, volatile: l.volatile })
             .collect(),
         blocks: e.blocks,
+        label_blocks,
         span: func.body.span.clone(),
     }
 }
@@ -262,6 +268,13 @@ impl Elab {
                     let target = self.labels[l];
                     self.set_term(Terminator::br(target));
                 }
+                hir::Item::IndirectGoto { target, targets } => {
+                    let targets = targets
+                        .iter()
+                        .map(|l| BlockCall::new(self.labels[l]))
+                        .collect();
+                    self.set_term(Terminator::IndirectBr { target: value(target), targets });
+                }
                 hir::Item::Label(l) => {
                     let bb = self.labels[l];
                     // the preceding code falls into the label unless it jumped
@@ -371,6 +384,9 @@ impl Elab {
             hir::InstKind::FrameAddr { dst } => InstKind::FrameAddr { dst: RegId(dst.0) },
             hir::InstKind::FuncAddr { dst, func } => {
                 InstKind::FuncAddr { dst: RegId(dst.0), func: *func }
+            }
+            hir::InstKind::LabelAddr { dst, label } => {
+                InstKind::BlockAddr { dst: RegId(dst.0), block: self.labels[label] }
             }
             hir::InstKind::AddrGlobal { dst, global } => {
                 InstKind::GlobalAddr { dst: RegId(dst.0), global: *global }

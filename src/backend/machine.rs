@@ -595,6 +595,8 @@ pub enum MInst {
     LoadGot { dst: Reg, sym: String },
     // `lea dst, [rip + sym]`: the address of a data object defined here
     LeaSymbol { dst: Reg, sym: String },
+    // `lea dst, [rip + .Ltarget]`: the address of a label within this function
+    LeaLabel { dst: Reg, target: LabelId },
     // RIP-relative table address; entries are signed offsets from the table base.
     LeaJumpTable { dst: Reg, label: LabelId, targets: Vec<LabelId> },
     // `mov dst, qword ptr fs:[0]`: load the thread pointer
@@ -717,6 +719,7 @@ pub struct MFunc {
     pub weak: bool,
     pub visibility: crate::types::Visibility,
     pub emission: crate::types::EmissionAttrs,
+    pub exported_labels: Vec<(crate::types::LabelId, LabelId)>,
     pub insts: Vec<MInst>,
 }
 
@@ -740,9 +743,24 @@ impl MFunc {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataRelocTarget {
+    Symbol(String),
+    Label {
+        func_name: String,
+        label: crate::types::LabelId,
+    },
+    LabelDiff {
+        func_name: String,
+        lhs: crate::types::LabelId,
+        rhs: crate::types::LabelId,
+        width: u8,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataRelocRecord {
     pub offset: usize,
-    pub symbol: String,
+    pub target: DataRelocTarget,
     pub addend: i64,
 }
 
@@ -832,6 +850,7 @@ pub struct EncodedFunc {
     pub bytes: Vec<u8>,
     pub relocs: Vec<Reloc>,
     pub jump_tables: Vec<EncodedJumpTable>,
+    pub label_offsets: Vec<(crate::types::LabelId, usize)>,
     pub frame_events: Vec<(usize, FrameEvent)>,
 }
 
@@ -862,6 +881,7 @@ struct Encoder {
     fixups: Vec<(usize, LabelId)>,
     relocs: Vec<Reloc>,
     jump_tables: Vec<(usize, Vec<LabelId>)>,
+    exported_labels: Vec<(crate::types::LabelId, LabelId)>,
     frame_events: Vec<(usize, FrameEvent)>,
 }
 
@@ -877,6 +897,7 @@ impl Encoder {
             fixups: Vec::new(),
             relocs: Vec::new(),
             jump_tables: Vec::new(),
+            exported_labels: Vec::new(),
             frame_events: Vec::new(),
         }
     }
@@ -1199,6 +1220,13 @@ impl InstSink for Encoder {
                     kind: RelocKind::PcRel32,
                     addend: -4,
                 });
+                self.le32(0);
+            }
+            MInst::LeaLabel { dst, target } => {
+                self.rex_w(dst.code(), 0);
+                self.b(0x8D);
+                self.modrm(0b00, dst.code(), RBP_CODE);
+                self.fixups.push((self.out.len(), target));
                 self.le32(0);
             }
             MInst::LeaJumpTable { dst, ref targets, .. } => {
@@ -1602,6 +1630,19 @@ impl InstSink for Encoder {
                 EncodedJumpTable { displacement, targets }
             })
             .collect();
+        let exported_labels = std::mem::take(&mut self.exported_labels);
+        let label_offsets = exported_labels
+            .into_iter()
+            .map(|(c_label, LabelId(id))| {
+                let off = self
+                    .labels
+                    .get(id as usize)
+                    .copied()
+                    .flatten()
+                    .expect("every exported label was emitted");
+                (c_label, off)
+            })
+            .collect();
         EncodedFunc {
             name: self.name,
             linkage: self.linkage,
@@ -1611,24 +1652,99 @@ impl InstSink for Encoder {
             bytes: self.out,
             relocs: self.relocs,
             jump_tables,
+            label_offsets,
             frame_events: self.frame_events,
         }
     }
 }
 
+fn patch_data_chunks(chunks: &mut Vec<DataChunk>, offset: usize, patch: &[u8]) {
+    let end = offset + patch.len();
+    let mut out = Vec::with_capacity(chunks.len() + 2);
+    let mut pos = 0usize;
+    for chunk in std::mem::take(chunks) {
+        let len = chunk.len();
+        let chunk_end = pos + len;
+        if chunk_end <= offset || pos >= end {
+            out.push(chunk);
+        } else {
+            let ov_start = offset.max(pos);
+            let ov_end = end.min(chunk_end);
+            let pre = ov_start - pos;
+            let suf = chunk_end - ov_end;
+            match chunk {
+                DataChunk::Zero(_) => {
+                    if pre > 0 {
+                        out.push(DataChunk::Zero(pre));
+                    }
+                    out.push(DataChunk::Bytes(
+                        patch[ov_start - offset..ov_end - offset].to_vec(),
+                    ));
+                    if suf > 0 {
+                        out.push(DataChunk::Zero(suf));
+                    }
+                }
+                DataChunk::Bytes(mut bytes) => {
+                    bytes[pre..pre + (ov_end - ov_start)]
+                        .copy_from_slice(&patch[ov_start - offset..ov_end - offset]);
+                    out.push(DataChunk::Bytes(bytes));
+                }
+            }
+        }
+        pos = chunk_end;
+    }
+    *chunks = out;
+}
+
 pub fn encode_program(program: MProgram) -> EncodedProgram {
-    let funcs = program
+    let funcs: Vec<EncodedFunc> = program
         .funcs
         .iter()
         .map(|f| {
-            let mut encoded = f.consume(Encoder::new(&f.name, f.linkage, f.weak, f.visibility));
+            let mut enc = Encoder::new(&f.name, f.linkage, f.weak, f.visibility);
+            enc.exported_labels = f.exported_labels.clone();
+            let mut encoded = f.consume(enc);
             encoded.emission = f.emission.clone();
             encoded
         })
         .collect();
+    let mut data = program.data;
+    let has_diffs = data.iter().any(|d| {
+        d.relocs
+            .iter()
+            .any(|r| matches!(r.target, DataRelocTarget::LabelDiff { .. }))
+    });
+    if has_diffs {
+        let label_map: std::collections::HashMap<(&str, crate::types::LabelId), usize> = funcs
+            .iter()
+            .flat_map(|f| {
+                f.label_offsets
+                    .iter()
+                    .map(move |&(l, off)| ((f.name.as_str(), l), off))
+            })
+            .collect();
+        for item in &mut data {
+            let mut kept = Vec::with_capacity(item.relocs.len());
+            for reloc in std::mem::take(&mut item.relocs) {
+                if let DataRelocTarget::LabelDiff { func_name, lhs, rhs, width } = reloc.target {
+                    let lhs_off = label_map[&(func_name.as_str(), lhs)] as i64;
+                    let rhs_off = label_map[&(func_name.as_str(), rhs)] as i64;
+                    let val = lhs_off.wrapping_sub(rhs_off).wrapping_add(reloc.addend);
+                    patch_data_chunks(
+                        &mut item.chunks,
+                        reloc.offset,
+                        &val.to_le_bytes()[..usize::from(width)],
+                    );
+                } else {
+                    kept.push(reloc);
+                }
+            }
+            item.relocs = kept;
+        }
+    }
     EncodedProgram {
         funcs,
-        data: program.data,
+        data,
         aliases: program.aliases,
         weak_undefined: program.weak_undefined,
         undef_visibility: program.undef_visibility,
@@ -1780,6 +1896,9 @@ impl InstSink for AsmRenderer {
             }
             MInst::LeaSymbol { dst, sym } => {
                 let _ = write!(self.out, "lea {}, [rip + {sym}]", dst.name64());
+            }
+            MInst::LeaLabel { dst, target: LabelId(n) } => {
+                let _ = write!(self.out, "lea {}, [rip + .L{idx}_{n}]", dst.name64());
             }
             MInst::LeaJumpTable { dst, label: LabelId(id), targets } => {
                 let table = format!(".LJTI{idx}_{id}");
@@ -2064,11 +2183,42 @@ fn render_data_asm(out: &mut String, item: &EncodedData) {
     let mut ri = 0usize;
     let mut off = 0usize;
     let mut pos = 0usize;
-    let emit_quad = |out: &mut String, r: &DataRelocRecord| {
-        if r.addend == 0 {
-            let _ = writeln!(out, "    .quad {}", r.symbol);
-        } else {
-            let _ = writeln!(out, "    .quad {}{:+}", r.symbol, r.addend);
+    let emit_reloc = |out: &mut String, r: &DataRelocRecord| -> usize {
+        match &r.target {
+            DataRelocTarget::Symbol(sym) => {
+                if r.addend == 0 {
+                    let _ = writeln!(out, "    .quad {sym}");
+                } else {
+                    let _ = writeln!(out, "    .quad {sym}{:+}", r.addend);
+                }
+                8
+            }
+            DataRelocTarget::Label { func_name, label } => {
+                if r.addend == 0 {
+                    let _ = writeln!(out, "    .quad .L{func_name}_{label}");
+                } else {
+                    let _ = writeln!(out, "    .quad .L{func_name}_{label}{:+}", r.addend);
+                }
+                8
+            }
+            DataRelocTarget::LabelDiff { func_name, lhs, rhs, width } => {
+                let dir = match width {
+                    1 => ".byte",
+                    2 => ".value",
+                    4 => ".long",
+                    _ => ".quad",
+                };
+                if r.addend == 0 {
+                    let _ = writeln!(out, "    {dir} .L{func_name}_{lhs}-.L{func_name}_{rhs}");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    {dir} .L{func_name}_{lhs}-.L{func_name}_{rhs}{:+}",
+                        r.addend
+                    );
+                }
+                usize::from(*width)
+            }
         }
     };
     let emit_bytes = |out: &mut String, slice: &[u8]| {
@@ -2100,9 +2250,9 @@ fn render_data_asm(out: &mut String, item: &EncodedData) {
             if let Some(r) = next_reloc
                 && r.offset == pos
             {
-                emit_quad(out, r);
+                let width = emit_reloc(out, r);
                 ri += 1;
-                pos += 8;
+                pos += width;
             }
         }
         off = end;
@@ -2637,6 +2787,7 @@ mod tests {
                 weak: false,
                 visibility: crate::types::Visibility::Default,
                 emission: Default::default(),
+                exported_labels: Vec::new(),
                 insts,
             }],
             data: vec![],
@@ -2704,6 +2855,7 @@ mod tests {
                 weak: false,
                 visibility: crate::types::Visibility::Default,
                 emission: Default::default(),
+                exported_labels: Vec::new(),
                 insts,
             }],
             data: vec![],
@@ -3009,6 +3161,7 @@ mod tests {
                 weak: false,
                 visibility: crate::types::Visibility::Default,
                 emission: Default::default(),
+                exported_labels: Vec::new(),
                 insts,
             }],
             data: vec![],
@@ -3107,6 +3260,7 @@ mod tests {
                 weak: false,
                 visibility: crate::types::Visibility::Default,
                 emission: Default::default(),
+                exported_labels: Vec::new(),
                 insts,
             }],
             data: vec![],

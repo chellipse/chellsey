@@ -9,7 +9,8 @@ use object::write::{StringId, WritableBuffer};
 use object::{Endianness, elf};
 
 use super::machine::{
-    DataSection, EncodedFunc, EncodedProgram, FrameEvent, Reg, RelocKind, SymbolAlias,
+    DataRelocTarget, DataSection, EncodedFunc, EncodedProgram, FrameEvent, Reg, RelocKind,
+    SymbolAlias,
 };
 use crate::types::{DataChunk, Linkage, Visibility};
 
@@ -504,7 +505,8 @@ fn write_object_buf<'a>(
     };
 
     // Pass 2: emit relocations for functions, jump tables, and initialized data.
-    for ((func, func_base), text_sec) in encoded.funcs.iter().zip(func_bases).zip(func_sections) {
+    for ((func, &func_base), &text_sec) in encoded.funcs.iter().zip(&func_bases).zip(&func_sections)
+    {
         for (priority, name, ty) in [
             (
                 func.emission.constructor,
@@ -607,16 +609,46 @@ fn write_object_buf<'a>(
         }
     }
 
+    let func_info: HashMap<&str, (usize, u64, &[(crate::types::LabelId, usize)])> = encoded
+        .funcs
+        .iter()
+        .zip(&func_bases)
+        .zip(&func_sections)
+        .map(|((f, &base), &sec)| (f.name.as_str(), (sec, base, f.label_offsets.as_slice())))
+        .collect();
     for (item, (sec_slot, base)) in encoded.data.iter().zip(data_places) {
         for reloc in &item.relocs {
-            // an undefined object or function alike: untyped, as gcc emits it
-            let target = undef_sym(&reloc.symbol, elf::STT_NOTYPE, &mut sym_of, &mut symbols);
-            sections[sec_slot].relocs.push(PendingReloc {
-                offset: base + reloc.offset as u64,
-                sym_slot: target,
-                r_type: elf::R_X86_64_64,
-                addend: reloc.addend,
-            });
+            match &reloc.target {
+                DataRelocTarget::Symbol(symbol) => {
+                    // an undefined object or function alike: untyped, as gcc emits it
+                    let target = undef_sym(symbol, elf::STT_NOTYPE, &mut sym_of, &mut symbols);
+                    sections[sec_slot].relocs.push(PendingReloc {
+                        offset: base + reloc.offset as u64,
+                        sym_slot: target,
+                        r_type: elf::R_X86_64_64,
+                        addend: reloc.addend,
+                    });
+                }
+                DataRelocTarget::Label { func_name, label } => {
+                    let &(text_sec, func_base, offsets) = func_info
+                        .get(func_name.as_str())
+                        .expect("label relocation references defined function");
+                    let &(_, label_off) = offsets
+                        .iter()
+                        .find(|&&(l, _)| l == *label)
+                        .expect("label relocation references exported label");
+                    let code_sym = get_sec_sym(text_sec, &mut symbols);
+                    sections[sec_slot].relocs.push(PendingReloc {
+                        offset: base + reloc.offset as u64,
+                        sym_slot: code_sym,
+                        r_type: elf::R_X86_64_64,
+                        addend: func_base as i64 + label_off as i64 + reloc.addend,
+                    });
+                }
+                DataRelocTarget::LabelDiff { .. } => {
+                    unreachable!("label differences are resolved during encoding")
+                }
+            }
         }
     }
 
@@ -941,6 +973,7 @@ mod tests {
                 weak: false,
                 visibility: Visibility::Default,
                 emission: Default::default(),
+                exported_labels: Vec::new(),
                 insts: vec![
                     MInst::PushRbp,
                     MInst::FrameEvent(FrameEvent::PushRbp),

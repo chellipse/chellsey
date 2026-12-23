@@ -222,6 +222,23 @@ fn verify_fn(
         if let Terminator::Switch { ty, signed, cases, .. } = &block.term {
             verify_switch_cases(block.id, *ty, *signed, cases)?;
         }
+        if let Terminator::IndirectBr { targets, .. } = &block.term {
+            for edge in targets {
+                if !edge.args.is_empty() {
+                    return Err(format!(
+                        "{} indirectbr edge to {} cannot pass arguments",
+                        block.id, edge.block
+                    ));
+                }
+            }
+        }
+        for inst in &block.insts {
+            if let InstKind::BlockAddr { block: target, .. } = inst.kind
+                && (target.0 as usize >= n || target.0 == 0)
+            {
+                return Err(format!("{} blockaddr targets invalid {target}", block.id));
+            }
+        }
         for edge in block.term.edges() {
             let bb = edge.block;
             if bb.0 as usize >= n {
@@ -281,6 +298,9 @@ fn verify_fn(
             }
             (Terminator::Switch { scrut, .. }, _) => {
                 check_int_ptr_value(scrut, &def_shape, "switch discriminant")?;
+            }
+            (Terminator::IndirectBr { target, .. }, _) => {
+                check_int_ptr_value(target, &def_shape, "indirect branch target")?;
             }
             _ => {}
         }
@@ -361,9 +381,9 @@ fn verify_inst_contract(
             }
             Ok(None)
         }
-        InstKind::SlotAddr { dst, .. } | InstKind::FrameAddr { dst } => {
-            Ok(Some((*dst, ValShape::IntPtr)))
-        }
+        InstKind::SlotAddr { dst, .. }
+        | InstKind::FrameAddr { dst }
+        | InstKind::BlockAddr { dst, .. } => Ok(Some((*dst, ValShape::IntPtr))),
         InstKind::FuncAddr { dst, func } => {
             if decls.get(*func).is_none() {
                 return Err(format!("address of nonexistent declaration {func}"));
@@ -495,6 +515,7 @@ fn verify_inst_operands(
         InstKind::Load { .. }
         | InstKind::SlotAddr { .. }
         | InstKind::FuncAddr { .. }
+        | InstKind::BlockAddr { .. }
         | InstKind::FrameAddr { .. }
         | InstKind::GlobalAddr { .. } => Ok(()),
         InstKind::Store { val, ty, .. } => check_store_value(val, *ty, def_shape, "store value"),
@@ -863,6 +884,7 @@ mod tests {
             slots: slots.into_iter().map(Into::into).collect(),
             blocks,
             span: span(),
+            label_blocks: vec![],
         };
         Program { decls, globals: IdTable::new(), funcs: vec![f] }
     }
@@ -1411,6 +1433,7 @@ mod tests {
                 term: Terminator::Ret(None),
             }],
             span: span(),
+            label_blocks: vec![],
         };
         assert!(verify(&Program { decls, globals: IdTable::new(), funcs: vec![f] }).is_err());
 
@@ -1512,6 +1535,7 @@ mod tests {
                     term: Terminator::Ret(Some(Value::Const(0))),
                 }],
                 span: span(),
+                label_blocks: vec![],
             }],
         };
         assert!(verify(&bad_callee).is_err());
@@ -1539,6 +1563,7 @@ mod tests {
                     term: Terminator::Ret(Some(reg(0))),
                 }],
                 span: span(),
+                label_blocks: vec![],
             }],
         };
         assert!(verify(&wrong_arity).is_err());
@@ -1566,6 +1591,7 @@ mod tests {
                     term: Terminator::Ret(Some(Value::Const(0))),
                 }],
                 span: span(),
+                label_blocks: vec![],
             }],
         };
         assert!(verify(&void_with_dst).is_err());
@@ -1605,6 +1631,7 @@ mod tests {
                     term: Terminator::Ret(Some(reg(1))),
                 }],
                 span: span(),
+                label_blocks: vec![],
             }],
         };
         // a 64-bit value passes to a narrow parameter: the ABI plan
@@ -1634,6 +1661,7 @@ mod tests {
                     term: Terminator::Ret(Some(reg(0))),
                 }],
                 span: span(),
+                label_blocks: vec![],
             }],
         };
         assert!(verify(&float_to_int).is_err());
@@ -1653,6 +1681,7 @@ mod tests {
                         term: Terminator::Ret(Some(Value::Const(0))),
                     }],
                     span: span(),
+                    label_blocks: vec![],
                 },
                 Function {
                     id: f_id,
@@ -1664,6 +1693,7 @@ mod tests {
                         term: Terminator::Ret(Some(Value::Const(1))),
                     }],
                     span: span(),
+                    label_blocks: vec![],
                 },
             ],
         };
@@ -1723,6 +1753,7 @@ mod tests {
                 slots: slots.into_iter().map(Into::into).collect(),
                 blocks,
                 span: span(),
+                label_blocks: vec![],
             }],
         }
     }
@@ -1769,6 +1800,7 @@ mod tests {
                 slots: f_slots.into_iter().map(Into::into).collect(),
                 blocks,
                 span: span(),
+                label_blocks: vec![],
             }],
         }
     }
@@ -2817,7 +2849,13 @@ mod tests {
             verify(&Program {
                 decls: empty_name_decls,
                 globals: IdTable::new(),
-                funcs: vec![Function { id: eid, slots: vec![], blocks: empty_ret, span: span() }],
+                funcs: vec![Function {
+                    id: eid,
+                    slots: vec![],
+                    blocks: empty_ret,
+                    label_blocks: vec![],
+                    span: span()
+                }],
             })
             .is_err()
         );

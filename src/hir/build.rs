@@ -128,8 +128,13 @@ pub fn build(mut program: checked::Program) -> Program {
         let mut init = obj.take_init();
         if let Some(GlobalInit::Data { relocs, .. }) = &mut init {
             for reloc in relocs {
-                if let RelocTarget::Func(func) = &mut reloc.target {
-                    *func = func_symbols[*func];
+                match &mut reloc.target {
+                    RelocTarget::Func(func)
+                    | RelocTarget::Label(func, _)
+                    | RelocTarget::LabelDiff { func, .. } => {
+                        *func = func_symbols[*func];
+                    }
+                    RelocTarget::Global(_) => {}
                 }
             }
         }
@@ -461,7 +466,12 @@ fn function(
 ) -> Function {
     let id = func_symbols[func.id()];
     let decl = &decls[id];
-    let mut g = FnGen::new(decls, func_symbols, runtime, labels);
+    let addr_taken_labels: Vec<LabelId> = labels
+        .iter()
+        .filter(|(_, info)| info.func() == func.id() && info.addr_taken())
+        .map(|(lid, _)| lid)
+        .collect();
+    let mut g = FnGen::new(decls, func_symbols, runtime, labels, addr_taken_labels);
 
     // Parameters occupy the leading locals in declaration order, including unnamed ones.
     for p in func.params() {
@@ -504,7 +514,13 @@ fn function(
         span: func.body_span.clone(),
     };
 
-    Function { id, locals: g.locals, temps: g.next_temp, body: root }
+    Function {
+        id,
+        locals: g.locals,
+        temps: g.next_temp,
+        addr_taken_labels: g.addr_taken_labels,
+        body: root,
+    }
 }
 
 struct FnGen<'a> {
@@ -529,6 +545,7 @@ struct FnGen<'a> {
     cleanup_live: Vec<(ObjId, checked::Cleanup)>,
     loop_cleanups: IdMap<LoopId, usize>,
     switch_cleanups: IdMap<SwitchId, usize>,
+    addr_taken_labels: Vec<LabelId>,
     next_temp: u32,
     next_region: u32,
 }
@@ -539,6 +556,7 @@ impl<'a> FnGen<'a> {
         func_symbols: &'a IdTable<FuncId, FuncId>,
         runtime: &'a Runtime,
         labels: &'a IdTable<LabelId, LabelInfo>,
+        addr_taken_labels: Vec<LabelId>,
     ) -> Self {
         Self {
             fenv_access: false,
@@ -557,6 +575,7 @@ impl<'a> FnGen<'a> {
             cleanup_live: Vec::new(),
             loop_cleanups: IdMap::new(),
             switch_cleanups: IdMap::new(),
+            addr_taken_labels,
             next_temp: 0,
             next_region: 0,
         }
@@ -1992,6 +2011,10 @@ impl<'a> FnGen<'a> {
                 self.release_vlas(items, self.labels[*label].vlas().len(), span);
                 items.push(Item::Goto(*label));
             }
+            StmtKind::ComputedGoto(expr) => {
+                let target = self.val(items, expr);
+                items.push(Item::IndirectGoto { target, targets: self.addr_taken_labels.clone() });
+            }
             StmtKind::Label { kind, body } => {
                 let item = match kind {
                     LabelKind::Named(label) => Item::Label(*label),
@@ -2401,6 +2424,11 @@ impl<'a> FnGen<'a> {
                 let dst = self.new_temp();
                 let func = self.func_symbols[*func];
                 self.emit(items, InstKind::FuncAddr { dst, func }, span);
+                Value::Temp(dst)
+            }
+            ValExprKind::LabelAddr(_, label) => {
+                let dst = self.new_temp();
+                self.emit(items, InstKind::LabelAddr { dst, label: *label }, span);
                 Value::Temp(dst)
             }
             ValExprKind::FrameAddr => {

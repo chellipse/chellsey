@@ -15,9 +15,10 @@ use super::abi::{
     ArgLoc, CallConv, Eightbyte, RetLoc, ScalarPass, StackSlot, SysV64, TransportPlan,
 };
 use super::machine::{
-    AddrBase, AluOp, Cc, DataRelocRecord, DataSection, EncodedData, Extend, FAluOp, FloatWidth,
-    FrameEvent, FrameOffset, FrameSize, IncomingOffset, LabelId, LoadMode, MFunc, MInst, MProgram,
-    Mem, NarrowWidth, OutgoingOffset, Reg, RegSet, ScalarWidth, Scale, ShiftOp, X87Mem, Xmm,
+    AddrBase, AluOp, Cc, DataRelocRecord, DataRelocTarget, DataSection, EncodedData, Extend,
+    FAluOp, FloatWidth, FrameEvent, FrameOffset, FrameSize, IncomingOffset, LabelId, LoadMode,
+    MFunc, MInst, MProgram, Mem, NarrowWidth, OutgoingOffset, Reg, RegSet, ScalarWidth, Scale,
+    ShiftOp, X87Mem, Xmm,
 };
 use super::regalloc::FoldedAddr;
 use super::regalloc::{
@@ -717,23 +718,42 @@ fn select_one_data(
         ),
         GlobalInit::Zero => (DataSection::Bss, Vec::new(), Vec::new()),
         GlobalInit::Data { chunks, relocs } => {
+            let mut has_dynamic_relocs = false;
             let relocs: Vec<DataRelocRecord> = relocs
                 .iter()
-                .map(|r| DataRelocRecord {
-                    offset: r.offset,
-                    symbol: r
-                        .target
-                        .symbol(decls, globals)
-                        .expect("verified relocation target")
-                        .to_owned(),
-                    addend: r.addend,
+                .map(|r| {
+                    let target = match r.target {
+                        crate::types::RelocTarget::Global(_)
+                        | crate::types::RelocTarget::Func(_) => {
+                            has_dynamic_relocs = true;
+                            DataRelocTarget::Symbol(
+                                r.target
+                                    .symbol(decls, globals)
+                                    .expect("verified relocation target")
+                                    .to_owned(),
+                            )
+                        }
+                        crate::types::RelocTarget::Label(func, label) => {
+                            has_dynamic_relocs = true;
+                            DataRelocTarget::Label { func_name: decls[func].name.clone(), label }
+                        }
+                        crate::types::RelocTarget::LabelDiff { func, lhs, rhs, width } => {
+                            DataRelocTarget::LabelDiff {
+                                func_name: decls[func].name.clone(),
+                                lhs,
+                                rhs,
+                                width,
+                            }
+                        }
+                    };
+                    DataRelocRecord { offset: r.offset, target, addend: r.addend }
                 })
                 .collect();
             // PIE links reject dynamic relocations in non-writable `.rodata`;
             // TLS objects always live in `.tdata` even when `const`.
             let section = if g.thread_local {
                 DataSection::Tdata
-            } else if g.readonly && relocs.is_empty() {
+            } else if g.readonly && !has_dynamic_relocs {
                 DataSection::Rodata
             } else {
                 DataSection::Data
@@ -1166,6 +1186,7 @@ fn vcfg_supported_inst(kind: &InstKind) -> bool {
         }
         InstKind::SlotAddr { .. }
         | InstKind::FuncAddr { .. }
+        | InstKind::BlockAddr { .. }
         | InstKind::FrameAddr { .. }
         | InstKind::GlobalAddr { .. }
         | InstKind::Copy { .. }
@@ -1206,6 +1227,7 @@ pub(super) fn vcfg_eligible(func: &ir::Function, _decl: &FuncDecl) -> bool {
                 | Terminator::Br(_)
                 | Terminator::CondBr { .. }
                 | Terminator::Switch { .. }
+                | Terminator::IndirectBr { .. }
         ) && block
             .term
             .uses()
@@ -1263,6 +1285,9 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                 InstKind::FrameAddr { dst } => VInstKind::FrameAddr { dst: vdst(*dst, &classes) },
                 InstKind::FuncAddr { dst, func: callee } => {
                     VInstKind::FuncAddr { dst: vdst(*dst, &classes), func: *callee }
+                }
+                InstKind::BlockAddr { dst, block } => {
+                    VInstKind::BlockAddr { dst: vdst(*dst, &classes), block: *block }
                 }
                 InstKind::GlobalAddr { dst, global } => {
                     VInstKind::GlobalAddr { dst: vdst(*dst, &classes), global: *global }
@@ -1415,6 +1440,10 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                     .map(|(lo, hi, edge)| Some((*lo, *hi, vedge(edge)?)))
                     .collect::<Option<Vec<_>>>()?,
                 default: vedge(default)?,
+            },
+            Terminator::IndirectBr { target, targets } => VTerm::IndirectBr {
+                target: voperand(target, &classes)?,
+                targets: targets.iter().map(vedge).collect::<Option<Vec<_>>>()?,
             },
         };
         blocks.push(super::regalloc::VBlock {
@@ -1912,6 +1941,11 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         weak: decl.weak,
         visibility: decl.visibility,
         emission: decl.emission.clone(),
+        exported_labels: func
+            .label_blocks
+            .iter()
+            .map(|&(c_label, block)| (c_label, LabelId::from(block)))
+            .collect(),
         insts: sel.select()?,
     })
 }
@@ -3483,6 +3517,15 @@ impl VFuncSel<'_> {
                 }
                 self.store_result(*dst, rt, code)
             }
+            VInstKind::BlockAddr { dst, block } => {
+                use super::regalloc::AllocLoc;
+                let rt = match self.loc_of(*dst) {
+                    AllocLoc::Gpr(r) => r,
+                    _ => Reg::Rax,
+                };
+                code.push(MInst::LeaLabel { dst: rt, target: LabelId::from(*block) });
+                self.store_result(*dst, rt, code)
+            }
             VInstKind::GlobalAddr { dst, global } => {
                 use super::regalloc::AllocLoc;
                 let rt = match self.loc_of(*dst) {
@@ -4312,6 +4355,10 @@ impl VFuncSel<'_> {
                     code,
                 )?;
             }
+            VTerm::IndirectBr { target, .. } => {
+                let reg = self.operand_reg(target, Reg::Rax, code)?;
+                code.push(MInst::JmpIndirect { target: reg });
+            }
         }
         // the copies of edges branched to through stubs, each on its own
         // path after the terminator (legacy shape)
@@ -4925,6 +4972,7 @@ mod tests {
             slots: vec![Type::I64.into()],
             blocks,
             span: span(),
+            label_blocks: vec![],
         };
         (func, decl)
     }
@@ -5268,6 +5316,7 @@ mod tests {
                 },
             ],
             span: span(),
+            label_blocks: vec![],
         };
         let prog = Program { decls, globals: IdTable::new(), funcs: vec![func] };
         let machine =
@@ -5325,6 +5374,7 @@ mod tests {
             slots: vec![Type::I64.into(), Type::Agg { size: 32, align: 32 }.into()],
             blocks: vec![],
             span: span(),
+            label_blocks: vec![],
         };
         // Supply a duplicated and unsorted set to check unique saves in
         // stable register order and restores in reverse order.
@@ -5492,7 +5542,13 @@ mod tests {
             insts,
             term: Terminator::Ret(Some(value)),
         };
-        let func = Function { id, slots: vec![], blocks: vec![block], span: span() };
+        let func = Function {
+            id,
+            slots: vec![],
+            blocks: vec![block],
+            label_blocks: vec![],
+            span: span(),
+        };
         let mut prog = Program { decls, globals: IdTable::new(), funcs: vec![func] };
         let frame_size = |prog: &Program| {
             select_program_with(prog, &SysV64).unwrap().funcs[0]
@@ -5578,6 +5634,7 @@ mod tests {
                 term: Terminator::Ret(Some(Value::Const(0))),
             }],
             span: span(),
+            label_blocks: vec![],
         };
         let calls = vec![
             Inst {
@@ -5611,6 +5668,7 @@ mod tests {
                 term: Terminator::Ret(None),
             }],
             span: span(),
+            label_blocks: vec![],
         };
         let prog = select_program(&Program {
             decls,
@@ -5689,6 +5747,7 @@ mod tests {
                 term: Terminator::Ret(None),
             }],
             span: span(),
+            label_blocks: vec![],
         };
         let prog =
             select_program(&Program { decls, globals: IdTable::new(), funcs: vec![func] }).unwrap();
@@ -5736,6 +5795,7 @@ mod tests {
                 term: Terminator::Ret(None),
             }],
             span: span(),
+            label_blocks: vec![],
         };
         let caller = Function {
             id: caller_id,
@@ -5756,6 +5816,7 @@ mod tests {
                 term: Terminator::Ret(None),
             }],
             span: span(),
+            label_blocks: vec![],
         };
         let prog = select_program(&Program {
             decls,
@@ -5840,6 +5901,7 @@ mod tests {
                 term: Terminator::Ret(Some(Value::Reg(RegId(0)))),
             }],
             span: span(),
+            label_blocks: vec![],
         };
         let prog =
             select_program(&Program { decls, globals: IdTable::new(), funcs: vec![func] }).unwrap();
@@ -5973,6 +6035,7 @@ mod tests {
                 term: Terminator::Ret(None),
             }],
             span: span(),
+            label_blocks: vec![],
         };
         let prog =
             select_program(&Program { decls, globals: IdTable::new(), funcs: vec![func] }).unwrap();
@@ -6063,6 +6126,7 @@ mod tests {
                 term: Terminator::Ret(None),
             }],
             span: span(),
+            label_blocks: vec![],
         };
         let sparse = Program {
             decls: decls.clone(),
@@ -6090,6 +6154,7 @@ mod tests {
                 term: Terminator::Ret(None),
             }],
             span: span(),
+            label_blocks: vec![],
         };
         assert!(
             select_program(&Program {
@@ -6167,6 +6232,7 @@ mod tests {
                     term: Terminator::Ret(None),
                 }],
                 span: span(),
+                label_blocks: vec![],
             }],
         };
         let mprog = select_program(&with_data).unwrap();
@@ -6204,6 +6270,7 @@ mod tests {
                     term: Terminator::Ret(None),
                 }],
                 span: span(),
+                label_blocks: vec![],
             }],
         };
         assert!(select_program(&bad_slot).is_err());
@@ -6233,6 +6300,7 @@ mod tests {
                     term: Terminator::Ret(None),
                 }],
                 span: span(),
+                label_blocks: vec![],
             }],
         };
         assert!(select_program(&bad_arity).is_err());
@@ -6319,6 +6387,7 @@ mod tests {
                     term: Terminator::Ret(None),
                 }],
                 span: span(),
+                label_blocks: vec![],
             }],
         };
         let mprog = select_program(&prog).unwrap();

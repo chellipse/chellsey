@@ -1644,6 +1644,7 @@ pub enum StmtKind {
     // A GNU local-label declaration (`__label__ a, b;`) at a block's head:
     // each name scopes a label to this block in sema.
     LocalLabels(Vec<(String, Span)>),
+    ComputedGoto(Expr),
     // N3220 6.8.1–6.8.2: block labels stand alone; a labeled statement
     // outside a block owns its following statement. Named labels have
     // function scope (6.2.1p3).
@@ -1676,6 +1677,7 @@ pub struct Expr {
 pub enum ExprKind {
     // the `nullptr` constant (N3220 6.4.4.6), of type `nullptr_t`
     Nullptr,
+    LabelAddr(String),
     IntLit { value: u64, ty: IntTy },
     // a floating constant: `ty` is `Float` or `Double`, `value` exact in it
     FloatLit { value: f64, ty: CType },

@@ -346,6 +346,10 @@ pub enum VInstKind {
         dst: VReg,
         func: FuncId,
     },
+    BlockAddr {
+        dst: VReg,
+        block: BlockId,
+    },
     GlobalAddr {
         dst: VReg,
         global: GlobalId,
@@ -495,6 +499,7 @@ impl VInst {
             | VInstKind::Load { dst, .. }
             | VInstKind::SlotAddr { dst, .. }
             | VInstKind::FuncAddr { dst, .. }
+            | VInstKind::BlockAddr { dst, .. }
             | VInstKind::FrameAddr { dst }
             | VInstKind::GlobalAddr { dst, .. }
             | VInstKind::LoadPtr { dst, .. }
@@ -552,6 +557,7 @@ impl VInst {
             VInstKind::Load { .. }
             | VInstKind::SlotAddr { .. }
             | VInstKind::FuncAddr { .. }
+            | VInstKind::BlockAddr { .. }
             | VInstKind::FrameAddr { .. }
             | VInstKind::GlobalAddr { .. }
             | VInstKind::AtomicFence { .. }
@@ -616,6 +622,10 @@ pub enum VTerm {
         cases: Vec<(i64, i64, VEdge)>,
         default: VEdge,
     },
+    IndirectBr {
+        target: VOperand,
+        targets: Vec<VEdge>,
+    },
 }
 
 // One CFG edge: the successor block and the values it passes to the
@@ -636,37 +646,49 @@ impl VTerm {
     // The successor blocks, in successor order (a switch's cases in
     // order, then its default). Allocation-free.
     pub fn edges(&self) -> impl Iterator<Item = BlockId> {
-        let (fixed, cases, default): ([Option<BlockId>; 2], &[(i64, i64, VEdge)], Option<BlockId>) =
-            match self {
-                Self::Ret(_) => ([None, None], &[], None),
-                Self::Br(bb) => ([Some(bb.block), None], &[], None),
-                Self::CondBr { then_bb, else_bb, .. } => {
-                    ([Some(then_bb.block), Some(else_bb.block)], &[], None)
-                }
-                Self::Switch { cases, default, .. } => ([None, None], cases, Some(default.block)),
-            };
+        let (fixed, cases, targets, default): (
+            [Option<BlockId>; 2],
+            &[(i64, i64, VEdge)],
+            &[VEdge],
+            Option<BlockId>,
+        ) = match self {
+            Self::Ret(_) => ([None, None], &[], &[], None),
+            Self::Br(bb) => ([Some(bb.block), None], &[], &[], None),
+            Self::CondBr { then_bb, else_bb, .. } => {
+                ([Some(then_bb.block), Some(else_bb.block)], &[], &[], None)
+            }
+            Self::Switch { cases, default, .. } => ([None, None], cases, &[], Some(default.block)),
+            Self::IndirectBr { targets, .. } => ([None, None], &[], targets, None),
+        };
         fixed
             .into_iter()
             .flatten()
             .chain(cases.iter().map(|case| case.2.block))
+            .chain(targets.iter().map(|edge| edge.block))
             .chain(default)
     }
 
     // The full edges (successor plus arguments), in successor order.
     pub fn edge_refs(&self) -> impl Iterator<Item = &VEdge> {
-        let (fixed, cases, default): ([Option<&VEdge>; 2], &[(i64, i64, VEdge)], Option<&VEdge>) =
-            match self {
-                Self::Ret(_) => ([None, None], &[], None),
-                Self::Br(bb) => ([Some(bb), None], &[], None),
-                Self::CondBr { then_bb, else_bb, .. } => {
-                    ([Some(then_bb), Some(else_bb)], &[], None)
-                }
-                Self::Switch { cases, default, .. } => ([None, None], cases, Some(default)),
-            };
+        let (fixed, cases, targets, default): (
+            [Option<&VEdge>; 2],
+            &[(i64, i64, VEdge)],
+            &[VEdge],
+            Option<&VEdge>,
+        ) = match self {
+            Self::Ret(_) => ([None, None], &[], &[], None),
+            Self::Br(bb) => ([Some(bb), None], &[], &[], None),
+            Self::CondBr { then_bb, else_bb, .. } => {
+                ([Some(then_bb), Some(else_bb)], &[], &[], None)
+            }
+            Self::Switch { cases, default, .. } => ([None, None], cases, &[], Some(default)),
+            Self::IndirectBr { targets, .. } => ([None, None], &[], targets, None),
+        };
         fixed
             .into_iter()
             .flatten()
             .chain(cases.iter().map(|case| &case.2))
+            .chain(targets)
             .chain(default)
     }
 
@@ -676,7 +698,9 @@ impl VTerm {
         let own = match self {
             Self::Ret(v) => v.as_ref(),
             Self::Br(_) => None,
-            Self::CondBr { cond, .. } | Self::Switch { scrut: cond, .. } => Some(cond),
+            Self::CondBr { cond, .. }
+            | Self::Switch { scrut: cond, .. }
+            | Self::IndirectBr { target: cond, .. } => Some(cond),
         };
         own.into_iter()
             .chain(self.edge_refs().flat_map(|edge| &edge.args))
@@ -743,6 +767,7 @@ impl fmt::Display for VInstKind {
             Self::SlotAddr { dst, slot } => write!(f, "{dst} = addr ${}", slot.0),
             Self::FrameAddr { dst } => write!(f, "{dst} = frame_addr"),
             Self::FuncAddr { dst, func } => write!(f, "{dst} = addr {func}"),
+            Self::BlockAddr { dst, block } => write!(f, "{dst} = addr {block}"),
             Self::GlobalAddr { dst, global } => write!(f, "{dst} = addr {global}"),
             Self::LoadPtr { dst, addr, ty, signed } => {
                 let ext = if ty.size() == 8 || ty.is_float() {
@@ -850,6 +875,16 @@ impl fmt::Display for VTerm {
                     }
                 }
                 Ok(())
+            }
+            Self::IndirectBr { target, targets } => {
+                write!(f, "indirectbr {target} [")?;
+                for (i, edge) in targets.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{edge}")?;
+                }
+                f.write_str("]")
             }
         }
     }
@@ -2332,6 +2367,7 @@ mod tests {
         let func = Function {
             id: FuncId::from_index(0),
             slots: vec![],
+            label_blocks: Vec::new(),
             blocks: blocks
                 .into_iter()
                 .enumerate()

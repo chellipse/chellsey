@@ -270,7 +270,7 @@ fn zero(ty: Type) -> Value {
 /// explicit conversion those loads would perform.
 fn mem2reg(func: &mut Function, params: usize) {
     remove_unreachable(func);
-    let slots = promotable(func);
+    let mut slots = promotable(func);
     if slots.iter().all(Option::is_none) {
         return;
     }
@@ -315,8 +315,10 @@ fn mem2reg(func: &mut Function, params: usize) {
     // Place a parameter for slot `s` at each block of its stores' iterated
     // frontier where it is live on entry; `placed[b]` lists them in order.
     let mut placed: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (s, slot) in slots.iter().enumerate() {
-        let Some(slot) = slot else { continue };
+    for s in 0..slots.len() {
+        let Some((slot_ty, slot_ext)) = slots[s].as_ref().map(|slot| (slot.ty, slot.ext)) else {
+            continue;
+        };
         let mut kills = vec![false; n];
         for &b in &stores[s] {
             kills[b] = true;
@@ -334,13 +336,22 @@ fn mem2reg(func: &mut Function, params: usize) {
                 }
             }
         }
-        for b in iterated_frontier(&df, stores[s].iter().copied()) {
-            if live_in[b] {
-                let reg = fresh();
-                func.blocks[b].params.push(BlockParam { reg, ty: slot.ty });
-                note(&mut known, reg, slot.ext.map(Known::Ext));
-                placed[b].push(s);
-            }
+        let frontier: Vec<usize> = iterated_frontier(&df, stores[s].iter().copied())
+            .into_iter()
+            .filter(|&b| live_in[b])
+            .collect();
+        if frontier
+            .iter()
+            .any(|&b| func.is_addr_taken(BlockId(b as u32)))
+        {
+            slots[s] = None;
+            continue;
+        }
+        for b in frontier {
+            let reg = fresh();
+            func.blocks[b].params.push(BlockParam { reg, ty: slot_ty });
+            note(&mut known, reg, slot_ext.map(Known::Ext));
+            placed[b].push(s);
         }
     }
 
@@ -634,7 +645,7 @@ impl Sccp {
         // `None`: every edge; `Some(k)`: only edge k (or none, past the end)
         let only: Option<usize> = match term {
             Terminator::Ret(_) => return,
-            Terminator::Br(_) => None,
+            Terminator::Br(_) | Terminator::IndirectBr { .. } => None,
             Terminator::CondBr { cond, .. } => match lat_of(cond, &self.lat) {
                 Lat::Top => return,
                 Lat::Const(Scalar::Int(c)) => Some(usize::from(c == 0)),
@@ -1129,6 +1140,7 @@ fn dce(func: &mut Function) {
             Terminator::Br(_) => None,
             Terminator::CondBr { cond, .. } => Some(cond),
             Terminator::Switch { scrut, .. } => Some(scrut),
+            Terminator::IndirectBr { target, .. } => Some(target),
         };
         own.into_iter().for_each(|v| mark(v, &mut live, &mut work));
     }
@@ -1242,7 +1254,7 @@ fn bypassable(func: &Function, du: &DefUse, e: usize) -> bool {
         uses.iter()
             .all(|site| site.block == e && site.at == At::Term)
     });
-    e != 0 && block.insts.is_empty() && only_forwarded
+    e != 0 && !func.is_addr_taken(BlockId(e as u32)) && block.insts.is_empty() && only_forwarded
 }
 
 // `fwd`, an edge out of a block with parameters `params`, as taken from an
@@ -1331,7 +1343,9 @@ fn localize_test_params(func: &mut Function) -> bool {
             .edges()
             .enumerate()
             .map(|(i, edge)| (i, edge.block.0 as usize))
-            .filter(|&(_, s)| s != e && incoming[s].len() == 1)
+            .filter(|&(_, s)| {
+                s != e && incoming[s].len() == 1 && !func.is_addr_taken(BlockId(s as u32))
+            })
             .collect();
         let mut plan = Vec::new();
         let localizable = block.params.iter().all(|p| {
@@ -1463,7 +1477,7 @@ fn merge_straight_lines(func: &mut Function) -> bool {
                 break;
             };
             let c = edge.block.0 as usize;
-            if c == b || c == 0 || incoming[c] != 1 {
+            if c == b || c == 0 || incoming[c] != 1 || func.is_addr_taken(BlockId(c as u32)) {
                 break;
             }
             let args = edge.args.clone();

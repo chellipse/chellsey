@@ -233,6 +233,16 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
+            Item::IndirectGoto { target, targets } => {
+                self.uses(&[target])?;
+                self.check_value_shape(target, Type::Ptr, "indirect goto target")?;
+                for l in targets {
+                    if !self.labels.contains(l) {
+                        return Err(format!("indirect goto targets nonexistent label {l}"));
+                    }
+                }
+                Ok(())
+            }
             Item::Label(_) => Ok(()),
             Item::Case { value } => {
                 let frame = self
@@ -421,6 +431,12 @@ impl Checker<'_> {
                 }
                 self.define(*dst, ValShape::IntPtr(Type::Ptr.size()))
             }
+            InstKind::LabelAddr { dst, label } => {
+                if !self.labels.contains(label) {
+                    return Err(format!("address of nonexistent label {label}"));
+                }
+                self.define(*dst, ValShape::IntPtr(Type::Ptr.size()))
+            }
             InstKind::AddrGlobal { dst, global } => {
                 if self.globals.get(*global).is_none() {
                     return Err(format!("address of nonexistent global {global}"));
@@ -596,6 +612,7 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         InstKind::LoadLocal { .. }
         | InstKind::AddrLocal { .. }
         | InstKind::FuncAddr { .. }
+        | InstKind::LabelAddr { .. }
         | InstKind::FrameAddr { .. }
         | InstKind::Trap
         | InstKind::AtomicFence { .. }
@@ -622,6 +639,7 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::FNeg { .. }
         | InstKind::Convert { .. }
         | InstKind::FuncAddr { .. }
+        | InstKind::LabelAddr { .. }
         | InstKind::FrameAddr { .. }
         | InstKind::AddrGlobal { .. }
         | InstKind::LoadPtr { .. }
@@ -702,7 +720,7 @@ mod tests {
         let locals = (0..locals)
             .map(|_| LocalDecl { ty: Type::I32, addr_taken: false, volatile: false })
             .collect();
-        let f = Function { id, locals, temps: 8, body };
+        let f = Function { id, locals, temps: 8, addr_taken_labels: vec![], body };
         Program { decls, globals: IdTable::new(), funcs: vec![f] }
     }
 
@@ -933,6 +951,7 @@ mod tests {
                 id: f_id,
                 locals: vec![LocalDecl { ty: Type::I8, addr_taken: false, volatile: false }],
                 temps: 3,
+                addr_taken_labels: vec![],
                 body,
             }],
         };
@@ -1006,6 +1025,7 @@ mod tests {
                 id: f_id,
                 locals: vec![],
                 temps: 4,
+                addr_taken_labels: vec![],
                 body: block(
                     0,
                     vec![Item::Inst(Inst {
@@ -1031,6 +1051,7 @@ mod tests {
                 id: f_id,
                 locals: vec![],
                 temps: 4,
+                addr_taken_labels: vec![],
                 body: block(
                     0,
                     vec![Item::Inst(Inst {
@@ -1056,6 +1077,7 @@ mod tests {
                 id: f_id,
                 locals: vec![LocalDecl { ty: Type::I64, addr_taken: false, volatile: false }],
                 temps: 4,
+                addr_taken_labels: vec![],
                 body: block(
                     0,
                     vec![
@@ -1094,6 +1116,7 @@ mod tests {
                 id: f_id,
                 locals: vec![],
                 temps: 4,
+                addr_taken_labels: vec![],
                 body: block(
                     0,
                     vec![Item::Inst(Inst {
@@ -1122,6 +1145,7 @@ mod tests {
                     LocalDecl { ty: Type::I32, addr_taken: false, volatile: false },
                 ],
                 temps: 1,
+                addr_taken_labels: vec![],
                 body: block(0, vec![Item::Ret(Some(Value::Const(0)))]),
             }],
         };
@@ -1132,8 +1156,20 @@ mod tests {
             decls,
             globals: IdTable::new(),
             funcs: vec![
-                Function { id: f_id, locals: vec![], temps: 1, body: block(0, vec![]) },
-                Function { id: f_id, locals: vec![], temps: 1, body: block(0, vec![]) },
+                Function {
+                    id: f_id,
+                    locals: vec![],
+                    temps: 1,
+                    addr_taken_labels: vec![],
+                    body: block(0, vec![]),
+                },
+                Function {
+                    id: f_id,
+                    locals: vec![],
+                    temps: 1,
+                    addr_taken_labels: vec![],
+                    body: block(0, vec![]),
+                },
             ],
         };
         assert!(verify(&dup_def).is_err());
@@ -1190,7 +1226,7 @@ mod tests {
         Program {
             decls,
             globals: IdTable::new(),
-            funcs: vec![Function { id, locals, temps, body }],
+            funcs: vec![Function { id, locals, temps, addr_taken_labels: vec![], body }],
         }
     }
 
@@ -1240,7 +1276,7 @@ mod tests {
         Program {
             decls,
             globals: IdTable::new(),
-            funcs: vec![Function { id: f_id, locals, temps, body }],
+            funcs: vec![Function { id: f_id, locals, temps, addr_taken_labels: vec![], body }],
         }
     }
 

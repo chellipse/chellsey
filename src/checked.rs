@@ -471,6 +471,7 @@ pub struct LabelInfo {
     vlas: Vec<ObjId>,
     // block-scope objects with `cleanup` live at the label, outermost first
     cleanups: Vec<ObjId>,
+    addr_taken: bool,
 }
 
 impl LabelInfo {
@@ -484,6 +485,10 @@ impl LabelInfo {
 
     pub fn cleanups(&self) -> &[ObjId] {
         &self.cleanups
+    }
+
+    pub fn addr_taken(&self) -> bool {
+        self.addr_taken
     }
 
     pub fn func(&self) -> FuncId {
@@ -788,8 +793,14 @@ impl ProgramInfo {
     }
 
     pub(crate) fn insert_label(&mut self, name: String, func: FuncId, span: Span) -> LabelId {
-        self.labels
-            .push(LabelInfo { name, func, span, vlas: Vec::new(), cleanups: Vec::new() })
+        self.labels.push(LabelInfo {
+            name,
+            func,
+            span,
+            vlas: Vec::new(),
+            cleanups: Vec::new(),
+            addr_taken: false,
+        })
     }
 
     pub(crate) fn set_label_vlas(&mut self, label: LabelId, vlas: Vec<ObjId>) {
@@ -798,6 +809,10 @@ impl ProgramInfo {
 
     pub(crate) fn set_label_cleanups(&mut self, label: LabelId, cleanups: Vec<ObjId>) {
         self.labels[label].cleanups = cleanups;
+    }
+
+    pub(crate) fn mark_label_addr_taken(&mut self, label: LabelId) {
+        self.labels[label].addr_taken = true;
     }
 }
 
@@ -1186,6 +1201,15 @@ impl Stmt {
         Self { kind: StmtKind::Goto(label), span }
     }
 
+    pub(crate) fn computed_goto(target: ValExpr, span: Span) -> Self {
+        assert_eq!(
+            target.ty(),
+            ScalarTy::Ptr,
+            "computed goto requires a pointer"
+        );
+        Self { kind: StmtKind::ComputedGoto(target), span }
+    }
+
     pub(crate) fn label(kind: LabelKind, body: Option<Stmt>, span: Span) -> Self {
         Self { kind: StmtKind::Label { kind, body: body.map(Box::new) }, span }
     }
@@ -1239,6 +1263,7 @@ pub enum StmtKind {
     Break(BreakTarget),
     Continue(LoopId),
     Goto(LabelId),
+    ComputedGoto(ValExpr),
     Label {
         kind: LabelKind,
         body: Option<Box<Stmt>>,
@@ -1577,6 +1602,14 @@ impl ValExpr {
 
     pub(crate) fn func_addr(func: FuncId, span: Span) -> Self {
         Self { kind: ValExprKind::FuncAddr(func), ty: ScalarTy::Ptr, span }
+    }
+
+    pub(crate) fn label_addr(func: FuncId, label: LabelId, span: Span) -> Self {
+        Self {
+            kind: ValExprKind::LabelAddr(func, label),
+            ty: ScalarTy::Ptr,
+            span,
+        }
     }
 
     pub(crate) fn frame_addr(span: Span) -> Self {
@@ -1965,6 +1998,7 @@ pub enum ValExprKind {
     ArrayDecay(Place),
     // a function designator converted to a pointer to the function (6.3.2.1p4)
     FuncAddr(FuncId),
+    LabelAddr(FuncId, LabelId),
     FrameAddr,
     Convert(Box<ValExpr>),
     IntUn {
