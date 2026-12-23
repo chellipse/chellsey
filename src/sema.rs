@@ -3875,7 +3875,11 @@ impl Sema {
         func.always_inline |= Self::has_gnu_attr(&header.attrs, "always_inline")
             || Self::has_gnu_attr(&header.func_attrs, "always_inline");
         func.no_inline |= Self::has_gnu_attr(&header.attrs, "noinline")
-            || Self::has_gnu_attr(&header.func_attrs, "noinline");
+            || Self::has_gnu_attr(&header.func_attrs, "noinline")
+            || Self::has_gnu_attr(&header.attrs, "noipa")
+            || Self::has_gnu_attr(&header.func_attrs, "noipa");
+        func.emission.flatten |= Self::has_gnu_attr(&header.attrs, "flatten")
+            || Self::has_gnu_attr(&header.func_attrs, "flatten");
         if func.deprecated.is_none() {
             func.deprecated = Self::deprecated_attr(&header.attrs, &header.func_attrs);
         }
@@ -17035,7 +17039,10 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "malloc",
     "may_alias",
     "mode",
+    "no_icf",
+    "noclone",
     "noinline",
+    "noipa",
     "nonnull",
     "noreturn",
     "packed",
@@ -17107,7 +17114,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "ms_struct"
             | "naked"
             | "nocommon"
-            | "no_icf"
             | "no_reorder"
             | "regparm"
             | "weakref"

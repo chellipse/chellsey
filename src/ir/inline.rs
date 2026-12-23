@@ -78,7 +78,15 @@ fn run(prog: &mut Program, always_only: bool) {
     for component in sccs(&calls) {
         for &f in &component {
             if !prog.funcs[f].calls_returns_twice(&prog.decls) {
-                inline_into(prog, f, &mut callees);
+                let flatten = !always_only && prog.decls[prog.funcs[f].id].emission.flatten;
+                // A copied callee can expose more calls that were too large to
+                // inline into its original caller. Only earlier acyclic
+                // components are eligible, so repeated copying terminates.
+                while inline_into(prog, f, &mut callees, flatten) {
+                    if !flatten {
+                        break;
+                    }
+                }
             }
         }
         let f = component[0];
@@ -397,7 +405,7 @@ fn ret_ext(ret: AbiParam) -> Option<CastKind> {
 
 // Pick the call sites of `f` to inline, then rebuild its block list with
 // each selected call replaced by its callee's copy.
-fn inline_into(prog: &mut Program, f: usize, callees: &mut Callees) {
+fn inline_into(prog: &mut Program, f: usize, callees: &mut Callees, flatten: bool) -> bool {
     let Callees { index, cost, sites, taken } = callees;
     let func = &prog.funcs[f];
     let depth = {
@@ -421,11 +429,9 @@ fn inline_into(prog: &mut Program, f: usize, callees: &mut Callees) {
             if *sig != prog.decls[*id].sig || args.len() != sig.params.len() + varargs.len() {
                 continue;
             }
-            // An always_inline callee was priced (else we would not be
-            // here): its calls go whatever they cost and however the
-            // caller grows. `noinline` callees are never priced, so
-            // they never reach this branch either.
-            if must_inline(&prog.decls[*id]) {
+            // Forced calls ignore the cost and growth limits. A noinline
+            // or uncopyable callee was never priced and cannot reach here.
+            if flatten || must_inline(&prog.decls[*id]) {
                 plan.push((b, i, g));
                 continue;
             }
@@ -440,7 +446,7 @@ fn inline_into(prog: &mut Program, f: usize, callees: &mut Callees) {
         }
     }
     if plan.is_empty() {
-        return;
+        return false;
     }
     // each copy trades its call for the calls in the callee's body
     for &(_, _, g) in &plan {
@@ -505,6 +511,7 @@ fn inline_into(prog: &mut Program, f: usize, callees: &mut Callees) {
     for (_, block) in &mut func.label_blocks {
         *block = new_id[block.0 as usize];
     }
+    true
 }
 
 // An empty block, until its instructions and terminator arrive.

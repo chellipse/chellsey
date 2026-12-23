@@ -239,6 +239,11 @@ elf_snapshot!(
     "c_test_files/storage/large_zero_static.c"
 );
 elf_snapshot!(floats, "c_test_files/float/unary_and_signed_zero.c");
+elf_snapshot!(
+    inline_controls,
+    "c_test_files/attributes/inline_controls.c",
+    "-O2"
+);
 elf_snapshot!(named_sections, "c_test_files/attributes/section.c");
 elf_snapshot!(
     section_alignment,

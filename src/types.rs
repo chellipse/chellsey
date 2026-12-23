@@ -2079,6 +2079,7 @@ pub struct EmissionAttrs {
     pub alias: Option<String>,
     pub retain: bool,
     pub used: bool,
+    pub flatten: bool,
     pub function_align: Option<u64>,
     pub temperature: Option<FunctionTemperature>,
 }
