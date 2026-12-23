@@ -11,7 +11,7 @@
 //! made explicit here so the language rule never leaks below the frontend.
 
 use super::types::*;
-use crate::ast::{CType, Conv, IntTy, Layout};
+use crate::ast::{CType, Conv, IntTy, Layout, RecordKind};
 use crate::checked::{
     self, AggExpr, AggExprKind, ArrayInit, AtomicCmpXchgOp, AtomicDesired, AtomicFetchOp,
     AtomicRmwChecked, AtomicVoid, BitOp, BreakTarget, CallArg, CheckedFuncTy, ComplexExpr,
@@ -398,6 +398,26 @@ fn lower_sig(fty: &CheckedFuncTy) -> Signature {
 }
 
 /// The ABI slot of a structure or union of type `ty` passed by value.
+/// Whether `ty` is exactly one `_Float128` field (possibly nested in
+/// single-member structs or a 1-element array): psABI passes such an
+/// aggregate whole in one XMM register.
+fn lone_float128(ty: &CType) -> bool {
+    match ty.unqual_top() {
+        CType::Float128 => true,
+        CType::Array(elem, Some(1)) => lone_float128(elem),
+        CType::Record(r) if r.0.kind == RecordKind::Struct => match r.0.def() {
+            Some(def) => {
+                def.members.len() == 1
+                    && def.members[0].bits.is_none()
+                    && def.members[0].offset == 0
+                    && lone_float128(&def.members[0].ty)
+            }
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 fn record_param(ty: &CType, layout: Layout) -> AbiParam {
     let mut bytes = AggBytes::default();
     agg_bytes(ty, 0, &mut bytes);
@@ -407,6 +427,7 @@ fn record_param(ty: &CType, layout: Layout) -> AbiParam {
         Some(&CType::LongDouble) | Some(&CType::Float64x)
     );
     bytes.unaligned = unaligned_member(ty, 0);
+    bytes.float128 = layout.size == 16 && lone_float128(ty);
     AbiParam::agg(layout.size as usize, layout.align as usize, bytes)
 }
 

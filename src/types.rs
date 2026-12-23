@@ -1800,10 +1800,21 @@ pub struct AggBytes {
     pub x87: u16,
     pub complex_x87: bool,
     pub unaligned: bool,
+    // The aggregate is exactly one `_Float128` field (possibly nested
+    // or inside a 1-element array): psABI passes it whole in one XMM
+    // register, not eightbyte by eightbyte.
+    pub float128: bool,
 }
 
 impl AggBytes {
-    pub const NONE: Self = Self { int: 0, float: 0, x87: 0, complex_x87: false, unaligned: false };
+    pub const NONE: Self = Self {
+        int: 0,
+        float: 0,
+        x87: 0,
+        complex_x87: false,
+        unaligned: false,
+        float128: false,
+    };
 }
 
 impl AbiParam {

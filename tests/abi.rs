@@ -1611,11 +1611,18 @@ fn sysv_float128_abi_matches_gcc_in_both_directions() {
     let ours = scratch.0.join("ours");
     let reference = scratch.0.join("reference");
 
-    // NOTE: aggregates holding a lone _Float128 are passed whole in one
-    // XMM register by gcc, not eightbyte-split as here; that case is a
-    // known limitation and intentionally not exercised.
-    let records = r#""#;
+    let records = r#"
+struct Lone128 { _Float128 x; };
+struct Nest128 { struct Lone128 in; };
+struct Arr128 { _Float128 a[1]; };
+union U128 { _Float128 x; double d[2]; };
+"#;
     let record_fns = r#"
+_Float128 PFX_lone(struct Lone128 s) { return s.x; }
+struct Lone128 PFX_make_lone(_Float128 x) { struct Lone128 s; s.x = x; return s; }
+_Float128 PFX_nest(struct Nest128 s) { return s.in.x; }
+_Float128 PFX_arr(struct Arr128 s) { return s.a[0]; }
+_Float128 PFX_union(union U128 u) { return u.x; }
 _Float128 PFX_pair128(_Float128 x, _Float128 y) { return x + 2 * y; }
 _Float128 PFX_many128(_Float128 a, _Float128 b, _Float128 c, _Float128 d, _Float128 e,
                       _Float128 f, _Float128 g, _Float128 h, _Float128 i, _Float128 j) {
@@ -1627,6 +1634,11 @@ int PFX_call_float128(void) {
     if (OTHER_pair128(1.0q, 0.25q) != 1.5q) return 12;
     if (OTHER_many128(1.0q, 2.0q, 3.0q, 4.0q, 5.0q, 6.0q, 7.0q, 8.0q, 9.0q, 10.0q) != 55.0q)
         return 13;
+    if (OTHER_lone((struct Lone128){1.5q}) != 1.5q) return 14;
+    if (OTHER_make_lone(2.5q).x != 2.5q) return 15;
+    if (OTHER_nest((struct Nest128){{3.5q}}) != 3.5q) return 16;
+    if (OTHER_arr((struct Arr128){{4.5q}}) != 4.5q) return 17;
+    { union U128 u; u.x = 5.5q; if (OTHER_union(u) != 5.5q) return 18; }
     return 0;
 }
 "#;
@@ -1645,6 +1657,11 @@ _Float128 gcc_mix128(int a, _Float128 x, double d, int b, int c, int e, int f, i
 _Float128 gcc_pair128(_Float128, _Float128);
 _Float128 gcc_many128(_Float128, _Float128, _Float128, _Float128, _Float128, _Float128,
                       _Float128, _Float128, _Float128, _Float128);
+_Float128 gcc_lone(struct Lone128);
+struct Lone128 gcc_make_lone(_Float128);
+_Float128 gcc_nest(struct Nest128);
+_Float128 gcc_arr(struct Arr128);
+_Float128 gcc_union(union U128);
 
 int call_gcc_float128(void) {{
     _Float128 r = gcc_mix128(1, 1.0q, 0.5, 2, 3, 4, 5, 6, -7, 0x1p-63q, 0.25f, 8);
@@ -1681,6 +1698,11 @@ int chellsey_call_float128(void);
 int gcc_call_float128(void);
 _Float128 chellsey_mix128(int, _Float128, double, int, int, int, int, int, long, _Float128,
                          float, int);
+_Float128 chellsey_lone(struct Lone128);
+struct Lone128 chellsey_make_lone(_Float128);
+_Float128 chellsey_nest(struct Nest128);
+_Float128 chellsey_arr(struct Arr128);
+_Float128 chellsey_union(union U128);
 _Float128 chellsey_pair128(_Float128, _Float128);
 _Float128 chellsey_many128(_Float128, _Float128, _Float128, _Float128, _Float128, _Float128,
                            _Float128, _Float128, _Float128, _Float128);

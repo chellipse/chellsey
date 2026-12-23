@@ -258,14 +258,17 @@ impl FrameLayout {
         let frame_align = SysV64::STACK_ALIGN;
         let mut outgoing = 0u32;
         let mut call_align = frame_align;
-        let mut needs_stage = matches!(callee.ret(), RetLoc::AggReg { .. });
+        let mut needs_stage = matches!(
+            callee.ret(),
+            RetLoc::AggReg { .. } | RetLoc::Float128Agg { .. }
+        );
         for call_plan in calls {
             outgoing = outgoing.max(call_plan.stack_arg_bytes());
             call_align = call_align.max(call_plan.stack_arg_align() as usize);
             needs_stage |= call_plan
                 .args()
                 .iter()
-                .any(|a| matches!(a, ArgLoc::AggReg { .. }));
+                .any(|a| matches!(a, ArgLoc::AggReg { .. } | ArgLoc::Float128Agg { .. }));
         }
         if call_align > MAX_LOCAL_ALIGN {
             return Err(diag(
@@ -2027,6 +2030,10 @@ impl VFuncSel<'_> {
             code.push(MInst::FLoad { dst: Xmm::X0, addr: src, width: FloatWidth::F128 });
             code.push(MInst::FStore { addr, src: Xmm::X0, width: FloatWidth::F128 });
         }
+        for (i, reg) in self.plan.float128_agg_args() {
+            let addr = self.local_mem(SlotId(i as u32))?;
+            code.push(MInst::FStore { addr, src: reg, width: FloatWidth::F128 });
+        }
         // Register aggregates land eightbyte by eightbyte in their slots;
         // the hidden return-storage pointer is kept for `ret`.
         for (i, loc) in self.plan.args().iter().enumerate() {
@@ -2747,7 +2754,7 @@ impl VFuncSel<'_> {
             .map_err(|e| diag(span, &e.to_string()))?;
         let classes: Vec<bool> = match plan.args()[0] {
             ArgLoc::Reg { .. } => vec![true],
-            ArgLoc::Xmm { .. } => vec![false],
+            ArgLoc::Xmm { .. } | ArgLoc::Float128Agg { .. } => vec![false],
             ArgLoc::AggReg { lo, hi, .. } => [Some(lo), hi]
                 .into_iter()
                 .flatten()
@@ -3854,6 +3861,10 @@ impl VFuncSel<'_> {
                     let addr = Mem::Outgoing(self.frame.outgoing_x87(offset));
                     code.push(MInst::FStore { addr, src: Xmm::X0, width: FloatWidth::F128 });
                 }
+                for (i, reg) in call_plan.float128_agg_args() {
+                    let mem = self.ptr_mem(&args[i], (bi, ii), code)?;
+                    code.push(MInst::FLoad { dst: reg, addr: mem, width: FloatWidth::F128 });
+                }
                 for (i, slot, pass) in call_plan.stack_args() {
                     self.load_bits_operand(&args[i], params[i].ty(), Reg::Rax, span, code)?;
                     emit_pass_norm(Reg::Rax, pass, code);
@@ -4023,6 +4034,13 @@ impl VFuncSel<'_> {
                         self.store_xmm_result(dst, width, reg, code)
                     }
                     (Some(dst), RetLoc::X87) => self.fstp_result(dst, code),
+                    (Some(dst), RetLoc::Float128Agg { reg }) if ret_buf.is_some() => {
+                        let buf = ret_buf.unwrap();
+                        let addr = buf.mem_at(0, self.frame.realigned_base(), code);
+                        code.push(MInst::FStore { addr, src: reg, width: FloatWidth::F128 });
+                        buf.lea(Reg::Rax, self.frame.realigned_base(), code);
+                        self.store_result(dst, Reg::Rax, code)
+                    }
                     (Some(dst), RetLoc::AggReg { lo, hi, .. }) if ret_buf.is_some() => {
                         let buf = ret_buf.unwrap();
                         for (j, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
@@ -4398,6 +4416,14 @@ impl VFuncSel<'_> {
                             code.push(MInst::Fld {
                                 addr: Mem::Indirect(Reg::Rcx),
                                 fmt: X87Mem::F80,
+                            });
+                        }
+                        RetLoc::Float128Agg { reg } => {
+                            self.load_operand(v, Reg::Rcx, code)?;
+                            code.push(MInst::FLoad {
+                                dst: reg,
+                                addr: Mem::Indirect(Reg::Rcx),
+                                width: FloatWidth::F128,
                             });
                         }
                         RetLoc::AggReg { lo, hi, size } => {

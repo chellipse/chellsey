@@ -224,6 +224,9 @@ pub enum ArgLoc<R> {
     // a zero-size aggregate (GNU empty struct/union): no register, no
     // stack slot, as gcc passes it
     AggEmpty,
+    // an aggregate that is exactly one `_Float128`: the whole value
+    // travels in one XMM register
+    Float128Agg { reg: Xmm },
 }
 
 /// The register one eightbyte of a register-passed aggregate travels in:
@@ -257,6 +260,9 @@ pub enum RetLoc<R> {
     // a `long double _Complex` (class COMPLEX_X87): the real part returns
     // in `st(0)`, the imaginary part in `st(1)`
     ComplexX87,
+    // an aggregate that is exactly one `_Float128`: returned whole in
+    // one XMM register
+    Float128Agg { reg: Xmm },
 }
 
 /// The class of one eightbyte of an aggregate (psABI §3.2.3).
@@ -274,6 +280,8 @@ pub enum AggClass {
     Memory,
     Regs(EightbyteClass, Option<EightbyteClass>),
     X87,
+    // Exactly one `_Float128` field: one whole XMM register (SSE+SSEUP).
+    Float128,
     Empty,
 }
 
@@ -321,6 +329,7 @@ impl<R: Copy + Eq> TransportPlan<R> {
                 ArgLoc::Reg { reg, .. } => ([Some(Eightbyte::Int(reg)), None], None),
                 ArgLoc::Xmm { reg, .. } => ([Some(Eightbyte::Sse(reg)), None], None),
                 ArgLoc::AggReg { lo, hi, .. } => ([Some(lo), hi], None),
+                ArgLoc::Float128Agg { reg } => ([Some(Eightbyte::Sse(reg)), None], None),
                 ArgLoc::Stack { slot, pass } => {
                     if pass.width().bytes() > slot.slot_width().bytes() {
                         return Err(PlanError::SlotNarrowerThanValue);
@@ -390,7 +399,7 @@ impl<R: Copy + Eq> TransportPlan<R> {
         let hidden = usize::from(matches!(self.ret, RetLoc::AggMemory { .. }));
         let parts = self.args.iter().flat_map(|loc| match *loc {
             ArgLoc::Reg { .. } => [Some(true), None],
-            ArgLoc::Xmm { .. } => [Some(false), None],
+            ArgLoc::Xmm { .. } | ArgLoc::Float128Agg { .. } => [Some(false), None],
             ArgLoc::AggReg { lo, hi, .. } => {
                 let int = |e: Eightbyte<R>| matches!(e, Eightbyte::Int(_));
                 [Some(int(lo)), hi.map(int)]
@@ -425,6 +434,18 @@ impl<R: Copy + Eq> TransportPlan<R> {
             .enumerate()
             .filter_map(|(i, loc)| match *loc {
                 ArgLoc::X87 { offset } => Some((i, offset)),
+                _ => None,
+            })
+    }
+
+    /// Register-passed lone-`_Float128` aggregate arguments paired
+    /// with their parameter index and XMM register.
+    pub fn float128_agg_args(&self) -> impl Iterator<Item = (usize, Xmm)> + '_ {
+        self.args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, loc)| match *loc {
+                ArgLoc::Float128Agg { reg } => Some((i, reg)),
                 _ => None,
             })
     }
@@ -589,6 +610,9 @@ impl SysV64 {
         if size > 16 || bytes.unaligned {
             return Some(AggClass::Memory);
         }
+        if bytes.float128 && size == 16 {
+            return Some(AggClass::Float128);
+        }
         if bytes.x87 != 0 {
             let lone = bytes.x87 == 0xffff && bytes.int == 0 && bytes.float == 0;
             return Some(if lone {
@@ -689,6 +713,7 @@ impl CallConv for SysV64 {
                         RetLoc::AggReg { lo, hi, size }
                     }
                     AggClass::X87 => RetLoc::AggX87 { size },
+                    AggClass::Float128 => RetLoc::Float128Agg { reg: Xmm::X0 },
                     AggClass::Empty => RetLoc::AggEmpty,
                 }
             }
@@ -722,6 +747,22 @@ impl CallConv for SysV64 {
                     Self::classify_agg(param).ok_or(AbiError::UnsupportedParamType(param.ty()))?;
                 if matches!(class, AggClass::Empty) {
                     args.push(ArgLoc::AggEmpty);
+                    continue;
+                }
+                if matches!(class, AggClass::Float128) {
+                    // one whole XMM register, or a 16-byte stack slot
+                    if let Some(&reg) = Self::SSE_ARG_REGS.get(next_sse) {
+                        next_sse += 1;
+                        args.push(ArgLoc::Float128Agg { reg });
+                    } else {
+                        let offset = stack_bytes
+                            .checked_next_multiple_of(16)
+                            .filter(|o| o.checked_add(16).is_some_and(|e| i32::try_from(e).is_ok()))
+                            .ok_or(AbiError::StackArgsTooLarge)?;
+                        stack_bytes = offset + 16;
+                        stack_align = stack_align.max(16);
+                        args.push(ArgLoc::Float128Stack { offset });
+                    }
                     continue;
                 }
                 // a register aggregate goes whole into registers, or whole
