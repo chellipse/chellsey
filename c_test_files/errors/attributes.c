@@ -43,18 +43,6 @@ int main(void) { return f(); }
 __attribute__((aligned(16))) int f(void) { return 0; }
 int main(void) { return f(); }
 // ---
-// tbd: `packed` attribute on an enumeration is not yet supported (TBD)
-enum __attribute__((packed)) e { A, B };
-int main(void) { return sizeof(enum e); }
-// ---
-// tbd: `packed` attribute on an enumeration is not yet supported (TBD)
-enum e { A, B } __attribute__((packed)) x;
-int main(void) { return sizeof x; }
-// ---
-// tbd: `packed` attribute on an enumeration is not yet supported (TBD)
-enum e { A, B } __attribute__((packed));
-int main(void) { return sizeof(enum e); }
-// ---
 // error: section attribute cannot be specified for local variables
 int main(void) {
     int x __attribute__((section(".probe"))) = 0;

@@ -600,6 +600,39 @@ fn overflow_type_has_effects(expr: &ValExpr) -> bool {
 // else the smallest signed type holding them all. Values needing more
 // than 64 bits on either side fall back to `unsigned long long`, whose
 // wrap-around is what clang does there (gcc's `__int128` is out of scope).
+// The smallest integer type holding a packed enum's values (gcc):
+// unsigned when all values are nonnegative, signed otherwise.
+fn packed_enum_underlying(values: &[i128]) -> IntTy {
+    let lo = *values.iter().min().unwrap_or(&0);
+    let hi = *values.iter().max().unwrap_or(&0);
+    let fits = |t: IntTy| {
+        let (tlo, thi) = t.range();
+        lo >= tlo && hi <= thi
+    };
+    let candidates: &[IntTy] = if lo < 0 {
+        &[
+            IntTy::SChar,
+            IntTy::Short,
+            IntTy::Int,
+            IntTy::Long,
+            IntTy::LongLong,
+        ]
+    } else {
+        &[
+            IntTy::UChar,
+            IntTy::UShort,
+            IntTy::UInt,
+            IntTy::ULong,
+            IntTy::ULongLong,
+        ]
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|t| fits(*t))
+        .unwrap_or(IntTy::ULongLong)
+}
+
 fn enum_compatible(values: &[i128]) -> IntTy {
     let lo = *values.iter().min().unwrap_or(&0);
     let hi = *values.iter().max().unwrap_or(&0);
@@ -990,6 +1023,9 @@ pub struct Sema {
     // (serial, names declared in that block), innermost last; the labels
     // themselves keyed by (block serial, name), with the check walk
     // resolving gotos and label definitions through their spans.
+    // A trailing `packed` from the declaration being resolved, for the
+    // enumeration definition it is about to complete.
+    enum_packed_pending: bool,
     local_label_scopes: Vec<(u32, FxHashSet<String>)>,
     next_label_scope: u32,
     local_labels: FxHashMap<(u32, String), LabelId>,
@@ -1179,8 +1215,10 @@ impl Sema {
                 ExtDeclKind::EnumDecl(spec, attrs) => {
                     self.check_attrs(&attrs)?;
                     self.reject_aligned_attrs(&attrs)?;
-                    reject_packed_enum(&attrs)?;
-                    let enumeration = self.resolve_enum(&spec, true)?;
+                    self.enum_packed_pending = packed_attr(&attrs);
+                    let enumeration = self.resolve_enum(&spec, true);
+                    self.enum_packed_pending = false;
+                    let enumeration = enumeration?;
                     self.apply_mode_attrs(CType::Enum(enumeration), &attrs)?;
                 }
                 ExtDeclKind::Decl(mut items, aligns) => {
@@ -2176,10 +2214,16 @@ impl Sema {
     fn resolve_type(&mut self, parsed: ParsedType, span: &Span) -> Result<CType> {
         self.check_attrs(&parsed.attrs)?;
         // `enum E { ... } __attribute__((packed)) e;` packs the enumeration
-        if matches!(parsed.base, ParsedBase::Enum { .. }) {
-            reject_packed_enum(&parsed.attrs)?;
+        // this declaration defines (if it defines one)
+        let enum_packed =
+            matches!(parsed.base, ParsedBase::Enum { .. }) && packed_attr(&parsed.attrs);
+        if enum_packed {
+            self.enum_packed_pending = true;
         }
         let mut ty = self.resolve_base(parsed.base, span)?;
+        if enum_packed {
+            self.enum_packed_pending = false;
+        }
         for d in parsed.derived.into_iter().rev() {
             ty = match d {
                 Derived::Ptr(quals, atomic, pattrs) => {
@@ -2684,7 +2728,7 @@ impl Sema {
         }
         self.check_attrs(&spec.attrs)?;
         self.reject_aligned_attrs(&spec.attrs)?;
-        reject_packed_enum(&spec.attrs)?;
+        let packed = packed_attr(&spec.attrs) || self.enum_packed_pending;
         let span = &spec.span;
         let new = |tag: Option<String>| {
             EnumRef(Rc::new(Enum::new(
@@ -2701,7 +2745,7 @@ impl Sema {
             None => {
                 let en = new(None);
                 if let Some(list) = &spec.enumerators {
-                    self.define_enum(&en, list.take(), spec.fixed, span)?;
+                    self.define_enum(&en, list.take(), spec.fixed, span, packed)?;
                 }
                 en
             }
@@ -2722,7 +2766,7 @@ impl Sema {
                 if let Some(list) = &spec.enumerators {
                     if en.0.def().is_none() {
                         self.check_enum_fixed(&en, spec.fixed, span)?;
-                        self.define_enum(&en, list.take(), spec.fixed, span)?;
+                        self.define_enum(&en, list.take(), spec.fixed, span, packed)?;
                     } else {
                         // C23 lets a tag be redefined with identical content
                         self.enum_redeclare(&en, spec.fixed, list.take(), span)?;
@@ -2757,6 +2801,7 @@ impl Sema {
         list: Vec<Enumerator>,
         fixed: Option<IntTy>,
         span: &Span,
+        packed: bool,
     ) -> Result<()> {
         if self.defining_enums.contains(en) {
             return Err(span
@@ -2764,7 +2809,7 @@ impl Sema {
                 .into_error(anyhow!("nested redefinition of `{en}`")));
         }
         self.defining_enums.push(en.clone());
-        let result = self.complete_enum(en, list, fixed, span);
+        let result = self.complete_enum(en, list, fixed, span, packed);
         self.defining_enums.pop();
         result
     }
@@ -2775,15 +2820,21 @@ impl Sema {
         list: Vec<Enumerator>,
         fixed: Option<IntTy>,
         span: &Span,
+        packed: bool,
     ) -> Result<()> {
         if list.is_empty() {
             return Err(span.clone().into_error(anyhow!("empty `enum` is invalid")));
         }
         let evaluated = self.eval_enumerators(list, fixed, true)?;
         let values: Vec<i128> = evaluated.iter().map(|e| e.value).collect();
-        let underlying = fixed.unwrap_or_else(|| enum_compatible(&values));
+        let underlying = match fixed {
+            Some(f) => f,
+            None if packed => packed_enum_underlying(&values),
+            None => enum_compatible(&values),
+        };
         let outside = match fixed {
             Some(f) => f,
+            None if packed => underlying,
             None => {
                 let (ilo, ihi) = IntTy::Int.range();
                 if values.iter().all(|v| (ilo..=ihi).contains(v)) {
@@ -12610,18 +12661,12 @@ fn qualify_typedef(quals: Quals, ty: CType) -> CType {
     }
 }
 
-// gcc's `packed` enumeration takes the smallest integer type holding its
-// values (as `-fshort-enums` makes every one).
-fn reject_packed_enum(attrs: &[ast::Attr]) -> Result<()> {
-    match attrs
+// Whether an attribute list carries a GNU `packed` (as `-fshort-enums`
+// makes every packed enumeration take the smallest fitting type).
+fn packed_attr(attrs: &[ast::Attr]) -> bool {
+    attrs
         .iter()
-        .find(|a| Sema::has_gnu_attr(std::slice::from_ref(a), "packed"))
-    {
-        Some(attr) => Err(attr.span.clone().into_error(anyhow!(
-            "`packed` attribute on an enumeration is not yet supported (TBD)"
-        ))),
-        None => Ok(()),
-    }
+        .any(|a| Sema::has_gnu_attr(std::slice::from_ref(a), "packed"))
 }
 
 // What a record definition asks of its layout beyond its members: an
