@@ -950,6 +950,7 @@ struct AsmMem {
     base: Option<BaseReg>,
     index: Option<u8>,
     scale: u8,
+    addr32: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1135,11 +1136,17 @@ fn parse_operand(s: &str, branch: bool, span: &Span) -> Result<Operand, Error> {
                 format!("malformed memory operand `{s}` in `asm`"),
             ));
         }
+        // A 32-bit base or index register selects 32-bit addressing (an
+        // 0x67 prefix), as GNU as does for `leal (%ecx,%edx), %eax`.
+        let mut widths = Vec::new();
         let base = if parts[0].is_empty() {
             None
         } else {
             match parse_reg(parts[0]) {
-                Some(AsmReg::Gpr { code, width: Width::B8, .. }) => Some(BaseReg::Gpr(code)),
+                Some(AsmReg::Gpr { code, width: w @ (Width::B8 | Width::B4), .. }) => {
+                    widths.push(w);
+                    Some(BaseReg::Gpr(code))
+                }
                 Some(AsmReg::Rip) => Some(BaseReg::Rip),
                 _ => {
                     return Err(err(
@@ -1151,7 +1158,10 @@ fn parse_operand(s: &str, branch: bool, span: &Span) -> Result<Operand, Error> {
         };
         let index = if parts.len() >= 2 && !parts[1].is_empty() {
             match parse_reg(parts[1]) {
-                Some(AsmReg::Gpr { code, width: Width::B8, .. }) if code != 4 => Some(code),
+                Some(AsmReg::Gpr { code, width: w @ (Width::B8 | Width::B4), .. }) if code != 4 => {
+                    widths.push(w);
+                    Some(code)
+                }
                 _ => {
                     return Err(err(
                         span,
@@ -1179,7 +1189,21 @@ fn parse_operand(s: &str, branch: bool, span: &Span) -> Result<Operand, Error> {
                 "RIP-relative memory operand cannot have an index register",
             ));
         }
-        return Ok(Operand::Mem(AsmMem { seg, disp, base, index, scale }));
+        if widths.len() == 2 && widths[0] != widths[1] {
+            return Err(err(
+                span,
+                format!("mixed 32-bit and 64-bit address registers in `{s}` in `asm`"),
+            ));
+        }
+        let addr32 = widths.first() == Some(&Width::B4);
+        return Ok(Operand::Mem(AsmMem {
+            seg,
+            disp,
+            base,
+            index,
+            scale,
+            addr32,
+        }));
     }
     let expr = parse_sym_expr(rest, span)?;
     if branch && seg.is_none() {
@@ -1191,6 +1215,7 @@ fn parse_operand(s: &str, branch: bool, span: &Span) -> Result<Operand, Error> {
         base: None,
         index: None,
         scale: 0,
+        addr32: false,
     }))
 }
 
@@ -1350,6 +1375,9 @@ impl AsmStream {
             _ => return Err(err(span, "invalid register/memory operand in `asm`")),
         };
         self.emit_seg(seg);
+        if matches!(rm, Operand::Mem(AsmMem { addr32: true, .. })) {
+            self.buf.b(0x67);
+        }
         if lock {
             self.buf.b(0xF0);
         }
@@ -2912,6 +2940,17 @@ mod tests {
         assert_eq!(hex("rep stosq"), "f3 48 ab");
         assert_eq!(hex("int $0x80"), "cd 80");
         assert_eq!(hex("prefetcht0 (%rdi)"), "0f 18 0f");
+    }
+
+    #[test]
+    fn encodes_32_bit_addresses() {
+        // Byte-for-byte as GNU as encodes them.
+        assert_eq!(hex("leal (%edi,%esi), %eax"), "67 8d 04 37");
+        assert_eq!(hex("movl (%r8d), %eax"), "67 41 8b 00");
+        assert_eq!(hex("movq 8(%ecx,%edx,4), %rax"), "67 48 8b 44 91 08");
+        assert_eq!(hex("movw %ax, (%esp)"), "67 66 89 04 24");
+        assert_eq!(hex("movl %fs:(%eax), %ecx"), "64 67 8b 08");
+        assert!(assemble_inline("movl (%eax,%rcx), %edx", &sp()).is_err());
     }
 
     #[test]
