@@ -11509,6 +11509,9 @@ impl Sema {
     }
 
     fn check_sizeof_expr(&mut self, inner: Expr, span: Span, align: bool) -> Result<CheckedOptVal> {
+        if align {
+            self.warn_pedantic(span.clone(), "ISO C does not allow `_Alignof (expression)`");
+        }
         if align
             && let ExprKind::Ident { name } = &inner.kind
             && let Some(ScopeEntry::Func { id, .. }) = self.scopes.lookup(name)

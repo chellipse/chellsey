@@ -1421,6 +1421,37 @@ fn nodiscard_warns_on_discarded_calls() {
 }
 
 #[test]
+fn alignof_expression_is_pedantic_only() {
+    let s = Scratch::new("alignofexpr");
+    s.write("a.c", "int main(void) { return (int)_Alignof(1); }\n");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(args)
+            .output()
+            .expect("execute compiler")
+    };
+    // Strict C23: warns by default, errors under -pedantic-errors.
+    let out = run(&["--std=c23", "-c", "a.c", "-o", "a.o"]);
+    assert!(out.status.success());
+    let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(
+        err.contains("ISO C does not allow `_Alignof (expression)`"),
+        "{err}"
+    );
+    let out = run(&["--std=c23", "-pedantic-errors", "-c", "a.c", "-o", "a.o"]);
+    assert!(!out.status.success());
+    // GNU mode: silent by default.
+    let out = run(&["--std=gnu17", "-c", "a.c", "-o", "a.o"]);
+    assert!(out.status.success());
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn pedantic_diagnostics_and_warning_flags() {
     let s = Scratch::new("pedantic");
     let run_raw = |args: &[&str]| {
