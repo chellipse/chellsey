@@ -17,14 +17,18 @@ module FuzzGen.Gen
   , genObjectType
   , genTypeName
   , pointerTypes
+  , genStructType
+  , genStructValue
+  , hasStructTarget
   , withoutPtrCalls
   , containsPtrCall
   , genDimIndex
   )
 where
 
+import Control.Monad (forM)
 import Data.List (isInfixOf, nub)
-import FuzzGen.Build (binary, castExpr, constExpr)
+import FuzzGen.Build (binary, castExpr, constExpr, lit)
 import FuzzGen.CType
 import FuzzGen.Expr
 import FuzzGen.Literal
@@ -178,14 +182,17 @@ genInt env k
     callable = if envAllowEffects env then envFuncs env else envFuncs (withoutPtrCalls env)
     satCallable = [(f, sig) | (f, sig) <- callable, all paramSat (fsParams sig)]
     paramSat (TPtr (TInt pk)) = hasPtrTarget env pk
+    paramSat (TPtr sty) = hasStructTarget env sty
     paramSat (TInt _) = True
-    paramSat _ = False
+    paramSat sty = isStructUnion sty && hasStructTarget env sty
     matchingFuncs = [(f, sig) | (f, sig) <- satCallable, fsRet sig == ty]
+    castableFuncs = [(f, sig) | (f, sig) <- satCallable, case fsRet sig of TInt _ -> True; _ -> False]
     canCall = envCallBudget env > 0 && not (null satCallable)
     eff = envAllowEffects env
     mutK = [x | (x, k') <- envMutable env, k' == k]
     arrsK = arraysOfKind env k
     ptrsK = [p | (p, TPtr (TInt k')) <- envVars env, k' == k]
+    memberReads = memberCandidates env k
     canDeref = envAllowDeref env && (not (null ptrsK) || not (null arrsK) || not (null mutK))
     productions =
       [ (3, leafInt env k)
@@ -194,9 +201,10 @@ genInt env k
       , (if eff && not (null mutK) then 3 else 0, genIncDec mutK k)
       , (if eff && not (null mutK) then 4 else 0, genCompound sub mutK k)
       , (if not (null arrsK) then 4 else 0, genIndex sub arrsK k)
+      , (if null memberReads then 0 else 3, genMember memberReads)
       , (if canDeref then 4 else 0, genDeref sub ptrsK arrsK mutK k)
       , (if canCall && not (null matchingFuncs) then 5 else 0, genCall sub matchingFuncs)
-      , (if canCall && null matchingFuncs then 2 else 0, genCastCall sub k satCallable)
+      , (if canCall && null matchingFuncs && not (null castableFuncs) then 2 else 0, genCastCall sub k castableFuncs)
       , (if promoted then 2 else 0, genUnary sub k)
       , (if promoted then 2 else 0, genShift sub k)
       , (if null pairs then 0 else 6, genArith sub k pairs)
@@ -219,8 +227,10 @@ leafInt env k = frequency (filter ((> 0) . fst) choices)
     mutK = [x | (x, k') <- envMutable env, k' == k]
     arrsK = arraysOfKind env k
     ptrsK = [p | (p, TPtr (TInt k')) <- envVars env, k' == k]
+    memReads = memberCandidates env k
     choices =
       [ (if null vars then 0 else 3, elements vars)
+      , (if null memReads then 0 else 1, genMember memReads)
       , (if envAllowEffects env && not (null mutK) then 1 else 0, genIncDec mutK k)
       , (if not (null arrsK) then 1 else 0, leafIndex arrsK)
       , (if envAllowDeref env && not (null ptrsK) then 1 else 0, leafDeref ptrsK)
@@ -386,6 +396,94 @@ genPtrTargetPure env k = do
           ]
   frequency choices
 
+-- | A random struct/union type: 2-4 fields of integer, small array, nested
+-- struct/union types (depth-limited). Field names are a, b, c, d.
+genStructType :: Int -> Gen CType
+genStructType depth = do
+  isUnion <- frequency [(3, pure False), (1, pure True)]
+  n <- choose (2, 4 :: Int)
+  fields <- forM (zip (map (: "") ['a' ..]) [0 :: Int ..]) $ \(nm, _) -> do
+    fty <- genFieldType (depth - 1)
+    pure (nm, fty)
+  pure (if isUnion then TUnion fields else TStruct fields)
+  where
+    genFieldType d
+      | d <= 0 = TInt <$> genKind
+      | otherwise =
+          frequency
+            [ (5, TInt <$> genKind)
+            , (1, do ek <- genKind; n <- choose (2, 4); pure (TArray (TInt ek) n))
+            , (1, genStructType d)
+            ]
+
+fieldsOf :: CType -> [(String, CType)]
+fieldsOf = \case
+  TStruct fs -> fs
+  TUnion fs -> fs
+  _ -> []
+
+-- | Bases for member access in this environment: struct/union variables,
+-- pointers to them, elements of struct arrays, and nested struct fields.
+memberBases :: Env -> [(Expr, CType)]
+memberBases env =
+  [ (Expr ty (Var x), ty) | (x, ty) <- envVars env, isStructUnion ty ]
+    ++ [(Expr (TPtr ty) (Var x), TPtr ty) | (x, TPtr ty) <- envVars env, isStructUnion ty]
+    ++ [ (Expr sty (Index (Expr (TArray sty n) (Var a)) [n] [lit (envTarget env) KInt 0]), sty)
+       | (a, TArray sty n) <- envVars env, isStructUnion sty
+       ]
+    ++ [ (Expr fty (Member (Expr ty (Var x)) f), fty)
+       | (x, ty) <- envVars env, isStructUnion ty, (f, fty) <- fieldsOf ty, isStructUnion fty
+       ]
+
+pointeeOf :: CType -> CType
+pointeeOf (TPtr sty) = sty
+pointeeOf sty = sty
+
+-- | (base, field) pairs whose field has integer kind @k@.
+memberCandidates :: Env -> IntKind -> [(Expr, String)]
+memberCandidates env k =
+  [(base, f) | (base, bty) <- memberBases env, (f, TInt fk) <- fieldsOf (pointeeOf bty), fk == k]
+
+genMember :: [(Expr, String)] -> Gen Expr
+genMember cands = do
+  (base, f) <- elements cands
+  let k = case fieldKindOf base f of
+        Just kk -> kk
+        Nothing -> KInt
+  pure (Expr (TInt k) (Member base f))
+  where
+    fieldKindOf base f = case pointeeOf (decay (exprType base)) of
+      sty -> case lookup f (fieldsOf sty) of
+        Just (TInt kk) -> Just kk
+        _ -> Nothing
+
+-- | A struct/union value of exactly type @sty@: a variable, a nested
+-- member, an array element, or (budget permitting) a call returning it.
+genStructValue :: Env -> CType -> Gen Expr
+genStructValue env sty = do
+  let t = envTarget env
+      bases =
+        [Expr sty (Var x) | (x, ty) <- envVars env, ty == sty]
+          ++ [ Expr sty (Member (Expr ty (Var x)) f)
+             | (x, ty) <- envVars env, isStructUnion ty, (f, fty) <- fieldsOf ty, fty == sty
+             ]
+          ++ [ Expr sty (Index (Expr (TArray sty n) (Var a)) [n] [lit t KInt 0])
+             | (a, TArray ety n) <- envVars env, ety == sty
+             ]
+      calls = [(f, sig) | (f, sig) <- envFuncs env, fsRet sig == sty]
+  frequency $
+    filter
+      ((> 0) . fst)
+      [ (if null bases then 0 else 3, elements bases)
+      , (if envCallBudget env > 0 && not (null calls) then 2 else 0, genCall env calls)
+      ]
+
+hasStructTarget :: Env -> CType -> Bool
+hasStructTarget env sty =
+  any (\(_, ty) -> ty == sty) (envVars env)
+    || any (\(_, ty) -> ty == TPtr sty) (envVars env)
+    || any (\(_, ty) -> case ty of TArray e _ -> e == sty; _ -> False) (envVars env)
+
 genIncDec :: [String] -> IntKind -> Gen Expr
 genIncDec mutK k =
   Expr (TInt k) <$> (IncDec <$> elements [Pre, Post] <*> elements [Inc, Dec] <*> elements mutK)
@@ -444,13 +542,22 @@ genCall env fs0 = do
   pure (Expr ret (Call f args))
   where
     paramSat (TPtr (TInt pk)) = hasPtrTarget env pk
+    paramSat (TPtr sty) = hasStructTarget env sty
     paramSat (TInt _) = True
-    paramSat _ = False
+    paramSat sty = isStructUnion sty && hasStructTarget env sty
     genArg aenv (TInt pk) = do
       ak <- frequency [(1, pure pk), (1, genKind)]
       genInt aenv ak
     genArg aenv (TPtr (TInt pk)) = genPtrTargetPure aenv pk
-    genArg _ ty = error ("genCall: unsupported param " ++ show ty)
+    genArg aenv (TPtr sty) = genStructPtrArg aenv sty
+    genArg aenv sty = genStructValue aenv sty
+    genStructPtrArg aenv sty = do
+      let t = envTarget aenv
+          cands =
+            [Expr (TPtr sty) (Var x) | (x, ty) <- envVars aenv, ty == TPtr sty]
+              ++ [Expr (TPtr sty) (AddrOf (Expr sty (Var x))) | (x, ty) <- envVars aenv, ty == sty]
+              ++ [ Expr sty (Var a) | (a, TArray ety _) <- envVars aenv, ety == sty ]
+      elements cands
     genArgs _ [] = pure []
     genArgs aenv ps
       | not (envAllowEffects aenv) = mapM (genArg (noEffects aenv)) ps

@@ -379,9 +379,24 @@ evalValFuel t fuel fenv tenv = ev []
             Right (v, mem1)
           _ -> unsupported "dereference of a non-pointer"
       Member base field -> do
-        ((obj, off), fty, mem1) <- evalAddrTop t fuel fenv tenv path mem (Expr (TInt KInt) (Member base field))
-        v <- decodeAddrValue path mem1 obj off fty
-        Right (v, mem1)
+        tb <- staticTy 0 base
+        case tb of
+          TPtr _ -> do
+            ((obj, off), fty, mem1) <- evalAddrTop t fuel fenv tenv path mem (Expr (TInt KInt) (Member base field))
+            v <- decodeAddrValue path mem1 obj off fty
+            Right (v, mem1)
+          _ -> do
+            (v, mem1) <- ev (path ++ [0]) mem base
+            case v of
+              EVBytes bytes sty -> do
+                case (fieldTypeOf sty field, fieldOffsetOf t sty field) of
+                  (Just (TInt ek), Just foff) -> do
+                    iv <- decodeInt t path "temporary" foff ek bytes
+                    Right (EVInt iv ek, mem1)
+                  (Just fty@(TStruct _), Just foff) -> Right (EVBytes (subBytes bytes foff (sizeOf t fty)) fty, mem1)
+                  (Just fty@(TUnion _), Just foff) -> Right (EVBytes (subBytes bytes foff (sizeOf t fty)) fty, mem1)
+                  _ -> unsupported "member of a struct temporary"
+              _ -> unsupported "member of a non-struct value"
       Index base dims idxs -> do
         ((obj, off), ety, mem1) <- evalAddrTop t fuel fenv tenv path mem (Expr (TInt KInt) (Index base dims idxs))
         v <- decodeAddrValue path mem1 obj off ety
@@ -404,6 +419,7 @@ evalValFuel t fuel fenv tenv = ev []
           sty@(TStruct _) -> (\b -> EVBytes b sty) <$> sliceBytes dpath mem obj off (sizeOf t sty)
           sty@(TUnion _) -> (\b -> EVBytes b sty) <$> sliceBytes dpath mem obj off (sizeOf t sty)
           TPtr _ -> Left (Unsupported dpath "pointer stored inside an object is not modeled")
+        subBytes bytes off sz = Map.fromList [(i - off, b) | (i, b) <- Map.toList bytes, i >= off, i < off + sz]
         sliceBytes :: Path -> MemEnv -> String -> Integer -> Integer -> Either Fault (Map Integer Integer)
         sliceBytes dpath mem obj off sz = case Map.lookup obj mem of
           Just (MVBytes bytes _) -> Right (Map.fromList [(i, b) | i <- [0 .. sz - 1], Just b <- [Map.lookup (off + i) bytes]])
