@@ -926,12 +926,95 @@ pub struct EncodedProgram {
 
 // ----- byte encoder --------------------------------------------------------
 
+// Shared low-level x86-64 byte/REX/ModRM/SIB emitter reused by both
+// `Encoder` and the in-house AT&T assembler (`asm.rs`).
+#[derive(Default)]
+pub(super) struct CodeBuf(pub(super) Vec<u8>);
+
+impl CodeBuf {
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn b(&mut self, byte: u8) {
+        self.0.push(byte);
+    }
+
+    pub(super) fn bytes(&mut self, slice: &[u8]) {
+        self.0.extend_from_slice(slice);
+    }
+
+    pub(super) fn le32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub(super) fn rex_bits(&mut self, wide: bool, reg: u8, index: u8, rm: u8, force: bool) {
+        let rex = 0x40 | ((wide as u8) << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (rm >> 3);
+        if rex != 0x40 || force {
+            self.b(rex);
+        }
+    }
+
+    pub(super) fn modrm(&mut self, mode: u8, reg: u8, rm: u8) {
+        self.b((mode << 6) | ((reg & 7) << 3) | (rm & 7));
+    }
+
+    pub(super) fn disp_mode(base: u8, disp: i32) -> u8 {
+        // rbp and r13 need an explicit zero displacement to avoid the
+        // mod=00 special case, with or without a SIB byte.
+        if disp == 0 && base & 7 != 5 {
+            0
+        } else if i8::try_from(disp).is_ok() {
+            1
+        } else {
+            2
+        }
+    }
+
+    pub(super) fn displacement(&mut self, mode: u8, disp: i32) {
+        match mode {
+            1 => self.b(disp as u8),
+            2 => self.le32(disp),
+            _ => {}
+        }
+    }
+
+    pub(super) fn mem_base(&mut self, reg: u8, base: u8, disp: i32) {
+        let mode = Self::disp_mode(base, disp);
+        self.modrm(mode, reg, base);
+        if base & 7 == 4 {
+            self.b(0x24); // rsp/r12 base with no index
+        }
+        self.displacement(mode, disp);
+    }
+
+    pub(super) fn mem_indexed_raw(&mut self, reg: u8, base: u8, index: u8, scale: u8, disp: i32) {
+        let mode = Self::disp_mode(base, disp);
+        self.modrm(mode, reg, 4);
+        self.b((scale << 6) | ((index & 7) << 3) | (base & 7));
+        self.displacement(mode, disp);
+    }
+}
+
+impl std::ops::Deref for CodeBuf {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for CodeBuf {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 struct Encoder {
     name: String,
     linkage: Linkage,
     weak: bool,
     visibility: crate::types::Visibility,
-    out: Vec<u8>,
+    out: CodeBuf,
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, LabelId)>,
     relocs: Vec<Reloc>,
@@ -947,7 +1030,7 @@ impl Encoder {
             linkage,
             weak,
             visibility,
-            out: Vec::new(),
+            out: CodeBuf::default(),
             labels: Vec::new(),
             fixups: Vec::new(),
             relocs: Vec::new(),
@@ -958,15 +1041,15 @@ impl Encoder {
     }
 
     fn b(&mut self, byte: u8) {
-        self.out.push(byte);
+        self.out.b(byte);
     }
 
     fn le32(&mut self, v: i32) {
-        self.out.extend_from_slice(&v.to_le_bytes());
+        self.out.le32(v);
     }
 
     fn rex(&mut self, wide: bool, reg: u8, rm: u8, force: bool) {
-        self.rex_bits(wide, reg, 0, rm, force);
+        self.out.rex_bits(wide, reg, 0, rm, force);
     }
 
     fn rex_mem(&mut self, wide: bool, reg: u8, addr: Mem, force: bool) {
@@ -974,14 +1057,7 @@ impl Encoder {
             Mem::Indexed { index, .. } => index.code(),
             _ => 0,
         };
-        self.rex_bits(wide, reg, index, addr.base_code(), force);
-    }
-
-    fn rex_bits(&mut self, wide: bool, reg: u8, index: u8, rm: u8, force: bool) {
-        let rex = 0x40 | ((wide as u8) << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (rm >> 3);
-        if rex != 0x40 || force {
-            self.b(rex);
-        }
+        self.out.rex_bits(wide, reg, index, addr.base_code(), force);
     }
 
     fn rex_w(&mut self, reg: u8, rm: u8) {
@@ -989,43 +1065,16 @@ impl Encoder {
     }
 
     fn modrm(&mut self, mode: u8, reg: u8, rm: u8) {
-        self.b((mode << 6) | ((reg & 7) << 3) | (rm & 7));
-    }
-
-    fn disp_mode(base: u8, disp: i32) -> u8 {
-        // rbp and r13 need an explicit zero displacement to avoid the
-        // mod=00 special case, with or without a SIB byte.
-        if disp == 0 && base & 7 != 5 {
-            0
-        } else if i8::try_from(disp).is_ok() {
-            1
-        } else {
-            2
-        }
-    }
-
-    fn displacement(&mut self, mode: u8, disp: i32) {
-        match mode {
-            1 => self.b(disp as u8),
-            2 => self.le32(disp),
-            _ => {}
-        }
+        self.out.modrm(mode, reg, rm);
     }
 
     fn mem_base(&mut self, reg: u8, base: u8, disp: i32) {
-        let mode = Self::disp_mode(base, disp);
-        self.modrm(mode, reg, base);
-        if base & 7 == 4 {
-            self.b(0x24); // rsp/r12 base with no index
-        }
-        self.displacement(mode, disp);
+        self.out.mem_base(reg, base, disp);
     }
 
     fn mem_indexed(&mut self, reg: u8, base: u8, index: Reg, scale: Scale, disp: i32) {
-        let mode = Self::disp_mode(base, disp);
-        self.modrm(mode, reg, 4);
-        self.b((scale as u8) << 6 | ((index.code() & 7) << 3) | (base & 7));
-        self.displacement(mode, disp);
+        self.out
+            .mem_indexed_raw(reg, base, index.code(), scale as u8, disp);
     }
 
     fn mem(&mut self, reg: u8, addr: Mem) {
@@ -1784,7 +1833,7 @@ impl InstSink for Encoder {
             weak: self.weak,
             visibility: self.visibility,
             emission: Default::default(),
-            bytes: self.out,
+            bytes: self.out.0,
             relocs: self.relocs,
             jump_tables,
             label_offsets,

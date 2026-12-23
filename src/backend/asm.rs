@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use anyhow::anyhow;
 use object::elf;
 
-use super::machine::{AsmDefinedSym, AsmFragment, LabelId, Reloc};
+use super::machine::{AsmDefinedSym, AsmFragment, CodeBuf, LabelId, Reloc, RelocKind};
 use crate::diagnostic::{Error, Span};
 use crate::types::{FileAsm, Linkage, Visibility};
 
@@ -341,9 +341,163 @@ fn emit_data_directive(
     Ok(true)
 }
 
-fn assemble_stmt_basic(
+fn parse_cc(s: &str) -> Option<u8> {
+    Some(match s {
+        "o" => 0x0,
+        "no" => 0x1,
+        "b" | "c" | "nae" => 0x2,
+        "ae" | "nb" | "nc" => 0x3,
+        "e" | "z" => 0x4,
+        "ne" | "nz" => 0x5,
+        "be" | "na" => 0x6,
+        "a" | "nbe" => 0x7,
+        "s" => 0x8,
+        "ns" => 0x9,
+        "p" | "pe" => 0xA,
+        "np" | "po" => 0xB,
+        "l" | "nge" => 0xC,
+        "ge" | "nl" => 0xD,
+        "le" | "ng" => 0xE,
+        "g" | "nle" => 0xF,
+        _ => return None,
+    })
+}
+
+enum PendingBranch {
+    Named { pos: usize, sym: String },
+    Numeric { pos: usize, digit: usize, forward: bool },
+}
+
+#[derive(Default)]
+struct AsmStream {
+    buf: CodeBuf,
+    relocs: Vec<Reloc>,
+    fixups: Vec<(usize, LabelId)>,
+    named_labels: HashMap<String, usize>,
+    num_labels: [Vec<usize>; 10],
+    branches: Vec<PendingBranch>,
+}
+
+impl AsmStream {
+    fn define_label(&mut self, label: &str) {
+        let pos = self.buf.len();
+        if label.len() == 1 && label.as_bytes()[0].is_ascii_digit() {
+            self.num_labels[(label.as_bytes()[0] - b'0') as usize].push(pos);
+        } else {
+            self.named_labels.insert(label.to_owned(), pos);
+        }
+    }
+
+    fn resolve_branches(
+        &mut self,
+        goto_targets: &[(String, LabelId)],
+        span: &Span,
+    ) -> Result<(), Error> {
+        for br in std::mem::take(&mut self.branches) {
+            match br {
+                PendingBranch::Numeric { pos, digit, forward } => {
+                    let defs = &self.num_labels[digit];
+                    let target = if forward {
+                        defs.iter().copied().find(|&d| d > pos)
+                    } else {
+                        defs.iter().copied().rfind(|&d| d <= pos)
+                    };
+                    let Some(t) = target else {
+                        let dir = if forward { 'f' } else { 'b' };
+                        return Err(err(
+                            span,
+                            format!("undefined local label `{digit}{dir}` in `asm`"),
+                        ));
+                    };
+                    let disp = (t as isize - (pos as isize + 4)) as i32;
+                    self.buf.0[pos..pos + 4].copy_from_slice(&disp.to_le_bytes());
+                }
+                PendingBranch::Named { pos, sym } => {
+                    if let Some(&(_, id)) = goto_targets.iter().find(|(n, _)| n == &sym) {
+                        self.fixups.push((pos, id));
+                    } else if let Some(&t) = self.named_labels.get(&sym) {
+                        let disp = (t as isize - (pos as isize + 4)) as i32;
+                        self.buf.0[pos..pos + 4].copy_from_slice(&disp.to_le_bytes());
+                    } else {
+                        self.relocs.push(Reloc {
+                            offset: pos,
+                            symbol: sym,
+                            kind: RelocKind::PltRel32,
+                            addend: -4,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_branch(&mut self, target: &str, span: &Span) -> Result<(), Error> {
+        let sym = target
+            .trim()
+            .strip_suffix("@PLT")
+            .or_else(|| target.trim().strip_suffix("@plt"))
+            .unwrap_or(target.trim());
+        if sym.is_empty()
+            || !sym
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
+        {
+            return Err(err(
+                span,
+                format!("invalid branch target `{target}` in `asm`"),
+            ));
+        }
+        let pos = self.buf.len();
+        self.buf.le32(0);
+        let bytes = sym.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_digit() && matches!(bytes[1], b'f' | b'b') {
+            self.branches.push(PendingBranch::Numeric {
+                pos,
+                digit: (bytes[0] - b'0') as usize,
+                forward: bytes[1] == b'f',
+            });
+        } else {
+            self.branches
+                .push(PendingBranch::Named { pos, sym: sym.to_owned() });
+        }
+        Ok(())
+    }
+}
+
+fn emit_instruction(stream: &mut AsmStream, stmt: &str, span: &Span) -> Result<(), Error> {
+    let (raw_mnem, rest) = match stmt.find(|c: char| c.is_ascii_whitespace()) {
+        Some(pos) => (&stmt[..pos], stmt[pos..].trim()),
+        None => (stmt, ""),
+    };
+    let mnem = raw_mnem.to_ascii_lowercase();
+    if rest.is_empty()
+        && let Some(op) = zero_op_bytes(&mnem)
+    {
+        stream.buf.bytes(op);
+        return Ok(());
+    }
+    if mnem == "jmp" || mnem == "jmpq" {
+        stream.buf.b(0xE9);
+        return stream.record_branch(rest, span);
+    }
+    if mnem == "call" || mnem == "callq" {
+        stream.buf.b(0xE8);
+        return stream.record_branch(rest, span);
+    }
+    if let Some(cc) = mnem.strip_prefix('j').and_then(parse_cc) {
+        stream.buf.bytes(&[0x0F, 0x80 + cc]);
+        return stream.record_branch(rest, span);
+    }
+    Err(err(
+        span,
+        format!("unsupported assembly instruction `{stmt}` in `asm`"),
+    ))
+}
+
+fn assemble_stmt(
     stmt: &str,
-    out: &mut Vec<u8>,
+    stream: &mut AsmStream,
     align: &mut u64,
     exec: bool,
     span: &Span,
@@ -353,7 +507,7 @@ fn assemble_stmt_basic(
         None => (stmt, ""),
     };
     if mnem.starts_with('.') {
-        if emit_data_directive(mnem, rest, out, align, exec, span)? {
+        if emit_data_directive(mnem, rest, &mut stream.buf.0, align, exec, span)? {
             return Ok(());
         }
         return Err(err(
@@ -361,36 +515,37 @@ fn assemble_stmt_basic(
             format!("unsupported assembly directive `{mnem}` in `asm`"),
         ));
     }
-    if rest.is_empty()
-        && let Some(op) = zero_op_bytes(&mnem.to_ascii_lowercase())
-    {
-        out.extend_from_slice(op);
-        return Ok(());
-    }
-    Err(err(
-        span,
-        format!("unsupported assembly instruction `{stmt}` in `asm`"),
-    ))
+    emit_instruction(stream, stmt, span)
 }
 
 pub fn assemble_inline(template: &str, span: &Span) -> Result<AssembledAsm, Error> {
+    assemble_inline_with_gotos(template, &[], span)
+}
+
+pub fn assemble_inline_with_gotos(
+    template: &str,
+    goto_targets: &[(String, LabelId)],
+    span: &Span,
+) -> Result<AssembledAsm, Error> {
     let stmts = split_stmts(template, span)?;
-    let mut bytes = Vec::new();
+    let mut stream = AsmStream::default();
     let mut align = 1u64;
     for stmt in &stmts {
         let mut cur = stmt.as_str();
-        while let (Some(_label), rest) = split_label_prefix(cur) {
+        while let (Some(label), rest) = split_label_prefix(cur) {
+            stream.define_label(label);
             cur = rest;
         }
         if !cur.is_empty() {
-            assemble_stmt_basic(cur, &mut bytes, &mut align, true, span)?;
+            assemble_stmt(cur, &mut stream, &mut align, true, span)?;
         }
     }
+    stream.resolve_branches(goto_targets, span)?;
     Ok(AssembledAsm {
         text: template.to_owned(),
-        bytes,
-        relocs: Vec::new(),
-        fixups: Vec::new(),
+        bytes: stream.buf.0,
+        relocs: stream.relocs,
+        fixups: stream.fixups,
     })
 }
 
@@ -483,26 +638,29 @@ pub fn assemble_file(file_asm: &[FileAsm]) -> Result<Vec<AsmFragment>, Error> {
     let mut cur_sec = text();
     let mut prev_sec = text();
     let mut sec_stack: Vec<SectionSpec> = Vec::new();
-    let mut frags: Vec<AsmFragment> = Vec::new();
+    let mut frags: Vec<(AsmFragment, AsmStream)> = Vec::new();
     let mut frag_idx: HashMap<String, usize> = HashMap::new();
     let mut sym_attrs: HashMap<String, SymAttrs> = HashMap::new();
     let mut sym_defs: Vec<(usize, String, usize)> = Vec::new();
 
     let ensure_frag = |sec: &SectionSpec,
-                       frags: &mut Vec<AsmFragment>,
+                       frags: &mut Vec<(AsmFragment, AsmStream)>,
                        frag_idx: &mut HashMap<String, usize>|
      -> usize {
         *frag_idx.entry(sec.name.clone()).or_insert_with(|| {
             let idx = frags.len();
-            frags.push(AsmFragment {
-                section: sec.name.clone(),
-                sh_type: sec.sh_type,
-                sh_flags: sec.sh_flags,
-                align: 1,
-                bytes: Vec::new(),
-                relocs: Vec::new(),
-                symbols: Vec::new(),
-            });
+            frags.push((
+                AsmFragment {
+                    section: sec.name.clone(),
+                    sh_type: sec.sh_type,
+                    sh_flags: sec.sh_flags,
+                    align: 1,
+                    bytes: Vec::new(),
+                    relocs: Vec::new(),
+                    symbols: Vec::new(),
+                },
+                AsmStream::default(),
+            ));
             idx
         })
     };
@@ -513,7 +671,11 @@ pub fn assemble_file(file_asm: &[FileAsm]) -> Result<Vec<AsmFragment>, Error> {
             let mut cur = stmt.as_str();
             while let (Some(label), rest) = split_label_prefix(cur) {
                 let idx = ensure_frag(&cur_sec, &mut frags, &mut frag_idx);
-                sym_defs.push((idx, label.to_owned(), frags[idx].bytes.len()));
+                let off = frags[idx].1.buf.len();
+                frags[idx].1.define_label(label);
+                if !(label.len() == 1 && label.as_bytes()[0].is_ascii_digit()) {
+                    sym_defs.push((idx, label.to_owned(), off));
+                }
                 cur = rest;
             }
             if cur.is_empty() {
@@ -607,16 +769,24 @@ pub fn assemble_file(file_asm: &[FileAsm]) -> Result<Vec<AsmFragment>, Error> {
                 _ => {
                     let idx = ensure_frag(&cur_sec, &mut frags, &mut frag_idx);
                     let exec = cur_sec.sh_flags & u64::from(elf::SHF_EXECINSTR) != 0;
-                    let frag = &mut frags[idx];
-                    assemble_stmt_basic(cur, &mut frag.bytes, &mut frag.align, exec, span)?;
+                    let (frag, stream) = &mut frags[idx];
+                    assemble_stmt(cur, stream, &mut frag.align, exec, span)?;
                 }
             }
         }
     }
 
+    let last_span = &file_asm[file_asm.len() - 1].span;
+    let mut out = Vec::with_capacity(frags.len());
+    for (mut frag, mut stream) in frags {
+        stream.resolve_branches(&[], last_span)?;
+        frag.bytes = stream.buf.0;
+        frag.relocs = stream.relocs;
+        out.push(frag);
+    }
     for (frag_i, name, offset) in sym_defs {
         let a = sym_attrs.get(&name);
-        frags[frag_i].symbols.push(AsmDefinedSym {
+        out[frag_i].symbols.push(AsmDefinedSym {
             name,
             offset,
             size: a.and_then(|x| x.size).unwrap_or(0),
@@ -626,6 +796,36 @@ pub fn assemble_file(file_asm: &[FileAsm]) -> Result<Vec<AsmFragment>, Error> {
             function: a.is_some_and(|x| x.function),
         });
     }
-    frags.retain(|f| !f.bytes.is_empty() || !f.symbols.is_empty());
-    Ok(frags)
+    out.retain(|f| !f.bytes.is_empty() || !f.symbols.is_empty());
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sp() -> Span {
+        Span { start: 0, end: 0, src: 0 }
+    }
+
+    fn hex(s: &str) -> String {
+        let a = assemble_inline(s, &sp()).unwrap_or_else(|e| panic!("failed `{s}`: {e}"));
+        a.bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn resolves_local_labels_and_branches() {
+        assert_eq!(hex("jz 1f; nop; 1:"), "0f 84 01 00 00 00 90");
+        assert_eq!(hex("1: nop; jnz 1b"), "90 0f 85 f9 ff ff ff");
+        assert_eq!(hex("jmp done; nop; done:"), "e9 01 00 00 00 90");
+        let a = assemble_inline("call foo", &sp()).unwrap();
+        assert_eq!(a.relocs.len(), 1);
+        assert_eq!(a.relocs[0].symbol, "foo");
+        assert_eq!(a.relocs[0].kind, RelocKind::PltRel32);
+        assert_eq!(a.relocs[0].addend, -4);
+    }
 }
