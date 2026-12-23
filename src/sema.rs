@@ -2092,14 +2092,17 @@ impl Sema {
             return;
         };
         let bs: &[u8] = fmt;
-        let mut cursor = if fa.first_vararg == 0 {
+        // A zero first argument describes a va_list interface. Check
+        // conversion syntax only, since the arguments aren't visible.
+        let mut missing = fa.first_vararg == 0;
+        let first = if missing {
             arg_tys.len()
         } else {
             (fa.first_vararg - 1) as usize
         };
+        let mut cursor = first;
         let mut used_max = 0usize;
         let mut positional = false;
-        let mut missing = false;
         let mut i = 0usize;
         while i < bs.len() {
             if bs[i] != b'%' {
@@ -2115,25 +2118,8 @@ impl Sema {
                 i += 1;
                 continue;
             }
-            // positional `%2$...`
-            let mut pos: Option<usize> = None;
-            {
-                let save = i;
-                let mut n = 0usize;
-                let mut ndig = 0usize;
-                while i < bs.len() && bs[i].is_ascii_digit() {
-                    n = n * 10 + (bs[i] - b'0') as usize;
-                    i += 1;
-                    ndig += 1;
-                }
-                if ndig > 0 && i < bs.len() && bs[i] == b'$' {
-                    pos = Some(n);
-                    positional = true;
-                    i += 1;
-                } else {
-                    i = save;
-                }
-            }
+            let pos = fmt_position(bs, &mut i, first);
+            positional |= pos.is_some();
             if fa.kind == FmtArchetype::Printf {
                 while i < bs.len() && matches!(bs[i], b'-' | b'+' | b' ' | b'#' | b'0' | b'\'') {
                     i += 1;
@@ -2144,20 +2130,26 @@ impl Sema {
                 i += 1;
             }
             let mut width_star = false;
+            let mut width_pos = None;
             if fa.kind == FmtArchetype::Printf && i < bs.len() && bs[i] == b'*' {
                 width_star = true;
                 i += 1;
+                width_pos = fmt_position(bs, &mut i, first);
+                positional |= width_pos.is_some();
             } else {
                 while i < bs.len() && bs[i].is_ascii_digit() {
                     i += 1;
                 }
             }
             let mut prec_star = false;
+            let mut prec_pos = None;
             if fa.kind == FmtArchetype::Printf && i < bs.len() && bs[i] == b'.' {
                 i += 1;
                 if i < bs.len() && bs[i] == b'*' {
                     prec_star = true;
                     i += 1;
+                    prec_pos = fmt_position(bs, &mut i, first);
+                    positional |= prec_pos.is_some();
                 } else {
                     while i < bs.len() && bs[i].is_ascii_digit() {
                         i += 1;
@@ -2180,7 +2172,7 @@ impl Sema {
                 self.fmt_take(
                     &int_exp,
                     "%*",
-                    None,
+                    width_pos,
                     &mut cursor,
                     arg_tys,
                     spans,
@@ -2193,7 +2185,7 @@ impl Sema {
                 self.fmt_take(
                     &int_exp,
                     "%.*",
-                    None,
+                    prec_pos,
                     &mut cursor,
                     arg_tys,
                     spans,
@@ -13495,6 +13487,22 @@ impl FmtLen {
             FmtLen::LongDouble => "L",
         }
     }
+}
+
+// Convert a one-based n$ relative to the variadic arguments to a
+// one-based call argument. Without '$' the digits belong to the width.
+fn fmt_position(bs: &[u8], i: &mut usize, first: usize) -> Option<usize> {
+    let mut end = *i;
+    let mut n = 0usize;
+    while let Some(digit @ b'0'..=b'9') = bs.get(end) {
+        n = n.saturating_mul(10).saturating_add((digit - b'0') as usize);
+        end += 1;
+    }
+    if end == *i || bs.get(end) != Some(&b'$') {
+        return None;
+    }
+    *i = end + 1;
+    Some(first.saturating_add(n))
 }
 
 fn parse_fmt_length(bs: &[u8], i: &mut usize) -> FmtLen {
