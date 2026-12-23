@@ -174,6 +174,9 @@ mapStmtExprs f ss =
           ++ [SIndexAssign a dims idxs e' | e' <- f e]
       SDerefAssign p e -> [SDerefAssign p e' | e' <- f e]
       SPtrAssign p pe -> [SPtrAssign p pe' | pe' <- f pe]
+      SLvalueAssign lhs rhs ->
+        [SLvalueAssign lhs' rhs | lhs' <- f lhs]
+          ++ [SLvalueAssign lhs rhs' | rhs' <- f rhs]
       SIf c ts es ->
         [SIf c' ts es | c' <- f c]
           ++ [SIf c ts' es | ts' <- mapStmtExprs f ts]

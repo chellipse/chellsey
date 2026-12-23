@@ -286,6 +286,9 @@ memFacts =
   , ("backward goto loop counts to bound", expectedLines t64 gotoBackProg == Right [3])
   , ("continue skips one for iteration", expectedLines t64 contProg == Right [4])
   , ("break outside loop/switch rejected", either (const True) (const False) (checkProgram t64 breakBadProg))
+  , ("struct member assign/read and struct copy", expectedLines t64 structProg == Right [42, 42, 65] && checkProgram t64 structProg == Right ())
+  , ("helper stores through struct pointer parameter", expectedLines t64 structPtrProg == Right [0, 99])
+  , ("helper returns struct by value", expectedLines t64 structRetProg == Right [77] && checkProgram t64 structRetProg == Right ())
   ]
   where
     isUB e = either (const True) (const False) e
@@ -354,6 +357,34 @@ memFacts =
         , SPrint (ivar "i")
         ]
     breakBadProg = Program [] [] [] [SBreak]
+    sType = TStruct [("a", TInt KInt), ("b", TInt KChar)]
+    sVar n = Expr sType (Var n)
+    sMember n f = Expr (TInt KInt) (Member (sVar n) f)
+    structProg =
+      Program [] [] [VarDecl "s" (typeName sType) Nothing False, VarDecl "s2" (typeName sType) Nothing False]
+        [ SLvalueAssign (Expr (TInt KInt) (Member (sVar "s") "a")) (lit t64 KInt 42)
+        , SLvalueAssign (Expr (TInt KChar) (Member (sVar "s") "b")) (lit t64 KInt 65)
+        , SPrint (sMember "s" "a")
+        , SLvalueAssign (sVar "s2") (sVar "s")
+        , SPrint (sMember "s2" "a")
+        , SPrint (Expr (TInt KChar) (Member (sVar "s2") "b"))
+        ]
+    structPtrProg =
+      Program
+        [FuncDef "fstoreS" (typeName (TInt KInt)) [("p", typeName (TPtr sType))] [] [SLvalueAssign (Expr (TInt KInt) (Member (Expr (TPtr sType) (Var "p")) "a")) (lit t64 KInt 99)] (lit t64 KInt 0)]
+        []
+        [VarDecl "s" (typeName sType) Nothing False]
+        [ SPrint (Expr (TInt KInt) (Call "fstoreS" [Expr (TPtr sType) (AddrOf (sVar "s"))]))
+        , SPrint (sMember "s" "a")
+        ]
+    structRetProg =
+      Program
+        [FuncDef "fmake" (typeName sType) [] [VarDecl "r" (typeName sType) Nothing False] [SLvalueAssign (Expr (TInt KInt) (Member (sVar "r") "a")) (lit t64 KInt 77)] (sVar "r")]
+        []
+        [VarDecl "s" (typeName sType) Nothing False]
+        [ SLvalueAssign (sVar "s") (Expr sType (Call "fmake" []))
+        , SPrint (sMember "s" "a")
+        ]
     aliasProg =
       Program
         []

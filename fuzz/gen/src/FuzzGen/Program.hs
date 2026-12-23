@@ -142,7 +142,9 @@ checkProgram t (Program fs gs vs ss) = do
       either (\m -> Left (name ++ " return type: " ++ m)) pure (checkTypeName (fnRet fn))
       case tnType (fnRet fn) of
         TInt _ -> pure ()
-        ty -> Left (name ++ ": non-integer return type " ++ show ty)
+        TStruct _ -> pure ()
+        TUnion _ -> pure ()
+        ty -> Left (name ++ ": unsupported return type " ++ show ty)
       let pnames = map fst (fnParams fn)
       when (length (nub pnames) /= length pnames) (Left (name ++ ": duplicate parameter name"))
       forM_ (fnParams fn) $ \(p, tn) -> do
@@ -150,15 +152,20 @@ checkProgram t (Program fs gs vs ss) = do
         case tnType tn of
           TInt _ -> pure ()
           TPtr (TInt _) -> pure ()
+          TPtr (TStruct _) -> pure ()
+          TPtr (TUnion _) -> pure ()
+          TStruct _ -> pure ()
+          TUnion _ -> pure ()
           ty -> Left (name ++ "/" ++ p ++ ": unsupported parameter " ++ show ty)
       checkVars name (Map.fromList [(p, tnType tn) | (p, tn) <- fnParams fn]) (fnVars fn)
       when (any ((`elem` pnames) . vdName) (fnVars fn)) (Left (name ++ ": local shadows parameter"))
       let tenv = Map.fromList [(p, tnType tn) | (p, tn) <- fnParams fn] `Map.union` typeEnvOf (fnVars fn)
       checkStmts fenv False tenv False False True [] (fnBody fn)
       checkE fenv tenv (name ++ " return") (fnReturn fn)
-      case decay (exprType (fnReturn fn)) of
-        TInt _ -> pure ()
-        ty -> Left (name ++ ": return of non-integer " ++ show ty)
+      case (tnType (fnRet fn), decay (exprType (fnReturn fn))) of
+        (TInt _, TInt _) -> pure ()
+        (sty, sty2) | isStructUnion sty && sty == sty2 -> pure ()
+        (rty, ty) -> Left (name ++ ": return of " ++ show ty ++ " for return type " ++ show rty)
       pure (Map.insert name (funcSig fn) fenv)
     checkStmts fenv allowPrint tenv inLoop inSwitch isTop topLabels ss = do
       let labels = if isTop then [l | SLabel l _ <- ss] else topLabels
@@ -218,6 +225,23 @@ checkProgram t (Program fs gs vs ss) = do
             case decay (exprType pe) of
               TPtr ty | ty == pty -> pure ()
               ty -> Left ("pointer assignment type mismatch for " ++ p ++ ": " ++ show ty)
+          SLvalueAssign lhs rhs -> do
+            checkE fenv tenv "lvalue assign lhs" lhs
+            checkE fenv tenv "lvalue assign rhs" rhs
+            case exprNode lhs of
+              Var _ -> pure ()
+              Index _ _ _ -> pure ()
+              Member _ _ -> pure ()
+              Deref _ -> pure ()
+              _ -> Left "lvalue assign lhs is not an lvalue"
+            case (exprType lhs, decay (exprType rhs)) of
+              (TInt _, TInt _) -> pure ()
+              (sty, sty2) | isStructUnion sty && sty == sty2 -> pure ()
+              (lt, rt) -> Left ("lvalue assignment type error: " ++ show lt ++ " = " ++ show rt)
+            (rl, wl, _) <- checkSequencing lhs
+            (_, wr, _) <- checkSequencing rhs
+            unless (Set.null wl) (Left "side effect in lvalue assign lhs")
+            unless (Set.disjoint rl wr) (Left "unsequenced modification in lvalue assign")
           SIf c ts es -> do
             checkE fenv tenv "if condition" c
             case decay (exprType c) of
@@ -641,6 +665,23 @@ repairStmtsL2C t fenv0 tenv mem0 ss0 = goIdx 0 fenv0 mem0 Map.empty [] 0
       SPtrAssign p pe -> do
         (mem1, _) <- evalStmtsWith t fenv tenv mem [SPtrAssign p pe]
         Right (fenv, mem1, SPtrAssign p pe, [], CNormal)
+      SLvalueAssign lhs rhs -> do
+        (lhs', fenv1, mem1, ev1) <- case exprNode lhs of
+          Index base dims idxs -> do
+            (fm, m, accIdx, evsIdx) <-
+              foldM
+                ( \(fm', m', acc, evs') (d, idx) -> do
+                    (idx', fm'', ev') <- repairIndex t fm' tenv m' d idx
+                    (iv, _, m'') <- either (Left . show) Right (evalStateWith t fm'' tenv m' idx')
+                    Right (fm'', m'', acc ++ [(iv, idx')], evs' ++ ev')
+                )
+                (fenv, mem, [], [])
+                (zip dims idxs)
+            pure (Expr (exprType lhs) (Index base dims (map snd accIdx)), fm, m, evsIdx)
+          _ -> pure (lhs, fenv, mem, [])
+        (rhs', fenv2, ev2) <- repairExprL2 t fenv1 tenv mem1 rhs
+        (mem2, _) <- evalStmtsWith t fenv2 tenv mem1 [SLvalueAssign lhs' rhs']
+        Right (fenv2, mem2, SLvalueAssign lhs' rhs', ev1 ++ ev2, CNormal)
       SIf c ts es -> do
         (c', fenv1, ev1) <- repairExprL2 t fenv tenv mem c
         (vc, _, mem1) <- either (Left . show) Right (evalStateWith t fenv1 tenv mem c')
@@ -1350,6 +1391,7 @@ stmtDoc = \case
   SContinue -> "continue;"
   SGoto lab -> "goto " <> pretty lab <> ";"
   SLabel lab s -> pretty lab <> ": " <> stmtDoc s
+  SLvalueAssign lhs rhs -> prettyExpr lhs <+> "=" <+> prettyExprAt 1 rhs <> ";"
 
 renderProgram :: Program -> String
 renderProgram (Program fs gs vs ss) =

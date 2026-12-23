@@ -88,6 +88,7 @@ infer t fenv env path (Expr _ node) = case node of
           case (ta, pty) of
             (TInt _, TInt _) -> Right ()
             (TPtr ek, TPtr pk) | ek == pk -> Right ()
+            _ | ta == pty && isStructUnion ta -> Right ()
             _ -> bad ("call to " ++ f ++ " arg " ++ show i ++ ": cannot pass " ++ show ta ++ " to " ++ show pty)
   IncDec _ _ x -> case Map.lookup x env of
     Just (TInt k) -> Right (TInt k)
@@ -184,15 +185,20 @@ constValueOf t (Expr _ node) = case node of
 -- | A type name must spell its base kind and be a complete object type.
 checkTypeName :: TypeName -> Either String ()
 checkTypeName (TypeName ws ty) = do
-  case ty of
-    TStruct _ -> checkStruct ws ty
-    TUnion _ -> checkStruct ws ty
-    _ -> do
+  case structBaseOf ty of
+    Just sty -> checkStruct ws sty
+    Nothing -> do
       case specifiersKind ws of
         Just k | k == baseKindOf ty -> Right ()
         _ -> Left ("specifiers " ++ unwords ws ++ " do not name the base of " ++ show ty)
       complete ty
   where
+    structBaseOf = \case
+      sty@(TStruct _) -> Just sty
+      sty@(TUnion _) -> Just sty
+      TPtr e -> structBaseOf e
+      TArray e _ -> structBaseOf e
+      _ -> Nothing
     checkStruct ws' sty =
       if ws' == [spellStructType sty]
         then complete sty

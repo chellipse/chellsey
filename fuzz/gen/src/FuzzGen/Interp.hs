@@ -237,6 +237,16 @@ writeMem path t k mem obj off val = case Map.lookup obj mem of
           else Right (Map.insert obj (MVBytes (foldl (\m (i, b) -> Map.insert (off + i) b m) bytes (encodeInt t k val)) total) mem)
   _ -> Left (Unsupported path ("invalid write target " ++ obj))
 
+-- | Copy @sz@ bytes (0-based source map) into a byte object at @off@,
+-- preserving sparseness (unwritten source bytes clear the target).
+copyBytes :: MemEnv -> String -> Integer -> Map Integer Integer -> Integer -> MemEnv
+copyBytes mem obj off src sz = case Map.lookup obj mem of
+  Just (MVBytes bytes total) ->
+    let cleared = foldl (\m i -> Map.delete i m) bytes [off .. off + sz - 1]
+        inserted = foldl (\m (i, b) -> Map.insert (off + i) b m) cleared (Map.toList src)
+     in Map.insert obj (MVBytes inserted total) mem
+  _ -> mem
+
 evalValFuel ::
   Target ->
   Int ->
@@ -332,8 +342,8 @@ evalValFuel t fuel fenv tenv = ev []
             )
             (mem, [])
             (zip [0 ..] args)
-        (rv, rk, mem2) <- evalFunc t (fuel - 1) fenv mem1 fn (reverse revVals)
-        Right (EVInt rv rk, mem2)
+        (rv, mem2) <- evalFunc t (fuel - 1) fenv mem1 fn (reverse revVals)
+        Right (rv, mem2)
       IncDec fix op x -> case (Map.lookup x tenv, Map.lookup x mem) of
         (Just (TInt kx), Just (MVInt vx)) -> do
           let bop = if op == Inc then Add else Sub
@@ -359,7 +369,7 @@ evalValFuel t fuel fenv tenv = ev []
             Right (EVInt newV kx, Map.insert x (MVInt newV) mem1)
           _ -> unsupported ("compound assignment to non-integer " ++ x)
       AddrOf a -> do
-        ((obj, off), ty, mem1) <- evalAddr (path ++ [0]) mem a
+        ((obj, off), ty, mem1) <- evalAddrTop t fuel fenv tenv (path ++ [0]) mem a
         Right (EVPtr obj off ty, mem1)
       Deref a -> do
         (vp, mem1) <- ev (path ++ [0]) mem a
@@ -369,11 +379,11 @@ evalValFuel t fuel fenv tenv = ev []
             Right (v, mem1)
           _ -> unsupported "dereference of a non-pointer"
       Member base field -> do
-        ((obj, off), fty, mem1) <- evalAddr path mem (Expr (TInt KInt) (Member base field))
+        ((obj, off), fty, mem1) <- evalAddrTop t fuel fenv tenv path mem (Expr (TInt KInt) (Member base field))
         v <- decodeAddrValue path mem1 obj off fty
         Right (v, mem1)
       Index base dims idxs -> do
-        ((obj, off), ety, mem1) <- evalAddr path mem (Expr (TInt KInt) (Index base dims idxs))
+        ((obj, off), ety, mem1) <- evalAddrTop t fuel fenv tenv path mem (Expr (TInt KInt) (Index base dims idxs))
         v <- decodeAddrValue path mem1 obj off ety
         Right (v, mem1)
       where
@@ -387,58 +397,6 @@ evalValFuel t fuel fenv tenv = ev []
         staticTy i x = case decay <$> inferTypeWith t fsigs tenv x of
           Right ty -> Right ty
           Left err -> Left (Unsupported (path ++ [i]) (teMessage err))
-        -- | The address (object, byte offset) and type of an lvalue.
-        evalAddr :: Path -> MemEnv -> Expr -> Either Fault ((String, Integer), CType, MemEnv)
-        evalAddr apath mem (Expr _ node) = case node of
-          Var x -> case Map.lookup x tenv of
-            Just ty -> Right ((x, 0), ty, mem)
-            Nothing -> Left (Unsupported apath ("address of unbound variable " ++ x))
-          Deref p -> do
-            (v, mem1) <- ev (apath ++ [0]) mem p
-            case v of
-              EVPtr obj off pty -> Right ((obj, off), pty, mem1)
-              _ -> Left (Unsupported apath "dereference of a non-pointer")
-          Index base dims idxs -> do
-            ((obj, off), aty, mem1) <- evalAddr (apath ++ [0]) mem base
-            (ivs, mem2) <-
-              foldM
-                ( \(acc, m) (i, idx) -> do
-                    (v, _, m') <- evInt (apath ++ [i + 1]) m idx
-                    Right (v : acc, m')
-                )
-                ([], mem1)
-                (zip [0 ..] idxs)
-            let ivs' = reverse ivs
-            if arrayDims aty /= dims || null dims || length idxs > length dims
-              then Left (Unsupported apath "subscript of non-array or wrong dimensions")
-              else
-                if any (\(iv, d) -> iv < 0 || iv >= d) (zip ivs' dims)
-                  then Left (UB apath IndexOutOfBounds)
-                  else
-                    let flat = sum [iv * product (drop (i + 1) dims) | (i, iv) <- zip [0 ..] ivs']
-                     in Right ((obj, off + flat * sizeOf t (peelAll aty)), peelDimsN aty (length idxs), mem2)
-          Member base field -> do
-            tb <- case inferTypeWith t fsigs tenv base of
-              Right ty -> Right ty
-              Left err -> Left (Unsupported (apath ++ [0]) (teMessage err))
-            ((obj, off), sty, mem1) <- case decay tb of
-              TPtr st -> do
-                (v, mem1) <- ev (apath ++ [0]) mem base
-                case v of
-                  EVPtr o o2 _ -> Right ((o, o2), st, mem1)
-                  _ -> Left (Unsupported apath "member of a non-pointer")
-              _ -> evalAddr (apath ++ [0]) mem base
-            case (fieldTypeOf sty field, fieldOffsetOf t sty field) of
-              (Just fty, Just foff) -> Right ((obj, off + foff), fty, mem1)
-              _ -> Left (Unsupported apath ("no member " ++ field))
-          _ -> Left (Unsupported apath "not an lvalue")
-          where
-            peelAll = \case
-              TArray e _ -> peelAll e
-              ty -> ty
-            peelDimsN ty 0 = ty
-            peelDimsN (TArray e _) n = peelDimsN e (n - 1)
-            peelDimsN ty _ = ty
         decodeAddrValue :: Path -> MemEnv -> String -> Integer -> CType -> Either Fault EvalVal
         decodeAddrValue dpath mem obj off = \case
           TInt ek -> (\v -> EVInt v ek) <$> readMem t dpath mem obj off ek
@@ -519,13 +477,74 @@ evalValFuel t fuel fenv tenv = ev []
           Eq -> x == y
           _ -> x /= y
 
+prefixFault :: Path -> Fault -> Fault
+prefixFault pre = \case
+  UB p k -> UB (pre ++ p) k
+  Unsupported p m -> Unsupported (pre ++ p) m
+  err -> err
+
+-- | The address (object, byte offset) and type of an lvalue expression.
+evalAddrTop :: Target -> Int -> FuncMap -> TypeEnv -> Path -> MemEnv -> Expr -> Either Fault ((String, Integer), CType, MemEnv)
+evalAddrTop t fuel fenv tenv apath mem (Expr _ node) = case node of
+  Var x -> case Map.lookup x tenv of
+    Just ty -> Right ((x, 0), ty, mem)
+    Nothing -> Left (Unsupported apath ("address of unbound variable " ++ x))
+  Deref p -> do
+    (v, mem1) <- first (prefixFault (apath ++ [0])) (evalValFuel t fuel fenv tenv mem p)
+    case v of
+      EVPtr obj off pty -> Right ((obj, off), pty, mem1)
+      _ -> Left (Unsupported apath "dereference of a non-pointer")
+  Index base dims idxs -> do
+    ((obj, off), aty, mem1) <- evalAddrTop t fuel fenv tenv (apath ++ [0]) mem base
+    (ivs, mem2) <-
+      foldM
+        ( \(acc, m) (i, idx) -> do
+            (v, m') <- first (prefixFault (apath ++ [i + 1])) (evalValFuel t fuel fenv tenv m idx)
+            case v of
+              EVInt n _ -> Right (n : acc, m')
+              _ -> Left (Unsupported (apath ++ [i + 1]) "expected integer index")
+        )
+        ([], mem1)
+        (zip [0 ..] idxs)
+    let ivs' = reverse ivs
+    if arrayDims aty /= dims || null dims || length idxs > length dims
+      then Left (Unsupported apath "subscript of non-array or wrong dimensions")
+      else
+        if any (\(iv, d) -> iv < 0 || iv >= d) (zip ivs' dims)
+          then Left (UB apath IndexOutOfBounds)
+          else
+            let flat = sum [iv * product (drop (i + 1) dims) | (i, iv) <- zip [0 ..] ivs']
+             in Right ((obj, off + flat * sizeOf t (peelAll aty)), peelDimsN aty (length idxs), mem2)
+  Member base field -> do
+    tb <- case inferTypeWith t (Map.map funcSig fenv) tenv base of
+      Right ty -> Right ty
+      Left err -> Left (Unsupported (apath ++ [0]) (teMessage err))
+    ((obj, off), sty, mem1) <- case decay tb of
+      TPtr st -> do
+        (v, mem1) <- first (prefixFault (apath ++ [0])) (evalValFuel t fuel fenv tenv mem base)
+        case v of
+          EVPtr o o2 _ -> Right ((o, o2), st, mem1)
+          _ -> Left (Unsupported apath "member of a non-pointer")
+      _ -> evalAddrTop t fuel fenv tenv (apath ++ [0]) mem base
+    case (fieldTypeOf sty field, fieldOffsetOf t sty field) of
+      (Just fty, Just foff) -> Right ((obj, off + foff), fty, mem1)
+      _ -> Left (Unsupported apath ("no member " ++ field))
+  _ -> Left (Unsupported apath "not an lvalue")
+  where
+    peelAll = \case
+      TArray e _ -> peelAll e
+      ty -> ty
+    peelDimsN ty 0 = ty
+    peelDimsN (TArray e _) n = peelDimsN e (n - 1)
+    peelDimsN ty _ = ty
+
 -- | Call a helper: its parameters (integers by value, pointers referring
 -- to caller objects) and locals live in the caller's object store, whose
 -- keys are object names. Generator names are unique per function, so the
 -- callee's own bindings never shadow a caller object; on return, only
 -- caller objects are kept (writes through pointer parameters included),
 -- with any caller binding the callee deleted restored.
-evalFunc :: Target -> Int -> FuncMap -> MemEnv -> FuncDef -> [EvalVal] -> Either Fault (Integer, IntKind, MemEnv)
+evalFunc :: Target -> Int -> FuncMap -> MemEnv -> FuncDef -> [EvalVal] -> Either Fault (EvalVal, MemEnv)
 evalFunc t fuel fenv callerMem fn argVals = do
   paramList <- mapM convertParam (zip (fnParams fn) argVals)
   let paramEnv = [(p, tnType tn) | (p, tn) <- fnParams fn]
@@ -542,15 +561,19 @@ evalFunc t fuel fenv callerMem fn argVals = do
     first (wrapRet (fnName fn)) $
       evalValFuel t fuel fenv tenv' mem1 (fnReturn fn)
   case (tnType (fnRet fn), rv) of
-    (TInt rk, EVInt v _) -> Right (convertTo t rk v, rk, back mem2)
-    (ty, _) -> Left (Unsupported [] ("non-integer return type " ++ show ty))
+    (TInt rk, EVInt v _) -> Right (EVInt (convertTo t rk v) rk, back mem2)
+    (sty@(TStruct _), EVBytes _ sty2) | sty == sty2 -> Right (rv, back mem2)
+    (sty@(TUnion _), EVBytes _ sty2) | sty == sty2 -> Right (rv, back mem2)
+    (ty, _) -> Left (Unsupported [] ("unsupported return type " ++ show ty))
   where
     wrapRet name = \case
       UB p k -> UBInFunc name LocReturn p k
       err -> err
     convertParam ((p, TypeName _ pty), av) = case (pty, av) of
       (TInt k, EVInt v _) -> Right (p, MVInt (convertTo t k v))
-      (TPtr (TInt pk), EVPtr obj off (TInt ek)) | ek == pk -> Right (p, MVPtr obj off)
+      (TPtr pk, EVPtr obj off ek) | pk == ek -> Right (p, MVPtr obj off)
+      (sty@(TStruct _), EVBytes bytes sty2) | sty == sty2 -> Right (p, MVBytes bytes (sizeOf t sty))
+      (sty@(TUnion _), EVBytes bytes sty2) | sty == sty2 -> Right (p, MVBytes bytes (sizeOf t sty))
       _ -> Left (Unsupported [] ("argument type mismatch for parameter " ++ p))
 
 evalStmtsWith ::
@@ -660,6 +683,24 @@ evalStmtsFuel t fuel fenv tenv mem0 mfn ss0 = runList tenv mem0 ss0
             EVPtr obj off ty | ty == pty -> Right (Map.insert p (MVPtr obj off) mem1, [], CNormal)
             _ -> Left (Unsupported [] ("pointer assignment type mismatch for " ++ p))
         _ -> Left (Unsupported [] ("pointer assignment to non-pointer " ++ p))
+      SLvalueAssign lhs rhs -> do
+        ((obj, off), lty, mem1) <- first wrapLhs (evalAddrTop t fuel fenv tenvL [] mem lhs)
+        case lty of
+          TInt ek -> do
+            (v, _, mem2) <- evalE (AtStmt i SubExpr) tenvL mem1 rhs
+            mem3 <- first (wrapE (AtStmt i SubExpr)) (writeMem [] t ek mem2 obj off v)
+            Right (mem3, [], CNormal)
+          _ -> do
+            (rv, mem2) <- first (wrapE (AtStmt i SubExpr)) (evalValFuel t fuel fenv tenvL mem1 rhs)
+            case rv of
+              EVBytes bytes _ -> Right (copyBytes mem2 obj off bytes (sizeOf t lty), [], CNormal)
+              _ -> Left (Unsupported [] "struct assignment from a non-struct value")
+        where
+          wrapLhs = \case
+            UB p k -> case (exprNode lhs, mfn, p) of
+              (Index _ _ _, Just fn, (j : rest)) | j >= 1 -> UBInFunc fn (LocBody (AtStmt i (SubIndexAt (j - 1)))) rest k
+              _ -> UB p k
+            err -> err
       SIf c ts es -> do
         (vc, _, mem1) <- evalE (AtStmt i SubCond) tenvL mem c
         let (branch, mkSub) = if vc /= 0 then (ts, SubThen) else (es, SubElse)

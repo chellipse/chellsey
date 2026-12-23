@@ -129,6 +129,7 @@ data Stmt
   | SIndexAssign String [Integer] [Expr] Expr
   | SDerefAssign String Expr
   | SPtrAssign String Expr
+  | SLvalueAssign Expr Expr
   | SIf Expr [Stmt] [Stmt]
   | SFor String Int [Stmt]
   | SSwitch Expr [(Expr, [Stmt])] [Stmt]
@@ -284,6 +285,7 @@ stmtExprs = \case
   SIndexAssign _ _ idxs e -> idxs ++ [e]
   SDerefAssign _ e -> [e]
   SPtrAssign _ e -> [e]
+  SLvalueAssign lhs rhs -> [lhs, rhs]
   SIf c ts es -> c : concatMap stmtExprs ts ++ concatMap stmtExprs es
   SFor _ _ body -> concatMap stmtExprs body
   SSwitch c cases def -> c : concatMap (concatMap stmtExprs . snd) cases ++ concatMap stmtExprs def
@@ -301,6 +303,7 @@ stmtVars = nub . go
       SIndexAssign a _ idxs e -> a : concatMap varsOf idxs ++ varsOf e
       SDerefAssign p e -> p : varsOf e
       SPtrAssign p e -> p : varsOf e
+      SLvalueAssign lhs rhs -> varsOf lhs ++ varsOf rhs
       SIf c ts es -> varsOf c ++ concatMap go ts ++ concatMap go es
       SFor iv _ body -> concatMap (filter (/= iv) . go) body
       SSwitch c cases def -> varsOf c ++ concatMap (concatMap go . snd) cases ++ concatMap go def
@@ -318,6 +321,7 @@ stmtWrites = nub . go
       SIndexAssign a _ idxs e -> a : concatMap writesOf idxs ++ writesOf e
       SDerefAssign p e -> p : writesOf e
       SPtrAssign p e -> p : writesOf e
+      SLvalueAssign lhs rhs -> writesOf lhs ++ writesOf rhs
       SIf c ts es -> writesOf c ++ concatMap go ts ++ concatMap go es
       SFor iv _ body -> concatMap (filter (/= iv) . go) body
       SSwitch c cases def -> writesOf c ++ concatMap (concatMap go . snd) cases ++ concatMap go def
@@ -353,6 +357,8 @@ subexprAtStmts (AtStmt i sub) ss = case drop i ss of
     (SubExpr, SIndexAssign _ _ _ e) -> Just e
     (SubExpr, SDerefAssign _ e) -> Just e
     (SubExpr, SPtrAssign _ e) -> Just e
+    (SubExpr, SLvalueAssign _ rhs) -> Just rhs
+    (SubIndexAt j, SLvalueAssign (Expr _ (Index _ _ idxs)) _) -> idxs `atMay` j
     (SubCond, SIf c _ _) -> Just c
     (SubCond, SSwitch c _ _) -> Just c
     (SubCond, SWhile c _) -> Just c
@@ -383,6 +389,11 @@ modifyAtStmts (AtStmt i sub) f ss =
         _ -> SIndexAssign a dims idxs e
       SDerefAssign p e | SubExpr <- sub -> SDerefAssign p (f e)
       SPtrAssign p e | SubExpr <- sub -> SPtrAssign p (f e)
+      SLvalueAssign (Expr lt (Index lb dims idxs)) rhs -> case sub of
+        SubIndexAt j -> SLvalueAssign (Expr lt (Index lb dims [if k == j then f idx else idx | (k, idx) <- zip [0 ..] idxs])) rhs
+        SubExpr -> SLvalueAssign (Expr lt (Index lb dims idxs)) (f rhs)
+        _ -> SLvalueAssign (Expr lt (Index lb dims idxs)) rhs
+      SLvalueAssign lhs rhs | SubExpr <- sub -> SLvalueAssign lhs (f rhs)
       SIf c ts es -> case sub of
         SubCond -> SIf (f c) ts es
         SubThen p -> SIf c (modifyAtStmts p f ts) es
@@ -461,10 +472,15 @@ isCompoundOp = (`elem` [Add, Sub, Mul, Div, Mod, Shl, Shr, BitAnd, BitXor, BitOr
 typeName :: CType -> TypeName
 typeName ty = TypeName ws ty
   where
-    ws = case ty of
-      TStruct _ -> [spellStructType ty]
-      TUnion _ -> [spellStructType ty]
-      _ -> canonicalSpelling (baseKind ty)
+    ws = case structBase ty of
+      Just sty -> [spellStructType sty]
+      Nothing -> canonicalSpelling (baseKind ty)
+    structBase = \case
+      sty@(TStruct _) -> Just sty
+      sty@(TUnion _) -> Just sty
+      TPtr t -> structBase t
+      TArray t _ -> structBase t
+      _ -> Nothing
     baseKind = \case
       TInt k -> k
       TPtr t -> baseKind t
