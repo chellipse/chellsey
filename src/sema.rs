@@ -10731,9 +10731,11 @@ impl Sema {
             ExprKind::Offsetof { ty, path } => self.check_offsetof(ty, path, span),
             ExprKind::TypesCompatible { lhs, rhs } => {
                 // gcc: 1 iff the types are compatible, ignoring top-level
-                // qualifiers on each
-                let lhs = self.resolve_type(lhs, &span)?;
-                let rhs = self.resolve_type(rhs, &span)?;
+                // qualifiers on each. Type names resolve as cast targets
+                // do, so a variably-modified bound is accepted in block
+                // scope (compared, never laid out).
+                let (lhs, _) = self.resolve_type_name(lhs, &span)?;
+                let rhs = self.resolve_type_name(rhs, &span)?.0;
                 let compatible = lhs.without_top_quals().compatible(&rhs.without_top_quals());
                 let v = i128::from(compatible);
                 Ok(CheckedOptVal::Val(CheckedVal::int(
