@@ -907,6 +907,44 @@ impl AsmStream {
         Ok(())
     }
 
+    fn emit_imm_sized(&mut self, imm: &SymExpr, width: Width, span: &Span) -> Result<(), Error> {
+        if let Some(sym) = &imm.sym {
+            match width {
+                Width::B4 => {
+                    self.relocs.push(Reloc {
+                        offset: self.buf.len(),
+                        symbol: sym.clone(),
+                        kind: RelocKind::Abs32,
+                        addend: imm.addend,
+                    });
+                    self.buf.le32(0);
+                }
+                Width::B8 => {
+                    self.relocs.push(Reloc {
+                        offset: self.buf.len(),
+                        symbol: sym.clone(),
+                        kind: RelocKind::Abs32S,
+                        addend: imm.addend,
+                    });
+                    self.buf.le32(0);
+                }
+                _ => return Err(err(span, "symbol immediate requires 32- or 64-bit operand")),
+            }
+            return Ok(());
+        }
+        match width {
+            Width::B1 => self.buf.b(imm.addend as u8),
+            Width::B2 => self.buf.le16(imm.addend as i16),
+            Width::B4 => self.buf.le32(imm.addend as i32),
+            Width::B8 => {
+                let v = i32::try_from(imm.addend)
+                    .map_err(|_| err(span, "64-bit immediate out of 32-bit signed range"))?;
+                self.buf.le32(v);
+            }
+        }
+        Ok(())
+    }
+
     fn record_branch(&mut self, expr: &SymExpr, span: &Span) -> Result<(), Error> {
         let Some(sym) = &expr.sym else {
             return Err(err(
@@ -946,6 +984,21 @@ fn split_width_suffix(mnem: &str, bases: &[&'static str]) -> Option<(&'static st
         }
     }
     None
+}
+
+fn infer_width(explicit: Option<Width>, ops: &[Operand], span: &Span) -> Result<Width, Error> {
+    let mut w = explicit;
+    for op in ops {
+        if let Operand::Reg(AsmReg::Gpr { width, .. }) = op {
+            if let Some(prev) = w
+                && prev != *width
+            {
+                return Err(err(span, "mismatched operand widths in `asm`"));
+            }
+            w = Some(*width);
+        }
+    }
+    w.ok_or_else(|| err(span, "ambiguous operand size in `asm` (add b/w/l/q suffix)"))
 }
 
 fn emit_instruction(stream: &mut AsmStream, stmt: &str, span: &Span) -> Result<(), Error> {
@@ -1062,6 +1115,51 @@ fn emit_encoded(
         s.buf.bytes(&[0x0F, 0x90 + cc]);
         return s.emit_rm(0, &ops[0], span);
     }
+    if mnem == "push" || mnem == "pushq" {
+        if lock || ops.len() != 1 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        return match &ops[0] {
+            Operand::Reg(AsmReg::Gpr { code, width: Width::B8, .. }) => {
+                s.buf.rex_bits(false, 0, 0, *code, false);
+                s.buf.b(0x50 + (*code & 7));
+                Ok(())
+            }
+            Operand::Imm(imm) if imm.sym.is_none() && i8::try_from(imm.addend).is_ok() => {
+                s.buf.b(0x6A);
+                s.buf.b(imm.addend as u8);
+                Ok(())
+            }
+            Operand::Imm(imm) => {
+                s.buf.b(0x68);
+                s.emit_imm_sized(imm, Width::B8, span)
+            }
+            Operand::Mem(_) => {
+                s.emit_prefixes(false, Width::B4, 0, false, &ops[0], span)?;
+                s.buf.b(0xFF);
+                s.emit_rm(6, &ops[0], span)
+            }
+            _ => Err(err(span, format!("invalid `{mnem}` operand in `asm`"))),
+        };
+    }
+    if mnem == "pop" || mnem == "popq" {
+        if lock || ops.len() != 1 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        return match &ops[0] {
+            Operand::Reg(AsmReg::Gpr { code, width: Width::B8, .. }) => {
+                s.buf.rex_bits(false, 0, 0, *code, false);
+                s.buf.b(0x58 + (*code & 7));
+                Ok(())
+            }
+            Operand::Mem(_) => {
+                s.emit_prefixes(false, Width::B4, 0, false, &ops[0], span)?;
+                s.buf.b(0x8F);
+                s.emit_rm(0, &ops[0], span)
+            }
+            _ => Err(err(span, format!("invalid `{mnem}` operand in `asm`"))),
+        };
+    }
     if mnem == "movabs" || mnem == "movabsq" {
         if lock || ops.len() != 2 {
             return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
@@ -1104,6 +1202,218 @@ fn emit_encoded(
         s.emit_prefixes(false, w, *code, false, &ops[0], span)?;
         s.buf.b(0x8D);
         return s.emit_rm(*code, &ops[0], span);
+    }
+    if let Some((op2, dst_w)) = match mnem {
+        "movzb" | "movzbl" => Some(([0x0F, 0xB6], Width::B4)),
+        "movzbw" => Some(([0x0F, 0xB6], Width::B2)),
+        "movzbq" => Some(([0x0F, 0xB6], Width::B8)),
+        "movzw" | "movzwl" => Some(([0x0F, 0xB7], Width::B4)),
+        "movzwq" => Some(([0x0F, 0xB7], Width::B8)),
+        "movsbw" => Some(([0x0F, 0xBE], Width::B2)),
+        "movsbl" => Some(([0x0F, 0xBE], Width::B4)),
+        "movsbq" => Some(([0x0F, 0xBE], Width::B8)),
+        "movswl" => Some(([0x0F, 0xBF], Width::B4)),
+        "movswq" => Some(([0x0F, 0xBF], Width::B8)),
+        _ => None,
+    } {
+        if lock || ops.len() != 2 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        let Operand::Reg(AsmReg::Gpr { code, .. }) = ops[1] else {
+            return Err(err(
+                span,
+                format!("`{mnem}` destination must be a register"),
+            ));
+        };
+        s.emit_prefixes(false, dst_w, code, false, &ops[0], span)?;
+        s.buf.bytes(&op2);
+        return s.emit_rm(code, &ops[0], span);
+    }
+    if mnem == "movslq" || mnem == "movsxd" {
+        if lock || ops.len() != 2 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        let Operand::Reg(AsmReg::Gpr { code, width: Width::B8, .. }) = ops[1] else {
+            return Err(err(
+                span,
+                format!("`{mnem}` destination must be a 64-bit register"),
+            ));
+        };
+        s.emit_prefixes(false, Width::B8, code, false, &ops[0], span)?;
+        s.buf.b(0x63);
+        return s.emit_rm(code, &ops[0], span);
+    }
+    if let Some(("mov", explicit)) = split_width_suffix(mnem, &["mov"]) {
+        if lock || ops.len() != 2 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        let w = infer_width(explicit, ops, span)?;
+        return match (&ops[0], &ops[1]) {
+            (
+                Operand::Reg(AsmReg::Gpr { code, high8, .. }),
+                dst @ (Operand::Reg(_) | Operand::Mem(_)),
+            ) => {
+                s.emit_prefixes(false, w, *code, *high8, dst, span)?;
+                s.buf.b(if w == Width::B1 { 0x88 } else { 0x89 });
+                s.emit_rm(*code, dst, span)
+            }
+            (src @ Operand::Mem(_), Operand::Reg(AsmReg::Gpr { code, high8, .. })) => {
+                s.emit_prefixes(false, w, *code, *high8, src, span)?;
+                s.buf.b(if w == Width::B1 { 0x8A } else { 0x8B });
+                s.emit_rm(*code, src, span)
+            }
+            (Operand::Imm(imm), Operand::Reg(AsmReg::Gpr { code, high8, .. })) => {
+                if w == Width::B8 && imm.sym.is_none() && i32::try_from(imm.addend).is_err() {
+                    s.buf.rex_bits(true, 0, 0, *code, false);
+                    s.buf.b(0xB8 + (*code & 7));
+                    s.buf.le64(imm.addend);
+                    return Ok(());
+                }
+                if w == Width::B8 {
+                    s.emit_prefixes(false, w, 0, false, &ops[1], span)?;
+                    s.buf.b(0xC7);
+                    s.buf.modrm(0b11, 0, *code);
+                    return s.emit_imm_sized(imm, Width::B8, span);
+                }
+                if w == Width::B2 {
+                    s.buf.b(0x66);
+                }
+                let force = w == Width::B1 && !high8 && *code >= 4;
+                if (*code >= 8 || force) && *high8 {
+                    return Err(err(
+                        span,
+                        "cannot encode high 8-bit register with REX prefix",
+                    ));
+                }
+                s.buf.rex_bits(false, 0, 0, *code, force);
+                s.buf
+                    .b(if w == Width::B1 { 0xB0 } else { 0xB8 } + (*code & 7));
+                s.emit_imm_sized(imm, w, span)
+            }
+            (Operand::Imm(imm), dst @ Operand::Mem(_)) => {
+                s.emit_prefixes(false, w, 0, false, dst, span)?;
+                s.buf.b(if w == Width::B1 { 0xC6 } else { 0xC7 });
+                s.emit_rm(0, dst, span)?;
+                s.emit_imm_sized(imm, w, span)
+            }
+            _ => Err(err(span, format!("invalid `mov` operands in `{stmt}`"))),
+        };
+    }
+    if let Some(("xchg", explicit)) = split_width_suffix(mnem, &["xchg"]) {
+        if ops.len() != 2 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        let w = infer_width(explicit, ops, span)?;
+        let (reg_op, rm_op) = match (&ops[0], &ops[1]) {
+            (Operand::Reg(r), other @ (Operand::Reg(_) | Operand::Mem(_))) => (*r, other),
+            (other @ Operand::Mem(_), Operand::Reg(r)) => (*r, other),
+            _ => return Err(err(span, format!("invalid `xchg` operands in `{stmt}`"))),
+        };
+        let AsmReg::Gpr { code, high8, .. } = reg_op else {
+            return Err(err(span, format!("invalid `xchg` register in `{stmt}`")));
+        };
+        s.emit_prefixes(lock, w, code, high8, rm_op, span)?;
+        s.buf.b(if w == Width::B1 { 0x86 } else { 0x87 });
+        return s.emit_rm(code, rm_op, span);
+    }
+    if let Some((base, explicit)) = split_width_suffix(
+        mnem,
+        &["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"],
+    ) {
+        if ops.len() != 2 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        let ext: u8 = match base {
+            "add" => 0,
+            "or" => 1,
+            "adc" => 2,
+            "sbb" => 3,
+            "and" => 4,
+            "sub" => 5,
+            "xor" => 6,
+            "cmp" => 7,
+            _ => unreachable!(),
+        };
+        if lock && (base == "cmp" || !matches!(ops[1], Operand::Mem(_))) {
+            return Err(err(span, format!("invalid `lock` prefix on `{stmt}`")));
+        }
+        let w = infer_width(explicit, ops, span)?;
+        return match (&ops[0], &ops[1]) {
+            (
+                Operand::Reg(AsmReg::Gpr { code, high8, .. }),
+                dst @ (Operand::Reg(_) | Operand::Mem(_)),
+            ) => {
+                s.emit_prefixes(lock, w, *code, *high8, dst, span)?;
+                s.buf.b((ext << 3) + u8::from(w != Width::B1));
+                s.emit_rm(*code, dst, span)
+            }
+            (src @ Operand::Mem(_), Operand::Reg(AsmReg::Gpr { code, high8, .. })) => {
+                s.emit_prefixes(false, w, *code, *high8, src, span)?;
+                s.buf.b((ext << 3) + 2 + u8::from(w != Width::B1));
+                s.emit_rm(*code, src, span)
+            }
+            (Operand::Imm(imm), dst @ (Operand::Reg(_) | Operand::Mem(_))) => {
+                s.emit_prefixes(lock, w, 0, false, dst, span)?;
+                if w == Width::B1 {
+                    s.buf.b(0x80);
+                    s.emit_rm(ext, dst, span)?;
+                    s.emit_imm_sized(imm, Width::B1, span)
+                } else if imm.sym.is_none() && i8::try_from(imm.addend).is_ok() {
+                    s.buf.b(0x83);
+                    s.emit_rm(ext, dst, span)?;
+                    s.buf.b(imm.addend as u8);
+                    Ok(())
+                } else {
+                    s.buf.b(0x81);
+                    s.emit_rm(ext, dst, span)?;
+                    s.emit_imm_sized(imm, w, span)
+                }
+            }
+            _ => Err(err(span, format!("invalid `{mnem}` operands in `{stmt}`"))),
+        };
+    }
+    if let Some(("test", explicit)) = split_width_suffix(mnem, &["test"]) {
+        if lock || ops.len() != 2 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        let w = infer_width(explicit, ops, span)?;
+        return match (&ops[0], &ops[1]) {
+            (
+                Operand::Reg(AsmReg::Gpr { code, high8, .. }),
+                dst @ (Operand::Reg(_) | Operand::Mem(_)),
+            )
+            | (dst @ Operand::Mem(_), Operand::Reg(AsmReg::Gpr { code, high8, .. })) => {
+                s.emit_prefixes(false, w, *code, *high8, dst, span)?;
+                s.buf.b(if w == Width::B1 { 0x84 } else { 0x85 });
+                s.emit_rm(*code, dst, span)
+            }
+            (Operand::Imm(imm), dst @ (Operand::Reg(_) | Operand::Mem(_))) => {
+                s.emit_prefixes(false, w, 0, false, dst, span)?;
+                s.buf.b(if w == Width::B1 { 0xF6 } else { 0xF7 });
+                s.emit_rm(0, dst, span)?;
+                s.emit_imm_sized(imm, w, span)
+            }
+            _ => Err(err(span, format!("invalid `test` operands in `{stmt}`"))),
+        };
+    }
+    if let Some((base, explicit)) = split_width_suffix(mnem, &["not", "neg", "inc", "dec"]) {
+        if ops.len() != 1 {
+            return Err(err(span, format!("invalid `{mnem}` operands in `asm`")));
+        }
+        if lock && !matches!(ops[0], Operand::Mem(_)) {
+            return Err(err(span, format!("invalid `lock` prefix on `{stmt}`")));
+        }
+        let w = infer_width(explicit, ops, span)?;
+        let (op_b1, op_wide, ext) = match base {
+            "not" => (0xF6, 0xF7, 2),
+            "neg" => (0xF6, 0xF7, 3),
+            "inc" => (0xFE, 0xFF, 0),
+            "dec" => (0xFE, 0xFF, 1),
+            _ => unreachable!(),
+        };
+        s.emit_prefixes(lock, w, 0, false, &ops[0], span)?;
+        s.buf.b(if w == Width::B1 { op_b1 } else { op_wide });
+        return s.emit_rm(ext, &ops[0], span);
     }
     Err(err(
         span,
@@ -1449,5 +1759,32 @@ mod tests {
         );
         assert_eq!(hex("leal (%rdi, %rsi, 1), %eax"), "8d 04 37");
         assert_eq!(hex("sete %al"), "0f 94 c0");
+        assert_eq!(hex("movl %ecx, %eax"), "89 c8");
+        assert_eq!(hex("movq %r8, %r15"), "4d 89 c7");
+        assert_eq!(hex("movb %sil, (%rdi)"), "40 88 37");
+        assert_eq!(hex("movl $7, %eax"), "b8 07 00 00 00");
+        assert_eq!(hex("movq $7, %rax"), "48 c7 c0 07 00 00 00");
+        assert_eq!(hex("movzbl %al, %eax"), "0f b6 c0");
+        assert_eq!(hex("movslq %eax, %rax"), "48 63 c0");
+        assert_eq!(hex("addl $1, -4(%rbp)"), "83 45 fc 01");
+        assert_eq!(hex("lock addl %eax, (%rdi)"), "f0 01 07");
+        assert_eq!(hex("xchgl %eax, (%rdi)"), "87 07");
+        assert_eq!(hex("testq %rax, %rax"), "48 85 c0");
+        assert_eq!(hex("1: decl %ecx; jnz 1b"), "ff c9 0f 85 f8 ff ff ff");
+    }
+
+    #[test]
+    fn rip_reloc_accounts_for_trailing_imm() {
+        let a = assemble_inline("movl $1, g(%rip)", &sp()).unwrap();
+        assert_eq!(a.relocs.len(), 1);
+        assert_eq!(a.relocs[0].symbol, "g");
+        assert_eq!(a.relocs[0].kind, RelocKind::PcRel32);
+        assert_eq!(a.relocs[0].addend, -8);
+    }
+
+    #[test]
+    fn rejects_invalid_high8_with_rex() {
+        assert!(assemble_inline("movb %ah, %r8b", &sp()).is_err());
+        assert!(assemble_inline("movb %ah, %sil", &sp()).is_err());
     }
 }

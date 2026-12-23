@@ -944,6 +944,10 @@ impl CodeBuf {
         self.0.extend_from_slice(slice);
     }
 
+    pub(super) fn le16(&mut self, v: i16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
     pub(super) fn le32(&mut self, v: i32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
