@@ -3542,7 +3542,9 @@ impl Sema {
             }
             ExprKind::Cond { cond, then, els } => {
                 self.collect_labels_expr(cond, func)?;
-                self.collect_labels_expr(then, func)?;
+                if let Some(then) = then {
+                    self.collect_labels_expr(then, func)?;
+                }
                 self.collect_labels_expr(els, func)
             }
             ExprKind::Call { args, .. } => {
@@ -6224,15 +6226,7 @@ impl Sema {
     /// operand of `!`, `&&`, `||` or `?:`. A complex one is false only if
     /// both its parts are zero (6.3.1.2).
     fn check_test(&mut self, expr: Expr) -> Result<CheckedVal> {
-        match self.check_operand(expr)? {
-            Operand::Real(v) => Ok(v),
-            Operand::Complex(c) => {
-                let real = complex_real_sty(&c.ty);
-                let span = c.expr.span.clone();
-                let test = ValExpr::complex_test(c.expr, real, span);
-                Ok(CheckedVal::int(test, ConstVal::NotIce))
-            }
-        }
+        Ok(operand_test(self.check_operand(expr)?))
     }
 
     /// A binary operator with a complex operand (6.5.5–6.5.9): `+ - * /`
@@ -7203,7 +7197,15 @@ impl Sema {
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, pointee, false)))
             }
             ExprKind::Call { callee, args } => self.check_call(*callee, args, span),
-            ExprKind::Cond { cond, then, els } => self.check_cond(*cond, *then, *els, span),
+            ExprKind::Cond { cond, then, els } => match then {
+                Some(then) => {
+                    let cond = self.check_test(*cond)?;
+                    let then = self.check_maybe_void(*then)?;
+                    let els = self.check_maybe_void(*els)?;
+                    self.check_cond(cond.val, cond.const_val, then, els, span)
+                }
+                None => self.check_omitted_cond(*cond, *els, span),
+            },
             ExprKind::Comma { lhs, rhs } => {
                 // `lhs` is evaluated and discarded; the result is `rhs` (6.5.17)
                 let lhs = self.check_void(*lhs)?;
@@ -9421,16 +9423,139 @@ impl Sema {
         }
     }
 
+    fn check_omitted_cond(&mut self, lhs: Expr, rhs: Expr, span: Span) -> Result<CheckedOptVal> {
+        let operand = self.check_operand(lhs)?;
+        let rhs = self.check_maybe_void(rhs)?;
+        if let CheckedOptVal::Void(rhs) = rhs {
+            let test = operand_test(operand);
+            return Ok(CheckedOptVal::Void(CheckedVoid {
+                expr: VoidExpr::cond(
+                    test.val,
+                    VoidExpr::discard(ValExpr::int_lit(0, IntTy::Int, span.clone()), span.clone()),
+                    rhs.expr,
+                    span,
+                ),
+                const_void: ConstVoid::NotIce,
+            }));
+        }
+        let zero = || ValExpr::int_lit(0, IntTy::Int, span.clone());
+        let func = self.current_func.as_ref().map(|(id, _)| *id);
+        let mut prelude = Vec::new();
+        let (test, test_const, lhs) = match operand {
+            Operand::Real(mut value) => {
+                let sty = value.scalar_ty();
+                let known = if self.runtime_fenv() {
+                    None
+                } else {
+                    match static_const(&value.val, self.info.statics()) {
+                        Some(StaticConst::Addr(RelocTarget::Global(id), _))
+                            if !self.info.statics()[id].weak() =>
+                        {
+                            Some(true)
+                        }
+                        Some(StaticConst::Addr(RelocTarget::Func(id), _))
+                            if !self.info.funcs()[id].weak() =>
+                        {
+                            Some(true)
+                        }
+                        other => other.and_then(StaticConst::truth),
+                    }
+                };
+                let test = if let Some(known) = known {
+                    // The original expression remains in the true arm for
+                    // its value and conversion. Its truth needs no load.
+                    ValExpr::int_lit(i64::from(known), IntTy::Int, span.clone())
+                } else if let Some(func) = func {
+                    let ty = if let Some(ptr) = &value.ptr {
+                        ScalarCType::Ptr(Box::new(ptr.pointee.erase_quals()))
+                    } else {
+                        erase_scalar(&value.to_ctype())
+                    };
+                    let obj = self.info.insert_local(
+                        func,
+                        String::new(),
+                        ObjectTy::Scalar(ty),
+                        span.clone(),
+                    );
+                    let load = || ValExpr::load(Place::local(obj), sty, span.clone());
+                    let init = std::mem::replace(&mut value.val, load());
+                    let decl = LocalDecl::scalar(obj, sty, Some(init), span.clone());
+                    prelude.push(checked::Stmt::decls(vec![decl], span.clone()));
+                    load()
+                } else {
+                    // A nonconstant test at file scope can only appear in
+                    // an unevaluated expression or an untaken arm.
+                    std::mem::replace(&mut value.val, ValExpr::convert(zero(), sty, span.clone()))
+                };
+                let const_val = match value.const_val {
+                    ConstVal::Known(n) => ConstVal::Known(n),
+                    ConstVal::NotIce => ConstVal::NotIce,
+                    _ => std::mem::replace(&mut value.const_val, ConstVal::UntakenOnly),
+                };
+                (test, const_val, CheckedOptVal::Val(value))
+            }
+            Operand::Complex(mut value) => {
+                let real = complex_real_sty(&value.ty);
+                let layout = value.expr.layout();
+                let known = if self.runtime_fenv() {
+                    None
+                } else {
+                    static_complex(&value.expr, self.info.statics())
+                        .and_then(|(_, re, im)| Some(re.truth()? || im.truth()?))
+                };
+                let test = if let Some(known) = known {
+                    ValExpr::int_lit(i64::from(known), IntTy::Int, span.clone())
+                } else {
+                    let saved = if let Some(func) = func {
+                        let obj = self.info.insert_local(
+                            func,
+                            String::new(),
+                            ObjectTy::Record { ty: value.ty.clone(), layout },
+                            span.clone(),
+                        );
+                        let load = || AggExpr::place(Place::local(obj), layout, span.clone());
+                        let init = std::mem::replace(&mut value.expr, load());
+                        let decl = LocalDecl::record(
+                            obj,
+                            layout,
+                            Some(vec![(0, InitValue::Agg(init))]),
+                            span.clone(),
+                        );
+                        prelude.push(checked::Stmt::decls(vec![decl], span.clone()));
+                        load()
+                    } else {
+                        let dummy = to_complex(
+                            Operand::Real(CheckedVal::int(zero(), ConstVal::Known(0))),
+                            real,
+                        );
+                        std::mem::replace(&mut value.expr, dummy)
+                    };
+                    ValExpr::complex_test(saved, real, span.clone())
+                };
+                (test, ConstVal::NotIce, CheckedOptVal::Agg(value))
+            }
+        };
+        match self.check_cond(test, test_const, lhs, rhs, span.clone())? {
+            CheckedOptVal::Val(mut v) => {
+                v.val = wrap_val(prelude, v.val, &span);
+                Ok(CheckedOptVal::Val(v))
+            }
+            CheckedOptVal::Agg(mut a) => {
+                a.expr = wrap_agg(prelude, a.expr, &span);
+                Ok(CheckedOptVal::Agg(a))
+            }
+            CheckedOptVal::Void(_) => unreachable!("void alternative handled above"),
+        }
+    }
+
     fn check_cond(
         &mut self,
-        cond: Expr,
-        then: Expr,
-        els: Expr,
+        test: ValExpr,
+        test_const: ConstVal,
+        then: CheckedOptVal,
+        els: CheckedOptVal,
         span: Span,
     ) -> Result<CheckedOptVal> {
-        let cond = self.check_test(cond)?;
-        let then = self.check_maybe_void(then)?;
-        let els = self.check_maybe_void(els)?;
         // a complex arm with another arithmetic one: both convert to the
         // complex type of their common real type (6.5.15p5)
         let complex = |v: &CheckedOptVal| matches!(v, CheckedOptVal::Agg(a) if a.ty.is_complex());
@@ -9447,7 +9572,7 @@ impl Sema {
                 )));
             };
             let real = float_common(t.real_sty(), e.real_sty());
-            let expr = AggExpr::cond(cond.val, to_complex(t, real), to_complex(e, real), span);
+            let expr = AggExpr::cond(test, to_complex(t, real), to_complex(e, real), span);
             return Ok(CheckedOptVal::Agg(CheckedAgg {
                 expr,
                 ty: complex_of(real),
@@ -9456,14 +9581,14 @@ impl Sema {
         match (then, els) {
             (CheckedOptVal::Void(t), CheckedOptVal::Void(e)) => {
                 Ok(CheckedOptVal::Void(CheckedVoid {
-                    expr: VoidExpr::cond(cond.val, t.expr, e.expr, span),
+                    expr: VoidExpr::cond(test, t.expr, e.expr, span),
                     const_void: ConstVoid::NotIce,
                 }))
             }
             // two arms of compatible structure or union type (6.5.15p3)
             (CheckedOptVal::Agg(t), CheckedOptVal::Agg(e)) if t.ty.compatible(&e.ty) => {
                 Ok(CheckedOptVal::Agg(CheckedAgg {
-                    expr: AggExpr::cond(cond.val, t.expr, e.expr, span),
+                    expr: AggExpr::cond(test, t.expr, e.expr, span),
                     ty: t.ty,
                 }))
             }
@@ -9567,8 +9692,8 @@ impl Sema {
                         convert_val(v, result_ty.clone()),
                     ),
                 };
-                let const_val = cond.const_val.cond(t.const_val, v.const_val);
-                let val = ValExpr::cond(cond.val, t.val, v.val, span);
+                let const_val = test_const.cond(t.const_val, v.const_val);
+                let val = ValExpr::cond(test, t.val, v.val, span);
                 let mut res = CheckedVal::from_scalar(val, result_ty, const_val);
                 if let Some(UacKind::Wide(w)) = wide_winner {
                     res.bit_field = Some(w.narrow);
@@ -10685,7 +10810,9 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
         | ExprKind::CompoundAssign { lhs, rhs, .. }
         | ExprKind::Comma { lhs, rhs } => expr_mentions(lhs, name) || expr_mentions(rhs, name),
         ExprKind::Cond { cond, then, els } => {
-            expr_mentions(cond, name) || expr_mentions(then, name) || expr_mentions(els, name)
+            expr_mentions(cond, name)
+                || then.as_ref().is_some_and(|e| expr_mentions(e, name))
+                || expr_mentions(els, name)
         }
         ExprKind::Call { callee, args } => {
             expr_mentions(callee, name) || args.iter().any(|a| expr_mentions(a, name))
@@ -11317,6 +11444,18 @@ fn float_common(a: ScalarTy, b: ScalarTy) -> ScalarTy {
 enum Operand {
     Real(CheckedVal),
     Complex(CheckedAgg),
+}
+
+fn operand_test(operand: Operand) -> CheckedVal {
+    match operand {
+        Operand::Real(v) => v,
+        Operand::Complex(c) => {
+            let real = complex_real_sty(&c.ty);
+            let span = c.expr.span.clone();
+            let test = ValExpr::complex_test(c.expr, real, span);
+            CheckedVal::int(test, ConstVal::NotIce)
+        }
+    }
 }
 
 impl Operand {
@@ -12253,6 +12392,17 @@ enum StaticConst {
     Addr(RelocTarget, i64),
 }
 
+impl StaticConst {
+    fn truth(self) -> Option<bool> {
+        match self {
+            Self::Int(v) => Some(v != 0),
+            Self::Float(x) => Some(x != 0.0),
+            Self::LongDouble(x) => Some(!x.is_zero()),
+            Self::Addr(..) => None,
+        }
+    }
+}
+
 /// Fold a static initializer to an arithmetic or address constant, or
 /// `None` if it is not one. Integer operations fold through the same
 /// `ConstVal` rules as integer constant expressions; floating ones are
@@ -12272,12 +12422,7 @@ fn static_const(e: &ValExpr, statics: &IdTable<GlobalId, StaticObj>) -> Option<S
         _ => None,
     };
     // a scalar tested against zero (`!`, `&&`, `||`, `?:`); a NaN is true
-    let truth = |e: &ValExpr| match static_const(e, statics)? {
-        StaticConst::Int(v) => Some(v != 0),
-        StaticConst::Float(x) => Some(x != 0.0),
-        StaticConst::LongDouble(x) => Some(!x.is_zero()),
-        StaticConst::Addr(..) => None,
-    };
+    let truth = |e: &ValExpr| static_const(e, statics)?.truth();
     let known = |c: ConstVal| match c {
         ConstVal::Known(v) => Some(StaticConst::Int(v)),
         _ => None,
@@ -12517,6 +12662,14 @@ fn static_complex(
     e: &AggExpr,
     statics: &IdTable<GlobalId, StaticObj>,
 ) -> Option<(ScalarTy, StaticConst, StaticConst)> {
+    if let AggExprKind::Cond { cond, then, els } = e.kind() {
+        let arm = if static_const(cond, statics)?.truth()? {
+            then
+        } else {
+            els
+        };
+        return static_complex(arm, statics);
+    }
     let AggExprKind::Complex(c) = e.kind() else {
         return None;
     };

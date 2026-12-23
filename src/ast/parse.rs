@@ -2450,12 +2450,23 @@ impl Parser {
     fn parse_cond(&mut self) -> Result<Expr> {
         let cond = self.parse_binary(0)?;
         if self.eat(TokenKind::Punct(Punct::Question)) {
-            let then = self.parse_expr()?;
+            let then = if self.at(TokenKind::Punct(Punct::Colon)) {
+                if self.extension == 0 {
+                    self.warnings.push(Warning {
+                        span: self.peek()?.span.clone(),
+                        message: "ISO C forbids omitting the middle operand of `?:`".into(),
+                        pedantic: true,
+                        always: false,
+                    });
+                }
+                None
+            } else {
+                Some(Box::new(self.nested("expression", Self::parse_expr)?))
+            };
             self.consume_expect(TokenKind::Punct(Punct::Colon))?;
             let els = self.nested("expression", Self::parse_cond)?;
             let span = cond.span.union(&els.span);
-            let kind =
-                ExprKind::Cond { cond: Box::new(cond), then: Box::new(then), els: Box::new(els) };
+            let kind = ExprKind::Cond { cond: Box::new(cond), then, els: Box::new(els) };
             return Ok(Expr { kind, span });
         }
         Ok(cond)
