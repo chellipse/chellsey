@@ -173,28 +173,32 @@ int f(volatile int p, int q) {
 fn optimization_levels_select_predefined_macros() {
     let scratch = Scratch::new("opt-macros");
     scratch.write("empty.c", "");
+    let disabled = ["#define __NO_INLINE__ 1"];
+    let optimize = ["#define __OPTIMIZE__ 1"];
+    let size = ["#define __OPTIMIZE_SIZE__ 1", "#define __OPTIMIZE__ 1"];
     for (flags, expected) in [
-        (&[][..], Some("#define __NO_INLINE__ 1")),
-        (&["-O0"][..], Some("#define __NO_INLINE__ 1")),
-        (&["-O00"][..], Some("#define __NO_INLINE__ 1")),
-        (&["-O"][..], None),
-        (&["-O1"][..], None),
-        (&["-O2"][..], None),
-        (&["-O3"][..], None),
-        (&["-O4"][..], None),
-        (&["-Og"][..], None),
-        (&["-Os"][..], Some("#define __OPTIMIZE_SIZE__ 1")),
-        (&["-Oz"][..], Some("#define __OPTIMIZE_SIZE__ 1")),
-        (&["-Os", "-O2"][..], None),
-        (&["-Oz", "-O0"][..], Some("#define __NO_INLINE__ 1")),
-        (&["-O0", "-Os"][..], Some("#define __OPTIMIZE_SIZE__ 1")),
-        (&["-U__NO_INLINE__"][..], None),
-        (&["-U__OPTIMIZE_SIZE__", "-Os"][..], None),
+        (&[][..], &disabled[..]),
+        (&["-O0"][..], &disabled[..]),
+        (&["-O00"][..], &disabled[..]),
+        (&["-O"][..], &optimize[..]),
+        (&["-O1"][..], &optimize[..]),
+        (&["-O2"][..], &optimize[..]),
+        (&["-O3"][..], &optimize[..]),
+        (&["-O4"][..], &optimize[..]),
+        (&["-Og"][..], &optimize[..]),
+        (&["-Os"][..], &size[..]),
+        (&["-Oz"][..], &size[..]),
+        (&["-Os", "-O2"][..], &optimize[..]),
+        (&["-Oz", "-O0"][..], &disabled[..]),
+        (&["-O0", "-Os"][..], &size[..]),
+        (&["-U__NO_INLINE__"][..], &[][..]),
+        (&["-U__OPTIMIZE_SIZE__", "-Os"][..], &optimize[..]),
+        (&["-U__OPTIMIZE__", "-O2"][..], &[][..]),
     ] {
         let mut args = vec!["-dM", "-E", "empty.c"];
         args.extend_from_slice(flags);
         let dump = String::from_utf8(chellsey(&scratch.0, &args).stdout).unwrap();
-        let macros: Vec<_> = dump
+        let mut macros: Vec<_> = dump
             .lines()
             .filter(|line| {
                 matches!(
@@ -203,7 +207,8 @@ fn optimization_levels_select_predefined_macros() {
                 )
             })
             .collect();
-        assert_eq!(macros, expected.as_slice(), "{flags:?}");
+        macros.sort_unstable();
+        assert_eq!(macros, expected, "{flags:?}");
     }
 }
 
@@ -1570,7 +1575,11 @@ int main(void) {
         "use-probe compile: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let out = Command::new(scratch.0.join("use")).output().unwrap();
+    let out = Command::new("sh")
+        .current_dir(&scratch.0)
+        .args(["-c", "ulimit -v 4194304; timeout 60 ./use"])
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "use-probe run: {}",
@@ -1581,6 +1590,28 @@ int main(void) {
         stdout.starts_with("42 hi 7 1.500000 "),
         "use-probe output: {stdout}"
     );
+}
+
+#[test]
+fn fortified_open_diagnoses_argument_counts_after_inlining() {
+    let scratch = Scratch::new("fortified-open");
+    for (args, diagnostic) in [
+        ("O_RDONLY, 0, 0", "open can be called either with 2 or 3"),
+        ("O_CREAT", "open with O_CREAT or O_TMPFILE"),
+    ] {
+        scratch.write(
+            "open.c",
+            &format!("#include <fcntl.h>\nint f(void) {{ return open(\"unused\", {args}); }}\n"),
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&scratch.0)
+            .args(["-std=gnu17", "-O2", "-D_FORTIFY_SOURCE=3", "-c", "open.c"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(diagnostic), "{stderr}");
+    }
 }
 
 #[test]

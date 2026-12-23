@@ -144,7 +144,12 @@ pub fn resolve_object_sizes(prog: &mut Program) {
             block.insts = std::mem::take(&mut block.insts)
                 .into_iter()
                 .flat_map(|inst| {
-                    let InstKind::Inline { dst, arg, .. } = inst.kind else {
+                    let InstKind::Inline {
+                        dst,
+                        arg,
+                        op: InlineOp::ObjectSize { .. } | InlineOp::Member(_),
+                    } = inst.kind
+                    else {
                         return vec![inst];
                     };
                     if !runtime.peek().is_some_and(|&(pending, ..)| pending == dst) {
@@ -183,6 +188,30 @@ pub fn resolve_object_sizes(prog: &mut Program) {
                 .collect();
         }
         subst.apply(func);
+        if func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|inst| matches!(inst.kind, InstKind::Inline { op: InlineOp::ConstantP, .. }))
+        {
+            super::opt::sccp(func);
+            let mut subst = Subst::default();
+            for block in &mut func.blocks {
+                block.insts.retain(|inst| {
+                    if let InstKind::Inline { dst, op: InlineOp::ConstantP, arg } = inst.kind {
+                        subst.replace(
+                            dst,
+                            Value::Const(i64::from(matches!(arg, Some(Value::Const(_))))),
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            subst.apply(func);
+            super::opt::sccp(func);
+        }
         super::opt::dce(func);
     }
 }

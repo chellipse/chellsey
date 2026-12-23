@@ -1051,6 +1051,7 @@ fn compile(
     if sources.flush_warnings(&mut warnings, diag) {
         return Ok(None);
     }
+    let deferred_call_diagnostics = sema.take_deferred_call_diagnostics();
 
     // The frontend's terminal form: fully desugared and explicit (hir_design.org).
     let hir = hir::build(checked);
@@ -1121,6 +1122,56 @@ fn compile(
         }
     }
     ir::resolve_object_sizes(&mut ir);
+    if !deferred_call_diagnostics.is_empty() {
+        let mut inline_warnings = Vec::new();
+        let call_diagnostic = |inst: &ir::Inst| match &inst.kind {
+            ir::InstKind::Call {
+                callee: ir::Callee::Direct(id, _) | ir::Callee::Symbol(id, _),
+                ..
+            } => deferred_call_diagnostics
+                .get(&inst.span)?
+                .get(&ir.decls[*id].name),
+            _ => None,
+        };
+        for func in &mut ir.funcs {
+            if func
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|inst| call_diagnostic(inst).is_some())
+            {
+                ir::sccp(func);
+                for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+                    match call_diagnostic(inst) {
+                        Some(sema::CallDiagnostic::Error(message)) => {
+                            return Err(inst
+                                .span
+                                .clone()
+                                .into_error(anyhow::anyhow!("{message}"))
+                                .into());
+                        }
+                        Some(sema::CallDiagnostic::Warning(message)) => {
+                            inline_warnings.push(diagnostic::Warning {
+                                span: inst.span.clone(),
+                                message: message.clone(),
+                                pedantic: false,
+                                always: false,
+                            })
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        if sources.flush_warnings(&mut inline_warnings, diag) {
+            return Ok(None);
+        }
+    }
+    if cfg!(debug_assertions) {
+        ir::verify(&ir).map_err(|e| {
+            anyhow::anyhow!("internal compiler error resolving inline builtins: {e}")
+        })?;
+    }
     if dump(DumpStage::Opt) {
         println!("OPT:\n{ir}\n");
     }

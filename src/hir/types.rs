@@ -377,6 +377,8 @@ pub enum InstKind {
 #[derive(Debug)]
 pub enum Callee {
     Direct(FuncId, Signature),
+    // An asm-name declaration of the external symbol behind an inline-only body.
+    Symbol(FuncId, Signature),
     Indirect { ptr: Value, sig: Signature },
 }
 
@@ -385,7 +387,7 @@ impl Callee {
     /// exists only if its declaration does.
     pub fn sig<'a>(&'a self, decls: &'a IdTable<FuncId, FuncDecl>) -> Option<&'a Signature> {
         match self {
-            Callee::Direct(id, sig) => decls.get(*id).map(|_| sig),
+            Callee::Direct(id, sig) | Callee::Symbol(id, sig) => decls.get(*id).map(|_| sig),
             Callee::Indirect { sig, .. } => Some(sig),
         }
     }
@@ -776,7 +778,9 @@ fn fmt_inst(
                         None => f.write_str("void")?,
                     }
                     match callee {
-                        Callee::Direct(id, _) => write!(f, " @{}(", decls[*id].name)?,
+                        Callee::Direct(id, _) | Callee::Symbol(id, _) => {
+                            write!(f, " @{}(", decls[*id].name)?
+                        }
                         Callee::Indirect { ptr, .. } => write!(f, " [{ptr}](")?,
                     }
                     let fixed = sig.params.len();
@@ -797,7 +801,7 @@ fn fmt_inst(
                     write!(f, ")")
                 }
                 None => {
-                    let Callee::Direct(callee, _) = callee else {
+                    let (Callee::Direct(callee, _) | Callee::Symbol(callee, _)) = callee else {
                         unreachable!("an indirect callee carries its signature")
                     };
                     write!(f, "call {callee}(")?;

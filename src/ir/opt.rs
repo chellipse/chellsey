@@ -565,7 +565,7 @@ fn transfer(inst: &Inst, lat: &[Lat]) -> Lat {
 /// registers become immediates (their instructions and parameters go),
 /// branches and switches on constants become plain branches, and blocks
 /// that never execute are removed.
-fn sccp(func: &mut Function) {
+pub fn sccp(func: &mut Function) {
     let du = DefUse::new(func);
     let mut state = Sccp {
         lat: vec![Lat::Top; reg_bound(func) as usize],

@@ -10,6 +10,6 @@ mod verify;
 pub use inline::inline_always;
 pub use lower::lower;
 pub use object_size::resolve_object_sizes;
-pub use opt::{Pass, optimize};
+pub use opt::{Pass, optimize, sccp};
 pub use types::*;
 pub use verify::verify;

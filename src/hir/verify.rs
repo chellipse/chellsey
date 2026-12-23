@@ -399,7 +399,8 @@ impl Checker<'_> {
                     (crate::types::InlineOp::VaArgPackLen(_), None) if self.decl.sig.variadic => {}
                     (
                         crate::types::InlineOp::ObjectSize { .. }
-                        | crate::types::InlineOp::Member(_),
+                        | crate::types::InlineOp::Member(_)
+                        | crate::types::InlineOp::ConstantP,
                         Some(v),
                     ) => {
                         self.check_value_shape(v, Type::Ptr, "inline builtin operand")?;
@@ -460,7 +461,7 @@ impl Checker<'_> {
             // a call defines a result exactly when its declaration returns one
             InstKind::Call { dst, callee, args, varargs, forward_varargs } => {
                 let (name, sig) = match callee {
-                    Callee::Direct(id, sig) => {
+                    Callee::Direct(id, sig) | Callee::Symbol(id, sig) => {
                         let Some(decl) = self.decls.get(*id) else {
                             return Err(format!("call to nonexistent declaration {id}"));
                         };
@@ -640,7 +641,7 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         | InstKind::StackSave { .. }
         | InstKind::AddrGlobal { .. } => vec![],
         InstKind::Call { callee, args, .. } => match callee {
-            Callee::Direct(..) => args.iter().collect(),
+            Callee::Direct(..) | Callee::Symbol(..) => args.iter().collect(),
             Callee::Indirect { ptr, .. } => std::iter::once(ptr).chain(args).collect(),
         },
     }

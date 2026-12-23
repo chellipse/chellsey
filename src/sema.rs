@@ -674,6 +674,7 @@ fn object_size_operand(expr: &ValExpr) -> bool {
         }
         ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => address(place),
         ValExprKind::IntLit(_) => true,
+        ValExprKind::Inline(crate::types::InlineOp::ObjectSize { .. }, _) => true,
         ValExprKind::Convert(inner) if !inner.ty().is_float() => object_size_operand(inner),
         ValExprKind::IntUn { expr, .. } | ValExprKind::LogNot(expr) => object_size_operand(expr),
         ValExprKind::IntBin { op, lhs, rhs }
@@ -1442,6 +1443,12 @@ pub struct Sema {
     default_visibility: crate::types::Visibility,
     diag: DiagOptions,
     warnings: Vec<Warning>,
+    deferred_call_diagnostics: FxHashMap<Span, FxHashMap<String, CallDiagnostic>>,
+}
+
+pub enum CallDiagnostic {
+    Error(String),
+    Warning(String),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1498,6 +1505,12 @@ impl Sema {
 
     pub fn take_warnings(&mut self) -> Vec<Warning> {
         std::mem::take(&mut self.warnings)
+    }
+
+    pub fn take_deferred_call_diagnostics(
+        &mut self,
+    ) -> FxHashMap<Span, FxHashMap<String, CallDiagnostic>> {
+        std::mem::take(&mut self.deferred_call_diagnostics)
     }
 
     pub fn warn(&mut self, span: Span, message: impl Into<String>) {
@@ -1969,25 +1982,33 @@ impl Sema {
         if self.in_dead() {
             return Ok(());
         }
-        let (err, warn) = {
-            let f = &self.info.funcs()[id];
-            (
-                f.error_attr().map(str::to_owned),
-                f.warning_attr().map(str::to_owned),
-            )
-        };
-        if let Some(msg) = err {
-            let name = self.info.funcs()[id].name().to_owned();
-            return Err(span.clone().into_error(anyhow!(
+        let callee = &self.info.funcs()[id];
+        let name = callee.name();
+        let diagnostic = if let Some(msg) = callee.error_attr() {
+            CallDiagnostic::Error(format!(
                 "call to `{name}` declared with attribute error: {msg}"
-            )));
-        }
-        if let Some(msg) = warn {
-            let name = self.info.funcs()[id].name().to_owned();
-            self.warn(
-                span.clone(),
-                format!("call to `{name}` declared with attribute warning: {msg}"),
-            );
+            ))
+        } else if let Some(msg) = callee.warning_attr() {
+            CallDiagnostic::Warning(format!(
+                "call to `{name}` declared with attribute warning: {msg}"
+            ))
+        } else {
+            return Ok(());
+        };
+        // Fortify wraps these calls in tests on the eventual caller's
+        // argument values, object sizes or variadic pack.
+        if self.inline_builtin_context() {
+            self.deferred_call_diagnostics
+                .entry(span.clone())
+                .or_default()
+                .insert(callee.symbol().to_owned(), diagnostic);
+        } else {
+            match diagnostic {
+                CallDiagnostic::Error(message) => {
+                    return Err(span.clone().into_error(anyhow!(message)));
+                }
+                CallDiagnostic::Warning(message) => self.warn(span.clone(), message),
+            }
         }
         Ok(())
     }
@@ -10341,7 +10362,7 @@ impl Sema {
         let unresolved = matches!(info, BosPtr::Unknown)
             || matches!(info, BosPtr::Known { ref place, .. } if otype & 1 != 0 && place.sub.is_none());
         if self.optimize
-            && !self.unevaluated
+            && (!self.unevaluated || (self.checking_constant_p && self.inline_builtin_context()))
             && self.static_init == StaticInit::None
             && unresolved
             && ptr.ty() == ScalarTy::Ptr
@@ -10986,7 +11007,7 @@ impl Sema {
                 let folds = match checked? {
                     Operand::Real(v) => {
                         let statics = self.info.statics();
-                        matches!(v.const_val, ConstVal::Known(_))
+                        let folds = matches!(v.const_val, ConstVal::Known(_))
                             || match fold_const(&v.val, statics, Some(probe)) {
                                 Some(StaticConst::Addr(RelocTarget::Global(id), 0)) => {
                                     statics[id].is_string_literal()
@@ -10994,7 +11015,21 @@ impl Sema {
                                 Some(StaticConst::Addr(..) | StaticConst::LabelDiff { .. })
                                 | None => false,
                                 _ => true,
-                            }
+                            };
+                        if !folds
+                            && self.optimize
+                            && !previous
+                            && self.static_init == StaticInit::None
+                            && self.inline_builtin_context()
+                            && v.scalar_ty().int().is_some()
+                            && object_size_operand(&v.val)
+                        {
+                            return Ok(CheckedOptVal::Val(CheckedVal::int(
+                                ValExpr::constant_probe(v.val, span.clone()),
+                                ConstVal::NotIce,
+                            )));
+                        }
+                        folds
                     }
                     Operand::Complex(_) => false,
                 };
@@ -12799,17 +12834,21 @@ impl Sema {
                 .clone()
                 .into_error(anyhow!("`{name}` takes no arguments")));
         }
-        if self.variadic_body
-            && let Some((id, _)) = self.current_func
-            && !self.info.funcs()[id].no_inline
-            && (self.info.funcs()[id].always_inline
-                || self.info.funcs()[id].inline_kind() == crate::types::InlineKind::InlineOnly)
-        {
+        if self.variadic_body && self.inline_builtin_context() {
             return Ok(());
         }
         Err(span
             .clone()
             .into_error(anyhow!("`{name}` requires a variadic inline function")))
+    }
+
+    fn inline_builtin_context(&self) -> bool {
+        self.current_func.as_ref().is_some_and(|(id, _)| {
+            let func = &self.info.funcs()[*id];
+            !func.no_inline
+                && (func.always_inline
+                    || func.inline_kind() == crate::types::InlineKind::InlineOnly)
+        })
     }
 
     // Only calls admit this conversion. Initialize the selected member

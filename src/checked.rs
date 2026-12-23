@@ -2069,6 +2069,14 @@ impl ValExpr {
         }
     }
 
+    pub(crate) fn constant_probe(arg: ValExpr, span: Span) -> Self {
+        Self {
+            kind: ValExprKind::Inline(crate::types::InlineOp::ConstantP, Some(Box::new(arg))),
+            ty: ScalarTy::Int(IntTy::Int),
+            span,
+        }
+    }
+
     pub(crate) fn alloca(size: ValExpr, span: Span) -> Self {
         assert_eq!(
             size.ty(),

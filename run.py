@@ -25,6 +25,7 @@ file's, or one diagnostic case's) passes `-std=<mode>` to gcc and to our
 compiler alike; an `error:` case is then cross-checked with
 `gcc -std=<mode> -pedantic-errors`, a `tbd:` case with `gcc -std=<mode>`.
 Without one, both compilers run at their default (gnu23).
+A runnable file may also use `// flags: <flags>` to pass flags to both compilers.
 
 `run.py --matrix <file.c>` is the worker behind `run_tests.py --matrix`: it
 prints one JSON record of the file's verdicts under every `-std=` mode with
@@ -369,6 +370,7 @@ def exit_desc(code: int) -> str:
 
 CASE_HEADER = re.compile(r"// (error|tbd): (.+)")
 STD_HEADER = re.compile(r"// std: (\S+)[ \t]*$")
+FLAGS_HEADER = re.compile(r"// flags: (.+)")
 # A UBSan report line, or an ASan (and kin) error banner.
 SANITIZER_REPORT = re.compile(r"^\S+:\d+:\d+: runtime error: |^==\d+==ERROR: \w+Sanitizer", re.M)
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -382,6 +384,16 @@ def std_flags(text: str) -> list[str]:
             break
         if m := STD_HEADER.match(line):
             return [f"-std={m[1]}"]
+    return []
+
+
+def program_flags(text: str) -> list[str]:
+    """Extra flags shared by both compilers for a runnable program."""
+    for line in text.lstrip("\n").splitlines():
+        if not line.startswith("//"):
+            break
+        if m := FLAGS_HEADER.fullmatch(line):
+            return shlex.split(m[1])
     return []
 
 
@@ -585,22 +597,23 @@ class Matrix:
             p.stderr = p.stderr.replace(prefix, b"")
         return p
 
-    def run(self, binary: Path, sanitized: bool = False):
-        key = (digest(binary), sanitized)
+    def run(self, binary: Path, sanitized: bool = False, limit_memory: bool = False):
+        key = (digest(binary), sanitized, limit_memory)
         if key not in self.runs:
-            self.runs[key] = execute(binary, screen_env() if sanitized else None)
+            self.runs[key] = execute(binary, screen_env() if sanitized else None, limit_memory=limit_memory)
         return self.runs[key]
 
     def program(self, src: Path, mode: str) -> dict:
         """Compile and run `src` in `mode` with every compiler. The references
         build and run as in the default run, minus -g; ours links as there."""
         std = f"-std={mode}"
+        extra = program_flags(src.read_text(errors="replace"))
         cells = {}
         for name, (cc, flags) in self.refs.items():
             d = self.fresh(name)
             built = [cc, *flags, std, "-fuse-ld=mold", str(src), *LIBATOMIC, *LIBM]
             outcome, diag = compile_outcome(
-                self.compile([*built, "-O0", "-o", str(d / "prog")], retry_ref=True)
+                self.compile([*built, "-O0", *extra, "-o", str(d / "prog")], retry_ref=True)
             )
             if outcome != "accept":
                 cells[name] = {"verdict": outcome, "diag": diag}
@@ -608,12 +621,12 @@ class Matrix:
             run = self.run(d / "prog")
             key = (name, digest(d / "prog"))
             if key not in self.screens:
-                self.screens[key] = self.screen([*built, "-O2"], d / "screen", run)
+                self.screens[key] = self.screen([*built, "-O2", *extra], d / "screen", run)
             cells[name] = {**run_cell(run), "screen": self.screens[key]}
 
         d = self.fresh(CRATE_NAME)
         obj = d / "prog.o"
-        outcome, diag = compile_outcome(self.compile([*self.our_cmd, std, str(src), "-o", str(obj)]))
+        outcome, diag = compile_outcome(self.compile([*self.our_cmd, std, *extra, str(src), "-o", str(obj)]))
         if outcome != "accept":
             cells[CRATE_NAME] = {"verdict": outcome, "diag": diag}
         elif not obj.is_file():
@@ -625,7 +638,7 @@ class Matrix:
                 link = [refcc, *flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj), *LIBATOMIC, *LIBM]
                 p = self.compile([*link, "-o", str(d / "prog")])
                 self.linked[key] = (
-                    run_cell(self.run(d / "prog")) if p.returncode == 0
+                    run_cell(self.run(d / "prog", limit_memory=True)) if p.returncode == 0
                     else {"verdict": "link failure", "diag": compile_outcome(p)[1]}
                 )
             cells[CRATE_NAME] = self.linked[key]
@@ -770,7 +783,7 @@ def main() -> int:
             return 1
         if cases is not None:
             return 9
-        return self_diff(src, std_flags(text), compiler, flags)
+        return self_diff(src, std_flags(text) + program_flags(text), compiler, flags)
 
     refcc = os.environ["REFCC"]
     refcc_flags = shlex.split(os.environ["REFCC_FLAGS"])
@@ -784,9 +797,10 @@ def main() -> int:
         return check_diagnostics(src, src_bytes, cases, our_cmd, refcc, refcc_flags, use_cache)
 
     std = std_flags(text)
-    ref_flags = [*refcc_flags, *std, "-fuse-ld=mold", "-O0", "-g", *LIBATOMIC, *LIBM]
+    extra = program_flags(text)
+    ref_flags = [*refcc_flags, *std, "-fuse-ld=mold", "-O0", *extra, "-g", *LIBATOMIC, *LIBM]
     screen_flags = [
-        *refcc_flags, *std, "-fuse-ld=mold", "-O2", "-g",
+        *refcc_flags, *std, "-fuse-ld=mold", "-O2", *extra, "-g",
         "-fsanitize=undefined,address", "-fno-sanitize-recover=all", *LIBATOMIC, *LIBM,
     ]
     san_opts = {k: v for k, v in screen_env().items() if k.endswith("SAN_OPTIONS")}
@@ -810,7 +824,7 @@ def main() -> int:
                 return 2
             ok(f"reference cached (exit={cached['ref_st']}, screen={cached['screen']})")
         else:
-            # Build -O0 reference and -O2 sanitized UB screen; retry on timeout.
+            # Build the reference and sanitized UB screen; retry on timeout.
             for desc, flags, out_bin in (
                 ("reference compile", ref_flags, ref_bin),
                 ("reference UB screen compile", screen_flags, screen_bin),
@@ -822,7 +836,7 @@ def main() -> int:
                     cache_put(cache_key, {"status": "compile_fail", "stage": desc, "output": b64e(out)}, use_cache)
                     return 2
 
-        stage(3, f"{CRATE_NAME} compile", [*our_prefix, *std, str(src), "-o", str(obj)])
+        stage(3, f"{CRATE_NAME} compile", [*our_prefix, *std, *extra, str(src), "-o", str(obj)])
         if not obj.is_file():
             bad(f"{CRATE_NAME} compile succeeded but produced no object")
             return 3
@@ -854,7 +868,7 @@ def main() -> int:
                 "status": "ok", "ref_st": ref_st, "ref_out": b64e(ref_out),
                 "ref_err": b64e(ref_err), "screen": screen_verdict,
             }, use_cache)
-        our_st, our_out, our_err = run_binary(CRATE_NAME, our_bin)
+        our_st, our_out, our_err = run_binary(CRATE_NAME, our_bin, limit_memory=True)
 
     hdr("screen the reference for undefined behavior")
     # Reports go to stderr (the combined ASan+UBSan runtime ignores

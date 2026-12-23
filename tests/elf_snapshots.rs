@@ -311,30 +311,27 @@ fn object_attribute_errors() {
 
 #[test]
 fn fortified_glibc_wrappers() {
-    // Opt in only for this probe. Check the calls surviving inlining,
-    // without depending on glibc's full set of header definitions.
-    let bytes = compile_to_object(
-        "tests/fixtures/fortify.c",
-        &[
-            "-std=gnu17",
-            "-O2",
-            "-D_GNU_SOURCE",
-            "-D__OPTIMIZE__=1",
-            "-D_FORTIFY_SOURCE=2",
-        ],
-    );
-    let elf = render_elf(&bytes);
-    for name in ["__memcpy_chk", "__strcpy_chk"] {
-        assert!(
-            elf.contains(&format!("  {name} GLOBAL NOTYPE DEFAULT UNDEF ")),
-            "{elf}"
+    for flag in ["-O2", "-D__OPTIMIZE__=1"] {
+        let bytes = compile_to_object(
+            "tests/fixtures/fortify.c",
+            &["-std=gnu17", flag, "-D_GNU_SOURCE", "-D_FORTIFY_SOURCE=2"],
         );
-    }
-    for line in elf.lines().filter(|line| line.contains(" GLOBAL FUNC ")) {
-        assert!(
-            matches!(line.split_whitespace().next(), Some("format" | "copy")),
-            "{line}"
-        );
+        let elf = render_elf(&bytes);
+        for name in ["__memcpy_chk", "__strcpy_chk", "__snprintf_chk"] {
+            assert!(
+                elf.contains(&format!("  {name} GLOBAL NOTYPE DEFAULT UNDEF ")),
+                "{flag}: {elf}"
+            );
+        }
+        for line in elf.lines().filter(|line| line.contains(" GLOBAL FUNC ")) {
+            assert!(
+                matches!(
+                    line.split_whitespace().next(),
+                    Some("format" | "copy_str" | "copy")
+                ),
+                "{flag}: {line}"
+            );
+        }
     }
 }
 

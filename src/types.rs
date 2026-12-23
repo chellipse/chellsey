@@ -1963,6 +1963,7 @@ pub enum InlineOp {
     ObjectSize { mode: u8, dynamic: bool },
     Member(u64),
     VaArgPackLen(usize),
+    ConstantP,
 }
 
 impl InlineOp {
@@ -1970,7 +1971,7 @@ impl InlineOp {
         match self {
             Self::ObjectSize { .. } => Type::I64,
             Self::Member(_) => Type::Ptr,
-            Self::VaArgPackLen(_) => Type::I32,
+            Self::VaArgPackLen(_) | Self::ConstantP => Type::I32,
         }
     }
 }

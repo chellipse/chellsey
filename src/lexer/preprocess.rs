@@ -1296,12 +1296,10 @@ impl<'a> Preprocessor<'a> {
         } else {
             "#define __GNUC_STDC_INLINE__ 1\n"
         });
-        // __OPTIMIZE__ would enable fortified wrappers before we can
-        // propagate object sizes through their inline definitions.
         builtin.push_str(match self.optimization {
             OptimizationLevel::Disabled => "#define __NO_INLINE__ 1\n",
-            OptimizationLevel::Enabled | OptimizationLevel::Speed => "",
-            OptimizationLevel::Size => "#define __OPTIMIZE_SIZE__ 1\n",
+            OptimizationLevel::Enabled | OptimizationLevel::Speed => "#define __OPTIMIZE__ 1\n",
+            OptimizationLevel::Size => "#define __OPTIMIZE__ 1\n#define __OPTIMIZE_SIZE__ 1\n",
         });
         if let Some((pie, level)) = self.pic {
             let upper = if pie { "PIE" } else { "PIC" };

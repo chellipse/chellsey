@@ -464,7 +464,7 @@ fn verify_inst_contract(
         }
         InstKind::Call { dst, callee, args, varargs, forward_varargs } => {
             let Some(sig) = callee.sig(decls) else {
-                let Callee::Direct(id, _) = callee else {
+                let (Callee::Direct(id, _) | Callee::Symbol(id, _)) = callee else {
                     unreachable!("an indirect callee carries its signature")
                 };
                 return Err(format!("call to nonexistent declaration {id}"));
@@ -592,7 +592,7 @@ fn verify_inst_operands(
 
 fn callee_name(decls: &IdTable<FuncId, FuncDecl>, callee: &Callee) -> String {
     match callee {
-        Callee::Direct(id, _) => format!("@{}", decls[*id].name),
+        Callee::Direct(id, _) | Callee::Symbol(id, _) => format!("@{}", decls[*id].name),
         Callee::Indirect { ptr, .. } => format!("[{ptr}]"),
     }
 }

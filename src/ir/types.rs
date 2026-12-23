@@ -142,7 +142,9 @@ impl InstKind {
             | InstKind::AtomicFence { .. }
             | InstKind::StackSave { .. }
             | InstKind::Trap => ([None, None, None], &[]),
-            InstKind::Call { callee: Callee::Direct(..), args, .. } => ([None, None, None], args),
+            InstKind::Call { callee: Callee::Direct(..) | Callee::Symbol(..), args, .. } => {
+                ([None, None, None], args)
+            }
             InstKind::Call { callee: Callee::Indirect { ptr, .. }, args, .. } => {
                 ([Some(ptr), None, None], args)
             }
@@ -185,7 +187,9 @@ impl InstKind {
             | InstKind::AtomicFence { .. }
             | InstKind::StackSave { .. }
             | InstKind::Trap => ([None, None, None], &mut []),
-            InstKind::Call { callee: Callee::Direct(..), args, .. } => ([None, None, None], args),
+            InstKind::Call { callee: Callee::Direct(..) | Callee::Symbol(..), args, .. } => {
+                ([None, None, None], args)
+            }
             InstKind::Call { callee: Callee::Indirect { ptr, .. }, args, .. } => {
                 ([Some(ptr), None, None], args)
             }
@@ -342,7 +346,9 @@ impl InstKind {
             | InstKind::StackSave { .. } => Some(Type::Ptr),
             InstKind::Call { dst: None, .. } => None,
             InstKind::Call { dst: Some(_), callee, .. } => {
-                let (Callee::Direct(_, sig) | Callee::Indirect { sig, .. }) = callee;
+                let (Callee::Direct(_, sig)
+                | Callee::Symbol(_, sig)
+                | Callee::Indirect { sig, .. }) = callee;
                 sig.ret.map(|ret| agg_as_ptr(ret.ty()))
             }
             InstKind::VaArg { param, .. } => Some(agg_as_ptr(param.ty())),
@@ -621,6 +627,7 @@ pub enum InstKind {
 #[derive(Debug, Clone)]
 pub enum Callee {
     Direct(FuncId, Signature),
+    Symbol(FuncId, Signature),
     Indirect { ptr: Value, sig: Signature },
 }
 
@@ -629,7 +636,7 @@ impl Callee {
     /// exists only if its declaration does.
     pub fn sig<'a>(&'a self, decls: &'a IdTable<FuncId, FuncDecl>) -> Option<&'a Signature> {
         match self {
-            Callee::Direct(id, sig) => decls.get(*id).map(|_| sig),
+            Callee::Direct(id, sig) | Callee::Symbol(id, sig) => decls.get(*id).map(|_| sig),
             Callee::Indirect { sig, .. } => Some(sig),
         }
     }
@@ -848,7 +855,7 @@ impl Function {
             .iter()
             .flat_map(|block| &block.insts)
             .any(|inst| {
-                matches!(&inst.kind, InstKind::Call { callee: Callee::Direct(id, _), .. }
+                matches!(&inst.kind, InstKind::Call { callee: Callee::Direct(id, _) | Callee::Symbol(id, _), .. }
                 if decls.get(*id).is_some_and(|decl| decl.returns_twice))
             })
     }
@@ -1083,7 +1090,9 @@ fn fmt_inst(
                         None => f.write_str("void")?,
                     }
                     match callee {
-                        Callee::Direct(id, _) => write!(f, " @{}(", decls[*id].name)?,
+                        Callee::Direct(id, _) | Callee::Symbol(id, _) => {
+                            write!(f, " @{}(", decls[*id].name)?
+                        }
                         Callee::Indirect { ptr, .. } => write!(f, " [{ptr}](")?,
                     }
                     let fixed = sig.params.len();
@@ -1104,7 +1113,7 @@ fn fmt_inst(
                     write!(f, ")")
                 }
                 None => {
-                    let Callee::Direct(callee, _) = callee else {
+                    let (Callee::Direct(callee, _) | Callee::Symbol(callee, _)) = callee else {
                         unreachable!("an indirect callee carries its signature")
                     };
                     write!(f, "call {callee}(")?;

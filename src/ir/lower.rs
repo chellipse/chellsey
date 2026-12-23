@@ -477,6 +477,7 @@ impl Elab {
                 dst: dst.map(|d| RegId(d.0)),
                 callee: match callee {
                     hir::Callee::Direct(id, sig) => Callee::Direct(*id, sig.clone()),
+                    hir::Callee::Symbol(id, sig) => Callee::Symbol(*id, sig.clone()),
                     hir::Callee::Indirect { ptr, sig } => {
                         Callee::Indirect { ptr: value(ptr), sig: sig.clone() }
                     }

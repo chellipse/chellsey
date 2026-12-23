@@ -1396,7 +1396,9 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                     VInstKind::Call {
                         dst: dst.map(|reg| vdst(reg, &classes)),
                         callee: match callee {
-                            Callee::Direct(id, sig) => VCalflee::Direct(*id, sig.clone()),
+                            Callee::Direct(id, sig) | Callee::Symbol(id, sig) => {
+                                VCalflee::Direct(*id, sig.clone())
+                            }
                             Callee::Indirect { ptr, sig } => {
                                 VCalflee::Indirect { ptr: operand(ptr)?, sig: sig.clone() }
                             }

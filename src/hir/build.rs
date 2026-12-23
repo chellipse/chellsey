@@ -170,16 +170,7 @@ pub fn build(mut program: checked::Program) -> Program {
     let funcs = program
         .funcs()
         .iter()
-        .map(|f| {
-            function(
-                &decls,
-                &func_symbols,
-                &runtime,
-                &globals,
-                program.info().labels(),
-                f,
-            )
-        })
+        .map(|f| function(&decls, &func_symbols, &runtime, &globals, program.info(), f))
         .collect();
     // the runtime functions take the ids handed out as they were first
     // called, and only those are declared
@@ -531,12 +522,13 @@ fn function(
     func_symbols: &IdTable<FuncId, FuncId>,
     runtime: &Runtime,
     globals: &IdTable<GlobalId, GlobalDecl>,
-    labels: &IdTable<LabelId, LabelInfo>,
+    info: &checked::ProgramInfo,
     func: &checked::Function,
 ) -> Function {
     let id = func_symbols[func.id()];
     let decl = &decls[id];
-    let addr_taken_labels: Vec<LabelId> = labels
+    let addr_taken_labels: Vec<LabelId> = info
+        .labels()
         .iter()
         .filter(|(_, info)| info.func() == func.id() && info.addr_taken())
         .map(|(lid, _)| lid)
@@ -563,7 +555,8 @@ fn function(
         decls,
         func_symbols,
         runtime,
-        labels,
+        info.funcs(),
+        info.labels(),
         addr_taken_labels.clone(),
     );
 
@@ -658,6 +651,7 @@ struct FnGen<'a> {
     fenv_access: bool,
     decls: &'a IdTable<FuncId, FuncDecl>,
     func_symbols: &'a IdTable<FuncId, FuncId>,
+    checked_funcs: &'a IdTable<FuncId, checked::FuncSig>,
     runtime: &'a Runtime,
     labels: &'a IdTable<LabelId, LabelInfo>,
     locals: Vec<LocalDecl>,
@@ -690,6 +684,7 @@ impl<'a> FnGen<'a> {
         decls: &'a IdTable<FuncId, FuncDecl>,
         func_symbols: &'a IdTable<FuncId, FuncId>,
         runtime: &'a Runtime,
+        checked_funcs: &'a IdTable<FuncId, checked::FuncSig>,
         labels: &'a IdTable<LabelId, LabelInfo>,
         addr_taken_labels: Vec<LabelId>,
     ) -> Self {
@@ -697,6 +692,7 @@ impl<'a> FnGen<'a> {
             fenv_access: false,
             decls,
             func_symbols,
+            checked_funcs,
             runtime,
             labels,
             locals: Vec::new(),
@@ -2939,7 +2935,15 @@ impl<'a> FnGen<'a> {
         };
         let callee = match callee {
             checked::Callee::Direct(id, ty) => {
-                Callee::Direct(self.func_symbols[*id], lower_sig(ty))
+                let symbol = self.func_symbols[*id];
+                let sig = lower_sig(ty);
+                if !self.checked_funcs[*id].defined()
+                    && self.decls[symbol].inline == crate::types::InlineKind::InlineOnly
+                {
+                    Callee::Symbol(symbol, sig)
+                } else {
+                    Callee::Direct(symbol, sig)
+                }
             }
             checked::Callee::Indirect { ptr, ty } => {
                 Callee::Indirect { ptr: self.val(items, ptr), sig: lower_sig(ty) }
