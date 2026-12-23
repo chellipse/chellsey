@@ -24,6 +24,9 @@ module FuzzGen.CType
   , alignOf
   , decay
   , intKindOf
+  , arrayDims
+  , arrayTotal
+  , baseKindOfC
   , isPointer
   , kindSpellings
   , canonicalSpelling
@@ -221,6 +224,23 @@ intKindOf :: CType -> Maybe IntKind
 intKindOf = \case
   TInt k -> Just k
   _ -> Nothing
+
+-- | The lengths of nested array layers, outermost first ([] if not an array).
+arrayDims :: CType -> [Integer]
+arrayDims = \case
+  TArray e n -> n : arrayDims e
+  _ -> []
+
+-- | Total number of elements in an (possibly nested) array type.
+arrayTotal :: CType -> Integer
+arrayTotal = product . arrayDims
+
+-- | The integer kind at the bottom of nested pointers/arrays.
+baseKindOfC :: CType -> Maybe IntKind
+baseKindOfC = \case
+  TInt k -> Just k
+  TPtr e -> baseKindOfC e
+  TArray e _ -> baseKindOfC e
 
 isPointer :: CType -> Bool
 isPointer = \case

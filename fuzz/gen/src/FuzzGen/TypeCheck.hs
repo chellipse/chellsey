@@ -16,7 +16,7 @@ module FuzzGen.TypeCheck
   )
 where
 
-import Control.Monad (forM_, unless, when, zipWithM_)
+import Control.Monad (forM_, unless, when, zipWithM, zipWithM_)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set (Set)
@@ -86,6 +86,7 @@ infer t fenv env path (Expr _ node) = case node of
           ta <- operand i a
           case (ta, pty) of
             (TInt _, TInt _) -> Right ()
+            (TPtr ek, TPtr pk) | ek == pk -> Right ()
             _ -> bad ("call to " ++ f ++ " arg " ++ show i ++ ": cannot pass " ++ show ta ++ " to " ++ show pty)
   IncDec _ _ x -> case Map.lookup x env of
     Just (TInt k) -> Right (TInt k)
@@ -110,8 +111,31 @@ infer t fenv env path (Expr _ node) = case node of
     case ta of
       TInt _ -> Right (TInt kx)
       _ -> bad ("compound assignment of non-integer " ++ show ta ++ " to " ++ x)
+  AddrOf x -> case Map.lookup x env of
+    Just ty@(TInt _) -> Right (TPtr ty)
+    Just ty -> bad ("address-of non-scalar " ++ x ++ " of type " ++ show ty)
+    Nothing -> bad ("unbound variable " ++ x)
+  Deref a -> do
+    ta <- operand 0 a
+    case ta of
+      TPtr ty@(TInt _) -> Right ty
+      _ -> bad ("dereference of non-integer-pointer " ++ show ta)
+  Index a dims idxs -> do
+    ty0 <- case Map.lookup a env of
+      Just ty | arrayDims ty == dims && not (null dims) -> Right ty
+      Just ty -> bad ("subscript on " ++ a ++ " of type " ++ show ty ++ " (expected dims " ++ show dims ++ ")")
+      Nothing -> bad ("unbound array " ++ a)
+    when (length idxs > length dims) (bad ("too many subscripts on " ++ a))
+    tis <- zipWithM (\i idx -> operand i idx) [0 ..] idxs
+    forM_ tis $ \ti -> case ti of
+      TInt _ -> Right ()
+      _ -> bad ("non-integer array subscript " ++ show ti)
+    Right (peelDims ty0 (length idxs))
   where
     bad msg = Left (TypeError path msg)
+    peelDims ty0 0 = ty0
+    peelDims (TArray e _) n | n > 0 = peelDims e (n - 1)
+    peelDims ty0 _ = ty0
     operand i e = decay <$> infer t fenv env (path ++ [i]) e
     sizeT = TInt KULong
     isScalar = \case
@@ -162,50 +186,64 @@ checkAnnotationsWith t fenv env = go []
         Left (TypeError path ("annotated " ++ show (exprType e) ++ " but is " ++ show ty))
       zipWithM_ (\i c -> go (path ++ [i]) c) [0 ..] (children e)
 
--- | Conservative C17 6.5p2 sequencing check: returns the sets of variables
--- potentially read and written by @e@, rejecting unsequenced modifications
--- and unsequenced reads of modified variables.
-checkSequencing :: Expr -> Either String (Set String, Set String)
+-- | Conservative C17 6.5p2 sequencing check: returns @(reads, writes, readsMem)@
+-- for @e@, rejecting unsequenced modifications, unsequenced reads of modified
+-- variables, and unsequenced pointer dereferences alongside modifications.
+checkSequencing :: Expr -> Either String (Set String, Set String, Bool)
 checkSequencing (Expr _ node) = case node of
-  Var x -> Right (Set.singleton x, Set.empty)
-  Lit _ -> Right (Set.empty, Set.empty)
-  SizeofType _ -> Right (Set.empty, Set.empty)
+  Var x -> Right (Set.singleton x, Set.empty, False)
+  Lit _ -> Right (Set.empty, Set.empty, False)
+  SizeofType _ -> Right (Set.empty, Set.empty, False)
   SizeofExpr a
     | hasSideEffect a -> Left "side effect inside sizeof operand"
-    | otherwise -> Right (Set.empty, Set.empty)
-  IncDec _ _ x -> Right (Set.singleton x, Set.singleton x)
+    | otherwise -> Right (Set.empty, Set.empty, False)
+  IncDec _ _ x -> Right (Set.singleton x, Set.singleton x, False)
   Assign x a -> do
-    (ra, wa) <- checkSequencing a
+    (ra, wa, rm) <- checkSequencing a
     unless (Set.null wa) (Left ("nested side effect in rhs of assignment to " ++ x))
-    Right (ra, Set.singleton x)
+    Right (ra, Set.singleton x, rm)
   CompoundAssign x _ a -> do
-    (ra, wa) <- checkSequencing a
+    (ra, wa, rm) <- checkSequencing a
     unless (Set.null wa) (Left ("nested side effect in rhs of compound assignment to " ++ x))
-    Right (Set.insert x ra, Set.singleton x)
+    Right (Set.insert x ra, Set.singleton x, rm)
+  AddrOf _ -> Right (Set.empty, Set.empty, False)
+  Deref a -> do
+    (ra, wa, _) <- checkSequencing a
+    Right (ra, wa, True)
+  Index a _ idxs -> do
+    rws <- mapM checkSequencing idxs
+    Right (Set.insert a (Set.unions [r | (r, _, _) <- rws]), Set.unions [w | (_, w, _) <- rws], any (\(_, _, rm) -> rm) rws)
   Unary _ a -> checkSequencing a
   Cast _ a -> checkSequencing a
   Comma a b -> seqTwo a b
   Binary op a b | isLogicalOp op -> seqTwo a b
   Cond c a b -> do
-    (rc, wc) <- checkSequencing c
-    (ra, wa) <- checkSequencing a
-    (rb, wb) <- checkSequencing b
-    Right (Set.unions [rc, ra, rb], Set.unions [wc, wa, wb])
+    (rc, wc, rmc) <- checkSequencing c
+    (ra, wa, rma) <- checkSequencing a
+    (rb, wb, rmb) <- checkSequencing b
+    Right (Set.unions [rc, ra, rb], Set.unions [wc, wa, wb], rmc || rma || rmb)
   Binary _ a b -> checkUnseq [a, b]
-  Call _ args -> checkUnseq args
+  Call _ args -> do
+    (r, w, rm) <- checkUnseq args
+    -- A call may store through any pointer/array argument: model those
+    -- arguments' variables as written, so unsequenced reads or writes of
+    -- them (including other calls) are rejected.
+    let ptrVars = Set.fromList (concat [varsOf a | a <- args, isPointer (decay (exprType a))])
+    Right (r, Set.union w ptrVars, rm)
   where
     seqTwo a b = do
-      (ra, wa) <- checkSequencing a
-      (rb, wb) <- checkSequencing b
-      Right (Set.union ra rb, Set.union wa wb)
+      (ra, wa, rma) <- checkSequencing a
+      (rb, wb, rmb) <- checkSequencing b
+      Right (Set.union ra rb, Set.union wa wb, rma || rmb)
     checkUnseq es = do
       rws <- mapM checkSequencing es
-      let active = [w | (_, w) <- rws, not (Set.null w)]
+      let active = [w | (_, w, _) <- rws, not (Set.null w)]
       when (length active > 1) (Left "multiple unsequenced side-effecting operands")
-      forM_ (zip [0 :: Int ..] rws) $ \(i, (_, wi)) ->
+      forM_ (zip [0 :: Int ..] rws) $ \(i, (_, wi, _)) ->
         unless (Set.null wi) $
-          forM_ (zip [0 :: Int ..] rws) $ \(j, (rj, wj)) ->
+          forM_ (zip [0 :: Int ..] rws) $ \(j, (rj, wj, rmj)) ->
             when (i /= j) $ do
               unless (Set.disjoint wi rj) (Left "unsequenced read and modification of same variable")
               unless (Set.disjoint wi wj) (Left "unsequenced modifications of same variable")
-      Right (Set.unions (map fst rws), Set.unions (map snd rws))
+              when rmj (Left "unsequenced pointer dereference alongside modification")
+      Right (Set.unions [r | (r, _, _) <- rws], Set.unions [w | (_, w, _) <- rws], any (\(_, _, rm) -> rm) rws)

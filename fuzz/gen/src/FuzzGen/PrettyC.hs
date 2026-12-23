@@ -37,9 +37,12 @@ precedence (Expr _ n) = case n of
   Cast _ _ -> 13
   Unary _ _ -> 14
   IncDec Pre _ _ -> 14
+  AddrOf _ -> 14
+  Deref _ -> 14
   SizeofType _ -> 14
   SizeofExpr _ -> 14
   IncDec Post _ _ -> 15
+  Index {} -> 15
   Call _ _ -> 15
   Var _ -> 15
   Lit _ -> 15
@@ -95,6 +98,9 @@ raw (Expr _ node) = case node of
   IncDec Post op x -> pretty x <> pretty (incOpSymbol op)
   Assign x a -> pretty x <+> "=" <+> prettyExprAt 1 a
   CompoundAssign x op a -> pretty x <+> pretty (binOpSymbol op ++ "=") <+> prettyExprAt 1 a
+  AddrOf x -> "&" <> pretty x
+  Deref a -> "*" <> prettyExprAt 14 a
+  Index a _ idxs -> pretty a <> foldMap (brackets . prettyExpr) idxs
   where
     spaceIfSame op = \case
       Expr _ (Unary op2 _) | op == op2 && op `elem` [Neg, Plus] -> " "

@@ -14,6 +14,7 @@ module FuzzGen.Repair
   ( RepairEvent (..)
   , level1
   , level2
+  , wrapIndexSafe
   , repairExpr
   , repairExprWith
   , repairFuncNode
@@ -145,7 +146,13 @@ level2 t e@(Expr ty node) = case (ty, node) of
                         then Expr ty (Assign x (castExpr pl (binary t Shl (castExpr (unsignedOf pl) vx) n)))
                         else Expr ty (CompoundAssign x op n)
           _ -> Nothing
+  (_, Index a dims idxs)
+    | not (null dims) && length idxs <= length dims ->
+        Just (Expr ty (Index a dims (zipWith (wrapIndexSafe t) dims idxs)))
   _ -> Nothing
+
+wrapIndexSafe :: Target -> Integer -> Expr -> Expr
+wrapIndexSafe t len idx = binary t Mod (castExpr KULLong idx) (constExpr t KULLong len)
 
 -- | @b == 0 ? a : (a == MIN && b == -1) ? a : a OP b@, with both operands
 -- first converted to the common type.
@@ -184,13 +191,13 @@ repairExpr ::
   Expr ->
   Gen (Either String (Expr, [RepairEvent]))
 repairExpr t tenv venv skip e =
-  fmap (\(e', _, evs) -> (e', evs)) <$> repairExprWith t Map.empty tenv venv skip e
+  fmap (\(e', _, evs) -> (e', evs)) <$> repairExprWith t Map.empty tenv (Map.map MVInt venv) skip e
 
 repairExprWith ::
   Target ->
   FuncMap ->
   TypeEnv ->
-  ValueEnv ->
+  MemEnv ->
   Double ->
   Expr ->
   Gen (Either String (Expr, FuncMap, [RepairEvent]))

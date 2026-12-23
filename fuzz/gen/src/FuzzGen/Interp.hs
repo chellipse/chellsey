@@ -12,15 +12,22 @@
 -- order is unobservable and only short-circuiting matters.
 module FuzzGen.Interp
   ( ValueEnv
+  , MemVal (..)
+  , MemEnv
+  , EvalVal (..)
   , FuncMap
   , UBKind (..)
   , Fault (..)
+  , memEnvOf
+  , memEnvOfWith
+  , memEnvOfGlobals
   , valueEnvOf
   , eval
   , evalWith
   , evalTyped
   , evalTypedWith
   , evalStateWith
+  , evalValStateWith
   , evalStmtsWith
   )
 where
@@ -37,6 +44,21 @@ import FuzzGen.TypeCheck
 
 type ValueEnv = Map String Integer
 
+-- | Runtime storage for local objects: scalar integers, pointers to local
+-- objects, and fixed-size integer arrays.
+data MemVal
+  = MVInt Integer
+  | MVPtr String Integer
+  | MVArr (Map Integer Integer) Integer
+  deriving (Eq, Show)
+
+type MemEnv = Map String MemVal
+
+data EvalVal
+  = EVInt Integer IntKind
+  | EVPtr String Integer CType
+  deriving (Eq, Show)
+
 type FuncMap = Map String FuncDef
 
 data UBKind
@@ -47,6 +69,8 @@ data UBKind
   | ShiftCountTooLarge
   | ShiftOfNegative
   | ShiftOverflow
+  | IndexOutOfBounds
+  | PtrOutOfBounds
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 data Fault
@@ -55,145 +79,302 @@ data Fault
   | Unsupported Path String
   deriving (Eq, Show)
 
--- | Variable values: each initializer evaluated and converted to the
--- variable's type (6.7.10, as by assignment).
-valueEnvOf :: Target -> [VarDecl] -> Either String ValueEnv
-valueEnvOf t vs = Map.fromList . concat <$> mapM one vs
+-- | Object storage for a list of local declarations, evaluated in order so
+-- pointer initializers (&x, arr) can reference earlier locals. An
+-- uninitialized array's elements are absent: reading one is reported
+-- unsupported, so generation cannot silently rely on a zero.
+memEnvOf :: Target -> [VarDecl] -> Either String MemEnv
+memEnvOf t vs = snd <$> memEnvOfWith t Map.empty Map.empty vs
+
+-- | Like 'memEnvOf', over a base environment (globals, parameters), and
+-- threading it so later initializers may reference earlier declarations.
+memEnvOfWith :: Target -> TypeEnv -> MemEnv -> [VarDecl] -> Either String (TypeEnv, MemEnv)
+memEnvOfWith t te0 mem0 vs = foldM step (te0, mem0) vs
   where
-    one (VarDecl x (TypeName _ (TInt k)) (Just e) _) = case eval t Map.empty Map.empty e of
-      Right v -> Right [(x, convertTo t k v)]
-      Left f -> Left ("initializer of " ++ x ++ ": " ++ show f)
-    one _ = Right []
+    step (te, mem) (VarDecl x (TypeName _ ty) ini _) = case (ty, ini) of
+      (TInt k, Just e) -> case evalValFuel t 64 Map.empty te mem e of
+        Right (EVInt v _, mem') -> Right (Map.insert x ty te, Map.insert x (MVInt (convertTo t k v)) mem')
+        Right _ -> Left ("non-integer initializer for " ++ x)
+        Left f -> Left ("initializer of " ++ x ++ ": " ++ show f)
+      (TArray _ _, Nothing) ->
+        Right (Map.insert x ty te, Map.insert x (MVArr Map.empty (arrayTotal ty)) mem)
+      (TPtr _, Just e) -> case evalValFuel t 64 Map.empty te mem e of
+        Right (EVPtr obj off _, mem') -> Right (Map.insert x ty te, Map.insert x (MVPtr obj off) mem')
+        Right _ -> Left ("non-pointer initializer for " ++ x)
+        Left f -> Left ("initializer of " ++ x ++ ": " ++ show f)
+      _ -> Right (Map.insert x ty te, mem)
+
+-- | Object storage for globals: static storage duration, so arrays are
+-- zero-initialized. Scalars are generated with literal initializers.
+memEnvOfGlobals :: Target -> [VarDecl] -> Either String MemEnv
+memEnvOfGlobals t vs = snd <$> foldM step (Map.empty, Map.empty) vs
+  where
+    step (te, mem) vd@(VarDecl x (TypeName _ ty) ini _)
+      | TArray _ _ <- ty
+      , Nothing <- ini =
+          let total = arrayTotal ty
+              zeros = Map.fromList [(i, 0) | i <- [0 .. total - 1]]
+           in Right (Map.insert x ty te, Map.insert x (MVArr zeros total) mem)
+      | otherwise = case memEnvOfWith t te mem [vd] of
+          Right (te', mem') -> Right (te', mem')
+          Left err -> Left err
+
+valueEnvOf :: Target -> [VarDecl] -> Either String ValueEnv
+valueEnvOf t vs = do
+  mem <- memEnvOf t vs
+  Right (Map.fromList [(k, v) | (k, MVInt v) <- Map.toList mem])
 
 -- | The value of an integer expression, in range of its type.
 eval :: Target -> TypeEnv -> ValueEnv -> Expr -> Either Fault Integer
-eval t = evalWith t Map.empty
+eval t tenv venv = evalWith t Map.empty tenv (Map.map MVInt venv)
 
-evalWith :: Target -> FuncMap -> TypeEnv -> ValueEnv -> Expr -> Either Fault Integer
-evalWith t fenv tenv venv e = (\(v, _, _) -> v) <$> evalStateWith t fenv tenv venv e
+evalWith :: Target -> FuncMap -> TypeEnv -> MemEnv -> Expr -> Either Fault Integer
+evalWith t fenv tenv mem e = (\(v, _, _) -> v) <$> evalStateWith t fenv tenv mem e
 
 -- | The value and its integer kind.
 evalTyped :: Target -> TypeEnv -> ValueEnv -> Expr -> Either Fault (Integer, IntKind)
-evalTyped t = evalTypedWith t Map.empty
+evalTyped t tenv venv = evalTypedWith t Map.empty tenv (Map.map MVInt venv)
 
-evalTypedWith :: Target -> FuncMap -> TypeEnv -> ValueEnv -> Expr -> Either Fault (Integer, IntKind)
-evalTypedWith t fenv tenv venv e = (\(v, k, _) -> (v, k)) <$> evalStateWith t fenv tenv venv e
+evalTypedWith :: Target -> FuncMap -> TypeEnv -> MemEnv -> Expr -> Either Fault (Integer, IntKind)
+evalTypedWith t fenv tenv mem e = (\(v, k, _) -> (v, k)) <$> evalStateWith t fenv tenv mem e
 
-evalStateWith :: Target -> FuncMap -> TypeEnv -> ValueEnv -> Expr -> Either Fault (Integer, IntKind, ValueEnv)
-evalStateWith t = evalTypedFuel t 64
+evalStateWith :: Target -> FuncMap -> TypeEnv -> MemEnv -> Expr -> Either Fault (Integer, IntKind, MemEnv)
+evalStateWith t fenv tenv mem e = do
+  (ev, mem') <- evalValStateWith t fenv tenv mem e
+  case ev of
+    EVInt v k -> Right (v, k, mem')
+    EVPtr {} -> Left (Unsupported [] "expected integer value, got pointer")
 
-evalTypedFuel ::
+evalValStateWith :: Target -> FuncMap -> TypeEnv -> MemEnv -> Expr -> Either Fault (EvalVal, MemEnv)
+evalValStateWith t = evalValFuel t 64
+
+objLength :: MemEnv -> String -> Maybe Integer
+objLength mem obj = case Map.lookup obj mem of
+  Just (MVInt _) -> Just 1
+  Just (MVArr _ n) -> Just n
+  _ -> Nothing
+
+readMem :: Path -> MemEnv -> String -> Integer -> Either Fault Integer
+readMem path mem obj off = case Map.lookup obj mem of
+  Just (MVInt v)
+    | off == 0 -> Right v
+    | otherwise -> Left (UB path PtrOutOfBounds)
+  Just (MVArr elems n)
+    | off < 0 || off >= n -> Left (UB path PtrOutOfBounds)
+    | otherwise -> case Map.lookup off elems of
+        Just v -> Right v
+        Nothing -> Left (Unsupported path ("uninitialized element " ++ obj ++ "[" ++ show off ++ "]"))
+  _ -> Left (Unsupported path ("invalid dereference target " ++ obj))
+
+-- | Store through a pointer: the conversion kind is the pointer's pointee
+-- kind (the object may belong to a caller scope whose type environment is
+-- not in scope here).
+writeMem :: Path -> Target -> IntKind -> MemEnv -> String -> Integer -> Integer -> Either Fault MemEnv
+writeMem path t k mem obj off val = case Map.lookup obj mem of
+  Just (MVInt _)
+    | off == 0 -> Right (Map.insert obj (MVInt (convertTo t k val)) mem)
+    | otherwise -> Left (UB path PtrOutOfBounds)
+  Just (MVArr elems n)
+    | off < 0 || off >= n -> Left (UB path PtrOutOfBounds)
+    | otherwise -> Right (Map.insert obj (MVArr (Map.insert off (convertTo t k val) elems) n) mem)
+  _ -> Left (Unsupported path ("invalid write target " ++ obj))
+
+evalValFuel ::
   Target ->
   Int ->
   FuncMap ->
   TypeEnv ->
-  ValueEnv ->
+  MemEnv ->
   Expr ->
-  Either Fault (Integer, IntKind, ValueEnv)
-evalTypedFuel t fuel fenv tenv = ev []
+  Either Fault (EvalVal, MemEnv)
+evalValFuel t fuel fenv tenv = ev []
   where
     fsigs = Map.map funcSig fenv
-    ev :: Path -> ValueEnv -> Expr -> Either Fault (Integer, IntKind, ValueEnv)
-    ev path venv (Expr _ node) = case node of
-      Var x -> case (Map.lookup x tenv, Map.lookup x venv) of
-        (Just (TInt k), Just v) -> Right (v, k, venv)
-        _ -> unsupported ("no integer value for " ++ x)
+    evInt path mem e = do
+      (v, mem1) <- ev path mem e
+      case v of
+        EVInt n k -> Right (n, k, mem1)
+        EVPtr {} -> Left (Unsupported path "expected integer operand")
+    ev :: Path -> MemEnv -> Expr -> Either Fault (EvalVal, MemEnv)
+    ev path mem (Expr _ node) = case node of
+      Var x -> case (Map.lookup x tenv, Map.lookup x mem) of
+        (Just (TInt k), Just (MVInt v)) -> Right (EVInt v k, mem)
+        (Just (TPtr pty), Just (MVPtr obj off)) -> Right (EVPtr obj off pty, mem)
+        (Just (TArray ety _), Just (MVArr _ _)) -> Right (EVPtr x 0 ety, mem)
+        _ -> unsupported ("no value for " ++ x)
       Lit s -> case literalTypeOf t s of
-        Just (v, k) -> Right (v, k, venv)
+        Just (v, k) -> Right (EVInt v k, mem)
         Nothing -> unsupported ("bad constant " ++ s)
-      Unary op a -> do
-        (v, k, venv1) <- ev (path ++ [0]) venv a
-        let p = promote t k
-        (res, rk) <- case op of
-          Plus -> Right (v, p)
-          Neg -> arith p (negate v)
-          BitNot -> Right (if isSigned t p then negate v - 1 else kindMax t p - v, p)
-          LogNot -> Right (truth (v == 0))
-        Right (res, rk, venv1)
+      Unary op a -> case op of
+        LogNot -> do
+          (v, mem1) <- ev (path ++ [0]) mem a
+          case v of
+            EVInt n _ -> Right (EVInt (if n == 0 then 1 else 0) KInt, mem1)
+            EVPtr {} -> Right (EVInt 0 KInt, mem1)
+        _ -> do
+          (v, k, mem1) <- evInt (path ++ [0]) mem a
+          let p = promote t k
+          (res, rk) <- case op of
+            Plus -> Right (v, p)
+            Neg -> arith p (negate v)
+            BitNot -> Right (if isSigned t p then negate v - 1 else kindMax t p - v, p)
+          Right (EVInt res rk, mem1)
       Binary LogAnd a b -> do
-        (va, _, venv1) <- ev (path ++ [0]) venv a
-        if va == 0
-          then Right (0, KInt, venv1)
-          else (\(vb, _, venv2) -> (if vb /= 0 then 1 else 0, KInt, venv2)) <$> ev (path ++ [1]) venv1 b
+        (va, mem1) <- ev (path ++ [0]) mem a
+        if isZeroVal va
+          then Right (EVInt 0 KInt, mem1)
+          else (\(vb, mem2) -> (EVInt (if isZeroVal vb then 0 else 1) KInt, mem2)) <$> ev (path ++ [1]) mem1 b
       Binary LogOr a b -> do
-        (va, _, venv1) <- ev (path ++ [0]) venv a
-        if va /= 0
-          then Right (1, KInt, venv1)
-          else (\(vb, _, venv2) -> (if vb /= 0 then 1 else 0, KInt, venv2)) <$> ev (path ++ [1]) venv1 b
+        (va, mem1) <- ev (path ++ [0]) mem a
+        if not (isZeroVal va)
+          then Right (EVInt 1 KInt, mem1)
+          else (\(vb, mem2) -> (EVInt (if isZeroVal vb then 0 else 1) KInt, mem2)) <$> ev (path ++ [1]) mem1 b
       Binary op a b -> do
-        (va, ka, venv1) <- ev (path ++ [0]) venv a
-        (vb, kb, venv2) <- ev (path ++ [1]) venv1 b
-        (res, rk) <- binary op va ka vb kb
-        Right (res, rk, venv2)
+        (va, mem1) <- ev (path ++ [0]) mem a
+        (vb, mem2) <- ev (path ++ [1]) mem1 b
+        res <- binaryVal mem2 op va vb
+        Right (res, mem2)
       Cond c a b -> do
-        (vc, _, venv1) <- ev (path ++ [0]) venv c
-        ka <- staticKind 1 a
-        kb <- staticKind 2 b
-        let k = usualArith t ka kb
-        (v, _, venv2) <- if vc /= 0 then ev (path ++ [1]) venv1 a else ev (path ++ [2]) venv1 b
-        Right (convertTo t k v, k, venv2)
+        (vc, mem1) <- ev (path ++ [0]) mem c
+        ta <- staticTy 1 a
+        tb <- staticTy 2 b
+        case (ta, tb) of
+          (TInt ka, TInt kb) -> do
+            let k = usualArith t ka kb
+            (v, _, mem2) <- if not (isZeroVal vc) then evInt (path ++ [1]) mem1 a else evInt (path ++ [2]) mem1 b
+            Right (EVInt (convertTo t k v) k, mem2)
+          (TPtr _, TPtr _)
+            | ta == tb ->
+                if not (isZeroVal vc) then ev (path ++ [1]) mem1 a else ev (path ++ [2]) mem1 b
+          _ -> unsupported "incompatible ?: arms"
       Cast tn a -> do
-        (v, _, venv1) <- ev (path ++ [0]) venv a
+        (v, _, mem1) <- evInt (path ++ [0]) mem a
         case tnType tn of
-          TInt k -> Right (convertTo t k v, k, venv1)
+          TInt k -> Right (EVInt (convertTo t k v) k, mem1)
           ty -> unsupported ("cast to " ++ show ty)
       Comma a b -> do
-        (_, _, venv1) <- ev (path ++ [0]) venv a
-        ev (path ++ [1]) venv1 b
-      SizeofType tn -> Right (sizeOf t (tnType tn), KULong, venv)
+        (_, mem1) <- ev (path ++ [0]) mem a
+        ev (path ++ [1]) mem1 b
+      SizeofType tn -> Right (EVInt (sizeOf t (tnType tn)) KULong, mem)
       SizeofExpr a -> case inferTypeWith t fsigs tenv a of
-        Right ty -> Right (sizeOf t ty, KULong, venv)
+        Right ty -> Right (EVInt (sizeOf t ty) KULong, mem)
         Left err -> unsupported (teMessage err)
       Call fname args -> do
         when (fuel <= 0) (unsupported ("call depth limit exceeded at " ++ fname))
         fn <- maybe (unsupported ("unbound function " ++ fname)) Right (Map.lookup fname fenv)
         when (length args /= length (fnParams fn)) (unsupported ("arity mismatch in call to " ++ fname))
-        (venv1, revVals) <-
+        (mem1, revVals) <-
           foldM
-            ( \(ve, vs) (i, a) -> do
-                (v, _, ve') <- ev (path ++ [i]) ve a
-                Right (ve', v : vs)
+            ( \(m, vs) (i, a) -> do
+                (v, m') <- ev (path ++ [i]) m a
+                Right (m', v : vs)
             )
-            (venv, [])
+            (mem, [])
             (zip [0 ..] args)
-        (rv, rk) <- evalFunc t (fuel - 1) fenv fn (reverse revVals)
-        Right (rv, rk, venv1)
-      IncDec fix op x -> case (Map.lookup x tenv, Map.lookup x venv) of
-        (Just (TInt kx), Just vx) -> do
+        (rv, rk, mem2) <- evalFunc t (fuel - 1) fenv mem1 fn (reverse revVals)
+        Right (EVInt rv rk, mem2)
+      IncDec fix op x -> case (Map.lookup x tenv, Map.lookup x mem) of
+        (Just (TInt kx), Just (MVInt vx)) -> do
           let bop = if op == Inc then Add else Sub
-          (res, _) <- binary bop vx kx 1 KInt
+          (res, _) <- binaryInt bop vx kx 1 KInt
           let newV = convertTo t kx res
-              venv1 = Map.insert x newV venv
+              mem1 = Map.insert x (MVInt newV) mem
               outV = if fix == Pre then newV else vx
-          Right (outV, kx, venv1)
+          Right (EVInt outV kx, mem1)
         _ -> unsupported ("++/-- on non-integer " ++ x)
       Assign x a -> case Map.lookup x tenv of
         Just (TInt kx) -> do
-          (va, _, venv1) <- ev (path ++ [0]) venv a
+          (va, _, mem1) <- evInt (path ++ [0]) mem a
           let newV = convertTo t kx va
-          Right (newV, kx, Map.insert x newV venv1)
+          Right (EVInt newV kx, Map.insert x (MVInt newV) mem1)
         _ -> unsupported ("assignment to non-integer " ++ x)
       CompoundAssign x op a -> do
         unless (isCompoundOp op) (unsupported ("bad compound op " ++ binOpSymbol op))
-        case (Map.lookup x tenv, Map.lookup x venv) of
-          (Just (TInt kx), Just vx) -> do
-            (va, ka, venv1) <- ev (path ++ [0]) venv a
-            (res, _) <- binary op vx kx va ka
+        case (Map.lookup x tenv, Map.lookup x mem) of
+          (Just (TInt kx), Just (MVInt vx)) -> do
+            (va, ka, mem1) <- evInt (path ++ [0]) mem a
+            (res, _) <- binaryInt op vx kx va ka
             let newV = convertTo t kx res
-            Right (newV, kx, Map.insert x newV venv1)
+            Right (EVInt newV kx, Map.insert x (MVInt newV) mem1)
           _ -> unsupported ("compound assignment to non-integer " ++ x)
+      AddrOf x -> case (Map.lookup x tenv, Map.lookup x mem) of
+        (Just ty@(TInt _), Just (MVInt _)) -> Right (EVPtr x 0 ty, mem)
+        _ -> unsupported ("address-of non-scalar " ++ x)
+      Deref a -> do
+        (vp, mem1) <- ev (path ++ [0]) mem a
+        case vp of
+          EVPtr obj off (TInt ek) -> do
+            v <- readMem path mem1 obj off
+            Right (EVInt v ek, mem1)
+          _ -> unsupported "dereference of non-integer pointer"
+      Index a dims idxs -> case (Map.lookup a tenv, Map.lookup a mem) of
+        (Just ty, Just (MVArr elems total))
+          | arrayDims ty == dims && total == arrayTotal ty && length idxs <= length dims && not (null dims) -> do
+              (ivs, mem1) <-
+                foldM
+                  ( \(acc, m) (i, idx) -> do
+                      (v, _, m') <- evInt (path ++ [i]) m idx
+                      Right (v : acc, m')
+                  )
+                  ([], mem)
+                  (zip [0 ..] idxs)
+              let ivs' = reverse ivs
+              case [i | (i, d) <- zip ivs' dims, i < 0 || i >= d] of
+                _ : _ -> ub IndexOutOfBounds
+                [] ->
+                  let flat = sum [iv * product (drop (i + 1) dims) | (i, iv) <- zip [0 ..] ivs']
+                      ek = case baseKindOfC ty of
+                        Just k -> k
+                        Nothing -> KInt
+                   in if length idxs == length dims
+                        then case Map.lookup flat elems of
+                          Just v -> Right (EVInt v ek, mem1)
+                          Nothing -> unsupported ("uninitialized element " ++ a ++ " at flat offset " ++ show flat)
+                        else Right (EVPtr a flat (TInt ek), mem1)
+        _ -> unsupported ("subscript on non-array " ++ a)
       where
         unsupported msg = Left (Unsupported path msg)
         ub kind = Left (UB path kind)
         truth b = (if b then 1 else 0, KInt)
-        staticKind i x = case decay <$> inferTypeWith t fsigs tenv x of
-          Right (TInt k) -> Right k
-          _ -> Left (Unsupported (path ++ [i]) "non-integer ?: arm")
-        -- A signed result must be representable (6.5p5); unsigned wraps.
+        isZeroVal = \case
+          EVInt n _ -> n == 0
+          EVPtr {} -> False
+        staticTy i x = case decay <$> inferTypeWith t fsigs tenv x of
+          Right ty -> Right ty
+          Left err -> Left (Unsupported (path ++ [i]) (teMessage err))
         arith k v
           | isSigned t k = if inRange t k v then Right (v, k) else ub SignedOverflow
           | otherwise = Right (convertTo t k v, k)
-        binary op va ka vb kb
+        binaryVal memCur op va vb = case (va, vb) of
+          (EVInt a ka, EVInt b kb) -> uncurry EVInt <$> binaryInt op a ka b kb
+          (EVPtr obj off pty, EVInt d _)
+            | op `elem` [Add, Sub] ->
+                ptrShift memCur obj off pty (if op == Add then d else negate d)
+          (EVInt d _, EVPtr obj off pty)
+            | op == Add ->
+                ptrShift memCur obj off pty d
+          (EVPtr o1 off1 _, EVPtr o2 off2 _)
+            | op == Sub ->
+                if o1 == o2 then Right (EVInt (off1 - off2) KLong) else ub PtrOutOfBounds
+            | isComparisonOp op ->
+                if o1 == o2
+                  then Right (EVInt (if compareOp op off1 off2 then 1 else 0) KInt)
+                  else case op of
+                    -- Equality of pointers to different objects is defined
+                    -- (neither is null here, so unequal); relational
+                    -- comparison and subtraction are not.
+                    Eq -> Right (EVInt 0 KInt)
+                    Ne -> Right (EVInt 1 KInt)
+                    _ -> ub PtrOutOfBounds
+          _ -> unsupported ("binary " ++ binOpSymbol op ++ " on incompatible values")
+        ptrShift memCur obj off pty delta = case objLength memCur obj of
+          Just len
+            | off' >= 0 && off' <= len -> Right (EVPtr obj off' pty)
+            | otherwise -> ub PtrOutOfBounds
+            where
+              off' = off + delta
+          Nothing -> unsupported ("pointer arithmetic on unknown object " ++ obj)
+        binaryInt op va ka vb kb
           | isShiftOp op = shift op (convertTo t pl va) pl (convertTo t (promote t kb) vb)
           | isComparisonOp op = Right (truth (compareOp op x y))
           | otherwise = case op of
@@ -211,17 +392,10 @@ evalTypedFuel t fuel fenv tenv = ev []
             x = convertTo t c va
             y = convertTo t c vb
             pl = promote t ka
-            -- C division truncates toward zero (6.5.5p6): quot/rem. If the
-            -- quotient is unrepresentable both a/b and a%b are undefined.
             divide f
               | y == 0 = ub DivByZero
               | isSigned t c && not (inRange t c (x `quot` y)) = ub DivOverflow
               | otherwise = Right (f x y, c)
-        -- 6.5.7: the count must be in [0, width of the promoted left
-        -- operand). Left shift of a signed value must be of a nonnegative
-        -- value whose product with 2^n is representable. Right shift of a
-        -- negative value is implementation-defined; gcc shifts
-        -- arithmetically (floor division by 2^n, which shiftR is).
         shift op x k n
           | n < 0 = ub ShiftCountNegative
           | n >= toInteger (intBits t k) = ub ShiftCountTooLarge
@@ -238,46 +412,59 @@ evalTypedFuel t fuel fenv tenv = ev []
           Eq -> x == y
           _ -> x /= y
 
-evalFunc :: Target -> Int -> FuncMap -> FuncDef -> [Integer] -> Either Fault (Integer, IntKind)
-evalFunc t fuel fenv fn argVals = do
+-- | Call a helper: its parameters (integers by value, pointers referring
+-- to caller objects) and locals live in the caller's object store, whose
+-- keys are object names. Generator names are unique per function, so the
+-- callee's own bindings never shadow a caller object; on return, only
+-- caller objects are kept (writes through pointer parameters included),
+-- with any caller binding the callee deleted restored.
+evalFunc :: Target -> Int -> FuncMap -> MemEnv -> FuncDef -> [EvalVal] -> Either Fault (Integer, IntKind, MemEnv)
+evalFunc t fuel fenv callerMem fn argVals = do
+  paramList <- mapM convertParam (zip (fnParams fn) argVals)
   let paramEnv = [(p, tnType tn) | (p, tn) <- fnParams fn]
       varEnv = [(vdName v, tnType (vdTypeName v)) | v <- fnVars fn]
       tenv' = Map.fromList (paramEnv ++ varEnv)
-      paramVals = Map.fromList [(p, convertTo t k v) | ((p, TypeName _ (TInt k)), v) <- zip (fnParams fn) argVals]
-  initVals <- either (Left . Unsupported []) Right (valueEnvOf t (fnVars fn))
-  let venv0 = Map.union initVals paramVals
-  (venv1, _) <- evalStmtsFuel t fuel fenv tenv' venv0 (Just (fnName fn)) (fnBody fn)
-  (rv, _, _) <-
+  (_, localMem) <-
+    either (Left . Unsupported []) Right $
+      memEnvOfWith t (Map.fromList paramEnv) (Map.fromList paramList) (fnVars fn)
+  let mem0 = Map.union localMem callerMem
+      back mem1 = Map.union (Map.filterWithKey (\k _ -> Map.member k callerMem) mem1) callerMem
+  (mem1, _) <- evalStmtsFuel t fuel fenv tenv' mem0 (Just (fnName fn)) (fnBody fn)
+  (rv, mem2) <-
     first (wrapRet (fnName fn)) $
-      evalTypedFuel t fuel fenv tenv' venv1 (fnReturn fn)
-  case tnType (fnRet fn) of
-    TInt rk -> Right (convertTo t rk rv, rk)
-    ty -> Left (Unsupported [] ("non-integer return type " ++ show ty))
+      evalValFuel t fuel fenv tenv' mem1 (fnReturn fn)
+  case (tnType (fnRet fn), rv) of
+    (TInt rk, EVInt v _) -> Right (convertTo t rk v, rk, back mem2)
+    (ty, _) -> Left (Unsupported [] ("non-integer return type " ++ show ty))
   where
     wrapRet name = \case
       UB p k -> UBInFunc name LocReturn p k
       err -> err
+    convertParam ((p, TypeName _ pty), av) = case (pty, av) of
+      (TInt k, EVInt v _) -> Right (p, MVInt (convertTo t k v))
+      (TPtr (TInt pk), EVPtr obj off (TInt ek)) | ek == pk -> Right (p, MVPtr obj off)
+      _ -> Left (Unsupported [] ("argument type mismatch for parameter " ++ p))
 
 evalStmtsWith ::
   Target ->
   FuncMap ->
   TypeEnv ->
-  ValueEnv ->
+  MemEnv ->
   [Stmt] ->
-  Either String (ValueEnv, [Integer])
-evalStmtsWith t fenv tenv venv ss =
-  first show (evalStmtsFuel t 64 fenv tenv venv Nothing ss)
+  Either String (MemEnv, [Integer])
+evalStmtsWith t fenv tenv mem ss =
+  first show (evalStmtsFuel t 64 fenv tenv mem Nothing ss)
 
 evalStmtsFuel ::
   Target ->
   Int ->
   FuncMap ->
   TypeEnv ->
-  ValueEnv ->
+  MemEnv ->
   Maybe String ->
   [Stmt] ->
-  Either Fault (ValueEnv, [Integer])
-evalStmtsFuel t fuel fenv tenv venv0 mfn ss0 = go [] venv0 (zip [0 ..] ss0)
+  Either Fault (MemEnv, [Integer])
+evalStmtsFuel t fuel fenv tenv mem0 mfn ss0 = go [] mem0 (zip [0 ..] ss0)
   where
     wrapS f = \case
       UBInFunc fn (LocBody sp) p k | Just fn == mfn -> UBInFunc fn (LocBody (f sp)) p k
@@ -285,28 +472,68 @@ evalStmtsFuel t fuel fenv tenv venv0 mfn ss0 = go [] venv0 (zip [0 ..] ss0)
     wrapE sp = \case
       UB p k -> maybe (UB p k) (\fn -> UBInFunc fn (LocBody sp) p k) mfn
       err -> err
-    evalE sp te ve e = first (wrapE sp) (evalTypedFuel t fuel fenv te ve e)
-    go acc venv [] = Right (venv, reverse acc)
-    go acc venv ((i, s) : ss) = case s of
+    evalE sp te me e = do
+      (ev, me1) <- first (wrapE sp) (evalValFuel t fuel fenv te me e)
+      case ev of
+        EVInt v k -> Right (v, k, me1)
+        EVPtr {} -> Left (Unsupported [] "expected integer value in statement")
+    go acc mem [] = Right (mem, reverse acc)
+    go acc mem ((i, s) : ss) = case s of
       SPrint e -> do
-        (v, _, venv1) <- evalE (AtStmt i SubExpr) tenv venv e
-        go (convertTo t KULLong v : acc) venv1 ss
+        (v, _, mem1) <- evalE (AtStmt i SubExpr) tenv mem e
+        go (convertTo t KULLong v : acc) mem1 ss
       SAssign x e -> case Map.lookup x tenv of
         Just (TInt k) -> do
-          (v, _, venv1) <- evalE (AtStmt i SubExpr) tenv venv e
-          go acc (Map.insert x (convertTo t k v) venv1) ss
+          (v, _, mem1) <- evalE (AtStmt i SubExpr) tenv mem e
+          go acc (Map.insert x (MVInt (convertTo t k v)) mem1) ss
         _ -> Left (Unsupported [] ("assignment to non-integer " ++ x))
+      SIndexAssign a dims idxs e -> case (Map.lookup a tenv, Map.lookup a mem) of
+        (Just ty, Just (MVArr elems total))
+          | arrayDims ty == dims && length idxs == length dims && total == arrayTotal ty && not (null dims)
+          , Just k <- baseKindOfC ty -> do
+              (ivs, mem1) <-
+                foldM
+                  ( \(acc, m) (j, idx) -> do
+                      (iv, _, m') <- evalE (AtStmt i (SubIndexAt j)) tenv m idx
+                      Right (iv : acc, m')
+                  )
+                  ([], mem)
+                  (zip [0 ..] idxs)
+              let ivs' = reverse ivs
+              case [(j, iv) | (j, (iv, d)) <- zip [0 ..] (zip ivs' dims), iv < 0 || iv >= d] of
+                (j, _) : _ -> Left (wrapE (AtStmt i (SubIndexAt j)) (UB [] IndexOutOfBounds))
+                [] -> do
+                  (v, _, mem2) <- evalE (AtStmt i SubExpr) tenv mem1 e
+                  let flat = sum [iv * product (drop (j + 1) dims) | (j, iv) <- zip [0 ..] ivs']
+                      elems' = case Map.lookup a mem2 of
+                        Just (MVArr es _) -> es
+                        _ -> elems
+                  go acc (Map.insert a (MVArr (Map.insert flat (convertTo t k v) elems') total) mem2) ss
+        _ -> Left (Unsupported [] ("indexed assignment to non-array " ++ a))
+      SDerefAssign p e -> case (Map.lookup p tenv, Map.lookup p mem) of
+        (Just (TPtr (TInt ek)), Just (MVPtr obj off)) -> do
+          (v, _, mem1) <- evalE (AtStmt i SubExpr) tenv mem e
+          mem2 <- first (wrapE (AtStmt i SubExpr)) (writeMem [] t ek mem1 obj off v)
+          go acc mem2 ss
+        _ -> Left (Unsupported [] ("dereference assignment through non-pointer " ++ p))
+      SPtrAssign p pe -> case Map.lookup p tenv of
+        Just (TPtr pty) -> do
+          (ev, mem1) <- first (wrapE (AtStmt i SubExpr)) (evalValFuel t fuel fenv tenv mem pe)
+          case ev of
+            EVPtr obj off ty | ty == pty -> go acc (Map.insert p (MVPtr obj off) mem1) ss
+            _ -> Left (Unsupported [] ("pointer assignment type mismatch for " ++ p))
+        _ -> Left (Unsupported [] ("pointer assignment to non-pointer " ++ p))
       SIf c ts es -> do
-        (vc, _, venv1) <- evalE (AtStmt i SubCond) tenv venv c
+        (vc, _, mem1) <- evalE (AtStmt i SubCond) tenv mem c
         let (branch, mkSub) = if vc /= 0 then (ts, SubThen) else (es, SubElse)
-        (venv2, out) <- first (wrapS (AtStmt i . mkSub)) (evalStmtsFuel t fuel fenv tenv venv1 mfn branch)
-        go (reverse out ++ acc) venv2 ss
+        (mem2, out) <- first (wrapS (AtStmt i . mkSub)) (evalStmtsFuel t fuel fenv tenv mem1 mfn branch)
+        go (reverse out ++ acc) mem2 ss
       SFor iv n body -> do
         let tenv' = Map.insert iv (TInt KInt) tenv
-            step (v0, o0) iter = do
-              (v1, o1) <-
+            step (m0, o0) iter = do
+              (m1, o1) <-
                 first (wrapS (AtStmt i . SubLoop)) $
-                  evalStmtsFuel t fuel fenv tenv' (Map.insert iv (toInteger iter) v0) mfn body
-              Right (Map.delete iv v1, reverse o1 ++ o0)
-        (venv', acc') <- foldM step (venv, acc) [0 .. n - 1]
-        go acc' venv' ss
+                  evalStmtsFuel t fuel fenv tenv' (Map.insert iv (MVInt (toInteger iter)) m0) mfn body
+              Right (Map.delete iv m1, reverse o1 ++ o0)
+        (mem', acc') <- foldM step (mem, acc) [0 .. n - 1]
+        go acc' mem' ss

@@ -109,6 +109,9 @@ data Node
   | IncDec Fixity IncOp String
   | Assign String Expr
   | CompoundAssign String BinOp Expr
+  | AddrOf String
+  | Deref Expr
+  | Index String [Integer] [Expr]
   deriving (Eq, Show)
 
 data VarDecl = VarDecl
@@ -122,6 +125,9 @@ data VarDecl = VarDecl
 data Stmt
   = SPrint Expr
   | SAssign String Expr
+  | SIndexAssign String [Integer] [Expr] Expr
+  | SDerefAssign String Expr
+  | SPtrAssign String Expr
   | SIf Expr [Stmt] [Stmt]
   | SFor String Int [Stmt]
   deriving (Eq, Show)
@@ -147,6 +153,7 @@ data StmtPath = AtStmt Int StmtSub
 
 data StmtSub
   = SubExpr
+  | SubIndexAt Int
   | SubCond
   | SubThen StmtPath
   | SubElse StmtPath
@@ -179,6 +186,9 @@ children (Expr _ n) = case n of
   IncDec {} -> []
   Assign _ a -> [a]
   CompoundAssign _ _ a -> [a]
+  AddrOf _ -> []
+  Deref a -> [a]
+  Index _ _ as -> as
 
 -- | Replace the children (same count, same order as 'children').
 withChildren :: Expr -> [Expr] -> Expr
@@ -192,6 +202,8 @@ withChildren e@(Expr ty n) cs = case (n, cs) of
   (Call f old, args) | length old == length args -> Expr ty (Call f args)
   (Assign x _, [a]) -> Expr ty (Assign x a)
   (CompoundAssign x op _, [a]) -> Expr ty (CompoundAssign x op a)
+  (Deref _, [a]) -> Expr ty (Deref a)
+  (Index a dims _, as) | length dims >= length as -> Expr ty (Index a dims as)
   (_, []) -> e
   _ -> error "withChildren: arity mismatch"
 
@@ -217,6 +229,7 @@ exprSize e@(Expr _ n) = base + sum (map exprSize (children e))
   where
     base = case n of
       IncDec {} -> 2
+      AddrOf _ -> 2
       _ -> 1
 
 varsOf :: Expr -> [String]
@@ -229,6 +242,8 @@ varsOf e =
         IncDec _ _ x -> [x]
         Assign x _ -> [x]
         CompoundAssign x _ _ -> [x]
+        AddrOf x -> [x]
+        Index a _ _ -> [a]
         _ -> []
     ]
 
@@ -254,6 +269,9 @@ stmtExprs :: Stmt -> [Expr]
 stmtExprs = \case
   SPrint e -> [e]
   SAssign _ e -> [e]
+  SIndexAssign _ _ idxs e -> idxs ++ [e]
+  SDerefAssign _ e -> [e]
+  SPtrAssign _ e -> [e]
   SIf c ts es -> c : concatMap stmtExprs ts ++ concatMap stmtExprs es
   SFor _ _ body -> concatMap stmtExprs body
 
@@ -263,6 +281,9 @@ stmtVars = nub . go
     go = \case
       SPrint e -> varsOf e
       SAssign x e -> x : varsOf e
+      SIndexAssign a _ idxs e -> a : concatMap varsOf idxs ++ varsOf e
+      SDerefAssign p e -> p : varsOf e
+      SPtrAssign p e -> p : varsOf e
       SIf c ts es -> varsOf c ++ concatMap go ts ++ concatMap go es
       SFor iv _ body -> concatMap (filter (/= iv) . go) body
 
@@ -272,6 +293,9 @@ stmtWrites = nub . go
     go = \case
       SPrint e -> writesOf e
       SAssign x e -> x : writesOf e
+      SIndexAssign a _ idxs e -> a : concatMap writesOf idxs ++ writesOf e
+      SDerefAssign p e -> p : writesOf e
+      SPtrAssign p e -> p : writesOf e
       SIf c ts es -> writesOf c ++ concatMap go ts ++ concatMap go es
       SFor iv _ body -> concatMap (filter (/= iv) . go) body
 
@@ -284,11 +308,20 @@ stmtLoopVars = \case
 stmtCalls :: Stmt -> [String]
 stmtCalls = nub . concatMap callsOf . stmtExprs
 
+atMay :: [a] -> Int -> Maybe a
+atMay xs i = case drop i xs of
+  x : _ -> Just x
+  [] -> Nothing
+
 subexprAtStmts :: StmtPath -> [Stmt] -> Maybe Expr
 subexprAtStmts (AtStmt i sub) ss = case drop i ss of
   s : _ -> case (sub, s) of
     (SubExpr, SPrint e) -> Just e
     (SubExpr, SAssign _ e) -> Just e
+    (SubIndexAt j, SIndexAssign _ _ idxs _) -> idxs `atMay` j
+    (SubExpr, SIndexAssign _ _ _ e) -> Just e
+    (SubExpr, SDerefAssign _ e) -> Just e
+    (SubExpr, SPtrAssign _ e) -> Just e
     (SubCond, SIf c _ _) -> Just c
     (SubThen p, SIf _ ts _) -> subexprAtStmts p ts
     (SubElse p, SIf _ _ es) -> subexprAtStmts p es
@@ -303,6 +336,12 @@ modifyAtStmts (AtStmt i sub) f ss =
     go = \case
       SPrint e | SubExpr <- sub -> SPrint (f e)
       SAssign x e | SubExpr <- sub -> SAssign x (f e)
+      SIndexAssign a dims idxs e -> case sub of
+        SubIndexAt j -> SIndexAssign a dims [if k == j then f idx else idx | (k, idx) <- zip [0 ..] idxs] e
+        SubExpr -> SIndexAssign a dims idxs (f e)
+        _ -> SIndexAssign a dims idxs e
+      SDerefAssign p e | SubExpr <- sub -> SDerefAssign p (f e)
+      SPtrAssign p e | SubExpr <- sub -> SPtrAssign p (f e)
       SIf c ts es -> case sub of
         SubCond -> SIf (f c) ts es
         SubThen p -> SIf c (modifyAtStmts p f ts) es
