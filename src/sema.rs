@@ -5740,7 +5740,7 @@ impl Sema {
                     next = self.designate_range(
                         elem,
                         *len,
-                        offset,
+                        vec![offset],
                         lo_expr,
                         hi_expr,
                         designators,
@@ -5751,7 +5751,7 @@ impl Sema {
                 } else {
                     let index = self.designator_index(d, elem_size, *len)?;
                     let sub = offset + index * elem_size;
-                    self.designate(elem, sub, designators, item.init, &mut rest, out, true)?;
+                    self.designate(elem, vec![sub], designators, item.init, &mut rest, out)?;
                     next = index + 1;
                 }
             } else {
@@ -6100,14 +6100,13 @@ impl Sema {
                 };
                 let index = self.designate_member(
                     ty,
-                    offset,
+                    vec![offset],
                     name,
                     span,
                     designators,
                     item.init,
                     rest,
                     out,
-                    true,
                 )?;
                 next = index + 1;
                 continue;
@@ -6779,21 +6778,20 @@ impl Sema {
     }
 
     /// Initialize the member `.name` of the structure or union `ty` at
-    /// `offset` and the subobject the remaining `designators` pick out of
+    /// each offset and the subobject the remaining `designators` pick out of
     /// it; returns the member's index. A member of an anonymous member is
     /// designated through it (6.7.3.2p15), continuing inside it after.
     #[allow(clippy::too_many_arguments)]
     fn designate_member(
         &mut self,
         ty: &CType,
-        offset: u64,
+        mut offsets: Vec<u64>,
         name: String,
         span: Span,
         designators: std::vec::IntoIter<Designator>,
         init: Initializer,
         rest: &mut InitItems,
         out: &mut InitBuf,
-        fill: bool,
     ) -> Result<usize> {
         let record = ty.record().expect("a record type");
         let def = record.0.def().expect("objects are complete");
@@ -6801,13 +6799,17 @@ impl Sema {
             return Err(span.into_error(anyhow!("`{ty}` has no member named `{name}`")));
         };
         let anonymous = def.members[index].name.is_none();
-        let (mty, moffset, bits) = self.member_slot(ty, offset, index, &span, out)?;
+        let (mty, first, bits) = self.member_slot(ty, offsets[0], index, &span, out)?;
+        offsets[0] = first;
+        for offset in &mut offsets[1..] {
+            *offset = self.member_slot(ty, *offset, index, &span, out)?.1;
+        }
         if let Some(bits) = bits {
             let mut designators = designators;
             if let Some(d) = designators.next() {
                 return Err(designator_mismatch(d));
             }
-            self.init_bit_field(&mty, moffset, bits, init, &mut out.stores)?;
+            self.init_designated(&mty, offsets, Some(bits), init, rest, out)?;
             return Ok(index);
         }
         let designators = if anonymous {
@@ -6818,7 +6820,7 @@ impl Sema {
         } else {
             designators
         };
-        self.designate(&mty, moffset, designators, init, rest, out, fill)?;
+        self.designate(&mty, offsets, designators, init, rest, out)?;
         Ok(index)
     }
 
@@ -6846,32 +6848,28 @@ impl Sema {
     }
 
     /// Initialize the subobject a designation's remaining `designators` pick
-    /// out of the `ty` at `offset`, then continue brace-elided after each
+    /// out of each object, then continue brace-elided after the last
     /// designated element (6.7.10p18), as gcc and clang do for `[0][1] = a, b`.
     fn designate(
         &mut self,
         ty: &CType,
-        offset: u64,
+        mut offsets: Vec<u64>,
         mut designators: std::vec::IntoIter<Designator>,
         init: Initializer,
         rest: &mut InitItems,
         out: &mut InitBuf,
-        fill: bool,
     ) -> Result<()> {
         let Some(d) = designators.next() else {
-            return self.init_sub_buf(ty, offset, init, rest, out);
+            return self.init_designated(ty, offsets, None, init, rest, out);
         };
+        let offset = *offsets.last().unwrap();
         if ty.record().is_some() {
             let Designator::Member { name, span } = d else {
                 return Err(designator_mismatch(d));
             };
             let index =
-                self.designate_member(ty, offset, name, span, designators, init, rest, out, fill)?;
-            return if fill {
-                self.fill_record(ty, offset, index + 1, rest, out)
-            } else {
-                Ok(())
-            };
+                self.designate_member(ty, offsets, name, span, designators, init, rest, out)?;
+            return self.fill_record(ty, offset, index + 1, rest, out);
         }
         let CType::Array(elem, Some(len)) = ty.unqual_top() else {
             return Err(designator_mismatch(d));
@@ -6880,7 +6878,7 @@ impl Sema {
             let next = self.designate_range(
                 elem,
                 Some(*len),
-                offset,
+                offsets,
                 lo_expr,
                 hi_expr,
                 designators,
@@ -6888,21 +6886,15 @@ impl Sema {
                 rest,
                 out,
             )?;
-            return if fill {
-                self.fill_elided(elem, *len, offset, next, rest, out)
-            } else {
-                Ok(())
-            };
+            return self.fill_elided(elem, *len, offset, next, rest, out);
         }
         let elem_size = layout_of(elem).size;
         let index = self.designator_index(d, elem_size, Some(*len))?;
-        let sub = offset + index * elem_size;
-        self.designate(elem, sub, designators, init, rest, out, fill)?;
-        if fill {
-            self.fill_elided(elem, *len, offset, index + 1, rest, out)
-        } else {
-            Ok(())
+        for sub in &mut offsets {
+            *sub += index * elem_size;
         }
+        self.designate(elem, offsets, designators, init, rest, out)?;
+        self.fill_elided(elem, *len, offset, index + 1, rest, out)
     }
 
     /// Fold one end of an array designator (6.7.10p6) to its nonnegative
@@ -6942,18 +6934,15 @@ impl Sema {
         Ok(index)
     }
 
-    /// Initialize elements `lo..=hi` of an array at `offset` from one
-    /// initializer (GNU range designator): the initializer is designated
-    /// (and so evaluated) once for the first element, and the resulting
-    /// stores are replicated over the rest, each clearing what it replaces
-    /// (6.7.10p20). Returns one past `hi`, where brace-elided
-    /// initialization continues.
+    /// Expand a range before following the rest of the designator path.
+    /// Only the final subobjects share an initializer. Their siblings
+    /// may already have different initial values.
     #[allow(clippy::too_many_arguments)]
     fn designate_range(
         &mut self,
         elem: &CType,
         len: Option<u64>,
-        offset: u64,
+        offsets: Vec<u64>,
         lo_expr: Expr,
         hi_expr: Expr,
         designators: std::vec::IntoIter<Designator>,
@@ -6976,74 +6965,92 @@ impl Sema {
                 "array index range in initializer exceeds array bounds"
             )));
         }
-        // The initializer is evaluated once (gcc): in an automatic
-        // initializer its value is materialized into a hidden object
-        // (sequenced before the enclosing declaration like a VLA bound)
-        // and copied into each element; a static initializer is constant,
-        // so designating the first element and replicating its stores
-        // (cloned checked values) is equivalent and simpler.
+        let subs = offsets
+            .into_iter()
+            .flat_map(|off| (lo..=hi).map(move |index| off + index * elem_size))
+            .collect();
+        self.designate(elem, subs, designators, init, rest, out)?;
+        Ok(hi + 1)
+    }
+
+    fn init_designated(
+        &mut self,
+        ty: &CType,
+        offsets: Vec<u64>,
+        bits: Option<BitField>,
+        init: Initializer,
+        rest: &mut InitItems,
+        out: &mut InitBuf,
+    ) -> Result<()> {
+        if let [offset] = offsets.as_slice() {
+            return match bits {
+                Some(bits) => self.init_bit_field(ty, *offset, bits, init, &mut out.stores),
+                None => self.init_sub_buf(ty, *offset, init, rest, out),
+            };
+        }
+
+        // Build a separate template so clearing a previous initialization
+        // cannot invalidate the stores we're replicating.
+        let span = init.span().clone();
+        let mut tmp = InitBuf::default();
+        if let Some(bits) = bits {
+            self.init_bit_field(ty, 0, bits, init, &mut tmp.stores)?;
+        } else {
+            self.init_sub_buf(ty, 0, init, rest, &mut tmp)?;
+        }
+        // An automatic range evaluates its initializer once. Materialize
+        // the value before the enclosing declaration, like a VLA bound.
         if self.static_init == StaticInit::None
             && let Some((func, _)) = self.current_func.clone()
         {
             let (qual_ty, obj_ty) =
-                self.resolve_complete_object(elem.clone(), "range designator", &lo_span)?;
+                self.resolve_complete_object(ty.clone(), "range designator", &span)?;
             let obj = self
                 .info
-                .insert_local(func, String::new(), obj_ty.clone(), lo_span.clone());
+                .insert_local(func, String::new(), obj_ty.clone(), span.clone());
             self.qual_objs.insert(obj, qual_ty);
-            let mut tmp = InitBuf::default();
-            self.designate(elem, 0, designators, init, rest, &mut tmp, false)?;
-            let decl = match &obj_ty {
+            let stores = std::mem::take(&mut tmp.stores);
+            let place = Place::local(obj);
+            let (decl, value) = match obj_ty {
                 ObjectTy::Scalar(scalar) => {
-                    let mut stores = tmp.stores;
-                    match stores.pop() {
-                        Some((_, InitValue::Scalar(value))) if stores.is_empty() => {
-                            LocalDecl::scalar(obj, scalar.scalar_ty(), Some(value), lo_span.clone())
-                        }
-                        _ => unreachable!("a scalar range initializer takes one scalar store"),
-                    }
+                    let ty = scalar.scalar_ty();
+                    let mut stores = stores.into_iter();
+                    let Some((_, InitValue::Scalar(v) | InitValue::Bits(v, _))) = stores.next()
+                    else {
+                        unreachable!("a scalar range initializer takes one scalar store")
+                    };
+                    let load = ValExpr::load(place, ty, span.clone());
+                    let value = match bits {
+                        Some(bits) => InitValue::Bits(load, bits),
+                        None => InitValue::Scalar(load),
+                    };
+                    (LocalDecl::scalar(obj, ty, Some(v), span), value)
                 }
-                ObjectTy::Array { layout, .. } => {
-                    LocalDecl::array(obj, *layout, Some(tmp.stores), lo_span.clone())
-                }
-                ObjectTy::Record { layout, .. } => {
-                    LocalDecl::record(obj, *layout, Some(tmp.stores), lo_span.clone())
-                }
+                ObjectTy::Array { layout, .. } => (
+                    LocalDecl::array(obj, layout, Some(stores), span.clone()),
+                    InitValue::Agg(AggExpr::place(place, layout, span)),
+                ),
+                ObjectTy::Record { layout, .. } => (
+                    LocalDecl::record(obj, layout, Some(stores), span.clone()),
+                    InitValue::Agg(AggExpr::place(place, layout, span)),
+                ),
                 ObjectTy::RuntimeArray(_) => unreachable!("rejected as a runtime array"),
             };
             self.vla_bounds.push(decl);
-            let layout = layout_of(elem);
-            for index in lo..=hi {
-                let sub = offset + index * elem_size;
-                out.clear_subobject(elem, sub);
-                out.stores.push((
-                    sub,
-                    InitValue::Agg(AggExpr::place(Place::local(obj), layout, lo_span.clone())),
-                ));
-            }
-            return Ok(hi + 1);
+            tmp.stores.push((0, value));
         }
-        let mark = out.stores.len();
-        self.designate(
-            elem,
-            offset + lo * elem_size,
-            designators,
-            init,
-            rest,
-            out,
-            false,
-        )?;
-        let template: Vec<(u64, InitValue)> = out.stores.drain(mark..).collect();
-        for index in lo + 1..=hi {
-            let sub = offset + index * elem_size;
-            out.clear_subobject(elem, sub);
-            for (off, value) in &template {
-                out.stores
-                    .push((off + (index - lo) * elem_size, value.clone()));
+        for offset in offsets {
+            if bits.is_none() {
+                out.clear_subobject(ty, offset);
+            }
+            for &(off, size, id, member) in &tmp.unions {
+                out.unions.push((offset + off, size, id, member));
+            }
+            for (off, value) in &tmp.stores {
+                out.stores.push((offset + off, value.clone()));
             }
         }
-        out.stores.splice(mark..mark, template);
-        Ok(hi + 1)
+        Ok(())
     }
 
     /// A scalar initializer expression, converted as by assignment (6.7.10p12).
