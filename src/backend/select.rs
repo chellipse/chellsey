@@ -4831,13 +4831,28 @@ impl VFuncSel<'_> {
                     .ok_or_else(|| diag(span, "internal: reference to nonexistent global"))?;
                 let sym = g.name.clone();
                 if g.thread_local {
-                    if g.init.is_some() {
-                        code.push(MInst::LoadThreadPtr { dst: rt });
-                        code.push(MInst::AddTlsOffset { dst: rt, sym });
+                    use crate::types::TlsModel;
+                    let model = g.emission.tls_model.unwrap_or(if g.init.is_some() {
+                        TlsModel::LocalExec
                     } else {
-                        code.push(MInst::LoadThreadPtr { dst: Reg::Rcx });
-                        code.push(MInst::LoadGotTls { dst: rt, sym });
-                        code.push(MInst::Alu { op: AluOp::Add, dst: rt, src: Reg::Rcx });
+                        TlsModel::InitialExec
+                    });
+                    match model {
+                        TlsModel::LocalExec => {
+                            code.push(MInst::LoadThreadPtr { dst: rt });
+                            code.push(MInst::AddTlsOffset { dst: rt, sym });
+                        }
+                        TlsModel::InitialExec => {
+                            code.push(MInst::LoadThreadPtr { dst: Reg::Rcx });
+                            code.push(MInst::LoadGotTls { dst: rt, sym });
+                            code.push(MInst::Alu { op: AluOp::Add, dst: rt, src: Reg::Rcx });
+                        }
+                        TlsModel::Dynamic => {
+                            code.push(MInst::CallTlsDesc { sym });
+                            code.push(MInst::LoadThreadPtr { dst: Reg::Rcx });
+                            code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rax, src: Reg::Rcx });
+                            return self.store_result(*dst, Reg::Rax, code);
+                        }
                     }
                 } else if (!self.pic && g.init.is_some())
                     || (!g.weak && g.visibility.is_local_to_dso())

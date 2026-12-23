@@ -618,6 +618,8 @@ pub enum MInst {
     AddTlsOffset { dst: Reg, sym: String },
     // `mov dst, qword ptr [rip + sym@gottpoff]`: Initial-Exec TLS offset (`extern` TLS)
     LoadGotTls { dst: Reg, sym: String },
+    // The TLS descriptor call preserves all registers except the result in RAX.
+    CallTlsDesc { sym: String },
     LeaRsp { dst: Reg, offset: OutgoingOffset },
     Alu { op: AluOp, dst: Reg, src: Reg },
     Alu32 { op: AluOp, dst: Reg, src: Reg },
@@ -889,6 +891,8 @@ pub enum RelocKind {
     Abs32,
     Abs32S,
     Abs64,
+    TlsDesc,
+    TlsDescCall,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1402,6 +1406,23 @@ impl InstSink for Encoder {
                     addend: -4,
                 });
                 self.le32(0);
+            }
+            MInst::CallTlsDesc { ref sym } => {
+                self.out.extend_from_slice(&[0x48, 0x8d, 0x05]); // lea rax, [rip+disp32]
+                self.relocs.push(Reloc {
+                    offset: self.out.len(),
+                    symbol: sym.clone(),
+                    kind: RelocKind::TlsDesc,
+                    addend: -4,
+                });
+                self.le32(0);
+                self.relocs.push(Reloc {
+                    offset: self.out.len(),
+                    symbol: sym.clone(),
+                    kind: RelocKind::TlsDescCall,
+                    addend: 0,
+                });
+                self.out.extend_from_slice(&[0xff, 0x10]); // call [rax]
             }
             MInst::LeaRsp { dst, offset } => {
                 self.rex_w(dst.code(), RSP_CODE);
@@ -2121,6 +2142,12 @@ impl InstSink for AsmRenderer {
                     self.out,
                     "mov {}, qword ptr [rip + {sym}@GOTTPOFF]",
                     dst.name64()
+                );
+            }
+            MInst::CallTlsDesc { sym } => {
+                let _ = write!(
+                    self.out,
+                    "lea rax, [rip + {sym}@TLSDESC]\n    call [QWORD PTR [rax+{sym}@TLSCALL]]"
                 );
             }
             MInst::LeaRsp { dst, offset } => {

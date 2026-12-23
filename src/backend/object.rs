@@ -350,6 +350,8 @@ fn reloc_elf_type(kind: RelocKind) -> (u8, u32) {
         RelocKind::GotPcRelX => (elf::STT_NOTYPE, elf::R_X86_64_REX_GOTPCRELX),
         RelocKind::Tpoff32 => (elf::STT_TLS, elf::R_X86_64_TPOFF32),
         RelocKind::GotTpoff => (elf::STT_TLS, elf::R_X86_64_GOTTPOFF),
+        RelocKind::TlsDesc => (elf::STT_TLS, elf::R_X86_64_GOTPC32_TLSDESC),
+        RelocKind::TlsDescCall => (elf::STT_TLS, elf::R_X86_64_TLSDESC_CALL),
         RelocKind::Abs32 => (elf::STT_NOTYPE, elf::R_X86_64_32),
         RelocKind::Abs32S => (elf::STT_NOTYPE, elf::R_X86_64_32S),
         RelocKind::Abs64 => (elf::STT_NOTYPE, elf::R_X86_64_64),

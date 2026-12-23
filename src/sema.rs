@@ -7868,7 +7868,14 @@ impl Sema {
             .iter()
             .filter(|a| {
                 [
-                    "section", "alias", "retain", "common", "nocommon", "symver", "weakref",
+                    "section",
+                    "alias",
+                    "retain",
+                    "common",
+                    "nocommon",
+                    "symver",
+                    "weakref",
+                    "tls_model",
                 ]
                 .iter()
                 .any(|name| Self::is_gnu_attr(a, name))
@@ -7968,6 +7975,35 @@ impl Sema {
         let retain =
             Self::has_gnu_attr(&emission_attrs, "retain") || Self::has_gnu_attr(&attrs, "retain");
         let (weakref_attr, weak_target) = Self::weakref_attr(&emission_attrs, &attrs)?;
+        let mut tls_model = None;
+        for attr in emission_attrs
+            .iter()
+            .chain(&attrs)
+            .filter(|a| Self::is_gnu_attr(a, "tls_model"))
+        {
+            if !thread_local {
+                self.warn(
+                    attr.span.clone(),
+                    "`tls_model` attribute ignored on object without thread storage duration",
+                );
+                continue;
+            }
+            let ast::AttrArgs::StringLit(model) = &attr.args else {
+                return Err(attr
+                    .span
+                    .clone()
+                    .into_error(anyhow!("`tls_model` argument not a string")));
+            };
+            use crate::types::TlsModel;
+            tls_model = Some(match model.as_str() {
+                "local-exec" => TlsModel::LocalExec,
+                "initial-exec" => TlsModel::InitialExec,
+                "local-dynamic" | "global-dynamic" => TlsModel::Dynamic,
+                _ => return Err(attr.span.clone().into_error(anyhow!(
+                    "`tls_model` argument must be one of local-exec, initial-exec, local-dynamic, or global-dynamic"
+                ))),
+            });
+        }
         if weakref_attr && (!file_scope || storage != Some(StorageClass::Static)) {
             return Err(err(format!(
                 "weakref symbol `{name}` must have static linkage"
@@ -8030,6 +8066,7 @@ impl Sema {
             self.info.static_mut(id).emission.section =
                 self.string_attr(&emission_attrs, &attrs, "section", None)?;
             self.info.static_mut(id).emission.retain = retain;
+            self.info.static_mut(id).emission.tls_model = tls_model;
             Self::record_symvers(
                 &mut self.info.static_mut(id).emission,
                 &emission_attrs,
@@ -8208,6 +8245,7 @@ impl Sema {
         obj.emission.weakref |= weakref_attr;
         obj.emission.retain |= retain;
         obj.emission.common = common;
+        obj.emission.tls_model = tls_model.or(obj.emission.tls_model);
         Self::record_symvers(&mut obj.emission, &emission_attrs, &attrs)?;
         if self.info.statics()[id].linkage() == Linkage::Internal {
             if !spec_attrs_for_vis.is_empty() || Self::has_gnu_attr(&attrs, "visibility") {
@@ -17367,6 +17405,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "sentinel",
     "section",
     "symver",
+    "tls_model",
     "transparent_union",
     "unsequenced",
     "unused",

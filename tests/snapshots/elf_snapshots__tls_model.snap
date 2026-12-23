@@ -1,0 +1,31 @@
+---
+source: tests/elf_snapshots.rs
+expression: render_elf(& bytes)
+---
+sections:
+  .text type=PROGBITS flags=ALLOC|EXECINSTR size=129 align=16
+  .rela.text type=RELA flags=INFO_LINK size=144 align=8
+  .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
+  .eh_frame type=X86_64_UNWIND flags=ALLOC size=64 align=8
+  .rela.eh_frame type=RELA flags=INFO_LINK size=24 align=8
+  .tdata type=PROGBITS flags=WRITE|ALLOC|TLS size=16 align=4
+  .symtab type=SYMTAB flags=NONE size=168 align=8
+  .strtab type=STRTAB flags=NONE size=59 align=1
+  .shstrtab type=STRTAB flags=NONE size=76 align=1
+
+symbols:
+  .text LOCAL SECTION DEFAULT .text value=0x0 size=0
+  main GLOBAL FUNC DEFAULT .text value=0x0 size=129
+  local_exec GLOBAL TLS DEFAULT .tdata value=0x0 size=4
+  initial_exec GLOBAL TLS DEFAULT .tdata value=0x4 size=4
+  local_dynamic GLOBAL TLS DEFAULT .tdata value=0x8 size=4
+  global_dynamic GLOBAL TLS DEFAULT .tdata value=0xc size=4
+
+relocations:
+  .text+0x10 R_X86_64_TPOFF32 local_exec +0
+  .text+0x23 R_X86_64_GOTTPOFF initial_exec -4
+  .text+0x36 R_X86_64_GOTPC32_TLSDESC local_dynamic -4
+  .text+0x3a R_X86_64_TLSDESC_CALL local_dynamic +0
+  .text+0x57 R_X86_64_GOTPC32_TLSDESC global_dynamic -4
+  .text+0x5b R_X86_64_TLSDESC_CALL global_dynamic +0
+  .eh_frame+0x20 R_X86_64_PC32 .text +0

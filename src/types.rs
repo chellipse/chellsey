@@ -2083,6 +2083,7 @@ pub struct EmissionAttrs {
     pub retain: bool,
     pub used: bool,
     pub common: Option<bool>,
+    pub tls_model: Option<TlsModel>,
     pub flatten: bool,
     pub function_align: Option<u64>,
     pub temperature: Option<FunctionTemperature>,
@@ -2112,6 +2113,13 @@ impl InlineOp {
             Self::VaArgPackLen(_) | Self::ConstantP => Type::I32,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsModel {
+    LocalExec,
+    InitialExec,
+    Dynamic,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

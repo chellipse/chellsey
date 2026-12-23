@@ -93,6 +93,8 @@ fn reloc_type(ty: u32) -> String {
         elf::R_X86_64_PC32 => "R_X86_64_PC32".into(),
         elf::R_X86_64_PLT32 => "R_X86_64_PLT32".into(),
         elf::R_X86_64_GOTTPOFF => "R_X86_64_GOTTPOFF".into(),
+        elf::R_X86_64_GOTPC32_TLSDESC => "R_X86_64_GOTPC32_TLSDESC".into(),
+        elf::R_X86_64_TLSDESC_CALL => "R_X86_64_TLSDESC_CALL".into(),
         elf::R_X86_64_TPOFF32 => "R_X86_64_TPOFF32".into(),
         elf::R_X86_64_REX_GOTPCRELX => "R_X86_64_REX_GOTPCRELX".into(),
         other => format!("R_X86_64_{other}"),
@@ -231,6 +233,7 @@ elf_snapshot!(switch_jump_tables, "c_test_files/switch/table_clusters.c");
 elf_snapshot!(weak_symbols, "c_test_files/attributes/weak.c");
 elf_snapshot!(weakref, "c_test_files/attributes/weakref.c", "-O2");
 elf_snapshot!(thread_local, "c_test_files/thread_local/gnu_thread.c");
+elf_snapshot!(tls_model, "c_test_files/attributes/tls_model.c", "-O2");
 elf_snapshot!(
     static_aggregates_relocs,
     "c_test_files/storage/static_function_pointers.c"
