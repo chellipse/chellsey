@@ -1288,6 +1288,121 @@ fn format_attribute_checks_printf_and_scanf_calls() {
 }
 
 #[test]
+fn predefined_macro_families_match_gcc() {
+    // Facts about the target and the supported types must spell and
+    // value exactly what gcc predefines, for each standard mode.
+    // Out of scope: macros for unimplemented features (__DEC*/decimal
+    // floats, __BFLT16_*/bfloat16, __SIZEOF_INT128__/__BITINT_MAXWIDTH__
+    // pending __int128/_BitInt), __OPTIMIZE__ (owned elsewhere), and
+    // driver-mode macros (__pie__/__PIC__/_FORTIFY_SOURCE/…).
+    fn dump(bin: &str, std: &str) -> Option<std::collections::HashMap<String, String>> {
+        let out = Command::new(bin)
+            .args(["-dM", "-E", "-x", "c", "/dev/null"])
+            .args(["-std", std])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut map = std::collections::HashMap::new();
+        for line in text.lines() {
+            let Some(rest) = line.strip_prefix("#define ") else {
+                continue;
+            };
+            let (name, value) = match rest.split_once(' ') {
+                Some((n, v)) => (n, v.trim_end()),
+                None => (rest, ""),
+            };
+            map.insert(name.to_string(), value.to_string());
+        }
+        Some(map)
+    }
+    fn in_scope(name: &str) -> bool {
+        if name.starts_with("__DEC")
+            || name.starts_with("__BFLT16")
+            || name == "__SIZEOF_INT128__"
+            || name == "__BITINT_MAXWIDTH__"
+        {
+            return false;
+        }
+        name.starts_with("__SIZEOF_")
+            || name.ends_with("_MAX__")
+            || name.ends_with("_MIN__")
+            || name.contains("_WIDTH__")
+            || name.ends_with("_TYPE__")
+            || name.starts_with("__FLT")
+            || name.starts_with("__ATOMIC_")
+            || name.starts_with("__GCC_ATOMIC_")
+            || name.starts_with("__GCC_IEC_559")
+            || name.starts_with("__x86_64")
+            || name.starts_with("__amd64")
+            || name.starts_with("__SSE")
+            || matches!(
+                name,
+                "__MMX__"
+                    | "__MMX_WITH_SSE__"
+                    | "__FXSR__"
+                    | "__k8"
+                    | "__k8__"
+                    | "__BIGGEST_ALIGNMENT__"
+                    | "__code_model_small__"
+                    | "__GCC_ASM_FLAG_OUTPUTS__"
+                    | "__GCC_CONSTRUCTIVE_SIZE"
+                    | "__GCC_DESTRUCTIVE_SIZE"
+                    | "__GCC_HAVE_DWARF2_CFI_ASM"
+                    | "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1"
+                    | "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2"
+                    | "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4"
+                    | "__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8"
+                    | "__GNUC_EXECUTION_CHARSET_NAME"
+                    | "__GNUC_WIDE_EXECUTION_CHARSET_NAME"
+                    | "__GXX_ABI_VERSION"
+                    | "__SEG_FS"
+                    | "__SEG_GS"
+            )
+    }
+    let Some(_) = Command::new("gcc")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+    else {
+        return;
+    };
+    for std in ["gnu17", "c17", "c23"] {
+        let (Some(gcc), Some(ch)) = (dump("gcc", std), dump(env!("CARGO_BIN_EXE_chellsey"), std))
+        else {
+            continue;
+        };
+        let mut problems = Vec::new();
+        for (name, gval) in &gcc {
+            if !in_scope(name) {
+                continue;
+            }
+            match ch.get(name) {
+                None => problems.push(format!("{std}: {name} missing (gcc: {gval})")),
+                Some(cval) if cval != gval => {
+                    problems.push(format!("{std}: {name}: gcc={gval:?} ch={cval:?}"))
+                }
+                _ => {}
+            }
+        }
+        for name in ch.keys() {
+            if in_scope(name) && !gcc.contains_key(name) {
+                problems.push(format!("{std}: {name} defined by chellsey only"));
+            }
+        }
+        problems.sort();
+        assert!(
+            problems.is_empty(),
+            "macro family diffs:\n{}",
+            problems.join("\n")
+        );
+    }
+}
+
+#[test]
 fn format_and_nonnull_warnings_agree_with_gcc_over_corpus() {
     // gcc is the oracle: skip cleanly when it is unavailable.
     if Command::new("gcc").arg("--version").output().is_err() {

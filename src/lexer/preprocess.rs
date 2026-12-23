@@ -298,7 +298,6 @@ const TARGET_MACROS: &str = "\
 #define __ATOMIC_HLE_RELEASE 131072
 #define __GCC_ATOMIC_BOOL_LOCK_FREE 2
 #define __GCC_ATOMIC_CHAR_LOCK_FREE 2
-#define __GCC_ATOMIC_CHAR8_T_LOCK_FREE 2
 #define __GCC_ATOMIC_CHAR16_T_LOCK_FREE 2
 #define __GCC_ATOMIC_CHAR32_T_LOCK_FREE 2
 #define __GCC_ATOMIC_WCHAR_T_LOCK_FREE 2
@@ -455,6 +454,32 @@ const TARGET_MACROS: &str = "\
 #define __FLT128_HAS_QUIET_NAN__ 1
 #define __FLT128_IS_IEC_60559__ 1
 #define __DECIMAL_DIG__ 21
+#define __BIGGEST_ALIGNMENT__ 16
+#define __code_model_small__ 1
+#define __FLT_EVAL_METHOD_TS_18661_3__ 0
+#define __FXSR__ 1
+#define __GCC_ASM_FLAG_OUTPUTS__ 1
+#define __GCC_CONSTRUCTIVE_SIZE 64
+#define __GCC_DESTRUCTIVE_SIZE 64
+#define __GCC_HAVE_DWARF2_CFI_ASM 1
+#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_1 1
+#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_2 1
+#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_4 1
+#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_8 1
+#define __GCC_IEC_559 2
+#define __GNUC_EXECUTION_CHARSET_NAME \"UTF-8\"
+#define __GNUC_WIDE_EXECUTION_CHARSET_NAME \"UTF-32LE\"
+#define __GXX_ABI_VERSION 1021
+#define __k8 1
+#define __k8__ 1
+#define __MMX__ 1
+#define __MMX_WITH_SSE__ 1
+#define __SEG_FS 1
+#define __SEG_GS 1
+#define __SSE__ 1
+#define __SSE2__ 1
+#define __SSE2_MATH__ 1
+#define __SSE_MATH__ 1
 #define __USER_LABEL_PREFIX__
 #define __REGISTER_PREFIX__
 ";
@@ -1256,6 +1281,7 @@ impl<'a> Preprocessor<'a> {
         }
         if self.mode.std >= Std::C23 {
             builtin.push_str("#define __CHAR8_TYPE__ unsigned char\n");
+            builtin.push_str("#define __GCC_ATOMIC_CHAR8_T_LOCK_FREE 2\n");
         }
         builtin.push_str(if self.mode.gnu_inline {
             "#define __GNUC_GNU_INLINE__ 1\n"
