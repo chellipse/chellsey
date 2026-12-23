@@ -251,6 +251,38 @@ int f(void) { return explicit() + alias() + setjmp() + definition(); }
     }
 }
 
+#[test]
+fn version_and_verbose_flags_like_gcc() {
+    let s = Scratch::new("version");
+    // Configure scripts probe the compiler this way (zlib's greps
+    // `$CC -v` for "gcc" to decide on `-fPIC`); a driver that rejects
+    // the flags gets misdetected as a non-gcc compiler.
+    for flag in ["--version", "-version"] {
+        let out = chellsey(&s.0, &[flag]);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.starts_with("gcc (GCC) 16.2.0\n"), "{flag}: {stdout}");
+    }
+    for flag in ["-dumpversion", "-dumpfullversion"] {
+        let out = chellsey(&s.0, &[flag]);
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "16.2.0\n", "{flag}");
+    }
+    let out = chellsey(&s.0, &["-dumpmachine"]);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "x86_64-unknown-linux-gnu\n"
+    );
+    // `-v` alone prints the banner to stderr and exits 0...
+    let out = chellsey(&s.0, &["-v"]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("gcc version 16.2.0"), "{stderr}");
+    // ...and with an input it still compiles, banner first.
+    s.write("main.c", "int main(void) { return 42; }\n");
+    let out = chellsey(&s.0, &["-v", "-c", "main.c"]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("gcc version 16.2.0"), "{stderr}");
+    assert!(s.0.join("main.o").exists());
+}
+
 // Run the compiler in `dir`, asserting success.
 fn chellsey(dir: &Path, args: &[&str]) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_chellsey"))

@@ -136,6 +136,7 @@ struct DriverScan {
     // `-fPIC`/`-fPIE` (gcc): `(is_pie, level)`, last spelling wins.
     pic: Option<(bool, u8)>,
     freestanding: bool,
+    verbose: bool,
     no_builtin: Option<bool>,
     default_visibility: types::Visibility,
     diag: DiagOptions,
@@ -170,6 +171,32 @@ fn has_object_magic(path: &Path) -> bool {
         return false;
     };
     buf[..n.min(4)] == *b"\x7fELF" || buf[..n.min(8)] == *b"!<arch>\n"
+}
+
+// The gcc release the preprocessor claims (`__VERSION__` in
+// `lexer::preprocess`); the driver flags below answer with it, as
+// gcc's do, so configure-style probes (`$CC -v` grepped for "gcc",
+// `$CC --version`, `-dumpversion`) recognise this driver.
+const GCC_VERSION: &str = "16.2.0";
+const TARGET_TRIPLE: &str = "x86_64-unknown-linux-gnu";
+
+fn print_driver_version() {
+    println!(
+        "gcc (GCC) {GCC_VERSION}\n\
+         Copyright (C) 2026 Free Software Foundation, Inc.\n\
+         This is free software; see the source for copying conditions.  There is NO\n\
+         warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE."
+    );
+}
+
+fn print_verbose_banner(argv0: &str) {
+    eprint!(
+        "Using built-in specs.\n\
+         COLLECT_GCC={argv0}\n\
+         Target: {TARGET_TRIPLE}\n\
+         Thread model: posix\n\
+         gcc version {GCC_VERSION} (GCC) \n"
+    );
 }
 
 fn scan_error(message: String) -> ! {
@@ -278,6 +305,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         optimization: OptimizationLevel::default(),
         pic: None,
         freestanding: false,
+        verbose: false,
         no_builtin: None,
         default_visibility: types::Visibility::Default,
         diag: DiagOptions::default(),
@@ -305,6 +333,24 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         if s == "--" {
             after_dashdash = true;
             scan.args.push(arg);
+            continue;
+        }
+        // Version queries answer and exit, as gcc's do, whatever else
+        // follows them on the command line.
+        if matches!(s, "--version" | "-version") {
+            print_driver_version();
+            std::process::exit(0);
+        }
+        if matches!(s, "-dumpversion" | "-dumpfullversion") {
+            println!("{GCC_VERSION}");
+            std::process::exit(0);
+        }
+        if s == "-dumpmachine" {
+            println!("{TARGET_TRIPLE}");
+            std::process::exit(0);
+        }
+        if s == "-v" {
+            scan.verbose = true;
             continue;
         }
         // Link flags, kept in order for `cc`.
@@ -607,13 +653,25 @@ fn run() {
         optimization,
         pic,
         freestanding,
+        verbose,
         no_builtin,
         default_visibility,
         diag,
     } = scan;
     let effective_no_builtin = no_builtin.unwrap_or(freestanding);
+    let argv0 = args
+        .first()
+        .map(|a| a.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if verbose {
+        print_verbose_banner(&argv0);
+    }
     let matches = Cli::command().get_matches_from(args);
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if verbose && cli.input.is_empty() {
+        // `gcc -v` with no inputs prints the banner above and exits 0.
+        return;
+    }
     if let Some(enabled) = gnu_inline {
         if !enabled && cli.std.std == types::Std::C89 {
             scan_error("`-fno-gnu89-inline` requires C99 or later".into());
