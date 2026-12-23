@@ -301,7 +301,9 @@ fn copyable(prog: &Program, f: usize, always: bool) -> bool {
         && !decl.weak
         && !decl.returns_twice
         && (always || !sig.variadic)
-        && sig.ret.is_none_or(|ret| ret.ty() != Type::F80)
+        && sig
+            .ret
+            .is_none_or(|ret| !matches!(ret.ty(), Type::F80 | Type::I128))
         && func.slots.iter().all(|slot| slot.ty.align() <= 16)
         && !func.calls_returns_twice(&prog.decls)
         && func.label_blocks.is_empty()

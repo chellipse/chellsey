@@ -62,7 +62,7 @@ struct SwitchFrame {
     scrut: Value,
     ty: Type,
     signed: bool,
-    cases: Vec<(i64, i64, BlockId)>,
+    cases: Vec<(i128, i128, BlockId)>,
     default: Option<BlockId>,
 }
 
@@ -498,6 +498,7 @@ impl Elab {
 fn value(v: &hir::Value) -> Value {
     match v {
         hir::Value::Const(c) => Value::Const(*c),
+        hir::Value::I128Const(c) => Value::I128Const(*c),
         hir::Value::Temp(t) => Value::Reg(RegId(t.0)),
         hir::Value::FConst(x) => Value::FConst(*x),
         hir::Value::F80Const(x) => Value::F80Const(*x),

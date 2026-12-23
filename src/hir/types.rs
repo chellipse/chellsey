@@ -40,6 +40,7 @@ pub struct RegionId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Value {
     Const(i64),
+    I128Const(i128),
     Temp(TempId),
     // a floating immediate; at `f32` it holds an exactly representable value,
     // at `f80` it stands for its exact (widened) value
@@ -409,8 +410,8 @@ pub enum Item {
     // Kept as a marker item, not a structured arm: C permits case labels at
     // any statement depth inside the body (Duff's device), and execution
     // falls through markers exactly like labels.
-    Case { value: i64 },
-    CaseRange { lo: i64, hi: i64 },
+    Case { value: i128 },
+    CaseRange { lo: i128, hi: i128 },
     Default,
     Ret(Option<Value>),
 }
@@ -655,6 +656,7 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Const(c) => write!(f, "{c}"),
+            Value::I128Const(c) => write!(f, "{c}i128"),
             Value::Temp(t) => write!(f, "{t}"),
             // `{:?}` keeps the `.0` that tells `1.0` from the integer `1`
             Value::FConst(x) => write!(f, "{x:?}"),
@@ -687,7 +689,7 @@ fn fmt_inst(
         InstKind::Convert { dst, kind, val } => write!(f, "{dst} = {kind} {val}"),
         InstKind::LoadLocal { dst, local, ty, signed, volatile } => {
             let v = if *volatile { "volatile " } else { "" };
-            let ext = if ty.size() == 8 || ty.is_float() {
+            let ext = if ty.size() >= 8 || ty.is_float() {
                 ""
             } else if *signed {
                 "sext "
@@ -749,7 +751,7 @@ fn fmt_inst(
         InstKind::StackRestore { val } => write!(f, "stackrestore {val}"),
         InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
             let v = if *volatile { "volatile " } else { "" };
-            let ext = if ty.size() == 8 || ty.is_float() {
+            let ext = if ty.size() >= 8 || ty.is_float() {
                 ""
             } else if *signed {
                 "sext "
@@ -819,7 +821,7 @@ fn fmt_inst(
 }
 
 fn ext_label(ty: Type, signed: bool) -> &'static str {
-    if ty.size() == 8 {
+    if ty.size() >= 8 {
         ""
     } else if signed {
         "sext "

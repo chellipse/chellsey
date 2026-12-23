@@ -742,8 +742,11 @@ pub enum Conv {
     // to `bool`: 1 if the value is nonzero, else 0
     Test,
     // keep the low bits, extended per the target's signedness: modular for an
-    // unsigned target and, as GCC defines it, for a signed one
+    // unsigned target and, as GCC defines it, for a signed one; also used for
+    // 64 -> 128 widening (`Sext64To128` / `Zext64To128`)
     Wrap(CastKind),
+    // 128 -> <=64 narrowing: take the low 64 bits, then optional sub-64 re-extension
+    Trunc64(Option<CastKind>),
 }
 
 impl Conv {
@@ -752,6 +755,8 @@ impl Conv {
             Conv::Keep => v,
             Conv::Test => (v != 0) as i64,
             Conv::Wrap(kind) => kind.apply(v),
+            Conv::Trunc64(Some(kind)) => kind.apply(v),
+            Conv::Trunc64(None) => v,
         }
     }
 }

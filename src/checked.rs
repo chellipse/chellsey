@@ -120,7 +120,8 @@ impl ScalarTy {
                 8 => Type::I8,
                 16 => Type::I16,
                 32 => Type::I32,
-                _ => Type::I64,
+                64 => Type::I64,
+                _ => Type::I128,
             },
             Self::Ptr => Type::Ptr,
             Self::Float | Self::Float32 => Type::F32,
@@ -152,6 +153,35 @@ impl ScalarTy {
     /// 6.3.1.2, 6.3.1.3, 6.3.2.3). Conversions involving a floating type
     /// (6.3.1.4, 6.3.1.5) are not bit reductions; hir-gen lowers them.
     pub fn conversion(self, to: Self) -> Conv {
+        if matches!(to, Self::Int(IntTy::Bool)) {
+            return if self == to { Conv::Keep } else { Conv::Test };
+        }
+        let from_128 = matches!(self, Self::Int(i) if i.bits() == 128);
+        let to_128 = matches!(to, Self::Int(i) if i.bits() == 128);
+        match (from_128, to_128) {
+            (true, true) => return Conv::Keep,
+            (false, true) => {
+                // On x86-64 GCC, casting a 64-bit pointer to 128-bit integer sign-extends it.
+                let signed = matches!(self, Self::Ptr) || self.is_signed();
+                return Conv::Wrap(if signed {
+                    crate::types::CastKind::Sext64To128
+                } else {
+                    crate::types::CastKind::Zext64To128
+                });
+            }
+            (true, false) => {
+                let narrow = match to {
+                    Self::Ptr => None,
+                    Self::Int(i) => match i.wrap() {
+                        Conv::Wrap(k) => Some(k),
+                        _ => None,
+                    },
+                    _ => unreachable!("float conversions have no `Conv`"),
+                };
+                return Conv::Trunc64(narrow);
+            }
+            (false, false) => {}
+        }
         let from = match self {
             Self::Int(i) => i,
             Self::Ptr => IntTy::ULong,

@@ -490,6 +490,7 @@ enum Lat {
 fn same(a: Scalar, b: Scalar) -> bool {
     match (a, b) {
         (Scalar::Int(a), Scalar::Int(b)) => a == b,
+        (Scalar::Int128(a), Scalar::Int128(b)) => a == b,
         (Scalar::Float(a), Scalar::Float(b)) => a.to_bits() == b.to_bits(),
         _ => false,
     }
@@ -506,6 +507,7 @@ fn meet(a: Lat, b: Lat) -> Lat {
 fn lat_of(v: &Value, lat: &[Lat]) -> Lat {
     match *v {
         Value::Const(c) => Lat::Const(Scalar::Int(c)),
+        Value::I128Const(c) => Lat::Const(Scalar::Int128(c)),
         Value::FConst(x) => Lat::Const(Scalar::Float(x)),
         Value::F80Const(_) | Value::F128Const(_) => Lat::Bottom,
         Value::Reg(r) => lat[r.0 as usize],
@@ -535,8 +537,17 @@ fn transfer(inst: &Inst, lat: &[Lat]) -> Lat {
         })
         .collect();
     let folded = match (kind, c.as_slice()) {
+        (InstKind::IBin { op, ty: Type::I128, .. }, &[Scalar::Int128(a), Scalar::Int128(b)]) => {
+            op.eval_128(a, b).map(Scalar::Int128)
+        }
+        (InstKind::IBin { op, ty: Type::I128, .. }, &[Scalar::Int128(a), Scalar::Int(b)]) => {
+            op.eval_128(a, i128::from(b)).map(Scalar::Int128)
+        }
         (InstKind::IBin { op, .. }, &[Scalar::Int(a), Scalar::Int(b)]) => {
             op.eval(a, b).map(Scalar::Int)
+        }
+        (InstKind::ICmp { pred, ty: Type::I128, .. }, &[Scalar::Int128(a), Scalar::Int128(b)]) => {
+            Some(Scalar::Int(i64::from(pred.eval_128(a, b))))
         }
         (InstKind::ICmp { pred, .. }, &[Scalar::Int(a), Scalar::Int(b)]) => {
             Some(Scalar::Int(i64::from(pred.eval(a, b))))
@@ -653,7 +664,8 @@ impl Sccp {
             },
             Terminator::Switch { scrut, .. } => match lat_of(scrut, &self.lat) {
                 Lat::Top => return,
-                Lat::Const(Scalar::Int(v)) => term.switch_edge(v),
+                Lat::Const(Scalar::Int(v)) => term.switch_edge(i128::from(v)),
+                Lat::Const(Scalar::Int128(v)) => term.switch_edge(v),
                 _ => None,
             },
         };
@@ -677,6 +689,7 @@ impl Sccp {
 fn rewrite_constants(func: &mut Function, lat: &[Lat], executable: &[bool]) {
     let constant = |r: RegId| match lat.get(r.0 as usize) {
         Some(Lat::Const(Scalar::Int(c))) => Some(Value::Const(*c)),
+        Some(Lat::Const(Scalar::Int128(c))) => Some(Value::I128Const(*c)),
         Some(Lat::Const(Scalar::Float(x))) => Some(Value::FConst(*x)),
         _ => None,
     };
@@ -700,7 +713,8 @@ fn rewrite_constants(func: &mut Function, lat: &[Lat], executable: &[bool]) {
                 _ => None,
             },
             Terminator::Switch { scrut, .. } => match lat_of(scrut, lat) {
-                Lat::Const(Scalar::Int(v)) => block.term.switch_edge(v),
+                Lat::Const(Scalar::Int(v)) => block.term.switch_edge(i128::from(v)),
+                Lat::Const(Scalar::Int128(v)) => block.term.switch_edge(v),
                 _ => None,
             },
             _ => None,
@@ -859,6 +873,7 @@ enum Simpler {
 fn scalar_value(s: Scalar) -> Value {
     match s {
         Scalar::Int(c) => Value::Const(c),
+        Scalar::Int128(c) => Value::I128Const(c),
         Scalar::Float(x) => Value::FConst(x),
     }
 }
@@ -927,6 +942,37 @@ fn simplify_inst(
     let keep = |v: &Value| Some(Simpler::Value(*v));
     let zero = Some(Simpler::Value(Value::Const(0)));
     match kind {
+        InstKind::IBin { op, lhs, rhs, ty: Type::I128, .. } => {
+            let int128 = |v: &Value| match v {
+                Value::I128Const(c) => Some(*c),
+                _ => None,
+            };
+            let (l, r) = (int128(lhs), int128(rhs));
+            let same = matches!(lhs, Value::Reg(_)) && same_value(lhs, rhs);
+            let zero128 = Some(Simpler::Value(Value::I128Const(0)));
+            match op {
+                IBinOp::Add | IBinOp::Or | IBinOp::Xor if r == Some(0) => keep(lhs),
+                IBinOp::Add | IBinOp::Or | IBinOp::Xor if l == Some(0) => keep(rhs),
+                IBinOp::Sub if r == Some(0) => keep(lhs),
+                IBinOp::Sub | IBinOp::Xor if same => zero128,
+                IBinOp::And | IBinOp::Or if same => keep(lhs),
+                IBinOp::Mul if r == Some(1) => keep(lhs),
+                IBinOp::Mul if l == Some(1) => keep(rhs),
+                IBinOp::Mul | IBinOp::And if l == Some(0) || r == Some(0) => zero128,
+                IBinOp::And if r == Some(-1) => keep(lhs),
+                IBinOp::And if l == Some(-1) => keep(rhs),
+                IBinOp::Or if l == Some(-1) || r == Some(-1) => keep(&Value::I128Const(-1)),
+                IBinOp::Shl | IBinOp::AShr | IBinOp::LShr
+                    if int(rhs).is_some_and(|c| c & 127 == 0) =>
+                {
+                    keep(lhs)
+                }
+                IBinOp::Shl | IBinOp::AShr | IBinOp::LShr if l == Some(0) => zero128,
+                IBinOp::SDiv | IBinOp::UDiv if r == Some(1) => keep(lhs),
+                IBinOp::SRem | IBinOp::URem if r == Some(1) => zero128,
+                _ => None,
+            }
+        }
         InstKind::IBin { op, lhs, rhs, .. } => {
             let (l, r) = (int(lhs), int(rhs));
             let same = matches!(lhs, Value::Reg(_)) && same_value(lhs, rhs);
@@ -1099,6 +1145,9 @@ fn removable(inst: &Inst, slots: &[Slot]) -> bool {
             InstKind::IBin { op, rhs: Value::Const(c), .. } => {
                 *c != 0 && !(matches!(op, IBinOp::SDiv | IBinOp::SRem) && *c == -1)
             }
+            InstKind::IBin { op, rhs: Value::I128Const(c), .. } => {
+                *c != 0 && !(matches!(op, IBinOp::SDiv | IBinOp::SRem) && *c == -1)
+            }
             _ => false,
         },
         Effect::Read => {
@@ -1227,7 +1276,10 @@ fn fold_branches(func: &mut Function) -> bool {
     for block in &mut func.blocks {
         let taken = match &block.term {
             Terminator::CondBr { cond: Value::Const(c), .. } => Some(usize::from(*c == 0)),
-            Terminator::Switch { scrut: Value::Const(v), .. } => block.term.switch_edge(*v),
+            Terminator::Switch { scrut: Value::Const(v), .. } => {
+                block.term.switch_edge(i128::from(*v))
+            }
+            Terminator::Switch { scrut: Value::I128Const(v), .. } => block.term.switch_edge(*v),
             Terminator::CondBr { .. } | Terminator::Switch { .. } => {
                 let mut edges = block.term.edges();
                 let first = edges.next().expect("a branch has edges");

@@ -1196,7 +1196,7 @@ mod tests {
                     scrut: Value::Const(0),
                     ty: Type::I64,
                     signed: true,
-                    cases: (0..1 + rng.below(4) as i64)
+                    cases: (0..1 + rng.below(4) as i128)
                         .map(|v| (v, v, BlockCall::new(b(rng.below(n) as u32))))
                         .collect(),
                     default: BlockCall::new(b(rng.below(n) as u32)),

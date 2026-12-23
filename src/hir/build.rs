@@ -252,6 +252,50 @@ fn libgcc_complex_decl(op: FBinOp, real: ScalarTy) -> FuncDecl {
     )
 }
 
+fn libgcc_int128_div_decl(op: IBinOp) -> FuncDecl {
+    let name = match op {
+        IBinOp::SDiv => "__divti3",
+        IBinOp::UDiv => "__udivti3",
+        IBinOp::SRem => "__modti3",
+        IBinOp::URem => "__umodti3",
+        _ => unreachable!("only 128-bit div/rem use libgcc helpers"),
+    };
+    let i128_p = AbiParam::wide(Type::I128).expect("i128 is a wide ABI slot");
+    external_decl(
+        name,
+        Signature {
+            params: vec![i128_p, i128_p],
+            ret: Some(i128_p),
+            variadic: false,
+        },
+    )
+}
+
+fn libgcc_int128_float_decl(from: ScalarTy, to: ScalarTy) -> FuncDecl {
+    let fcode = |ty: ScalarTy| match ty {
+        ScalarTy::Float | ScalarTy::Float32 => "sf",
+        ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => "df",
+        ScalarTy::LongDouble | ScalarTy::Float64x => "xf",
+        ScalarTy::Float128 => "tf",
+        _ => unreachable!("expected floating scalar type"),
+    };
+    let name = if from.is_float() {
+        let uns = if to.is_signed() { "" } else { "uns" };
+        format!("__fix{uns}{}ti", fcode(from))
+    } else {
+        let uns = if from.is_signed() { "" } else { "un" };
+        format!("__float{uns}ti{}", fcode(to))
+    };
+    external_decl(
+        &name,
+        Signature {
+            params: vec![abi_param(from)],
+            ret: Some(abi_param(to)),
+            variadic: false,
+        },
+    )
+}
+
 // An atomic object whose size is not 1, 2, 4 or 8 bytes is accessed
 // through libatomic's generic entry points, as gcc does on x86-64 (16
 // bytes included: no `cmpxchg16b` without `-mcx16`). Each takes the
@@ -353,7 +397,8 @@ fn abi_param(ty: ScalarTy) -> AbiParam {
                 8 => AbiParam::narrow(NarrowInt::I8, sign),
                 16 => AbiParam::narrow(NarrowInt::I16, sign),
                 32 => AbiParam::narrow(NarrowInt::I32, sign),
-                _ => AbiParam::i64(),
+                64 => AbiParam::i64(),
+                _ => AbiParam::wide(Type::I128).expect("i128 is a wide ABI slot"),
             }
         }
     }
@@ -592,6 +637,7 @@ fn function(
             items.push(Item::Ret(Some(addr)));
         }
         Some(ret) if ret.ty().is_float() => items.push(Item::Ret(Some(Value::FConst(0.0)))),
+        Some(ret) if ret.ty() == Type::I128 => items.push(Item::Ret(Some(Value::I128Const(0)))),
         Some(_) => items.push(Item::Ret(Some(Value::Const(0)))),
         None => {}
     }
@@ -675,6 +721,7 @@ struct FnGen<'a> {
     // a float-typed binop result not yet narrowed to binary16, which
     // conversions out of `_Float16` must not re-extend.
     excess_floats: FxHashSet<TempId>,
+    switch_tys: Vec<Type>,
     next_temp: u32,
     next_region: u32,
 }
@@ -708,6 +755,7 @@ impl<'a> FnGen<'a> {
             switch_cleanups: IdMap::new(),
             addr_taken_labels,
             excess_floats: FxHashSet::default(),
+            switch_tys: Vec::new(),
             next_temp: 0,
             next_region: 0,
         }
@@ -1803,22 +1851,35 @@ impl<'a> FnGen<'a> {
         conv: Conv,
         span: &Span,
     ) -> Value {
-        if let Value::Const(c) = val {
-            return Value::Const(conv.apply(c));
+        match (val, conv) {
+            (Value::Const(c), Conv::Wrap(CastKind::Sext64To128)) => {
+                return Value::I128Const(i128::from(c));
+            }
+            (Value::Const(c), Conv::Wrap(CastKind::Zext64To128)) => {
+                return Value::I128Const(i128::from(c as u64));
+            }
+            (Value::Const(c), _) => return Value::Const(conv.apply(c)),
+            (Value::I128Const(c), Conv::Keep) => return Value::I128Const(c),
+            (Value::I128Const(c), Conv::Test) => return Value::Const(i64::from(c != 0)),
+            (Value::I128Const(c), Conv::Trunc64(None)) => return Value::Const(c as i64),
+            (Value::I128Const(c), Conv::Trunc64(Some(kind))) => {
+                return Value::Const(kind.apply(c as i64));
+            }
+            _ => {}
         }
         match conv {
             Conv::Keep => val,
             Conv::Test => {
                 let dst = self.new_temp();
+                let mty = src_ty.machine_ty();
+                let zero = if mty == Type::I128 {
+                    Value::I128Const(0)
+                } else {
+                    Value::Const(0)
+                };
                 self.emit(
                     items,
-                    InstKind::ICmp {
-                        dst,
-                        pred: IPred::Ne,
-                        lhs: val,
-                        rhs: Value::Const(0),
-                        ty: src_ty.machine_ty(),
-                    },
+                    InstKind::ICmp { dst, pred: IPred::Ne, lhs: val, rhs: zero, ty: mty },
                     span,
                 );
                 Value::Temp(dst)
@@ -1827,6 +1888,25 @@ impl<'a> FnGen<'a> {
                 let dst = self.new_temp();
                 self.emit(items, InstKind::Convert { dst, kind, val }, span);
                 Value::Temp(dst)
+            }
+            Conv::Trunc64(narrow) => {
+                let dst = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::Convert { dst, kind: CastKind::Trunc128To64, val },
+                    span,
+                );
+                if let Some(kind) = narrow {
+                    let dst2 = self.new_temp();
+                    self.emit(
+                        items,
+                        InstKind::Convert { dst: dst2, kind, val: Value::Temp(dst) },
+                        span,
+                    );
+                    Value::Temp(dst2)
+                } else {
+                    Value::Temp(dst)
+                }
             }
         }
     }
@@ -1867,6 +1947,50 @@ impl<'a> FnGen<'a> {
         }
         if to == ScalarTy::Float16 || from == ScalarTy::Float16 {
             return self.convert_float16(items, val, from, to, span);
+        }
+        if from.machine_ty() == Type::I128 || to.machine_ty() == Type::I128 {
+            if !self.fenv_access
+                && let Value::I128Const(c) = val
+            {
+                return match to {
+                    ScalarTy::LongDouble | ScalarTy::Float64x => {
+                        let neg = from.is_signed() && c < 0;
+                        let mag = if neg { c.unsigned_abs() } else { c as u128 };
+                        Value::F80Const(F80::from_int128(neg, mag))
+                    }
+                    ScalarTy::Float | ScalarTy::Float32 => {
+                        Value::FConst(f64::from(if from.is_signed() {
+                            c as f32
+                        } else {
+                            c as u128 as f32
+                        }))
+                    }
+                    ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => {
+                        Value::FConst(if from.is_signed() {
+                            c as f64
+                        } else {
+                            c as u128 as f64
+                        })
+                    }
+                    _ => unreachable!("non-float target on i128 float convert"),
+                };
+            }
+            let decl = libgcc_int128_float_decl(from, to);
+            let sig = decl.sig.clone();
+            let id = self.runtime.id(decl);
+            let dst = self.new_temp();
+            self.emit(
+                items,
+                InstKind::Call {
+                    dst: Some(dst),
+                    callee: Callee::Direct(id, sig),
+                    args: vec![val],
+                    varargs: Vec::new(),
+                    forward_varargs: false,
+                },
+                span,
+            );
+            return Value::Temp(dst);
         }
         let u64_ty = |ty: ScalarTy| matches!(ty.int(), Some(i) if i.bits() == 64 && !i.is_signed());
         let kind = match (from.is_float(), to) {
@@ -1970,13 +2094,13 @@ impl<'a> FnGen<'a> {
                 mode: FpMode::Strict,
             }
         } else {
-            InstKind::ICmp {
-                dst,
-                pred: IPred::Ne,
-                lhs: val,
-                rhs: Value::Const(0),
-                ty: ty.machine_ty(),
-            }
+            let mty = ty.machine_ty();
+            let zero = if mty == Type::I128 {
+                Value::I128Const(0)
+            } else {
+                Value::Const(0)
+            };
+            InstKind::ICmp { dst, pred: IPred::Ne, lhs: val, rhs: zero, ty: mty }
         };
         self.emit(items, kind, span);
         Value::Temp(dst)
@@ -1994,10 +2118,10 @@ impl<'a> FnGen<'a> {
     }
 
     /// A controlling expression's value for an `If` region, which branches
-    /// on an integer being nonzero: a floating one is tested first.
+    /// on an integer being nonzero: a floating or 128-bit one is tested first.
     fn cond_val(&mut self, items: &mut Vec<Item>, e: &ValExpr) -> Value {
         let v = self.val(items, e);
-        if e.ty().is_float() {
+        if e.ty().is_float() || e.ty().machine_ty() == Type::I128 {
             self.test_nonzero(items, v, e.ty(), e.span())
         } else {
             v
@@ -2015,17 +2139,34 @@ impl<'a> FnGen<'a> {
         ty: ScalarTy,
         span: &Span,
     ) -> Value {
+        let mty = ty.machine_ty();
+        if mty == Type::I128
+            && matches!(
+                op,
+                IBinOp::SDiv | IBinOp::UDiv | IBinOp::SRem | IBinOp::URem
+            )
+        {
+            let decl = libgcc_int128_div_decl(op);
+            let sig = decl.sig.clone();
+            let id = self.runtime.id(decl);
+            let dst = self.new_temp();
+            self.emit(
+                items,
+                InstKind::Call {
+                    dst: Some(dst),
+                    callee: Callee::Direct(id, sig),
+                    args: vec![lhs, rhs],
+                    varargs: Vec::new(),
+                    forward_varargs: false,
+                },
+                span,
+            );
+            return Value::Temp(dst);
+        }
         let dst = self.new_temp();
         self.emit(
             items,
-            InstKind::IBin {
-                dst,
-                op,
-                lhs,
-                rhs,
-                ty: ty.machine_ty(),
-                flags: UbFlags::default(),
-            },
+            InstKind::IBin { dst, op, lhs, rhs, ty: mty, flags: UbFlags::default() },
             span,
         );
         self.apply_conv(items, Value::Temp(dst), ty, ty.wrap(), span)
@@ -2615,11 +2756,13 @@ impl<'a> FnGen<'a> {
                 items.push(Item::IndirectGoto { target, targets: Vec::new() });
             }
             StmtKind::Label { kind, body } => {
+                let is_128 = self.switch_tys.last() == Some(&Type::I128);
+                let norm = |v: i128| if is_128 { v } else { i128::from(v as i64) };
                 let item = match kind {
                     LabelKind::Named(label) => Item::Label(*label),
-                    LabelKind::Case(value) => Item::Case { value: *value as i64 },
+                    LabelKind::Case(value) => Item::Case { value: norm(*value) },
                     LabelKind::CaseRange(lo, hi) => {
-                        Item::CaseRange { lo: *lo as i64, hi: *hi as i64 }
+                        Item::CaseRange { lo: norm(*lo), hi: norm(*hi) }
                     }
                     LabelKind::Default => Item::Default,
                 };
@@ -2728,12 +2871,15 @@ impl<'a> FnGen<'a> {
         self.switch_regions.insert(id, switch_id);
         self.switch_vlas.insert(id, self.vla_live.len());
         self.switch_cleanups.insert(id, self.cleanup_live.len());
+        let switch_ty = disc.ty().machine_ty();
+        self.switch_tys.push(switch_ty);
         let mut bi = Vec::new();
         self.stmt(&mut bi, body);
+        self.switch_tys.pop();
         items.push(Item::Region(Region {
             id: switch_id,
             kind: RegionKind::Switch {
-                ty: disc.ty().machine_ty(),
+                ty: switch_ty,
                 signed: disc.ty().is_signed(),
                 scrut,
                 body: bi,
@@ -3002,7 +3148,13 @@ impl<'a> FnGen<'a> {
         let span = e.span();
         let ty = e.ty();
         match e.kind() {
-            ValExprKind::IntLit(v) => Value::Const(*v as i64),
+            ValExprKind::IntLit(v) => {
+                if ty.machine_ty() == Type::I128 {
+                    Value::I128Const(*v)
+                } else {
+                    Value::Const(*v as i64)
+                }
+            }
             ValExprKind::FloatLit(v) => Value::FConst(*v),
             ValExprKind::LongDoubleLit(v) => Value::F80Const(*v),
             ValExprKind::Float128Lit(b) => Value::F128Const(*b),
@@ -3133,12 +3285,23 @@ impl<'a> FnGen<'a> {
             }
             ValExprKind::IntUn { op, expr } => {
                 let v = self.val(items, expr);
+                let is_128 = ty.machine_ty() == Type::I128;
                 match op {
                     IntUnOp::Neg => {
-                        self.emit_int_bin(items, IBinOp::Sub, Value::Const(0), v, ty, span)
+                        let zero = if is_128 {
+                            Value::I128Const(0)
+                        } else {
+                            Value::Const(0)
+                        };
+                        self.emit_int_bin(items, IBinOp::Sub, zero, v, ty, span)
                     }
                     IntUnOp::BitNot => {
-                        self.emit_int_bin(items, IBinOp::Xor, v, Value::Const(-1), ty, span)
+                        let ones = if is_128 {
+                            Value::I128Const(-1)
+                        } else {
+                            Value::Const(-1)
+                        };
+                        self.emit_int_bin(items, IBinOp::Xor, v, ones, ty, span)
                     }
                 }
             }
@@ -3149,30 +3312,35 @@ impl<'a> FnGen<'a> {
                 }
                 let dst = self.new_temp();
                 // `!x` is `x == 0` (6.5.4.3p5): false for a NaN
+                let mty = expr.ty().machine_ty();
                 let kind = if expr.ty().is_float() {
                     InstKind::FCmp {
                         dst,
                         pred: FPred::OEq,
                         lhs: v,
                         rhs: Value::FConst(0.0),
-                        ty: expr.ty().machine_ty(),
+                        ty: mty,
                         mode: FpMode::Strict,
                     }
                 } else {
-                    InstKind::ICmp {
-                        dst,
-                        pred: IPred::Eq,
-                        lhs: v,
-                        rhs: Value::Const(0),
-                        ty: expr.ty().machine_ty(),
-                    }
+                    let zero = if mty == Type::I128 {
+                        Value::I128Const(0)
+                    } else {
+                        Value::Const(0)
+                    };
+                    InstKind::ICmp { dst, pred: IPred::Eq, lhs: v, rhs: zero, ty: mty }
                 };
                 self.emit(items, kind, span);
                 Value::Temp(dst)
             }
             ValExprKind::IntBin { op, lhs, rhs } => {
                 let l = self.val(items, lhs);
-                let r = self.val(items, rhs);
+                let mut r = self.val(items, rhs);
+                if matches!(op, IBinOp::Shl | IBinOp::AShr | IBinOp::LShr)
+                    && rhs.ty().machine_ty() == Type::I128
+                {
+                    r = self.apply_conv(items, r, rhs.ty(), Conv::Trunc64(None), span);
+                }
                 self.emit_int_bin(items, *op, l, r, ty, span)
             }
             ValExprKind::Cmp { pred, lhs, rhs } => {
@@ -4491,6 +4659,13 @@ impl<'a> FnGen<'a> {
                     };
                     Value::FConst(crate::types::F16::from_int(neg, mag).to_f64())
                 }
+                Value::I128Const(c) => {
+                    let (neg, mag) = match from.int() {
+                        Some(i) if i.is_signed() && c < 0 => (true, c.unsigned_abs()),
+                        _ => (false, c as u128),
+                    };
+                    Value::FConst(crate::types::F16::from_int128(neg, mag).to_f64())
+                }
                 Value::Temp(_) => {
                     let (v, fromf) = if from.is_float() {
                         (val, from)
@@ -4627,6 +4802,13 @@ impl<'a> FnGen<'a> {
                     };
                     Value::F128Const(crate::types::F128::from_int(neg, mag).0)
                 }
+                Value::I128Const(c) => {
+                    let (neg, mag) = match from.int() {
+                        Some(i) if i.is_signed() && c < 0 => (true, c.unsigned_abs()),
+                        _ => (false, c as u128),
+                    };
+                    Value::F128Const(crate::types::F128::from_int128(neg, mag).0)
+                }
                 Value::Temp(_) => {
                     let name = match from {
                         ScalarTy::Int(i) if i.bits() <= 32 => {
@@ -4634,6 +4816,13 @@ impl<'a> FnGen<'a> {
                                 "__floatsitf"
                             } else {
                                 "__floatunsitf"
+                            }
+                        }
+                        ScalarTy::Int(i) if i.bits() == 128 => {
+                            if i.is_signed() {
+                                "__floattitf"
+                            } else {
+                                "__floatuntitf"
                             }
                         }
                         ScalarTy::Int(i) => {
@@ -4663,6 +4852,11 @@ impl<'a> FnGen<'a> {
                     Value::FConst(x.to_f64())
                 }
                 ScalarTy::LongDouble | ScalarTy::Float64x => Value::F80Const(x.to_f80()),
+                ScalarTy::Int(i) if i.bits() == 128 => Value::I128Const(
+                    x.trunc_int128()
+                        .and_then(|(neg, mag)| i.from_signed_mag(neg, mag))
+                        .unwrap_or(0),
+                ),
                 ScalarTy::Int(i) => match x.trunc_i128() {
                     Some(t) if i.bits() >= 64 => Value::Const(t as i64),
                     _ => Value::Const(0),
@@ -4682,6 +4876,14 @@ impl<'a> FnGen<'a> {
                     "__fixtfsi"
                 } else {
                     "__fixunstfsi"
+                },
+                to,
+            ),
+            ScalarTy::Int(i) if i.bits() == 128 => (
+                if i.is_signed() {
+                    "__fixtfti"
+                } else {
+                    "__fixunstfti"
                 },
                 to,
             ),
@@ -4864,10 +5066,17 @@ impl<'a> FnGen<'a> {
         span: &Span,
     ) -> Value {
         match op {
-            UpdateOp::Int { op, comp_ty, .. } => {
+            UpdateOp::Int { op, comp_ty, rhs } => {
                 let comp_scalar = ScalarTy::Int(*comp_ty);
                 let cur_c = self.apply_conv(items, cur, ty, ty.conversion(comp_scalar), span);
-                let res = self.emit_int_bin(items, *op, cur_c, operand, comp_scalar, span);
+                let rhs_val = if matches!(op, IBinOp::Shl | IBinOp::AShr | IBinOp::LShr)
+                    && rhs.ty().machine_ty() == Type::I128
+                {
+                    self.apply_conv(items, operand, rhs.ty(), Conv::Trunc64(None), span)
+                } else {
+                    operand
+                };
+                let res = self.emit_int_bin(items, *op, cur_c, rhs_val, comp_scalar, span);
                 self.apply_conv(items, res, comp_scalar, comp_scalar.conversion(ty), span)
             }
             UpdateOp::PtrStep { dir, elem_size, .. } => {

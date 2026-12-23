@@ -283,6 +283,7 @@ pub enum Type {
     I16,
     I32,
     I64,
+    I128,
     F32,
     F64,
     // x87 binary64-extended (`long double`): 10 value bytes in a 16-byte,
@@ -308,7 +309,7 @@ impl Type {
             Type::I16 | Type::F16 => 2,
             Type::I32 | Type::F32 => 4,
             Type::I64 | Type::F64 | Type::Ptr => 8,
-            Type::F80 | Type::F128 => 16,
+            Type::I128 | Type::F80 | Type::F128 => 16,
             Type::Agg { size, .. } => *size,
         }
     }
@@ -1617,6 +1618,9 @@ pub enum CastKind {
     Zext8,
     Zext16,
     Zext32,
+    Sext64To128,
+    Zext64To128,
+    Trunc128To64,
     SIToF(Type),
     UIToF(Type),
     FToSI(Type),
@@ -1653,6 +1657,16 @@ impl CastKind {
         }
     }
 
+    /// True if this conversion's input is a 128-bit integer.
+    pub fn takes_i128(self) -> bool {
+        matches!(self, CastKind::Trunc128To64)
+    }
+
+    /// True if this conversion's result is a 128-bit integer.
+    pub fn returns_i128(self) -> bool {
+        matches!(self, CastKind::Sext64To128 | CastKind::Zext64To128)
+    }
+
     /// The conversion of a constant, exactly as the backend converts it, or
     /// `None` where folding could disagree with it: an `f80` side, a NaN, or
     /// a float out of the integer type's range (where `cvtt*` produces its
@@ -1686,7 +1700,10 @@ impl CastKind {
             {
                 to_float(to, x)
             }
-            (_, Scalar::Int(i)) if self.float_sides() == (None, None) => {
+            (CastKind::Sext64To128, Scalar::Int(i)) => Some(Scalar::Int128(i128::from(i))),
+            (CastKind::Zext64To128, Scalar::Int(i)) => Some(Scalar::Int128(i128::from(i as u64))),
+            (CastKind::Trunc128To64, Scalar::Int128(i)) => Some(Scalar::Int(i as i64)),
+            (_, Scalar::Int(i)) if self.float_sides() == (None, None) && !self.takes_i128() => {
                 Some(Scalar::Int(self.apply(i)))
             }
             _ => None,
@@ -1695,10 +1712,12 @@ impl CastKind {
 }
 
 /// A constant as the folder evaluates it: an integer in its canonical
-/// 64-bit form, or a float (an `f32` held exactly as its `f64` value).
+/// 64-bit form, a 128-bit integer, or a float (an `f32` held exactly as its
+/// `f64` value).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Scalar {
     Int(i64),
+    Int128(i128),
     Float(f64),
 }
 
@@ -1724,6 +1743,25 @@ impl IBinOp {
             IBinOp::Shl => a << shift,
             IBinOp::AShr => a >> shift,
             IBinOp::LShr => ((a as u64) >> shift) as i64,
+        })
+    }
+
+    pub fn eval_128(self, a: i128, b: i128) -> Option<i128> {
+        let shift = (b & 127) as u32;
+        Some(match self {
+            IBinOp::Add => a.wrapping_add(b),
+            IBinOp::Sub => a.wrapping_sub(b),
+            IBinOp::Mul => a.wrapping_mul(b),
+            IBinOp::SDiv => a.checked_div(b)?,
+            IBinOp::SRem => a.checked_rem(b)?,
+            IBinOp::UDiv => (a as u128).checked_div(b as u128)? as i128,
+            IBinOp::URem => (a as u128).checked_rem(b as u128)? as i128,
+            IBinOp::And => a & b,
+            IBinOp::Or => a | b,
+            IBinOp::Xor => a ^ b,
+            IBinOp::Shl => a.wrapping_shl(shift),
+            IBinOp::AShr => a.wrapping_shr(shift),
+            IBinOp::LShr => ((a as u128).wrapping_shr(shift)) as i128,
         })
     }
 }
@@ -2324,6 +2362,7 @@ impl fmt::Display for Type {
             Type::I16 => "i16",
             Type::I32 => "i32",
             Type::I64 => "i64",
+            Type::I128 => "i128",
             Type::F32 => "f32",
             Type::F64 => "f64",
             Type::F80 => "f80",
@@ -2344,6 +2383,9 @@ impl fmt::Display for CastKind {
             CastKind::Zext8 => "zext8",
             CastKind::Zext16 => "zext16",
             CastKind::Zext32 => "zext32",
+            CastKind::Sext64To128 => "sext64to128",
+            CastKind::Zext64To128 => "zext64to128",
+            CastKind::Trunc128To64 => "trunc128to64",
             CastKind::SIToF(t) => return write!(f, "sitofp {t}"),
             CastKind::UIToF(t) => return write!(f, "uitofp {t}"),
             CastKind::FToSI(t) => return write!(f, "fptosi {t}"),

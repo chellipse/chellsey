@@ -116,6 +116,7 @@ impl ScalarWidth {
             Type::I32 => Some(Self::B4),
             Type::I64 | Type::Ptr => Some(Self::B8),
             Type::Void
+            | Type::I128
             | Type::F32
             | Type::F64
             | Type::F80

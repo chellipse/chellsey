@@ -214,7 +214,7 @@ impl LoadElim {
                 .unwrap_or(Addr { base: Base::Reg(r), off: 0 }),
             Value::Const(c) => Addr { base: Base::Abs, off: c },
             // not an address the verifier accepts; any answer is safe
-            Value::FConst(_) | Value::F80Const(_) | Value::F128Const(_) => {
+            Value::I128Const(_) | Value::FConst(_) | Value::F80Const(_) | Value::F128Const(_) => {
                 Addr { base: Base::Abs, off: 0 }
             }
         }

@@ -1215,6 +1215,7 @@ fn vclasses(func: &ir::Function) -> HashMap<RegId, VClass> {
 fn voperand(value: &Value, classes: &HashMap<RegId, VClass>) -> Option<VOperand> {
     match *value {
         Value::Const(c) => Some(VOperand::Const(c)),
+        Value::I128Const(_) => None,
         Value::FConst(x) => Some(VOperand::FConst(x)),
         Value::F80Const(x) => Some(VOperand::F80Const(x)),
         Value::F128Const(b) => Some(VOperand::F128Const(b)),
@@ -1508,7 +1509,7 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                 signed: *signed,
                 cases: cases
                     .iter()
-                    .map(|(lo, hi, edge)| Some((*lo, *hi, vedge(edge)?)))
+                    .map(|(lo, hi, edge)| Some((*lo as i64, *hi as i64, vedge(edge)?)))
                     .collect::<Option<Vec<_>>>()?,
                 default: vedge(default)?,
             },
@@ -6792,8 +6793,8 @@ mod tests {
                 .into_iter()
                 .map(|(lo, hi, e): (i64, i64, BlockCall)| {
                     (
-                        lo,
-                        hi,
+                        i128::from(lo),
+                        i128::from(hi),
                         BlockCall { block: [one, two][e.block.0 as usize], ..e },
                     )
                 })
@@ -6995,6 +6996,7 @@ mod tests {
         let mut want: Vec<u64> = Vec::new();
         let bits = |s: Scalar, ty: Type| match (s, ty) {
             (Scalar::Int(i), _) => i as u64,
+            (Scalar::Int128(i), _) => i as u64,
             (Scalar::Float(x), Type::F32) => u64::from((x as f32).to_bits()),
             (Scalar::Float(x), _) => x.to_bits(),
         };

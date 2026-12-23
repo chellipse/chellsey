@@ -18,6 +18,7 @@ pub struct RegId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Value {
     Const(i64),
+    I128Const(i128),
     Reg(RegId),
     // exact in its type; at `f80` the widened value
     FConst(f64),
@@ -331,7 +332,8 @@ impl InstKind {
                 CastKind::Sext8 | CastKind::Zext8 => Type::I8,
                 CastKind::Sext16 | CastKind::Zext16 => Type::I16,
                 CastKind::Sext32 | CastKind::Zext32 => Type::I32,
-                CastKind::FToSI(_) | CastKind::FToUI(_) => Type::I64,
+                CastKind::Sext64To128 | CastKind::Zext64To128 => Type::I128,
+                CastKind::Trunc128To64 | CastKind::FToSI(_) | CastKind::FToUI(_) => Type::I64,
                 CastKind::SIToF(to)
                 | CastKind::UIToF(to)
                 | CastKind::FExt(_, to)
@@ -674,7 +676,7 @@ pub enum Terminator {
         scrut: Value,
         ty: Type,
         signed: bool,
-        cases: Vec<(i64, i64, BlockCall)>,
+        cases: Vec<(i128, i128, BlockCall)>,
         default: BlockCall,
     },
     IndirectBr {
@@ -699,14 +701,27 @@ impl Terminator {
     /// The edge (in `edges` order) a switch takes for a discriminant
     /// value: the case whose range holds it under the switch's signed or
     /// unsigned order, else the default. `None` for other terminators.
-    pub fn switch_edge(&self, value: i64) -> Option<usize> {
-        let Terminator::Switch { signed, cases, .. } = self else {
+    pub fn switch_edge(&self, value: i128) -> Option<usize> {
+        let Terminator::Switch { ty, signed, cases, .. } = self else {
             return None;
         };
-        let key = |v: i64| if *signed { v as i128 } else { v as u64 as i128 };
+        let key = |v: i128| {
+            if *ty == Type::I128 {
+                if *signed {
+                    (v as u128) ^ (1u128 << 127)
+                } else {
+                    v as u128
+                }
+            } else if *signed {
+                (i128::from(v as i64) as u128) ^ (1u128 << 127)
+            } else {
+                u128::from(v as u64)
+            }
+        };
+        let v = key(value);
         let hit = cases
             .iter()
-            .position(|&(lo, hi, _)| key(lo) <= key(value) && key(value) <= key(hi));
+            .position(|&(lo, hi, _)| key(lo) <= v && v <= key(hi));
         Some(hit.unwrap_or(cases.len()))
     }
 
@@ -715,7 +730,7 @@ impl Terminator {
     pub fn edges(&self) -> impl Iterator<Item = &BlockCall> {
         let (fixed, cases, targets, default): (
             [Option<&BlockCall>; 2],
-            &[(i64, i64, BlockCall)],
+            &[(i128, i128, BlockCall)],
             &[BlockCall],
             Option<&BlockCall>,
         ) = match self {
@@ -739,7 +754,7 @@ impl Terminator {
     pub fn edges_mut(&mut self) -> impl Iterator<Item = &mut BlockCall> {
         let (fixed, cases, targets, default): (
             [Option<&mut BlockCall>; 2],
-            &mut [(i64, i64, BlockCall)],
+            &mut [(i128, i128, BlockCall)],
             &mut [BlockCall],
             Option<&mut BlockCall>,
         ) = match self {
@@ -783,7 +798,7 @@ impl Terminator {
         let (own, fixed, cases, targets, default): (
             Option<&mut Value>,
             [Option<&mut BlockCall>; 2],
-            &mut [(i64, i64, BlockCall)],
+            &mut [(i128, i128, BlockCall)],
             &mut [BlockCall],
             Option<&mut BlockCall>,
         ) = match self {
@@ -972,6 +987,7 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Const(c) => write!(f, "{c}"),
+            Value::I128Const(c) => write!(f, "{c}i128"),
             Value::Reg(id) => write!(f, "{id}"),
             Value::FConst(x) => write!(f, "{x:?}"),
             Value::F80Const(x) => write!(f, "{x}"),
@@ -1002,7 +1018,7 @@ fn fmt_inst(
         InstKind::FNeg { dst, val, ty, .. } => write!(f, "{dst} = fneg {ty} {val}"),
         InstKind::Convert { dst, kind, val } => write!(f, "{dst} = {kind} {val}"),
         InstKind::Load { dst, slot, ty, signed } => {
-            let ext = if ty.size() == 8 || ty.is_float() {
+            let ext = if ty.size() >= 8 || ty.is_float() {
                 ""
             } else if *signed {
                 "sext "
@@ -1025,7 +1041,7 @@ fn fmt_inst(
         },
         InstKind::LoadPtr { dst, addr, ty, signed, volatile } => {
             let v = if *volatile { "volatile " } else { "" };
-            let ext = if ty.size() == 8 || ty.is_float() {
+            let ext = if ty.size() >= 8 || ty.is_float() {
                 ""
             } else if *signed {
                 "sext "
@@ -1128,7 +1144,7 @@ fn fmt_inst(
 }
 
 fn ext_label(ty: Type, signed: bool) -> &'static str {
-    if ty.size() == 8 {
+    if ty.size() >= 8 {
         ""
     } else if signed {
         "sext "

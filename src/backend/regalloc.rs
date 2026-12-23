@@ -1706,7 +1706,8 @@ fn vdst_ty(kind: &VInstKind) -> Option<Type> {
             CastKind::Sext8 | CastKind::Zext8 => Type::I8,
             CastKind::Sext16 | CastKind::Zext16 => Type::I16,
             CastKind::Sext32 | CastKind::Zext32 => Type::I32,
-            CastKind::FToSI(_) | CastKind::FToUI(_) => Type::I64,
+            CastKind::Sext64To128 | CastKind::Zext64To128 => Type::I128,
+            CastKind::Trunc128To64 | CastKind::FToSI(_) | CastKind::FToUI(_) => Type::I64,
             CastKind::SIToF(to)
             | CastKind::UIToF(to)
             | CastKind::FExt(_, to)

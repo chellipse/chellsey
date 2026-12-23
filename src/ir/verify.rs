@@ -59,6 +59,7 @@ struct DefSite {
 #[derive(Clone, Copy)]
 enum ValShape {
     IntPtr,
+    I128,
     Float(Type),
 }
 
@@ -66,6 +67,8 @@ impl ValShape {
     fn of_type(ty: Type) -> Result<Self, String> {
         if ty.is_float() {
             Ok(Self::Float(ty))
+        } else if ty == Type::I128 {
+            Ok(Self::I128)
         } else if matches!(ty, Type::Void | Type::Agg { .. }) {
             Err(format!("non-scalar value type {ty}"))
         } else {
@@ -79,12 +82,9 @@ impl ValShape {
         }
         match self {
             Self::Float(ty) => target.is_float() && ty == target,
-            Self::IntPtr => !target.is_float(),
+            Self::I128 => target == Type::I128,
+            Self::IntPtr => !target.is_float() && target != Type::I128,
         }
-    }
-
-    fn is_float(self) -> bool {
-        matches!(self, Self::Float(_))
     }
 }
 
@@ -103,14 +103,18 @@ fn verify_slot_type(slot: usize, ty: Type) -> Result<(), String> {
     Ok(())
 }
 
-// The order `signed` selects over case values, as a wide key: signed values
-// by their mathematical value, unsigned by their bit pattern reinterpreted
-// (`u64` cases near 2^64 arrive as negative `i64`s).
-fn switch_key(value: i64, signed: bool) -> i128 {
-    if signed {
-        value as i128
+// The order `signed` selects over case values, as an order-preserving u128 key.
+fn switch_key(value: i128, ty: Type, signed: bool) -> u128 {
+    if ty == Type::I128 {
+        if signed {
+            (value as u128) ^ (1u128 << 127)
+        } else {
+            value as u128
+        }
+    } else if signed {
+        (i128::from(value as i64) as u128) ^ (1u128 << 127)
     } else {
-        (value as u64) as i128
+        u128::from(value as u64)
     }
 }
 
@@ -118,23 +122,26 @@ fn verify_switch_cases(
     block: BlockId,
     ty: Type,
     signed: bool,
-    cases: &[(i64, i64, BlockCall)],
+    cases: &[(i128, i128, BlockCall)],
 ) -> Result<(), String> {
-    if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+    if !matches!(
+        ty,
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128
+    ) {
         return Err(format!("{block} switches on non-integer type {ty}"));
     }
     if cases.is_empty() {
         return Err(format!("{block} has a switch with no cases"));
     }
-    let mut ranges: Vec<(i128, i128)> = Vec::with_capacity(cases.len());
+    let mut ranges: Vec<(u128, u128)> = Vec::with_capacity(cases.len());
     for &(lo, hi, _) in cases {
-        let (lo, hi) = (switch_key(lo, signed), switch_key(hi, signed));
-        if lo > hi {
+        let (lo_k, hi_k) = (switch_key(lo, ty, signed), switch_key(hi, ty, signed));
+        if lo_k > hi_k {
             return Err(format!(
                 "{block} has an inverted switch case range {lo}..{hi}"
             ));
         }
-        ranges.push((lo, hi));
+        ranges.push((lo_k, hi_k));
     }
     ranges.sort_unstable();
     for adjacent in ranges.windows(2) {
@@ -188,7 +195,10 @@ fn verify_fn(
             return Err("entry block bb0 takes parameters".into());
         }
         for param in &block.params {
-            if matches!(param.ty, Type::Void | Type::Agg { .. } | Type::F80) {
+            if matches!(
+                param.ty,
+                Type::Void | Type::Agg { .. } | Type::F80 | Type::I128
+            ) {
                 return Err(format!(
                     "{} parameter {} has unsupported type {}",
                     block.id, param.reg, param.ty
@@ -296,8 +306,12 @@ fn verify_fn(
             (Terminator::CondBr { cond, .. }, _) => {
                 check_int_ptr_value(cond, &def_shape, "branch condition")?;
             }
-            (Terminator::Switch { scrut, .. }, _) => {
-                check_int_ptr_value(scrut, &def_shape, "switch discriminant")?;
+            (Terminator::Switch { scrut, ty, .. }, _) => {
+                if *ty == Type::I128 {
+                    check_i128_value(scrut, &def_shape, "switch discriminant")?;
+                } else {
+                    check_int_ptr_value(scrut, &def_shape, "switch discriminant")?;
+                }
             }
             (Terminator::IndirectBr { target, .. }, _) => {
                 check_int_ptr_value(target, &def_shape, "indirect branch target")?;
@@ -347,6 +361,7 @@ fn verify_inst_contract(
         InstKind::Convert { dst, kind, .. } => {
             let shape = match kind.float_sides().1 {
                 Some(t) => ValShape::Float(t),
+                None if kind.returns_i128() => ValShape::I128,
                 None => ValShape::IntPtr,
             };
             Ok(Some((*dst, shape)))
@@ -512,9 +527,27 @@ fn verify_inst_operands(
     def_shape: &HashMap<RegId, ValShape>,
 ) -> Result<(), String> {
     match kind {
-        InstKind::IBin { lhs, rhs, .. } | InstKind::ICmp { lhs, rhs, .. } => {
-            check_int_ptr_value(lhs, def_shape, "integer operation operand")?;
-            check_int_ptr_value(rhs, def_shape, "integer operation operand")
+        InstKind::IBin { op, lhs, rhs, ty, .. } => {
+            if *ty == Type::I128 {
+                check_i128_value(lhs, def_shape, "i128 operation operand")?;
+                if matches!(op, IBinOp::Shl | IBinOp::AShr | IBinOp::LShr) {
+                    check_int_ptr_value(rhs, def_shape, "i128 shift count")
+                } else {
+                    check_i128_value(rhs, def_shape, "i128 operation operand")
+                }
+            } else {
+                check_int_ptr_value(lhs, def_shape, "integer operation operand")?;
+                check_int_ptr_value(rhs, def_shape, "integer operation operand")
+            }
+        }
+        InstKind::ICmp { lhs, rhs, ty, .. } => {
+            if *ty == Type::I128 {
+                check_i128_value(lhs, def_shape, "i128 compare operand")?;
+                check_i128_value(rhs, def_shape, "i128 compare operand")
+            } else {
+                check_int_ptr_value(lhs, def_shape, "integer operation operand")?;
+                check_int_ptr_value(rhs, def_shape, "integer operation operand")
+            }
         }
         InstKind::FBin { lhs, rhs, ty, .. } | InstKind::FCmp { lhs, rhs, ty, .. } => {
             check_float_value(lhs, *ty, def_shape, "float operation operand")?;
@@ -525,6 +558,9 @@ fn verify_inst_operands(
         }
         InstKind::Convert { val, kind, .. } => match kind.float_sides().0 {
             Some(t) => check_float_value(val, t, def_shape, "float conversion operand"),
+            None if kind.takes_i128() => {
+                check_i128_value(val, def_shape, "i128 conversion operand")
+            }
             None => check_int_ptr_value(val, def_shape, "integer conversion operand"),
         },
         InstKind::Load { .. }
@@ -604,17 +640,34 @@ fn check_int_ptr_value(
 ) -> Result<(), String> {
     match *v {
         Value::Const(_) => Ok(()),
+        Value::I128Const(_) => Err(format!(
+            "{ctx}: i128 constant used where integer/pointer expected"
+        )),
         Value::FConst(_) | Value::F80Const(_) | Value::F128Const(_) => Err(format!(
             "{ctx}: float constant used where integer/pointer expected"
         )),
-        Value::Reg(r) => {
-            if def_shape[&r].is_float() {
-                return Err(format!(
-                    "{ctx}: float register {r} used where integer/pointer expected"
-                ));
-            }
-            Ok(())
-        }
+        Value::Reg(r) => match def_shape[&r] {
+            ValShape::IntPtr => Ok(()),
+            ValShape::Float(_) => Err(format!(
+                "{ctx}: float register {r} used where integer/pointer expected"
+            )),
+            ValShape::I128 => Err(format!(
+                "{ctx}: i128 register {r} used where integer/pointer expected"
+            )),
+        },
+    }
+}
+
+fn check_i128_value(
+    v: &Value,
+    def_shape: &HashMap<RegId, ValShape>,
+    ctx: &str,
+) -> Result<(), String> {
+    match *v {
+        Value::I128Const(_) => Ok(()),
+        Value::Reg(r) if matches!(def_shape[&r], ValShape::I128) => Ok(()),
+        Value::Reg(r) => Err(format!("{ctx}: register {r} does not match i128")),
+        _ => Err(format!("{ctx}: non-i128 constant used where i128 expected")),
     }
 }
 
@@ -625,7 +678,9 @@ fn check_float_value(
     ctx: &str,
 ) -> Result<(), String> {
     match *v {
-        Value::Const(_) => Err(format!("{ctx}: integer constant used where {ty} expected")),
+        Value::Const(_) | Value::I128Const(_) => {
+            Err(format!("{ctx}: integer constant used where {ty} expected"))
+        }
         Value::F80Const(_) if ty != Type::F80 => {
             Err(format!("{ctx}: f80 constant used where {ty} expected"))
         }
@@ -645,7 +700,12 @@ fn check_store_value(
     ctx: &str,
 ) -> Result<(), String> {
     match *v {
-        Value::Const(_) if ty.is_float() => Err(format!("{ctx}: integer constant stored as {ty}")),
+        Value::Const(_) if ty.is_float() || ty == Type::I128 => {
+            Err(format!("{ctx}: integer constant stored as {ty}"))
+        }
+        Value::I128Const(_) if ty != Type::I128 => {
+            Err(format!("{ctx}: i128 constant stored as {ty}"))
+        }
         Value::FConst(_) if !ty.is_float() => Err(format!("{ctx}: float constant stored as {ty}")),
         Value::F80Const(_) if ty != Type::F80 => Err(format!("{ctx}: f80 constant stored as {ty}")),
         Value::F128Const(_) if ty != Type::F128 => {
@@ -653,16 +713,16 @@ fn check_store_value(
         }
         Value::Reg(r) => {
             let shape = def_shape[&r];
-            if ty.is_float() {
-                if !shape.fits(ty) {
-                    return Err(format!("{ctx}: register {r} does not match {ty}"));
-                }
-            } else if shape.is_float() {
-                return Err(format!("{ctx}: float register {r} stored as {ty}"));
+            if !shape.fits(ty) {
+                return Err(format!("{ctx}: register {r} does not match {ty}"));
             }
             Ok(())
         }
-        Value::Const(_) | Value::FConst(_) | Value::F80Const(_) | Value::F128Const(_) => Ok(()),
+        Value::Const(_)
+        | Value::I128Const(_)
+        | Value::FConst(_)
+        | Value::F80Const(_)
+        | Value::F128Const(_) => Ok(()),
     }
 }
 
@@ -679,8 +739,11 @@ fn check_value_param(
         param.ty()
     };
     match *v {
-        Value::Const(_) if target.is_float() => {
+        Value::Const(_) if target.is_float() || target == Type::I128 => {
             Err(format!("{ctx}: integer constant passed for {target}"))
+        }
+        Value::I128Const(_) if target != Type::I128 => {
+            Err(format!("{ctx}: i128 constant passed for {target}"))
         }
         Value::FConst(_) if !target.is_float() => {
             Err(format!("{ctx}: float constant passed for {target}"))
@@ -698,7 +761,11 @@ fn check_value_param(
             }
             Ok(())
         }
-        Value::Const(_) | Value::FConst(_) | Value::F80Const(_) | Value::F128Const(_) => Ok(()),
+        Value::Const(_)
+        | Value::I128Const(_)
+        | Value::FConst(_)
+        | Value::F80Const(_)
+        | Value::F128Const(_) => Ok(()),
     }
 }
 
@@ -965,7 +1032,7 @@ mod tests {
         assert!(verify(&func(vec![], vec![block])).is_err());
     }
 
-    fn switch_term(ty: Type, signed: bool, cases: Vec<(i64, i64, BlockId)>) -> Terminator {
+    fn switch_term(ty: Type, signed: bool, cases: Vec<(i128, i128, BlockId)>) -> Terminator {
         Terminator::Switch {
             scrut: Value::Const(0),
             ty,

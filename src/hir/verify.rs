@@ -44,10 +44,11 @@ pub fn verify(program: &Program) -> Result<(), String> {
 // every earlier case — a switch may carry 100k labels.
 struct SwitchFrame {
     default_seen: bool,
-    ranges: BTreeMap<u64, u64>,
+    ty: Type,
+    ranges: BTreeMap<u128, u128>,
 }
 
-fn arc_contains(lo: u64, hi: u64, x: u64) -> bool {
+fn arc_contains(lo: u128, hi: u128, x: u128) -> bool {
     x.wrapping_sub(lo) <= hi.wrapping_sub(lo)
 }
 
@@ -55,7 +56,7 @@ fn arc_contains(lo: u64, hi: u64, x: u64) -> bool {
 // pairwise disjoint, so an overlap must show at a neighbor: the stored arc
 // containing `arc.lo` starts at `arc.lo`'s predecessor (circularly), and an
 // arc containing a stored arc's low endpoint shows at the successor.
-fn insert_arc(ranges: &mut BTreeMap<u64, u64>, arc: (u64, u64)) -> bool {
+fn insert_arc(ranges: &mut BTreeMap<u128, u128>, arc: (u128, u128)) -> bool {
     let (lo, hi) = arc;
     let pred = ranges
         .range(..=lo)
@@ -77,6 +78,7 @@ fn insert_arc(ranges: &mut BTreeMap<u64, u64>, arc: (u64, u64)) -> bool {
 #[derive(Clone, Copy)]
 enum ValShape {
     IntPtr(usize),
+    I128,
     Float(Type),
 }
 
@@ -84,6 +86,8 @@ impl ValShape {
     fn of_type(ty: Type) -> Result<Self, String> {
         if ty.is_float() {
             Ok(Self::Float(ty))
+        } else if ty == Type::I128 {
+            Ok(Self::I128)
         } else if matches!(ty, Type::Void | Type::Agg { .. }) {
             Err(format!("non-scalar value type {ty}"))
         } else {
@@ -97,7 +101,10 @@ impl ValShape {
         }
         match self {
             Self::Float(ty) => target.is_float() && ty == target,
-            Self::IntPtr(bytes) => !target.is_float() && bytes <= target.size(),
+            Self::I128 => target == Type::I128,
+            Self::IntPtr(bytes) => {
+                !target.is_float() && target != Type::I128 && bytes <= target.size()
+            }
         }
     }
 }
@@ -195,10 +202,14 @@ impl Checker<'_> {
                 self.scoped(then)?;
                 self.scoped(els)?;
             }
-            RegionKind::Switch { scrut, body, .. } => {
+            RegionKind::Switch { ty, scrut, body, .. } => {
                 self.uses(&[scrut])?;
-                self.switches
-                    .push(SwitchFrame { default_seen: false, ranges: BTreeMap::new() });
+                self.check_int_operands(&[scrut], *ty, "switch discriminant")?;
+                self.switches.push(SwitchFrame {
+                    default_seen: false,
+                    ty: *ty,
+                    ranges: BTreeMap::new(),
+                });
                 self.scoped(body)?;
                 self.switches.pop();
             }
@@ -249,8 +260,12 @@ impl Checker<'_> {
                     .switches
                     .last_mut()
                     .ok_or_else(|| format!("case {value}: outside a switch"))?;
-                let arc = (*value as u64, *value as u64);
-                if insert_arc(&mut frame.ranges, arc) {
+                let v = if frame.ty == Type::I128 {
+                    *value as u128
+                } else {
+                    u128::from(*value as u64)
+                };
+                if insert_arc(&mut frame.ranges, (v, v)) {
                     return Err(format!("duplicate case {value}: in one switch"));
                 }
                 Ok(())
@@ -260,8 +275,12 @@ impl Checker<'_> {
                     .switches
                     .last_mut()
                     .ok_or_else(|| format!("case {lo} ... {hi}: outside a switch"))?;
-                let arc = (*lo as u64, *hi as u64);
-                if insert_arc(&mut frame.ranges, arc) {
+                let (lo_u, hi_u) = if frame.ty == Type::I128 {
+                    (*lo as u128, *hi as u128)
+                } else {
+                    (u128::from(*lo as u64), u128::from(*hi as u64))
+                };
+                if insert_arc(&mut frame.ranges, (lo_u, hi_u)) {
                     return Err(format!("overlapping case {lo} ... {hi}: in one switch"));
                 }
                 Ok(())
@@ -339,10 +358,14 @@ impl Checker<'_> {
                 let (from, to) = kind.float_sides();
                 match from {
                     Some(t) => self.check_float_operands(&[val], t, "convert operand")?,
+                    None if kind.takes_i128() => {
+                        self.check_value_shape(val, Type::I128, "convert operand")?
+                    }
                     None => self.check_value_shape(val, Type::I64, "convert operand")?,
                 }
                 let shape = match (kind, to) {
                     (_, Some(t)) => ValShape::Float(t),
+                    (CastKind::Sext64To128 | CastKind::Zext64To128, _) => ValShape::I128,
                     (CastKind::Sext8 | CastKind::Zext8, _) => ValShape::IntPtr(1),
                     (CastKind::Sext16 | CastKind::Zext16, _) => ValShape::IntPtr(2),
                     (CastKind::Sext32 | CastKind::Zext32, _) => ValShape::IntPtr(4),
@@ -534,8 +557,11 @@ impl Checker<'_> {
             return Err(format!("{ctx} has non-scalar parameter type {target}"));
         }
         match *v {
-            Value::Const(_) if target.is_float() => {
+            Value::Const(_) if target.is_float() || target == Type::I128 => {
                 Err(format!("{ctx}: integer constant passed for {target}"))
+            }
+            Value::I128Const(_) if target != Type::I128 => {
+                Err(format!("{ctx}: i128 constant passed for {target}"))
             }
             Value::FConst(_) if !target.is_float() => {
                 Err(format!("{ctx}: float constant passed for {target}"))
@@ -553,7 +579,11 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
-            Value::Const(_) | Value::FConst(_) | Value::F80Const(_) | Value::F128Const(_) => Ok(()),
+            Value::Const(_)
+            | Value::I128Const(_)
+            | Value::FConst(_)
+            | Value::F80Const(_)
+            | Value::F128Const(_) => Ok(()),
         }
     }
 
