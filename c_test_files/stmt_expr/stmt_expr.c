@@ -142,5 +142,30 @@ after_se:
     if (made.x != 3 || made.y != 4) fails += 1;
     if (({ base; }).y != 20) fails += 1;
 
+    /* Lvalue statement expressions: a single-expression statement
+       expression whose tail is an lvalue is itself an lvalue (gcc);
+       with leading statements it is a value only (see errors). */
+    {
+        int v = 2;
+        ({ v; }) = 7;
+        if (v != 7) fails += 1;
+        ({ v; }) += 3;
+        if (v != 10) fails += 2;
+        ++({ v; });
+        if (v != 11) fails += 4;
+        int *p = &({ v; });
+        *p = 9;
+        if (v != 9) fails += 8;
+        int arr[3] = {10, 20, 30};
+        ({ arr; })[1] = 99;
+        if (arr[1] != 99) fails += 16;
+        struct point pt = {1, 2};
+        ({ pt; }).x = 42;
+        if (pt.x != 42) fails += 32;
+        struct point *pp = &pt;
+        ({ pp; })->y = 43;
+        if (pt.y != 43) fails += 64;
+    }
+
     return fails;
 }

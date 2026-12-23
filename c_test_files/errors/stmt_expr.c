@@ -54,3 +54,16 @@ int main(void) {
 // ---
 // error: use of undeclared identifier `y`
 int main(void) { ({ int y = 1; y; }); return y; }
+// ---
+// error: left operand of `=` is not assignable
+int main(void) { int x = 2; ({ x; x; }) = 7; return x; }
+// ---
+// error: left operand of `=` is not assignable
+int main(void) { int x = 2; ({ int y = x; x; }) = 7; return x; }
+// ---
+// error: left operand of `=` is not assignable
+static int bump(void) { return 0; }
+int main(void) { int x = 2; ({ bump(); x; }) = 7; return x; }
+// ---
+// error: operand of `++`/`--` is not a modifiable lvalue
+int main(void) { int x = 2; ++({ x + 1; }); return x; }

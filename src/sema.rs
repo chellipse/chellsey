@@ -9569,6 +9569,11 @@ impl Sema {
             ExprKind::Part { imag, expr: inner } => {
                 self.check_part_place(imag, *inner, span, non_lvalue_msg, outer_span)?
             }
+            // a statement expression is an lvalue when its tail is one
+            // (gcc): check the leading statements, then place the tail
+            ExprKind::StmtExpr { stmts } => {
+                self.check_stmt_expr_place(stmts, span, non_lvalue_msg, outer_span, allow_func)?
+            }
             _ => return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}"))),
         };
         if !allow_func && matches!(target.ty, PlaceTy::Func(_)) {
@@ -9725,13 +9730,15 @@ impl Sema {
             let base = self.resolve_selection(base)?;
             let base_span = base.span.clone();
             match base.kind {
-                ExprKind::Ident { .. } | ExprKind::Deref { .. } | ExprKind::CompoundLit(..) => self
-                    .check_place(
-                        base,
-                        "request for member in something not a structure or union",
-                        &base_span,
-                        false,
-                    )?,
+                ExprKind::Ident { .. }
+                | ExprKind::Deref { .. }
+                | ExprKind::CompoundLit(..)
+                | ExprKind::StmtExpr { .. } => self.check_place(
+                    base,
+                    "request for member in something not a structure or union",
+                    &base_span,
+                    false,
+                )?,
                 ExprKind::Member { expr, name, arrow } => {
                     self.check_member(*expr, &name, arrow, base_span)?
                 }
@@ -10654,6 +10661,74 @@ impl Sema {
                     const_void: ConstVoid::NotIce,
                 }))
             }
+        });
+        self.vm_live.truncate(vm_depth);
+        self.cleanup_live.truncate(cleanup_depth);
+        self.cf.pop();
+        res
+    }
+
+    // The place form of a statement expression: the leading statements
+    // become the tail place's prelude, evaluated before it is used.
+    fn check_stmt_expr_place(
+        &mut self,
+        mut stmts: Vec<Stmt>,
+        span: Span,
+        non_lvalue_msg: &str,
+        outer_span: &Span,
+        allow_func: bool,
+    ) -> Result<CheckedPlace> {
+        let Some((func, ret)) = self.current_func.clone() else {
+            return Err(span.into_error(anyhow!(
+                "statement expression is not allowed outside a function"
+            )));
+        };
+        let Some(tail) = stmts.pop() else {
+            return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}")));
+        };
+        let StmtKind::Expr(tail_expr) = tail.kind else {
+            return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}")));
+        };
+        // gcc: a statement expression is an lvalue only when it is a
+        // single expression statement — any leading statement (even a
+        // declaration or a call) makes it a value only
+        if !stmts.is_empty() {
+            return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}")));
+        }
+        self.cf.push(CfEntry::StmtExpr);
+        let vm_depth = self.vm_live.len();
+        let cleanup_depth = self.cleanup_live.len();
+        let res = self.in_scope(|this| {
+            let mut checked = Vec::with_capacity(stmts.len());
+            let mut flow_dead = false;
+            for stmt in stmts {
+                if matches!(stmt.kind, StmtKind::Label { .. }) {
+                    flow_dead = false;
+                }
+                let ends_flow = matches!(
+                    stmt.kind,
+                    StmtKind::Return(_)
+                        | StmtKind::Break
+                        | StmtKind::Continue
+                        | StmtKind::Goto { .. }
+                        | StmtKind::ComputedGoto(_)
+                );
+                checked.push(
+                    this.with_dead(flow_dead, |this| this.check_stmt(stmt, func, ret.as_ref()))?,
+                );
+                if ends_flow {
+                    flow_dead = true;
+                }
+            }
+            let mut place = this.with_dead(flow_dead, |this| {
+                this.check_place(tail_expr, non_lvalue_msg, outer_span, allow_func)
+            })?;
+            if !place.lvalue {
+                return Err(outer_span.clone().into_error(anyhow!("{non_lvalue_msg}")));
+            }
+            checked.extend(place.prelude);
+            place.prelude = checked;
+            Ok(place)
         });
         self.vm_live.truncate(vm_depth);
         self.cleanup_live.truncate(cleanup_depth);
