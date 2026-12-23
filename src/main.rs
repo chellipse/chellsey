@@ -133,6 +133,8 @@ struct DriverScan {
     pthread: bool,
     gnu_inline: Option<bool>,
     optimization: OptimizationLevel,
+    // `-fPIC`/`-fPIE` (gcc): `(is_pie, level)`, last spelling wins.
+    pic: Option<(bool, u8)>,
     freestanding: bool,
     no_builtin: Option<bool>,
     default_visibility: types::Visibility,
@@ -164,21 +166,13 @@ fn scan_error(message: String) -> ! {
 }
 
 // The `-f` spellings accepted and ignored: ones that only affect
-// optimisation or diagnostics (and `-fPIC`/`-fPIE`, whose code model the
-// backend does not vary yet). Anything else (`-ffast-math`,
+// optimisation or diagnostics. (`-fPIC`/`-fPIE` are intercepted in the
+// scan proper: they change the backend's code model.) Anything else (`-ffast-math`,
 // `-fsanitize=...`, `-fopenmp`, ...) falls through to clap's
 // "unexpected argument" error rather than being silently swallowed,
 // because ignoring it could miscompile the program.
 fn f_flag_ignored(rest: &str) -> bool {
     const EXACT: &[&str] = &[
-        "PIC",
-        "PIE",
-        "pic",
-        "pie",
-        "no-pic",
-        "no-pie",
-        "no-PIC",
-        "no-PIE",
         "strict-aliasing",
         "no-strict-aliasing",
         "wrapv",
@@ -270,6 +264,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         pthread: false,
         gnu_inline: None,
         optimization: OptimizationLevel::default(),
+        pic: None,
         freestanding: false,
         no_builtin: None,
         default_visibility: types::Visibility::Default,
@@ -478,6 +473,27 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
             }
             continue;
         }
+        match s {
+            "-fPIC" => scan.pic = Some((false, 2)),
+            "-fpic" => scan.pic = Some((false, 1)),
+            "-fPIE" => scan.pic = Some((true, 2)),
+            "-fpie" => scan.pic = Some((true, 1)),
+            "-fno-pic" | "-fno-PIC" | "-fno-pie" | "-fno-PIE" => scan.pic = None,
+            _ => {}
+        }
+        if matches!(
+            s,
+            "-fPIC"
+                | "-fpic"
+                | "-fPIE"
+                | "-fpie"
+                | "-fno-pic"
+                | "-fno-PIC"
+                | "-fno-pie"
+                | "-fno-PIE"
+        ) {
+            continue;
+        }
         if driver_flag_ignored(s) {
             continue;
         }
@@ -577,6 +593,7 @@ fn run() {
         pthread,
         gnu_inline,
         optimization,
+        pic,
         freestanding,
         no_builtin,
         default_visibility,
@@ -591,7 +608,7 @@ fn run() {
         }
         cli.std.gnu_inline = enabled;
     }
-    let mut options = pp_options(&cli, &matches, optimization, freestanding, diag);
+    let mut options = pp_options(&cli, &matches, optimization, pic, freestanding, diag);
     if pthread
         && !options.macros.iter().any(|m| match m {
             MacroOption::Define(d) => d == "_REENTRANT" || d.starts_with("_REENTRANT="),
@@ -784,6 +801,7 @@ fn pp_options(
     cli: &Cli,
     matches: &clap::ArgMatches,
     optimization: OptimizationLevel,
+    pic: Option<(bool, u8)>,
     freestanding: bool,
     diag: DiagOptions,
 ) -> PPOptions {
@@ -808,6 +826,7 @@ fn pp_options(
         macros: macros.into_iter().map(|(_, m)| m).collect(),
         forced_includes: cli.include_file.clone(),
         optimization,
+        pic,
         freestanding,
         diag,
     }
@@ -1033,13 +1052,14 @@ fn compile(
     // Default codegen is the allocator (the approved -O0 meaning:
     // allocator on, passes off, source locals still in memory).
     // --virtual-cfg keeps the stack-only virtual path as a bisect mode.
-    let mode = if regalloc || regalloc_stress.is_some() {
-        backend::select::CodegenMode::Regalloc(scan_opts)
+    let mut mode = if regalloc || regalloc_stress.is_some() {
+        backend::select::CodegenMode::regalloc(scan_opts)
     } else if virtual_cfg {
-        backend::select::CodegenMode::VirtualCfg
+        backend::select::CodegenMode::virtual_cfg()
     } else {
-        backend::select::CodegenMode::Regalloc(scan_opts)
+        backend::select::CodegenMode::regalloc(scan_opts)
     };
+    mode.pic = options.pic.is_some();
     let mut machine = backend::select::select_program_owned(ir, &backend::SysV64, &mode)?;
     let speed = options.optimization == OptimizationLevel::Speed;
     for func in &mut machine.funcs {

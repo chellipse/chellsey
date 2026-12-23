@@ -591,16 +591,33 @@ pub fn select_program_with<C: CallConv<Reg = Reg>>(
     program: &ir::Program,
     abi: &C,
 ) -> Result<MProgram> {
-    select_program_cfg(program, abi, &CodegenMode::VirtualCfg)
+    select_program_cfg(program, abi, &CodegenMode::virtual_cfg())
 }
 
 // How functions are code-generated. `Regalloc` implies the virtual CFG
 // with linear-scan assignment finalized for this run; `VirtualCfg` is
-// the stack-only virtual path.
+// the stack-only virtual path. `pic` (`-fPIC`/`-fPIE`) switches global
+// address materialization to GOT-relative form for preemptible symbols.
 #[derive(Debug, Clone)]
-pub enum CodegenMode {
+pub struct CodegenMode {
+    pub pic: bool,
+    kind: CodegenKind,
+}
+
+#[derive(Debug, Clone)]
+enum CodegenKind {
     VirtualCfg,
     Regalloc(super::regalloc::ScanOpts),
+}
+
+impl CodegenMode {
+    pub fn virtual_cfg() -> Self {
+        Self { pic: false, kind: CodegenKind::VirtualCfg }
+    }
+
+    pub fn regalloc(opts: super::regalloc::ScanOpts) -> Self {
+        Self { pic: false, kind: CodegenKind::Regalloc(opts) }
+    }
 }
 
 pub fn select_program_cfg<C: CallConv<Reg = Reg>>(
@@ -863,8 +880,8 @@ fn select_function<C: CallConv<Reg = Reg>>(
         if let Some(vfunc) = select_vcfg(func) {
             let returns_twice = func.calls_returns_twice(decls);
             let folds = plan_folds(&vfunc, None);
-            let alloc = match mode {
-                CodegenMode::Regalloc(opts) if !returns_twice => {
+            let alloc = match &mode.kind {
+                CodegenKind::Regalloc(opts) if !returns_twice => {
                     let mut opts = opts.clone();
                     opts.folds = folds.clone();
                     if let Ok(plan) = abi.classify(&decl.sig) {
@@ -877,7 +894,9 @@ fn select_function<C: CallConv<Reg = Reg>>(
                 }
                 _ => None,
             };
-            return select_function_vcfg(func, &vfunc, decl, decls, globals, abi, alloc, folds);
+            return select_function_vcfg(
+                func, &vfunc, decl, decls, globals, abi, alloc, folds, mode.pic,
+            );
         }
     }
     return Err(diag(
@@ -1778,6 +1797,8 @@ struct VFuncSel<'a> {
     folded_loads: HashMap<(usize, usize), FoldedAddr>,
     lea_folds: HashMap<(usize, usize), FoldedAddr>,
     skip_insts: std::collections::HashSet<(usize, usize)>,
+    // `-fPIC`/`-fPIE`: preemptible globals' addresses come through the GOT
+    pic: bool,
     // A5: VRegs guaranteed 32-bit sign-/zero-extended after selection, and
     // i32 IBin sites that stay 64-bit to preserve a known-sext32 result.
     known_sext32: std::collections::HashSet<VReg>,
@@ -1856,6 +1877,7 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
     abi: &C,
     alloc: Option<super::regalloc::Assignment>,
     folds: FoldPlan,
+    pic: bool,
 ) -> Result<MFunc> {
     let plan = abi
         .classify(&decl.sig)
@@ -1979,6 +2001,7 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
         known_sext32,
         known_zext32,
         keep64_sext_ibin,
+        pic,
     };
     Ok(MFunc {
         name: decl.name.clone(),
@@ -3658,7 +3681,9 @@ impl VFuncSel<'_> {
                         code.push(MInst::LoadGotTls { dst: rt, sym });
                         code.push(MInst::Alu { op: AluOp::Add, dst: rt, src: Reg::Rcx });
                     }
-                } else if g.init.is_some() || (!g.weak && g.visibility.is_local_to_dso()) {
+                } else if (!self.pic && g.init.is_some())
+                    || (!g.weak && g.visibility.is_local_to_dso())
+                {
                     code.push(MInst::LeaSymbol { dst: rt, sym });
                 } else {
                     code.push(MInst::LoadGot { dst: rt, sym });
@@ -5374,6 +5399,7 @@ mod tests {
             &SysV64,
             None,
             FoldPlan::empty(),
+            false,
         )
         .unwrap();
         assert_eq!(mfunc.name, "f");
@@ -5504,8 +5530,8 @@ mod tests {
             label_blocks: vec![],
         };
         let prog = Program { decls, globals: IdTable::new(), funcs: vec![func] };
-        let machine =
-            select_program_cfg(&prog, &SysV64, &CodegenMode::VirtualCfg).expect("vcfg selection");
+        let machine = select_program_cfg(&prog, &SysV64, &CodegenMode::virtual_cfg())
+            .expect("vcfg selection");
         let encoded = crate::backend::encode(machine);
         let obj = crate::backend::emit_object(&encoded).expect("object emission");
         let dir = std::env::temp_dir().join(format!("chellsey_vcfg_params_{}", std::process::id()));
@@ -6622,9 +6648,9 @@ mod tests {
     fn run_ir_cfg(name: &str, prog: &Program, driver: &str, virtual_cfg: bool) -> String {
         crate::ir::verify(prog).expect("valid IR");
         let mode = if virtual_cfg {
-            CodegenMode::VirtualCfg
+            CodegenMode::virtual_cfg()
         } else {
-            CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::default_pools())
+            CodegenMode::regalloc(crate::backend::regalloc::ScanOpts::default_pools())
         };
         let machine = select_program_cfg(prog, &SysV64, &mode).expect("selects");
         let elf = crate::backend::emit_object(&crate::backend::encode(machine)).unwrap();
@@ -7220,8 +7246,8 @@ mod tests {
                 .ret(None);
             let prog = f.finish();
             for mode in [
-                CodegenMode::VirtualCfg,
-                CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::default_pools()),
+                CodegenMode::virtual_cfg(),
+                CodegenMode::regalloc(crate::backend::regalloc::ScanOpts::default_pools()),
             ] {
                 let machine = select_program_cfg(&prog, &SysV64, &mode).expect("selects");
                 let has_rep = machine.funcs[0]
@@ -7365,7 +7391,7 @@ int main(void) {{
         // while 32-bit add + sext32 keeps `movsxd`.
         let uadd = make_i32_bin(IBinOp::Add, CastKind::Zext32);
         let sadd = make_i32_bin(IBinOp::Add, CastKind::Sext32);
-        let ra_mode = CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::default_pools());
+        let ra_mode = CodegenMode::regalloc(crate::backend::regalloc::ScanOpts::default_pools());
         let uadd_m = select_program_cfg(&uadd, &SysV64, &ra_mode).expect("selects");
         assert!(
             uadd_m.funcs[0]
@@ -7565,7 +7591,7 @@ int main(void) {
             .ret(Some(r(11)));
         let add32 = add32.finish();
 
-        let ra = CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::default_pools());
+        let ra = CodegenMode::regalloc(crate::backend::regalloc::ScanOpts::default_pools());
         let add_rr_m = select_program_cfg(&add_rr, &SysV64, &ra).expect("selects");
         assert!(
             add_rr_m.funcs[0].insts.iter().any(|i| matches!(
@@ -7707,7 +7733,7 @@ int main(void) {
         let int_br = int_br.finish();
 
         // Confirm no `jcc L; jmp M; L:` survives in int_br.
-        let ra = CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::default_pools());
+        let ra = CodegenMode::regalloc(crate::backend::regalloc::ScanOpts::default_pools());
         let int_m = select_program_cfg(&int_br, &SysV64, &ra).expect("selects");
         for win in int_m.funcs[0].insts.windows(3) {
             if let [
@@ -7930,17 +7956,17 @@ int main(void) {
         for (tag, mode) in [
             (
                 "atomic-ra",
-                CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::default_pools()),
+                CodegenMode::regalloc(crate::backend::regalloc::ScanOpts::default_pools()),
             ),
             (
                 "atomic-spill",
-                CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::spill_all()),
+                CodegenMode::regalloc(crate::backend::regalloc::ScanOpts::spill_all()),
             ),
             (
                 "atomic-restricted",
-                CodegenMode::Regalloc(crate::backend::regalloc::ScanOpts::restricted()),
+                CodegenMode::regalloc(crate::backend::regalloc::ScanOpts::restricted()),
             ),
-            ("atomic-vcfg", CodegenMode::VirtualCfg),
+            ("atomic-vcfg", CodegenMode::virtual_cfg()),
         ] {
             crate::ir::verify(&prog).expect("valid IR");
             let machine = select_program_cfg(&prog, &SysV64, &mode).expect("selects");

@@ -975,6 +975,9 @@ pub struct Preprocessor<'a> {
     sm: &'a SourceManager,
     mode: LangMode,
     optimization: OptimizationLevel,
+    // `-fPIC`/`-fPIE` level (gcc): `(is_pie, level)` with level 1 for
+    // the lowercase spellings and 2 for the uppercase ones.
+    pic: Option<(bool, u8)>,
     freestanding: bool,
     diag: crate::diagnostic::DiagOptions,
     // N3220 6.10.3: included definitions remain visible in the includer.
@@ -1028,6 +1031,7 @@ pub struct PPOptions {
     // the main source (gcc's forced includes), in command-line order.
     pub forced_includes: Vec<PathBuf>,
     pub optimization: OptimizationLevel,
+    pub pic: Option<(bool, u8)>,
     pub freestanding: bool,
     pub diag: crate::diagnostic::DiagOptions,
 }
@@ -1146,6 +1150,7 @@ impl<'a> Preprocessor<'a> {
             sm,
             mode,
             optimization: OptimizationLevel::default(),
+            pic: None,
             freestanding: false,
             diag: crate::diagnostic::DiagOptions::default(),
             macros,
@@ -1186,6 +1191,7 @@ impl<'a> Preprocessor<'a> {
         self.command_line = options.macros.clone();
         self.forced_includes = options.forced_includes.clone();
         self.optimization = options.optimization;
+        self.pic = options.pic;
         self.freestanding = options.freestanding;
         if self.freestanding {
             self.macros.insert(
@@ -1297,6 +1303,13 @@ impl<'a> Preprocessor<'a> {
             OptimizationLevel::Enabled | OptimizationLevel::Speed => "",
             OptimizationLevel::Size => "#define __OPTIMIZE_SIZE__ 1\n",
         });
+        if let Some((pie, level)) = self.pic {
+            let upper = if pie { "PIE" } else { "PIC" };
+            let lower = if pie { "pie" } else { "pic" };
+            builtin.push_str(&format!(
+                "#define __{upper}__ {level}\n#define __{lower}__ {level}\n"
+            ));
+        }
         let builtin_src = self.sm.add_source(&builtin, PathBuf::from("<built-in>"));
         self.root_anchor = Some(builtin_src);
         self.run_file(builtin_src, 0, &mut Vec::new())?;
