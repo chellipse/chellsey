@@ -91,10 +91,64 @@ XXHASH = R(
     test=["{BUILD}/sanity"], expect="OK. (passes 49948 tests)",
 )
 
+PCRE2 = R(
+    url="https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.44/pcre2-10.44.tar.gz",
+    sha256="86b9cb0aa3bcb7994faa88018292bc704cdbb708e785f7c74352ff6ea7d3175b",
+    tarball="pcre2.tar.gz", top="pcre2-10.44",
+    configure=[],
+    # RunGrepTest is excluded: its script-callouts section produces no
+    # output in this environment under gcc either (verified identical).
+    test=["make", "check", "TESTS=RunTest pcre2posix_test"],
+)
+
+LIBPNG = R(
+    url="https://download.sourceforge.net/libpng/libpng-1.6.44.tar.gz",
+    sha256="8c25a7792099a0089fa1cc76c94260d0bb3f1ec52b93671b572f8bb61577b732",
+    tarball="libpng.tar.gz", top="libpng-1.6.44", depends_zlib=True,
+    configure=["--enable-intel-sse=no"],
+    test=["make", "check"], expect="# PASS:  32",
+)
+
+JQ = R(
+    url="https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz",
+    sha256="478c9ca129fd2e3443fe27314b455e211e0d8c60bc8ff7df703873deeee580c2",
+    tarball="jq.tar.gz", top="jq-1.7.1", std="-std=gnu17",
+    # The bundled oniguruma is pre-C23 K&R C; it also wants to rerun
+    # autotools unless its generated files are touched (no aclocal on
+    # the dev shell). gcc needs the same std selection.
+    touch=["aclocal.m4", "configure", "config.h.in", "Makefile.in", "stamp-*"],
+    configure=["--with-oniguruma=builtin"],
+    test=["make", "check"],
+)
+
+LIBXML2 = R(
+    url="https://download.gnome.org/sources/libxml2/2.13/libxml2-2.13.4.tar.xz",
+    sha256="65d042e1c8010243e617efb02afda20b85c2160acdbfbcb5b26b80cec6515650",
+    tarball="libxml2.tar.xz", top="libxml2-2.13.4", depends_zlib=True,
+    touch=["aclocal.m4", "configure", "config.h.in", "Makefile.in", "stamp-*"],
+    configure=["--without-python", "--without-icu", "--with-zlib={P}",
+               "--without-readline", "--without-lzma"],
+    test=["make", "check"], expect="Successfully tested 2157 inputs",
+)
+
+GNUMAKE = R(
+    url="https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz",
+    sha256="dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3",
+    tarball="make.tar.gz", top="make-4.4.1",
+    touch=["aclocal.m4", "configure", "config.h.in", "Makefile.in", "stamp-*"],
+    configure=[],
+    test=["make", "-j{JOBS}", "check"], expect="Regression PASSED",
+)
+
 PROJECTS = {
     "zlib": ZLIB,
     "bzip2": BZ2,
     "xxhash": XXHASH,
+    "pcre2": PCRE2,
+    "libpng": LIBPNG,
+    "jq": JQ,
+    "libxml2": LIBXML2,
+    "gnumake": GNUMAKE,
 }
 
 
