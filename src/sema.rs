@@ -6491,6 +6491,7 @@ impl Sema {
         outer_span: &Span,
         allow_func: bool,
     ) -> Result<CheckedPlace> {
+        let expr = self.resolve_selection(expr)?;
         let span = expr.span;
         let target = match expr.kind {
             ExprKind::Ident { name } => match self.scopes.lookup(&name) {
@@ -6513,10 +6514,6 @@ impl Sema {
             ExprKind::StrLit { value, enc } => self.string_literal(value, enc, span),
             ExprKind::CompoundLit(ty, storage, init) => {
                 self.check_compound_place(ty, storage, *init, span)?
-            }
-            ExprKind::Generic { ctrl, ctrl_span, assocs } => {
-                let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
-                return self.check_place(selected, non_lvalue_msg, outer_span, allow_func);
             }
             ExprKind::Part { imag, expr: inner } => {
                 self.check_part_place(imag, *inner, span, non_lvalue_msg, outer_span)?
@@ -6590,6 +6587,7 @@ impl Sema {
                 }
             }
         } else {
+            let base = self.resolve_selection(base)?;
             let base_span = base.span.clone();
             match base.kind {
                 ExprKind::Ident { .. } | ExprKind::Deref { .. } | ExprKind::CompoundLit(..) => self
@@ -6601,10 +6599,6 @@ impl Sema {
                     )?,
                 ExprKind::Member { expr, name, arrow } => {
                     self.check_member(*expr, &name, arrow, base_span)?
-                }
-                ExprKind::Generic { ctrl, ctrl_span, assocs } => {
-                    let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &base_span)?;
-                    return self.check_member_with_align(selected, name, false, span);
                 }
                 kind => match self.check_maybe_void(Expr { kind, span: base_span.clone() })? {
                     CheckedOptVal::Agg(a) if a.ty.record().is_some() => CheckedPlace {
@@ -7086,6 +7080,7 @@ impl Sema {
     /// (N3220 6.3.2.2). Lvalues undergo explicit lvalue conversion or array
     /// decay (6.3.2.1p2–p3) in one place here.
     fn check_maybe_void(&mut self, expr: Expr) -> Result<CheckedOptVal> {
+        let expr = self.resolve_selection(expr)?;
         let span = expr.span;
         match expr.kind {
             ExprKind::Nullptr => {
@@ -7312,12 +7307,9 @@ impl Sema {
             ExprKind::AlignofExpr { expr: inner } => self.check_sizeof_expr(*inner, span, true),
             ExprKind::SizeofType { ty } => self.check_sizeof_or_alignof_type(ty, false, span),
             ExprKind::Alignof { ty } => self.check_sizeof_or_alignof_type(ty, true, span),
-            ExprKind::Generic { ctrl, ctrl_span, assocs } => {
-                let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
-                self.check_maybe_void(selected)
-            }
             ExprKind::StmtExpr { stmts } => self.check_stmt_expr(stmts, span),
             ExprKind::VaArg { ap, ty } => self.check_va_arg(*ap, ty, span),
+            ExprKind::Generic { .. } => unreachable!("selection resolved above"),
         }
     }
 
@@ -7695,6 +7687,7 @@ impl Sema {
                     | "__builtin_unreachable"
                     | "__builtin_trap"
                     | "__builtin_constant_p"
+                    | "__builtin_choose_expr"
                     | "__builtin_alloca"
                     | "__builtin_inf"
                     | "__builtin_inff"
@@ -8696,12 +8689,9 @@ impl Sema {
     // Type an unevaluated operand without retaining checked IR or
     // performing lvalue conversion / array decay (N3220 6.3.2.1p3–p4, 6.5.4.5).
     fn type_uneval_operand(&mut self, expr: Expr, op: &str) -> Result<CType> {
+        let expr = self.resolve_selection(expr)?;
         let span = expr.span;
         match expr.kind {
-            ExprKind::Generic { ctrl, ctrl_span, assocs } => {
-                let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
-                self.type_uneval_operand(selected, op)
-            }
             ExprKind::Ident { name } => match self.func_name_ty(&name, &span)? {
                 Some((_, _, ty)) => Ok(ty),
                 None => match self.scopes.lookup(&name) {
@@ -8843,12 +8833,9 @@ impl Sema {
         fallback_ty: CType,
         span: &Span,
     ) -> Result<(Option<VoidExpr>, CType)> {
+        let operand = self.resolve_selection(operand)?;
         let expr_span = operand.span.clone();
         match operand.kind {
-            ExprKind::Generic { ctrl, ctrl_span, assocs } => {
-                let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &expr_span)?;
-                self.eval_vm_operand(selected, fallback_ty, span)
-            }
             // A plain VLA identifier has no side effects and its bounds are
             // already in `fallback_ty`; skipping decay also keeps `sizeof` of
             // a `register` VLA valid.
@@ -9005,6 +8992,7 @@ impl Sema {
             }
             Ok(())
         }
+        let expr = self.resolve_selection(expr)?;
         let expr_span = expr.span.clone();
         let ty = match expr.kind {
             ExprKind::Ident { name } => match self.scopes.lookup(&name) {
@@ -9045,6 +9033,43 @@ impl Sema {
             },
         };
         Ok(Ok(ty))
+    }
+
+    // Resolve selections before the caller applies its value category rules.
+    fn resolve_selection(&mut self, mut expr: Expr) -> Result<Expr> {
+        loop {
+            let span = expr.span;
+            expr = match expr.kind {
+                ExprKind::Generic { ctrl, ctrl_span, assocs } => {
+                    self.resolve_generic(ctrl, ctrl_span, assocs, &span)?
+                }
+                ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Ident { name } if name == "__builtin_choose_expr") => {
+                    self.resolve_choose_expr(args, &span)?
+                }
+                kind => return Ok(Expr { kind, span }),
+            };
+        }
+    }
+
+    fn resolve_choose_expr(&mut self, args: Vec<Expr>, span: &Span) -> Result<Expr> {
+        let Ok([cond, then, els]) = <[Expr; 3]>::try_from(args) else {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("`__builtin_choose_expr` requires three arguments")));
+        };
+        let cond_span = cond.span.clone();
+        let cond = self.check_unevaluated_val(cond)?;
+        let (Some(_), Some(test)) = (cond.scalar_ty().int(), cond.const_val.into_ice()?) else {
+            return Err(cond_span.into_error(anyhow!(
+                "first argument to `__builtin_choose_expr` is not an integer constant expression"
+            )));
+        };
+        let (selected, unselected) = if test != 0 { (then, els) } else { (els, then) };
+        let previous = std::mem::replace(&mut self.unevaluated, true);
+        let checked = self.check_unselected_generic(unselected);
+        self.unevaluated = previous;
+        checked?;
+        Ok(selected)
     }
 
     fn resolve_generic(
@@ -9139,12 +9164,9 @@ impl Sema {
     /// may denote an lvalue of incomplete type (e.g. `extern enum E x;`) or
     /// a `register` array without converting it.
     fn check_unselected_generic(&mut self, expr: Expr) -> Result<()> {
+        let expr = self.resolve_selection(expr)?;
         let span = expr.span;
         match expr.kind {
-            ExprKind::Generic { ctrl, ctrl_span, assocs } => {
-                let selected = self.resolve_generic(ctrl, ctrl_span, assocs, &span)?;
-                self.check_unselected_generic(selected)
-            }
             ExprKind::Ident { name } => match self.func_name_ty(&name, &span)? {
                 Some(_) => Ok(()),
                 None => match self.scopes.lookup(&name) {
@@ -9192,15 +9214,7 @@ impl Sema {
         // a generic selection of a function designator (<tgmath.h>'s
         // `_Generic(x, float: sinf, ...)(x)`) calls the selected one, as
         // if it were written there
-        let callee = match callee.kind {
-            ExprKind::Generic { ctrl, ctrl_span, assocs } => {
-                self.resolve_generic(ctrl, ctrl_span, assocs, &callee.span)?
-            }
-            kind => Expr { kind, span: callee.span },
-        };
-        if let ExprKind::Generic { .. } = callee.kind {
-            return self.check_call(callee, args, span);
-        }
+        let callee = self.resolve_selection(callee)?;
         let name = match &callee.kind {
             ExprKind::Ident { name } => Some(name.clone()),
             _ => None,
