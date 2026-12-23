@@ -120,7 +120,18 @@ infer t fenv env path (Expr _ node) = case node of
     ta <- operand 0 a
     case ta of
       TPtr ty@(TInt _) -> Right ty
+      TPtr ty@(TStruct _) -> Right ty
+      TPtr ty@(TUnion _) -> Right ty
       _ -> bad ("dereference of non-integer-pointer " ++ show ta)
+  Member base field -> do
+    tb <- infer t fenv env (path ++ [0]) base
+    let sty = case tb of
+          TPtr st -> st
+          st -> st
+    case (sty, fieldTypeOf sty field) of
+      (TStruct _, Just fty) -> Right fty
+      (TUnion _, Just fty) -> Right fty
+      _ -> bad ("member " ++ field ++ " of " ++ show tb)
   Index a dims idxs -> do
     ty0 <- case Map.lookup a env of
       Just ty | arrayDims ty == dims && not (null dims) -> Right ty
@@ -171,14 +182,32 @@ constValueOf t (Expr _ node) = case node of
 -- | A type name must spell its base kind and be a complete object type.
 checkTypeName :: TypeName -> Either String ()
 checkTypeName (TypeName ws ty) = do
-  case specifiersKind ws of
-    Just k | k == baseKindOf ty -> Right ()
-    _ -> Left ("specifiers " ++ unwords ws ++ " do not name the base of " ++ show ty)
-  complete ty
+  case ty of
+    TStruct _ -> checkStruct ws ty
+    TUnion _ -> checkStruct ws ty
+    _ -> do
+      case specifiersKind ws of
+        Just k | k == baseKindOf ty -> Right ()
+        _ -> Left ("specifiers " ++ unwords ws ++ " do not name the base of " ++ show ty)
+      complete ty
   where
+    checkStruct ws' sty =
+      if ws' == [spellStructType sty]
+        then complete sty
+        else Left ("struct/union spelling does not match its type: " ++ show sty)
     complete = \case
       TArray e n -> when (n < 1) (Left "array of nonpositive size") >> complete e
+      TPtr e -> complete e
+      TStruct fs -> checkFields fs
+      TUnion fs -> checkFields fs
       _ -> Right ()
+    checkFields fs = do
+      when (null fs) (Left "empty struct/union")
+      when (length (nub' (map fst fs)) /= length fs) (Left "duplicate field name")
+      mapM_ (complete . snd) fs
+    nub' = \case
+      [] -> []
+      (x : xs) -> x : nub' (filter (/= x) xs)
 
 baseKindOf :: CType -> IntKind
 baseKindOf = \case

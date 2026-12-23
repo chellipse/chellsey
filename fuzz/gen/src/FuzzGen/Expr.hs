@@ -111,6 +111,7 @@ data Node
   | CompoundAssign String BinOp Expr
   | AddrOf String
   | Deref Expr
+  | Member Expr String
   | Index String [Integer] [Expr]
   deriving (Eq, Show)
 
@@ -198,6 +199,7 @@ children (Expr _ n) = case n of
   CompoundAssign _ _ a -> [a]
   AddrOf _ -> []
   Deref a -> [a]
+  Member a _ -> [a]
   Index _ _ as -> as
 
 -- | Replace the children (same count, same order as 'children').
@@ -213,6 +215,7 @@ withChildren e@(Expr ty n) cs = case (n, cs) of
   (Assign x _, [a]) -> Expr ty (Assign x a)
   (CompoundAssign x op _, [a]) -> Expr ty (CompoundAssign x op a)
   (Deref _, [a]) -> Expr ty (Deref a)
+  (Member _ f, [a]) -> Expr ty (Member a f)
   (Index a dims _, as) | length dims >= length as -> Expr ty (Index a dims as)
   (_, []) -> e
   _ -> error "withChildren: arity mismatch"
@@ -454,11 +457,17 @@ isBitwiseOp = (`elem` [BitAnd, BitXor, BitOr])
 isLogicalOp = (`elem` [LogAnd, LogOr])
 isCompoundOp = (`elem` [Add, Sub, Mul, Div, Mod, Shl, Shr, BitAnd, BitXor, BitOr])
 
--- | A type name with the canonical spelling of its base kind.
+-- | A type name with the canonical spelling of its base kind (or, for a
+-- struct/union, its full structural spelling).
 typeName :: CType -> TypeName
-typeName ty = TypeName (canonicalSpelling (baseKind ty)) ty
+typeName ty = TypeName ws ty
   where
+    ws = case ty of
+      TStruct _ -> [spellStructType ty]
+      TUnion _ -> [spellStructType ty]
+      _ -> canonicalSpelling (baseKind ty)
     baseKind = \case
       TInt k -> k
       TPtr t -> baseKind t
       TArray t _ -> baseKind t
+      _ -> error "typeName: struct/union base kind"

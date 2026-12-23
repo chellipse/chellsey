@@ -351,7 +351,9 @@ isLoopVarName :: String -> Bool
 isLoopVarName n =
   let r = reverse n
       ds = dropWhile (\c -> c >= '0' && c <= '9') r
-   in length ds < length n && not (null ds) && head ds == 'k'
+   in case ds of
+       (c : _) -> length ds < length n && c == 'k'
+       [] -> False
 
 -- | A read-free pointer of type @TInt k *@: address of any scalar of kind
 -- @k@, decay of a 1-D array, literal first row of a 2-D array, or an

@@ -42,6 +42,7 @@ precedence (Expr _ n) = case n of
   SizeofType _ -> 14
   SizeofExpr _ -> 14
   IncDec Post _ _ -> 15
+  Member {} -> 15
   Index {} -> 15
   Call _ _ -> 15
   Var _ -> 15
@@ -100,6 +101,14 @@ raw (Expr _ node) = case node of
   CompoundAssign x op a -> pretty x <+> pretty (binOpSymbol op ++ "=") <+> prettyExprAt 1 a
   AddrOf x -> "&" <> pretty x
   Deref a -> "*" <> prettyExprAt 14 a
+  Member base field ->
+    prettyExprAt 15 base
+      <> (if isPtrBase base then "->" else ".")
+      <> pretty field
+    where
+      isPtrBase e = case decay (exprType e) of
+        TPtr _ -> True
+        _ -> False
   Index a _ idxs -> pretty a <> foldMap (brackets . prettyExpr) idxs
   where
     spaceIfSame op = \case

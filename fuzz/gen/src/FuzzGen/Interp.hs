@@ -309,6 +309,7 @@ evalValFuel t fuel fenv tenv = ev []
             v <- readMem path mem1 obj off
             Right (EVInt v ek, mem1)
           _ -> unsupported "dereference of non-integer pointer"
+      Member _ _ -> unsupported "struct member access not yet modeled"
       Index a dims idxs -> case (Map.lookup a tenv, Map.lookup a mem) of
         (Just ty, Just (MVArr elems total))
           | arrayDims ty == dims && total == arrayTotal ty && length idxs <= length dims && not (null dims) -> do

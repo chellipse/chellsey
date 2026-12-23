@@ -27,6 +27,11 @@ module FuzzGen.CType
   , arrayDims
   , arrayTotal
   , baseKindOfC
+  , structLayout
+  , fieldOffsetOf
+  , fieldTypeOf
+  , spellStructType
+  , isStructUnion
   , isPointer
   , kindSpellings
   , canonicalSpelling
@@ -35,7 +40,7 @@ module FuzzGen.CType
   )
 where
 
-import Data.List (sort)
+import Data.List (intercalate, sort)
 
 -- | The standard integer types. Plain @char@ is its own kind: it is a type
 -- distinct from both @signed char@ and @unsigned char@ (6.2.5p15).
@@ -57,12 +62,14 @@ data IntKind
 allKinds :: [IntKind]
 allKinds = [minBound .. maxBound]
 
--- | Object types. M0 evaluates only integers; pointers and arrays exist for
--- @sizeof@ and for the type probes.
+-- | Object types: integers, pointers, arrays, and (anonymous, structural)
+-- structs and unions with named fields.
 data CType
   = TInt IntKind
   | TPtr CType
   | TArray CType Integer
+  | TStruct [(String, CType)]
+  | TUnion [(String, CType)]
   deriving (Eq, Ord, Show)
 
 -- | The implementation-defined parameters of the integer model.
@@ -206,12 +213,84 @@ sizeOf t = \case
   TInt k -> max 1 (toInteger (intBits t k) `div` 8)
   TPtr _ -> targetPtrBytes t
   TArray e n -> n * sizeOf t e
+  ty@(TStruct _) -> layoutSize t ty
+  ty@(TUnion _) -> layoutSize t ty
 
--- | @alignof@: scalars are self-aligned; an array aligns as its element.
+-- | @alignof@: scalars are self-aligned; an array aligns as its element;
+-- a struct/union aligns to its most-aligned member.
 alignOf :: Target -> CType -> Integer
 alignOf t = \case
   TArray e _ -> alignOf t e
+  TStruct fs -> maximum (0 : map (alignOf t . snd) fs)
+  TUnion fs -> maximum (0 : map (alignOf t . snd) fs)
   ty -> sizeOf t ty
+
+layoutSize :: Target -> CType -> Integer
+layoutSize t ty = let (sz, _, _) = structLayout t ty in sz
+
+-- | SysV x86-64 layout of a struct/union (no bit-fields in this layer):
+-- each member at the next offset aligned to its alignment; size rounded up
+-- to the type's alignment. Returns (size, alignment, [(name, offset, type)]).
+structLayout :: Target -> CType -> (Integer, Integer, [(String, Integer, CType)])
+structLayout t = \case
+  TStruct fs ->
+    let al = maximum (0 : map (alignOf t . snd) fs)
+        step (off, acc) (name, fty) =
+          let o = alignUp (alignOf t fty) off
+           in (o + sizeOf t fty, acc ++ [(name, o, fty)])
+        (end, offsets) = foldl step (0, []) fs
+     in (alignUp (max 1 al) end, al, offsets)
+  TUnion fs ->
+    let al = maximum (0 : map (alignOf t . snd) fs)
+        sz = maximum (0 : map (sizeOf t . snd) fs)
+     in (alignUp (max 1 al) sz, al, [(n, 0, fty) | (n, fty) <- fs])
+  _ -> (0, 1, [])
+  where
+    alignUp a x = if a <= 1 then x else ((x + a - 1) `div` a) * a
+
+-- | Byte offset of a field within a struct/union type.
+fieldOffsetOf :: Target -> CType -> String -> Maybe Integer
+fieldOffsetOf t ty name = lookup name [(n, o) | (n, o, _) <- layoutOffsets]
+  where
+    (_, _, layoutOffsets) = structLayout t ty
+
+fieldTypeOf :: CType -> String -> Maybe CType
+fieldTypeOf (TStruct fs) n = lookup n fs
+fieldTypeOf (TUnion fs) n = lookup n fs
+fieldTypeOf _ _ = Nothing
+
+isStructUnion :: CType -> Bool
+isStructUnion (TStruct _) = True
+isStructUnion (TUnion _) = True
+isStructUnion _ = False
+
+-- | The canonical spelling of a struct/union type as a single specifier
+-- string, e.g. @struct { int a; char *p; }@. Used verbatim wherever a type
+-- name is needed (declarations, @sizeof@); the type checker re-derives it
+-- from the type and compares, so it carries the same weight as an integer
+-- spelling check.
+spellStructType :: CType -> String
+spellStructType = \case
+  TStruct fs -> "struct { " ++ fields fs ++ " }"
+  TUnion fs -> "union { " ++ fields fs ++ " }"
+  ty -> spellBaseKind ty
+  where
+    fields fs = intercalate "; " [spellField (n, fty) | (n, fty) <- fs] ++ ";"
+    spellField (n, fty) = spellBaseKind fty ++ " " ++ spellDeclarator fty n
+    spellBaseKind = \case
+      TInt k -> unwords (canonicalSpelling k)
+      TPtr e -> spellBaseKind e
+      TArray e _ -> spellBaseKind e
+      sty@(TStruct _) -> spellStructType sty
+      sty@(TUnion _) -> spellStructType sty
+    spellDeclarator ty inner = case ty of
+      TInt _ -> inner
+      TPtr e -> spellDeclarator e ('*' : inner)
+      TArray e n -> spellDeclarator e (wrap inner ++ "[" ++ show n ++ "]")
+      _ -> inner
+      where
+        wrap s@('*' : _) = "(" ++ s ++ ")"
+        wrap s = s
 
 -- | Array-to-pointer conversion (6.3.2.1p3), applied to every operand
 -- except that of @sizeof@.
@@ -241,6 +320,7 @@ baseKindOfC = \case
   TInt k -> Just k
   TPtr e -> baseKindOfC e
   TArray e _ -> baseKindOfC e
+  _ -> Nothing
 
 isPointer :: CType -> Bool
 isPointer = \case

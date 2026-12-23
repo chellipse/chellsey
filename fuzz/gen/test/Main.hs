@@ -67,6 +67,24 @@ modelFacts =
   , ("long long long is invalid", isNothing (specifiersKind ["long", "long", "long"]))
   , ("plain char is signed on x86-64", isSigned t64 KChar)
   ]
+    ++ structFacts
+
+-- | Struct/union layout facts measured from gcc on x86-64 (SysV):
+-- A{char,int,char,long} is 24/8 with l at 16; the union is 16/8;
+-- nested H{struct{int,char},char} is 12 with z at 8.
+structFacts :: [(String, Bool)]
+structFacts =
+  let structA = TStruct [("c", TInt KChar), ("i", TInt KInt), ("d", TInt KChar), ("l", TInt KLong)]
+      unionU = TUnion [("i", TInt KInt), ("c", TArray (TInt KChar) 9), ("l", TInt KLong)]
+      structH = TStruct [("in", TStruct [("x", TInt KInt), ("y", TInt KChar)]), ("z", TInt KChar)]
+   in [ ("sizeof struct{char,int,char,long} = 24", sizeOf t64 structA == 24)
+      , ("alignof struct A = 8", alignOf t64 structA == 8)
+      , ("offsetof A.l = 16", fieldOffsetOf t64 structA "l" == Just 16)
+      , ("sizeof union{int,char[9],long} = 16", sizeOf t64 unionU == 16)
+      , ("sizeof nested H = 12, offsetof z = 8", sizeOf t64 structH == 12 && fieldOffsetOf t64 structH "z" == Just 8)
+      , ("struct type name spelling checks", checkTypeName (typeName structA) == Right ())
+      , ("member type infers field type", let te = Map.fromList [("s", structA)] in inferType t64 te (Expr (TInt KLong) (Member (Expr structA (Var "s")) "l")) == Right (TInt KLong))
+      ]
 
 literalFacts :: [(String, Bool)]
 literalFacts =
