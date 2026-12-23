@@ -1050,6 +1050,11 @@ enum StaticInit {
     Braced,
 }
 
+enum StaticObjectInit {
+    Parsed(Initializer),
+    Inferred(GlobalInit),
+}
+
 impl Sema {
     pub fn new(mode: LangMode) -> Self {
         Self { mode, ..Self::default() }
@@ -2348,6 +2353,9 @@ impl Sema {
             ParsedBase::Auto(_) => Err(span
                 .clone()
                 .into_error(anyhow!("`auto` type inference is not allowed here"))),
+            ParsedBase::GnuAuto { .. } => Err(span
+                .clone()
+                .into_error(anyhow!("`__auto_type` type inference is not allowed here"))),
         }
     }
 
@@ -3842,8 +3850,11 @@ impl Sema {
         has_alignas: bool,
         explicit_align: Option<&(u64, Span)>,
     ) -> Result<LocalDecl> {
-        if let ParsedBase::Auto(quals) = item.ty.base {
-            return self.declare_auto_local(func, item, quals, has_alignas, explicit_align);
+        if matches!(
+            item.ty.base,
+            ParsedBase::Auto(_) | ParsedBase::GnuAuto { .. }
+        ) {
+            return self.declare_auto_local(func, item, has_alignas, explicit_align);
         }
         self.check_attrs(&item.attrs)?;
         check_storage_class(item.storage, StorageCtx::Block, false, &item.span)?;
@@ -4088,12 +4099,22 @@ impl Sema {
         &mut self,
         func: FuncId,
         item: InitDeclarator,
-        quals: Quals,
         has_alignas: bool,
         explicit_align: Option<&(u64, Span)>,
     ) -> Result<LocalDecl> {
+        let (quals, gnu_atomic) = match item.ty.base {
+            ParsedBase::Auto(quals) => (quals, None),
+            ParsedBase::GnuAuto { quals, atomic } => (quals, Some(atomic)),
+            _ => unreachable!("caller selects inferred declarations"),
+        };
+        let specifier = if gnu_atomic.is_some() {
+            "__auto_type"
+        } else {
+            "auto"
+        };
         self.check_attrs(&item.attrs)?;
         self.check_attrs(&item.ty.attrs)?;
+        check_func_specs(item.func_specs, "variable", Some(&item.name), &item.span)?;
         let attr_align = merge_opt_align(
             self.resolve_aligned_attrs(&item.ty.attrs)?,
             self.resolve_aligned_attrs(&item.attrs)?,
@@ -4110,36 +4131,24 @@ impl Sema {
                 .span
                 .into_error(anyhow!("`auto` declarator must be a plain identifier")));
         }
-        let init_expr = match item.init {
-            Some(Initializer::Expr(e)) => e,
-            Some(Initializer::List { span, .. }) => {
-                return Err(span.into_error(anyhow!(
-                    "invalid initializer for `auto` declaration: a braced list is not allowed"
-                )));
-            }
-            None => {
-                return Err(item
-                    .span
-                    .into_error(anyhow!("`auto` declaration requires an initializer")));
-            }
-        };
+        let init_expr = auto_initializer(item.init, specifier, &item.span)?;
         let name = item.name;
         if self.scopes.lookup_current(&name).is_some() {
             return Err(item.span.into_error(anyhow!("redeclaration of `{name}`")));
         }
         // Underspecified declaration: `name` is in scope during its initializer
         // only to forbid self-reference (N3220 6.7.10p2).
-        self.scopes.bind(name.clone(), ScopeEntry::AutoSelf);
-        let v = match self.check_maybe_void(init_expr)? {
+        if gnu_atomic.is_none() {
+            self.scopes.bind(name.clone(), ScopeEntry::AutoSelf);
+        }
+        let init = self.check_maybe_void(init_expr)?;
+        let inferred = inferred_auto_type(&init, quals, gnu_atomic, &item.span)?;
+        let inferred = self.apply_mode_attrs(inferred, &item.ty.attrs)?;
+        let v = match init {
             CheckedOptVal::Val(v) => v,
-            CheckedOptVal::Void(_) => {
-                return Err(item
-                    .span
-                    .into_error(anyhow!("cannot infer `auto` type from `void` expression")));
-            }
+            CheckedOptVal::Void(_) => unreachable!("inference rejects void"),
             CheckedOptVal::Agg(a) => {
-                let qual_ty = CType::qualified(quals, a.ty.clone());
-                let qual_ty = self.apply_mode_attrs(qual_ty, &item.attrs)?;
+                let qual_ty = self.apply_mode_attrs(inferred, &item.attrs)?;
                 check_restrict(&qual_ty, &item.span)?;
                 let layout = qual_ty.layout().expect("aggregate initializer is complete");
                 let align =
@@ -4158,7 +4167,7 @@ impl Sema {
                 }
                 let volatile = is_volatile_object(&qual_ty);
                 self.qual_objs.insert(obj, qual_ty);
-                self.scopes.replace(name, ScopeEntry::Obj(obj));
+                self.bind_auto(name, obj, gnu_atomic.is_some());
                 return Ok(LocalDecl::record(
                     obj,
                     layout,
@@ -4169,12 +4178,16 @@ impl Sema {
                 .with_volatile(volatile));
             }
         };
-        let qual_ty = CType::qualified(quals, v.to_ctype());
-        let qual_ty = self.apply_mode_attrs(qual_ty, &item.attrs)?;
+        let qual_ty = self.apply_mode_attrs(inferred, &item.attrs)?;
         check_restrict(&qual_ty, &item.span)?;
         // A `mode` may narrow the inferred type; the initializer value
         // converts to it as by assignment.
-        let v = if item.attrs.iter().any(Self::is_mode_attr) {
+        let v = if item
+            .attrs
+            .iter()
+            .chain(&item.ty.attrs)
+            .any(Self::is_mode_attr)
+        {
             self.convert_assign(&qual_ty, v)?
         } else {
             v
@@ -4203,11 +4216,22 @@ impl Sema {
             self.local_aligns.insert(obj, a);
         }
         let volatile = is_volatile_object(&qual_ty);
+        if qual_ty.is_vm() {
+            self.enter_vm(None);
+        }
         self.qual_objs.insert(obj, qual_ty);
-        self.scopes.replace(name, ScopeEntry::Obj(obj));
+        self.bind_auto(name, obj, gnu_atomic.is_some());
         Ok(LocalDecl::scalar(obj, scalar_ty, Some(v.val), item.span)
             .with_align(align)
             .with_volatile(volatile))
+    }
+
+    fn bind_auto(&mut self, name: String, obj: ObjId, gnu: bool) {
+        if gnu {
+            self.scopes.bind(name, ScopeEntry::Obj(obj));
+        } else {
+            self.scopes.replace(name, ScopeEntry::Obj(obj));
+        }
     }
 
     fn in_switch(&self) -> bool {
@@ -5008,7 +5032,19 @@ impl Sema {
         } else {
             VlaCtx::Constant
         };
-        let ty = self.resolve_type_in(ctx, parsed, &span)?;
+        let inferred = matches!(parsed.base, ParsedBase::GnuAuto { .. });
+        let (ty, init) = if let ParsedBase::GnuAuto { quals, atomic } = parsed.base {
+            self.check_attrs(&parsed.attrs)?;
+            let expr = auto_initializer(init, "__auto_type", &span)?;
+            let previous = std::mem::replace(&mut self.unevaluated, true);
+            let checked = self.check_maybe_void(expr.clone());
+            self.unevaluated = previous;
+            let ty = inferred_auto_type(&checked?, quals, Some(atomic), &span)?;
+            let ty = self.apply_mode_attrs(ty, &parsed.attrs)?;
+            (ty, Some(Initializer::Expr(expr)))
+        } else {
+            (self.resolve_type_in(ctx, parsed, &span)?, init)
+        };
         let ty = self.apply_mode_attrs(ty, &attrs)?;
         if block_static {
             if ty.is_runtime_array() {
@@ -5031,6 +5067,16 @@ impl Sema {
             ));
         }
         check_static_type(&ty, &name, &span)?;
+        if !file_scope && !block_static && init.is_some() {
+            return Err(err(format!("`{name}` has both `extern` and initializer")));
+        }
+        let init = match init {
+            Some(init) if inferred => {
+                let (_, image) = self.static_initializer(ty.clone(), init, &name)?;
+                Some(StaticObjectInit::Inferred(image))
+            }
+            init => init.map(StaticObjectInit::Parsed),
+        };
         let weak = spec_weak || Self::has_gnu_attr(&attrs, "weak");
 
         // A block-scope `static` object has no linkage: always a new
@@ -5110,9 +5156,6 @@ impl Sema {
             return Ok(());
         }
 
-        if !file_scope && init.is_some() {
-            return Err(err(format!("`{name}` has both `extern` and initializer")));
-        }
         // Linked object declarations are tracked by their symbol.
         let entity_key = asm_label.clone().unwrap_or_else(|| name.clone());
         if self.extern_funcs.contains_key(&name) {
@@ -5422,7 +5465,7 @@ impl Sema {
         &mut self,
         id: GlobalId,
         ty: CType,
-        init: Option<Initializer>,
+        init: Option<StaticObjectInit>,
         name: &str,
         span: &Span,
     ) -> Result<CType> {
@@ -5448,7 +5491,8 @@ impl Sema {
         }
         let (ty, image) = match init {
             None => (ty, GlobalInit::Zero),
-            Some(init) => self.static_initializer(ty, init, name)?,
+            Some(StaticObjectInit::Parsed(init)) => self.static_initializer(ty, init, name)?,
+            Some(StaticObjectInit::Inferred(image)) => (ty, image),
         };
         let Some(layout) = ty.layout() else {
             return Err(incomplete_static_error(&ty, name, span));
@@ -11678,6 +11722,49 @@ fn check_restrict(ty: &CType, span: &Span) -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+fn auto_initializer(init: Option<Initializer>, specifier: &str, span: &Span) -> Result<Expr> {
+    match init {
+        Some(Initializer::Expr(expr)) => Ok(expr),
+        Some(Initializer::List { span, .. }) => Err(span.into_error(anyhow!(
+            "invalid initializer for `{specifier}` declaration: a braced list is not allowed"
+        ))),
+        None => Err(span
+            .clone()
+            .into_error(anyhow!("`{specifier}` declaration requires an initializer"))),
+    }
+}
+
+fn inferred_auto_type(
+    init: &CheckedOptVal,
+    quals: Quals,
+    gnu_atomic: Option<bool>,
+    span: &Span,
+) -> Result<CType> {
+    let specifier = if gnu_atomic.is_some() {
+        "__auto_type"
+    } else {
+        "auto"
+    };
+    if matches!(init, CheckedOptVal::Void(_)) {
+        return Err(span.clone().into_error(anyhow!(
+            "cannot infer `{specifier}` type from `void` expression"
+        )));
+    }
+    let mut ty = opt_ctype(init);
+    if let Some(atomic) = gnu_atomic {
+        if matches!(init, CheckedOptVal::Val(v) if v.bit_field.is_some()) {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("`__auto_type` used with a bit-field initializer")));
+        }
+        ty = ty.unatomic().clone();
+        if atomic {
+            ty = CType::atomic(ty);
+        }
+    }
+    Ok(CType::qualified(quals, ty))
 }
 
 fn check_atomic_target(inner: &CType, span: &Span) -> Result<()> {

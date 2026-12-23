@@ -560,7 +560,7 @@ impl Parser {
             if !matches!(derived.first(), Some(Derived::Func { .. })) {
                 return Err(self.error("expected ';'"));
             }
-            if matches!(base, ParsedBase::Auto(_)) {
+            if matches!(base, ParsedBase::Auto(_) | ParsedBase::GnuAuto { .. }) {
                 return Err(self.error("`auto` type inference is not allowed on a function"));
             }
             if let Some(first) = aligns.first() {
@@ -747,6 +747,7 @@ impl Parser {
         mut trailing_attrs: Vec<Attr>,
     ) -> Result<Vec<InitDeclarator>> {
         let mut declarators = Vec::new();
+        let gnu_auto = matches!(base, ParsedBase::GnuAuto { .. });
         loop {
             // The declarator is complete, so its name enters scope now —
             // before the initializer (6.2.1p7): `T T = 5;` names a variable
@@ -754,15 +755,31 @@ impl Parser {
             // is visible to the declarators that follow it in this list.
             // Sizes inside the declarator itself were parsed before this
             // point and still saw any outer binding.
-            self.bind_name(&name, storage.class == Some(StorageClass::Typedef));
+            if !gnu_auto {
+                self.bind_name(&name, storage.class == Some(StorageClass::Typedef));
+            } else if !derived.is_empty() {
+                return Err(self.error_at(
+                    item_lo,
+                    "`__auto_type` declarator must be a plain identifier",
+                ));
+            } else if storage.class == Some(StorageClass::Typedef) {
+                return Err(self.error_at(item_lo, "`__auto_type` cannot declare a typedef"));
+            }
             let item_attrs = std::mem::take(&mut trailing_attrs);
             // the asm label the declarator parse left behind, if any
             let asm_label = self.pending_asm.take();
             let init = if self.eat(TokenKind::Punct(Punct::Eq)) {
                 Some(self.parse_initializer()?)
+            } else if gnu_auto {
+                return Err(
+                    self.error_at(item_lo, "`__auto_type` declaration requires an initializer")
+                );
             } else {
                 None
             };
+            if gnu_auto {
+                self.bind_name(&name, false);
+            }
             declarators.push(InitDeclarator {
                 name,
                 ty: ParsedType { base: base.clone(), derived, attrs: spec_attrs.clone() },
@@ -776,6 +793,9 @@ impl Parser {
             });
             if !self.eat(TokenKind::Punct(Punct::Comma)) {
                 break;
+            }
+            if gnu_auto {
+                return Err(self.error("`__auto_type` declaration must have a single declarator"));
             }
             item_lo = self.cursor;
             let (next_name, next_derived, next_trailing) =
@@ -877,6 +897,7 @@ impl Parser {
         // inferring the type.
         let mut storage: Option<StorageClass> = None;
         let mut has_auto = false;
+        let mut gnu_auto = false;
         let mut thread_local = false;
         // a typedef name (6.7.2p2), at most one, and never together with any
         // other type specifier — qualifiers, a storage class, and function
@@ -923,6 +944,7 @@ impl Parser {
                     || enumeration.is_some()
                     || atomic_spec.is_some()
                     || typeof_spec.is_some()
+                    || gnu_auto
                     || base.is_some()
                     || signed.is_some()
                     || short
@@ -1024,6 +1046,15 @@ impl Parser {
                         return Err(self.error("multiple storage classes in one declaration"));
                     }
                     has_auto = true;
+                }
+                Kw::gnu_auto => {
+                    if !allow_storage {
+                        return Err(self.error("`__auto_type` is not allowed in a type name"));
+                    }
+                    if gnu_auto {
+                        return Err(self.error("two base types in one specifier run"));
+                    }
+                    gnu_auto = true;
                 }
                 Kw::thread_local => {
                     if !allow_storage {
@@ -1127,6 +1158,14 @@ impl Parser {
             (Some(base), None) => Some(base),
             (None, spec) => spec.map(|spec| ParsedBase::AtomicSpec { quals: Quals::NONE, spec }),
         };
+        let exclusive = if gnu_auto {
+            if exclusive.is_some() {
+                return Err(self.error("two base types in one specifier run"));
+            }
+            Some(ParsedBase::GnuAuto { quals, atomic: atomic_qual })
+        } else {
+            exclusive
+        };
         if let Some(exclusive) = exclusive {
             if enumeration.is_some()
                 || record.is_some()
@@ -1145,7 +1184,11 @@ impl Parser {
                 }
                 storage = Some(StorageClass::Auto);
             }
-            let base = wrap_atomic(exclusive);
+            let base = if gnu_auto {
+                exclusive
+            } else {
+                wrap_atomic(exclusive)
+            };
             return Ok((check_tl(storage)?, func_specs, base, quals, attrs, aligns));
         }
         if let Some(spec) = enumeration {
@@ -1858,7 +1901,7 @@ impl Parser {
                 return Err(self.error_at(lo, "function specifier in a type name"));
             }
             let invalid = match storage.class {
-                None => matches!(base_ty, ParsedBase::Auto(_)),
+                None => matches!(base_ty, ParsedBase::Auto(_) | ParsedBase::GnuAuto { .. }),
                 Some(StorageClass::Static | StorageClass::Constexpr) => false,
                 Some(_) => true,
             };
@@ -1956,7 +1999,7 @@ impl Parser {
             let lo = self.cursor;
             let (storage, func_specs, base_ty, quals, spec_attrs, aligns) =
                 self.parse_type_specifiers(true, true)?;
-            if matches!(base_ty, ParsedBase::Auto(_)) {
+            if matches!(base_ty, ParsedBase::Auto(_) | ParsedBase::GnuAuto { .. }) {
                 return Err(self.error("`auto` type inference is not allowed on a parameter"));
             }
             if let Some(first) = aligns.first() {
@@ -2988,6 +3031,7 @@ fn is_type_kw(kw: &Kw) -> bool {
             | Kw::_typeof
             | Kw::typeof_unqual
             | Kw::auto
+            | Kw::gnu_auto
             | Kw::register
             | Kw::_static
             | Kw::_extern
@@ -3012,6 +3056,7 @@ fn qualified_base(quals: Quals, base: ParsedBase) -> ParsedBase {
         ParsedBase::AtomicSpec { spec, .. } => ParsedBase::AtomicSpec { quals, spec },
         ParsedBase::AtomicQual { base, .. } => ParsedBase::AtomicQual { quals, base },
         ParsedBase::Auto(_) => ParsedBase::Auto(quals),
+        ParsedBase::GnuAuto { atomic, .. } => ParsedBase::GnuAuto { quals, atomic },
     }
 }
 

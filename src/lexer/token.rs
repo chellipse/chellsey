@@ -22,6 +22,8 @@ pub enum Kw {
     #[strum(serialize = "__attribute", to_string = "__attribute__")]
     attribute,
     auto,
+    #[strum(serialize = "__auto_type")]
+    gnu_auto,
     #[strum(serialize = "_Bool", to_string = "bool")]
     bool,
     #[strum(serialize = "break")]

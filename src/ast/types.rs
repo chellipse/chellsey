@@ -1246,6 +1246,7 @@ pub enum ParsedBase {
     AtomicSpec { quals: Quals, spec: Rc<AtomicSpec> },
     AtomicQual { quals: Quals, base: Box<ParsedBase> },
     Auto(Quals),
+    GnuAuto { quals: Quals, atomic: bool },
 }
 
 #[derive(Debug)]
