@@ -830,6 +830,36 @@ fn fp_class_builtin(name: &str) -> Option<(FpClassBuiltin, Option<ScalarTy>)> {
     })
 }
 
+fn classify_type(ty: &CType, type_name: bool, span: Span) -> CheckedOptVal {
+    let code = match ty.unatomic() {
+        CType::Nullptr => -1,
+        CType::Void => 0,
+        CType::Enum(_) if type_name => 3,
+        CType::Int(IntTy::Bool) if type_name => 4,
+        CType::Int(_) | CType::Enum(_) => 1,
+        CType::Ptr(_) => 5,
+        CType::Float
+        | CType::Double
+        | CType::LongDouble
+        | CType::Float16
+        | CType::Float32
+        | CType::Float32x
+        | CType::Float64
+        | CType::Float64x
+        | CType::Float128 => 8,
+        CType::Complex(_) => 9,
+        CType::Func(_) => 10,
+        CType::Record(r) if r.0.kind == RecordKind::Union => 13,
+        CType::Record(_) | CType::VaListTag => 12,
+        CType::Array(..) | CType::Vla(..) => 14,
+        _ => unreachable!("unatomic removes qualifiers and atomic wrappers"),
+    };
+    CheckedOptVal::Val(CheckedVal::int(
+        ValExpr::int_lit(code, IntTy::Int, span),
+        ConstVal::Known(code),
+    ))
+}
+
 // A statically known object for `__builtin_object_size`: the whole
 // object's size, the offset of the analyzed place from its start, the
 // (start, end) byte range of the innermost subobject the place lies in
@@ -5067,7 +5097,7 @@ impl Sema {
                 }
                 Ok(())
             }
-            ExprKind::TypesCompatible { .. } => Ok(()),
+            ExprKind::TypesCompatible { .. } | ExprKind::ClassifyType(_) => Ok(()),
             ExprKind::CompoundLit(_, _, init) => self.collect_labels_init(init, func),
             ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::Assign { lhs, rhs }
@@ -9454,6 +9484,10 @@ impl Sema {
             ExprKind::LocationBuiltin(_) => {
                 Err(span.into_error(anyhow!("builtin must be called directly")))
             }
+            ExprKind::ClassifyType(ty) => {
+                let (ty, _) = self.resolve_type_name(ty, &span)?;
+                Ok(classify_type(&ty, true, span))
+            }
             ExprKind::Assign { lhs, rhs } => {
                 let mut target =
                     self.check_place(*lhs, "left operand of `=` is not assignable", &span, false)?;
@@ -10122,6 +10156,7 @@ impl Sema {
                     | "__builtin_LINE"
                     | "__builtin_FILE"
                     | "__builtin_FUNCTION"
+                    | "__builtin_classify_type"
                     | "__builtin_expect_with_probability"
                     | "__builtin_assume_aligned"
                     | "__builtin_unreachable"
@@ -11177,6 +11212,45 @@ impl Sema {
             return self.check_fp_class(class, codes, arg, span);
         }
         match name {
+            "__builtin_classify_type" => {
+                if args.is_empty() {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("`{name}` requires an operand")));
+                }
+                let unevaluated = self.unevaluated || args.len() == 1;
+                let previous = std::mem::replace(&mut self.unevaluated, unevaluated);
+                let checked: Result<Vec<_>> = args
+                    .into_iter()
+                    .map(|arg| self.check_maybe_void(arg))
+                    .collect();
+                self.unevaluated = previous;
+                let checked = checked?;
+                if checked
+                    .iter()
+                    .any(|arg| matches!(arg, CheckedOptVal::Void(_)))
+                {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("invalid use of void expression")));
+                }
+                let mut result = classify_type(&opt_ctype(&checked[0]), false, span.clone());
+                if !unevaluated {
+                    let CheckedOptVal::Val(v) = &mut result else {
+                        unreachable!()
+                    };
+                    for arg in checked.into_iter().rev() {
+                        let effect = match arg {
+                            CheckedOptVal::Val(v) => VoidExpr::discard(v.val, span.clone()),
+                            CheckedOptVal::Agg(a) => VoidExpr::discard_agg(a.expr, span.clone()),
+                            CheckedOptVal::Void(_) => unreachable!(),
+                        };
+                        v.val = ValExpr::comma(effect, v.val.clone(), span.clone());
+                    }
+                    v.const_val = ConstVal::NotIce;
+                }
+                Ok(result)
+            }
             "__builtin_FUNCTION" => {
                 arity(0, &args)?;
                 let value = self.current_func.as_ref().map_or_else(Vec::new, |(id, _)| {
@@ -14944,7 +15018,9 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
         ExprKind::TypesCompatible { lhs, rhs } => {
             type_mentions(lhs, name) || type_mentions(rhs, name)
         }
-        ExprKind::SizeofType { ty } | ExprKind::Alignof { ty } => type_mentions(ty, name),
+        ExprKind::SizeofType { ty } | ExprKind::Alignof { ty } | ExprKind::ClassifyType(ty) => {
+            type_mentions(ty, name)
+        }
         ExprKind::StmtExpr { stmts } => stmts.iter().any(|s| stmt_mentions(s, name)),
         ExprKind::Generic { ctrl, assocs, .. } => {
             let ctrl_hit = match ctrl {

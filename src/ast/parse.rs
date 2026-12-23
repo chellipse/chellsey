@@ -2945,6 +2945,15 @@ impl Parser {
             }
             TokenKind::Ident { value } => {
                 self.consume(1);
+                if value == "__builtin_classify_type"
+                    && self.at(TokenKind::Punct(Punct::LParen))
+                    && self.type_name_ahead()
+                {
+                    self.consume(1);
+                    let ty = self.parse_type_name()?;
+                    self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                    return Ok(Expr { kind: ExprKind::ClassifyType(ty), span: self.spanned(lo) });
+                }
                 let kind = match self.location_builtins.get(&lo) {
                     Some(builtin) => ExprKind::LocationBuiltin(builtin.clone()),
                     None => ExprKind::Ident { name: value },
