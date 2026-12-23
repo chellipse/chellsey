@@ -1268,6 +1268,96 @@ fn format_attribute_checks_printf_and_scanf_calls() {
 }
 
 #[test]
+fn format_and_nonnull_warnings_agree_with_gcc_over_corpus() {
+    // gcc is the oracle: skip cleanly when it is unavailable.
+    if Command::new("gcc").arg("--version").output().is_err() {
+        return;
+    }
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n == "errors") {
+                    continue;
+                }
+                collect(&path, out);
+            } else if path.extension().is_some_and(|e| e == "c") {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("c_test_files"),
+        &mut files,
+    );
+    files.sort();
+    assert!(!files.is_empty());
+    fn chellsey_warns(err: &str) -> Option<&str> {
+        err.lines().find(|line| {
+            line.contains("expects argument of type")
+                || line.contains("expects a matching")
+                || line.contains("too many arguments for format")
+                || line.contains("unknown conversion type character")
+                || line.contains("missing terminating % character")
+                || line.contains("null where non-null expected")
+        })
+    }
+    let check = |file: &Path| -> Option<String> {
+        let text = fs::read_to_string(file).ok()?;
+        let std = text
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("// std:"))
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|| "gnu17".to_owned());
+        let gcc = Command::new("gcc")
+            .args([
+                format!("-std={std}"),
+                "-Wformat".into(),
+                "-Wnonnull".into(),
+                "-fsyntax-only".into(),
+            ])
+            .arg(file)
+            .output()
+            .ok()?;
+        if !gcc.status.success() {
+            return None; // no clean gcc baseline for this file
+        }
+        let gcc_err = String::from_utf8_lossy(&gcc.stderr);
+        if gcc_err.contains("-Wformat") || gcc_err.contains("-Wnonnull") {
+            return None; // gcc warns here too; nothing to agree on
+        }
+        let ours = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .args(["-c", file.to_str().unwrap(), "-o", "/dev/null"])
+            .arg(format!("--std={std}"))
+            .output()
+            .ok()?;
+        let err = strip_ansi(&String::from_utf8_lossy(&ours.stderr));
+        chellsey_warns(&err).map(|line| format!("{}: {line}", file.display()))
+    };
+    let threads = 4;
+    let chunks: Vec<&[PathBuf]> = files.chunks(files.len().div_ceil(threads)).collect();
+    let violations: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                scope.spawn(move || chunk.iter().filter_map(|f| check(f)).collect::<Vec<_>>())
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        violations.is_empty(),
+        "chellsey format/nonnull warnings where gcc is silent:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
 fn pedantic_diagnostics_and_warning_flags() {
     let s = Scratch::new("pedantic");
     let run_raw = |args: &[&str]| {
