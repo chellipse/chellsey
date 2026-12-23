@@ -400,6 +400,15 @@ impl ConstVal {
         matches!(self, Self::Known(0))
     }
 
+    // The truth value when this is a known constant, for dead-code
+    // recognition (`if (0)`, `0 && ...`): `None` when not known.
+    fn truth(&self) -> Option<bool> {
+        match self {
+            Self::Known(v) => Some(*v != 0),
+            _ => None,
+        }
+    }
+
     fn into_ice(self) -> Result<Option<i64>> {
         match self {
             Self::Known(v) => Ok(Some(v)),
@@ -1158,6 +1167,12 @@ pub struct Sema {
     mode: LangMode,
     info: ProgramInfo,
     unevaluated: bool,
+    // Depth of provably dead code being checked (constant-folded branch
+    // arms, code after a terminator with no intervening label, ...):
+    // gcc diagnoses `error`/`warning` attributes only in code that
+    // survives dead-code elimination, so those diagnostics (only)
+    // suppress here; other diagnostics are front-end and still fire.
+    dead: usize,
     scopes: OrdinaryScopes,
     // Function entities across the translation unit by C identifier
     // (N3220 6.2.2p5, 6.2.7p2): every declaration of a name denotes one
@@ -1701,8 +1716,24 @@ impl Sema {
                 if !bounds.is_empty() {
                     checked.push(checked::Stmt::decls(bounds, body_span.clone()));
                 }
+                let mut flow_dead = false;
                 for stmt in stmts {
-                    checked.push(this.check_stmt(stmt, func, ret)?);
+                    if matches!(stmt.kind, StmtKind::Label { .. }) {
+                        flow_dead = false;
+                    }
+                    let ends_flow = matches!(
+                        stmt.kind,
+                        StmtKind::Return(_)
+                            | StmtKind::Break
+                            | StmtKind::Continue
+                            | StmtKind::Goto { .. }
+                            | StmtKind::ComputedGoto(_)
+                    );
+                    checked
+                        .push(this.with_dead(flow_dead, |this| this.check_stmt(stmt, func, ret))?);
+                    if ends_flow {
+                        flow_dead = true;
+                    }
                 }
                 // a goto may leave the scope of a variably modified
                 // identifier, never enter one (6.8.6.1p1)
@@ -1759,6 +1790,50 @@ impl Sema {
                 _ => None,
             })
         })
+    }
+
+    fn in_dead(&self) -> bool {
+        self.dead > 0 || self.unevaluated
+    }
+
+    fn with_dead<T>(&mut self, dead: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        if dead {
+            self.dead += 1;
+            let r = f(self);
+            self.dead -= 1;
+            r
+        } else {
+            f(self)
+        }
+    }
+
+    // Diagnose a call to a function declared with `error`/`warning`
+    // attributes, unless the call sits in dead code (see `dead`).
+    fn check_call_diag_attrs(&mut self, id: FuncId, span: &Span) -> Result<()> {
+        if self.in_dead() {
+            return Ok(());
+        }
+        let (err, warn) = {
+            let f = &self.info.funcs()[id];
+            (
+                f.error_attr().map(str::to_owned),
+                f.warning_attr().map(str::to_owned),
+            )
+        };
+        if let Some(msg) = err {
+            let name = self.info.funcs()[id].name().to_owned();
+            return Err(span.clone().into_error(anyhow!(
+                "call to `{name}` declared with attribute error: {msg}"
+            )));
+        }
+        if let Some(msg) = warn {
+            let name = self.info.funcs()[id].name().to_owned();
+            self.warn(
+                span.clone(),
+                format!("call to `{name}` declared with attribute warning: {msg}"),
+            );
+        }
+        Ok(())
     }
 
     fn warn_deprecated(&mut self, span: Span, name: &str, msg: &Option<String>) {
@@ -2390,6 +2465,18 @@ impl Sema {
         // `has_gnu_attr` also catches the `[[gnu::…]]` forms) stick to
         // the entity from any declaration, like `weak` above. When both
         // appear, the inliner lets `noinline` win.
+        let error_attr = self.string_attr(
+            &header.attrs,
+            &header.func_attrs,
+            "error",
+            self.info.funcs()[func_id].error_attr().map(str::to_owned),
+        )?;
+        let warning_attr = self.string_attr(
+            &header.attrs,
+            &header.func_attrs,
+            "warning",
+            self.info.funcs()[func_id].warning_attr().map(str::to_owned),
+        )?;
         let func = self.info.func_mut(func_id);
         func.always_inline |= Self::has_gnu_attr(&header.attrs, "always_inline")
             || Self::has_gnu_attr(&header.func_attrs, "always_inline");
@@ -2398,6 +2485,8 @@ impl Sema {
         if func.deprecated.is_none() {
             func.deprecated = Self::deprecated_attr(&header.attrs, &header.func_attrs);
         }
+        func.error_attr = error_attr;
+        func.warning_attr = warning_attr;
         let alias = func.emission.alias.clone();
         let alias = if file_scope {
             self.string_attr(&header.attrs, &header.func_attrs, "alias", alias)?
@@ -6788,7 +6877,19 @@ impl Sema {
                 let checked = self.in_scope(|this| {
                     let mut out = Vec::with_capacity(stmts.len());
                     let mut iter = stmts.into_iter().peekable();
+                    let mut flow_dead = false;
                     while let Some(stmt) = iter.next() {
+                        if matches!(stmt.kind, StmtKind::Label { .. }) {
+                            flow_dead = false;
+                        }
+                        let ends_flow = matches!(
+                            stmt.kind,
+                            StmtKind::Return(_)
+                                | StmtKind::Break
+                                | StmtKind::Continue
+                                | StmtKind::Goto { .. }
+                                | StmtKind::ComputedGoto(_)
+                        );
                         if matches!(stmt.kind, StmtKind::AttrDecl)
                             && stmt.attrs.iter().any(|a| a.is_fallthrough())
                         {
@@ -6810,7 +6911,12 @@ impl Sema {
                             }
                             check_no_fallthrough(&stmt.attrs)?;
                         }
-                        out.push(this.check_stmt(stmt, func, ret)?);
+                        out.push(
+                            this.with_dead(flow_dead, |this| this.check_stmt(stmt, func, ret))?,
+                        );
+                        if ends_flow {
+                            flow_dead = true;
+                        }
                     }
                     Ok(out)
                 })?;
@@ -6847,18 +6953,29 @@ impl Sema {
             }
             StmtKind::Expr(expr) => Ok(checked::Stmt::expr(self.check_void(expr)?.expr, span)),
             StmtKind::If { cond, then, els } => {
-                let cond = self.check_test(cond)?.val;
-                let then = self.check_stmt(*then, func, ret)?;
-                let els = match els {
-                    Some(e) => Some(self.check_stmt(*e, func, ret)?),
-                    None => None,
-                };
+                let cond = self.check_test(cond)?;
+                let truth = cond.const_val.truth();
+                let cond = cond.val;
+                let then = self.with_dead(truth == Some(false), |this| {
+                    this.check_stmt(*then, func, ret)
+                })?;
+                let els =
+                    match els {
+                        Some(e) => Some(self.with_dead(truth == Some(true), |this| {
+                            this.check_stmt(*e, func, ret)
+                        })?),
+                        None => None,
+                    };
                 Ok(checked::Stmt::if_(cond, then, els, span))
             }
             StmtKind::While { cond, body } => {
                 let id = self.next_loop_id();
-                let cond = self.check_test(cond)?.val;
-                let body = self.check_loop_body(id, *body, func, ret)?;
+                let cond = self.check_test(cond)?;
+                let truth = cond.const_val.truth();
+                let cond = cond.val;
+                let body = self.with_dead(truth == Some(false), |this| {
+                    this.check_loop_body(id, *body, func, ret)
+                })?;
                 Ok(checked::Stmt::while_(id, cond, body, span))
             }
             StmtKind::DoWhile { body, cond } => {
@@ -7041,15 +7158,21 @@ impl Sema {
                 },
                 None => None,
             };
-            let cond = match cond {
-                Some(c) => Some(this.check_test(c)?.val),
-                None => None,
+            let (cond, body_dead) = match cond {
+                Some(c) => {
+                    let c = this.check_test(c)?;
+                    let dead = c.const_val.truth() == Some(false);
+                    (Some(c.val), dead)
+                }
+                None => (None, false),
             };
             let step = match step {
-                Some(s) => Some(this.check_void(s)?.expr),
+                Some(s) => {
+                    Some(this.with_dead(body_dead, |this| this.check_void(s))?.expr)
+                }
                 None => None,
             };
-            let body = this.check_loop_body(id, body, func, ret)?;
+            let body = this.with_dead(body_dead, |this| this.check_loop_body(id, body, func, ret))?;
             Ok(checked::Stmt::for_(id, init, cond, step, body, span))
         });
         self.vm_live.truncate(vm_depth);
@@ -8246,8 +8369,11 @@ impl Sema {
             ExprKind::Cond { cond, then, els } => match then {
                 Some(then) => {
                     let cond = self.check_test(*cond)?;
-                    let then = self.check_maybe_void(*then)?;
-                    let els = self.check_maybe_void(*els)?;
+                    let truth = cond.const_val.truth();
+                    let then =
+                        self.with_dead(truth == Some(false), |this| this.check_maybe_void(*then))?;
+                    let els =
+                        self.with_dead(truth == Some(true), |this| this.check_maybe_void(*els))?;
                     self.check_cond(cond.val, cond.const_val, then, els, span)
                 }
                 None => self.check_omitted_cond(*cond, *els, span),
@@ -8379,15 +8505,32 @@ impl Sema {
         let cleanup_depth = self.cleanup_live.len();
         let res = self.in_scope(|this| {
             let mut checked = Vec::with_capacity(stmts.len());
+            let mut flow_dead = false;
             for stmt in stmts {
-                checked.push(this.check_stmt(stmt, func, ret.as_ref())?);
+                if matches!(stmt.kind, StmtKind::Label { .. }) {
+                    flow_dead = false;
+                }
+                let ends_flow = matches!(
+                    stmt.kind,
+                    StmtKind::Return(_)
+                        | StmtKind::Break
+                        | StmtKind::Continue
+                        | StmtKind::Goto { .. }
+                        | StmtKind::ComputedGoto(_)
+                );
+                checked.push(
+                    this.with_dead(flow_dead, |this| this.check_stmt(stmt, func, ret.as_ref()))?,
+                );
+                if ends_flow {
+                    flow_dead = true;
+                }
             }
             if let Some(tail_stmt) = tail {
                 this.check_attrs(&tail_stmt.attrs)?;
                 let StmtKind::Expr(tail_expr) = tail_stmt.kind else {
                     unreachable!("tail checked as StmtKind::Expr");
                 };
-                match this.check_maybe_void(tail_expr)? {
+                match this.with_dead(flow_dead, |this| this.check_maybe_void(tail_expr))? {
                     CheckedOptVal::Val(v) => Ok(CheckedOptVal::Val(CheckedVal {
                         val: ValExpr::stmt_expr(checked, v.val, span),
                         ptr: v.ptr,
@@ -11270,6 +11413,9 @@ impl Sema {
                 args.len()
             )));
         }
+        if let Callee::Direct(id, _) = &target {
+            self.check_call_diag_attrs(*id, &span)?;
+        }
         let mut checked_args = Vec::with_capacity(args.len());
         for (i, arg) in args.into_iter().enumerate() {
             let Some(pty) = params.get(i) else {
@@ -12042,7 +12188,11 @@ impl Sema {
     ) -> Result<CheckedOptVal> {
         if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
             let l = self.check_test(lhs)?;
-            let r = self.check_test(rhs)?;
+            let rhs_dead = matches!(
+                (op, l.const_val.truth()),
+                (BinOp::LogAnd, Some(false)) | (BinOp::LogOr, Some(true))
+            );
+            let r = self.with_dead(rhs_dead, |this| this.check_test(rhs))?;
             let logic = if op == BinOp::LogAnd {
                 LogicOp::And
             } else {
@@ -12553,6 +12703,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "constructor",
     "deprecated",
     "destructor",
+    "error",
     "fallthrough",
     "flatten",
     "format",
@@ -12573,6 +12724,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "unused",
     "used",
     "visibility",
+    "warning",
     "warn_unused_result",
     "weak",
 ];
@@ -12614,7 +12766,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "bnd_legacy_load_bypass"
             | "common"
             | "copy"
-            | "error"
             | "fastcall"
             | "gnu_inline"
             | "ifunc"
@@ -12633,7 +12784,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "target"
             | "thiscall"
             | "vector_size"
-            | "warning"
             | "weakref"
     )
 }

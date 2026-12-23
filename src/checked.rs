@@ -320,6 +320,10 @@ pub struct FuncSig {
     // `deprecated` from any declaration: `Some(None)` with no message,
     // `Some(Some(msg))` with one; uses warn (sema).
     pub(crate) deprecated: Option<Option<String>>,
+    // `error("msg")` / `warning("msg")` from any declaration (sticky):
+    // a surviving call is an error/warning respectively (sema).
+    pub(crate) error_attr: Option<String>,
+    pub(crate) warning_attr: Option<String>,
     span: Span,
 }
 
@@ -354,6 +358,14 @@ impl FuncSig {
 
     pub fn deprecated(&self) -> Option<&Option<String>> {
         self.deprecated.as_ref()
+    }
+
+    pub fn error_attr(&self) -> Option<&str> {
+        self.error_attr.as_deref()
+    }
+
+    pub fn warning_attr(&self) -> Option<&str> {
+        self.warning_attr.as_deref()
     }
 
     pub(crate) fn set_ty(&mut self, ty: CheckedFuncTy) {
@@ -661,6 +673,8 @@ impl ProgramInfo {
             always_inline: false,
             no_inline: false,
             deprecated: None,
+            error_attr: None,
+            warning_attr: None,
             span,
         });
         debug_assert_eq!(pushed, func_id);

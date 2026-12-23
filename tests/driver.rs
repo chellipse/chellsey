@@ -1058,6 +1058,99 @@ fn deprecated_attribute_warns_on_use_not_declaration() {
 }
 
 #[test]
+fn error_and_warning_attributes_diagnose_surviving_calls() {
+    let s = Scratch::new("errwarnattr");
+    let run = |file: &str| {
+        Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(["-c", file, "-o", "x.o"])
+            .output()
+            .expect("execute compiler")
+    };
+    // An uncalled declaration is fine.
+    s.write(
+        "ok.c",
+        "__attribute__((error(\"bad call\"))) void bad(void);\n\
+         __attribute__((warning(\"careful\"))) void careful(void);\n\
+         int main(void) { return 0; }\n",
+    );
+    let out = run("ok.c");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // A surviving call diagnoses; dead calls (constant-folded away,
+    // unevaluated, after a return) stay silent, as with gcc.
+    s.write(
+        "dead.c",
+        "__attribute__((error(\"bad call\"))) void bad(void);\n\
+         __attribute__((warning(\"careful\"))) void careful(void);\n\
+         void t(void) {\n\
+         \tsizeof(bad());\n\
+         \tint b = 0 && (bad(), 1);\n\
+         \twhile (0) bad();\n\
+         \tif (1) {} else bad();\n\
+         \tif (0) careful();\n\
+         \t(void)b;\n\
+         \treturn;\n\
+         \tbad();\n\
+         }\n\
+         int main(void) { return 0; }\n",
+    );
+    let out = run("dead.c");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // A live call to an `error` function fails compilation with its message.
+    s.write(
+        "live.c",
+        "__attribute__((error(\"bad call\"))) void bad(void);\n\
+         int main(void) { bad(); return 0; }\n",
+    );
+    let out = run("live.c");
+    assert!(!out.status.success());
+    let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(err.contains("attribute error: bad call"), "{err}");
+    // A live call to a `warning` function warns but compiles.
+    s.write(
+        "warn.c",
+        "__attribute__((warning(\"careful\"))) void careful(void);\n\
+         int main(void) { careful(); return 0; }\n",
+    );
+    let out = run("warn.c");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(err.contains("attribute warning: careful"), "{err}");
+    // Through a known function address (`(&bad)()`) it also diagnoses.
+    s.write(
+        "addr.c",
+        "__attribute__((error(\"bad call\"))) void bad(void);\n\
+         int main(void) { (&bad)(); return 0; }\n",
+    );
+    let out = run("addr.c");
+    assert!(!out.status.success());
+    let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(err.contains("attribute error: bad call"), "{err}");
+}
+
+#[test]
 fn pedantic_diagnostics_and_warning_flags() {
     let s = Scratch::new("pedantic");
     let run_raw = |args: &[&str]| {
