@@ -792,6 +792,7 @@ pub enum DataSection {
     Bss,
     Tdata,
     Tbss,
+    Common { tls: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -2391,6 +2392,14 @@ fn render_data_asm(out: &mut String, item: &EncodedData) {
         DataSection::Bss => ".bss",
         DataSection::Tdata => ".section .tdata,\"awT\",@progbits",
         DataSection::Tbss => ".section .tbss,\"awT\",@nobits",
+        DataSection::Common { tls } => {
+            if let Some(dir) = item.visibility.asm_directive() {
+                let _ = writeln!(out, "{dir} {}", item.name);
+            }
+            let dir = if tls { ".tls_common" } else { ".comm" };
+            let _ = writeln!(out, "{dir} {}, {}, {}", item.name, item.size, item.align);
+            return;
+        }
     };
     let _ = writeln!(out, "{sec}");
     if item.weak {

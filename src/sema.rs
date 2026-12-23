@@ -1863,6 +1863,7 @@ pub struct Sema {
     fenv_access: bool,
     checking_constant_p: bool,
     no_builtin: bool,
+    common: bool,
     optimize: bool,
     default_visibility: crate::types::Visibility,
     diag: DiagOptions,
@@ -1920,6 +1921,11 @@ impl Sema {
 
     pub fn with_no_builtin(mut self, no_builtin: bool) -> Self {
         self.no_builtin = no_builtin;
+        self
+    }
+
+    pub fn with_common(mut self, common: bool) -> Self {
+        self.common = common;
         self
     }
 
@@ -2154,8 +2160,20 @@ impl Sema {
             let obj_span = self.info.statics()[id].span().clone();
             let layout = self.aligned_layout(id, layout, &obj_span)?;
             let array = matches!(ty.unqual_top(), CType::Array(..));
+            let common = obj.linkage() == Linkage::External
+                && !obj.weak()
+                && obj.emission.section.is_none()
+                && !obj.emission.retain
+                && obj.emission.common.unwrap_or(self.common);
             self.info.set_static_layout(id, Some(layout), array);
-            self.info.define_static(id, GlobalInit::Zero);
+            self.info.define_static(
+                id,
+                if common {
+                    GlobalInit::Common
+                } else {
+                    GlobalInit::Zero
+                },
+            );
         }
         Ok(())
     }
@@ -3400,11 +3418,14 @@ impl Sema {
                 )));
             }
             if gnu
-                && attr.name == "cleanup"
-                && matches!(attr.args, ast::AttrArgs::None | ast::AttrArgs::Empty)
+                && ((attr.name == "cleanup"
+                    && matches!(attr.args, ast::AttrArgs::None | ast::AttrArgs::Empty))
+                    || (matches!(attr.name.as_str(), "common" | "nocommon")
+                        && !matches!(attr.args, ast::AttrArgs::None | ast::AttrArgs::Empty)))
             {
                 return Err(attr.span.clone().into_error(anyhow!(
-                    "wrong number of arguments specified for `cleanup` attribute"
+                    "wrong number of arguments specified for `{}` attribute",
+                    attr.name
                 )));
             }
             // `target` is accepted and ignored: it only widens the ISA
@@ -3873,6 +3894,12 @@ impl Sema {
         for attr in header.attrs.iter().chain(&header.func_attrs) {
             if Self::is_gnu_attr(attr, "sentinel") {
                 sentinel = self.sentinel_attr(attr, visible_ty.varargs)?.or(sentinel);
+            }
+            if Self::is_gnu_attr(attr, "common") || Self::is_gnu_attr(attr, "nocommon") {
+                self.warn(
+                    attr.span.clone(),
+                    format!("`{}` attribute ignored", attr.name),
+                );
             }
         }
         if nonnull_zero {
@@ -7663,7 +7690,7 @@ impl Sema {
             .attrs
             .iter()
             .filter(|a| {
-                ["section", "alias", "retain"]
+                ["section", "alias", "retain", "common", "nocommon"]
                     .iter()
                     .any(|name| Self::is_gnu_attr(a, name))
             })
@@ -7956,6 +7983,24 @@ impl Sema {
         } else {
             previous_alias.clone()
         };
+        let mut common = self.info.statics()[id].emission.common;
+        for attr in emission_attrs.iter().chain(&attrs) {
+            let requested = if Self::is_gnu_attr(attr, "common") {
+                true
+            } else if Self::is_gnu_attr(attr, "nocommon") {
+                false
+            } else {
+                continue;
+            };
+            if common.is_some_and(|prior| prior != requested) {
+                self.warn(
+                    attr.span.clone(),
+                    format!("ignoring conflicting `{}` attribute", attr.name),
+                );
+            } else {
+                common = Some(requested);
+            }
+        }
         let obj = self.info.static_mut(id);
         if alias.is_some()
             && (init.is_some()
@@ -7970,6 +8015,7 @@ impl Sema {
         }
         obj.emission.alias = alias;
         obj.emission.retain |= retain;
+        obj.emission.common = common;
         if self.info.statics()[id].linkage() == Linkage::Internal {
             if !spec_attrs_for_vis.is_empty() || Self::has_gnu_attr(&attrs, "visibility") {
                 self.warn(span.clone(), "`visibility` attribute ignored");
@@ -8377,7 +8423,7 @@ impl Sema {
         // An initialized flexible tail makes the object larger than
         // sizeof(type); its allocation follows the image.
         let image_len = match &image {
-            GlobalInit::Zero => layout.size,
+            GlobalInit::Zero | GlobalInit::Common => layout.size,
             GlobalInit::Data { chunks, .. } => chunks.iter().map(|c| c.len() as u64).sum(),
         };
         let layout = Layout { size: layout.size.max(image_len), ..layout };
@@ -17097,6 +17143,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "assume_aligned",
     "cleanup",
     "cold",
+    "common",
     "const",
     "constructor",
     "deprecated",
@@ -17112,6 +17159,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "may_alias",
     "mode",
     "no_icf",
+    "nocommon",
     "noclone",
     "noinline",
     "noipa",
@@ -17175,7 +17223,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
         "bnd_instrument"
             | "bnd_legacy"
             | "bnd_legacy_load_bypass"
-            | "common"
             | "copy"
             | "ifunc"
             | "interrupt"
@@ -17186,7 +17233,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             // names this backend's default and is accepted.
             | "ms_struct"
             | "naked"
-            | "nocommon"
             | "no_reorder"
             | "regparm"
             | "weakref"

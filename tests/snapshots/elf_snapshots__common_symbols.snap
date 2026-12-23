@@ -1,0 +1,34 @@
+---
+source: tests/elf_snapshots.rs
+expression: render_elf(& bytes)
+---
+sections:
+  .text type=PROGBITS flags=ALLOC|EXECINSTR size=94 align=16
+  .rela.text type=RELA flags=INFO_LINK size=144 align=8
+  .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
+  .eh_frame type=X86_64_UNWIND flags=ALLOC size=64 align=8
+  .rela.eh_frame type=RELA flags=INFO_LINK size=24 align=8
+  .bss type=NOBITS flags=WRITE|ALLOC size=4 align=4
+  .data type=PROGBITS flags=WRITE|ALLOC size=4 align=4
+  .bss.named type=NOBITS flags=WRITE|ALLOC size=4 align=4
+  .symtab type=SYMTAB flags=NONE size=192 align=8
+  .strtab type=STRTAB flags=NONE size=60 align=1
+  .shstrtab type=STRTAB flags=NONE size=91 align=1
+
+symbols:
+  .text LOCAL SECTION DEFAULT .text value=0x0 size=0
+  main GLOBAL FUNC DEFAULT .text value=0x0 size=94
+  shared GLOBAL OBJECT DEFAULT COMMON value=0x10 size=4
+  explicit_bss GLOBAL OBJECT DEFAULT .bss value=0x0 size=4
+  default_storage GLOBAL OBJECT DEFAULT COMMON value=0x4 size=4
+  initialized GLOBAL OBJECT DEFAULT .data value=0x0 size=4
+  named GLOBAL OBJECT DEFAULT .bss.named value=0x0 size=4
+
+relocations:
+  .text+0x7 R_X86_64_PC32 shared -4
+  .text+0xe R_X86_64_PC32 initialized -4
+  .text+0x1b R_X86_64_PC32 shared -4
+  .text+0x2c R_X86_64_PC32 explicit_bss -4
+  .text+0x3c R_X86_64_PC32 named -4
+  .text+0x4c R_X86_64_PC32 default_storage -4
+  .eh_frame+0x20 R_X86_64_PC32 .text +0

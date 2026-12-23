@@ -2079,6 +2079,7 @@ pub struct EmissionAttrs {
     pub alias: Option<String>,
     pub retain: bool,
     pub used: bool,
+    pub common: Option<bool>,
     pub flatten: bool,
     pub function_align: Option<u64>,
     pub temperature: Option<FunctionTemperature>,
@@ -2224,6 +2225,7 @@ impl DataChunk {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GlobalInit {
     Zero,
+    Common,
     Data { chunks: Vec<DataChunk>, relocs: Vec<DataReloc> },
 }
 
@@ -2533,6 +2535,7 @@ impl fmt::Display for GlobalDecl {
         match &self.init {
             None => Ok(()),
             Some(GlobalInit::Zero) => f.write_str(" = zero"),
+            Some(GlobalInit::Common) => f.write_str(" = common"),
             Some(GlobalInit::Data { chunks, relocs }) => {
                 let len: usize = chunks.iter().map(DataChunk::len).sum();
                 write!(f, " = bytes[{len}]")?;

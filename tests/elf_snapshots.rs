@@ -240,6 +240,11 @@ elf_snapshot!(
 );
 elf_snapshot!(floats, "c_test_files/float/unary_and_signed_zero.c");
 elf_snapshot!(
+    common_symbols,
+    "c_test_files/attributes/common.c",
+    "-fcommon"
+);
+elf_snapshot!(
     inline_controls,
     "c_test_files/attributes/inline_controls.c",
     "-O2"

@@ -805,6 +805,11 @@ fn select_one_data(
     globals: &IdTable<GlobalId, GlobalDecl>,
 ) -> EncodedData {
     let (section, chunks, relocs) = match init {
+        GlobalInit::Common => (
+            DataSection::Common { tls: g.thread_local },
+            Vec::new(),
+            Vec::new(),
+        ),
         GlobalInit::Zero if g.thread_local => (DataSection::Tbss, Vec::new(), Vec::new()),
         GlobalInit::Zero if g.readonly => (
             DataSection::Rodata,

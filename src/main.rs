@@ -141,6 +141,7 @@ struct DriverScan {
     syntax_only: bool,
     verbose: bool,
     no_builtin: Option<bool>,
+    common: bool,
     default_visibility: types::Visibility,
     diag: DiagOptions,
 }
@@ -219,8 +220,6 @@ fn f_flag_ignored(rest: &str) -> bool {
         "no-strict-aliasing",
         "wrapv",
         "no-wrapv",
-        "common",
-        "no-common",
         "ident",
         "no-ident",
         "visibility-inlines-hidden",
@@ -314,6 +313,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         syntax_only: false,
         verbose: false,
         no_builtin: None,
+        common: false,
         default_visibility: types::Visibility::Default,
         diag: DiagOptions::default(),
     };
@@ -554,6 +554,10 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
                 scan.no_builtin = Some(false);
                 continue;
             }
+            "-fcommon" | "-fno-common" => {
+                scan.common = s == "-fcommon";
+                continue;
+            }
             _ => {}
         }
         if let Some(val) = s.strip_prefix("-fvisibility=") {
@@ -706,6 +710,7 @@ fn run() {
         syntax_only,
         verbose,
         no_builtin,
+        common,
         default_visibility,
         diag,
     } = scan;
@@ -904,6 +909,7 @@ fn run() {
                 diag,
                 default_visibility,
                 effective_no_builtin,
+                common,
                 &options,
                 &cli.dump,
                 cli.virtual_cfg,
@@ -1098,6 +1104,7 @@ fn compile(
     diag: DiagOptions,
     default_visibility: types::Visibility,
     no_builtin: bool,
+    common: bool,
     options: &PPOptions,
     dumps: &[DumpStage],
     virtual_cfg: bool,
@@ -1149,7 +1156,8 @@ fn compile(
         .with_diag(diag)
         .with_optimization(options.optimization != OptimizationLevel::Disabled)
         .with_default_visibility(default_visibility)
-        .with_no_builtin(no_builtin);
+        .with_no_builtin(no_builtin)
+        .with_common(common);
     let checked = match sema.analyze(ast) {
         Ok(checked) => {
             warnings.extend(sema.take_warnings());

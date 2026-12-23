@@ -100,6 +100,7 @@ struct PendingReloc {
 struct PendingSym<'a> {
     name: Option<&'a str>,
     section: Option<usize>,
+    common: bool,
     st_bind: u8,
     st_type: u8,
     st_other: u8,
@@ -206,6 +207,7 @@ fn data_section(
         DataSection::Bss => (".bss", elf::SHT_NOBITS, rw),
         DataSection::Tdata => (".tdata", elf::SHT_PROGBITS, tls),
         DataSection::Tbss => (".tbss", elf::SHT_NOBITS, tls),
+        DataSection::Common { .. } => unreachable!("common symbols have no section"),
     };
     let retain = if item.emission.retain {
         elf::SHF_GNU_RETAIN
@@ -286,6 +288,7 @@ fn emit_aliases<'a>(
             let symbol = PendingSym {
                 name: Some(&pending.name),
                 section: target.section,
+                common: target.common,
                 st_bind: def_bind(pending.linkage, pending.weak),
                 st_type: target.st_type,
                 st_other: vis_other(pending.visibility),
@@ -398,6 +401,7 @@ fn write_object_buf<'a>(
         symbols.push(PendingSym {
             name: Some(&func.name),
             section: Some(text_sec),
+            common: false,
             st_bind: def_bind(func.linkage, func.weak),
             st_type: elf::STT_FUNC,
             st_other: vis_other(func.visibility),
@@ -430,28 +434,37 @@ fn write_object_buf<'a>(
         None => (None, Vec::new()),
     };
 
-    let mut data_places: Vec<(usize, u64)> = Vec::with_capacity(encoded.data.len());
+    let mut data_places = Vec::with_capacity(encoded.data.len());
     for (item_idx, item) in encoded.data.iter().enumerate() {
         if sym_of.contains_key(item.name.as_str()) {
             anyhow::bail!("duplicate defined symbol `{}`", item.name);
         }
         let align = item.align as u64;
-        let sec_slot = data_section(item, &mut sections, &mut slots)?;
         let st_type = match item.section {
-            DataSection::Tdata | DataSection::Tbss => elf::STT_TLS,
+            DataSection::Tdata | DataSection::Tbss | DataSection::Common { tls: true } => {
+                elf::STT_TLS
+            }
             _ => elf::STT_OBJECT,
         };
-        let sec = &mut sections[sec_slot];
-        let base = align_up(sec.size, align);
-        sec.align = sec.align.max(align);
-        sec.size = base + item.size as u64;
-        if let SectionBody::Content(items) = &mut sec.body {
-            items.push((base, SectionItem::Data(item_idx)));
-        }
+        let common = matches!(item.section, DataSection::Common { .. });
+        let (section, base) = if common {
+            (None, align)
+        } else {
+            let sec_slot = data_section(item, &mut sections, &mut slots)?;
+            let sec = &mut sections[sec_slot];
+            let base = align_up(sec.size, align);
+            sec.align = sec.align.max(align);
+            sec.size = base + item.size as u64;
+            if let SectionBody::Content(items) = &mut sec.body {
+                items.push((base, SectionItem::Data(item_idx)));
+            }
+            (Some(sec_slot), base)
+        };
         let slot = symbols.len();
         symbols.push(PendingSym {
             name: Some(&item.name),
-            section: Some(sec_slot),
+            section,
+            common,
             st_bind: def_bind(item.linkage, item.weak),
             st_type,
             st_other: vis_other(item.visibility),
@@ -459,7 +472,7 @@ fn write_object_buf<'a>(
             st_size: item.size as u64,
         });
         sym_of.insert(&item.name, slot);
-        data_places.push((sec_slot, base));
+        data_places.push((section, base));
     }
 
     let mut asm_places: Vec<(usize, u64)> = Vec::with_capacity(encoded.asm_fragments.len());
@@ -486,6 +499,7 @@ fn write_object_buf<'a>(
             symbols.push(PendingSym {
                 name: Some(&sym.name),
                 section: Some(sec_slot),
+                common: false,
                 st_bind: def_bind(sym.linkage, sym.weak),
                 st_type: if sym.function {
                     elf::STT_FUNC
@@ -511,6 +525,7 @@ fn write_object_buf<'a>(
             syms.push(PendingSym {
                 name: None,
                 section: Some(sec_idx),
+                common: false,
                 st_bind: elf::STB_LOCAL,
                 st_type: elf::STT_SECTION,
                 st_other: elf::STV_DEFAULT,
@@ -550,6 +565,7 @@ fn write_object_buf<'a>(
             symbols.push(PendingSym {
                 name: Some(name),
                 section: None,
+                common: false,
                 st_bind: if weak { elf::STB_WEAK } else { elf::STB_GLOBAL },
                 st_type,
                 st_other: vis_other(vis),
@@ -672,6 +688,7 @@ fn write_object_buf<'a>(
         }
     }
     for (item, (sec_slot, base)) in encoded.data.iter().zip(data_places) {
+        let Some(sec_slot) = sec_slot else { continue };
         for reloc in &item.relocs {
             match &reloc.target {
                 DataRelocTarget::Symbol(symbol) => {
@@ -828,6 +845,7 @@ fn write_object_buf<'a>(
     let emit_sym = |writer: &mut Writer<'_>, i: usize, sym: &PendingSym<'_>| {
         let (st_shndx, section) = match sym.section {
             Some(s) => (0, Some(sections[s].index)),
+            None if sym.common => (elf::SHN_COMMON, None),
             None => (elf::SHN_UNDEF, None),
         };
         writer.write_symbol(&Sym {
