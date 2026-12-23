@@ -12195,7 +12195,26 @@ impl Sema {
 
     fn check_omitted_cond(&mut self, lhs: Expr, rhs: Expr, span: Span) -> Result<CheckedOptVal> {
         let operand = self.check_operand(lhs)?;
-        let rhs = self.check_maybe_void(rhs)?;
+        let known = match &operand {
+            _ if self.runtime_fenv() => None,
+            Operand::Real(value) => match static_const(&value.val, self.info.statics()) {
+                Some(StaticConst::Addr(RelocTarget::Global(id), _))
+                    if !self.info.statics()[id].weak() =>
+                {
+                    Some(true)
+                }
+                Some(StaticConst::Addr(RelocTarget::Func(id), _))
+                    if !self.info.funcs()[id].weak() =>
+                {
+                    Some(true)
+                }
+                Some(StaticConst::Addr(RelocTarget::Label(..), _)) => Some(true),
+                other => other.and_then(StaticConst::truth),
+            },
+            Operand::Complex(value) => static_complex(&value.expr, self.info.statics())
+                .and_then(|(_, re, im)| Some(re.truth()? || im.truth()?)),
+        };
+        let rhs = self.with_dead(known == Some(true), |this| this.check_maybe_void(rhs))?;
         if let CheckedOptVal::Void(rhs) = rhs {
             let test = operand_test(operand);
             return Ok(CheckedOptVal::Void(CheckedVoid {
@@ -12214,24 +12233,6 @@ impl Sema {
         let (test, test_const, lhs) = match operand {
             Operand::Real(mut value) => {
                 let sty = value.scalar_ty();
-                let known = if self.runtime_fenv() {
-                    None
-                } else {
-                    match static_const(&value.val, self.info.statics()) {
-                        Some(StaticConst::Addr(RelocTarget::Global(id), _))
-                            if !self.info.statics()[id].weak() =>
-                        {
-                            Some(true)
-                        }
-                        Some(StaticConst::Addr(RelocTarget::Func(id), _))
-                            if !self.info.funcs()[id].weak() =>
-                        {
-                            Some(true)
-                        }
-                        Some(StaticConst::Addr(RelocTarget::Label(..), _)) => Some(true),
-                        other => other.and_then(StaticConst::truth),
-                    }
-                };
                 let test = if let Some(known) = known {
                     // The original expression remains in the true arm for
                     // its value and conversion. Its truth needs no load.
@@ -12268,12 +12269,6 @@ impl Sema {
             Operand::Complex(mut value) => {
                 let real = complex_real_sty(&value.ty);
                 let layout = value.expr.layout();
-                let known = if self.runtime_fenv() {
-                    None
-                } else {
-                    static_complex(&value.expr, self.info.statics())
-                        .and_then(|(_, re, im)| Some(re.truth()? || im.truth()?))
-                };
                 let test = if let Some(known) = known {
                     ValExpr::int_lit(i64::from(known), IntTy::Int, span.clone())
                 } else {

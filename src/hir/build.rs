@@ -1363,6 +1363,9 @@ impl<'a> FnGen<'a> {
             }
             // the arms' addresses join like scalar `?:` arms do
             AggExprKind::Cond { cond, then, els } => {
+                if let Some(arm) = self.constant_arm(cond, then, els) {
+                    return self.agg(items, arm);
+                }
                 let join = self.new_local(Type::Ptr, false);
                 let c = self.val(items, cond);
                 let mut then_items = Vec::new();
@@ -1868,6 +1871,17 @@ impl<'a> FnGen<'a> {
         };
         self.emit(items, kind, span);
         Value::Temp(dst)
+    }
+
+    // Avoid emitting references to dead callees even without optimization.
+    // Keep both arms if a statement expression could contain a label target.
+    fn constant_arm<'b, T>(&self, cond: &ValExpr, then: &'b T, els: &'b T) -> Option<&'b T> {
+        match cond.kind() {
+            ValExprKind::IntLit(v) if self.addr_taken_labels.is_empty() => {
+                Some(if *v != 0 { then } else { els })
+            }
+            _ => None,
+        }
     }
 
     /// A controlling expression's value for an `If` region, which branches
@@ -2634,6 +2648,9 @@ impl<'a> FnGen<'a> {
                 self.void_expr(items, rhs);
             }
             VoidExprKind::Cond { cond, then, els } => {
+                if let Some(arm) = self.constant_arm(cond, then, els) {
+                    return self.void_expr(items, arm);
+                }
                 let c = self.cond_val(items, cond);
                 let mut then_items = Vec::new();
                 self.void_expr(&mut then_items, then);
@@ -3003,6 +3020,9 @@ impl<'a> FnGen<'a> {
                 self.val(items, rhs)
             }
             ValExprKind::Cond { cond, then, els } => {
+                if let Some(arm) = self.constant_arm(cond, then, els) {
+                    return self.val(items, arm);
+                }
                 self.lower_cond(items, cond, then, els, ty, span)
             }
             ValExprKind::Call { callee, args } => {
