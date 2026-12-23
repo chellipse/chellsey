@@ -695,6 +695,29 @@ enum ValTy<'a> {
     Float(ScalarTy),
 }
 
+// A statically known object for `__builtin_object_size`: the whole
+// object's size, the offset of the analyzed place from its start, the
+// (start, end) byte range of the innermost subobject the place lies in
+// when spelled as one, and the place's type.
+struct BosPlace {
+    total: u64,
+    offset: u64,
+    sub: Option<(u64, u64)>,
+    ty: CType,
+}
+
+enum BosPtr {
+    Null,
+    Known { place: BosPlace, pointee: CType },
+    Unknown,
+}
+
+impl BosPtr {
+    fn is_known(&self) -> bool {
+        matches!(self, BosPtr::Known { .. })
+    }
+}
+
 // A checked scalar value paired only with pointer-pointee metadata (present iff
 // `ValExpr::ty(&val) == ScalarTy::Ptr`); integer types live solely in `val`.
 struct CheckedVal {
@@ -8244,6 +8267,7 @@ impl Sema {
                     | "__builtin_islessgreater"
                     | "__builtin_isunordered"
                     | "__builtin_complex"
+                    | "__builtin_object_size"
             )
             || name
                 .strip_prefix("__builtin_")
@@ -8396,6 +8420,285 @@ impl Sema {
             ValExpr::overflow(op, [lhs.val, rhs.val], target, span.clone()),
             ConstVal::NotIce,
         )))
+    }
+
+    // The `type` operand of `__builtin_object_size`: an integer constant
+    // expression in 0..=3, as gcc requires.
+    fn object_size_type(&mut self, name: &str, arg: Expr, span: &Span) -> Result<u64> {
+        let checked = self.check_unevaluated_val(arg)?;
+        let value = (checked.scalar_ty().int().is_some())
+            .then(|| checked.const_val.into_ice().ok().flatten())
+            .flatten();
+        match value {
+            Some(v) if (0..=3).contains(&v) => Ok(v as u64),
+            _ => Err(span.clone().into_error(anyhow!(
+                "last argument of `{name}` is not integer constant between 0 and 3"
+            ))),
+        }
+    }
+
+    // `__builtin_object_size(ptr, type)` (gcc): the statically known
+    // remaining/subobject size of the object `ptr` denotes (see `bos_ptr`),
+    // matching gcc's -O0 answers; the pointer operand is evaluated once
+    // for its side effects.
+    fn check_object_size(&mut self, ptr: Expr, otype: u64, span: &Span) -> Result<CheckedOptVal> {
+        let info = self.bos_ptr(&ptr);
+        let bits: i64 = match info {
+            BosPtr::Null | BosPtr::Unknown => {
+                if otype >= 2 {
+                    0
+                } else {
+                    -1
+                }
+            }
+            BosPtr::Known { place, .. } => match otype {
+                0 | 2 => place.total.saturating_sub(place.offset) as i64,
+                _ => match place.sub {
+                    Some((_, end)) => end.saturating_sub(place.offset) as i64,
+                    None => {
+                        if otype == 3 {
+                            0
+                        } else {
+                            -1
+                        }
+                    }
+                },
+            },
+        };
+        // A function designator's address needs no evaluation (and may
+        // name an undefined function gcc does not reference here).
+        let discard_val = if self.bos_is_func_ident(&ptr) {
+            ValExpr::int_lit(0, IntTy::ULong, span.clone())
+        } else {
+            self.check_val_as(ptr, &CType::Ptr(Box::new(CType::Void)))?
+                .val
+        };
+        let discard = VoidExpr::discard(discard_val, span.clone());
+        let result = ValExpr::int_lit(bits, SIZE_T, span.clone());
+        let val = ValExpr::stmt_expr(
+            vec![checked::Stmt::expr(discard, span.clone())],
+            result,
+            span.clone(),
+        );
+        Ok(CheckedOptVal::Val(CheckedVal::int(
+            val,
+            ConstVal::Known(bits),
+        )))
+    }
+
+    fn bos_is_func_ident(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Cast { expr, .. } => self.bos_is_func_ident(expr),
+            ExprKind::AddrOf { expr } => self.bos_is_func_ident(expr),
+            ExprKind::Ident { name } => {
+                matches!(self.scopes.lookup(name), Some(ScopeEntry::Func { .. }))
+            }
+            _ => false,
+        }
+    }
+
+    // An integer constant expression's value, for designator-style index
+    // analysis; `None` when not a nonnegative constant.
+    fn bos_const(&mut self, expr: &Expr) -> Option<u64> {
+        let checked = self.check_unevaluated_val(expr.clone()).ok()?;
+        let ity = checked.scalar_ty().int()?;
+        let value = checked.const_val.into_ice().ok()??;
+        if ity.is_signed() && value < 0 {
+            return None;
+        }
+        Some(value as u64)
+    }
+
+    fn bos_whole(ty: CType) -> Option<BosPlace> {
+        let layout = ty.layout()?;
+        Some(BosPlace { total: layout.size, offset: 0, sub: Some((0, layout.size)), ty })
+    }
+
+    // Index descent into an array place: the subobject range is unchanged.
+    fn bos_index(place: BosPlace, index: u64) -> Option<BosPlace> {
+        let CType::Array(elem, len) = place.ty.unqual_top().clone() else {
+            return None;
+        };
+        if len.is_some_and(|len| index >= len) {
+            // one past the end still has a known (zero) remaining size in
+            // gcc; anything further is clamped to the end by the caller
+            return Some(BosPlace { ty: *elem, offset: place.total, ..place });
+        }
+        let elem_size = elem.layout()?.size;
+        let offset = place.offset.checked_add(index.checked_mul(elem_size)?)?;
+        Some(BosPlace { offset, ty: *elem, ..place })
+    }
+
+    fn bos_member(place: BosPlace, name: &str) -> Option<BosPlace> {
+        let record = place.ty.record()?;
+        let def = record.0.def()?;
+        let member = def.members.iter().find(|m| member_has_name(m, name))?;
+        if member.bits.is_some() {
+            return None;
+        }
+        let size = member.ty.layout()?.size;
+        let start = place.offset + member.offset;
+        Some(BosPlace {
+            offset: start,
+            sub: Some((start, start + size)),
+            ty: member.ty.clone(),
+            ..place
+        })
+    }
+
+    // Step a known object by `index` elements of `pointee` (signed), for
+    // pointer arithmetic spellings: the subobject start is lost.
+    fn bos_step(place: BosPlace, pointee: &CType, index: i128) -> BosPlace {
+        let elem_size = match pointee.unqual_top() {
+            CType::Void | CType::Func(_) => 1,
+            other => other.layout().map_or(0, |l| l.size),
+        };
+        let delta = index * elem_size as i128;
+        let offset = (place.offset as i128 + delta).clamp(0, place.total as i128) as u64;
+        BosPlace { offset, sub: None, ..place }
+    }
+
+    // The object an lvalue expression denotes, when it is a named object
+    // or a spelled path (member/subscript/address-of) into one.
+    fn bos_place(&mut self, expr: &Expr) -> Option<BosPlace> {
+        match &expr.kind {
+            ExprKind::Ident { name } => match self.scopes.lookup(name)? {
+                ScopeEntry::Obj(id) => Self::bos_whole(self.qual_objs.get(&id)?.clone()),
+                ScopeEntry::Static { ty, .. } => Self::bos_whole(ty.clone()),
+                ScopeEntry::ProtoParam(decl) => {
+                    let ty = self.qual_decls.get(&decl)?.clone();
+                    // an array parameter is adjusted to a pointer: unknown
+                    if matches!(ty.unqual_top(), CType::Ptr(_)) {
+                        None
+                    } else {
+                        Self::bos_whole(ty)
+                    }
+                }
+                _ => None,
+            },
+            ExprKind::Member { expr: base, name, arrow } => {
+                let place = if *arrow {
+                    match &base.kind {
+                        ExprKind::AddrOf { expr: inner } => self.bos_place(inner)?,
+                        _ => return None,
+                    }
+                } else {
+                    self.bos_place(base)?
+                };
+                Self::bos_member(place, name)
+            }
+            ExprKind::Deref { expr: inner } => match &inner.kind {
+                ExprKind::AddrOf { expr: place_expr } => self.bos_place(place_expr),
+                ExprKind::Binary { op, lhs, rhs } => {
+                    // `base[idx]` / `*(base + idx)` spelled through a place
+                    let (ptr_expr, idx_expr, subtract) = match op {
+                        BinOp::Add => (lhs.as_ref(), rhs.as_ref(), false),
+                        BinOp::Sub => (lhs.as_ref(), rhs.as_ref(), true),
+                        _ => return None,
+                    };
+                    let (ptr_expr, idx_expr) =
+                        if matches!(op, BinOp::Add) && self.bos_place(idx_expr).is_some() {
+                            (idx_expr, ptr_expr)
+                        } else {
+                            (ptr_expr, idx_expr)
+                        };
+                    let index = self.bos_const(idx_expr)?;
+                    let base = match &ptr_expr.kind {
+                        ExprKind::AddrOf { expr: place_expr } => self.bos_place(place_expr)?,
+                        _ => match self.bos_place(ptr_expr) {
+                            Some(place) => place,
+                            None => match self.bos_ptr(ptr_expr) {
+                                BosPtr::Known { place, .. } => place,
+                                _ => return None,
+                            },
+                        },
+                    };
+                    let base_ty = base.ty.clone();
+                    if subtract {
+                        return Some(Self::bos_step(base, &base_ty, -(index as i128)));
+                    }
+                    match base_ty.unqual_top().clone() {
+                        CType::Array(..) => Self::bos_index(base, index),
+                        // `&obj[i]`: the object itself stepped by its size;
+                        // index zero keeps the place (and its subobject)
+                        _ if index == 0 => Some(base),
+                        _ => Some(Self::bos_step(base, &base_ty, index as i128)),
+                    }
+                }
+                _ => match self.bos_ptr(inner) {
+                    BosPtr::Known { place, .. } => Some(place),
+                    _ => None,
+                },
+            },
+            ExprKind::CompoundLit(parsed, _, _) => {
+                let (ty, _) = self.resolve_type_name(parsed.clone(), &expr.span).ok()?;
+                Self::bos_whole(ty)
+            }
+            _ => None,
+        }
+    }
+
+    // The object a pointer-valued expression denotes, when statically
+    // known (see `bos_place`); arithmetic spellings lose subobject starts.
+    fn bos_ptr(&mut self, expr: &Expr) -> BosPtr {
+        match &expr.kind {
+            ExprKind::AddrOf { expr: inner } => match self.bos_place(inner) {
+                Some(place) => {
+                    let pointee = place.ty.clone();
+                    BosPtr::Known { place, pointee }
+                }
+                None => BosPtr::Unknown,
+            },
+            ExprKind::StrLit { value, enc } => {
+                let ty = string_literal_type(value, *enc, self.mode);
+                match Self::bos_whole(ty.clone()) {
+                    Some(place) => BosPtr::Known { place, pointee: ty },
+                    None => BosPtr::Unknown,
+                }
+            }
+            ExprKind::IntLit { value, .. } if *value == 0 => BosPtr::Null,
+            ExprKind::Nullptr => BosPtr::Null,
+            ExprKind::Cast { ty: parsed, expr: inner } => {
+                let mut known = self.bos_ptr(inner);
+                if let BosPtr::Known { pointee, .. } = &mut known
+                    && let Ok((target, _)) = self.resolve_type_name(parsed.clone(), &expr.span)
+                    && let CType::Ptr(inner_ty) = target.unqual_top().clone()
+                {
+                    *pointee = *inner_ty;
+                }
+                known
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let (ptr_expr, idx_expr, sign) = match op {
+                    BinOp::Add => (lhs.as_ref(), rhs.as_ref(), 1i128),
+                    BinOp::Sub => (lhs.as_ref(), rhs.as_ref(), -1i128),
+                    _ => return BosPtr::Unknown,
+                };
+                let swapped = matches!(op, BinOp::Add) && self.bos_ptr(rhs).is_known();
+                let (ptr_expr, idx_expr, sign) = if swapped {
+                    (rhs.as_ref(), lhs.as_ref(), sign)
+                } else {
+                    (ptr_expr, idx_expr, sign)
+                };
+                let Some(index) = self.bos_const(idx_expr).map(|i| i as i128 * sign) else {
+                    return BosPtr::Unknown;
+                };
+                match self.bos_ptr(ptr_expr) {
+                    BosPtr::Known { place, pointee } => {
+                        BosPtr::Known { place: Self::bos_step(place, &pointee, index), pointee }
+                    }
+                    other => other,
+                }
+            }
+            // a decayed array place (identifier, member, or subscript)
+            _ => match self.bos_place(expr) {
+                Some(place) => match place.ty.unqual_top().clone() {
+                    CType::Array(elem, _) => BosPtr::Known { place, pointee: *elem },
+                    _ => BosPtr::Unknown,
+                },
+                None => BosPtr::Unknown,
+            },
+        }
     }
 
     // The entity a `__builtin_` call lowers to: the plain function (or the
@@ -8583,6 +8886,13 @@ impl Sema {
             Ok(())
         };
         match name {
+            "__builtin_object_size" => {
+                arity(2, &args)?;
+                let mut args = args.into_iter();
+                let ptr = args.next().unwrap();
+                let otype = self.object_size_type(name, args.next().unwrap(), span)?;
+                self.check_object_size(ptr, otype, span)
+            }
             "__builtin_prefetch" => {
                 let mut args = args.into_iter();
                 let Some(addr) = args.next() else {
@@ -14028,6 +14338,32 @@ mod tests {
     };
     use crate::types::CastKind;
     use crate::{ast::Parser, diagnostic::SourceManager, lexer::Lexer};
+
+    // `__builtin_object_size` answers for the cases gcc resolves only
+    // under optimization (matching gcc at -O0), checked as ICEs.
+    #[test]
+    fn object_size_static_answers() {
+        let ok = "\
+            int glob[30];
+            int f(void) {
+                int a[10];
+                char buf[16];
+                char *hp = buf;
+                _Static_assert(__builtin_object_size(a, 0) == 40, \"whole\");
+                _Static_assert(__builtin_object_size(&a[100], 0) == 0, \"oob\");
+                _Static_assert(__builtin_object_size(a + 3, 1) == (unsigned long)-1, \"arith t1\");
+                _Static_assert(__builtin_object_size(a + 3, 3) == 0, \"arith t3\");
+                _Static_assert(__builtin_object_size(buf + 1, 0) == 15, \"arith t0\");
+                _Static_assert(__builtin_object_size(hp, 0) == (unsigned long)-1, \"var copy\");
+                _Static_assert(__builtin_object_size(glob + 5, 1) == (unsigned long)-1, \"glob arith\");
+                _Static_assert(__builtin_object_size(\"hello\", 1) == 6, \"literal\");
+                return 0;
+            }";
+        analyze(ok).unwrap();
+        let bad = "int f(void) { int a[3]; return (int)__builtin_object_size(a, 4); }";
+        let err = analyze(bad).unwrap_err();
+        assert!(err.to_string().contains("between 0 and 3"), "{err}");
+    }
 
     fn analyze(source: &str) -> Result<Program> {
         use std::sync::atomic::{AtomicUsize, Ordering};
