@@ -1912,6 +1912,7 @@ pub struct AbiParam {
     ty: Type,
     sign: Option<Signedness>,
     agg: AggBytes,
+    static_chain: bool,
 }
 
 /// Which bytes of an aggregate's first two eightbytes hold integer or
@@ -1957,7 +1958,7 @@ impl AbiParam {
             NarrowInt::I16 => Type::I16,
             NarrowInt::I32 => Type::I32,
         };
-        Self { ty, sign: Some(sign), agg: AggBytes::NONE }
+        Self { ty, sign: Some(sign), agg: AggBytes::NONE, static_chain: false }
     }
 
     pub const fn signed(width: NarrowInt) -> Self {
@@ -1969,11 +1970,24 @@ impl AbiParam {
     }
 
     pub const fn i64() -> Self {
-        Self { ty: Type::I64, sign: None, agg: AggBytes::NONE }
+        Self { ty: Type::I64, ..Self::ptr() }
     }
 
     pub const fn ptr() -> Self {
-        Self { ty: Type::Ptr, sign: None, agg: AggBytes::NONE }
+        Self {
+            ty: Type::Ptr,
+            sign: None,
+            agg: AggBytes::NONE,
+            static_chain: false,
+        }
+    }
+
+    pub const fn static_chain() -> Self {
+        Self { static_chain: true, ..Self::ptr() }
+    }
+
+    pub const fn is_static_chain(self) -> bool {
+        self.static_chain
     }
 
     /// Construct a non-narrow, non-void slot (`i64`, `ptr`, floats, aggregates).
@@ -1981,14 +1995,14 @@ impl AbiParam {
     pub const fn wide(ty: Type) -> Option<Self> {
         match ty {
             Type::Void | Type::I8 | Type::I16 | Type::I32 => None,
-            _ => Some(Self { ty, sign: None, agg: AggBytes::NONE }),
+            _ => Some(Self { ty, ..Self::ptr() }),
         }
     }
 
     /// An aggregate slot: its value travels as the address of its storage
     /// through HIR and the BB IR, and `bytes` lets the ABI classify it.
     pub const fn agg(size: usize, align: usize, bytes: AggBytes) -> Self {
-        Self { ty: Type::Agg { size, align }, sign: None, agg: bytes }
+        Self { ty: Type::Agg { size, align }, agg: bytes, ..Self::ptr() }
     }
 
     pub const fn agg_bytes(self) -> AggBytes {

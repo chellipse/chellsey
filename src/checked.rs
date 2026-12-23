@@ -466,6 +466,7 @@ pub(crate) struct AccessAttr {
 #[derive(Debug)]
 pub struct FuncSig {
     decl: DeclId,
+    pub(crate) nested_parent: Option<FuncId>,
     name: String,
     pub(crate) asm_label: Option<String>,
     ty: CheckedFuncTy,
@@ -661,9 +662,16 @@ pub struct ObjInfo {
     kind: ObjKind,
     ty: ObjectTy,
     span: Span,
+    pub(crate) captured: bool,
 }
 
 impl ObjInfo {
+    pub(crate) fn owner(&self) -> FuncId {
+        match self.kind {
+            ObjKind::Param { func, .. } | ObjKind::Local { func } => func,
+        }
+    }
+
     pub fn decl(&self) -> DeclId {
         self.decl
     }
@@ -874,6 +882,7 @@ impl ProgramInfo {
         });
         let pushed = self.funcs.push(FuncSig {
             decl: decl_id,
+            nested_parent: None,
             name,
             asm_label: None,
             ty,
@@ -985,6 +994,10 @@ impl ProgramInfo {
         &mut self.funcs[id]
     }
 
+    pub(crate) fn capture(&mut self, obj: ObjId) {
+        self.objs[obj].captured = true;
+    }
+
     pub(crate) fn insert_proto_param(
         &mut self,
         name: Option<String>,
@@ -1019,6 +1032,7 @@ impl ProgramInfo {
             kind: ObjKind::Param { func, index },
             ty: ty.clone(),
             span: info.span.clone(),
+            captured: false,
         });
         info.kind = DeclKind::Obj(obj);
         obj
@@ -1043,6 +1057,7 @@ impl ProgramInfo {
             kind: ObjKind::Local { func },
             ty,
             span,
+            captured: false,
         });
         debug_assert_eq!(pushed, obj);
         obj

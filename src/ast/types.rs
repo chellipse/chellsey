@@ -1778,7 +1778,7 @@ pub struct ArrayDim {
 }
 
 /// Shared signature syntax for function declarations and definitions (6.9.1).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FuncHeader {
     pub ret: ParsedType,
     pub name: String,
@@ -1949,6 +1949,10 @@ pub enum StmtKind {
     // A GNU local-label declaration (`__label__ a, b;`) at a block's head:
     // each name scopes a label to this block in sema.
     LocalLabels(Vec<(String, Span)>),
+    NestedFunc {
+        header: Box<FuncHeader>,
+        body: Box<Stmt>,
+    },
     ComputedGoto(Expr),
     // N3220 6.8.1–6.8.2: block labels stand alone; a labeled statement
     // outside a block owns its following statement. Named labels have

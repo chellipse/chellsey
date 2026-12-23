@@ -844,6 +844,10 @@ impl Parser {
             }
             self.cursor = save;
         }
+        self.parse_decl_or_def(lo, true)
+    }
+
+    fn parse_decl_or_def(&mut self, lo: usize, allow_definition: bool) -> Result<ExtDecl> {
         let (
             storage,
             func_specs,
@@ -877,7 +881,7 @@ impl Parser {
         let kr_definition = kr_head
             && (self.at(TokenKind::Punct(Punct::LBrace))
                 || self.peek().is_ok_and(|t| self.is_type_start(&t.kind)));
-        if self.at(TokenKind::Punct(Punct::LBrace)) || kr_definition {
+        if allow_definition && (self.at(TokenKind::Punct(Punct::LBrace)) || kr_definition) {
             if !matches!(derived.first(), Some(Derived::Func { .. })) {
                 return Err(self.error("expected ';'"));
             }
@@ -997,7 +1001,7 @@ impl Parser {
                 asm_label: self.pending_asm.take(),
                 pragma_visibility: self.visibility_at(lo),
             };
-            let body = self.parse_comp_stmt()?;
+            let body = self.nested("function definition", Self::parse_comp_stmt)?;
             self.pop_scope();
             return Ok(ExtDecl {
                 kind: ExtDeclKind::FuncDef { header, body, fenv_access: self.file_fenv_access },
@@ -2480,46 +2484,31 @@ impl Parser {
             let is_decl = !self.at_named_label() && self.at_decl_start();
             self.cursor = save;
             if is_decl {
-                return self.parse_decl();
+                return self.parse_decl(true);
             }
         }
         // a label may share a typedef name's spelling — labels live in
         // their own namespace, so `T:` is a label even while `T` names a type
         if !self.at_named_label() && self.at_decl_start() {
-            return self.parse_decl();
+            return self.parse_decl(true);
         }
         self.nested("statement", |p| p.parse_stmt_context(true))
     }
 
-    fn parse_decl(&mut self) -> Result<Stmt> {
+    fn parse_decl(&mut self, allow_definition: bool) -> Result<Stmt> {
         let lo = self.cursor;
-        let (storage, func_specs, base, spec_attrs, aligns, item_lo, name, derived, trailing_attrs) =
-            match self.parse_decl_head()? {
-                DeclHead::Tag(spec, attrs) => {
-                    let kind = StmtKind::TagDecl(spec);
-                    return Ok(Stmt { kind, attrs, span: self.spanned(lo) });
-                }
-                DeclHead::EnumTag(spec, attrs) => {
-                    let kind = StmtKind::EnumDecl(spec);
-                    return Ok(Stmt { kind, attrs, span: self.spanned(lo) });
-                }
-                DeclHead::Item(item) => item,
-            };
-        let declarators = self.parse_init_declarator_list(
-            storage,
-            func_specs,
-            base,
-            spec_attrs,
-            item_lo,
-            name,
-            derived,
-            trailing_attrs,
-        )?;
-        Ok(Stmt {
-            kind: StmtKind::Decl(declarators, aligns),
-            attrs: Vec::new(),
-            span: self.spanned(lo),
-        })
+        let decl = self.parse_decl_or_def(lo, allow_definition)?;
+        let (kind, attrs) = match decl.kind {
+            ExtDeclKind::TagDecl(spec, attrs) => (StmtKind::TagDecl(spec), attrs),
+            ExtDeclKind::EnumDecl(spec, attrs) => (StmtKind::EnumDecl(spec), attrs),
+            ExtDeclKind::Decl(decls, aligns) => (StmtKind::Decl(decls, aligns), Vec::new()),
+            ExtDeclKind::FuncDef { header, body, .. } => (
+                StmtKind::NestedFunc { header: Box::new(header), body: Box::new(body) },
+                Vec::new(),
+            ),
+            _ => unreachable!("declaration or function definition"),
+        };
+        Ok(Stmt { kind, attrs, span: decl.span })
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt> {
@@ -2746,7 +2735,7 @@ impl Parser {
                 }))
             } else if self.at_decl_start() {
                 self.cursor = save;
-                Some(Box::new(self.parse_decl()?))
+                Some(Box::new(self.parse_decl(false)?))
             } else {
                 let expr = self.parse_expr()?;
                 self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
@@ -2755,7 +2744,7 @@ impl Parser {
             }
         } else if self.at_decl_start() {
             // a declaration consumes its own `;`
-            Some(Box::new(self.parse_decl()?))
+            Some(Box::new(self.parse_decl(false)?))
         } else {
             let expr = self.parse_expr()?;
             self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;

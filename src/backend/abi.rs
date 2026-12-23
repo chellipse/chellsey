@@ -776,6 +776,10 @@ impl CallConv for SysV64 {
             },
         };
         for &param in &sig.params {
+            if param.is_static_chain() {
+                args.push(ArgLoc::Reg { reg: Reg::R10, pass: ScalarPass::Wide });
+                continue;
+            }
             // psABI §3.2.3: a `long double` is class X87/X87UP — always in
             // memory, a 16-byte slot at the next 16-aligned offset
             if param.ty() == Type::F80 {

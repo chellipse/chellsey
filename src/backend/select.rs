@@ -2054,7 +2054,7 @@ fn precolored_slots(
     }
     let mut out = Vec::new();
     for (i, reg, pass) in plan.reg_args() {
-        if matches!(reg, Reg::Rcx | Reg::Rdx) {
+        if matches!(reg, Reg::Rcx | Reg::Rdx | Reg::R10) {
             continue;
         }
         let slot = SlotId(i as u32);

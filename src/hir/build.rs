@@ -50,7 +50,7 @@ fn function_symbols(
     for (id, sig) in funcs.iter() {
         let decl = || FuncDecl {
             name: sig.symbol().to_owned(),
-            sig: lower_sig(sig.ty()),
+            sig: lower_func_sig(sig.ty(), sig.nested_parent.is_some()),
             linkage: sig.linkage(),
             weak: sig.weak(),
             visibility: sig.visibility(),
@@ -196,10 +196,21 @@ pub fn build(mut program: checked::Program) -> Program {
     // emission, and uses that were not inlined refer to the external
     // definition another translation unit provides.
     let runtime = Runtime { base: decls.len(), used: RefCell::new(Vec::new()) };
+    let frames = NestedFrames::new(program.info());
     let funcs = program
         .funcs()
         .iter()
-        .map(|f| function(&decls, &func_symbols, &runtime, &globals, program.info(), f))
+        .map(|f| {
+            function(
+                &decls,
+                &func_symbols,
+                &runtime,
+                &globals,
+                program.info(),
+                &frames,
+                f,
+            )
+        })
         .collect();
     // the runtime functions take the ids handed out as they were first
     // called, and only those are declared
@@ -626,12 +637,49 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
     }
 }
 
+fn lower_func_sig(ty: &CheckedFuncTy, nested: bool) -> Signature {
+    let mut sig = lower_sig(ty);
+    if nested {
+        sig.params.insert(0, AbiParam::static_chain());
+    }
+    sig
+}
+
+#[derive(Default)]
+struct NestedFrames {
+    sizes: FxHashMap<FuncId, u64>,
+    captures: FxHashMap<ObjId, (FuncId, u64, bool)>,
+}
+
+impl NestedFrames {
+    fn new(info: &checked::ProgramInfo) -> Self {
+        let mut frames = Self::default();
+        for sig in info.funcs().values() {
+            if let Some(parent) = sig.nested_parent {
+                frames.sizes.insert(parent, 8);
+            }
+        }
+        for (obj, storage) in info.objs().iter().filter(|(_, storage)| storage.captured) {
+            let owner = storage.owner();
+            let size = frames
+                .sizes
+                .get_mut(&owner)
+                .expect("capture owner has nested children");
+            let vla = matches!(storage.ty(), checked::ObjectTy::RuntimeArray(_));
+            frames.captures.insert(obj, (owner, *size, vla));
+            *size += 8;
+        }
+        frames
+    }
+}
+
 fn function(
     decls: &IdTable<FuncId, FuncDecl>,
     func_symbols: &IdTable<FuncId, FuncId>,
     runtime: &Runtime,
     globals: &IdTable<GlobalId, GlobalDecl>,
     info: &checked::ProgramInfo,
+    frames: &NestedFrames,
     func: &checked::Function,
 ) -> Function {
     let id = func_symbols[func.id()];
@@ -667,8 +715,12 @@ fn function(
         info.funcs(),
         info.labels(),
         addr_taken_labels.clone(),
+        (func.id(), frames),
     );
 
+    if g.checked_funcs[g.owner].nested_parent.is_some() {
+        g.chain = Some(g.new_local(Type::Ptr, false));
+    }
     // Parameters occupy the leading locals in declaration order, including unnamed ones.
     for p in func.params() {
         let local = g.new_local(
@@ -680,6 +732,9 @@ fn function(
         );
         g.bind_local(p.obj(), local);
     }
+    if let Some(&size) = frames.sizes.get(&g.owner) {
+        g.frame = Some(g.new_local(Type::Agg { size: size as usize, align: 8 }, false));
+    }
 
     // Incoming parameters occupy sized objects; typed loads canonicalize their
     // low bits, so no entry load/convert/store sequence is needed.
@@ -689,6 +744,11 @@ fn function(
     // returns the same fixed 0 (a null pointer for a pointer return type).
     // (A structure or union result is an indeterminate object instead.)
     let mut items = g.block_items(func.body());
+    if g.frame.is_some() {
+        let mut entry = g.init_nested_frame(&func.body_span);
+        entry.append(&mut items);
+        items = entry;
+    }
     if !matches!(items.last(), Some(Item::Ret(_))) {
         g.run_cleanups(&mut items, 0);
     }
@@ -762,6 +822,10 @@ struct FnGen<'a> {
     decls: &'a IdTable<FuncId, FuncDecl>,
     func_symbols: &'a IdTable<FuncId, FuncId>,
     checked_funcs: &'a IdTable<FuncId, checked::FuncSig>,
+    owner: FuncId,
+    frames: &'a NestedFrames,
+    frame: Option<LocalId>,
+    chain: Option<LocalId>,
     runtime: &'a Runtime,
     labels: &'a IdTable<LabelId, LabelInfo>,
     locals: Vec<LocalDecl>,
@@ -798,12 +862,17 @@ impl<'a> FnGen<'a> {
         checked_funcs: &'a IdTable<FuncId, checked::FuncSig>,
         labels: &'a IdTable<LabelId, LabelInfo>,
         addr_taken_labels: Vec<LabelId>,
+        (owner, frames): (FuncId, &'a NestedFrames),
     ) -> Self {
         Self {
             fenv_access: false,
             decls,
             func_symbols,
             checked_funcs,
+            owner,
+            frames,
+            frame: None,
+            chain: None,
             runtime,
             labels,
             locals: Vec::new(),
@@ -903,6 +972,39 @@ impl<'a> FnGen<'a> {
     fn bind_local(&mut self, obj: ObjId, local: LocalId) {
         let prev = self.local_slots.insert(obj, local);
         debug_assert!(prev.is_none(), "each object owns one storage slot");
+    }
+
+    fn init_nested_frame(&mut self, span: &Span) -> Vec<Item> {
+        let mut items = Vec::new();
+        let frame = self.frame.unwrap();
+        let base = self.place_addr(&mut items, &HirPlace::Slot(frame), span);
+        if let Some(chain) = self.chain {
+            let parent = Value::Temp(self.load(&mut items, chain, ScalarTy::Ptr, span));
+            self.store_ptr_raw(&mut items, base, parent, Type::Ptr, span);
+        }
+        for (&obj, &(owner, offset, _)) in &self.frames.captures {
+            if owner == self.owner
+                && let Some(&slot) = self.local_slots.get(obj)
+            {
+                let addr = self.offset_addr(&mut items, base, offset, span);
+                let val = self.place_addr(&mut items, &HirPlace::Slot(slot), span);
+                self.store_ptr_raw(&mut items, addr, val, Type::Ptr, span);
+            }
+        }
+        items
+    }
+
+    fn lexical_frame(&mut self, items: &mut Vec<Item>, target: FuncId, span: &Span) -> Value {
+        if target == self.owner {
+            return self.place_addr(items, &HirPlace::Slot(self.frame.unwrap()), span);
+        }
+        let mut parent = self.checked_funcs[self.owner].nested_parent.unwrap();
+        let mut frame = Value::Temp(self.load(items, self.chain.unwrap(), ScalarTy::Ptr, span));
+        while parent != target {
+            parent = self.checked_funcs[parent].nested_parent.unwrap();
+            frame = self.load_ptr_raw(items, frame, Type::Ptr, span);
+        }
+        frame
     }
 
     fn emit(&mut self, items: &mut Vec<Item>, kind: InstKind, span: &Span) {
@@ -1308,7 +1410,19 @@ impl<'a> FnGen<'a> {
                 let slot = self.local_slots[*obj];
                 HirPlace::Mem(Value::Temp(self.load(items, slot, ScalarTy::Ptr, span)))
             }
-            PlaceKind::Local(obj) => HirPlace::Slot(self.local_slots[*obj]),
+            PlaceKind::Local(obj) => {
+                if let Some(&slot) = self.local_slots.get(*obj) {
+                    return HirPlace::Slot(slot);
+                }
+                let (owner, offset, vla) = self.frames.captures[obj];
+                let frame = self.lexical_frame(items, owner, span);
+                let field = self.offset_addr(items, frame, offset, span);
+                let mut ptr = self.load_ptr_raw(items, field, Type::Ptr, span);
+                if vla {
+                    ptr = self.load_ptr_raw(items, ptr, Type::Ptr, span);
+                }
+                HirPlace::Mem(ptr)
+            }
             // a static object lives at its symbol's address (N3220 6.2.4p3)
             PlaceKind::Static(global) => {
                 let dst = self.new_temp();
@@ -3704,10 +3818,13 @@ impl<'a> FnGen<'a> {
             }
             _ => None,
         };
+        let mut chain = None;
         let callee = match callee {
             checked::Callee::Direct(id, ty) => {
                 let symbol = self.func_symbols[*id];
-                let sig = lower_sig(ty);
+                let parent = self.checked_funcs[*id].nested_parent;
+                chain = parent.map(|p| self.lexical_frame(items, p, span));
+                let sig = lower_func_sig(ty, parent.is_some());
                 if !self.checked_funcs[*id].defined()
                     && self.decls[symbol].inline == crate::types::InlineKind::InlineOnly
                 {
@@ -3724,7 +3841,8 @@ impl<'a> FnGen<'a> {
             .sig(self.decls)
             .expect("callee is declared")
             .params
-            .len();
+            .len()
+            - usize::from(chain.is_some());
         // Arguments past the call site's fixed parameters (none, for a
         // call made without a prototype) are its variadic arguments,
         // whatever the entity's final signature says: a mismatched count
@@ -3737,7 +3855,7 @@ impl<'a> FnGen<'a> {
                 CallArg::Pack => unreachable!("the pack is stripped before lowering arguments"),
             })
             .collect();
-        let values = self.eval_args(items, args);
+        let mut values = self.eval_args(items, args);
         let integer = |index| match args.get(index) {
             Some(CallArg::Val(v)) if v.ty().int().is_some() => Some((values[index], v.ty())),
             _ => None,
@@ -3748,6 +3866,9 @@ impl<'a> FnGen<'a> {
             Some((dst, self.new_temp(), lhs, rhs))
         });
         let call_dst = bounds.map(|(_, ptr, ..)| ptr).or(dst);
+        if let Some(chain) = chain {
+            values.insert(0, chain);
+        }
         self.emit(
             items,
             InstKind::Call { dst: call_dst, callee, args: values, varargs, forward_varargs },

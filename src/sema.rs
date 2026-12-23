@@ -1879,6 +1879,7 @@ pub struct Sema {
     // (N3220 6.2.2p5, 6.2.7p2): every declaration of a name denotes one
     // `FuncId`, even across disjoint block scopes.
     extern_funcs: FxHashMap<String, FuncId>,
+    nested_funcs: Vec<checked::Function>,
     // Enclosing loops and switches for the statement being checked, innermost
     // last; resolves `break`, `continue`, `case`, and `default`.
     cf: Vec<CfEntry>,
@@ -2273,6 +2274,7 @@ impl Sema {
                 }
             }
         }
+        funcs.append(&mut self.nested_funcs);
         self.finish_tentative()?;
         self.check_ifunc_resolvers()?;
         for f in self.info.funcs().values() {
@@ -2581,6 +2583,59 @@ impl Sema {
             this.current_func = None;
             Ok((params, res?, body_span))
         })
+    }
+
+    fn check_nested_body(&mut self, header: FuncHeader, body: Stmt, span: &Span) -> Result<()> {
+        self.warn_pedantic(span.clone(), "ISO C forbids nested functions");
+        let declared = header.params.clone();
+        let (id, ty, params, enums) = self.declare_func(header, true, false, span)?;
+        // The lexical scopes stay visible. Control flow, labels and
+        // evaluation state belong exclusively to each function body.
+        macro_rules! with_body_state {
+            ($($field:ident),+ $(,)?) => {{
+                $(let $field = std::mem::take(&mut self.$field);)+
+                let result = self.check_func_body(
+                    id, ty.ret.as_ref(), (&params, declared), &enums, body, self.fenv_access,
+                );
+                $(self.$field = $field;)+
+                result
+            }};
+        }
+        let (params, body, body_span) = with_body_state!(
+            cf,
+            next_loop,
+            next_switch,
+            labels,
+            label_se_paths,
+            pending_gotos,
+            local_label_scopes,
+            next_label_scope,
+            local_labels,
+            local_label_se_paths,
+            local_label_decl_spans,
+            local_label_defined,
+            local_label_used,
+            label_resolutions,
+            pending_local_gotos,
+            se_stack,
+            next_se,
+            vla_ctx,
+            vla_bounds,
+            vm_live,
+            cleanup_live,
+            next_vm,
+            label_vm,
+            pending_vm_gotos,
+            current_func,
+            variadic_body,
+            unevaluated,
+            dead,
+            fallthrough_pending,
+            nodiscard_suppress,
+        )?;
+        self.nested_funcs
+            .push(checked::Function::new(id, params, body, body_span));
+        Ok(())
     }
 
     // ----- signature collection & type resolution --------------------------
@@ -4235,6 +4290,13 @@ impl Sema {
         file_scope: bool,
         span: &Span,
     ) -> Result<(FuncId, QFuncTy, Vec<ProtoParam>, ProtoEnums)> {
+        let nested = !file_scope && defined;
+        if nested && header.storage.class.is_some() {
+            return Err(span.clone().into_error(anyhow!(
+                "invalid storage class for nested function `{}`",
+                header.name
+            )));
+        }
         self.check_attrs(&header.attrs)?;
         self.check_attrs(&header.func_attrs)?;
         self.reject_mode_attrs(&header.attrs)?;
@@ -4335,12 +4397,12 @@ impl Sema {
         };
 
         let name = header.name;
-        if name == "main" && header.func_specs.inline {
+        if !nested && name == "main" && header.func_specs.inline {
             return Err(span
                 .clone()
                 .into_error(anyhow!("cannot inline function `main`")));
         }
-        if name == "main" && header.func_specs.noreturn {
+        if !nested && name == "main" && header.func_specs.noreturn {
             return Err(span
                 .clone()
                 .into_error(anyhow!("`main` declared `_Noreturn`")));
@@ -4361,7 +4423,7 @@ impl Sema {
         let external_decl = file_scope && (!inline || is_extern);
         // 5.1.2.3.2 constrains the definition; gcc accepts a mismatched
         // declaration alone, and a later definition must agree with it anyway
-        if name == "main" && defined {
+        if !nested && name == "main" && defined {
             if let Some(problem) = main_signature_problem(&erase_func_ty(&ty), header.varargs) {
                 // gcc -Wmain: a warning in every mode, an error only
                 // under -Werror/-pedantic-errors (warn_always).
@@ -4379,7 +4441,7 @@ impl Sema {
                     | ScopeEntry::Enum { .. }
                     | ScopeEntry::Static { .. }
             )
-        ) || self.linked_objs.contains_key(&name)
+        ) || (!nested && self.linked_objs.contains_key(&name))
         {
             return Err(span
                 .clone()
@@ -4398,8 +4460,30 @@ impl Sema {
                 .into_error(anyhow!("weak declaration of `{name}` must be public")));
         }
 
-        let (func_id, visible_ty) = match self.extern_funcs.get(&name).copied() {
-            None => {
+        let (func_id, visible_ty) = match (nested, self.extern_funcs.get(&name).copied()) {
+            (true, _) => {
+                if self.scopes.lookup_current(&name).is_some() {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("conflicting declaration of `{name}`")));
+                }
+                let (_, id) = self.info.insert_func(
+                    name.clone(),
+                    erase_func_ty(&ty),
+                    Linkage::Internal,
+                    true,
+                    inline,
+                    false,
+                    false,
+                    span.clone(),
+                );
+                let func = self.info.func_mut(id);
+                func.nested_parent = self.current_func.as_ref().map(|(id, _)| *id);
+                func.asm_label = Some(format!(".L.nested.{}", id.index()));
+                self.qual_funcs.insert(id, ty.clone());
+                (id, ty)
+            }
+            (false, None) => {
                 let linkage = if is_static {
                     Linkage::Internal
                 } else {
@@ -4419,7 +4503,7 @@ impl Sema {
                 self.qual_funcs.insert(func_id, ty.clone());
                 (func_id, ty)
             }
-            Some(func_id) => {
+            (false, Some(func_id)) => {
                 if is_static && self.info.funcs()[func_id].linkage() == Linkage::External {
                     return Err(span.clone().into_error(anyhow!(
                         "static declaration of `{name}` follows non-static declaration"
@@ -9740,6 +9824,10 @@ impl Sema {
         let span = stmt.span;
         self.check_attrs(&stmt.attrs)?;
         match stmt.kind {
+            StmtKind::NestedFunc { header, body } => {
+                self.check_nested_body(*header, *body, &span)?;
+                Ok(checked::Stmt::empty(span))
+            }
             StmtKind::FenvAccess(enabled) => {
                 self.fenv_access = enabled;
                 Ok(checked::Stmt::fenv_access(enabled, span))
@@ -11249,6 +11337,13 @@ impl Sema {
                 })
             }
             ScopeEntry::Obj(obj_id) => {
+                if self
+                    .current_func
+                    .as_ref()
+                    .is_some_and(|(func, _)| *func != self.info.objs()[obj_id].owner())
+                {
+                    self.info.capture(obj_id);
+                }
                 let ty = PlaceTy::from_object(&self.qual_objs[&obj_id]);
                 let register = self.register_objs.contains(&obj_id);
                 Ok(CheckedPlace {
@@ -19170,6 +19265,7 @@ fn stmt_mentions(stmt: &Stmt, name: &str) -> bool {
         StmtKind::Break
         | StmtKind::Continue
         | StmtKind::Goto { .. }
+        | StmtKind::NestedFunc { .. }
         | StmtKind::TagDecl(_)
         | StmtKind::AttrDecl
         | StmtKind::Return(None)
