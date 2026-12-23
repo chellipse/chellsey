@@ -13,11 +13,11 @@ use crate::ast::{
     StorageClass, StorageSpecs, TranslationUnit, UINT128_T, UnOp, VA_LIST,
 };
 use crate::checked::{
-    self, AggExpr, AggExprKind, AtomicDesired, AtomicFetchOp, BitOp, BreakTarget, CallArg, Callee,
-    CheckedFuncTy, ComplexKind, ComplexOperand, FmtArchetype, ForInit, FormatAttr, InitValue,
-    IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy, OverflowTarget, ParamTy, Place, PlaceKind,
-    Program, ProgramInfo, PtrStepDir, ScalarCType, ScalarTy, StaticObj, UpdateYield, ValExpr,
-    ValExprKind, ValueTy, VoidExpr, complex_layout,
+    self, AggExpr, AggExprKind, ArrayInit, AtomicDesired, AtomicFetchOp, BitOp, BreakTarget,
+    CallArg, Callee, CheckedFuncTy, ComplexKind, ComplexOperand, FmtArchetype, ForInit, FormatAttr,
+    InitValue, IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy, OverflowTarget, ParamTy, Place,
+    PlaceKind, Program, ProgramInfo, PtrStepDir, ScalarCType, ScalarTy, StaticObj, UpdateYield,
+    ValExpr, ValExprKind, ValueTy, VoidExpr, complex_layout,
 };
 use crate::diagnostic::{DiagOptions, Error, Span, Warning};
 use crate::lexer::LocationBuiltin;
@@ -5618,6 +5618,7 @@ impl Sema {
                 Ok(())
             }
             ExprKind::TypesCompatible { .. } | ExprKind::ClassifyType(_) => Ok(()),
+            ExprKind::ConvertVector { expr, .. } => self.collect_labels_expr(expr, func),
             ExprKind::CompoundLit(_, _, init) => self.collect_labels_init(init, func),
             ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::Assign { lhs, rhs }
@@ -10386,6 +10387,7 @@ impl Sema {
                 let (ty, _) = self.resolve_type_name(ty, &span)?;
                 Ok(classify_type(&ty, true, span))
             }
+            ExprKind::ConvertVector { expr, ty } => self.check_convertvector(*expr, ty, span),
             ExprKind::Assign { lhs, rhs } => {
                 let mut target =
                     self.check_place(*lhs, "left operand of `=` is not assignable", &span, false)?;
@@ -11086,6 +11088,7 @@ impl Sema {
                     | "__builtin_islessgreater"
                     | "__builtin_isunordered"
                     | "__builtin_complex"
+                    | "__builtin_shuffle"
                     | "__builtin_object_size"
                     | "__builtin_dynamic_object_size"
                     | "__builtin___memcpy_chk"
@@ -12326,6 +12329,7 @@ impl Sema {
             | "__builtin___snprintf_chk"
             | "__builtin___vsprintf_chk"
             | "__builtin___vsnprintf_chk" => self.check_chk_builtin(name, args, span),
+            "__builtin_shuffle" => self.check_shuffle(args, span),
             "__builtin_prefetch" => {
                 let mut args = args.into_iter();
                 let Some(addr) = args.next() else {
@@ -14519,6 +14523,9 @@ impl Sema {
         rhs: Expr,
         span: Span,
     ) -> Result<CheckedOptVal> {
+        if self.ty_is_vector(&lhs) {
+            return self.check_vector_update(op, lhs, rhs, false, span);
+        }
         let target = self.check_place(
             lhs,
             "left operand of compound assignment is not assignable",
@@ -14540,6 +14547,14 @@ impl Sema {
         inner: Expr,
         span: Span,
     ) -> Result<CheckedOptVal> {
+        if self.ty_is_vector(&inner) {
+            let op = if inc { BinOp::Add } else { BinOp::Sub };
+            let one = Expr {
+                kind: ExprKind::IntLit { value: 1, ty: IntTy::Int },
+                span: span.clone(),
+            };
+            return self.check_vector_update(op, inner, one, !pre, span);
+        }
         let target = self.check_place(
             inner,
             "operand of `++`/`--` is not a modifiable lvalue",
@@ -14696,6 +14711,9 @@ impl Sema {
     }
 
     fn check_unary(&mut self, op: UnOp, inner: Expr, span: Span) -> Result<CheckedOptVal> {
+        if self.ty_is_vector(&inner) {
+            return self.check_vector_unary(op, inner, span);
+        }
         let operand = match op {
             UnOp::Not => self.check_test(inner)?,
             _ => match self.check_operand(inner)? {
@@ -14811,6 +14829,10 @@ impl Sema {
                 ty: ty.without_top_quals(),
             }));
         }
+        // a cast to or from a vector type: same-size reinterpretation
+        if ty.is_vector() || self.ty_is_vector(&inner) {
+            return self.check_vector_cast(ty, inner, span);
+        }
         // a floating constant as the immediate operand of a cast (6.6p6)
         let (float_lit, long_double_lit) = match inner.kind {
             ExprKind::FloatLit { value, .. } => (Some(value), None),
@@ -14887,6 +14909,859 @@ impl Sema {
         Ok(CheckedOptVal::Val(checked))
     }
 
+    // Whether an expression's type is a GNU vector (probed unevaluated).
+    // Operator results are decided structurally from their operands and
+    // casts/compound literals from their written type, so probing a
+    // deeply nested operand never rechecks its whole subtree (that made
+    // long unary/binary chains exponential). Only places and calls fall
+    // back to `generic_ctrl_ty`. Warnings the probe raises are discarded;
+    // the real check re-emits them.
+    fn ty_is_vector(&mut self, expr: &Expr) -> bool {
+        let saved = self.warnings.len();
+        let found = match &expr.kind {
+            ExprKind::Binary { op, lhs, rhs } => match op {
+                BinOp::LogAnd | BinOp::LogOr => false,
+                _ => self.ty_is_vector(lhs) || self.ty_is_vector(rhs),
+            },
+            ExprKind::Comma { rhs, .. } => self.ty_is_vector(rhs),
+            ExprKind::Unary { op: UnOp::Not, .. } => false,
+            ExprKind::Unary { expr, .. } => self.ty_is_vector(expr),
+            ExprKind::IncDec { expr, .. } => self.ty_is_vector(expr),
+            ExprKind::Assign { lhs, .. } | ExprKind::CompoundAssign { lhs, .. } => {
+                self.ty_is_vector(lhs)
+            }
+            ExprKind::Cond { cond, then, els } => {
+                let mid = match then {
+                    Some(then) => self.ty_is_vector(then),
+                    None => self.ty_is_vector(cond),
+                };
+                mid || self.ty_is_vector(els)
+            }
+            ExprKind::Cast { ty, .. }
+            | ExprKind::CompoundLit(ty, ..)
+            | ExprKind::ConvertVector { ty, .. }
+            | ExprKind::VaArg { ty, .. } => self
+                .resolve_type(ty.clone(), &expr.span)
+                .map(|t| t.is_vector())
+                .unwrap_or(false),
+            ExprKind::Generic { .. } => match self.resolve_selection(expr.clone()) {
+                Ok(sel) => self.ty_is_vector(&sel),
+                Err(_) => false,
+            },
+            ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::Ident { name } if name == "__builtin_choose_expr") => {
+                match self.resolve_selection(expr.clone()) {
+                    Ok(sel) => self.ty_is_vector(&sel),
+                    Err(_) => false,
+                }
+            }
+            _ => self
+                .generic_ctrl_ty(expr.clone())
+                .ok()
+                .and_then(|r| r.ok())
+                .is_some_and(|t| t.is_vector()),
+        };
+        self.warnings.truncate(saved);
+        found
+    }
+
+    // The elements of a checked vector value, as scalar values of its
+    // element type: cloned stores for a literal vector, loads from its
+    // storage otherwise (each load evaluates the aggregate once through
+    // its place form).
+    fn vector_elems(
+        &mut self,
+        agg: CheckedAgg,
+        span: &Span,
+    ) -> Result<(Vec<CheckedVal>, Vec<checked::Stmt>)> {
+        let (elem, bytes) = agg.ty.vector().expect("vector operand");
+        let elem = elem.clone();
+        let elem_size = elem.layout().expect("vector element is complete").size;
+        let count = (bytes / elem_size) as usize;
+        if let AggExprKind::Union(init) = agg.expr.kind() {
+            let mut elems = Vec::with_capacity(count);
+            let mut simple = true;
+            for i in 0..count {
+                match init
+                    .stores()
+                    .iter()
+                    .find(|(off, _)| *off == i as u64 * elem_size)
+                {
+                    Some((_, InitValue::Scalar(v))) => {
+                        let const_val = match v.kind() {
+                            ValExprKind::IntLit(lit) => ConstVal::Known(*lit),
+                            _ => ConstVal::NotIce,
+                        };
+                        elems.push(CheckedVal::from_scalar(v.clone(), elem.clone(), const_val));
+                    }
+                    Some(_) => {
+                        simple = false;
+                        break;
+                    }
+                    None => elems.push(zero_elem(&elem, span)),
+                }
+            }
+            if simple {
+                return Ok((elems, Vec::new()));
+            }
+        }
+        let sty = scalar_ty_of(&elem);
+        let load_from = |base: Place| -> Vec<CheckedVal> {
+            (0..count)
+                .map(|i| {
+                    let val = ValExpr::load(
+                        Place::member(base.clone(), i as u64 * elem_size),
+                        sty,
+                        span.clone(),
+                    );
+                    CheckedVal::from_scalar(val, elem.clone(), ConstVal::NotIce)
+                })
+                .collect()
+        };
+        match agg.expr.kind() {
+            AggExprKind::Place(p) => Ok((load_from(p.clone()), Vec::new())),
+            // Anything else (a call, a compound literal's prelude, ...)
+            // is materialized into a hidden object evaluated once; the
+            // caller runs the returned prelude before the loads.
+            _ if self.static_init == StaticInit::None && self.current_func.is_some() => {
+                let (func, _) = self.current_func.clone().unwrap();
+                let (qual_ty, obj_ty) =
+                    self.resolve_complete_object(agg.ty.clone(), "vector operand", span)?;
+                let obj = self
+                    .info
+                    .insert_local(func, String::new(), obj_ty.clone(), span.clone());
+                self.qual_objs.insert(obj, qual_ty);
+                let layout = agg.ty.layout().expect("vector operand complete");
+                let decl = match &obj_ty {
+                    ObjectTy::Vector { layout, .. } | ObjectTy::Array { layout, .. } => {
+                        LocalDecl::array(
+                            obj,
+                            *layout,
+                            Some(vec![(0, InitValue::Agg(agg.expr))]),
+                            span.clone(),
+                        )
+                    }
+                    ObjectTy::Record { layout, .. } => LocalDecl::record(
+                        obj,
+                        *layout,
+                        Some(vec![(0, InitValue::Agg(agg.expr))]),
+                        span.clone(),
+                    ),
+                    _ => unreachable!("vector operand object shapes"),
+                };
+                let _ = layout;
+                Ok((
+                    load_from(Place::local(obj)),
+                    vec![checked::Stmt::decls(vec![decl], span.clone())],
+                ))
+            }
+            _ => Ok((load_from(Place::agg(agg.expr.clone())), Vec::new())),
+        }
+    }
+
+    fn agg_from_elems(elems: Vec<CheckedVal>, ty: CType, span: &Span) -> AggExpr {
+        let (elem, bytes) = ty.vector().expect("vector result");
+        let elem_size = elem.layout().expect("vector element is complete").size;
+        let stores = elems
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (i as u64 * elem_size, InitValue::Scalar(v.val)))
+            .collect();
+        AggExpr::from_array_init(
+            ArrayInit::new(stores, bytes),
+            ty.layout().expect("vector result is complete"),
+            span.clone(),
+        )
+    }
+
+    // One side of a vector binary operation: a vector's elements, or a
+    // scalar broadcast to every lane.
+    fn vector_side_elems(
+        &mut self,
+        expr: Expr,
+        span: &Span,
+    ) -> Result<(Vec<CheckedVal>, CType, Vec<checked::Stmt>)> {
+        if self.ty_is_vector(&expr) {
+            let agg = match self.check_maybe_void(expr)? {
+                CheckedOptVal::Agg(a) => a,
+                other => {
+                    return Err(span.clone().into_error(anyhow!(
+                        "vector operand has non-vector type `{}`",
+                        opt_ctype(&other)
+                    )));
+                }
+            };
+            let ty = agg.ty.clone();
+            let (elems, prelude) = self.vector_elems(agg, span)?;
+            Ok((elems, ty, prelude))
+        } else {
+            Ok((vec![self.check_val(expr)?], CType::Void, Vec::new()))
+        }
+    }
+
+    fn invalid_vector_operands(op: BinOp, l: &CType, r: &CType, span: &Span) -> Error {
+        span.clone().into_error(anyhow!(
+            "invalid operands to binary `{op}` (`{l}` and `{r}`)"
+        ))
+    }
+
+    // Elementwise binary operations on vectors (GNU): both operands
+    // vectors of one byte size, or one a broadcast scalar. Arithmetic
+    // and shifts compute in the left element type; comparisons yield a
+    // signed integer vector of the same lane count with -1/0 lanes.
+    fn check_vector_agg(&mut self, expr: Expr, span: &Span) -> Result<CheckedAgg> {
+        match self.check_maybe_void(expr)? {
+            CheckedOptVal::Agg(a) if a.ty.is_vector() => Ok(a),
+            other => Err(span.clone().into_error(anyhow!(
+                "invalid type argument (have `{}`)",
+                opt_ctype(&other)
+            ))),
+        }
+    }
+
+    // Reinterpret a vector or same-size scalar through a materialized
+    // temporary (automatic context) or directly from its storage
+    // (static context), loading the destination lanes/bytes.
+    fn check_vector_cast(&mut self, ty: CType, inner: Expr, span: Span) -> Result<CheckedOptVal> {
+        let scalar_size =
+            |t: &CType| -> Option<u64> { Some(scalar_ty_of(t).machine_ty().size() as u64) };
+        if let Some((dst_elem, dst_bytes)) = ty.vector().map(|(e, b)| (e.clone(), b)) {
+            let dst_elem = dst_elem.clone();
+            let dst_ty = ty.unqual_top().clone();
+            enum Src {
+                Agg(CheckedAgg),
+                Scalar(CheckedVal),
+            }
+            // Check the operand once and dispatch on its checked form.
+            let src = match self.check_maybe_void(inner)? {
+                CheckedOptVal::Agg(agg) if agg.ty.is_vector() => {
+                    let (_, sb) = agg.ty.vector().unwrap();
+                    if sb != dst_bytes {
+                        return Err(span.into_error(anyhow!(
+                            "cannot convert a vector of type `{}` to type `{ty}` which has different size",
+                            agg.ty
+                        )));
+                    }
+                    Src::Agg(agg)
+                }
+                CheckedOptVal::Agg(agg) => {
+                    return Err(span.into_error(anyhow!(
+                        "`{}` value used where a scalar is required",
+                        agg.ty
+                    )));
+                }
+                CheckedOptVal::Void(_) => {
+                    return Err(
+                        span.into_error(anyhow!("void value not ignored as it ought to be"))
+                    );
+                }
+                CheckedOptVal::Val(v) => {
+                    if scalar_size(&v.to_ctype()) != Some(dst_bytes) {
+                        return Err(span.into_error(anyhow!(
+                            "cannot convert a value of type `{}` to vector type `{ty}` which has different size",
+                            v.to_ctype()
+                        )));
+                    }
+                    Src::Scalar(v)
+                }
+            };
+            let dst_esize = dst_elem.layout().expect("vector element complete").size;
+            let count = (dst_bytes / dst_esize) as usize;
+            let sty = scalar_ty_of(&dst_elem);
+            let load_elems = |base: Place| -> Vec<CheckedVal> {
+                (0..count)
+                    .map(|i| {
+                        let val = ValExpr::load(
+                            Place::member(base.clone(), i as u64 * dst_esize),
+                            sty,
+                            span.clone(),
+                        );
+                        CheckedVal::from_scalar(val, dst_elem.clone(), ConstVal::NotIce)
+                    })
+                    .collect()
+            };
+            let automatic = self.static_init == StaticInit::None && self.current_func.is_some();
+            return Ok(match (src, automatic) {
+                (Src::Agg(agg), true) => {
+                    let (func, _) = self.current_func.clone().unwrap();
+                    let (qual_ty, obj_ty) =
+                        self.resolve_complete_object(agg.ty.clone(), "cast", &span)?;
+                    let obj = self.info.insert_local(func, String::new(), obj_ty.clone(), span.clone());
+                    self.qual_objs.insert(obj, qual_ty);
+                    let decl = match &obj_ty {
+                        ObjectTy::Vector { layout, .. } | ObjectTy::Array { layout, .. } => {
+                            LocalDecl::array(obj, *layout, Some(vec![(0, InitValue::Agg(agg.expr))]), span.clone())
+                        }
+                        ObjectTy::Record { layout, .. } => {
+                            LocalDecl::record(obj, *layout, Some(vec![(0, InitValue::Agg(agg.expr))]), span.clone())
+                        }
+                        _ => unreachable!("vector source object shapes"),
+                    };
+                    let elems = load_elems(Place::local(obj));
+                    let agg_expr = Self::agg_from_elems(elems, dst_ty.clone(), &span);
+                    let expr = wrap_agg(vec![checked::Stmt::decls(vec![decl], span.clone())], agg_expr, &span);
+                    CheckedOptVal::Agg(CheckedAgg { expr, ty: dst_ty })
+                }
+                (Src::Agg(agg), false) => {
+                    let elems = load_elems(Place::agg(agg.expr));
+                    let expr = Self::agg_from_elems(elems, dst_ty.clone(), &span);
+                    CheckedOptVal::Agg(CheckedAgg { expr, ty: dst_ty })
+                }
+                (Src::Scalar(v), true) => {
+                    let (func, _) = self.current_func.clone().unwrap();
+                    let src_ty = v.to_ctype();
+                    let (qual_ty, obj_ty) =
+                        self.resolve_complete_object(src_ty, "cast", &span)?;
+                    let obj = self.info.insert_local(func, String::new(), obj_ty.clone(), span.clone());
+                    self.qual_objs.insert(obj, qual_ty);
+                    let decl = match &obj_ty {
+                        ObjectTy::Scalar(s) => {
+                            LocalDecl::scalar(obj, s.scalar_ty(), Some(v.val), span.clone())
+                        }
+                        _ => unreachable!("scalar source"),
+                    };
+                    let elems = load_elems(Place::local(obj));
+                    let agg_expr = Self::agg_from_elems(elems, dst_ty.clone(), &span);
+                    let expr = wrap_agg(vec![checked::Stmt::decls(vec![decl], span.clone())], agg_expr, &span);
+                    CheckedOptVal::Agg(CheckedAgg { expr, ty: dst_ty })
+                }
+                (Src::Scalar(_), false) => {
+                    return Err(span.into_error(anyhow!(
+                        "casting a scalar to a vector type in a static initializer is not yet supported (TBD)"
+                    )))
+                }
+            });
+        }
+        // vector to a same-size scalar
+        let CastTarget::Scalar(target) = resolve_cast_target(ty.clone(), &span)? else {
+            unreachable!("void cast handled above");
+        };
+        let agg = self.check_vector_agg(inner, &span)?;
+        let sv = agg.ty.clone();
+        let (_, sb) = sv.vector().unwrap();
+        if scalar_size(&target) != Some(sb) {
+            return Err(span.into_error(anyhow!(
+                "cannot convert a vector of type `{sv}` to type `{ty}` which has different size"
+            )));
+        }
+        let sty = scalar_ty_of(&target);
+        let automatic = self.static_init == StaticInit::None && self.current_func.is_some();
+        let (val, prelude) = if automatic {
+            let (func, _) = self.current_func.clone().unwrap();
+            let (qual_ty, obj_ty) = self.resolve_complete_object(agg.ty.clone(), "cast", &span)?;
+            let obj = self
+                .info
+                .insert_local(func, String::new(), obj_ty.clone(), span.clone());
+            self.qual_objs.insert(obj, qual_ty);
+            let layout = agg.ty.layout().expect("vector source complete");
+            let decl = LocalDecl::array(
+                obj,
+                layout,
+                Some(vec![(0, InitValue::Agg(agg.expr))]),
+                span.clone(),
+            );
+            (
+                ValExpr::load(Place::local(obj), sty, span.clone()),
+                vec![checked::Stmt::decls(vec![decl], span.clone())],
+            )
+        } else {
+            (
+                ValExpr::load(Place::agg(agg.expr), sty, span.clone()),
+                Vec::new(),
+            )
+        };
+        let val = wrap_val(prelude, val, &span);
+        Ok(CheckedOptVal::Val(CheckedVal::from_scalar(
+            val,
+            target,
+            ConstVal::NotIce,
+        )))
+    }
+
+    // `__builtin_shuffle(v1, v2?, mask)` (GNU): result lane i is
+    // `mask[i]`-th of the concatenated sources; a constant mask folds,
+    // a runtime mask selects.
+    fn check_shuffle(&mut self, args: Vec<Expr>, span: &Span) -> Result<CheckedOptVal> {
+        if !(2..=3).contains(&args.len()) {
+            return Err(span.clone().into_error(anyhow!(
+                "`__builtin_shuffle` takes 2 or 3 argument(s), but {} given",
+                args.len()
+            )));
+        }
+        let mut args = args.into_iter();
+        let first = args.next().unwrap();
+        let (v1, v2, mask_expr) = if args.len() == 2 {
+            let second = args.next().unwrap();
+            let mask = args.next().unwrap();
+            (first, Some(second), mask)
+        } else {
+            let mask = args.next().unwrap();
+            (first, None, mask)
+        };
+        let agg1 = self.check_vector_agg(v1, span)?;
+        let (elem, _) = agg1.ty.vector().unwrap();
+        let elem = elem.clone();
+        let (mut sources, mut prelude) = self.vector_elems(agg1, span)?;
+        if let Some(v2) = v2 {
+            let agg2 = self.check_vector_agg(v2, span)?;
+            let (elems2, p2) = self.vector_elems(agg2, span)?;
+            sources.extend(elems2);
+            prelude.extend(p2);
+        }
+        let mask_agg = self.check_vector_agg(mask_expr, span)?;
+        if mask_agg.ty.vector().unwrap().0.unqual_top().int().is_none() {
+            return Err(span.clone().into_error(anyhow!(
+                "`__builtin_shuffle` last argument must be an integer vector"
+            )));
+        }
+        let (mask_elems, p3) = self.vector_elems(mask_agg, span)?;
+        prelude.extend(p3);
+        let result_ty = CType::Vector(
+            Box::new(elem.clone()),
+            mask_elems.len() as u64 * elem.layout().expect("element complete").size,
+        );
+        let mut out = Vec::with_capacity(mask_elems.len());
+        for m in &mask_elems {
+            let picked = match m.const_val {
+                ConstVal::Known(k) if k >= 0 && (k as usize) < sources.len() => {
+                    let s = &sources[k as usize];
+                    let const_val = match s.const_val {
+                        ConstVal::Known(v) => ConstVal::Known(v),
+                        _ => ConstVal::NotIce,
+                    };
+                    CheckedVal::from_scalar(s.val.clone(), elem.clone(), const_val)
+                }
+                ConstVal::Known(_) => zero_elem(&elem, span),
+                _ => {
+                    let index = convert_val(
+                        CheckedVal::from_scalar(m.val.clone(), m.to_ctype(), ConstVal::NotIce),
+                        CType::Int(IntTy::Long),
+                    );
+                    let mut acc = zero_elem(&elem, span);
+                    for (k2, s) in sources.iter().enumerate().rev() {
+                        let lit = CheckedVal::int(
+                            ValExpr::int_lit(k2 as i128, IntTy::Long, span.clone()),
+                            ConstVal::Known(k2 as i128),
+                        );
+                        let pred =
+                            ValExpr::cmp(IPred::Eq, index.val.clone(), lit.val, span.clone());
+                        acc = CheckedVal::from_scalar(
+                            ValExpr::cond(pred, s.val.clone(), acc.val, span.clone()),
+                            elem.clone(),
+                            ConstVal::NotIce,
+                        );
+                    }
+                    acc
+                }
+            };
+            out.push(convert_val(picked, elem.clone()));
+        }
+        let expr = wrap_agg(
+            prelude,
+            Self::agg_from_elems(out, result_ty.clone(), span),
+            span,
+        );
+        Ok(CheckedOptVal::Agg(CheckedAgg {
+            expr,
+            ty: result_ty.unqual_top().clone(),
+        }))
+    }
+
+    fn check_convertvector(
+        &mut self,
+        expr: Expr,
+        parsed: ast::ParsedType,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        let (dst, _) = self.resolve_type_name(parsed, &span)?;
+        let Some((dst_elem, _)) = dst.vector().map(|(e, b)| (e.clone(), b)) else {
+            return Err(span.into_error(anyhow!(
+                "second argument to `__builtin_convertvector` must be a vector type (have `{dst}`)"
+            )));
+        };
+        let agg = self.check_vector_agg(expr, &span)?;
+        let src_count = agg.ty.vector_count().unwrap_or(0);
+        let dst_count = dst.vector_count().unwrap_or(0);
+        if src_count != dst_count {
+            return Err(span.into_error(anyhow!(
+                "`__builtin_convertvector` number of elements of the first argument vector and the second argument vector type should be the same"
+            )));
+        }
+        let (elems, prelude) = self.vector_elems(agg, &span)?;
+        let out: Vec<CheckedVal> = elems
+            .into_iter()
+            .map(|v| convert_val(v, dst_elem.clone()))
+            .collect();
+        let result_ty = dst.unqual_top().clone();
+        let expr = wrap_agg(
+            prelude,
+            Self::agg_from_elems(out, result_ty.clone(), &span),
+            &span,
+        );
+        Ok(CheckedOptVal::Agg(CheckedAgg { expr, ty: result_ty }))
+    }
+
+    fn check_vector_binary(
+        &mut self,
+        op: BinOp,
+        lhs: Expr,
+        rhs: Expr,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
+            return Err(Self::invalid_vector_operands(
+                op,
+                &CType::Void,
+                &CType::Void,
+                &span,
+            ));
+        }
+        let (l_elems, l_ty, l_prelude) = self.vector_side_elems(lhs, &span)?;
+        let (r_elems, r_ty, r_prelude) = self.vector_side_elems(rhs, &span)?;
+        let (l_elems, r_elems, vec_ty) = match (l_ty.is_vector(), r_ty.is_vector()) {
+            (true, true) => {
+                if l_ty.vector().unwrap().1 != r_ty.vector().unwrap().1 {
+                    return Err(Self::invalid_vector_operands(op, &l_ty, &r_ty, &span));
+                }
+                (l_elems, r_elems, l_ty.clone())
+            }
+            (true, false) => (l_elems, r_elems, l_ty.clone()),
+            (false, true) => (l_elems, r_elems, r_ty.clone()),
+            (false, false) => unreachable!("vector dispatch"),
+        };
+        // a pointer cannot broadcast into a vector operation
+        let ptr_lane = |elems: &[CheckedVal]| {
+            elems
+                .first()
+                .is_some_and(|v| v.scalar_ty() == ScalarTy::Ptr)
+        };
+        if (!l_ty.is_vector() && ptr_lane(&l_elems)) || (!r_ty.is_vector() && ptr_lane(&r_elems)) {
+            let lt = if l_ty.is_vector() {
+                l_ty.clone()
+            } else {
+                l_elems[0].to_ctype()
+            };
+            let rt = if r_ty.is_vector() {
+                r_ty.clone()
+            } else {
+                r_elems[0].to_ctype()
+            };
+            return Err(Self::invalid_vector_operands(op, &lt, &rt, &span));
+        }
+        let (result_elems, result_ty) =
+            self.vector_binop_elems(op, &vec_ty, &l_elems, &r_elems, &r_ty, &span)?;
+        let mut prelude = l_prelude;
+        prelude.extend(r_prelude);
+        let expr = wrap_agg(
+            prelude,
+            Self::agg_from_elems(result_elems, result_ty.clone(), &span),
+            &span,
+        );
+        Ok(CheckedOptVal::Agg(CheckedAgg {
+            expr,
+            ty: result_ty.unqual_top().clone(),
+        }))
+    }
+
+    // The elementwise core shared by binary operators and compound
+    // assignment: `l` holds the vector's lanes (or one broadcast scalar
+    // when `l_is_scalar`), `r` likewise; `vec_ty` is the vector operand's
+    // type (the left one's when both are vectors).
+    fn vector_binop_elems(
+        &mut self,
+        op: BinOp,
+        vec_ty: &CType,
+        l_elems: &[CheckedVal],
+        r_elems: &[CheckedVal],
+        r_ty: &CType,
+        span: &Span,
+    ) -> Result<(Vec<CheckedVal>, CType)> {
+        let (elem, bytes) = vec_ty.vector().expect("vector type");
+        let elem = elem.clone();
+        let count = (bytes / elem.layout().expect("element complete").size) as usize;
+        let l_ity = elem.unqual_top().int();
+        let l_float = matches!(
+            elem.unqual_top(),
+            CType::Float | CType::Double | CType::Float32 | CType::Float64
+        );
+        let r_is_vec = r_ty.is_vector();
+        let r_elem = if r_is_vec {
+            r_ty.vector().unwrap().0.clone()
+        } else {
+            CType::Void
+        };
+        let r_ity = r_elem.unqual_top().int();
+        let r_float = matches!(
+            r_elem.unqual_top(),
+            CType::Float | CType::Double | CType::Float32 | CType::Float64
+        );
+        let invalid = || Self::invalid_vector_operands(op, vec_ty, r_ty, span);
+        let lane = |elems: &[CheckedVal], i: usize| -> CheckedVal {
+            let v = &elems[i.min(elems.len() - 1)];
+            let const_val = match v.const_val {
+                ConstVal::Known(k) => ConstVal::Known(k),
+                _ => ConstVal::NotIce,
+            };
+            CheckedVal::from_scalar(v.val.clone(), v.to_ctype(), const_val)
+        };
+        let comparison = is_comparison(op);
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        // Kind checks: integer ops take integer lanes, floating ops take
+        // floating lanes (a scalar must convert to the lane kind).
+        if l_float {
+            if shift
+                || matches!(
+                    op,
+                    BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+                )
+            {
+                return Err(invalid());
+            }
+            if r_is_vec && !r_float {
+                return Err(invalid());
+            }
+        } else if r_float && r_is_vec {
+            return Err(invalid());
+        }
+        if comparison {
+            let result_elem = match elem.unqual_top() {
+                CType::Float | CType::Float32 => CType::Int(IntTy::Int),
+                CType::Double | CType::Float64 => CType::Int(IntTy::Long),
+                CType::Int(i) => CType::Int(match i {
+                    IntTy::Char | IntTy::SChar | IntTy::UChar => IntTy::SChar,
+                    IntTy::Short | IntTy::UShort => IntTy::Short,
+                    IntTy::Int | IntTy::UInt => IntTy::Int,
+                    IntTy::Long | IntTy::ULong => IntTy::Long,
+                    IntTy::LongLong | IntTy::ULongLong => IntTy::LongLong,
+                    IntTy::Int128 | IntTy::UInt128 => IntTy::Int128,
+                    IntTy::Bool => IntTy::SChar,
+                }),
+                _ => return Err(invalid()),
+            };
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let (l, r) = (lane(l_elems, i), lane(r_elems, i));
+                let v = if l_float {
+                    let l = convert_val(l, elem.clone());
+                    let r = convert_val(r, elem.clone());
+                    match check_float_binary(op, l, r, span.clone())? {
+                        CheckedOptVal::Val(v) => v,
+                        _ => return Err(invalid()),
+                    }
+                } else {
+                    let r_ity = r.scalar_ty().int().or(r_ity).unwrap_or(IntTy::Int);
+                    let common = IntTy::usual_arith(l_ity.unwrap(), r_ity);
+                    let pred = resolve_cmp_pred(op, common.is_signed());
+                    let l = convert_val(l, CType::Int(common));
+                    let r = convert_val(r, CType::Int(common));
+                    let const_val = l.const_val.cmp(r.const_val, pred);
+                    let val = ValExpr::cmp(pred, l.val, r.val, span.clone());
+                    CheckedVal::int(val, const_val)
+                };
+                let v = convert_val(v, result_elem.clone());
+                let result_ity = result_elem.unqual_top().int().expect("mask lane type");
+                let const_val = match v.const_val {
+                    ConstVal::Known(k) => ConstVal::Known(-k),
+                    _ => ConstVal::NotIce,
+                };
+                let val = ValExpr::int_bin(
+                    IBinOp::Mul,
+                    v.val,
+                    ValExpr::int_lit(-1, result_ity, span.clone()),
+                    span.clone(),
+                );
+                out.push(CheckedVal::from_scalar(val, result_elem.clone(), const_val));
+            }
+            return Ok((out, CType::Vector(Box::new(result_elem), bytes)));
+        }
+        if l_float {
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let l = convert_val(lane(l_elems, i), elem.clone());
+                let r = convert_val(lane(r_elems, i), elem.clone());
+                match check_float_binary(op, l, r, span.clone())? {
+                    CheckedOptVal::Val(v) => out.push(v),
+                    _ => return Err(invalid()),
+                }
+            }
+            return Ok((out, vec_ty.unqual_top().clone()));
+        }
+        let l_ity = l_ity.expect("integer lanes");
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let l = lane(l_elems, i);
+            let r = lane(r_elems, i);
+            let (const_val, val) = if shift {
+                let l = convert_val(l, elem.clone());
+                let r_ity = r.scalar_ty().int().or(r_ity).unwrap_or(IntTy::Int);
+                let (mut ibin, _, rhs_ty) = resolve_int_op(op, l_ity, r_ity);
+                // lanes compute in the element type (no promotion), so a
+                // right shift follows the element's own signedness
+                if op == BinOp::Shr {
+                    ibin = if l_ity.is_signed() {
+                        IBinOp::AShr
+                    } else {
+                        IBinOp::LShr
+                    };
+                }
+                let r = convert_val(r, CType::Int(rhs_ty));
+                let val = ValExpr::int_bin(ibin, l.val.clone(), r.val.clone(), span.clone());
+                let const_val = l.const_val.int_bin(r.const_val, ibin, l_ity, rhs_ty, span);
+                (const_val, val)
+            } else {
+                let (mut ibin, _, _) = resolve_int_op(op, l_ity, l_ity);
+                // as above, `/`/`%` follow the element signedness, not the
+                // promoted usual-arithmetic type's
+                ibin = match (op, l_ity.is_signed()) {
+                    (BinOp::Div, true) => IBinOp::SDiv,
+                    (BinOp::Div, false) => IBinOp::UDiv,
+                    (BinOp::Rem, true) => IBinOp::SRem,
+                    (BinOp::Rem, false) => IBinOp::URem,
+                    _ => ibin,
+                };
+                let l = convert_val(l, elem.clone());
+                let r = convert_val(r, elem.clone());
+                let val = ValExpr::int_bin(ibin, l.val.clone(), r.val.clone(), span.clone());
+                let const_val = l.const_val.int_bin(r.const_val, ibin, l_ity, l_ity, span);
+                (const_val, val)
+            };
+            out.push(CheckedVal::from_scalar(val, elem.clone(), const_val));
+        }
+        Ok((out, vec_ty.unqual_top().clone()))
+    }
+
+    fn check_vector_unary(&mut self, op: UnOp, inner: Expr, span: Span) -> Result<CheckedOptVal> {
+        let agg = match self.check_maybe_void(inner)? {
+            CheckedOptVal::Agg(a) => a,
+            _ => unreachable!("vector dispatch"),
+        };
+        let ty = agg.ty.clone();
+        if op == UnOp::Plus {
+            return Ok(CheckedOptVal::Agg(agg));
+        }
+        if op == UnOp::Not {
+            return Err(span.into_error(anyhow!("wrong type argument to unary `!` (have `{ty}`)")));
+        }
+        let (elem, _) = ty.vector().expect("vector operand");
+        let elem = elem.clone();
+        let (elems, prelude) = self.vector_elems(agg, &span)?;
+        let is_float = matches!(
+            elem.unqual_top(),
+            CType::Float | CType::Double | CType::Float32 | CType::Float64
+        );
+        if is_float && op == UnOp::BitNot {
+            return Err(span.into_error(anyhow!("wrong type argument (`{ty}`) to unary `-`/`~`")));
+        }
+        let out: Vec<CheckedVal> = elems
+            .into_iter()
+            .map(|v| {
+                if is_float {
+                    CheckedVal::from_scalar(
+                        ValExpr::float_neg(v.val, span.clone()),
+                        elem.clone(),
+                        ConstVal::NotIce,
+                    )
+                } else {
+                    let ity = elem.unqual_top().int().expect("integer lanes");
+                    let uop = if op == UnOp::Neg {
+                        IntUnOp::Neg
+                    } else {
+                        IntUnOp::BitNot
+                    };
+                    let const_val = v.const_val.int_un(uop, ity, &span);
+                    CheckedVal::from_scalar(
+                        ValExpr::int_un(uop, v.val, span.clone()),
+                        elem.clone(),
+                        const_val,
+                    )
+                }
+            })
+            .collect();
+        let expr = wrap_agg(prelude, Self::agg_from_elems(out, ty.clone(), &span), &span);
+        Ok(CheckedOptVal::Agg(CheckedAgg {
+            expr,
+            ty: ty.unqual_top().clone(),
+        }))
+    }
+
+    // Compound assignment (and `++`/`--`) on a vector place: elementwise
+    // update through the shared binary core, assigning the whole result.
+    fn check_vector_update(
+        &mut self,
+        op: BinOp,
+        lhs: Expr,
+        rhs: Expr,
+        yield_old: bool,
+        span: Span,
+    ) -> Result<CheckedOptVal> {
+        let target = self.check_place(
+            lhs,
+            "left operand of compound assignment is not assignable",
+            &span,
+            false,
+        )?;
+        let place_ty = check_modifiable(&target)?;
+        let (elem, bytes) = place_ty.vector().expect("vector dispatch");
+        let elem = elem.clone();
+        let elem_size = elem.layout().expect("element complete").size;
+        let count = (bytes / elem_size) as usize;
+        let CheckedPlace { place, prelude: target_prelude, .. } = target;
+        let old_elems: Vec<CheckedVal> = (0..count)
+            .map(|i| {
+                let val = ValExpr::load(
+                    Place::member(place.clone(), i as u64 * elem_size),
+                    scalar_ty_of(&elem),
+                    span.clone(),
+                );
+                CheckedVal::from_scalar(val, elem.clone(), ConstVal::NotIce)
+            })
+            .collect();
+        let (r_elems, r_ty, r_prelude) = self.vector_side_elems(rhs, &span)?;
+        let (new_elems, result_ty) =
+            self.vector_binop_elems(op, &place_ty, &old_elems, &r_elems, &r_ty, &span)?;
+        let mut prelude = target_prelude;
+        prelude.extend(r_prelude);
+        let layout = place_ty.layout().expect("vector place complete");
+        let new_agg = Self::agg_from_elems(new_elems, result_ty.clone(), &span);
+        let assign = AggExpr::assign(place, new_agg, span.clone());
+        let (yielded, prelude) = if yield_old {
+            // Snapshot the old lanes into a hidden object first: loads
+            // taken after the assignment would read the new values.
+            let (func, _) = self
+                .current_func
+                .clone()
+                .expect("compound assign in a function");
+            let (qual_ty, obj_ty) =
+                self.resolve_complete_object(place_ty.clone(), "postfix update", &span)?;
+            let obj = self
+                .info
+                .insert_local(func, String::new(), obj_ty, span.clone());
+            self.qual_objs.insert(obj, qual_ty);
+            let old_stores: Vec<(u64, InitValue)> = old_elems
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (i as u64 * elem_size, InitValue::Scalar(v.val)))
+                .collect();
+            let decl = LocalDecl::array(obj, layout, Some(old_stores), span.clone());
+            let mut prelude = prelude;
+            prelude.insert(0, checked::Stmt::decls(vec![decl], span.clone()));
+            let old_agg = AggExpr::place(Place::local(obj), layout, span.clone());
+            (
+                AggExpr::comma(
+                    VoidExpr::discard_agg(assign, span.clone()),
+                    old_agg,
+                    span.clone(),
+                ),
+                prelude,
+            )
+        } else {
+            (assign, prelude)
+        };
+        Ok(CheckedOptVal::Agg(CheckedAgg {
+            expr: wrap_agg(prelude, yielded, &span),
+            ty: result_ty.unqual_top().clone(),
+        }))
+    }
+
     fn check_binary(
         &mut self,
         op: BinOp,
@@ -14909,6 +15784,9 @@ impl Sema {
             let const_val = l.const_val.logic(r.const_val, logic);
             let val = ValExpr::logic(logic, l.val, r.val, span);
             return Ok(CheckedOptVal::Val(CheckedVal::int(val, const_val)));
+        }
+        if self.ty_is_vector(&lhs) || self.ty_is_vector(&rhs) {
+            return self.check_vector_binary(op, lhs, rhs, span);
         }
         let (l, r) = match (self.check_operand(lhs)?, self.check_operand(rhs)?) {
             (Operand::Real(l), Operand::Real(r)) => (l, r),
@@ -16044,6 +16922,9 @@ fn expr_mentions(expr: &Expr, name: &str) -> bool {
         ExprKind::TypesCompatible { lhs, rhs } => {
             type_mentions(lhs, name) || type_mentions(rhs, name)
         }
+        ExprKind::ConvertVector { expr, ty } => {
+            type_mentions(ty, name) || expr_mentions(expr, name)
+        }
         ExprKind::SizeofType { ty } | ExprKind::Alignof { ty } | ExprKind::ClassifyType(ty) => {
             type_mentions(ty, name)
         }
@@ -16802,6 +17683,21 @@ fn complex_common(l_complex: bool, l: ScalarTy, r_complex: bool, r: ScalarTy) ->
         }
     };
     ScalarTy::Int(common)
+}
+
+// A zero vector element of `elem`'s type, as a checked scalar.
+fn zero_elem(elem: &CType, span: &Span) -> CheckedVal {
+    let sty = scalar_ty_of(elem);
+    let val = match sty {
+        ScalarTy::Int(i) => ValExpr::int_lit(0, i, span.clone()),
+        ScalarTy::Float16 => ValExpr::float16_lit(0, span.clone()),
+        ScalarTy::Float128 => ValExpr::float128_lit(0, span.clone()),
+        ScalarTy::Float64x => ValExpr::f64x_lit(F80::from_f64(0.0), span.clone()),
+        ScalarTy::LongDouble => ValExpr::long_double_lit(F80::from_f64(0.0), span.clone()),
+        ScalarTy::Ptr => unreachable!("vector elements are never pointers"),
+        other => ValExpr::float_lit(0.0, other, span.clone()),
+    };
+    CheckedVal::from_scalar(val, elem.clone(), ConstVal::Known(0))
 }
 
 // a positive zero of the arithmetic type `real`

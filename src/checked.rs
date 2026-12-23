@@ -1144,7 +1144,7 @@ pub struct ArrayInit {
 
 impl ArrayInit {
     /// Validate in-bounds stores over an object of `size` bytes.
-    fn new(stores: Vec<(u64, InitValue)>, size: u64) -> Self {
+    pub(crate) fn new(stores: Vec<(u64, InitValue)>, size: u64) -> Self {
         let total_bits = u128::from(size) * 8;
         let mut ranges: Vec<(u128, u128)> = stores
             .iter()
@@ -2504,6 +2504,10 @@ pub struct AggExpr {
 impl AggExpr {
     pub(crate) fn union(value: InitValue, layout: Layout, span: Span) -> Self {
         let init = ArrayInit::new(vec![(0, value)], layout.size);
+        Self { kind: AggExprKind::Union(init), layout, span }
+    }
+
+    pub(crate) fn from_array_init(init: ArrayInit, layout: Layout, span: Span) -> Self {
         Self { kind: AggExprKind::Union(init), layout, span }
     }
 

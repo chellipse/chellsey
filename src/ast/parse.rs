@@ -3181,6 +3181,16 @@ impl Parser {
             }
             // gcc's `__builtin_types_compatible_p` takes two type names,
             // so it is syntax rather than a call
+            TokenKind::Ident { value } if value == "__builtin_convertvector" => {
+                self.consume(1);
+                self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+                let expr = self.parse_assign()?;
+                self.consume_expect(TokenKind::Punct(Punct::Comma))?;
+                let ty = self.parse_type_name()?;
+                self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                let kind = ExprKind::ConvertVector { expr: Box::new(expr), ty };
+                Ok(Expr { kind, span: self.spanned(lo) })
+            }
             TokenKind::Ident { value } if value == "__builtin_types_compatible_p" => {
                 self.consume(1);
                 self.consume_expect(TokenKind::Punct(Punct::LParen))?;

@@ -1949,6 +1949,8 @@ pub enum ExprKind {
     VaArg { ap: Box<Expr>, ty: ParsedType },
     // `__builtin_types_compatible_p ( type-name , type-name )` (GCC)
     TypesCompatible { lhs: ParsedType, rhs: ParsedType },
+    // `__builtin_convertvector ( expr , type-name )` (GCC)
+    ConvertVector { expr: Box<Expr>, ty: ParsedType },
 }
 
 #[derive(Debug, Clone)]
