@@ -1505,3 +1505,69 @@ fn oversized_decimal_constant_warns_and_errors_under_pedantic_errors() {
         );
     }
 }
+
+#[test]
+fn freestanding_hosted_and_no_builtin_flags_match_gcc() {
+    let s = Scratch::new("freestanding");
+    s.write("empty.c", "");
+    s.write(
+        "creal.c",
+        "double creal(double _Complex);\n\
+         double f(double _Complex z) { return creal(z); }\n",
+    );
+
+    let dump_macros = |flags: &[&str]| {
+        let mut args = flags.to_vec();
+        args.extend(["-dM", "-E", "empty.c"]);
+        String::from_utf8(chellsey(&s.0, &args).stdout).unwrap()
+    };
+
+    let hosted = dump_macros(&["-std=gnu17"]);
+    assert!(hosted.contains("#define __STDC_HOSTED__ 1\n"), "{hosted}");
+    assert!(hosted.contains("#define __STDC_IEC_559__ 1\n"), "{hosted}");
+    assert!(
+        hosted.contains("#define __GCC_IEC_559_COMPLEX 2\n"),
+        "{hosted}"
+    );
+
+    for flags in [
+        &["-std=gnu17", "-ffreestanding"][..],
+        &["-std=gnu17", "-fno-hosted"][..],
+        &["-std=gnu17", "-fhosted", "-ffreestanding"][..],
+    ] {
+        let free = dump_macros(flags);
+        assert!(
+            free.contains("#define __STDC_HOSTED__ 0\n"),
+            "{flags:?}: {free}"
+        );
+        assert!(!free.contains("__STDC_IEC_559__"), "{flags:?}: {free}");
+        assert!(!free.contains("__STDC_ISO_10646__"), "{flags:?}: {free}");
+        assert!(
+            free.contains("#define __GCC_IEC_559_COMPLEX 2\n"),
+            "{flags:?}: {free}"
+        );
+    }
+
+    for flags in [
+        &["-std=gnu17", "-fhosted"][..],
+        &["-std=gnu17", "-ffreestanding", "-fhosted"][..],
+        &["-std=gnu17", "-ffreestanding", "-fno-freestanding"][..],
+        &["-std=gnu17", "-fno-builtin"][..],
+    ] {
+        let m = dump_macros(flags);
+        assert!(m.contains("#define __STDC_HOSTED__ 1\n"), "{flags:?}: {m}");
+        assert!(m.contains("#define __STDC_IEC_559__ 1\n"), "{flags:?}: {m}");
+    }
+
+    // `-fno-builtin` and `-ffreestanding` suppress inline expansion of `creal`,
+    // while default hosted mode (or `-ffreestanding -fbuiltin`) expands it.
+    let hir_for = |flags: &[&str]| {
+        let mut args = flags.to_vec();
+        args.extend(["--dump=hir", "-c", "creal.c"]);
+        String::from_utf8(chellsey(&s.0, &args).stdout).unwrap()
+    };
+    assert!(!hir_for(&[]).contains("call f64 @creal("));
+    assert!(hir_for(&["-fno-builtin"]).contains("call f64 @creal("));
+    assert!(hir_for(&["-ffreestanding"]).contains("call f64 @creal("));
+    assert!(!hir_for(&["-ffreestanding", "-fbuiltin"]).contains("call f64 @creal("));
+}

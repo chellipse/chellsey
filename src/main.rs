@@ -132,6 +132,8 @@ struct DriverScan {
     forced_c: Vec<bool>,
     pthread: bool,
     optimization: OptimizationLevel,
+    freestanding: bool,
+    no_builtin: Option<bool>,
     default_visibility: types::Visibility,
     diag: DiagOptions,
 }
@@ -200,8 +202,6 @@ fn f_flag_ignored(rest: &str) -> bool {
         "stack-clash-protection",
         "no-stack-clash-protection",
         "record-gcc-switches",
-        "builtin",
-        "no-builtin",
         "lto",
         "no-lto",
         "rounding-math",
@@ -268,6 +268,8 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         forced_c: Vec::new(),
         pthread: false,
         optimization: OptimizationLevel::default(),
+        freestanding: false,
+        no_builtin: None,
         default_visibility: types::Visibility::Default,
         diag: DiagOptions::default(),
     };
@@ -438,6 +440,22 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
                 scan.diag.warnings_as_errors = false;
                 continue;
             }
+            "-ffreestanding" | "-fno-hosted" => {
+                scan.freestanding = true;
+                continue;
+            }
+            "-fhosted" | "-fno-freestanding" => {
+                scan.freestanding = false;
+                continue;
+            }
+            "-fno-builtin" => {
+                scan.no_builtin = Some(true);
+                continue;
+            }
+            "-fbuiltin" => {
+                scan.no_builtin = Some(false);
+                continue;
+            }
             _ => {}
         }
         if let Some(val) = s.strip_prefix("-fvisibility=") {
@@ -548,12 +566,15 @@ fn run() {
         forced_c,
         pthread,
         optimization,
+        freestanding,
+        no_builtin,
         default_visibility,
         diag,
     } = scan;
+    let effective_no_builtin = no_builtin.unwrap_or(freestanding);
     let matches = Cli::command().get_matches_from(args);
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    let mut options = pp_options(&cli, &matches, optimization, diag);
+    let mut options = pp_options(&cli, &matches, optimization, freestanding, diag);
     if pthread
         && !options.macros.iter().any(|m| match m {
             MacroOption::Define(d) => d == "_REENTRANT" || d.starts_with("_REENTRANT="),
@@ -690,6 +711,7 @@ fn run() {
                 cli.std,
                 diag,
                 default_visibility,
+                effective_no_builtin,
                 &options,
                 &cli.dump,
                 cli.virtual_cfg,
@@ -745,6 +767,7 @@ fn pp_options(
     cli: &Cli,
     matches: &clap::ArgMatches,
     optimization: OptimizationLevel,
+    freestanding: bool,
     diag: DiagOptions,
 ) -> PPOptions {
     // `-D` and `-U` interleave: order them by command-line position.
@@ -768,6 +791,7 @@ fn pp_options(
         macros: macros.into_iter().map(|(_, m)| m).collect(),
         forced_includes: cli.include_file.clone(),
         optimization,
+        freestanding,
         diag,
     }
 }
@@ -851,6 +875,7 @@ fn compile(
     mode: LangMode,
     diag: DiagOptions,
     default_visibility: types::Visibility,
+    no_builtin: bool,
     options: &PPOptions,
     dumps: &[DumpStage],
     virtual_cfg: bool,
@@ -899,7 +924,8 @@ fn compile(
     // generation accepts nothing else.
     let mut sema = sema::Sema::new(mode)
         .with_diag(diag)
-        .with_default_visibility(default_visibility);
+        .with_default_visibility(default_visibility)
+        .with_no_builtin(no_builtin);
     let checked = match sema.analyze(ast) {
         Ok(checked) => {
             warnings.extend(sema.take_warnings());

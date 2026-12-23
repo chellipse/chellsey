@@ -134,13 +134,18 @@ const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
 // (`__GCC_IEC_559_COMPLEX` is gcc's 2, so the header itself, when a glibc
 // header includes it, redefines them identically). `__SIZEOF_INT128__` is
 // omitted while `__int128` is unsupported.
-const TARGET_MACROS: &str = "\
+// Hosted `<stdc-predef.h>` conformance macros gcc preincludes unless
+// `-ffreestanding` is active.
+const HOSTED_PREDEF_MACROS: &str = "\
 #define __STDC_IEC_559__ 1
 #define __STDC_IEC_60559_BFP__ 201404L
 #define __STDC_IEC_559_COMPLEX__ 1
 #define __STDC_IEC_60559_COMPLEX__ 201404L
-#define __GCC_IEC_559_COMPLEX 2
 #define __STDC_ISO_10646__ 201706L
+";
+
+const TARGET_MACROS: &str = "\
+#define __GCC_IEC_559_COMPLEX 2
 #define __GNUC__ 4
 #define __GNUC_MINOR__ 2
 #define __GNUC_PATCHLEVEL__ 1
@@ -847,6 +852,7 @@ pub struct Preprocessor<'a> {
     sm: &'a SourceManager,
     mode: LangMode,
     optimization: OptimizationLevel,
+    freestanding: bool,
     diag: crate::diagnostic::DiagOptions,
     // N3220 6.10.3: included definitions remain visible in the includer.
     macros: directive::Macros,
@@ -899,6 +905,7 @@ pub struct PPOptions {
     // the main source (gcc's forced includes), in command-line order.
     pub forced_includes: Vec<PathBuf>,
     pub optimization: OptimizationLevel,
+    pub freestanding: bool,
     pub diag: crate::diagnostic::DiagOptions,
 }
 
@@ -1015,6 +1022,7 @@ impl<'a> Preprocessor<'a> {
             sm,
             mode,
             optimization: OptimizationLevel::default(),
+            freestanding: false,
             diag: crate::diagnostic::DiagOptions::default(),
             macros,
             macro_stacks: HashMap::new(),
@@ -1054,6 +1062,13 @@ impl<'a> Preprocessor<'a> {
         self.command_line = options.macros.clone();
         self.forced_includes = options.forced_includes.clone();
         self.optimization = options.optimization;
+        self.freestanding = options.freestanding;
+        if self.freestanding {
+            self.macros.insert(
+                "__STDC_HOSTED__".to_owned(),
+                directive::MacroDef::predefined_token(PPKind::PPNumber, "0".to_owned()),
+            );
+        }
         self.diag = options.diag;
         self
     }
@@ -1134,7 +1149,11 @@ impl<'a> Preprocessor<'a> {
     fn load_root(&mut self, path: impl AsRef<Path>) -> Result<SourceId> {
         // gcc's predefined target macros, as ordinary macro definitions
         // from a built-in source (so `-U` and `#undef` apply to them)
-        let mut builtin = String::from(TARGET_MACROS);
+        let mut builtin = String::new();
+        if !self.freestanding {
+            builtin.push_str(HOSTED_PREDEF_MACROS);
+        }
+        builtin.push_str(TARGET_MACROS);
         if self.mode.gnu {
             builtin.push_str(TARGET_MACROS_GNU);
         }

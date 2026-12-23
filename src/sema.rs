@@ -1250,6 +1250,7 @@ pub struct Sema {
     static_init: StaticInit,
     fenv_access: bool,
     checking_constant_p: bool,
+    no_builtin: bool,
     default_visibility: crate::types::Visibility,
     diag: DiagOptions,
     warnings: Vec<Warning>,
@@ -1283,6 +1284,11 @@ impl Sema {
 
     pub fn with_default_visibility(mut self, visibility: crate::types::Visibility) -> Self {
         self.default_visibility = visibility;
+        self
+    }
+
+    pub fn with_no_builtin(mut self, no_builtin: bool) -> Self {
+        self.no_builtin = no_builtin;
         self
     }
 
@@ -10821,7 +10827,8 @@ impl Sema {
                     // gcc expands `creal`, `cimag` and `conj` (and their
                     // float and long double forms) inline, never calling
                     // libm for them
-                    if args.len() == 1
+                    if !self.no_builtin
+                        && args.len() == 1
                         && let Some((part, real)) = complex_part_builtin(name, &sig)
                     {
                         let arg = args.into_iter().next().expect("one argument");
