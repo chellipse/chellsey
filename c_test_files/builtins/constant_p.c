@@ -29,6 +29,7 @@ int main(void) {
     {
         int cn = 7;
         if (!C(cn)) return 9;
+        if (!C(cn + 1)) return 10;
     }
 #endif
     return 0;
