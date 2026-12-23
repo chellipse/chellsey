@@ -914,6 +914,7 @@ pub enum OptimizationLevel {
     #[default]
     Disabled,
     Enabled,
+    Speed,
     Size,
 }
 
@@ -1164,7 +1165,7 @@ impl<'a> Preprocessor<'a> {
         // GNU inline semantics, which are still unsupported.
         builtin.push_str(match self.optimization {
             OptimizationLevel::Disabled => "#define __NO_INLINE__ 1\n",
-            OptimizationLevel::Enabled => "",
+            OptimizationLevel::Enabled | OptimizationLevel::Speed => "",
             OptimizationLevel::Size => "#define __OPTIMIZE_SIZE__ 1\n",
         });
         let builtin_src = self.sm.add_source(&builtin, PathBuf::from("<built-in>"));

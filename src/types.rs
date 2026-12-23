@@ -1307,6 +1307,14 @@ pub struct EmissionAttrs {
     pub alias: Option<String>,
     pub retain: bool,
     pub used: bool,
+    pub function_align: Option<u64>,
+    pub temperature: Option<FunctionTemperature>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionTemperature {
+    Hot,
+    Cold,
 }
 
 /// One declared or defined file-scope function in a translation unit,

@@ -1289,10 +1289,8 @@ pub struct Sema {
     // The qualified composite type of each linked object entity (6.2.7p2).
     qual_statics: FxHashMap<GlobalId, CType>,
     // The largest `_Alignas` / `aligned` alignment requested for a
-    // static-storage object across its declarations: `(strict, attr)` where
-    // `_Alignas` is strict (errors if less than natural alignment) and
-    // `__attribute__((aligned))` only raises alignment; 0 means none.
-    static_aligns: FxHashMap<GlobalId, (u64, u64)>,
+    // static-storage object across its declarations.
+    static_aligns: FxHashMap<GlobalId, StaticAlignment>,
     // Explicit alignment requested for a local object (`_Alignas` or `aligned`).
     local_aligns: FxHashMap<ObjId, u64>,
     // Entities with a tentative definition (6.9.2p2) and, so far, no
@@ -1348,6 +1346,13 @@ enum StaticInit {
 enum StaticObjectInit {
     Parsed(Initializer),
     Inferred(GlobalInit),
+}
+
+#[derive(Default)]
+struct StaticAlignment {
+    strict: u64,
+    attr: u64,
+    natural: bool,
 }
 
 impl Sema {
@@ -2676,8 +2681,10 @@ impl Sema {
         self.check_attrs(&header.func_attrs)?;
         self.reject_mode_attrs(&header.attrs)?;
         self.reject_mode_attrs(&header.func_attrs)?;
-        self.reject_aligned_attrs(&header.attrs)?;
-        self.reject_aligned_attrs(&header.func_attrs)?;
+        let alignment = merge_opt_align(
+            self.resolve_aligned_attrs(&header.attrs)?,
+            self.resolve_aligned_attrs(&header.func_attrs)?,
+        );
         check_storage_class(
             header.storage,
             if file_scope {
@@ -2999,6 +3006,25 @@ impl Sema {
         let emission = &mut self.info.func_mut(func_id).emission;
         emission.constructor = emission.constructor.or(constructor);
         emission.destructor = emission.destructor.or(destructor);
+        emission.function_align = emission
+            .function_align
+            .max(alignment.map(|(align, _)| align));
+        if emission.temperature.is_none() {
+            emission.temperature = header
+                .attrs
+                .iter()
+                .chain(&header.func_attrs)
+                .find_map(|attr| {
+                    use crate::types::FunctionTemperature::{Cold, Hot};
+                    if Self::is_gnu_attr(attr, "cold") {
+                        Some(Cold)
+                    } else if Self::is_gnu_attr(attr, "hot") {
+                        Some(Hot)
+                    } else {
+                        None
+                    }
+                });
+        }
         self.scopes.bind_func(name, func_id, visible_ty.clone());
         Ok((func_id, visible_ty, proto_params, proto_enums))
     }
@@ -6288,20 +6314,19 @@ impl Sema {
         strict: &Option<(u64, Span)>,
         attr: &Option<(u64, Span)>,
     ) {
-        if strict.is_none() && attr.is_none() {
-            return;
-        }
-        let entry = self.static_aligns.entry(id).or_insert((0, 0));
+        let entry = self.static_aligns.entry(id).or_default();
+        entry.natural |= strict.is_none() && attr.is_none();
         if let Some((req, _)) = strict {
-            entry.0 = entry.0.max(*req);
+            entry.strict = entry.strict.max(*req);
         }
         if let Some((req, _)) = attr {
-            entry.1 = entry.1.max(*req);
+            entry.attr = entry.attr.max(*req);
         }
+        self.info.static_mut(id).explicit_align = entry.strict != 0 || entry.attr != 0;
     }
 
     fn aligned_layout(&self, id: GlobalId, layout: Layout, span: &Span) -> Result<Layout> {
-        let Some(&(strict, attr)) = self.static_aligns.get(&id) else {
+        let Some(&StaticAlignment { strict, attr, natural }) = self.static_aligns.get(&id) else {
             return Ok(layout);
         };
         let req = strict.max(attr);
@@ -6316,12 +6341,12 @@ impl Sema {
                 layout.align
             )));
         }
-        if attr > 0 && attr < layout.align && strict == 0 {
-            return Err(span.clone().into_error(anyhow!(
-                "lowering alignment of an object with `aligned` attribute is not yet supported (TBD)"
-            )));
-        }
-        Ok(Layout { size: layout.size, align: layout.align.max(req) })
+        let align = if natural || req == 0 {
+            layout.align.max(req)
+        } else {
+            req
+        };
+        Ok(Layout { size: layout.size, align })
     }
 
     fn declare_static(
@@ -11264,16 +11289,14 @@ impl Sema {
                     Some(ScopeEntry::Enum { ty, .. }) => Ok(CType::Int(*ty)),
                     Some(ScopeEntry::Static { id, ty }) => {
                         let ty = ty.clone();
-                        Ok(
-                            match self.static_aligns.get(id).filter(|_| op != "typeof") {
-                                Some(&(strict, attr)) => {
-                                    let req = strict.max(attr);
-                                    let align = ty.layout().map_or(req, |l| l.align.max(req));
-                                    CType::aligned(align, ty)
-                                }
-                                None => ty,
-                            },
-                        )
+                        if op != "typeof"
+                            && self.static_aligns.contains_key(id)
+                            && let Some(layout) = ty.layout()
+                        {
+                            let align = self.aligned_layout(*id, layout, &span)?.align;
+                            return Ok(CType::aligned(align, ty));
+                        }
+                        Ok(ty)
                     }
                     Some(ScopeEntry::AutoSelf) => Err(span.into_error(anyhow!(
                         "cannot use `auto` object `{name}` in its own initializer"
@@ -11413,6 +11436,13 @@ impl Sema {
     }
 
     fn check_sizeof_expr(&mut self, inner: Expr, span: Span, align: bool) -> Result<CheckedOptVal> {
+        if align
+            && let ExprKind::Ident { name } = &inner.kind
+            && let Some(ScopeEntry::Func { id, .. }) = self.scopes.lookup(name)
+        {
+            let alignment = self.info.funcs()[*id].emission.function_align.unwrap_or(1);
+            return Ok(size_t_const(alignment, span));
+        }
         // typed first without evaluation; an operand of variable length
         // array type is evaluated after all (6.5.4.5p2)
         let operand = inner.clone();
@@ -14916,7 +14946,7 @@ fn resolve_local_align(
     explicit_align: Option<&(u64, Span)>,
     attr_align: Option<(u64, Span)>,
 ) -> Result<Option<u64>> {
-    let mut align = if let Some(&(req_align, ref align_span)) = explicit_align {
+    let align = if let Some(&(req_align, ref align_span)) = explicit_align {
         if req_align < nat_align {
             return Err(align_span.clone().into_error(anyhow!(
                 "requested alignment {req_align} is less than natural alignment {nat_align} of `{qual_ty}`"
@@ -14926,18 +14956,9 @@ fn resolve_local_align(
     } else {
         None
     };
-    if let Some((req_align, align_span)) = attr_align {
-        if req_align < nat_align && align.is_none() {
-            return Err(align_span.into_error(anyhow!(
-                "lowering alignment of an object with `aligned` attribute is not yet supported (TBD)"
-            )));
-        }
-        align = Some(align.unwrap_or(nat_align).max(req_align));
-    }
-    if let Some(type_align) = qual_ty.explicit_align() {
-        align = Some(align.unwrap_or(0).max(type_align));
-    }
-    Ok(align)
+    Ok(align
+        .max(attr_align.map(|(a, _)| a))
+        .or_else(|| qual_ty.explicit_align()))
 }
 
 // Equality for typedef redeclarations (C11 6.7p3): ignores `aligned`

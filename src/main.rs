@@ -399,7 +399,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         if (s.starts_with("-MF") || s.starts_with("-MT") || s.starts_with("-MQ")) && s.len() > 3 {
             continue;
         }
-        if s == "-O"
+        if matches!(s, "-O" | "-Ofast")
             || (s.len() > 2
                 && s.starts_with("-O")
                 && s[2..]
@@ -409,7 +409,11 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
             scan.optimization = match s {
                 "-Os" | "-Oz" => OptimizationLevel::Size,
                 "-O" => OptimizationLevel::Enabled,
+                "-Ofast" => OptimizationLevel::Speed,
                 _ if s[2..].chars().all(|c| c == '0') => OptimizationLevel::Disabled,
+                _ if s[2..].parse::<u32>().is_ok_and(|level| level >= 2) => {
+                    OptimizationLevel::Speed
+                }
                 _ => OptimizationLevel::Enabled,
             };
             continue;
@@ -1019,7 +1023,33 @@ fn compile(
     } else {
         backend::select::CodegenMode::Regalloc(scan_opts)
     };
-    let machine = backend::select::select_program_owned(ir, &backend::SysV64, &mode)?;
+    let mut machine = backend::select::select_program_owned(ir, &backend::SysV64, &mode)?;
+    let speed = options.optimization == OptimizationLevel::Speed;
+    for func in &mut machine.funcs {
+        use types::FunctionTemperature::{Cold, Hot};
+        let emission = &mut func.emission;
+        if (speed || options.optimization == OptimizationLevel::Size)
+            && let Some(temperature) = emission.temperature
+        {
+            let section = match temperature {
+                Cold => ".text.unlikely",
+                Hot => ".text.hot",
+            };
+            emission.section.get_or_insert_with(|| {
+                if emission.retain {
+                    format!("{section}.{}", func.name)
+                } else {
+                    section.into()
+                }
+            });
+            if temperature == Cold {
+                emission.function_align.get_or_insert(1);
+            }
+        }
+        if !speed && (emission.section.is_some() || emission.retain) {
+            emission.function_align.get_or_insert(1);
+        }
+    }
     if dump(DumpStage::Asm) {
         println!("ASM:\n{}\n", backend::render_asm(&machine));
     }

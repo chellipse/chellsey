@@ -371,8 +371,9 @@ fn write_object_buf<'a>(
             elf::SHF_ALLOC | elf::SHF_EXECINSTR | if retain { elf::SHF_GNU_RETAIN } else { 0 };
         let text_sec = content_section(&mut sections, &mut slots, &name, elf::SHT_PROGBITS, flags)?;
         let text = &mut sections[text_sec];
-        let base = align_up(text.size, 16);
-        text.align = text.align.max(16);
+        let align = func.emission.function_align.unwrap_or(16);
+        let base = align_up(text.size, align);
+        text.align = text.align.max(align);
         text.size = base + func.bytes.len() as u64;
         if let SectionBody::Content(items) = &mut text.body {
             items.push((base, SectionItem::Func(idx)));

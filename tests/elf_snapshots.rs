@@ -250,6 +250,11 @@ elf_snapshot!(
     "c_test_files/attributes/alias_retain.c",
     "-O2"
 );
+elf_snapshot!(
+    attribute_alignment,
+    "c_test_files/attributes/emission_alignment.c",
+    "-O2"
+);
 
 #[test]
 fn object_attribute_errors() {

@@ -3,12 +3,12 @@ source: tests/elf_snapshots.rs
 expression: render_elf(& bytes)
 ---
 sections:
-  .text type=PROGBITS flags=ALLOC|EXECINSTR size=185 align=16
+  .text type=PROGBITS flags=ALLOC|EXECINSTR size=185 align=1
   .rela.text type=RELA flags=INFO_LINK size=144 align=8
   .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
-  .probe_code type=PROGBITS flags=ALLOC|EXECINSTR size=38 align=16
+  .probe_code type=PROGBITS flags=ALLOC|EXECINSTR size=38 align=1
   .rela.probe_code type=RELA flags=INFO_LINK size=48 align=8
-  .probe_other type=PROGBITS flags=ALLOC|EXECINSTR size=42 align=16
+  .probe_other type=PROGBITS flags=ALLOC|EXECINSTR size=42 align=1
   .rela.probe_other type=RELA flags=INFO_LINK size=48 align=8
   .eh_frame type=X86_64_UNWIND flags=ALLOC size=152 align=8
   .rela.eh_frame type=RELA flags=INFO_LINK size=72 align=8

@@ -557,6 +557,7 @@ pub struct StaticObj {
     // the object's top-level type is an array (its storage, unlike its
     // type layout, then gets the psABI 16-byte variable alignment)
     array: bool,
+    pub(crate) explicit_align: bool,
     readonly: bool,
     string_literal: bool,
     thread_local: bool,
@@ -742,6 +743,7 @@ impl ProgramInfo {
             linkage,
             layout: None,
             array: false,
+            explicit_align: false,
             readonly,
             string_literal: false,
             thread_local,

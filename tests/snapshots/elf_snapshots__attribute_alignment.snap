@@ -1,0 +1,49 @@
+---
+source: tests/elf_snapshots.rs
+expression: render_elf(& bytes)
+---
+sections:
+  .text type=PROGBITS flags=ALLOC|EXECINSTR size=174 align=16
+  .rela.text type=RELA flags=INFO_LINK size=168 align=8
+  .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
+  .probe_code_align type=PROGBITS flags=ALLOC|EXECINSTR size=77 align=64
+  .text.unlikely type=PROGBITS flags=ALLOC|EXECINSTR size=13 align=1
+  .text.hot type=PROGBITS flags=ALLOC|EXECINSTR size=13 align=16
+  .eh_frame type=X86_64_UNWIND flags=ALLOC size=248 align=8
+  .rela.eh_frame type=RELA flags=INFO_LINK size=120 align=8
+  .probe_align type=PROGBITS flags=WRITE|ALLOC size=6 align=2
+  .bss type=NOBITS flags=WRITE|ALLOC size=32 align=2
+  .rodata type=PROGBITS flags=ALLOC size=13 align=1
+  .symtab type=SYMTAB flags=NONE size=360 align=8
+  .strtab type=STRTAB flags=NONE size=71 align=1
+  .shstrtab type=STRTAB flags=NONE size=138 align=1
+
+symbols:
+  .Lstr.0 LOCAL OBJECT DEFAULT .rodata value=0x0 size=13
+  .probe_code_align LOCAL SECTION DEFAULT .probe_code_align value=0x0 size=0
+  .text.unlikely LOCAL SECTION DEFAULT .text.unlikely value=0x0 size=0
+  .text.hot LOCAL SECTION DEFAULT .text.hot value=0x0 size=0
+  .text LOCAL SECTION DEFAULT .text value=0x0 size=0
+  narrow GLOBAL FUNC DEFAULT .probe_code_align value=0x0 size=13
+  wide GLOBAL FUNC DEFAULT .probe_code_align value=0x40 size=13
+  cold_path GLOBAL FUNC DEFAULT .text.unlikely value=0x0 size=13
+  hot_path GLOBAL FUNC DEFAULT .text.hot value=0x0 size=13
+  main GLOBAL FUNC DEFAULT .text value=0x0 size=174
+  prefix GLOBAL OBJECT DEFAULT .probe_align value=0x0 size=1
+  small GLOBAL OBJECT DEFAULT .probe_align value=0x2 size=4
+  array GLOBAL OBJECT DEFAULT .bss value=0x0 size=32
+  printf GLOBAL FUNC DEFAULT UNDEF value=0x0 size=0
+
+relocations:
+  .text+0x29 R_X86_64_PC32 .Lstr.0 -4
+  .text+0x30 R_X86_64_PC32 small -4
+  .text+0x3f R_X86_64_PLT32 narrow -4
+  .text+0x4a R_X86_64_PLT32 wide -4
+  .text+0x55 R_X86_64_PLT32 cold_path -4
+  .text+0x60 R_X86_64_PLT32 hot_path -4
+  .text+0x87 R_X86_64_PLT32 printf -4
+  .eh_frame+0x20 R_X86_64_PC32 .probe_code_align +0
+  .eh_frame+0x48 R_X86_64_PC32 .probe_code_align +64
+  .eh_frame+0x70 R_X86_64_PC32 .text.unlikely +0
+  .eh_frame+0x98 R_X86_64_PC32 .text.hot +0
+  .eh_frame+0xc0 R_X86_64_PC32 .text +0

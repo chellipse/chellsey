@@ -86,6 +86,11 @@ fn function_symbols(
                     .or_else(|| sig.emission.alias.clone());
                 let retain = symbol.emission.retain || sig.emission.retain;
                 let used = symbol.emission.used || sig.emission.used;
+                let function_align = symbol
+                    .emission
+                    .function_align
+                    .max(sig.emission.function_align);
+                let temperature = symbol.emission.temperature.or(sig.emission.temperature);
                 if sig.defined() {
                     *symbol = decl();
                 }
@@ -95,6 +100,8 @@ fn function_symbols(
                 symbol.emission.alias = alias;
                 symbol.emission.retain = retain;
                 symbol.emission.used = used;
+                symbol.emission.function_align = function_align;
+                symbol.emission.temperature = temperature;
                 symbol.weak = weak;
                 symbol.returns_twice = returns_twice;
                 if *visibility_explicit {
@@ -122,7 +129,7 @@ pub fn build(mut program: checked::Program) -> Program {
         // psABI §3.1.2: an array variable of 16+ bytes (static or
         // global) is 16-byte aligned, whatever its element alignment;
         // the type's own alignment (`_Alignof`) is unchanged.
-        let align = if obj.is_array() && layout.size >= 16 {
+        let align = if obj.is_array() && layout.size >= 16 && !obj.explicit_align {
             layout.align.max(16)
         } else {
             layout.align
@@ -2141,23 +2148,20 @@ impl<'a> FnGen<'a> {
                 LocalKind::Scalar { ty, .. } => {
                     let mty = ty.machine_ty();
                     match decl.align() {
-                        Some(a) if (a as usize) > mty.align() => {
+                        Some(a) if (a as usize) != mty.align() => {
                             Type::Agg { size: mty.size(), align: a as usize }
                         }
                         _ => mty,
                     }
                 }
-                LocalKind::Array { layout, .. } => {
-                    let mut layout = *layout;
-                    if let Some(a) = decl.align() {
-                        layout.align = layout.align.max(a);
-                    }
-                    array_storage_ty(layout)
-                }
+                LocalKind::Array { layout, .. } => match decl.align() {
+                    Some(a) => agg_storage_ty(Layout { size: layout.size, align: a }),
+                    None => array_storage_ty(*layout),
+                },
                 LocalKind::Record { layout, .. } => {
                     let mut layout = *layout;
                     if let Some(a) = decl.align() {
-                        layout.align = layout.align.max(a);
+                        layout.align = a;
                     }
                     Type::Agg { size: layout.size as usize, align: layout.align as usize }
                 }

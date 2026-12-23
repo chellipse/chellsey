@@ -39,8 +39,8 @@ int main(void) { return f(); }
 [[a::b::c]] int f(void) { return 0; }
 int main(void) { return f(); }
 // ---
-// tbd: `aligned` attribute is not yet supported (TBD)
-__attribute__((aligned(16))) int f(void) { return 0; }
+// error: requested alignment 3 is not a power of two
+__attribute__((aligned(3))) int f(void) { return 0; }
 int main(void) { return f(); }
 // ---
 // error: section attribute cannot be specified for local variables
@@ -121,10 +121,6 @@ int main(void) { return arr[0]; }
 // ---
 // error: parentheses must be omitted if attribute argument list is empty
 [[gnu::aligned()]] int x;
-int main(void) { return x; }
-// ---
-// tbd: lowering alignment of an object with `aligned` attribute is not yet supported (TBD)
-int x __attribute__((aligned(2)));
 int main(void) { return x; }
 // ---
 // error: attribute `visibility` argument must be one of
