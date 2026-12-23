@@ -1,0 +1,54 @@
+#+title: GNU nested functions on x86-64
+
+* Lexical binding and lifting
+
+Parse a block-scope definition with the same declarator and body parser as
+a file-scope definition. Sema gives it a private function entity in the
+ordinary identifier scope. An =auto= prototype and its definition share
+that entity. Check each body with its own control-flow state while keeping
+outer object and tag bindings visible. Lift the checked body into the
+translation unit's function list with a unique local ELF symbol.
+
+* Static chain and captured storage
+
+Each activation with nested children reserves a frame record. Its first
+word links to its own lexical parent's record. The remaining slots hold
+addresses of captured objects owned by this activation. Parameters and
+locals keep their normal storage, alignment and lifetime. A captured VLA
+uses its existing address slot and tracks its bound objects separately.
+Loads and stores through the record alias the same objects as access in
+the owner, so writes are visible on both sides.
+
+HIR introduces the frame record, explicit address operations, and a
+hidden chain operand for calls to lifted functions. The lowered IR
+carries that operand through register allocation and optimization. On
+x86-64 it arrives in =r10=, following GCC's static-chain convention,
+without consuming a C argument register or changing stack arguments.
+A recursive call uses the same lexical parent record as its caller.
+Sibling calls and deeper captures walk parent links to the needed record.
+
+* Function pointers and ELF
+
+An address-taken nested function gets a stack trampoline in its lexical
+parent's frame. The 24-byte x86-64 sequence is
+
+#+begin_example
+49 bb <entry address, 8 bytes>   movabs entry, %r11
+49 ba <chain pointer, 8 bytes>   movabs chain, %r10
+49 ff e3                       jmp *%r11
+90                             nop
+#+end_example
+
+HIR can initialize the trampoline with ordinary stores and use the
+trampoline address as the C function pointer. Its address is stable for
+the owning activation. The jump preserves arguments and the return
+address from an ordinary indirect call. A pointer is usable only while
+the owning activation is live.
+
+The object writer marks =.note.GNU-stack= executable when a trampoline
+is emitted. The link path honors that note so the linker can issue its
+usual executable-stack warning. The differential harness must also
+honor the note when linking compiler-generated objects.
+
+Sema issues a pedantic diagnostic for nested definitions and explicitly
+diagnoses a non-local =goto= to an enclosing GNU local label.
