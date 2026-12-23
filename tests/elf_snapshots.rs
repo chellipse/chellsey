@@ -232,6 +232,7 @@ macro_rules! elf_snapshot {
 elf_snapshot!(switch_jump_tables, "c_test_files/switch/table_clusters.c");
 elf_snapshot!(weak_symbols, "c_test_files/attributes/weak.c");
 elf_snapshot!(weakref, "c_test_files/attributes/weakref.c", "-O2");
+elf_snapshot!(used_symbols, "c_test_files/attributes/used.c", "-O2");
 elf_snapshot!(thread_local, "c_test_files/thread_local/gnu_thread.c");
 elf_snapshot!(tls_model, "c_test_files/attributes/tls_model.c", "-O2");
 elf_snapshot!(

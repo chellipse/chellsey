@@ -1,0 +1,28 @@
+---
+source: tests/elf_snapshots.rs
+expression: render_elf(& bytes)
+---
+sections:
+  .text type=PROGBITS flags=ALLOC|EXECINSTR size=45 align=16
+  .note.GNU-stack type=PROGBITS flags=NONE size=0 align=1
+  .eh_frame type=X86_64_UNWIND flags=ALLOC size=144 align=8
+  .rela.eh_frame type=RELA flags=INFO_LINK size=72 align=8
+  .data type=PROGBITS flags=WRITE|ALLOC size=8 align=4
+  .bss type=NOBITS flags=WRITE|ALLOC size=4 align=4
+  .symtab type=SYMTAB flags=NONE size=192 align=8
+  .strtab type=STRTAB flags=NONE size=38 align=1
+  .shstrtab type=STRTAB flags=NONE size=75 align=1
+
+symbols:
+  emit_first LOCAL FUNC DEFAULT .text value=0x0 size=13
+  emit_second LOCAL FUNC DEFAULT .text value=0x10 size=13
+  first LOCAL OBJECT DEFAULT .data value=0x0 size=4
+  second LOCAL OBJECT DEFAULT .data value=0x4 size=4
+  .text LOCAL SECTION DEFAULT .text value=0x0 size=0
+  main GLOBAL FUNC DEFAULT .text value=0x20 size=13
+  exported GLOBAL OBJECT DEFAULT .bss value=0x0 size=4
+
+relocations:
+  .eh_frame+0x20 R_X86_64_PC32 .text +0
+  .eh_frame+0x48 R_X86_64_PC32 .text +16
+  .eh_frame+0x70 R_X86_64_PC32 .text +32

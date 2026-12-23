@@ -3559,8 +3559,19 @@ impl Sema {
             if gnu
                 && ((attr.name == "cleanup"
                     && matches!(attr.args, ast::AttrArgs::None | ast::AttrArgs::Empty))
-                    || (matches!(attr.name.as_str(), "common" | "nocommon")
-                        && !matches!(attr.args, ast::AttrArgs::None | ast::AttrArgs::Empty)))
+                    || (matches!(
+                        attr.name.as_str(),
+                        "common"
+                            | "nocommon"
+                            | "used"
+                            | "unused"
+                            | "externally_visible"
+                            | "no_reorder"
+                            | "noipa"
+                            | "noclone"
+                            | "no_icf"
+                            | "flatten"
+                    ) && !matches!(attr.args, ast::AttrArgs::None | ast::AttrArgs::Empty)))
             {
                 return Err(attr.span.clone().into_error(anyhow!(
                     "wrong number of arguments specified for `{}` attribute",
@@ -4033,6 +4044,14 @@ impl Sema {
         for attr in header.attrs.iter().chain(&header.func_attrs) {
             if Self::is_gnu_attr(attr, "sentinel") {
                 sentinel = self.sentinel_attr(attr, visible_ty.varargs)?.or(sentinel);
+            }
+            if Self::is_gnu_attr(attr, "externally_visible")
+                && self.info.funcs()[func_id].linkage() == Linkage::Internal
+            {
+                self.warn(
+                    attr.span.clone(),
+                    "`externally_visible` attribute only affects public objects",
+                );
             }
             if Self::is_gnu_attr(attr, "common") || Self::is_gnu_attr(attr, "nocommon") {
                 self.warn(
@@ -4782,6 +4801,9 @@ impl Sema {
                 .clone()
                 .into_error(anyhow!("invalid vector type for attribute `vector_size`")));
         }
+        if Self::has_gnu_attr(&spec.attrs, "visibility") {
+            self.warn(spec.span.clone(), "`visibility` attribute ignored on types");
+        }
         let spec_align = merge_opt_align(self.resolve_aligned_attrs(&spec.attrs)?, extra_align);
         // `packed` on a declaration without the body has no effect (as in
         // gcc, which ignores it silently there)
@@ -4863,6 +4885,9 @@ impl Sema {
             return Ok(e.clone());
         }
         self.check_attrs(&spec.attrs)?;
+        if Self::has_gnu_attr(&spec.attrs, "visibility") {
+            self.warn(spec.span.clone(), "`visibility` attribute ignored on types");
+        }
         self.reject_aligned_attrs(&spec.attrs)?;
         let packed = packed_attr(&spec.attrs) || self.enum_packed_pending;
         let span = &spec.span;
@@ -6116,6 +6141,11 @@ impl Sema {
     // `typedef int A[]; typedef int A[3];` is an error.
     fn declare_typedef(&mut self, item: InitDeclarator) -> Result<()> {
         self.check_attrs(&item.attrs)?;
+        if Self::has_gnu_attr(&item.ty.attrs, "visibility")
+            || Self::has_gnu_attr(&item.attrs, "visibility")
+        {
+            self.warn(item.span.clone(), "`visibility` attribute ignored");
+        }
         let name = item.name.clone();
         check_func_specs(item.func_specs, "typedef", Some(&name), &item.span)?;
         if item.init.is_some() {
@@ -6412,6 +6442,19 @@ impl Sema {
         has_alignas: bool,
         explicit_align: Option<&(u64, Span)>,
     ) -> Result<LocalDecl> {
+        for attr in item.ty.attrs.iter().chain(&item.attrs) {
+            if Self::is_gnu_attr(attr, "used") {
+                self.warn(
+                    attr.span.clone(),
+                    "`used` attribute ignored on automatic variable",
+                );
+            } else if Self::is_gnu_attr(attr, "externally_visible") {
+                self.warn(
+                    attr.span.clone(),
+                    "`externally_visible` attribute only affects public objects",
+                );
+            }
+        }
         if Self::has_gnu_attr(&item.ty.attrs, "section")
             || Self::has_gnu_attr(&item.attrs, "section")
         {
@@ -7876,6 +7919,8 @@ impl Sema {
                     "symver",
                     "weakref",
                     "tls_model",
+                    "used",
+                    "externally_visible",
                 ]
                 .iter()
                 .any(|name| Self::is_gnu_attr(a, name))
@@ -7974,6 +8019,10 @@ impl Sema {
         let weak = spec_weak || Self::has_gnu_attr(&attrs, "weak");
         let retain =
             Self::has_gnu_attr(&emission_attrs, "retain") || Self::has_gnu_attr(&attrs, "retain");
+        let used =
+            Self::has_gnu_attr(&emission_attrs, "used") || Self::has_gnu_attr(&attrs, "used");
+        let externally_visible = Self::has_gnu_attr(&emission_attrs, "externally_visible")
+            || Self::has_gnu_attr(&attrs, "externally_visible");
         let (weakref_attr, weak_target) = Self::weakref_attr(&emission_attrs, &attrs)?;
         let mut tls_model = None;
         for attr in emission_attrs
@@ -8015,6 +8064,12 @@ impl Sema {
         // symbol is invented (`x.0`, ...) and deferred until every user
         // symbol is known, so it cannot collide with an asm label.
         if !file_scope && storage == Some(StorageClass::Static) {
+            if externally_visible {
+                self.warn(
+                    span.clone(),
+                    "`externally_visible` attribute only affects public objects",
+                );
+            }
             if weak {
                 return Err(err(format!("weak declaration of `{name}` must be public")));
             }
@@ -8066,6 +8121,7 @@ impl Sema {
             self.info.static_mut(id).emission.section =
                 self.string_attr(&emission_attrs, &attrs, "section", None)?;
             self.info.static_mut(id).emission.retain = retain;
+            self.info.static_mut(id).emission.used = used;
             self.info.static_mut(id).emission.tls_model = tls_model;
             Self::record_symvers(
                 &mut self.info.static_mut(id).emission,
@@ -8137,6 +8193,12 @@ impl Sema {
         };
         if weak && linkage == Linkage::Internal {
             return Err(err(format!("weak declaration of `{name}` must be public")));
+        }
+        if externally_visible && linkage == Linkage::Internal {
+            self.warn(
+                span.clone(),
+                "`externally_visible` attribute only affects public objects",
+            );
         }
         let id = match entity {
             Some(id) => {
@@ -8244,6 +8306,7 @@ impl Sema {
         obj.emission.alias = alias;
         obj.emission.weakref |= weakref_attr;
         obj.emission.retain |= retain;
+        obj.emission.used |= used;
         obj.emission.common = common;
         obj.emission.tls_model = tls_model.or(obj.emission.tls_model);
         Self::record_symvers(&mut obj.emission, &emission_attrs, &attrs)?;
@@ -17380,6 +17443,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "deprecated",
     "destructor",
     "error",
+    "externally_visible",
     "fallthrough",
     "flatten",
     "format",
@@ -17391,6 +17455,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "may_alias",
     "mode",
     "no_icf",
+    "no_reorder",
     "nocommon",
     "noclone",
     "noinline",
@@ -17467,7 +17532,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             // names this backend's default and is accepted.
             | "ms_struct"
             | "naked"
-            | "no_reorder"
             | "regparm"
     )
 }
