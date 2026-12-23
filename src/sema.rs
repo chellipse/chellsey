@@ -1513,6 +1513,8 @@ enum PlaceTy {
     // a complex object, qualifiers included: arithmetic, but held in
     // storage like an aggregate
     Complex(CType),
+    // a GNU vector object, qualifiers included
+    Vector(CType),
 }
 
 impl PlaceTy {
@@ -1522,6 +1524,7 @@ impl PlaceTy {
             CType::Void => Self::Void,
             CType::Record(_) => Self::Record(ty.clone()),
             CType::Complex(_) => Self::Complex(ty.clone()),
+            CType::Vector(..) => Self::Vector(ty.clone()),
             _ => Self::Scalar(ty.clone()),
         }
     }
@@ -1532,6 +1535,7 @@ impl PlaceTy {
             array @ (CType::Array(..) | CType::Vla(..)) => Self::Array(array.clone()),
             CType::Record(_) => Self::Record(ty),
             CType::Complex(_) => Self::Complex(ty),
+            CType::Vector(..) => Self::Vector(ty),
             CType::Int(_)
             | CType::Enum(_)
             | CType::Ptr(_)
@@ -1557,19 +1561,25 @@ impl PlaceTy {
     // (6.7.4p8): its lvalue type, or an array's element type, is volatile
     fn volatile(&self) -> bool {
         match self {
-            Self::Scalar(ty) | Self::Record(ty) | Self::Complex(ty) => is_volatile_object(ty),
+            Self::Scalar(ty) | Self::Record(ty) | Self::Complex(ty) | Self::Vector(ty) => {
+                is_volatile_object(ty)
+            }
             Self::Array(array) => is_volatile_object(array),
             Self::Func(_) | Self::Void => false,
         }
     }
 
     fn atomic(&self) -> bool {
-        matches!(self, Self::Scalar(ty) | Self::Record(ty) | Self::Complex(ty) if ty.is_atomic())
+        matches!(self, Self::Scalar(ty) | Self::Record(ty) | Self::Complex(ty) | Self::Vector(ty) if ty.is_atomic())
     }
 
     fn into_ctype(self) -> CType {
         match self {
-            Self::Scalar(s) | Self::Record(s) | Self::Complex(s) | Self::Array(s) => s,
+            Self::Scalar(s)
+            | Self::Record(s)
+            | Self::Complex(s)
+            | Self::Array(s)
+            | Self::Vector(s) => s,
             Self::Func(sig) => CType::Func(Box::new(sig)),
             Self::Void => CType::Void,
         }
@@ -2998,6 +3008,109 @@ impl Sema {
         Ok(ty)
     }
 
+    fn is_vector_size_attr(attr: &ast::Attr) -> bool {
+        attr.name == "vector_size"
+            && (attr.style == ast::AttrStyle::Gnu
+                || matches!(attr.prefix.as_deref(), Some("gnu" | "__gnu__")))
+    }
+
+    // Apply any `vector_size` attributes to `ty` (GNU): the result is a
+    // vector of `bytes` bytes over `ty`'s scalar element type, whose
+    // component count must be a power of two.
+    fn apply_vector_attrs(&mut self, ty: CType, attrs: &[ast::Attr]) -> Result<CType> {
+        let mut ty = ty;
+        for attr in attrs.iter().filter(|a| Self::is_vector_size_attr(a)) {
+            let err = |msg: String| attr.span.clone().into_error(anyhow!("{msg}"));
+            let bytes = match &attr.args {
+                ast::AttrArgs::Expr(cell) => {
+                    let cached = match &*cell.borrow() {
+                        ast::AttrExpr::Resolved(v) => Some(*v),
+                        ast::AttrExpr::Pending(_) => None,
+                    };
+                    match cached {
+                        Some(v) => v as i128,
+                        None => {
+                            let expr = match std::mem::replace(
+                                &mut *cell.borrow_mut(),
+                                ast::AttrExpr::Resolved(0),
+                            ) {
+                                ast::AttrExpr::Pending(e) => e,
+                                ast::AttrExpr::Resolved(_) => unreachable!(),
+                            };
+                            let checked = self.check_unevaluated_val(expr)?;
+                            let span = checked.span().clone();
+                            let ity = checked.scalar_ty().int().ok_or_else(|| {
+                                span.clone().into_error(anyhow!(
+                                    "`vector_size` attribute requires an integer constant"
+                                ))
+                            })?;
+                            let Some(v) = checked.const_val.into_ice()? else {
+                                return Err(span.into_error(anyhow!(
+                                    "`vector_size` attribute requires an integer constant"
+                                )));
+                            };
+                            let v = if ity.is_signed() {
+                                v as i128
+                            } else {
+                                v as u64 as i128
+                            };
+                            *cell.borrow_mut() = ast::AttrExpr::Resolved(v as u64);
+                            v
+                        }
+                    }
+                }
+                _ => {
+                    return Err(err(
+                        "wrong number of arguments specified for `vector_size` attribute".into(),
+                    ));
+                }
+            };
+            if bytes < 0 {
+                return Err(err(format!(
+                    "`vector_size` attribute argument value `{bytes}` is negative"
+                )));
+            }
+            if bytes == 0 {
+                return Err(err("zero vector size".into()));
+            }
+            let elem = ty.unqual_top().clone();
+            // gcc also accepts long double, _Float16/_Float128, pointer and
+            // __int128 elements; those stay rejected here (their lowering
+            // is not implemented) rather than being silently miscompiled
+            let valid_elem = !ty.is_vector()
+                && (matches!(
+                    elem.unatomic(),
+                    CType::Float | CType::Double | CType::Float32 | CType::Float64
+                ) || matches!(elem.unatomic(), CType::Int(i) if *i != IntTy::Bool));
+            if !valid_elem {
+                return Err(err("invalid vector type for attribute `vector_size`".into()));
+            }
+            let elem_size = elem.layout().expect("vector element is complete").size;
+            let bytes = bytes as u64;
+            if !bytes.is_multiple_of(elem_size) {
+                return Err(err(
+                    "vector size not an integral multiple of component size".into(),
+                ));
+            }
+            let count = bytes / elem_size;
+            if count > 2_147_483_646 {
+                return Err(err(format!(
+                    "number of vector components {count} exceeds 2147483646"
+                )));
+            }
+            if !count.is_power_of_two() {
+                return Err(err(format!(
+                    "number of vector components {count} not a power of two"
+                )));
+            }
+            ty = CType::qualified(
+                ty.quals(),
+                CType::Vector(Box::new(elem.erase_quals()), bytes),
+            );
+        }
+        Ok(ty)
+    }
+
     fn is_visibility_attr(attr: &ast::Attr) -> bool {
         attr.name == "visibility"
             && (attr.style == ast::AttrStyle::Gnu
@@ -3836,6 +3949,7 @@ impl Sema {
         // A `mode` in the specifier run names the whole type the declarator
         // derives, as gcc has it: on `int arr[3]` it meets the array.
         ty = self.apply_mode_attrs(ty, &parsed.attrs)?;
+        ty = self.apply_vector_attrs(ty, &parsed.attrs)?;
         check_restrict(&ty, span)?;
         Ok(ty)
     }
@@ -3885,6 +3999,19 @@ impl Sema {
                     "storage size of `{name}` isn't known (incomplete type `{ty}`)"
                 ))),
             },
+            CType::Vector(elem, bytes) => {
+                if !supported_object(&elem) {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("`{ty}` locals are not yet supported (TBD)")));
+                }
+                let layout = ty.layout().expect("vector types are complete");
+                let count = bytes / elem.layout().expect("vector element is complete").size;
+                Ok((
+                    ty,
+                    ObjectTy::Vector { elem: Box::new(elem.erase_quals()), count, layout },
+                ))
+            }
             // an `_Atomic` one is aligned to its size (when that is 8 or 16)
             complex @ CType::Complex(_) => {
                 let layout = ty.layout().expect("complex types are complete");
@@ -4212,6 +4339,14 @@ impl Sema {
             return Ok(r.clone());
         }
         self.check_attrs(&spec.attrs)?;
+        // `vector_size` on the record definition itself is invalid in gcc
+        // (it applies to a scalar base type, not a record)
+        if let Some(attr) = spec.attrs.iter().find(|a| Self::is_vector_size_attr(a)) {
+            return Err(attr
+                .span
+                .clone()
+                .into_error(anyhow!("invalid vector type for attribute `vector_size`")));
+        }
         let spec_align = merge_opt_align(self.resolve_aligned_attrs(&spec.attrs)?, extra_align);
         // `packed` on a declaration without the body has no effect (as in
         // gcc, which ignores it silently there)
@@ -4624,6 +4759,9 @@ impl Sema {
         // (rounded up to a byte boundary unless it is a bit-field); wide
         // enough that no object size overflows it
         let (mut size_bits, mut align) = (0u128, 1u64);
+        // the widest effective member alignment, for the padded size
+        // and for this record's own member alignment (see RecordDef)
+        let mut member_pad_align = 1u64;
         let mut flexible: Option<Span> = None;
         // resolved `alignas` values by specifier-run group, so the run
         // shared by one declaration's declarators resolves only once
@@ -4810,6 +4948,14 @@ impl Sema {
             // itself requests, but not the member's own request (which may
             // then even lower it)
             let user_align = merge_opt_align(member_align.clone(), attr_align.clone()).map(|a| a.0);
+            if flexible.is_none() {
+                // a >16-byte vector (or an aggregate/array of one) demands
+                // its full size as member alignment inside an aggregate,
+                // though its standalone alignment stays capped at 16
+                // (gcc); the match below still lets packing lower it and
+                // a user alignment raise it further
+                layout.align = layout.align.max(agg_member_align(&ty));
+            }
             layout.align = match user_align {
                 Some(a) if packed => a,
                 Some(a) => layout.align.max(a),
@@ -4837,7 +4983,12 @@ impl Sema {
                     .next_multiple_of(u128::from(layout.align))
             };
             size_bits = size_bits.max((offset + u128::from(layout.size)) * 8);
-            align = align.max(layout.align);
+            member_pad_align = member_pad_align.max(layout.align);
+            // the record's own alignment sees the member's capped
+            // alignment (or its user alignment), not the full aggregate
+            // alignment of a >16-byte vector member
+            let contrib = layout.align.min(natural_align.max(user_align.unwrap_or(0)));
+            align = align.max(contrib);
             if size_bits.div_ceil(8) > u128::from(MAX_OBJECT_SIZE) {
                 return Err(err(format!("`{record}` is too large")));
             }
@@ -4856,7 +5007,7 @@ impl Sema {
         }
         let size = size_bits.div_ceil(8) as u64;
         let padded = size
-            .checked_next_multiple_of(align)
+            .checked_next_multiple_of(align.max(member_pad_align))
             .filter(|&s| s <= MAX_OBJECT_SIZE)
             .ok_or_else(|| span.clone().into_error(anyhow!("`{record}` is too large")))?;
         for (index, start) in bit_fields {
@@ -4870,6 +5021,7 @@ impl Sema {
         let mut def = RecordDef {
             members,
             layout,
+            member_align: align.max(member_pad_align),
             flexible: flexible.is_some(),
             transparent: false,
             may_alias: req.may_alias,
@@ -4969,6 +5121,7 @@ impl Sema {
                 let deprecated = Self::deprecated_attr(&p.ty.attrs, &p.attrs);
                 let raw_ty = this.resolve_type_in(VlaCtx::Proto, p.ty, &p.span)?;
                 let raw_ty = this.apply_mode_attrs(raw_ty, &p.attrs)?;
+                let raw_ty = this.apply_vector_attrs(raw_ty, &p.attrs)?;
                 // Parameter adjustment (N3220 6.7.6.3p7–p8).
                 let ty = match raw_ty.unqual_top().clone() {
                     CType::Array(elem, _) | CType::Vla(elem, _) => {
@@ -5549,7 +5702,8 @@ impl Sema {
         let deprecated = Self::deprecated_attr(&item.ty.attrs, &item.attrs);
         let format_attr = self.format_attr_of(&item.ty.attrs, &item.attrs, None)?;
         let ty = self.resolve_type_in(ctx, item.ty, &item.span)?;
-        let mut ty = self.apply_mode_attrs(ty, &item.attrs)?;
+        let ty = self.apply_mode_attrs(ty, &item.attrs)?;
+        let mut ty = self.apply_vector_attrs(ty, &item.attrs)?;
         if transparent {
             let mut base = &mut ty;
             while let CType::Qual(_, inner) | CType::Aligned(_, inner) = base {
@@ -5866,6 +6020,7 @@ impl Sema {
         );
         let ty = self.resolve_type_in(VlaCtx::Block, item.ty, &item.span)?;
         let ty = self.apply_mode_attrs(ty, &item.attrs)?;
+        let ty = self.apply_vector_attrs(ty, &item.attrs)?;
         let is_constexpr = item.storage.class == Some(StorageClass::Constexpr);
         let cx_const = if is_constexpr {
             self.constexpr_value(&ty, item.init.as_ref(), &item.span)?
@@ -6004,6 +6159,23 @@ impl Sema {
 
         let volatile = is_volatile_object(&qual_ty);
         let decl = match obj_ty {
+            ObjectTy::Vector { layout, .. } => {
+                let stores = match init {
+                    // a value of the vector's own type (6.7.10p13)
+                    Some(Initializer::Expr(e)) => {
+                        Some(vec![(0, InitValue::Agg(self.check_agg(e, &qual_ty)?))])
+                    }
+                    Some(Initializer::List { items, span }) => {
+                        let mut stores = Vec::new();
+                        self.init_braced(&qual_ty, 0, items, &span, &mut stores)?;
+                        Some(stores)
+                    }
+                    None => None,
+                };
+                LocalDecl::array(obj, layout, stores, item.span)
+                    .with_align(align)
+                    .with_volatile(volatile)
+            }
             ObjectTy::Array { layout, .. } => {
                 let stores = match (early_stores, init) {
                     (Some(stores), _) => Some(stores),
@@ -6400,6 +6572,21 @@ impl Sema {
         {
             return self.init_string(ty, offset, value, *enc, span, &mut out.stores);
         }
+        // A vector initializes exactly like an array of its elements
+        // (except from a string literal, which gcc rejects: those fall
+        // through to the scalar path's incompatible-initializer error).
+        if let Some((elem, bytes)) = ty.unqual_top().vector() {
+            let is_string = matches!(
+                items.as_slice(),
+                [only] if only.designators.is_empty()
+                    && matches!(only.init, Initializer::Expr(Expr { kind: ExprKind::StrLit { .. }, .. }))
+            );
+            if !is_string {
+                let elem_size = elem.layout().expect("vector element is complete").size;
+                let array_ty = CType::Array(Box::new(elem.clone()), Some(bytes / elem_size));
+                return self.init_braced_buf_inner(&array_ty, offset, items, span, out);
+            }
+        }
         let mut rest = items.into_iter().peekable();
         if ty.record().is_some() {
             self.init_record_list(ty, offset, &mut rest, out)?;
@@ -6720,6 +6907,10 @@ impl Sema {
         out: &mut InitBuf,
     ) -> Result<()> {
         match (ty.unatomic(), value) {
+            (CType::Vector(..), CheckedOptVal::Agg(a)) if a.ty.compatible(ty.unatomic()) => {
+                out.clear_subobject(ty, offset);
+                out.stores.push((offset, InitValue::Agg(a.expr)));
+            }
             (CType::Record(_), CheckedOptVal::Agg(a)) if a.ty.compatible(ty.unatomic()) => {
                 out.clear_subobject(ty, offset);
                 out.stores.push((offset, InitValue::Agg(a.expr)));
@@ -7177,6 +7368,7 @@ impl Sema {
             (self.resolve_type_in(ctx, parsed, &span)?, init)
         };
         let ty = self.apply_mode_attrs(ty, &attrs)?;
+        let ty = self.apply_vector_attrs(ty, &attrs)?;
         let is_constexpr_static = storage == Some(StorageClass::Constexpr);
         let cx_const = if is_constexpr_static {
             self.constexpr_value(&ty, init.as_ref(), &span)?
@@ -7761,11 +7953,11 @@ impl Sema {
                         Some(bits) => InitValue::Bits(load, bits),
                         None => InitValue::Scalar(load),
                     };
-                    (LocalDecl::scalar(obj, ty, Some(v), span), value)
+                    (LocalDecl::scalar(obj, ty, Some(v), span.clone()), value)
                 }
-                ObjectTy::Array { layout, .. } => (
+                ObjectTy::Array { layout, .. } | ObjectTy::Vector { layout, .. } => (
                     LocalDecl::array(obj, layout, Some(stores), span.clone()),
-                    InitValue::Agg(AggExpr::place(place, layout, span)),
+                    InitValue::Agg(AggExpr::place(place, layout, span.clone())),
                 ),
                 ObjectTy::Record { layout, .. } => (
                     LocalDecl::record(obj, layout, Some(stores), span.clone()),
@@ -9249,7 +9441,12 @@ impl Sema {
                 }
                 _ => self.check_ident(&name, span)?,
             },
-            ExprKind::Deref { expr: inner } => self.check_deref(*inner, span)?,
+            ExprKind::Deref { expr: inner } => {
+                match self.check_vector_subscript_place((*inner).clone(), span.clone())? {
+                    Some(place) => place,
+                    None => self.check_deref(*inner, span)?,
+                }
+            }
             ExprKind::Member { expr: inner, name, arrow } => {
                 let place = self.check_member(*inner, &name, arrow, span)?;
                 if !place.lvalue {
@@ -9273,6 +9470,86 @@ impl Sema {
         target.place.set_volatile(target.ty.volatile());
         target.place.set_atomic(target.ty.atomic());
         Ok(target)
+    }
+
+    // `v[i]` on a vector (GNU): an element place, stepped from the
+    // vector's address the way pointer arithmetic steps an array.
+    // `None` when the base is not a vector (the ordinary deref path).
+    fn check_vector_subscript_place(
+        &mut self,
+        inner: Expr,
+        span: Span,
+    ) -> Result<Option<CheckedPlace>> {
+        let ExprKind::Binary { op, lhs, rhs } = &inner.kind else {
+            return Ok(None);
+        };
+        if !matches!(op, BinOp::Add | BinOp::Sub) {
+            return Ok(None);
+        }
+        let is_vector = |this: &mut Self, e: &Expr| {
+            this.generic_ctrl_ty(e.clone())
+                .ok()
+                .and_then(|r| r.ok())
+                .is_some_and(|t| t.is_vector())
+        };
+        let (vec_expr, idx_expr, subtract) = if is_vector(self, lhs) {
+            ((**lhs).clone(), (**rhs).clone(), matches!(op, BinOp::Sub))
+        } else if matches!(op, BinOp::Add) && is_vector(self, rhs) {
+            ((**rhs).clone(), (**lhs).clone(), false)
+        } else {
+            return Ok(None);
+        };
+        // The vector base as a place (an rvalue vector rides a synthetic
+        // aggregate place, like a member of one).
+        let (base_place, prelude, vec_ty) = match self.check_place(
+            vec_expr.clone(),
+            "subscripted value is not a vector",
+            &span,
+            false,
+        ) {
+            Ok(mut place) => {
+                let ty = match &place.ty {
+                    PlaceTy::Scalar(t)
+                    | PlaceTy::Record(t)
+                    | PlaceTy::Complex(t)
+                    | PlaceTy::Array(t)
+                    | PlaceTy::Vector(t) => t.clone(),
+                    PlaceTy::Func(sig) => CType::Func(Box::new(sig.clone())),
+                    PlaceTy::Void => CType::Void,
+                };
+                (place.place.clone(), std::mem::take(&mut place.prelude), ty)
+            }
+            Err(_) => match self.check_maybe_void(vec_expr)? {
+                CheckedOptVal::Agg(a) if a.ty.is_vector() => {
+                    let ty = a.ty.clone();
+                    (Place::agg(a.expr), Vec::new(), ty)
+                }
+                _ => return Ok(None),
+            },
+        };
+        let (elem, _) = vec_ty.vector().expect("checked vector base");
+        let elem = elem.clone();
+        let idx_span = idx_expr.span.clone();
+        let index = self.check_val(idx_expr)?;
+        if index.scalar_ty().int().is_none() {
+            return Err(idx_span.into_error(anyhow!("array subscript is not an integer")));
+        }
+        let (index, elem_size) = self.ptr_stride(&elem, index.val, &span)?;
+        let addr = wrap_val(prelude, ValExpr::addr_of(base_place, span.clone()), &span);
+        let dir = if subtract {
+            PtrStepDir::Sub
+        } else {
+            PtrStepDir::Add
+        };
+        let stepped = ValExpr::ptr_step(addr, index, dir, elem_size, false, span.clone());
+        Ok(Some(CheckedPlace {
+            place: Place::deref(stepped),
+            ty: PlaceTy::from_pointee(elem),
+            span,
+            prelude: Vec::new(),
+            register: false,
+            lvalue: true,
+        }))
     }
 
     // `s.name` / `p->name` (N3220 6.5.3.4): the member of a structure or
@@ -9802,7 +10079,7 @@ impl Sema {
                 };
                 LocalDecl::scalar(obj, scalar.scalar_ty(), Some(value), span.clone())
             }
-            ObjectTy::Array { layout, .. } => {
+            ObjectTy::Array { layout, .. } | ObjectTy::Vector { layout, .. } => {
                 LocalDecl::array(obj, layout, Some(stores), span.clone())
             }
             ObjectTy::Record { layout, .. } => {
@@ -10012,7 +10289,10 @@ impl Sema {
             }
             ExprKind::Part { imag, expr: inner } => self.check_part(imag, *inner, span),
             ExprKind::Deref { expr: inner } => {
-                Ok(rvalue_conversion(self.check_deref(*inner, span)?)?)
+                match self.check_vector_subscript_place((*inner).clone(), span.clone())? {
+                    Some(place) => Ok(rvalue_conversion(place)?),
+                    None => Ok(rvalue_conversion(self.check_deref(*inner, span)?)?),
+                }
             }
             ExprKind::AddrOf { expr: inner } => {
                 // `&` needs an lvalue or function designator (6.5.4.2p1). `&*p`
@@ -10109,7 +10389,7 @@ impl Sema {
             ExprKind::Assign { lhs, rhs } => {
                 let mut target =
                     self.check_place(*lhs, "left operand of `=` is not assignable", &span, false)?;
-                if let PlaceTy::Record(_) | PlaceTy::Complex(_) = target.ty {
+                if let PlaceTy::Record(_) | PlaceTy::Complex(_) | PlaceTy::Vector(_) = target.ty {
                     // structure assignment copies the whole object (6.5.16.1p2);
                     // a complex one stores the value converted to its type
                     let place_ty = check_modifiable(&target)?;
@@ -13267,9 +13547,10 @@ impl Sema {
     fn generic_ctrl_ty(&mut self, expr: Expr) -> Result<std::result::Result<CType, NarrowBits>> {
         fn place_ty(place: PlaceTy) -> CType {
             match place {
-                PlaceTy::Scalar(ty) | PlaceTy::Record(ty) | PlaceTy::Complex(ty) => {
-                    ty.unatomic().clone()
-                }
+                PlaceTy::Scalar(ty)
+                | PlaceTy::Record(ty)
+                | PlaceTy::Complex(ty)
+                | PlaceTy::Vector(ty) => ty.unatomic().clone(),
                 PlaceTy::Array(array) => {
                     CType::Ptr(Box::new(array.pointee().expect("an array element").clone()))
                 }
@@ -15166,6 +15447,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "unsequenced",
     "unused",
     "used",
+    "vector_size",
     "visibility",
     "warning",
     "warn_unused_result",
@@ -15225,7 +15507,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "sysv_abi"
             | "target"
             | "thiscall"
-            | "vector_size"
             | "weakref"
     )
 }
@@ -15600,6 +15881,18 @@ fn clear_range(out: &mut Vec<(u64, InitValue)>, offset: u64, size: u64) {
 fn layout_of(elem: &CType) -> Layout {
     elem.layout()
         .expect("array_of validates complete element layout")
+}
+
+/// The alignment `ty` demands as a member of an aggregate: a vector's
+/// full byte size (even past the standalone cap of 16), propagated
+/// through arrays and nested records; anything else its own alignment.
+fn agg_member_align(ty: &CType) -> u64 {
+    match ty.unqual_top() {
+        CType::Vector(_, bytes) => *bytes,
+        CType::Array(elem, _) => agg_member_align(elem),
+        CType::Record(r) => r.0.def().map_or(1, |def| def.member_align),
+        _ => ty.layout().map_or(1, |layout| layout.align),
+    }
 }
 
 /// Can element `index` exist in an array whose bound the initializer is
@@ -16029,7 +16322,7 @@ fn rvalue_conversion(target: CheckedPlace) -> Result<CheckedOptVal> {
         // complete type (6.3.2.1p2); a complex one is read the same way, its
         // value laid out as the plain complex type (an `_Atomic` one's
         // object may be more aligned)
-        PlaceTy::Record(ty) | PlaceTy::Complex(ty) => {
+        PlaceTy::Record(ty) | PlaceTy::Complex(ty) | PlaceTy::Vector(ty) => {
             let layout = match ty.is_complex() {
                 true => ty.unatomic().layout(),
                 false => ty.layout(),
@@ -17160,6 +17453,7 @@ fn into_supported_scalar(ty: CType) -> std::result::Result<CType, CType> {
 fn supported_object(ty: &CType) -> bool {
     match ty.unatomic() {
         CType::Array(elem, _) | CType::Vla(elem, _) => supported_object(elem),
+        CType::Vector(elem, _) => supported_object(elem),
         CType::Ptr(inner) => supported_pointee(inner),
         CType::Int(_)
         | CType::Enum(_)
@@ -18679,7 +18973,7 @@ fn check_modifiable(lv: &CheckedPlace) -> Result<CType> {
         PlaceTy::Func(_) => unreachable!("a function designator is not an lvalue"),
         // a modifiable lvalue is neither an array, incomplete, nor
         // const-qualified (6.3.2.1p1)
-        PlaceTy::Scalar(scalar) | PlaceTy::Complex(scalar)
+        PlaceTy::Scalar(scalar) | PlaceTy::Complex(scalar) | PlaceTy::Vector(scalar)
             if scalar.quals().contains(Quals::CONST) =>
         {
             Err(lv
@@ -18693,7 +18987,9 @@ fn check_modifiable(lv: &CheckedPlace) -> Result<CType> {
                 .clone()
                 .into_error(anyhow!("invalid use of incomplete type `{scalar}`")))
         }
-        PlaceTy::Scalar(scalar) | PlaceTy::Complex(scalar) => Ok(scalar.clone()),
+        PlaceTy::Scalar(scalar) | PlaceTy::Complex(scalar) | PlaceTy::Vector(scalar) => {
+            Ok(scalar.clone())
+        }
         // nor, for a structure or union, complete with a `const` member at
         // any depth
         PlaceTy::Record(ty) => {

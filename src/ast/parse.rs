@@ -302,8 +302,10 @@ impl Parser {
                 (None, first)
             };
             let name = normalize_attr_name(name);
-            let integer_arg = matches!(name.as_str(), "aligned" | "constructor" | "destructor")
-                && matches!(prefix.as_deref(), Some("gnu" | "__gnu__"));
+            let integer_arg = matches!(
+                name.as_str(),
+                "aligned" | "constructor" | "destructor" | "vector_size"
+            ) && matches!(prefix.as_deref(), Some("gnu" | "__gnu__"));
             let args = if self.at(TokenKind::Punct(Punct::LParen)) {
                 if integer_arg {
                     self.parse_integer_attr_args()?
@@ -337,7 +339,10 @@ impl Parser {
             let lo = self.cursor;
             let name = normalize_attr_name(self.parse_gnu_attr_name()?);
             let args = if self.at(TokenKind::Punct(Punct::LParen)) {
-                if matches!(name.as_str(), "aligned" | "constructor" | "destructor") {
+                if matches!(
+                    name.as_str(),
+                    "aligned" | "constructor" | "destructor" | "vector_size"
+                ) {
                     self.parse_integer_attr_args()?
                 } else {
                     self.parse_attr_args()?

@@ -79,6 +79,10 @@ pub enum CType {
     // `Float`, `Double` or `LongDouble`: laid out as an array of two of
     // them, the real part first (6.2.5p13)
     Complex(Box<CType>),
+    // A GNU vector type (`__attribute__((vector_size(N)))`): `count`
+    // elements of the (scalar) element type packed into `bytes` bytes,
+    // laid out like an array of them at that size/alignment.
+    Vector(Box<CType>, u64),
     Ptr(Box<CType>),
     Array(Box<CType>, Option<u64>),
     // A variable length array (6.7.6.2p4): the element count is the value
@@ -141,6 +145,13 @@ pub struct Record {
 pub struct RecordDef {
     pub members: Vec<Member>,
     pub layout: Layout,
+    // The alignment this record demands as a member of another
+    // aggregate: gcc places a >16-byte vector member (or an aggregate
+    // or array of one) at its full size even though the standalone
+    // alignment stays capped at 16, and that full alignment also
+    // governs the enclosing record's padded size. Equals `layout.align`
+    // for records without such members.
+    pub member_align: u64,
     pub flexible: bool,
     pub transparent: bool,
     // `__attribute__((may_alias))` on the definition: accesses through
@@ -792,6 +803,7 @@ impl CType {
                 let part = real.layout()?;
                 Layout { size: 2 * part.size, align: part.align }
             }
+            CType::Vector(_, bytes) => Layout { size: *bytes, align: (*bytes).min(16) },
             // psABI §3.5.7: `{ unsigned gp_offset, fp_offset; void
             // *overflow_arg_area, *reg_save_area; }`
             CType::VaListTag => Layout { size: 24, align: 8 },
@@ -928,6 +940,7 @@ impl CType {
                 | CType::Vla(..)
                 | CType::Record(_)
                 | CType::Enum(_)
+                | CType::Vector(..)
         )
     }
 
@@ -944,10 +957,29 @@ impl CType {
         self.complex_real().is_some()
     }
 
-    /// A structure, union or complex type: a value that is held in storage
-    /// and passed, returned and copied like an aggregate.
+    /// A structure, union, complex or vector type: a value that is held
+    /// in storage and passed, returned and copied like an aggregate.
     pub fn is_agg_value(&self) -> bool {
-        self.record().is_some() || self.is_complex()
+        self.record().is_some() || self.is_complex() || self.is_vector()
+    }
+
+    /// A GNU vector type, if this is one: its element type and byte size.
+    pub fn vector(&self) -> Option<(&CType, u64)> {
+        match self.unqual_top() {
+            CType::Vector(elem, bytes) => Some((elem, *bytes)),
+            _ => None,
+        }
+    }
+
+    pub fn is_vector(&self) -> bool {
+        self.vector().is_some()
+    }
+
+    /// A vector's element count (its byte size over the element size).
+    pub fn vector_count(&self) -> Option<u64> {
+        let (elem, bytes) = self.vector()?;
+        let elem_size = elem.layout()?.size;
+        (elem_size > 0).then_some(bytes / elem_size)
     }
 
     /// A real or complex floating type, or an integer one: an arithmetic
@@ -1021,6 +1053,7 @@ impl CType {
             CType::Atomic(inner) => CType::Atomic(Box::new(inner.erase_quals())),
             CType::Ptr(inner) => CType::Ptr(Box::new(inner.erase_quals())),
             CType::Array(elem, n) => CType::Array(Box::new(elem.erase_quals()), *n),
+            CType::Vector(elem, bytes) => CType::Vector(Box::new(elem.erase_quals()), *bytes),
             CType::Vla(elem, n) => CType::Vla(Box::new(elem.erase_quals()), *n),
             CType::Func(sig) => CType::Func(Box::new(FuncTy {
                 ret: sig.ret.erase_quals(),
@@ -1293,6 +1326,12 @@ impl fmt::Display for CType {
             CType::Float128 => f.write_str("_Float128")?,
             CType::Float16 => f.write_str("_Float16")?,
             CType::Complex(real) => write!(f, "{real} _Complex")?,
+            CType::Vector(elem, bytes) => {
+                let count = elem
+                    .layout()
+                    .map_or(0, |l| if l.size == 0 { 0 } else { *bytes / l.size });
+                write!(f, "__vector({count}) {elem}")?
+            }
             CType::Record(r) => write!(f, "{r}")?,
             CType::Enum(e) => write!(f, "{e}")?,
             CType::VaListTag => f.write_str("__va_list_tag")?,

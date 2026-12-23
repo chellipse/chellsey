@@ -311,6 +311,9 @@ impl ScalarCType {
 pub enum ObjectTy {
     Scalar(ScalarCType),
     Array { elem: Box<CType>, len: u64, layout: Layout },
+    // a GNU vector object: `count` elements of `elem`, stored as its
+    // bytes (like an array of them) with the vector's layout
+    Vector { elem: Box<CType>, count: u64, layout: Layout },
     // a complete structure or union (N3220 6.7.3.2), or a complex object,
     // which is stored like an array of its two parts
     Record { ty: CType, layout: Layout },
@@ -324,6 +327,7 @@ impl ObjectTy {
         match self {
             Self::Scalar(s) => s.to_ctype(),
             Self::Array { elem, len, .. } => CType::Array(elem.clone(), Some(*len)),
+            Self::Vector { elem, layout, .. } => CType::Vector(elem.clone(), layout.size),
             Self::Record { ty, .. } | Self::RuntimeArray(ty) => ty.clone(),
         }
     }
