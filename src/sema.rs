@@ -10066,6 +10066,9 @@ impl Sema {
     // or a spelled path (member/subscript/address-of) into one.
     fn bos_place(&mut self, expr: &Expr) -> Option<BosPlace> {
         match &expr.kind {
+            ExprKind::StrLit { value, enc } => {
+                Self::bos_whole(string_literal_type(value, *enc, self.mode))
+            }
             ExprKind::Ident { name } => match self.scopes.lookup(name)? {
                 ScopeEntry::Obj(id) => Self::bos_whole(self.qual_objs.get(&id)?.clone()),
                 ScopeEntry::Static { ty, .. } => Self::bos_whole(ty.clone()),
@@ -10107,27 +10110,30 @@ impl Sema {
                             (ptr_expr, idx_expr)
                         };
                     let index = self.bos_const(idx_expr)?;
-                    let base = match &ptr_expr.kind {
-                        ExprKind::AddrOf { expr: place_expr } => self.bos_place(place_expr)?,
-                        _ => match self.bos_place(ptr_expr) {
-                            Some(place) => place,
-                            None => match self.bos_ptr(ptr_expr) {
-                                BosPtr::Known { place, .. } => place,
-                                _ => return None,
-                            },
-                        },
+                    // A pointer variable's storage says nothing about the
+                    // object it points to. Follow the pointer expression,
+                    // retaining the array bounds for direct subscripting.
+                    let BosPtr::Known { place, pointee } = self.bos_ptr(ptr_expr) else {
+                        return None;
                     };
-                    let base_ty = base.ty.clone();
-                    if subtract {
-                        return Some(Self::bos_step(base, &base_ty, -(index as i128)));
+                    if !subtract
+                        && matches!(place.ty.unqual_top(), CType::Array(..))
+                        && !matches!(
+                            ptr_expr.kind,
+                            ExprKind::AddrOf { .. }
+                                | ExprKind::Cast { .. }
+                                | ExprKind::Binary { .. }
+                        )
+                    {
+                        return Self::bos_index(place, index);
                     }
-                    match base_ty.unqual_top().clone() {
-                        CType::Array(..) => Self::bos_index(base, index),
-                        // `&obj[i]`: the object itself stepped by its size;
-                        // index zero keeps the place (and its subobject)
-                        _ if index == 0 => Some(base),
-                        _ => Some(Self::bos_step(base, &base_ty, index as i128)),
-                    }
+                    let delta = i128::from(index) * if subtract { -1 } else { 1 };
+                    let place = if delta == 0 {
+                        place
+                    } else {
+                        Self::bos_step(place, &pointee, delta)
+                    };
+                    Some(BosPlace { ty: pointee, ..place })
                 }
                 _ => match self.bos_ptr(inner) {
                     BosPtr::Known { place, .. } => Some(place),
@@ -10153,13 +10159,6 @@ impl Sema {
                 }
                 None => BosPtr::Unknown,
             },
-            ExprKind::StrLit { value, enc } => {
-                let ty = string_literal_type(value, *enc, self.mode);
-                match Self::bos_whole(ty.clone()) {
-                    Some(place) => BosPtr::Known { place, pointee: ty },
-                    None => BosPtr::Unknown,
-                }
-            }
             ExprKind::IntLit { value, .. } if *value == 0 => BosPtr::Null,
             ExprKind::Nullptr => BosPtr::Null,
             ExprKind::Cast { ty: parsed, expr: inner } => {
