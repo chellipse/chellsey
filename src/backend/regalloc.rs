@@ -500,6 +500,93 @@ pub struct VInst {
     pub span: Span,
 }
 
+/// Physical registers reserved for an inline asm site: explicit clobbers,
+/// fixed-register operands, plus enough free GPR/XMM registers to bind
+/// non-fixed operands and stage memory addresses/writebacks.
+pub fn asm_reserved_regs(asm: &crate::types::InlineAsmMeta) -> (RegSet, Vec<Xmm>) {
+    use crate::types::AsmRegClass;
+
+    let mut gpr_mask = asm.clobbers.gpr_mask;
+    let mut xmm_mask = asm.clobbers.xmm_mask;
+    let mut need_byte = 0usize;
+    let mut need_legacy = 0usize;
+    let mut need_any = 0usize;
+    let mut need_xmm = 0usize;
+
+    for op in asm.outputs.iter().chain(&asm.inputs) {
+        if op.constraint.tied_to.is_some() {
+            continue;
+        }
+        match op.constraint.allow_reg {
+            Some(AsmRegClass::Fixed(code)) => gpr_mask |= 1u16 << code,
+            Some(AsmRegClass::ByteGpr) => need_byte += 1,
+            Some(AsmRegClass::LegacyGpr) => need_legacy += 1,
+            Some(AsmRegClass::AnyGpr) => need_any += 1,
+            Some(AsmRegClass::Xmm) => need_xmm += 1,
+            None if op.is_addr => need_any += 1,
+            None => {}
+        }
+    }
+    if !asm.outputs.is_empty() {
+        // Reserve one scratch GPR for writeback / pointer materialization.
+        need_any += 1;
+    }
+
+    let mut take_from = |candidates: &[u8], count: usize| {
+        let mut rem = count;
+        for &code in candidates {
+            if rem == 0 {
+                break;
+            }
+            if gpr_mask & (1u16 << code) == 0 {
+                gpr_mask |= 1u16 << code;
+                rem -= 1;
+            }
+        }
+    };
+    take_from(&[0, 1, 2, 3], need_byte);
+    take_from(&[0, 1, 2, 6, 7, 3], need_legacy);
+    take_from(&[0, 1, 2, 6, 7, 8, 9, 10, 11, 3, 12, 13, 14, 15], need_any);
+
+    let mut rem_xmm = need_xmm;
+    for code in 0u8..8 {
+        if rem_xmm == 0 {
+            break;
+        }
+        if xmm_mask & (1u16 << code) == 0 {
+            xmm_mask |= 1u16 << code;
+            rem_xmm -= 1;
+        }
+    }
+
+    let mut gprs = RegSet::EMPTY;
+    for r in Reg::ALL {
+        if gpr_mask & (1u16 << r.code()) != 0 {
+            gprs = gprs.union(r);
+        }
+    }
+    let xmms: Vec<Xmm> = Xmm::ALL
+        .into_iter()
+        .filter(|x| xmm_mask & (1u16 << x.code()) != 0)
+        .collect();
+    (gprs, xmms)
+}
+
+/// Union of callee-saved GPRs clobbered or reserved by inline asm in `vfunc`.
+pub fn asm_callee_saved(vfunc: &VFunc) -> RegSet {
+    let mut saved = RegSet::EMPTY;
+    for inst in vfunc.blocks.iter().flat_map(|b| &b.insts) {
+        if let VInstKind::InlineAsm { asm, .. } = &inst.kind {
+            for r in asm_reserved_regs(asm).0.iter() {
+                if matches!(r, Reg::Rbx | Reg::R12 | Reg::R13 | Reg::R14 | Reg::R15) {
+                    saved = saved.union(r);
+                }
+            }
+        }
+    }
+    saved
+}
+
 impl VInst {
     // The virtual register this instruction defines, if any.
     pub fn dst(&self) -> Option<VReg> {
@@ -619,6 +706,7 @@ impl VInst {
                 RegSet::from_regs(&[Reg::Rax, Reg::Rcx, Reg::Rdx])
             }
             VInstKind::AtomicFence { .. } => RegSet::EMPTY,
+            VInstKind::InlineAsm { asm, .. } => asm_reserved_regs(asm).0,
             _ => RegSet::from_regs(&[Reg::Rax, Reg::Rcx]),
         }
     }
@@ -1424,6 +1512,7 @@ fn vintervals_pc(
     };
     let mut call_points: Vec<usize> = Vec::new();
     let mut clobbers_at: Vec<(usize, RegSet)> = Vec::new();
+    let mut asm_at: Vec<(usize, RegSet, Vec<Xmm>)> = Vec::new();
     // precolored param slots: last load point + load destinations per slot
     let mut pc_loads: HashMap<u32, (usize, Vec<VReg>)> = precolored
         .iter()
@@ -1468,6 +1557,10 @@ fn vintervals_pc(
                 | VInstKind::AtomicLoad { .. }
                 | VInstKind::IBin { ty: Type::I128, .. }
                 | VInstKind::ICmp { ty: Type::I128, .. } => clobbers_at.push((p, inst.clobbers())),
+                VInstKind::InlineAsm { asm, .. } => {
+                    let (gprs, xmms) = asm_reserved_regs(asm);
+                    asm_at.push((p, gprs, xmms));
+                }
                 _ => {}
             }
         }
@@ -1526,11 +1619,26 @@ fn vintervals_pc(
                 call_points.get(i).is_some_and(|&p| p < e)
             });
             let mut forbid = RegSet::EMPTY;
+            let mut forbid_xmm: Vec<Xmm> = Vec::new();
             for &(s, e) in &segs {
                 let i = clobbers_at.partition_point(|&(p, _)| p <= s);
                 for &(_, regs) in clobbers_at[i..].iter().take_while(|&&(p, _)| p < e) {
                     for r in regs.iter() {
                         forbid = forbid.union(r);
+                    }
+                }
+                // Inline asm forbids its reserved registers for every interval
+                // overlapping the asm point (`s <= p <= e`), including inputs
+                // that die at `p`, so binding operands cannot create cycles.
+                let j = asm_at.partition_point(|&(p, _, _)| p < s);
+                for (_, regs, xmms) in asm_at[j..].iter().take_while(|(p, _, _)| *p <= e) {
+                    for r in regs.iter() {
+                        forbid = forbid.union(r);
+                    }
+                    for &x in xmms {
+                        if !forbid_xmm.contains(&x) {
+                            forbid_xmm.push(x);
+                        }
                     }
                 }
             }
@@ -1550,7 +1658,7 @@ fn vintervals_pc(
                 weight,
                 cross_call,
                 forbid,
-                forbid_xmm: Vec::new(),
+                forbid_xmm,
             }
         })
         .collect();
@@ -1986,6 +2094,9 @@ pub fn linear_scan(vfunc: &VFunc, opts: &ScanOpts) -> Assignment {
             }
         }
     }
+    for r in asm_callee_saved(vfunc).iter() {
+        callee_saved = callee_saved.union(r);
+    }
     Assignment { locs, scalar_spills, wide_spills, callee_saved }
 }
 
@@ -2265,6 +2376,11 @@ pub fn check_assignment(
                     clobbered.push(AllocLoc::Gpr(r));
                 }
                 for x in Xmm::ALL {
+                    clobbered.push(AllocLoc::Xmm(x));
+                }
+            }
+            if let VInstKind::InlineAsm { asm, .. } = &inst.kind {
+                for x in asm_reserved_regs(asm).1 {
                     clobbered.push(AllocLoc::Xmm(x));
                 }
             }
@@ -3236,5 +3352,43 @@ mod tests {
                 "cmpxchg clobber of {clob:?} must be caught"
             );
         }
+    }
+
+    #[test]
+    fn inline_asm_forbids_clobbers_and_records_callee_saved() {
+        use crate::types::{AsmClobbers, InlineAsmMeta};
+        let meta = InlineAsmMeta {
+            template: "nop".into(),
+            extended: true,
+            volatile: true,
+            inline: false,
+            outputs: vec![],
+            inputs: vec![],
+            clobbers: AsmClobbers {
+                memory: false,
+                cc: false,
+                // r8 (8) and rbx (3, callee-saved)
+                gpr_mask: (1 << 8) | (1 << 3),
+                xmm_mask: 1 << 2,
+            },
+        };
+        let f = vfn(vec![VBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![
+                ibin(vr(0), VOperand::Const(1)),
+                vinst(VInstKind::InlineAsm {
+                    asm: Box::new(meta),
+                    args: vec![VOperand::Reg(vr(0))],
+                }),
+                ibin(vr(1), VOperand::Reg(vr(0))),
+            ],
+            term: VTerm::Ret(Some(VOperand::Reg(vr(1)))),
+        }]);
+        let assign = linear_scan(&f, &ScanOpts::default_pools());
+        assert_ne!(assign.locs[&vr(0)], AllocLoc::Gpr(Reg::R8));
+        assert_ne!(assign.locs[&vr(0)], AllocLoc::Gpr(Reg::Rbx));
+        assert!(assign.callee_saved.contains(Reg::Rbx));
+        assert!(check_assignment(&f, &assign, &FoldPlan::empty(), &[]).is_ok());
     }
 }

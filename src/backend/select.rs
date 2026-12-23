@@ -1894,6 +1894,7 @@ fn precolored_slots(
                         | VInstKind::VaArg { .. }
                         | VInstKind::IBin { ty: Type::I128, .. }
                         | VInstKind::ICmp { ty: Type::I128, .. }
+                        | VInstKind::InlineAsm { .. }
                 )
             })
     });
@@ -1960,7 +1961,7 @@ fn select_function_vcfg<C: CallConv<Reg = Reg>>(
             let (homes, spills) = plan_value_homes(func, !func.calls_returns_twice(decls), || {
                 diag(&func.span, "stack frame too large (over 2 GiB)")
             })?;
-            (homes, spills, RegSet::EMPTY)
+            (homes, spills, super::regalloc::asm_callee_saved(vfunc))
         }
     };
     // one more eightbyte breaks cycles of edge copies, where edges pass values
