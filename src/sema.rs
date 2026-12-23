@@ -1252,6 +1252,11 @@ pub struct Sema {
     // survives dead-code elimination, so those diagnostics (only)
     // suppress here; other diagnostics are front-end and still fire.
     dead: usize,
+    // A `fallthrough` attribute statement seen as the last statement
+    // of a nested block: validation defers to the enclosing block,
+    // where the next sibling must be a `case`/`default` label
+    // (gcc accepts the bare-block form sqlite uses).
+    fallthrough_pending: Option<Span>,
     // Inside a `(void)` cast: a discarded `nodiscard` call there is
     // explicitly silenced, as gcc does.
     nodiscard_suppress: usize,
@@ -7683,6 +7688,24 @@ impl Sema {
                     let mut iter = stmts.into_iter().peekable();
                     let mut flow_dead = false;
                     while let Some(stmt) = iter.next() {
+                        if this.fallthrough_pending.is_some() {
+                            if matches!(
+                                stmt.kind,
+                                StmtKind::Label {
+                                    kind: ast::LabelKind::Case(_)
+                                        | ast::LabelKind::CaseRange(_, _)
+                                        | ast::LabelKind::Default,
+                                    ..
+                                }
+                            ) {
+                                this.fallthrough_pending = None;
+                            } else {
+                                let pend = this.fallthrough_pending.take().unwrap();
+                                return Err(pend.into_error(anyhow!(
+                                    "`fallthrough` attribute must directly precede a `case` or `default` label"
+                                )));
+                            }
+                        }
                         if matches!(stmt.kind, StmtKind::Label { .. }) {
                             flow_dead = false;
                         }
@@ -7709,6 +7732,14 @@ impl Sema {
                                 })
                             );
                             if next_is_label && this.in_switch() {
+                                this.check_attrs(&stmt.attrs)?;
+                                out.push(checked::Stmt::empty(stmt.span));
+                                continue;
+                            }
+                            if iter.peek().is_none() && this.in_switch() {
+                                // Last in this block: defer to the
+                                // enclosing block's next sibling.
+                                this.fallthrough_pending = Some(stmt.span.clone());
                                 this.check_attrs(&stmt.attrs)?;
                                 out.push(checked::Stmt::empty(stmt.span));
                                 continue;
@@ -8017,6 +8048,9 @@ impl Sema {
         }));
         let body = self.check_stmt(body, func, ret);
         self.cf.pop();
+        // A fallthrough as the switch body's last statement has no
+        // following label; gcc accepts it silently.
+        self.fallthrough_pending = None;
         Ok(checked::Stmt::switch(id, disc, body?, span))
     }
 
