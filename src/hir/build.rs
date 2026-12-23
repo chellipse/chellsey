@@ -16,12 +16,12 @@ use crate::checked::{
     self, AggExpr, AggExprKind, ArrayInit, AtomicCmpXchgOp, AtomicDesired, AtomicFetchOp,
     AtomicRmwChecked, AtomicVoid, BreakTarget, CallArg, CheckedFuncTy, ComplexExpr, ComplexKind,
     ComplexOperand, ForInit, InitValue, IntUnOp, LabelInfo, LabelKind,
-    LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, ParamTy, Place, PlaceKind, PtrStepDir,
-    ScalarTy, Stmt, StmtKind, SyncCmpXchgOp, UpdateOp, UpdateYield, ValExpr, ValExprKind, ValueTy,
-    VoidExpr, VoidExprKind, complex_layout,
+    LocalDecl as CheckedLocalDecl, LocalKind, LogicOp, OverflowExpr, OverflowTarget, ParamTy,
+    Place, PlaceKind, PtrStepDir, ScalarTy, Stmt, StmtKind, SyncCmpXchgOp, UpdateOp, UpdateYield,
+    ValExpr, ValExprKind, ValueTy, VoidExpr, VoidExprKind, complex_layout,
 };
 use crate::diagnostic::Span;
-use crate::types::{AggBytes, AtomicFenv, BitField, FxHashMap, Id, RelocTarget};
+use crate::types::{AggBytes, AtomicFenv, BitField, FxHashMap, Id, OverflowOp, RelocTarget};
 use crate::types::{LoopId, ObjId, SwitchId};
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
@@ -1363,6 +1363,139 @@ impl<'a> FnGen<'a> {
         Value::Temp(dst)
     }
 
+    fn emit_int_cmp(
+        &mut self,
+        items: &mut Vec<Item>,
+        pred: IPred,
+        lhs: Value,
+        rhs: Value,
+        ty: Type,
+        span: &Span,
+    ) -> Value {
+        let dst = self.new_temp();
+        self.emit(items, InstKind::ICmp { dst, pred, lhs, rhs, ty }, span);
+        Value::Temp(dst)
+    }
+
+    fn overflow_type_effect(&mut self, items: &mut Vec<Item>, expr: &ValExpr) {
+        match expr.kind() {
+            ValExprKind::Convert(inner) if !inner.ty().is_float() => {
+                self.overflow_type_effect(items, inner);
+            }
+            ValExprKind::Load(place) if !place.volatile() && !place.atomic() => {
+                self.place(items, place, expr.span());
+            }
+            _ => {
+                self.val(items, expr);
+            }
+        }
+    }
+
+    fn lower_overflow(&mut self, items: &mut Vec<Item>, expr: &OverflowExpr, span: &Span) -> Value {
+        let [lhs, rhs] = &expr.args;
+        // Integer values are already canonical in 64 bits: signed inputs
+        // are sign-extended, and unsigned inputs are zero-extended.
+        let a = self.val(items, lhs);
+        let b = self.val(items, rhs);
+        let (bits, signed, store) = match &expr.target {
+            OverflowTarget::Store { place, ty } => {
+                let dest = self.place(items, place, span);
+                (
+                    ty.bits(),
+                    ty.is_signed(),
+                    Some((dest, place.volatile(), *ty)),
+                )
+            }
+            OverflowTarget::Test { bits, signed, effect } => {
+                if let Some(effect) = effect {
+                    self.overflow_type_effect(items, effect);
+                }
+                (*bits, *signed, None)
+            }
+        };
+        let wide = ScalarTy::Int(IntTy::ULong);
+        let bin = |this: &mut Self, items: &mut Vec<Item>, op, l, r| {
+            this.emit_int_bin(items, op, l, r, wide, span)
+        };
+        let cmp = |this: &mut Self, items: &mut Vec<Item>, pred, l, r| {
+            this.emit_int_cmp(items, pred, l, r, Type::I64, span)
+        };
+        let zero = Value::Const(0);
+        let shift = |n| Value::Const(i64::from(n));
+        let hi_a = if lhs.ty().is_signed() {
+            bin(self, items, IBinOp::AShr, a, shift(63))
+        } else {
+            zero
+        };
+        let hi_b = if rhs.ty().is_signed() {
+            bin(self, items, IBinOp::AShr, b, shift(63))
+        } else {
+            zero
+        };
+        let op = expr.op.bin_op();
+        let low = bin(self, items, op, a, b);
+        let overflow = if expr.op == OverflowOp::Mul {
+            // Work with unsigned magnitudes, including abs(INT64_MIN).
+            // Compare against limit / |b| to avoid an overflowing product.
+            let a_mag = bin(self, items, IBinOp::Xor, a, hi_a);
+            let a_mag = bin(self, items, IBinOp::Sub, a_mag, hi_a);
+            let b_mag = bin(self, items, IBinOp::Xor, b, hi_b);
+            let b_mag = bin(self, items, IBinOp::Sub, b_mag, hi_b);
+            let neg = bin(self, items, IBinOp::Xor, hi_a, hi_b);
+            let max = Value::Const(((1u128 << (bits - u32::from(signed))) - 1) as i64);
+            let limit = if signed {
+                bin(self, items, IBinOp::Sub, max, neg)
+            } else {
+                let nonnegative = bin(self, items, IBinOp::Xor, neg, Value::Const(-1));
+                bin(self, items, IBinOp::And, max, nonnegative)
+            };
+            let is_zero = cmp(self, items, IPred::Eq, b_mag, zero);
+            let divisor = bin(self, items, IBinOp::Or, b_mag, is_zero);
+            let threshold = bin(self, items, IBinOp::UDiv, limit, divisor);
+            let too_large = cmp(self, items, IPred::UGt, a_mag, threshold);
+            let nonzero = cmp(self, items, IPred::Ne, b_mag, zero);
+            bin(self, items, IBinOp::And, too_large, nonzero)
+        } else {
+            // Compute the high word using unsigned carry / borrow, then
+            // compare both words with the extended destination value.
+            let carry = if expr.op == OverflowOp::Add {
+                cmp(self, items, IPred::ULt, low, a)
+            } else {
+                cmp(self, items, IPred::ULt, a, b)
+            };
+            let high = bin(self, items, op, hi_a, hi_b);
+            let high = bin(self, items, op, high, carry);
+            let wrapped = if bits == 64 {
+                low
+            } else {
+                let n = shift(64 - bits);
+                let left = bin(self, items, IBinOp::Shl, low, n);
+                let right = if signed { IBinOp::AShr } else { IBinOp::LShr };
+                bin(self, items, right, left, n)
+            };
+            let extended = if signed {
+                bin(self, items, IBinOp::AShr, wrapped, shift(63))
+            } else {
+                zero
+            };
+            let low_diff = cmp(self, items, IPred::Ne, low, wrapped);
+            let high_diff = cmp(self, items, IPred::Ne, high, extended);
+            bin(self, items, IBinOp::Or, low_diff, high_diff)
+        };
+        if let Some((dest, volatile, ty)) = store {
+            let low = self.convert(items, low, wide, ScalarTy::Int(ty), span);
+            self.write_place(
+                items,
+                &dest,
+                low,
+                ScalarTy::Int(ty).machine_ty(),
+                volatile,
+                span,
+            );
+        }
+        cmp(self, items, IPred::Ne, overflow, zero)
+    }
+
     /// The element-scaled byte offset for pointer arithmetic: the index's
     /// canonical 64-bit form is its mathematical value, so scaling is a plain
     /// full-width multiply.
@@ -2161,14 +2294,9 @@ impl<'a> FnGen<'a> {
             ValExprKind::Cmp { pred, lhs, rhs } => {
                 let l = self.val(items, lhs);
                 let r = self.val(items, rhs);
-                let dst = self.new_temp();
-                self.emit(
-                    items,
-                    InstKind::ICmp { dst, pred: *pred, lhs: l, rhs: r, ty: lhs.ty().machine_ty() },
-                    span,
-                );
-                Value::Temp(dst)
+                self.emit_int_cmp(items, *pred, l, r, lhs.ty().machine_ty(), span)
             }
+            ValExprKind::Overflow(expr) => self.lower_overflow(items, expr, span),
             ValExprKind::Logic { op, lhs, rhs } => {
                 self.lower_short_circuit(items, *op, lhs, rhs, ty, span)
             }

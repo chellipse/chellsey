@@ -54,7 +54,7 @@ use crate::ast::{CType, Conv, IntTy, Layout, PTRDIFF};
 use crate::diagnostic::Span;
 use crate::types::{
     AtomicOrder, BitField, DeclId, F80, FBinOp, FPred, FuncId, GlobalId, GlobalInit, IBinOp, IPred,
-    IdTable, LabelId, Linkage, LoopId, ObjId, SwitchId, Type, Visibility,
+    IdTable, LabelId, Linkage, LoopId, ObjId, OverflowOp, SwitchId, Type, Visibility,
 };
 
 /// A scalar value type that can flow through a checked expression
@@ -1750,6 +1750,19 @@ impl ValExpr {
         Self { kind, ty: ScalarTy::Ptr, span }
     }
 
+    pub(crate) fn overflow(
+        op: OverflowOp,
+        args: [ValExpr; 2],
+        target: OverflowTarget,
+        span: Span,
+    ) -> Self {
+        Self {
+            kind: ValExprKind::Overflow(Box::new(OverflowExpr { op, args, target })),
+            ty: ScalarTy::Int(IntTy::Bool),
+            span,
+        }
+    }
+
     pub(crate) fn atomic_load(ptr: ValExpr, ty: ScalarTy, order: AtomicOrder, span: Span) -> Self {
         assert_eq!(ptr.ty(), ScalarTy::Ptr, "AtomicLoad requires a pointer");
         Self {
@@ -1867,6 +1880,7 @@ impl ValExpr {
 
 #[derive(Debug)]
 pub enum ValExprKind {
+    Overflow(Box<OverflowExpr>),
     IntLit(i64),
     FloatLit(f64),
     LongDoubleLit(F80),
@@ -1977,6 +1991,19 @@ pub enum ValExprKind {
         rhs: Box<ComplexOperand>,
         real: ScalarTy,
     },
+}
+
+#[derive(Debug)]
+pub struct OverflowExpr {
+    pub op: OverflowOp,
+    pub args: [ValExpr; 2],
+    pub target: OverflowTarget,
+}
+
+#[derive(Debug)]
+pub enum OverflowTarget {
+    Store { place: Place, ty: IntTy },
+    Test { bits: u32, signed: bool, effect: Option<ValExpr> },
 }
 
 #[derive(Debug)]

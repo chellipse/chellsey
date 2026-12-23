@@ -15,14 +15,15 @@ use crate::ast::{
 use crate::checked::{
     self, AggExpr, AggExprKind, AtomicDesired, AtomicFetchOp, BreakTarget, CallArg, Callee,
     CheckedFuncTy, ComplexKind, ComplexOperand, ForInit, InitValue, IntUnOp, LabelKind, LocalDecl,
-    LogicOp, ObjectTy, ParamTy, Place, PlaceKind, Program, ProgramInfo, PtrStepDir, ScalarCType,
-    ScalarTy, StaticObj, UpdateYield, ValExpr, ValExprKind, ValueTy, VoidExpr, complex_layout,
+    LogicOp, ObjectTy, OverflowTarget, ParamTy, Place, PlaceKind, Program, ProgramInfo, PtrStepDir,
+    ScalarCType, ScalarTy, StaticObj, UpdateYield, ValExpr, ValExprKind, ValueTy, VoidExpr,
+    complex_layout,
 };
 use crate::diagnostic::{DiagOptions, Error, Span, Warning};
 use crate::types::{
     AtomicOrder, BitField, DataChunk, DataReloc, DeclId, F80, FBinOp, FPred, FuncId, FxHashMap,
     FxHashSet, GlobalId, GlobalInit, IBinOp, IPred, Id, IdTable, LabelId, LangMode, Linkage,
-    LoopId, ObjId, RelocTarget, Std, StrEnc, SwitchId,
+    LoopId, ObjId, OverflowOp, RelocTarget, Std, StrEnc, SwitchId,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -557,6 +558,40 @@ fn exact_int(r: i128, ty: IntTy, span: &Span) -> ConstVal {
         ConstVal::Ub(span.clone().into_error(anyhow!(
             "integer overflow in constant expression of type `{ty}`"
         )))
+    }
+}
+
+// The type argument of an overflow predicate contributes only side effects.
+fn overflow_type_has_effects(expr: &ValExpr) -> bool {
+    fn address_has_effects(place: &Place) -> bool {
+        match place.kind() {
+            PlaceKind::Local(_) | PlaceKind::Static(_) => false,
+            PlaceKind::Deref(ptr) => overflow_type_has_effects(ptr),
+            PlaceKind::Member { base, .. } | PlaceKind::BitField { base, .. } => {
+                address_has_effects(base)
+            }
+            PlaceKind::Agg(_) => true,
+        }
+    }
+    match expr.kind() {
+        ValExprKind::Load(place) => {
+            place.volatile() || place.atomic() || address_has_effects(place)
+        }
+        ValExprKind::AddrOf(place) | ValExprKind::ArrayDecay(place) => address_has_effects(place),
+        ValExprKind::IntLit(_) | ValExprKind::FuncAddr(_) => false,
+        ValExprKind::Convert(inner) if !inner.ty().is_float() => overflow_type_has_effects(inner),
+        ValExprKind::IntUn { expr, .. } | ValExprKind::LogNot(expr) => {
+            overflow_type_has_effects(expr)
+        }
+        ValExprKind::IntBin { lhs, rhs, .. }
+        | ValExprKind::Cmp { lhs, rhs, .. }
+        | ValExprKind::Logic { lhs, rhs, .. } => {
+            overflow_type_has_effects(lhs) || overflow_type_has_effects(rhs)
+        }
+        ValExprKind::PtrStep { ptr, index, .. } => {
+            overflow_type_has_effects(ptr) || overflow_type_has_effects(index)
+        }
+        _ => true,
     }
 }
 
@@ -7680,6 +7715,7 @@ impl Sema {
     fn is_builtin_name(name: &str) -> bool {
         Self::library_builtin(name).is_some()
             || Self::int_builtin_spec(name).is_some()
+            || Self::overflow_builtin_spec(name).is_some()
             || matches!(
                 name,
                 "__builtin_expect"
@@ -7710,6 +7746,153 @@ impl Sema {
                 .strip_prefix("__builtin_")
                 .and_then(complex_part_fn)
                 .is_some()
+    }
+
+    fn overflow_builtin_spec(name: &str) -> Option<(OverflowOp, bool, Option<IntTy>)> {
+        let name = name.strip_prefix("__builtin_")?;
+        let (stem, predicate) = if let Some(stem) = name.strip_suffix("_overflow_p") {
+            (stem, true)
+        } else {
+            (name.strip_suffix("_overflow")?, false)
+        };
+        let (op, ty) = match stem {
+            "add" => (OverflowOp::Add, None),
+            "sub" => (OverflowOp::Sub, None),
+            "mul" => (OverflowOp::Mul, None),
+            _ if predicate => return None,
+            _ => {
+                // The typed variants take ordinary function parameter conversions.
+                let (signed, rest) = match stem.as_bytes().split_first()? {
+                    (b's', rest) => (true, rest),
+                    (b'u', rest) => (false, rest),
+                    _ => return None,
+                };
+                let (op, suffix) = match rest {
+                    [b'a', b'd', b'd', suffix @ ..] => (OverflowOp::Add, suffix),
+                    [b's', b'u', b'b', suffix @ ..] => (OverflowOp::Sub, suffix),
+                    [b'm', b'u', b'l', suffix @ ..] => (OverflowOp::Mul, suffix),
+                    _ => return None,
+                };
+                let ty = match suffix {
+                    b"" => IntTy::Int,
+                    b"l" => IntTy::Long,
+                    b"ll" => IntTy::LongLong,
+                    _ => return None,
+                };
+                (op, Some(if signed { ty } else { ty.to_unsigned() }))
+            }
+        };
+        Some((op, predicate, ty))
+    }
+
+    fn check_overflow_builtin(
+        &mut self,
+        name: &str,
+        args: Vec<Expr>,
+        op: OverflowOp,
+        predicate: bool,
+        param: Option<IntTy>,
+        span: &Span,
+    ) -> Result<CheckedOptVal> {
+        let Ok([lhs, rhs, third]) = <[Expr; 3]>::try_from(args) else {
+            return Err(span
+                .clone()
+                .into_error(anyhow!("`{name}` requires three arguments")));
+        };
+        let operand = |this: &mut Self, arg: Expr| {
+            let span = arg.span.clone();
+            if let Some(param) = param {
+                let ty = CType::Int(param);
+                let arg = this.check_val_as(arg, &ty)?;
+                return this.convert_assign(&ty, arg);
+            }
+            let arg = this.check_val(arg)?;
+            if arg.scalar_ty().int().is_none() {
+                return Err(span.into_error(anyhow!("operands to `{name}` must have integer type")));
+            }
+            Ok(arg)
+        };
+        let lhs = operand(self, lhs)?;
+        let rhs = operand(self, rhs)?;
+        let third_span = third.span.clone();
+        let bad_third = || {
+            third_span.clone().into_error(if predicate {
+                anyhow!("third argument to `{name}` must have non-boolean, non-enum integer type")
+            } else {
+                anyhow!("third argument to `{name}` must point to a writable, non-atomic integer other than bool or enum")
+            })
+        };
+        let target = if predicate {
+            let previous = std::mem::replace(&mut self.unevaluated, true);
+            let target_ty = self.generic_ctrl_ty(third.clone());
+            self.unevaluated = previous;
+            let (bits, signed) = match target_ty? {
+                Err(narrow) => (narrow.width, narrow.signed),
+                Ok(ty) => {
+                    let Some(int) = ty.int().filter(|i| *i != IntTy::Bool) else {
+                        return Err(bad_third());
+                    };
+                    if ty.enumeration().is_some() {
+                        return Err(bad_third());
+                    }
+                    (int.bits(), int.is_signed())
+                }
+            };
+            let effect = self.check_val(third)?.val;
+            let effect = overflow_type_has_effects(&effect).then_some(effect);
+            if effect.is_none()
+                && let (ConstVal::Known(a), ConstVal::Known(b)) = (&lhs.const_val, &rhs.const_val)
+            {
+                let exact = |v: i64, ty: ScalarTy| {
+                    if ty.is_signed() {
+                        i128::from(v)
+                    } else {
+                        i128::from(v as u64)
+                    }
+                };
+                let a = exact(*a, lhs.scalar_ty());
+                let b = exact(*b, rhs.scalar_ty());
+                let value = match op {
+                    OverflowOp::Add => Some(a + b),
+                    OverflowOp::Sub => Some(a - b),
+                    // Only the product of two large unsigned values can exceed i128.
+                    OverflowOp::Mul => a.checked_mul(b),
+                };
+                let magnitude = 1i128 << (bits - u32::from(signed));
+                let min = if signed { -magnitude } else { 0 };
+                let overflow = !value.is_some_and(|v| (min..magnitude).contains(&v)) as i64;
+                return Ok(CheckedOptVal::Val(CheckedVal::int(
+                    ValExpr::int_lit(overflow, IntTy::Bool, span.clone()),
+                    ConstVal::Known(overflow),
+                )));
+            }
+            OverflowTarget::Test { bits, signed, effect }
+        } else {
+            let third = self.check_val(third)?;
+            let (ptr, pointee) = if let Some(param) = param {
+                let ty = CType::Int(param);
+                let ptr_ty = CType::Ptr(Box::new(ty.clone()));
+                (self.convert_assign(&ptr_ty, third)?.val, ty)
+            } else {
+                third.into_ptr().map_err(|_| bad_third())?
+            };
+            let Some(ty) = pointee.int().filter(|i| *i != IntTy::Bool) else {
+                return Err(bad_third());
+            };
+            if pointee.enumeration().is_some()
+                || pointee.is_atomic()
+                || pointee.quals().contains(Quals::CONST)
+            {
+                return Err(bad_third());
+            }
+            let mut place = Place::deref(ptr);
+            place.set_volatile(pointee.quals().contains(Quals::VOLATILE));
+            OverflowTarget::Store { place, ty }
+        };
+        Ok(CheckedOptVal::Val(CheckedVal::int(
+            ValExpr::overflow(op, [lhs.val, rhs.val], target, span.clone()),
+            ConstVal::NotIce,
+        )))
     }
 
     // The entity a `__builtin_` call lowers to: the plain function (or the
@@ -7884,6 +8067,9 @@ impl Sema {
         args: Vec<Expr>,
         span: &Span,
     ) -> Result<CheckedOptVal> {
+        if let Some((op, predicate, param)) = Self::overflow_builtin_spec(name) {
+            return self.check_overflow_builtin(name, args, op, predicate, param, span);
+        }
         let arity = |want: usize, args: &[Expr]| -> Result<()> {
             if args.len() != want {
                 return Err(span.clone().into_error(anyhow!(

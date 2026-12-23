@@ -734,6 +734,23 @@ pub enum IBinOp {
     LShr,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverflowOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+impl OverflowOp {
+    pub fn bin_op(self) -> IBinOp {
+        match self {
+            Self::Add => IBinOp::Add,
+            Self::Sub => IBinOp::Sub,
+            Self::Mul => IBinOp::Mul,
+        }
+    }
+}
+
 /// Integer comparison predicates (ME-5). The signed and equality predicates are
 /// produced by lowering in v1; the unsigned orderings arrive with unsigned
 /// types. Result of an `icmp` is a 0/1 `int`.
