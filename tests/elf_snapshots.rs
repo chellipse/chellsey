@@ -324,7 +324,7 @@ fn fortified_glibc_wrappers() {
         ],
     );
     let elf = render_elf(&bytes);
-    for name in ["__memcpy_chk", "__snprintf_chk"] {
+    for name in ["__memcpy_chk", "__strcpy_chk"] {
         assert!(
             elf.contains(&format!("  {name} GLOBAL NOTYPE DEFAULT UNDEF ")),
             "{elf}"

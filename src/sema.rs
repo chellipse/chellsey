@@ -820,6 +820,13 @@ fn chk_spec(
             &[3],
             vec![(3, size)],
         ),
+        "__builtin___stpncpy_chk" => (
+            "__stpncpy_chk",
+            "__builtin_stpncpy",
+            3,
+            &[3],
+            vec![(3, size)],
+        ),
         "__builtin___strcat_chk" => ("__strcat_chk", "__builtin_strcat", 2, &[2], vec![(2, size)]),
         "__builtin___strncat_chk" => (
             "__strncat_chk",
@@ -855,6 +862,20 @@ fn chk_spec(
             3,
             &[2, 3],
             vec![(2, flag), (3, size)],
+        ),
+        "__builtin___vfprintf_chk" => (
+            "__vfprintf_chk",
+            "__builtin_vfprintf",
+            2,
+            &[1, 2],
+            vec![(1, flag), (2, size)],
+        ),
+        "__builtin___vprintf_chk" => (
+            "__vprintf_chk",
+            "__builtin_vprintf",
+            1,
+            &[0, 1],
+            vec![(0, flag), (1, size)],
         ),
         _ => return None,
     })
@@ -9686,6 +9707,30 @@ impl Sema {
                     false,
                 ),
             ),
+            "__builtin_stpncpy" => (
+                "stpncpy",
+                q(
+                    Some(ptr(int(Char))),
+                    vec![ptr(int(Char)), cptr(int(Char)), size.clone()],
+                    false,
+                ),
+            ),
+            "__builtin_vprintf" => (
+                "vprintf",
+                q(
+                    Some(int(Int)),
+                    vec![cptr(int(Char)), ptr(CType::VaListTag)],
+                    false,
+                ),
+            ),
+            "__builtin_vfprintf" => (
+                "vfprintf",
+                q(
+                    Some(int(Int)),
+                    vec![ptr(void.clone()), cptr(int(Char)), ptr(CType::VaListTag)],
+                    false,
+                ),
+            ),
             "__builtin_vsprintf" => (
                 "vsprintf",
                 q(
@@ -9828,12 +9873,15 @@ impl Sema {
                     | "__builtin___strcpy_chk"
                     | "__builtin___stpcpy_chk"
                     | "__builtin___strncpy_chk"
+                    | "__builtin___stpncpy_chk"
                     | "__builtin___strcat_chk"
                     | "__builtin___strncat_chk"
                     | "__builtin___sprintf_chk"
                     | "__builtin___snprintf_chk"
                     | "__builtin___vsprintf_chk"
                     | "__builtin___vsnprintf_chk"
+                    | "__builtin___vfprintf_chk"
+                    | "__builtin___vprintf_chk"
             )
             || name
                 .strip_prefix("__builtin_")
@@ -10003,7 +10051,9 @@ impl Sema {
             | "__builtin___mempcpy_chk"
             | "__builtin___memset_chk"
             | "__builtin_strncpy"
-            | "__builtin___strncpy_chk" => (args.get(2).and_then(|a| self.bos_const(a)), false),
+            | "__builtin___strncpy_chk"
+            | "__builtin_stpncpy"
+            | "__builtin___stpncpy_chk" => (args.get(2).and_then(|a| self.bos_const(a)), false),
             "__builtin_strcpy"
             | "__builtin_stpcpy"
             | "__builtin___strcpy_chk"
@@ -10676,12 +10726,15 @@ impl Sema {
             | "__builtin___strcpy_chk"
             | "__builtin___stpcpy_chk"
             | "__builtin___strncpy_chk"
+            | "__builtin___stpncpy_chk"
             | "__builtin___strcat_chk"
             | "__builtin___strncat_chk"
             | "__builtin___sprintf_chk"
             | "__builtin___snprintf_chk"
             | "__builtin___vsprintf_chk"
-            | "__builtin___vsnprintf_chk" => self.check_chk_builtin(name, args, span),
+            | "__builtin___vsnprintf_chk"
+            | "__builtin___vfprintf_chk"
+            | "__builtin___vprintf_chk" => self.check_chk_builtin(name, args, span),
             "__builtin_prefetch" => {
                 let mut args = args.into_iter();
                 let Some(addr) = args.next() else {

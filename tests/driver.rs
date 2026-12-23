@@ -1403,6 +1403,101 @@ fn predefined_macro_families_match_gcc() {
 }
 
 #[test]
+fn glibc_headers_compile_at_claimed_gnu_version() {
+    // chellsey claims gcc 16.2.0; glibc's headers steer by that claim.
+    // The eight surveyed headers must compile plain and with
+    // _GNU_SOURCE, and a use-probe through the newly exposed
+    // declarations (fortify wrappers, asm renames, _Float128 library
+    // functions) must run correctly.
+    let scratch = Scratch::new("glibc-headers");
+    for header in [
+        "stdio",
+        "stdlib",
+        "string",
+        "math",
+        "pthread",
+        "sys/socket",
+        "unistd",
+        "fcntl",
+    ] {
+        for gnu in [false, true] {
+            scratch.write(
+                "tu.c",
+                &format!("#include <{header}.h>\nint probe(void) {{ return 0; }}\n"),
+            );
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_chellsey"));
+            cmd.args(["-std=gnu17", "-c"])
+                .arg(scratch.0.join("tu.c"))
+                .arg("-o")
+                .arg(scratch.0.join("tu.o"));
+            if gnu {
+                cmd.arg("-D_GNU_SOURCE=1");
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{header}.h gnu={gnu}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    scratch.write(
+        "use.c",
+        r##"
+#define _FORTIFY_SOURCE 3
+#include <stdio.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <math.h>
+int main(void) {
+    char buf[32];
+    sprintf(buf, "%d", 42);
+    char dst[8];
+    strcpy(dst, "hi");
+    int fd = open("/dev/null", 0);
+    if (fd < 0) return 1;
+    pthread_yield();
+    char b[64];
+    int n = 7;
+    double d = 1.5;
+    if (sscanf("7 1.5", "%d %lf", &n, &d) != 2) return 2;
+    if (strfromf128(b, sizeof b, "%f", 1.5q) < 0) return 3;
+    _Float128 x = strtof128("2.5", 0);
+    double s = (double)sinf128(x);
+    printf("%s %s %d %f %f\n", buf, dst, n, d, s);
+    return 0;
+}
+"##,
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .args(["-O2", "-std=gnu17", "-D_GNU_SOURCE=1"])
+        .arg(scratch.0.join("use.c"))
+        .arg("-o")
+        .arg(scratch.0.join("use"))
+        .arg("-lm")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "use-probe compile: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = Command::new(scratch.0.join("use")).output().unwrap();
+    assert!(
+        out.status.success(),
+        "use-probe run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.starts_with("42 hi 7 1.500000 "),
+        "use-probe output: {stdout}"
+    );
+}
+
+#[test]
 fn format_and_nonnull_warnings_agree_with_gcc_over_corpus() {
     // gcc is the oracle: skip cleanly when it is unavailable.
     if Command::new("gcc").arg("--version").output().is_err() {

@@ -126,9 +126,10 @@ const PREDEFINED_NUMBERS: &[(&str, &str)] = &[
 // x86-64-linux-gnu (LP64) target macros gcc predefines, as `#define` lines
 // run over a built-in source before `-D`/`-U` (so they can be undefined or
 // redefined like gcc's). Values match `gcc -dM -E - </dev/null` on that
-// target, except `__GNUC__` and friends: like clang we claim GNU C 4.2.1,
-// the oldest dialect glibc's headers fully support, rather than diverting
-// them down newest-compiler extension paths. `linux`/`unix` (no leading
+// target. `__GNUC__` and friends claim gcc 16.2.0, the reference
+// compiler's version; glibc's newest-compiler paths were surveyed for constructs
+// chellsey lacks before the bump (plans/gnu_version_bump.org in the
+// reference checkout). `linux`/`unix` (no leading
 // underscores) are GNU-mode only, and `__CHAR8_TYPE__` exists only from
 // C23; both are added in `load_root`. The Annex F/G conformance macros
 // are the ones glibc's `<stdc-predef.h>` gives gcc, which preincludes it
@@ -147,9 +148,10 @@ const HOSTED_PREDEF_MACROS: &str = "\
 
 const TARGET_MACROS: &str = "\
 #define __GCC_IEC_559_COMPLEX 2
-#define __GNUC__ 4
+#define __GNUC__ 16
 #define __GNUC_MINOR__ 2
-#define __GNUC_PATCHLEVEL__ 1
+#define __GNUC_PATCHLEVEL__ 0
+#define __VERSION__ \"16.2.0\"
 #define __x86_64__ 1
 #define __x86_64 1
 #define __amd64__ 1
