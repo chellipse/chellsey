@@ -1372,6 +1372,7 @@ pub(super) fn vcfg_eligible(func: &ir::Function, _decl: &FuncDecl) -> bool {
         let term_ok = matches!(
             &block.term,
             Terminator::Ret(_)
+                | Terminator::Unreachable
                 | Terminator::Br(_)
                 | Terminator::CondBr { .. }
                 | Terminator::Switch { .. }
@@ -1584,6 +1585,7 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
             })
         };
         let term = match &block.term {
+            Terminator::Unreachable => VTerm::Unreachable,
             Terminator::Ret(v) => VTerm::Ret(match v {
                 None => None,
                 Some(value) => Some(voperand(value, &classes)?),
@@ -5664,6 +5666,7 @@ impl VFuncSel<'_> {
         code: &mut Vec<MInst>,
     ) -> Result<()> {
         match term {
+            VTerm::Unreachable => code.push(MInst::Ud2),
             VTerm::Ret(v) => {
                 if let Some(v) = v {
                     match self.plan.ret() {

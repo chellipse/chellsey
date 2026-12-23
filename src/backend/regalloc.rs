@@ -728,6 +728,7 @@ impl VInst {
 #[derive(Debug)]
 pub enum VTerm {
     Ret(Option<VOperand>),
+    Unreachable,
     Br(VEdge),
     CondBr {
         cond: VOperand,
@@ -778,7 +779,7 @@ impl VTerm {
             &[VEdge],
             Option<BlockId>,
         ) = match self {
-            Self::Ret(_) => ([None, None], &[], &[], None),
+            Self::Ret(_) | Self::Unreachable => ([None, None], &[], &[], None),
             Self::Br(bb) => ([Some(bb.block), None], &[], &[], None),
             Self::CondBr { then_bb, else_bb, .. } => {
                 ([Some(then_bb.block), Some(else_bb.block)], &[], &[], None)
@@ -805,7 +806,7 @@ impl VTerm {
             &[VEdge],
             Option<&VEdge>,
         ) = match self {
-            Self::Ret(_) => ([None, None], &[], &[], None),
+            Self::Ret(_) | Self::Unreachable => ([None, None], &[], &[], None),
             Self::Br(bb) => ([Some(bb), None], &[], &[], None),
             Self::CondBr { then_bb, else_bb, .. } => {
                 ([Some(then_bb), Some(else_bb)], &[], &[], None)
@@ -829,7 +830,7 @@ impl VTerm {
     pub fn uses(&self) -> impl Iterator<Item = &VOperand> {
         let (own, extra): (Option<&VOperand>, &[VOperand]) = match self {
             Self::Ret(v) => (v.as_ref(), &[]),
-            Self::Br(_) => (None, &[]),
+            Self::Br(_) | Self::Unreachable => (None, &[]),
             Self::CondBr { cond, .. }
             | Self::Switch { scrut: cond, .. }
             | Self::IndirectBr { target: cond, .. } => (Some(cond), &[]),
@@ -996,6 +997,7 @@ impl fmt::Display for VTerm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ret(None) => f.write_str("ret void"),
+            Self::Unreachable => f.write_str("unreachable"),
             Self::Ret(Some(v)) => write!(f, "ret {v}"),
             Self::Br(bb) => write!(f, "br {bb}"),
             Self::CondBr { cond, then_bb, else_bb } => {

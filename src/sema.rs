@@ -3571,6 +3571,7 @@ impl Sema {
                             | "noclone"
                             | "no_icf"
                             | "flatten"
+                            | "noreturn"
                     ) && !matches!(attr.args, ast::AttrArgs::None | ast::AttrArgs::Empty)))
             {
                 return Err(attr.span.clone().into_error(anyhow!(
@@ -4112,6 +4113,11 @@ impl Sema {
             || Self::has_gnu_attr(&header.func_attrs, "noipa");
         func.emission.flatten |= Self::has_gnu_attr(&header.attrs, "flatten")
             || Self::has_gnu_attr(&header.func_attrs, "flatten");
+        func.emission.noreturn |=
+            header.func_specs.noreturn
+                || header.attrs.iter().chain(&header.func_attrs).any(|a| {
+                    Self::is_gnu_attr(a, "noreturn") || a.standard_name() == Some("noreturn")
+                });
         if func.deprecated.is_none() {
             func.deprecated = Self::deprecated_attr(&header.attrs, &header.func_attrs);
         }
@@ -9278,7 +9284,15 @@ impl Sema {
                     None => Ok(body.unwrap_or_else(|| checked::Stmt::empty(span))),
                 }
             }
-            StmtKind::Return(expr) => self.check_return(expr, ret, span),
+            StmtKind::Return(expr) => {
+                if self.info.funcs()[func].emission.noreturn {
+                    self.warn(
+                        span.clone(),
+                        "function declared `noreturn` has a return statement",
+                    );
+                }
+                self.check_return(expr, ret, span)
+            }
             StmtKind::Asm(asm) => self.check_asm_stmt(asm, span),
             StmtKind::Empty => Ok(checked::Stmt::empty(span)),
         }

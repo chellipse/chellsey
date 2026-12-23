@@ -12,7 +12,23 @@ use super::types::*;
 use crate::hir;
 
 pub fn lower(prog: hir::Program) -> Program {
-    let funcs = prog.funcs.iter().map(function).collect();
+    let funcs = prog.funcs.iter().map(|f| {
+        let mut f = function(f);
+        let mut cut = false;
+        for block in &mut f.blocks {
+            let stop = block.insts.iter().position(|inst| matches!(&inst.kind,
+                InstKind::Call { callee: Callee::Direct(id, _), .. } if prog.decls[*id].emission.noreturn));
+            if let Some(stop) = stop {
+                block.insts.truncate(stop + 1);
+                block.term = Terminator::Unreachable;
+                cut = true;
+            }
+        }
+        if cut {
+            super::analysis::remove_unreachable(&mut f);
+        }
+        f
+    }).collect();
     Program {
         decls: prog.decls,
         globals: prog.globals,

@@ -655,7 +655,7 @@ impl Sccp {
         let term = &func.blocks[b].term;
         // `None`: every edge; `Some(k)`: only edge k (or none, past the end)
         let only: Option<usize> = match term {
-            Terminator::Ret(_) => return,
+            Terminator::Ret(_) | Terminator::Unreachable => return,
             Terminator::Br(_) | Terminator::IndirectBr { .. } | Terminator::AsmGoto { .. } => None,
             Terminator::CondBr { cond, .. } => match lat_of(cond, &self.lat) {
                 Lat::Top => return,
@@ -1186,7 +1186,7 @@ pub(super) fn dce(func: &mut Function) {
         }
         match &block.term {
             Terminator::Ret(v) => v.iter().for_each(|v| mark(v, &mut live, &mut work)),
-            Terminator::Br(_) => {}
+            Terminator::Br(_) | Terminator::Unreachable => {}
             Terminator::CondBr { cond, .. }
             | Terminator::Switch { scrut: cond, .. }
             | Terminator::IndirectBr { target: cond, .. } => mark(cond, &mut live, &mut work),

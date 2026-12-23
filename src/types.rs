@@ -2085,6 +2085,7 @@ pub struct EmissionAttrs {
     pub common: Option<bool>,
     pub tls_model: Option<TlsModel>,
     pub flatten: bool,
+    pub noreturn: bool,
     pub function_align: Option<u64>,
     pub temperature: Option<FunctionTemperature>,
 }

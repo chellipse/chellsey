@@ -670,6 +670,7 @@ impl BlockCall {
 #[derive(Debug, Clone)]
 pub enum Terminator {
     Ret(Option<Value>),
+    Unreachable,
     Br(BlockCall),
     CondBr {
         cond: Value,
@@ -749,7 +750,7 @@ impl Terminator {
             &[BlockCall],
             Option<&BlockCall>,
         ) = match self {
-            Terminator::Ret(_) => ([None, None], &[], &[], None),
+            Terminator::Ret(_) | Terminator::Unreachable => ([None, None], &[], &[], None),
             Terminator::Br(edge) => ([Some(edge), None], &[], &[], None),
             Terminator::CondBr { then_bb, else_bb, .. } => {
                 ([Some(then_bb), Some(else_bb)], &[], &[], None)
@@ -776,7 +777,7 @@ impl Terminator {
             &mut [BlockCall],
             Option<&mut BlockCall>,
         ) = match self {
-            Terminator::Ret(_) => ([None, None], &mut [], &mut [], None),
+            Terminator::Ret(_) | Terminator::Unreachable => ([None, None], &mut [], &mut [], None),
             Terminator::Br(edge) => ([Some(edge), None], &mut [], &mut [], None),
             Terminator::CondBr { then_bb, else_bb, .. } => {
                 ([Some(then_bb), Some(else_bb)], &mut [], &mut [], None)
@@ -802,7 +803,7 @@ impl Terminator {
     pub fn uses(&self) -> impl Iterator<Item = &Value> {
         let (own, extra): (Option<&Value>, &[Value]) = match self {
             Terminator::Ret(v) => (v.as_ref(), &[]),
-            Terminator::Br(_) => (None, &[]),
+            Terminator::Br(_) | Terminator::Unreachable => (None, &[]),
             Terminator::CondBr { cond, .. }
             | Terminator::Switch { scrut: cond, .. }
             | Terminator::IndirectBr { target: cond, .. } => (Some(cond), &[]),
@@ -827,6 +828,7 @@ impl Terminator {
             Option<&mut BlockCall>,
         ) = match self {
             Terminator::Ret(v) => (v.as_mut(), &mut [], [None, None], &mut [], &mut [], None),
+            Terminator::Unreachable => (None, &mut [], [None, None], &mut [], &mut [], None),
             Terminator::Br(edge) => (None, &mut [], [Some(edge), None], &mut [], &mut [], None),
             Terminator::CondBr { cond, then_bb, else_bb } => (
                 Some(cond),
@@ -1229,6 +1231,7 @@ impl fmt::Display for Terminator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Terminator::Ret(None) => f.write_str("ret void"),
+            Terminator::Unreachable => f.write_str("unreachable"),
             Terminator::Ret(Some(v)) => write!(f, "ret {v}"),
             Terminator::Br(bb) => write!(f, "br {bb}"),
             Terminator::CondBr { cond, then_bb, else_bb } => {

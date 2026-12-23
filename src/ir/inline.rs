@@ -359,7 +359,7 @@ fn body_cost(func: &Function) -> usize {
         _ => 1,
     };
     let term = |term: &Terminator| match term {
-        Terminator::Ret(_) | Terminator::Br(_) => 0,
+        Terminator::Ret(_) | Terminator::Br(_) | Terminator::Unreachable => 0,
         Terminator::CondBr { .. } => 1,
         Terminator::Switch { cases, .. } => cases.len(),
         Terminator::IndirectBr { targets, .. } => targets.len(),

@@ -97,6 +97,7 @@ fn function_symbols(
                 }
                 let used = symbol.emission.used || sig.emission.used;
                 let flatten = symbol.emission.flatten || sig.emission.flatten;
+                let noreturn = symbol.emission.noreturn || sig.emission.noreturn;
                 let function_align = symbol
                     .emission
                     .function_align
@@ -115,6 +116,7 @@ fn function_symbols(
                 symbol.emission.symvers = symvers;
                 symbol.emission.used = used;
                 symbol.emission.flatten = flatten;
+                symbol.emission.noreturn = noreturn;
                 symbol.emission.function_align = function_align;
                 symbol.emission.temperature = temperature;
                 symbol.weak = weak;
