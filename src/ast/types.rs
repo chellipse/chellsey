@@ -133,6 +133,28 @@ pub struct RecordDef {
     pub members: Vec<Member>,
     pub layout: Layout,
     pub flexible: bool,
+    pub transparent: bool,
+}
+
+impl RecordDef {
+    // GCC requires the first member and the union to have the same
+    // machine mode. In particular a scalar floating mode never matches
+    // the integer mode of a union of the same size.
+    pub fn can_be_transparent(&self) -> bool {
+        let mut first = &self.members[0].ty;
+        while let Some(r) = first.record()
+            && r.0.kind == RecordKind::Struct
+            && let Some(def) = r.0.def()
+            && let [field] = def.members.as_slice()
+        {
+            first = &field.ty;
+        }
+        first.layout().is_some_and(|l| l.size == self.layout.size)
+            && !matches!(
+                first.unatomic(),
+                CType::Float | CType::Double | CType::LongDouble | CType::Complex(_)
+            )
+    }
 }
 
 /// One member; an anonymous structure or union member has no name and its
@@ -230,7 +252,29 @@ impl Record {
 /// record (`struct node { struct node *next; }`) forms an `Rc` cycle; types
 /// live as long as the compilation, so the cycle is never collected.
 #[derive(Clone)]
-pub struct RecordRef(pub Rc<Record>);
+pub struct RecordRef(pub Rc<Record>, bool);
+
+impl RecordRef {
+    pub fn new(record: Record) -> Self {
+        Self(Rc::new(record), false)
+    }
+
+    pub fn make_transparent(&mut self) -> bool {
+        if self.0.kind != RecordKind::Union
+            || !self.0.def().is_some_and(RecordDef::can_be_transparent)
+        {
+            return false;
+        }
+        self.1 = true;
+        true
+    }
+
+    // A typedef can opt in without changing the tag's other users.
+    // Neither spelling changes the identity of the underlying union.
+    pub fn transparent_union(&self) -> Option<&RecordDef> {
+        self.0.def().filter(|d| d.transparent || self.1)
+    }
+}
 
 impl PartialEq for RecordRef {
     fn eq(&self, other: &Self) -> bool {

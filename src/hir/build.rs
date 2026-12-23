@@ -337,7 +337,20 @@ fn lower_sig(fty: &CheckedFuncTy) -> Signature {
             None => AbiParam::ptr(),
         },
     };
-    let params = fty.params().iter().map(lower).collect();
+    // Transparent unions keep union storage but use their first member's
+    // ABI classification only in fixed parameter positions.
+    let params = fty
+        .params()
+        .iter()
+        .map(|p| {
+            if let ValueTy::Record(ty) = p
+                && let Some(def) = ty.record().and_then(|r| r.transparent_union())
+            {
+                return record_param(&def.members[0].ty, def.layout);
+            }
+            lower(p)
+        })
+        .collect();
     let ret = fty.ret().map(lower);
     Signature { params, ret, variadic: fty.varargs() }
 }
@@ -670,6 +683,15 @@ impl<'a> FnGen<'a> {
     fn agg(&mut self, items: &mut Vec<Item>, e: &AggExpr) -> Value {
         let span = &e.span;
         match e.kind() {
+            AggExprKind::Union(init) => {
+                let layout = e.layout();
+                let slot = self.new_local(
+                    Type::Agg { size: layout.size as usize, align: layout.align as usize },
+                    false,
+                );
+                self.init_array(items, slot, layout.size, init, span);
+                self.place_addr(items, &HirPlace::Slot(slot), span)
+            }
             AggExprKind::Place(place) => {
                 let p = self.place(items, place, span);
                 let addr = self.place_addr(items, &p, span);

@@ -2575,11 +2575,12 @@ impl Sema {
         let req = RecordLayoutReq {
             align: spec_align,
             packed: Self::has_gnu_attr(&spec.attrs, "packed"),
+            transparent: Self::has_gnu_attr(&spec.attrs, "transparent_union"),
             pack: spec.pack,
         };
         let span = &spec.span;
         let c23 = self.mode.std >= Std::C23;
-        let new = |tag: Option<String>| RecordRef(Rc::new(Record::new(spec.kind, tag, c23)));
+        let new = |tag: Option<String>| RecordRef::new(Record::new(spec.kind, tag, c23));
         let wrong_kind = |tag: &str| {
             span.clone()
                 .into_error(anyhow!("`{tag}` defined as wrong kind of tag"))
@@ -3200,9 +3201,19 @@ impl Sema {
             m.bits = Some(bits);
         }
         let layout = Layout { size: padded, align };
-        record
-            .0
-            .complete(RecordDef { members, layout, flexible: flexible.is_some() });
+        let mut def = RecordDef {
+            members,
+            layout,
+            flexible: flexible.is_some(),
+            transparent: false,
+        };
+        if req.transparent && union {
+            def.transparent = def.can_be_transparent();
+            if !def.transparent {
+                self.warn(span.clone(), "union cannot be made transparent");
+            }
+        }
+        record.0.complete(def);
         Ok(())
     }
 
@@ -3744,6 +3755,8 @@ impl Sema {
             self.resolve_aligned_attrs(&item.ty.attrs)?,
             self.resolve_aligned_attrs(&item.attrs)?,
         );
+        let transparent = Self::has_gnu_attr(&item.ty.attrs, "transparent_union")
+            || Self::has_gnu_attr(&item.attrs, "transparent_union");
         // a block-scope typedef may be variably modified (6.7.8p2)
         let ctx = if self.current_func.is_some() {
             VlaCtx::Block
@@ -3751,7 +3764,20 @@ impl Sema {
             VlaCtx::Constant
         };
         let ty = self.resolve_type_in(ctx, item.ty, &item.span)?;
-        let ty = self.apply_mode_attrs(ty, &item.attrs)?;
+        let mut ty = self.apply_mode_attrs(ty, &item.attrs)?;
+        if transparent {
+            let mut base = &mut ty;
+            while let CType::Qual(_, inner) | CType::Aligned(_, inner) = base {
+                base = inner;
+            }
+            let applied = match base {
+                CType::Record(r) => r.make_transparent(),
+                _ => false,
+            };
+            if !applied {
+                self.warn(item.span.clone(), "`transparent_union` attribute ignored");
+            }
+        }
         let ty = if let Some((req_align, align_span)) = attr_align {
             if matches!(ty.unqual_top(), CType::Func(_) | CType::Void) {
                 return Err(
@@ -9817,7 +9843,10 @@ impl Sema {
             };
             // each argument converts to its parameter's type as if by assignment (6.5.2.2p4)
             if pty.is_agg_value() {
-                let expr = self.check_agg(arg, pty)?;
+                let expr = match pty.record().and_then(RecordRef::transparent_union) {
+                    Some(def) => self.transparent_arg(arg, pty, def)?,
+                    None => self.check_agg(arg, pty)?,
+                };
                 checked_args.push(CallArg::Agg(expr, pty.without_top_quals()));
                 continue;
             }
@@ -9847,6 +9876,62 @@ impl Sema {
                 )))
             }
         }
+    }
+
+    // Only calls admit this conversion. Initialize the selected member
+    // once, preserving its representation even when its ABI class differs
+    // from that of the union's first member.
+    fn transparent_arg(&mut self, arg: Expr, dst: &CType, def: &RecordDef) -> Result<AggExpr> {
+        let span = arg.span.clone();
+        let value = match self.check_maybe_void(arg)? {
+            CheckedOptVal::Agg(a) if a.ty.compatible(dst.unatomic()) => return Ok(a.expr),
+            other => other,
+        };
+        let src = opt_ctype(&value);
+        let npc = matches!(&value, CheckedOptVal::Val(v) if v.is_npc());
+        let mut marginal = None;
+        let member = def.members.iter().find(|m| {
+            if m.is_unnamed_bit_field() {
+                return false;
+            }
+            let ty = m.ty.unqual_top();
+            let CType::Ptr(dp) = ty else {
+                return ty.compatible(src.unqual_top());
+            };
+            if npc {
+                return true;
+            }
+            let Some(sp) = src.pointee() else {
+                return false;
+            };
+            if pointee_assignable(dp.unqual_top(), sp.unqual_top(), true, true) {
+                marginal = Some(*m);
+            }
+            pointee_assignable(dp, sp, true, true)
+        });
+        let m = match (member, marginal) {
+            (Some(m), _) => m,
+            (None, Some(m)) => {
+                self.warn(
+                    span.clone(),
+                    "passing argument discards qualifiers from pointer target type",
+                );
+                m
+            }
+            _ => return Err(span.into_error(incompatible_assign(&src, dst))),
+        };
+        let init = match value {
+            CheckedOptVal::Val(v) => {
+                let val = convert_val(v, m.ty.without_top_quals()).val;
+                match m.bits {
+                    Some(bits) => InitValue::Bits(val, bits),
+                    None => InitValue::Scalar(val),
+                }
+            }
+            CheckedOptVal::Agg(a) => InitValue::Agg(a.expr),
+            CheckedOptVal::Void(_) => unreachable!("no void members"),
+        };
+        Ok(AggExpr::union(init, def.layout, span))
     }
 
     // An argument matched by the `...`: it undergoes the default argument
@@ -11025,7 +11110,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "sysv_abi"
             | "target"
             | "thiscall"
-            | "transparent_union"
             | "vector_size"
             | "warning"
             | "weakref"
@@ -12211,6 +12295,7 @@ fn reject_packed_enum(attrs: &[ast::Attr]) -> Result<()> {
 struct RecordLayoutReq {
     align: Option<(u64, Span)>,
     packed: bool,
+    transparent: bool,
     pack: Option<u64>,
 }
 

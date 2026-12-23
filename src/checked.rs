@@ -2105,6 +2105,11 @@ pub struct AggExpr {
 }
 
 impl AggExpr {
+    pub(crate) fn union(value: InitValue, layout: Layout, span: Span) -> Self {
+        let init = ArrayInit::new(vec![(0, value)], layout.size);
+        Self { kind: AggExprKind::Union(init), layout, span }
+    }
+
     pub(crate) fn place(place: Place, layout: Layout, span: Span) -> Self {
         Self { kind: AggExprKind::Place(place), layout, span }
     }
@@ -2316,6 +2321,7 @@ pub enum ComplexKind {
 
 #[derive(Debug)]
 pub enum AggExprKind {
+    Union(ArrayInit),
     Place(Place),
     Assign { lhs: Place, rhs: Box<AggExpr> },
     Comma { lhs: Box<VoidExpr>, rhs: Box<AggExpr> },

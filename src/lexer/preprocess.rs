@@ -2792,6 +2792,7 @@ impl<'t, 'p> Eval<'t, 'p> {
                     | "nonnull"
                     | "noreturn"
                     | "pure"
+                    | "transparent_union"
                     | "unused"
                     | "used"
                     | "visibility"
