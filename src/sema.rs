@@ -6619,7 +6619,7 @@ impl Sema {
                 };
                 if ty.is_complex() {
                     let zero = self.check_maybe_void(zero)?;
-                    self.init_value(ty, offset, zero, span, &mut rest, out)?;
+                    self.init_value(ty, offset, zero, false, span, &mut rest, out)?;
                     return Ok(1);
                 }
                 out.stores
@@ -6727,8 +6727,9 @@ impl Sema {
             }
             Initializer::Expr(e) => {
                 let span = e.span.clone();
+                let cmp_derived = self.expr_cmp_derived(&e);
                 let value = self.check_maybe_void(e)?;
-                self.init_value(ty, offset, value, &span, rest, out)?;
+                self.init_value(ty, offset, value, cmp_derived, &span, rest, out)?;
             }
         }
         Ok(())
@@ -6839,7 +6840,7 @@ impl Sema {
                 && (into_supported_scalar(cty.clone()).is_ok() || cty.is_complex())
             {
                 let value = self.eval_static_cl_value(&cty, *init, &span)?;
-                return self.init_value(ty, offset, value, &span, rest, out);
+                return self.init_value(ty, offset, value, false, &span, rest, out);
             }
         }
         let mut place = self.compound_place(cty, storage, *init, &span)?;
@@ -6849,7 +6850,7 @@ impl Sema {
             place.prelude = prelude;
         }
         let value = rvalue_conversion(place)?;
-        self.init_value(ty, offset, value, &span, rest, out)
+        self.init_value(ty, offset, value, false, &span, rest, out)
     }
 
     /// A character or wide-character array from a compatible string literal
@@ -6919,12 +6920,19 @@ impl Sema {
         ty: &CType,
         offset: u64,
         value: CheckedOptVal,
+        cmp_derived: bool,
         span: &Span,
         rest: &mut InitItems,
         out: &mut InitBuf,
     ) -> Result<()> {
         match (ty.unatomic(), value) {
-            (CType::Vector(..), CheckedOptVal::Agg(a)) if a.ty.compatible(ty.unatomic()) => {
+            (CType::Vector(..), CheckedOptVal::Agg(a))
+                if a.ty.compatible(ty.unatomic())
+                    || (cmp_derived
+                        && ty.vector().is_some_and(|(_, b)| {
+                            a.ty.vector().is_some_and(|(_, ab)| ab == b)
+                        })) =>
+            {
                 out.clear_subobject(ty, offset);
                 out.stores.push((offset, InitValue::Agg(a.expr)));
             }
@@ -6938,11 +6946,11 @@ impl Sema {
                     .iter()
                     .position(|m| !m.is_unnamed_bit_field())
                     .expect("records have named members");
-                self.init_member_value(ty, offset, first, value, span, rest, out)?;
+                self.init_member_value(ty, offset, first, value, cmp_derived, span, rest, out)?;
                 self.fill_record(ty, offset, first + 1, rest, out)?;
             }
             (CType::Array(elem, Some(len)), value) => {
-                self.init_value(elem, offset, value, span, rest, out)?;
+                self.init_value(elem, offset, value, cmp_derived, span, rest, out)?;
                 self.fill_elided(elem, *len, offset, 1, rest, out)?;
             }
             // a complex object takes an arithmetic value, converted
@@ -7209,6 +7217,7 @@ impl Sema {
         offset: u64,
         index: usize,
         value: CheckedOptVal,
+        cmp_derived: bool,
         span: &Span,
         rest: &mut InitItems,
         out: &mut InitBuf,
@@ -7226,7 +7235,7 @@ impl Sema {
                 out.stores.push((moffset, InitValue::Bits(value, bits)));
                 Ok(())
             }
-            (_, value) => self.init_value(&mty, moffset, value, span, rest, out),
+            (_, value) => self.init_value(&mty, moffset, value, cmp_derived, span, rest, out),
         }
     }
 
@@ -9086,8 +9095,17 @@ impl Sema {
                 src => Ok(to_complex(src, real)),
             };
         }
+        // a vector comparison result converts to any vector type of the
+        // same byte size (gcc); see `expr_cmp_derived`
+        let cmp_derived = self.expr_cmp_derived(&expr);
         let src = match self.check_maybe_void(expr)? {
-            CheckedOptVal::Agg(a) if a.ty.compatible(dst.unatomic()) => {
+            CheckedOptVal::Agg(a)
+                if a.ty.compatible(dst.unatomic())
+                    || (cmp_derived
+                        && dst.vector().is_some_and(|(_, b)| {
+                            a.ty.vector().is_some_and(|(_, ab)| ab == b)
+                        })) =>
+            {
                 return Ok(a.expr);
             }
             other => opt_ctype(&other),
@@ -15008,6 +15026,59 @@ impl Sema {
                 .ok()
                 .and_then(|r| r.ok())
                 .is_some_and(|t| t.is_vector()),
+        };
+        self.warnings.truncate(saved);
+        found
+    }
+
+    // Whether an expression's value is a GNU vector comparison result
+    // (or derived from one by operators gcc propagates the property
+    // through): gcc converts such a value to any vector type of the
+    // same byte size, bitwise, where a plain vector of another type
+    // would not convert. Casts, calls and variables break the property;
+    // a binary operator keeps it from its left operand (or its right
+    // when the left is a scalar broadcast), a conditional keeps it only
+    // when both arms have it, and a scalar comparison never creates it.
+    fn expr_cmp_derived(&mut self, expr: &Expr) -> bool {
+        let saved = self.warnings.len();
+        let found = match &expr.kind {
+            ExprKind::Binary { op, lhs, rhs } => {
+                if is_comparison(*op) {
+                    self.ty_is_vector(lhs) || self.ty_is_vector(rhs)
+                } else if self.ty_is_vector(lhs) {
+                    self.expr_cmp_derived(lhs)
+                } else {
+                    self.expr_cmp_derived(rhs)
+                }
+            }
+            ExprKind::Unary { op: UnOp::Not, .. } => false,
+            ExprKind::Unary { expr, .. } => self.expr_cmp_derived(expr),
+            ExprKind::Comma { rhs, .. } => self.expr_cmp_derived(rhs),
+            ExprKind::Cond { cond, then, els } => {
+                let mid = match then {
+                    Some(then) => then,
+                    None => cond,
+                };
+                self.expr_cmp_derived(mid) && self.expr_cmp_derived(els)
+            }
+            ExprKind::Generic { .. } => match self.resolve_selection(expr.clone()) {
+                Ok(sel) => self.expr_cmp_derived(&sel),
+                Err(_) => false,
+            },
+            ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::Ident { name } if name == "__builtin_choose_expr") => {
+                match self.resolve_selection(expr.clone()) {
+                    Ok(sel) => self.expr_cmp_derived(&sel),
+                    Err(_) => false,
+                }
+            }
+            // shuffle propagates from its source vectors, not its mask
+            ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Ident { name } if name == "__builtin_shuffle") =>
+            {
+                let mut it = args.iter();
+                let first = it.next().is_some_and(|a| self.expr_cmp_derived(a));
+                first || it.next().is_some_and(|a| self.expr_cmp_derived(a))
+            }
+            _ => false,
         };
         self.warnings.truncate(saved);
         found
