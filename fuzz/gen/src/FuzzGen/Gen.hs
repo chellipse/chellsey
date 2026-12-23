@@ -256,6 +256,22 @@ leafInt env k = frequency (filter ((> 0) . fst) choices)
       tn <- genSpelling k
       pure (Expr (TInt k) (Cast (TypeName tn (TInt k)) e))
 
+-- | Replace oversized literal magnitudes by 0 (keeping the literal's
+-- kind). Index expressions in never-evaluated code (untaken switch cases
+-- or if-arms, which the repair pass does not visit) are not wrapped into
+-- range; a huge constant index into a global array makes clang's linker
+-- reject the program (PC-relative relocation out of range, probed), so
+-- generated indices stay small enough to link everywhere. Evaluated
+-- indices are still wrapped by the repair pass as before.
+clampLitMagnitudes :: Target -> Expr -> Expr
+clampLitMagnitudes t = go
+  where
+    go e@(Expr _ node) = case node of
+      Lit s -> case literalTypeOf t s of
+        Just (v, k) | abs v > 1000000 && isLiteralKind k -> lit t k 0
+        _ -> e
+      _ -> withChildren e (map go (children e))
+
 -- | A random index expression for a dimension of length @d@: often a
 -- literal in range, sometimes a loop variable or arbitrary small
 -- expression (the repair pass wraps those into range when needed).
@@ -268,7 +284,7 @@ genDimIndex env d = do
       ((> 0) . fst)
       [ (3, choose (0, d - 1) >>= genLiteralOfValue pureEnv KInt)
       , (if null loopVars then 0 else 3, elements loopVars)
-      , (2, genKind >>= genInt pureEnv {envDepth = min (envDepth pureEnv) 1})
+      , (2, clampLitMagnitudes (envTarget env) <$> (genKind >>= genInt pureEnv {envDepth = min (envDepth pureEnv) 1}))
       ]
 
 genIndex :: Env -> [(String, [Integer])] -> IntKind -> Gen Expr
