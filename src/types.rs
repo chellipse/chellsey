@@ -2617,6 +2617,7 @@ pub struct LangMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Std {
     C89,
+    C99,
     C11,
     C17,
     C23,
@@ -2637,6 +2638,7 @@ impl LangMode {
     pub fn stdc_version(self) -> Option<&'static str> {
         Some(match self.std {
             Std::C89 => return None,
+            Std::C99 => "199901L",
             Std::C11 => "201112L",
             Std::C17 => "201710L",
             Std::C23 => "202311L",
@@ -2658,6 +2660,9 @@ impl FromStr for LangMode {
     fn from_str(s: &str) -> Result<Self, String> {
         let (std, gnu) = match s {
             "gnu89" | "gnu90" => (Std::C89, true),
+            "c89" | "c90" | "iso9899:1990" => (Std::C89, false),
+            "c99" | "c9x" | "iso9899:1999" => (Std::C99, false),
+            "gnu99" | "gnu9x" => (Std::C99, true),
             "c11" | "c1x" | "iso9899:2011" => (Std::C11, false),
             "c17" | "c18" | "iso9899:2017" | "iso9899:2018" => (Std::C17, false),
             "c23" | "c2x" | "iso9899:2024" => (Std::C23, false),
@@ -2666,7 +2671,7 @@ impl FromStr for LangMode {
             "gnu23" | "gnu2x" => (Std::C23, true),
             _ => {
                 return Err(format!(
-                    "unsupported language standard `{s}` (expected c11, c17, c23, gnu89, gnu11, gnu17, or gnu23)"
+                    "unsupported language standard `{s}` (expected c89, c99, c11, c17, c23, gnu89, gnu99, gnu11, gnu17, or gnu23)"
                 ));
             }
         };
@@ -2892,6 +2897,8 @@ mod tests {
         for (s, std, gnu) in [
             ("gnu89", Std::C89, true),
             ("gnu90", Std::C89, true),
+            ("c99", Std::C99, false),
+            ("gnu99", Std::C99, true),
             ("c11", Std::C11, false),
             ("iso9899:2011", Std::C11, false),
             ("c18", Std::C17, false),
@@ -2902,7 +2909,7 @@ mod tests {
             assert_eq!(s.parse(), Ok(LangMode::new(std, gnu)), "{s}");
         }
         assert_eq!(LangMode::default(), "gnu23".parse().unwrap());
-        for bad in ["c99", "c++17", "C11", ""] {
+        for bad in ["c++17", "C11", ""] {
             assert!(bad.parse::<LangMode>().is_err(), "{bad}");
         }
     }
