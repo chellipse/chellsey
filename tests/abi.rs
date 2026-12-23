@@ -3576,3 +3576,234 @@ int main(void) {
         assert_eq!(actual.stderr, expected.stderr, "failed at {opt}");
     }
 }
+
+#[test]
+fn gnu_vector_abi_matches_gcc_in_both_directions() {
+    let scratch = Scratch::new();
+
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let object = scratch.0.join("unit.o");
+    let ours = scratch.0.join("ours");
+    let reference = scratch.0.join("reference");
+
+    fs::write(
+        &chellsey_src,
+        r#"
+#include <stdarg.h>
+
+typedef int v4i __attribute__((vector_size(16)));
+typedef float v4f __attribute__((vector_size(16)));
+typedef double v2d __attribute__((vector_size(16)));
+typedef int v8i __attribute__((vector_size(32)));
+typedef double v4d __attribute__((vector_size(32)));
+
+struct W16 { v4i v; };
+struct W32 { v8i v; };
+struct Mix { int n; v2d d; char c; };
+struct Two { v4i a; v4i b; };
+
+long gcc_many(long i, v4i a, v2d b, v4f c, v4i d, v2d e, v4f f, v4i g, v2d h, v4i k);
+double gcc_sumva(int n, ...);
+int gcc_take8(v8i a, int x);
+v8i gcc_give8(int x);
+
+int call_gcc_all(void) {
+    long m = gcc_many(100, (v4i){1, 2, 3, 4}, (v2d){10, 20}, (v4f){1, 2, 3, 4},
+                      (v4i){5, 6, 7, 8}, (v2d){30, 40}, (v4f){5, 6, 7, 8},
+                      (v4i){9, 10, 11, 12}, (v2d){50, 60}, (v4i){13, 14, 15, 16});
+    if (m != 100 + 2 + 10 + 3 + 8 + 40 + 5 + 11 + 60 + 13) return 1;
+    double s = gcc_sumva(3, (v4i){1, 2, 3, 4}, (v2d){10, 20}, (v4f){1, 2, 3, 4},
+                         (v8i){1, 2, 3, 4, 5, 6, 7, 8});
+    if (s != 3 + 10 + 3 + 8) return 2;
+    if (gcc_take8((v8i){1, 2, 3, 4, 5, 6, 7, 8}, 100) != 108) return 3;
+    v8i g8 = gcc_give8(20);
+    if (g8[0] != 20 || g8[7] != 27) return 4;
+    return 0;
+}
+
+int ch_take4(v4i a, int x) { return a[0] + a[3] * 10 + x; }
+v4i ch_give4(int x) { v4i r = {x, x + 1, x + 2, x + 3}; return r; }
+float ch_takef(v4f a, float x) { return a[1] + a[2] + x; }
+v4f ch_givef(float x) { v4f r = {x, x * 2, x * 3, x * 4}; return r; }
+double ch_taked(v2d a, double x) { return a[0] * 10 + a[1] + x; }
+v2d ch_gived(double x) { v2d r = {x + 1, x + 2}; return r; }
+v4d ch_give4d(double x) { v4d r = {x, x + 1, x + 2, x + 3}; return r; }
+double ch_take4d(v4d a, double x) { return a[3] + x; }
+int ch_take8(v8i a, int x) { return a[7] + x; }
+v8i ch_give8(int x) { v8i r = {x, x, x, x, x, x, x, x + 7}; return r; }
+
+long ch_many(long i, v4i a, v2d b, v4f c, v4i d, v2d e, v4f f, v4i g, v2d h, v4i k) {
+    return i + a[1] + (long)b[0] + (long)c[2] + d[3] + (long)e[1] + (long)f[0] + g[2]
+        + (long)h[1] + k[0];
+}
+
+struct W16 ch_givew16(int x) { struct W16 w = {{x, x + 1, x + 2, x + 3}}; return w; }
+int ch_takew16(struct W16 w, int x) { return w.v[2] + x; }
+struct W32 ch_givew32(int x) { struct W32 w = {{x, x, x, x, x, x, x, x + 9}}; return w; }
+int ch_takew32(struct W32 w, int x) { return w.v[0] + w.v[7] + x; }
+struct Mix ch_givemix(int x) { struct Mix m = {x, {x + 0.5, x + 1.5}, (char)(x + 2)}; return m; }
+int ch_takemix(struct Mix m) { return m.n + (int)m.d[1] + m.c; }
+struct Two ch_givetwo(int x) { struct Two t = {{x, x + 1, x + 2, x + 3}, {x + 4, x + 5, x + 6, x + 7}}; return t; }
+int ch_taketwo(struct Two t) { return t.a[3] + t.b[0]; }
+
+double ch_sumva(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    v4i a = va_arg(ap, v4i);
+    v2d b = va_arg(ap, v2d);
+    v4f c = va_arg(ap, v4f);
+    v8i d = va_arg(ap, v8i);
+    va_end(ap);
+    (void)n;
+    return a[2] + b[0] + c[2] + d[7];
+}
+
+long ch_sumva_many(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    long s = n;
+    for (int i = 0; i < 10; i++) {
+        v2d v = va_arg(ap, v2d);
+        s += (long)v[1];
+    }
+    va_end(ap);
+    return s;
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        &driver_src,
+        r#"
+#include <stdarg.h>
+#include <stdio.h>
+
+#define CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "line %d: %s\n", __LINE__, #cond); return 1; \
+} } while (0)
+
+typedef int v4i __attribute__((vector_size(16)));
+typedef float v4f __attribute__((vector_size(16)));
+typedef double v2d __attribute__((vector_size(16)));
+typedef int v8i __attribute__((vector_size(32)));
+typedef double v4d __attribute__((vector_size(32)));
+
+struct W16 { v4i v; };
+struct W32 { v8i v; };
+struct Mix { int n; v2d d; char c; };
+struct Two { v4i a; v4i b; };
+
+int call_gcc_all(void);
+int ch_take4(v4i, int);
+v4i ch_give4(int);
+float ch_takef(v4f, float);
+v4f ch_givef(float);
+double ch_taked(v2d, double);
+v2d ch_gived(double);
+v4d ch_give4d(double);
+double ch_take4d(v4d, double);
+int ch_take8(v8i, int);
+v8i ch_give8(int);
+long ch_many(long, v4i, v2d, v4f, v4i, v2d, v4f, v4i, v2d, v4i);
+struct W16 ch_givew16(int);
+int ch_takew16(struct W16, int);
+struct W32 ch_givew32(int);
+int ch_takew32(struct W32, int);
+struct Mix ch_givemix(int);
+int ch_takemix(struct Mix);
+struct Two ch_givetwo(int);
+int ch_taketwo(struct Two);
+double ch_sumva(int, ...);
+long ch_sumva_many(int, ...);
+
+long gcc_many(long i, v4i a, v2d b, v4f c, v4i d, v2d e, v4f f, v4i g, v2d h, v4i k) {
+    return i + a[1] + (long)b[0] + (long)c[2] + d[3] + (long)e[1] + (long)f[0] + g[2]
+        + (long)h[1] + k[0];
+}
+
+double gcc_sumva(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    v4i a = va_arg(ap, v4i);
+    v2d b = va_arg(ap, v2d);
+    v4f c = va_arg(ap, v4f);
+    v8i d = va_arg(ap, v8i);
+    va_end(ap);
+    (void)n;
+    return a[2] + b[0] + c[2] + d[7];
+}
+
+int gcc_take8(v8i a, int x) { return a[7] + x; }
+v8i gcc_give8(int x) { v8i r = {x, x, x, x, x, x, x, x + 7}; return r; }
+
+int main(void) {
+    CHECK(call_gcc_all() == 0);
+    CHECK(ch_take4((v4i){1, 2, 3, 4}, 100) == 141);
+    v4i g = ch_give4(10);
+    CHECK(g[0] == 10 && g[1] == 11 && g[3] == 13);
+    CHECK(ch_takef((v4f){1, 2, 3, 4}, 0.5f) == 5.5f);
+    v4f gf = ch_givef(2.0f);
+    CHECK(gf[0] == 2.0f && gf[3] == 8.0f);
+    CHECK(ch_taked((v2d){3, 4}, 100.0) == 134.0);
+    v2d gd = ch_gived(10.0);
+    CHECK(gd[0] == 11.0 && gd[1] == 12.0);
+    v4d g4d = ch_give4d(5.0);
+    CHECK(g4d[0] == 5.0 && g4d[3] == 8.0);
+    CHECK(ch_take4d((v4d){1, 2, 3, 4}, 100.0) == 104.0);
+    CHECK(ch_take8((v8i){1, 2, 3, 4, 5, 6, 7, 8}, 1) == 9);
+    v8i g8 = ch_give8(20);
+    CHECK(g8[0] == 20 && g8[7] == 27);
+    long m = ch_many(100, (v4i){1, 2, 3, 4}, (v2d){10, 20}, (v4f){1, 2, 3, 4},
+                     (v4i){5, 6, 7, 8}, (v2d){30, 40}, (v4f){5, 6, 7, 8},
+                     (v4i){9, 10, 11, 12}, (v2d){50, 60}, (v4i){13, 14, 15, 16});
+    CHECK(m == 100 + 2 + 10 + 3 + 8 + 40 + 5 + 11 + 60 + 13);
+    struct W16 w16 = ch_givew16(7);
+    CHECK(w16.v[0] == 7 && w16.v[3] == 10);
+    CHECK(ch_takew16((struct W16){{1, 2, 3, 4}}, 100) == 103);
+    struct W32 w32 = ch_givew32(30);
+    CHECK(w32.v[0] == 30 && w32.v[7] == 39);
+    CHECK(ch_takew32((struct W32){{1, 2, 3, 4, 5, 6, 7, 8}}, 100) == 109);
+    struct Mix mix = ch_givemix(10);
+    CHECK(mix.n == 10 && mix.d[0] == 10.5 && mix.c == 12);
+    CHECK(ch_takemix((struct Mix){20, {1.0, 2.0}, 3}) == 25);
+    struct Two two = ch_givetwo(40);
+    CHECK(two.a[3] == 43 && two.b[0] == 44 && two.b[3] == 47);
+    CHECK(ch_taketwo((struct Two){{1, 2, 3, 4}, {5, 6, 7, 8}}) == 9);
+    double s = ch_sumva(3, (v4i){1, 2, 3, 4}, (v2d){10, 20}, (v4f){1, 2, 3, 4},
+                        (v8i){1, 2, 3, 4, 5, 6, 7, 8});
+    CHECK(s == 3 + 10 + 3 + 8);
+    long sm = ch_sumva_many(50,
+        (v2d){0, 1}, (v2d){0, 2}, (v2d){0, 3}, (v2d){0, 4}, (v2d){0, 5},
+        (v2d){0, 6}, (v2d){0, 7}, (v2d){0, 8}, (v2d){0, 9}, (v2d){0, 10});
+    CHECK(sm == 50 + 55);
+    puts("vector abi OK");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .arg(&chellsey_src)
+        .arg("-o")
+        .arg(&object));
+
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    for (input, output) in [(&chellsey_src, &reference), (&object, &ours)] {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=c23", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(input)
+            .arg("-o")
+            .arg(output));
+    }
+
+    let expected = run(&mut Command::new(&reference));
+    let actual = run(&mut Command::new(&ours));
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}
