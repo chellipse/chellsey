@@ -131,6 +131,7 @@ struct DriverScan {
     // Per positional input, whether `-x c` was in force for it.
     forced_c: Vec<bool>,
     pthread: bool,
+    gnu_inline: Option<bool>,
     optimization: OptimizationLevel,
     freestanding: bool,
     no_builtin: Option<bool>,
@@ -267,6 +268,7 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
         link_items: Vec::new(),
         forced_c: Vec::new(),
         pthread: false,
+        gnu_inline: None,
         optimization: OptimizationLevel::default(),
         freestanding: false,
         no_builtin: None,
@@ -419,6 +421,10 @@ fn scan_driver_args(argv: Vec<std::ffi::OsString>) -> DriverScan {
             continue;
         }
         match s {
+            "-fgnu89-inline" | "-fno-gnu89-inline" => {
+                scan.gnu_inline = Some(s == "-fgnu89-inline");
+                continue;
+            }
             "-w" => {
                 scan.diag.inhibit_warnings = true;
                 continue;
@@ -569,6 +575,7 @@ fn run() {
         link_items,
         forced_c,
         pthread,
+        gnu_inline,
         optimization,
         freestanding,
         no_builtin,
@@ -577,7 +584,13 @@ fn run() {
     } = scan;
     let effective_no_builtin = no_builtin.unwrap_or(freestanding);
     let matches = Cli::command().get_matches_from(args);
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if let Some(enabled) = gnu_inline {
+        if !enabled && cli.std.std == types::Std::C89 {
+            scan_error("`-fno-gnu89-inline` requires C99 or later".into());
+        }
+        cli.std.gnu_inline = enabled;
+    }
     let mut options = pp_options(&cli, &matches, optimization, freestanding, diag);
     if pthread
         && !options.macros.iter().any(|m| match m {
@@ -966,8 +979,7 @@ fn compile(
     // `always_inline` is honoured at every level, -O0 included: when the
     // requested pipeline has no inliner (`--passes=default`/`-O1+` bring
     // one, and it honours the attribute itself), run the always-only
-    // inliner first. It is a no-op (one declaration scan) when no
-    // declaration carries the attribute.
+    // inliner first. It also removes unused static inline functions.
     let has_inliner = passes
         .iter()
         .any(|p| matches!(p, ir::Pass::Inline | ir::Pass::Default));
@@ -989,8 +1001,13 @@ fn compile(
     // (6.7.4p7): any body the inliner did not consume (or drop) goes
     // here, unemitted, and remaining uses refer to the external symbol.
     // The scan is over declarations only, and copies nothing.
-    if ir.decls.iter().any(|(_, d)| d.inline_only) {
-        ir.funcs.retain(|f| !ir.decls[f.id].inline_only);
+    if ir
+        .decls
+        .iter()
+        .any(|(_, d)| d.inline == types::InlineKind::InlineOnly)
+    {
+        ir.funcs
+            .retain(|f| ir.decls[f.id].inline != types::InlineKind::InlineOnly);
     }
     if dump(DumpStage::Opt) {
         println!("OPT:\n{ir}\n");

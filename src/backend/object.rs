@@ -585,12 +585,11 @@ fn write_object_buf<'a>(
             }
         }
         for reloc in &func.relocs {
-            // a GOT load names a function or a data object alike, so its
-            // undefined symbol is untyped (STT_NOTYPE), as gcc emits them
+            // GCC leaves undefined call targets untyped, including
+            // calls to an extern inline body that was not inlined.
             let undef_type = match reloc.kind {
-                RelocKind::PltRel32 => elf::STT_FUNC,
+                RelocKind::PltRel32 | RelocKind::GotPcRelX => elf::STT_NOTYPE,
                 RelocKind::PcRel32 => elf::STT_OBJECT,
-                RelocKind::GotPcRelX => elf::STT_NOTYPE,
                 RelocKind::Tpoff32 | RelocKind::GotTpoff => elf::STT_TLS,
             };
             let target = undef_sym(&reloc.symbol, undef_type, &mut sym_of, &mut symbols);

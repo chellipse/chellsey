@@ -842,7 +842,7 @@ pub(crate) mod build {
                 returns_twice: false,
                 always_inline: false,
                 no_inline: false,
-                inline_only: false,
+                inline: Default::default(),
             });
             Program { decls, globals: IdTable::new(), funcs: vec![self.func] }
         }

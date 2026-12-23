@@ -58,7 +58,7 @@ fn function_symbols(
             returns_twice: sig.returns_twice,
             always_inline: sig.always_inline,
             no_inline: sig.no_inline,
-            inline_only: sig.inline_only(),
+            inline: sig.inline_kind(),
         };
         let symbol_id = match symbols.entry(sig.symbol()) {
             Entry::Vacant(entry) => {
@@ -162,7 +162,7 @@ pub fn build(mut program: checked::Program) -> Program {
         debug_assert_eq!(pushed, id);
     }
     // An inline definition provides no external definition (6.7.4p7), so
-    // its body is marked `inline_only` on the declaration: it reaches the
+    // its body is marked `InlineOnly` on the declaration: it reaches the
     // inliner (which may copy it into callers) but is dropped before
     // emission, and uses that were not inlined refer to the external
     // definition another translation unit provides.
@@ -223,7 +223,7 @@ fn external_decl(name: &str, sig: Signature) -> FuncDecl {
         returns_twice: false,
         always_inline: false,
         no_inline: false,
-        inline_only: false,
+        inline: Default::default(),
     }
 }
 

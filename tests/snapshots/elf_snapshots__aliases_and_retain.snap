@@ -35,7 +35,7 @@ symbols:
   fallback WEAK FUNC DEFAULT .text value=0x0 size=13
   alternate_data GLOBAL OBJECT DEFAULT .data value=0x0 size=4
   weak_data WEAK OBJECT DEFAULT .data value=0x0 size=4
-  printf GLOBAL FUNC DEFAULT UNDEF value=0x0 size=0
+  printf GLOBAL NOTYPE DEFAULT UNDEF value=0x0 size=0
 
 relocations:
   .text+0x26 R_X86_64_REX_GOTPCRELX alternate_data -4

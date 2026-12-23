@@ -1616,7 +1616,7 @@ mod tests {
             returns_twice: true,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let before = prog.to_string();
         assert_eq!(mem2reg_text(prog), before);

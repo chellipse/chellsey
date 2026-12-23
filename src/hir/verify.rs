@@ -715,7 +715,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let locals = (0..locals)
             .map(|_| LocalDecl { ty: Type::I32, addr_taken: false, volatile: false })
@@ -897,7 +897,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -913,7 +913,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let load = InstKind::LoadLocal {
             dst: TempId(0),
@@ -1000,7 +1000,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -1016,7 +1016,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let wrong_arity = Program {
             decls: decls.clone(),
@@ -1217,7 +1217,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let locals = local_tys
             .into_iter()
@@ -1254,7 +1254,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -1266,7 +1266,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let body = make_body(ext, ext_sig);
         let locals = f_local_tys

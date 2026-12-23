@@ -149,7 +149,6 @@ const TARGET_MACROS: &str = "\
 #define __GNUC__ 4
 #define __GNUC_MINOR__ 2
 #define __GNUC_PATCHLEVEL__ 1
-#define __GNUC_STDC_INLINE__ 1
 #define __x86_64__ 1
 #define __x86_64 1
 #define __amd64__ 1
@@ -987,8 +986,8 @@ struct HeaderName {
 impl<'a> Preprocessor<'a> {
     pub fn new(sm: &'a SourceManager, mode: LangMode) -> Self {
         let mut macros = directive::Macros::default();
-        let version = ("__STDC_VERSION__", mode.stdc_version());
-        for (name, value) in PREDEFINED_NUMBERS.iter().copied().chain([version]) {
+        let version = mode.stdc_version().map(|v| ("__STDC_VERSION__", v));
+        for (name, value) in PREDEFINED_NUMBERS.iter().copied().chain(version) {
             macros.insert(
                 name.to_owned(),
                 directive::MacroDef::predefined_token(PPKind::PPNumber, value.to_owned()),
@@ -1161,8 +1160,13 @@ impl<'a> Preprocessor<'a> {
         if self.mode.std >= Std::C23 {
             builtin.push_str("#define __CHAR8_TYPE__ unsigned char\n");
         }
-        // __OPTIMIZE__ enables glibc extern inline definitions that require
-        // GNU inline semantics, which are still unsupported.
+        builtin.push_str(if self.mode.gnu_inline {
+            "#define __GNUC_GNU_INLINE__ 1\n"
+        } else {
+            "#define __GNUC_STDC_INLINE__ 1\n"
+        });
+        // __OPTIMIZE__ would enable fortified wrappers before we can
+        // propagate object sizes through their inline definitions.
         builtin.push_str(match self.optimization {
             OptimizationLevel::Disabled => "#define __NO_INLINE__ 1\n",
             OptimizationLevel::Enabled | OptimizationLevel::Speed => "",
@@ -3755,7 +3759,7 @@ attr0
     && __has_attribute(frobnicate) == 0 \
     && __has_attribute(clang::unused) == 0 \
     && __has_attribute(cleanup) == 1 \
-    && __has_attribute(gnu_inline) == 0
+    && __has_attribute(gnu_inline) == 1 && __has_attribute(__gnu_inline__) == 1
 attr1
 #endif
 __has_attribute(section) __has_c_attribute(nodiscard)

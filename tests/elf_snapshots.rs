@@ -308,3 +308,57 @@ fn object_attribute_errors() {
         );
     }
 }
+
+#[test]
+fn gnu_inline_symbols() {
+    let symbols = |flags: &[&str]| {
+        let bytes = compile_to_object("tests/fixtures/gnu_inline.c", flags);
+        let elf = render_elf(&bytes);
+        let mut symbols: Vec<_> = elf
+            .lines()
+            .filter_map(|line| line.trim().split_once(" value=").map(|(s, _)| s))
+            .filter(|s| !s.contains(" SECTION "))
+            .collect();
+        symbols.sort_unstable();
+        symbols.join("\n")
+    };
+    let iso = symbols(&["-std=gnu17"]);
+    let gnu = symbols(&["-std=gnu89", "-DEXPECT_GNU=1"]);
+    insta::assert_snapshot!(symbols(&["-std=gnu17", "-O2"]), @r"
+    call GLOBAL FUNC DEFAULT .text
+    exported GLOBAL FUNC DEFAULT .text
+    promoted GLOBAL FUNC DEFAULT .text
+    replaced GLOBAL FUNC DEFAULT .text
+    with_extern GLOBAL FUNC DEFAULT .text
+    ");
+    assert_eq!(
+        gnu,
+        symbols(&["-std=gnu17", "-fgnu89-inline", "-DEXPECT_GNU=1"])
+    );
+    assert_eq!(
+        iso,
+        symbols(&["-std=gnu17", "-fgnu89-inline", "-fno-gnu89-inline"])
+    );
+    insta::assert_snapshot!(iso, @r"
+    call GLOBAL FUNC DEFAULT .text
+    exported GLOBAL FUNC DEFAULT .text
+    local LOCAL FUNC DEFAULT .text
+    promoted GLOBAL FUNC DEFAULT .text
+    replaced GLOBAL FUNC DEFAULT .text
+    with_extern GLOBAL FUNC DEFAULT .text
+    with_extern.localalias LOCAL FUNC DEFAULT .text
+    without_extern GLOBAL NOTYPE DEFAULT UNDEF
+    wrapper GLOBAL NOTYPE DEFAULT UNDEF
+    ");
+    insta::assert_snapshot!(gnu, @r"
+    call GLOBAL FUNC DEFAULT .text
+    exported GLOBAL FUNC DEFAULT .text
+    local LOCAL FUNC DEFAULT .text
+    promoted GLOBAL FUNC DEFAULT .text
+    replaced GLOBAL FUNC DEFAULT .text
+    with_extern GLOBAL NOTYPE DEFAULT UNDEF
+    without_extern GLOBAL FUNC DEFAULT .text
+    without_extern.localalias LOCAL FUNC DEFAULT .text
+    wrapper GLOBAL NOTYPE DEFAULT UNDEF
+    ");
+}

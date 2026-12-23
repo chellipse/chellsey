@@ -37,7 +37,7 @@ symbols:
   ptr GLOBAL OBJECT DEFAULT .probe_ptr value=0x0 size=8
   zeros GLOBAL OBJECT DEFAULT .bss.probe value=0x0 size=16
   tls GLOBAL TLS DEFAULT .tbss.probe value=0x0 size=4
-  puts GLOBAL FUNC DEFAULT UNDEF value=0x0 size=0
+  puts GLOBAL NOTYPE DEFAULT UNDEF value=0x0 size=0
 
 relocations:
   .text+0xc R_X86_64_PLT32 set_second -4

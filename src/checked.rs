@@ -289,6 +289,15 @@ impl CheckedFuncTy {
     }
 }
 
+// Accumulated over declarations carrying the inline specifier. GCC
+// checks attribute agreement even when GNU semantics are the default.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InlineDecl {
+    pub gnu_attr: bool,
+    pub gnu_semantics: bool,
+    pub without_extern: bool,
+}
+
 /// A function entity with linkage (N3220 6.2.2p5, 6.2.7p4), indexed by `FuncId`.
 /// Compatible redeclarations across the translation unit denote one entity
 /// whose `ty` is the composite of the declarations seen so far.
@@ -318,6 +327,7 @@ pub struct FuncSig {
     defined: bool,
     // the definition carried `inline` (6.7.4p6)
     inline_definition: bool,
+    pub(crate) inline_decl: Option<InlineDecl>,
     // some file-scope declaration lacked `inline` or carried `extern`
     // (6.7.4p7), so the definition is an external definition
     external_decl: bool,
@@ -395,12 +405,9 @@ impl FuncSig {
         self.ty = ty;
     }
 
-    pub(crate) fn mark_defined(&mut self) {
+    pub(crate) fn mark_defined(&mut self, inline: bool) {
         self.defined = true;
-    }
-
-    pub(crate) fn note_inline_definition(&mut self) {
-        self.inline_definition = true;
+        self.inline_definition = inline;
     }
 
     pub(crate) fn note_external_decl(&mut self) {
@@ -428,15 +435,30 @@ impl FuncSig {
         self.visibility_explicit = explicit;
     }
 
-    // An inline definition of an external function with no external
-    // declaration in the TU (6.7.4p7): it provides no external definition,
-    // so it emits nothing and every use refers to the external definition
-    // another TU provides. (`static inline` is an ordinary internal one.)
-    pub fn inline_only(&self) -> bool {
-        self.linkage == Linkage::External
-            && self.defined
-            && self.inline_definition
-            && !self.external_decl
+    // ISO requires all file-scope declarations to be inline without
+    // extern (6.7.4p7). GNU requires extern on the inline declarations
+    // and allows ordinary prototypes alongside them.
+    pub fn inline_kind(&self) -> crate::types::InlineKind {
+        use crate::types::InlineKind;
+        let Some(decl) = self.inline_decl else {
+            return InlineKind::None;
+        };
+        if !self.defined {
+            return InlineKind::None;
+        }
+        if self.linkage == Linkage::Internal {
+            return InlineKind::Static;
+        }
+        let external = if decl.gnu_semantics {
+            decl.without_extern
+        } else {
+            self.external_decl
+        };
+        if self.inline_definition && !external {
+            InlineKind::InlineOnly
+        } else {
+            InlineKind::ExternalDefinition
+        }
     }
 }
 
@@ -697,6 +719,7 @@ impl ProgramInfo {
             linkage,
             defined,
             inline_definition,
+            inline_decl: None,
             external_decl,
             weak,
             visibility: Visibility::Default,

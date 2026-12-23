@@ -15,7 +15,7 @@
 use super::analysis::{Cfg, Dominators, loop_depth, reg_bound};
 use super::types::*;
 use crate::diagnostic::Span;
-use crate::types::{RelocTarget, Signedness};
+use crate::types::{InlineKind, RelocTarget, Signedness};
 
 // A callee is copied when its `cost` is at most `SMALL`, or `IN_LOOP` at a
 // call inside a loop of the caller.
@@ -39,13 +39,12 @@ pub(super) fn inline(prog: &mut Program) {
 /// The always-inline-only run the driver makes at every optimization level
 /// whose pipeline lacks the inliner (in particular -O0): direct calls to
 /// `always_inline` functions are inlined whatever they cost, and nothing
-/// else is. It costs nothing when no declaration carries the attribute:
-/// one scan of the declarations, then an immediate return.
+/// else is. Also drop unreferenced static inline bodies at -O0.
 pub fn inline_always(prog: &mut Program) -> bool {
     if !prog
         .decls
         .iter()
-        .any(|(_, d)| d.always_inline && !d.no_inline)
+        .any(|(_, d)| (d.always_inline && !d.no_inline) || d.inline == InlineKind::Static)
     {
         return false;
     }
@@ -148,8 +147,8 @@ fn address_taken(prog: &Program, index: &IdMap<FuncId, usize>) -> Vec<bool> {
 // never a root and never reached into emission (6.7.4p7): it goes,
 // and any call left to it refers to the external definition elsewhere.
 // In the always-only run the ordinary statics are all roots too (-O0
-// emits them whether called or not); only an always_inline static
-// whose calls were all inlined (and whose address is untaken) goes.
+// emits them whether called or not); only unreferenced inline and
+// always_inline statics go.
 fn remove_dead(
     prog: &mut Program,
     index: &IdMap<FuncId, usize>,
@@ -162,9 +161,12 @@ fn remove_dead(
         .zip(taken)
         .map(|(func, &taken)| {
             let decl = &prog.decls[func.id];
-            if decl.inline_only {
+            if decl.inline == InlineKind::InlineOnly {
                 false
-            } else if always_only && decl.linkage == Linkage::Internal && decl.always_inline {
+            } else if always_only
+                && decl.linkage == Linkage::Internal
+                && (decl.always_inline || decl.inline == InlineKind::Static)
+            {
                 taken
             } else if always_only {
                 true
@@ -178,7 +180,7 @@ fn remove_dead(
         for inst in prog.funcs[f].blocks.iter().flat_map(|b| &b.insts) {
             if let Some(g) = direct_callee(index, &inst.kind)
                 && !live[g]
-                && !prog.decls[prog.funcs[g].id].inline_only
+                && prog.decls[prog.funcs[g].id].inline != InlineKind::InlineOnly
             {
                 live[g] = true;
                 work.push(g);
@@ -273,9 +275,8 @@ fn priced(prog: &Program, f: usize, always_only: bool) -> Option<usize> {
 }
 
 // Whether a function's body may be copied into a caller: a non-weak
-// definition whose linkage keeps it in this TU (internal, an inline-only
-// definition whose body is here only to be copied, or — under
-// `always_inline` — any definition) taking a fixed parameter list,
+// definition whose direct calls can use this TU's body (internal, inline,
+// or marked `always_inline`) taking a fixed parameter list,
 // returning nothing a block parameter cannot carry, with no `va_start`
 // or `returns_twice` use, no frame object over-aligned beyond the
 // stack's own 16 bytes, and no dynamic stack allocation (alloca, a
@@ -288,7 +289,9 @@ fn copyable(prog: &Program, f: usize, always: bool) -> bool {
     let func = &prog.funcs[f];
     let decl = &prog.decls[func.id];
     let sig = &decl.sig;
-    (decl.linkage == Linkage::Internal || decl.inline_only || (always && decl.always_inline))
+    (decl.linkage == Linkage::Internal
+        || decl.inline != InlineKind::None
+        || (always && decl.always_inline))
         && !decl.weak
         && !decl.returns_twice
         && !sig.variadic
@@ -1019,7 +1022,7 @@ mod tests {
         ]);
         let gdecl = &mut prog.decls[FuncId::from_index(1)];
         gdecl.always_inline = true;
-        gdecl.inline_only = true;
+        gdecl.inline = InlineKind::InlineOnly;
         let text = inline_text(prog);
         assert!(!text.contains("fn @g"), "{text}");
         assert!(!text_of(&text, "f").contains("call"), "{text}");

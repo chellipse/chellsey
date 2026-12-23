@@ -1542,8 +1542,17 @@ impl Sema {
                     // a variably modified parameter's bounds are evaluated
                     // on entry, from the declarators resolved once more
                     let declared = header.params.clone();
+                    let prior_body = self
+                        .extern_funcs
+                        .get(&header.name)
+                        .is_some_and(|&id| self.info.funcs()[id].defined());
                     let (id, visible_ty, proto_params, proto_enums) =
                         self.declare_func(header, true, true, &span)?;
+                    // A GNU extern inline body may be superseded by a
+                    // definition in this TU. Keep one body for the inliner.
+                    if prior_body {
+                        funcs.retain(|f: &checked::Function| f.id() != id);
+                    }
                     let (params, checked_body, body_span) = self.check_func_body(
                         id,
                         visible_ty.ret.as_ref(),
@@ -2770,10 +2779,20 @@ impl Sema {
                 .clone()
                 .into_error(anyhow!("`main` declared `_Noreturn`")));
         }
+        let gnu_attr = Self::has_gnu_attr(&header.attrs, "gnu_inline")
+            || Self::has_gnu_attr(&header.func_attrs, "gnu_inline");
+        let inline = header.func_specs.inline;
+        if gnu_attr && !inline {
+            self.warn(
+                span.clone(),
+                "`gnu_inline` attribute ignored without `inline`",
+            );
+        }
+        let gnu_semantics = self.mode.gnu_inline || gnu_attr;
+        let is_extern = header.storage.class == Some(StorageClass::Extern);
         // 6.7.4p7: a file-scope declaration that is not `inline`, or that
         // carries `extern`, makes the definition an external definition.
-        let external_decl = file_scope
-            && (!header.func_specs.inline || header.storage.class == Some(StorageClass::Extern));
+        let external_decl = file_scope && (!inline || is_extern);
         // 5.1.2.3.2 constrains the definition; gcc accepts a mismatched
         // declaration alone, and a later definition must agree with it anyway
         if name == "main" && defined {
@@ -2821,7 +2840,7 @@ impl Sema {
                     erase_func_ty(&ty),
                     linkage,
                     defined,
-                    defined && header.func_specs.inline,
+                    defined && inline,
                     external_decl,
                     weak,
                     span.clone(),
@@ -2855,13 +2874,17 @@ impl Sema {
                 }
                 prev.set_ty(erase_func_ty(&entity_comp));
                 if defined {
-                    if prev.defined() {
+                    let replaces = prev.inline_kind() == crate::types::InlineKind::InlineOnly
+                        && prev.inline_decl.is_some_and(|d| d.gnu_semantics)
+                        && (!inline || (gnu_semantics && !is_extern));
+                    if prev.defined() && !replaces {
                         return Err(span.clone().into_error(anyhow!("redefinition of `{name}`")));
                     }
-                    prev.mark_defined();
-                    if header.func_specs.inline {
-                        prev.note_inline_definition();
+                    if replaces && !inline {
+                        prev.inline_decl = None;
+                        prev.always_inline = false;
                     }
+                    prev.mark_defined(inline);
                 }
                 if external_decl {
                     prev.note_external_decl();
@@ -2877,6 +2900,20 @@ impl Sema {
                 (func_id, visible_ty)
             }
         };
+        if inline {
+            let func = self.info.func_mut(func_id);
+            let decl = func.inline_decl.get_or_insert(checked::InlineDecl {
+                gnu_attr,
+                gnu_semantics,
+                without_extern: false,
+            });
+            if decl.gnu_attr != gnu_attr {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("inconsistent `gnu_inline` attribute on `{name}`")));
+            }
+            decl.without_extern |= !is_extern;
+        }
         if let Some(label) = header.asm_label {
             let func = self.info.func_mut(func_id);
             match &func.asm_label {
@@ -13327,6 +13364,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "flatten",
     "format",
     "format_arg",
+    "gnu_inline",
     "hot",
     "malloc",
     "mode",
@@ -13387,7 +13425,6 @@ fn gnu_attr_is_tbd(name: &str) -> bool {
             | "common"
             | "copy"
             | "fastcall"
-            | "gnu_inline"
             | "ifunc"
             | "interrupt"
             | "may_alias"
@@ -18074,9 +18111,9 @@ mod tests {
                 .collect()
         };
 
-        let c17 = LangMode { std: Std::C17, gnu: false };
-        let c23 = LangMode { std: Std::C23, gnu: false };
-        let gnu17 = LangMode { std: Std::C17, gnu: true };
+        let c17 = LangMode::new(Std::C17, false);
+        let c23 = LangMode::new(Std::C23, false);
+        let gnu17 = LangMode::new(Std::C17, true);
         let plain = DiagOptions::default();
         let ped = DiagOptions { pedantic: true, ..plain };
 
@@ -18168,8 +18205,8 @@ mod tests {
             sema.analyze(unit).unwrap();
             sema.take_warnings()
         };
-        let c17 = LangMode { std: Std::C17, gnu: false };
-        let gnu17 = LangMode { std: Std::C17, gnu: true };
+        let c17 = LangMode::new(Std::C17, false);
+        let gnu17 = LangMode::new(Std::C17, true);
         let plain = DiagOptions::default();
         let ped = DiagOptions { pedantic: true, ..plain };
 

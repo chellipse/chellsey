@@ -877,7 +877,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let f = Function {
             id,
@@ -1421,7 +1421,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let f = Function {
             id,
@@ -1477,7 +1477,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let void_ext = decls.push(FuncDecl {
             name: "vext".into(),
@@ -1489,7 +1489,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -1505,7 +1505,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
 
         // Nonexistent callee declaration.
@@ -1743,7 +1743,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         Program {
             decls,
@@ -1777,7 +1777,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -1789,7 +1789,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let blocks = make_blocks(ext, ext_sig);
         Program {
@@ -2843,7 +2843,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         assert!(
             verify(&Program {
@@ -2871,7 +2871,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         dup_name_decls.push(FuncDecl {
             name: "same".into(),
@@ -2883,7 +2883,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         assert!(
             verify(&Program { decls: dup_name_decls, globals: IdTable::new(), funcs: vec![] })

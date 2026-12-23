@@ -754,8 +754,8 @@ mod tests {
 
     #[test]
     fn pre_c23_lexing() {
-        let c11 = LangMode { std: Std::C11, gnu: false };
-        let gnu11 = LangMode { std: Std::C11, gnu: true };
+        let c11 = LangMode::new(Std::C11, false);
+        let gnu11 = LangMode::new(Std::C11, true);
         let lex = |s: &str, mode: LangMode| {
             let sm = SourceManager::new();
             let src = sm.add_source(s, PathBuf::from("<test>"));
@@ -1209,9 +1209,9 @@ mod tests {
                 .map(|t| t.text.clone())
                 .collect()
         };
-        let c17 = LangMode { std: Std::C17, gnu: false };
-        let gnu17 = LangMode { std: Std::C17, gnu: true };
-        let c23 = LangMode { std: Std::C23, gnu: false };
+        let c17 = LangMode::new(Std::C17, false);
+        let gnu17 = LangMode::new(Std::C17, true);
+        let c23 = LangMode::new(Std::C23, false);
         // all nine replacements, also inside a string literal
         assert_eq!(
             texts("??( ??) ??' ??< ??! ??> ??- \"??=\"", c17),
@@ -1344,8 +1344,8 @@ mod tests {
                 .tokenize(mode)?;
             promote_all(toks.into_tokens(), mode)
         };
-        let c17 = LangMode { std: Std::C17, gnu: false };
-        let c23 = LangMode { std: Std::C23, gnu: false };
+        let c17 = LangMode::new(Std::C17, false);
+        let c23 = LangMode::new(Std::C23, false);
 
         let toks = lex_mode(
             r#"L'a' L'é' L'\777' L'\xffffffff' u'a' u'é' u'\xffff' U'😀' U'\xffffffff' u8'a' u8'\xff'"#,
@@ -1406,7 +1406,7 @@ mod tests {
                 .tokenize(mode)?;
             promote_all(toks.into_tokens(), mode)
         };
-        let c17 = LangMode { std: Std::C17, gnu: false };
+        let c17 = LangMode::new(Std::C17, false);
 
         // UTF-8, UTF-16 (with surrogate pair for U+1F600), UTF-32, wide
         let toks = lex_mode(

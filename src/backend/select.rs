@@ -605,7 +605,7 @@ pub fn select_program_cfg<C: CallConv<Reg = Reg>>(
     abi: &C,
     mode: &CodegenMode,
 ) -> Result<MProgram> {
-    let funcs = program
+    let mut funcs = program
         .funcs
         .iter()
         .map(|f| select_function(f, &program.decls, &program.globals, abi, mode))
@@ -613,7 +613,7 @@ pub fn select_program_cfg<C: CallConv<Reg = Reg>>(
     let weak_undefined = collect_weak_undefined(program);
     let undef_visibility = collect_undef_visibility(program);
     let data = select_data(&program.decls, &program.globals);
-    let aliases = collect_aliases(program);
+    let aliases = collect_aliases(program, &mut funcs);
     Ok(MProgram { funcs, data, aliases, weak_undefined, undef_visibility })
 }
 
@@ -624,7 +624,7 @@ pub fn select_program_owned<C: CallConv<Reg = Reg>>(
     abi: &C,
     mode: &CodegenMode,
 ) -> Result<MProgram> {
-    let funcs = program
+    let mut funcs = program
         .funcs
         .iter()
         .map(|f| select_function(f, &program.decls, &program.globals, abi, mode))
@@ -632,12 +632,13 @@ pub fn select_program_owned<C: CallConv<Reg = Reg>>(
     let weak_undefined = collect_weak_undefined(&program);
     let undef_visibility = collect_undef_visibility(&program);
     let data = select_data_owned(&program.decls, &mut program.globals);
-    let aliases = collect_aliases(&program);
+    let aliases = collect_aliases(&program, &mut funcs);
     Ok(MProgram { funcs, data, aliases, weak_undefined, undef_visibility })
 }
 
-fn collect_aliases(program: &ir::Program) -> Vec<super::machine::SymbolAlias> {
+fn collect_aliases(program: &ir::Program, code: &mut [MFunc]) -> Vec<super::machine::SymbolAlias> {
     use super::machine::SymbolAlias;
+    use crate::types::{InlineKind, Linkage, Visibility};
     let funcs = program.decls.values().filter_map(|f| {
         Some(SymbolAlias {
             name: f.name.clone(),
@@ -658,7 +659,43 @@ fn collect_aliases(program: &ir::Program) -> Vec<super::machine::SymbolAlias> {
             function: false,
         })
     });
-    funcs.chain(objects).collect()
+    let mut aliases: Vec<_> = funcs.chain(objects).collect();
+
+    // GCC binds direct calls to an exported inline definition locally in
+    // position-independent code. Its address still names the public symbol.
+    let candidates: HashSet<_> = program
+        .funcs
+        .iter()
+        .map(|f| &program.decls[f.id])
+        .filter(|d| {
+            d.inline == InlineKind::ExternalDefinition
+                && !d.weak
+                && d.visibility == Visibility::Default
+        })
+        .map(|d| d.name.as_str())
+        .collect();
+    if candidates.is_empty() {
+        return aliases;
+    }
+    let mut seen = HashSet::new();
+    for inst in code.iter_mut().flat_map(|f| &mut f.insts) {
+        if let MInst::Call { callee } = inst
+            && let Some(&name) = candidates.get(callee.as_str())
+        {
+            callee.push_str(".localalias");
+            if seen.insert(name) {
+                aliases.push(SymbolAlias {
+                    name: callee.clone(),
+                    target: name.to_owned(),
+                    linkage: Linkage::Internal,
+                    weak: false,
+                    visibility: Visibility::Default,
+                    function: true,
+                });
+            }
+        }
+    }
+    aliases
 }
 
 // Non-default visibilities of undefined external declarations (defined
@@ -4965,7 +5002,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         };
         let func = Function {
             id: <FuncId as crate::types::Id>::from_index(0),
@@ -5233,7 +5270,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let const_inst = |dst: u32, v: i64| {
             vinst(InstKind::IBin {
@@ -5367,7 +5404,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let func = Function {
             id,
@@ -5492,7 +5529,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let id = decls.push(FuncDecl {
             name: "chain".into(),
@@ -5504,7 +5541,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let count = 4096;
         let mut value = Value::Const(0);
@@ -5578,7 +5615,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let ext7_id = decls.push(FuncDecl {
             name: "ext7".into(),
@@ -5594,7 +5631,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let ext9_id = decls.push(FuncDecl {
             name: "ext9".into(),
@@ -5610,7 +5647,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
@@ -5622,7 +5659,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let callee = Function {
             id: seven_id,
@@ -5713,7 +5750,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
@@ -5725,7 +5762,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let call = Inst {
             fenv_access: false,
@@ -5769,7 +5806,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let caller_id = decls.push(FuncDecl {
             name: "caller".into(),
@@ -5781,7 +5818,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let mut slots = vec![Type::I64.into(); 6];
         slots.push(Type::I8.into());
@@ -5863,7 +5900,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let f_id = decls.push(FuncDecl {
             name: "f".into(),
@@ -5879,7 +5916,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let call = Inst {
             fenv_access: false,
@@ -5940,7 +5977,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let ext_a = decls.push(FuncDecl {
             name: "ext_a".into(),
@@ -5956,7 +5993,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let ext_b = decls.push(FuncDecl {
             name: "ext_b".into(),
@@ -5980,7 +6017,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let caller = decls.push(FuncDecl {
             name: "caller".into(),
@@ -5992,7 +6029,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let func = Function {
             id: caller,
@@ -6100,7 +6137,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
 
         // A sparse ID is harmless when packing, but the dedicated frame
@@ -6319,7 +6356,7 @@ mod tests {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
-            inline_only: false,
+            inline: Default::default(),
         });
         let mut globals = IdTable::new();
         let t_init = globals.push(GlobalDecl {

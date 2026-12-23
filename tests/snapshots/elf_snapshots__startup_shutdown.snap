@@ -35,7 +35,7 @@ symbols:
   .Lstr.4 LOCAL OBJECT DEFAULT .rodata value=0x1c size=5
   .text LOCAL SECTION DEFAULT .text value=0x0 size=0
   main GLOBAL FUNC DEFAULT .text value=0x80 size=34
-  puts GLOBAL FUNC DEFAULT UNDEF value=0x0 size=0
+  puts GLOBAL NOTYPE DEFAULT UNDEF value=0x0 size=0
 
 relocations:
   .text+0x7 R_X86_64_PC32 .Lstr.0 -4
