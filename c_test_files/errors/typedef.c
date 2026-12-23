@@ -46,10 +46,6 @@ int main(void) { return sizeof(A); }
 typedef int *P;
 int main(void) { int x = 1; const P p = &x; p = &x; return *p; }
 // ---
-// error: incompatible types assigning `const int *` to `int *`
-typedef int A[3];
-int main(void) { const A a; int *p = a; return p[0]; }
-// ---
 // error: a typedef name cannot combine with other type specifiers
 typedef int T;
 int main(void) { T int x = 1; return x; }

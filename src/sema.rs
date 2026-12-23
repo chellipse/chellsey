@@ -6451,7 +6451,7 @@ impl Sema {
             .chain(&item.ty.attrs)
             .any(Self::is_mode_attr)
         {
-            self.convert_assign(&qual_ty, v)?
+            self.convert_assign_ctx(&qual_ty, v, DiscardCtx::Init)?
         } else {
             v
         };
@@ -6961,13 +6961,17 @@ impl Sema {
                     .push((offset, InitValue::Agg(to_complex(operand, real))));
             }
             (_, CheckedOptVal::Val(v)) => {
-                out.stores
-                    .push((offset, InitValue::Scalar(self.convert_assign(ty, v)?.val)));
+                out.stores.push((
+                    offset,
+                    InitValue::Scalar(self.convert_assign_ctx(ty, v, DiscardCtx::Init)?.val),
+                ));
             }
             (_, CheckedOptVal::Agg(a)) if a.ty.is_complex() && ty.is_arithmetic() => {
                 let v = complex_to_real(a, ty);
-                out.stores
-                    .push((offset, InitValue::Scalar(self.convert_assign(ty, v)?.val)));
+                out.stores.push((
+                    offset,
+                    InitValue::Scalar(self.convert_assign_ctx(ty, v, DiscardCtx::Init)?.val),
+                ));
             }
             (_, CheckedOptVal::Void(_)) => {
                 return Err(span
@@ -7189,7 +7193,7 @@ impl Sema {
                     return Err(span.into_error(incompatible_assign(&opt_ctype(&other), ty)));
                 }
             };
-            let value = self.convert_assign(ty, v)?.val;
+            let value = self.convert_assign_ctx(ty, v, DiscardCtx::Init)?.val;
             out.push((offset, InitValue::Bits(value, bits)));
             return Ok(());
         }
@@ -7218,7 +7222,7 @@ impl Sema {
         };
         match (bits, value) {
             (Some(bits), CheckedOptVal::Val(v)) => {
-                let value = self.convert_assign(&mty, v)?.val;
+                let value = self.convert_assign_ctx(&mty, v, DiscardCtx::Init)?.val;
                 out.stores.push((moffset, InitValue::Bits(value, bits)));
                 Ok(())
             }
@@ -8002,7 +8006,7 @@ impl Sema {
     /// A scalar initializer expression, converted as by assignment (6.7.10p12).
     fn init_scalar(&mut self, ty: &CType, expr: Expr) -> Result<ValExpr> {
         let v = self.check_val_as(expr, ty)?;
-        Ok(self.convert_assign(ty, v)?.val)
+        Ok(self.convert_assign_ctx(ty, v, DiscardCtx::Init)?.val)
     }
 
     // Define a static object, zero-filled or from its initializer (N3220
@@ -8171,7 +8175,7 @@ impl Sema {
         }
         // initialization converts as assignment does (6.7.10p12)
         let init_val = self.check_val_as(init, &ty)?;
-        let v = self.convert_assign(&ty, init_val)?;
+        let v = self.convert_assign_ctx(&ty, init_val, DiscardCtx::Init)?;
         let sty = v.scalar_ty();
         let value = match sty {
             ScalarTy::Int(_) => match v.const_val.into_ice()? {
@@ -9024,7 +9028,10 @@ impl Sema {
                 let checked = self.check_val_as(expr, ret)?;
                 // converts to the return type as if by assignment (6.8.6.4p3)
                 Ok(checked::Stmt::ret(
-                    Some(self.convert_assign(ret, checked)?.val),
+                    Some(
+                        self.convert_assign_ctx(ret, checked, DiscardCtx::Return)?
+                            .val,
+                    ),
                     span,
                 ))
             }
@@ -10426,7 +10433,7 @@ impl Sema {
                 let rhs = self.check_operand(*rhs)?;
                 let place_ty = check_modifiable(&target)?;
                 let rhs = operand_as(rhs, &place_ty)?;
-                let rhs = self.convert_assign(&place_ty, rhs)?;
+                let rhs = self.convert_assign_ctx(&place_ty, rhs, DiscardCtx::Assign)?;
                 let bits = target.place.bits();
                 let prelude = std::mem::take(&mut target.prelude);
                 let val = wrap_val(
@@ -14107,7 +14114,7 @@ impl Sema {
             warn_null(self, pty);
             if pty.is_agg_value() {
                 let expr = match pty.record().and_then(RecordRef::transparent_union) {
-                    Some(def) => self.transparent_arg(arg, pty, def)?,
+                    Some(def) => self.transparent_arg(arg, pty, def, i as u32 + 1)?,
                     None => self.check_agg(arg, pty)?,
                 };
                 arg_tys.push(pty.clone());
@@ -14116,7 +14123,10 @@ impl Sema {
             }
             let v = self.check_val_as(arg, pty)?;
             arg_tys.push(v.to_ctype());
-            checked_args.push(CallArg::Val(self.convert_assign(pty, v)?.val));
+            checked_args.push(CallArg::Val(
+                self.convert_assign_ctx(pty, v, DiscardCtx::Argument(i as u32 + 1))?
+                    .val,
+            ));
         }
         if let Some(fa) = fmt_attr.filter(|_| !forward_varargs) {
             self.check_format_call(fa, &arg_tys, &fmt_sources, &arg_spans, &span);
@@ -14175,7 +14185,13 @@ impl Sema {
     // Only calls admit this conversion. Initialize the selected member
     // once, preserving its representation even when its ABI class differs
     // from that of the union's first member.
-    fn transparent_arg(&mut self, arg: Expr, dst: &CType, def: &RecordDef) -> Result<AggExpr> {
+    fn transparent_arg(
+        &mut self,
+        arg: Expr,
+        dst: &CType,
+        def: &RecordDef,
+        arg_no: u32,
+    ) -> Result<AggExpr> {
         let span = arg.span.clone();
         let value = match self.check_maybe_void(arg)? {
             CheckedOptVal::Agg(a) if a.ty.compatible(dst.unatomic()) => return Ok(a.expr),
@@ -14206,10 +14222,27 @@ impl Sema {
         let m = match (member, marginal) {
             (Some(m), _) => m,
             (None, Some(m)) => {
-                self.warn(
-                    span.clone(),
-                    "passing argument discards qualifiers from pointer target type",
-                );
+                let dropped = match (m.ty.unqual_top(), src.pointee()) {
+                    (CType::Ptr(dp), Some(sp)) => sp.quals().difference(dp.quals()),
+                    _ => Quals::NONE,
+                };
+                if dropped.is_empty() {
+                    self.warn_always(
+                        span.clone(),
+                        format!(
+                            "passing argument {arg_no} discards qualifiers from pointer \
+                             target type"
+                        ),
+                    );
+                } else {
+                    self.warn_always(
+                        span.clone(),
+                        format!(
+                            "passing argument {arg_no} discards '{dropped}' qualifier from \
+                             pointer target type"
+                        ),
+                    );
+                }
                 m
             }
             _ => return Err(span.into_error(incompatible_assign(&src, dst))),
@@ -16048,6 +16081,15 @@ impl Sema {
     }
 
     fn convert_assign(&mut self, dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
+        self.convert_assign_ctx(dst, src, DiscardCtx::Internal)
+    }
+
+    fn convert_assign_ctx(
+        &mut self,
+        dst: &CType,
+        src: CheckedVal,
+        ctx: DiscardCtx,
+    ) -> Result<CheckedVal> {
         if let (CType::Ptr(dp), ValTy::Ptr(sp)) = (dst.unqual_top(), src.val_ty())
             && !src.is_npc()
         {
@@ -16068,6 +16110,20 @@ impl Sema {
                     ),
                 );
             }
+        }
+        // Discarding top-level pointee qualifiers (`const char *` to
+        // `char *`) is a constraint violation gcc only warns about
+        // (`-Wdiscarded-qualifiers`, an error under `-pedantic-errors`);
+        // deeper mismatches (`char **` to `const char **`, `_Atomic`
+        // differences) stay errors, as in gcc.
+        if let Some(dropped) = discarded_pointer_quals(dst, &src) {
+            if let Some(prefix) = ctx.prefix() {
+                self.warn_always(
+                    src.span().clone(),
+                    format!("{prefix} discards '{dropped}' qualifier from pointer target type"),
+                );
+            }
+            return Ok(convert_val(src, dst.unatomic().clone()));
         }
         convert_assign(dst, src)
     }
@@ -17295,6 +17351,56 @@ fn default_promote(src: CheckedVal) -> CheckedVal {
         ValTy::Int(i) => convert_val(src, CType::Int(i.promote())),
         ValTy::Float(ScalarTy::Float) => convert_val(src, CType::Double),
         ValTy::Float(_) | ValTy::Ptr(_) => src,
+    }
+}
+
+/// The user-visible context of an assignment conversion, for the
+/// discarded-qualifier diagnostic gcc phrases by context. `Internal`
+/// conversions (builtin parameters, synthesized calls) accept discarded
+/// qualifiers silently.
+#[derive(Clone, Copy)]
+enum DiscardCtx {
+    Init,
+    Assign,
+    Return,
+    Argument(u32),
+    Internal,
+}
+
+impl DiscardCtx {
+    fn prefix(self) -> Option<String> {
+        match self {
+            DiscardCtx::Init => Some("initialization".into()),
+            DiscardCtx::Assign => Some("assignment".into()),
+            DiscardCtx::Return => Some("return".into()),
+            DiscardCtx::Argument(n) => Some(format!("passing argument {n}")),
+            DiscardCtx::Internal => None,
+        }
+    }
+}
+
+/// The qualifiers dropped by assigning `src` to a pointer `dst` when the
+/// pointees differ only in their top-level qualifiers: `const char *` to
+/// `char *` drops `const`, and `const void *` to `char *` likewise (the
+/// `void` pointee matches any object type once qualifiers are ignored).
+/// Deeper differences (`const int **` to `int **`, `_Atomic` mismatches,
+/// signedness differences) do not qualify. gcc accepts these conversions
+/// with `-Wdiscarded-qualifiers`.
+fn discarded_pointer_quals(dst: &CType, src: &CheckedVal) -> Option<Quals> {
+    let (CType::Ptr(dp), ValTy::Ptr(sp)) = (dst.unatomic().unqual_top(), src.val_ty()) else {
+        return None;
+    };
+    if src.is_npc()
+        || pointee_assignable(dp, sp, true, true)
+        || !pointee_assignable(dp.unqual_top(), sp.unqual_top(), true, true)
+    {
+        return None;
+    }
+    let dropped = sp.quals().difference(dp.quals());
+    if dropped.is_empty() {
+        None
+    } else {
+        Some(dropped)
     }
 }
 

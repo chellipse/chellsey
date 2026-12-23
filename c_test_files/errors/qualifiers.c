@@ -16,22 +16,8 @@ int main(void) { const int a[3]; a[0] = 1; return a[0]; }
 // error: assignment of read-only lvalue of type `int *const`
 int main(void) { int x = 1; int *const p = &x; p = 0; return x; }
 // ---
-// error: incompatible types assigning `const int *` to `int *`
-int main(void) { int x = 1; const int *p = &x; int *q = p; return *q; }
-// ---
 // error: incompatible types assigning `int **` to `const int **`
 int main(void) { int x = 1; int *p = &x; int **pp = &p; const int **qq = pp; return **qq; }
-// ---
-// error: incompatible types assigning `const int *` to `int *`
-int f(int *p) { return *p; }
-int main(void) { const int x = 1; return f(&x); }
-// ---
-// error: incompatible types assigning `const int *` to `int *`
-int *f(const int *p) { return p; }
-int main(void) { int x = 1; return *f(&x); }
-// ---
-// error: incompatible types assigning `const int *` to `int *`
-int main(void) { int x = 1; const int *p = &x; int *q = &x; int *s = (1 ? p : q); return *s; }
 // ---
 // error: conflicting declaration of `f`
 void f(int *);

@@ -30,6 +30,11 @@ impl Quals {
     pub fn is_subset_of(self, other: Quals) -> bool {
         self.0 & !other.0 == 0
     }
+
+    /// The qualifiers in `self` that `other` lacks.
+    pub fn difference(self, other: Quals) -> Quals {
+        Quals(self.0 & !other.0)
+    }
 }
 
 impl std::ops::BitOr for Quals {

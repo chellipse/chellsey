@@ -2272,6 +2272,60 @@ fn oversized_decimal_constant_warns_and_errors_under_pedantic_errors() {
 }
 
 #[test]
+fn discarded_qualifiers_warn_and_error_under_pedantic_errors() {
+    let s = Scratch::new("discarded_qualifiers");
+    s.write(
+        "discard.c",
+        "static char *id(const char *p) { return p; }\n\
+         static int take(char *p) { return p != 0; }\n\
+         int main(void) {\n\
+             const char *s = \"x\";\n\
+             char *p = s;\n\
+             char *q; q = s;\n\
+             char *r = id(s);\n\
+             return !(p == q && q == r && take(s));\n\
+         }\n",
+    );
+    let out = chellsey(&s.0, &["-std=gnu23", "discard.c", "-o", "prog"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for expected in [
+        "initialization discards 'const' qualifier from pointer target type",
+        "assignment discards 'const' qualifier from pointer target type",
+        "passing argument 1 discards 'const' qualifier from pointer target type",
+        "return discards 'const' qualifier from pointer target type",
+    ] {
+        assert!(stderr.contains(expected), "missing `{expected}`: {stderr}");
+    }
+    assert_eq!(exit_code(&s.0.join("prog")), 0);
+    let err = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .current_dir(&s.0)
+        .args(["-std=gnu23", "-pedantic-errors", "-c", "discard.c"])
+        .output()
+        .expect("execute compiler");
+    assert!(!err.status.success(), "-pedantic-errors should fail");
+    let err_stderr = String::from_utf8_lossy(&err.stderr);
+    assert!(
+        err_stderr.contains("discards 'const' qualifier from pointer target type"),
+        "{err_stderr}"
+    );
+    // Deeper qualifier differences are not downgraded: `char **` to
+    // `const char **` remains a hard error without -pedantic-errors.
+    s.write(
+        "nested.c",
+        "int main(void) { char *q = 0; const char **p = &q; return p != 0; }\n",
+    );
+    let err = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .current_dir(&s.0)
+        .args(["-std=gnu23", "-c", "nested.c"])
+        .output()
+        .expect("execute compiler");
+    assert!(
+        !err.status.success(),
+        "nested qualifier mismatch should fail"
+    );
+}
+
+#[test]
 fn freestanding_hosted_and_no_builtin_flags_match_gcc() {
     let s = Scratch::new("freestanding");
     s.write("empty.c", "");
