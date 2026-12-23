@@ -1855,6 +1855,57 @@ struct VFuncSel<'a> {
     keep64_sext_ibin: std::collections::HashSet<(usize, usize)>,
 }
 
+enum AsmOrigin {
+    Slot(SlotId),
+    Global(GlobalId, i64),
+    Func(FuncId, i64),
+}
+
+enum AsmInputLoad {
+    ValGpr {
+        dst: Reg,
+        val: VOperand,
+        ty: Type,
+    },
+    InOutGpr {
+        dst: Reg,
+        addr: VOperand,
+        slot_off: Option<FrameOffset>,
+        ty: Type,
+    },
+}
+
+enum AsmWriteback {
+    Gpr {
+        src: Reg,
+        addr: VOperand,
+        slot_off: Option<FrameOffset>,
+        ty: Type,
+    },
+}
+
+fn reg_of_code(code: u8) -> Option<Reg> {
+    Reg::ALL.into_iter().find(|r| r.code() == code)
+}
+
+fn asm_scalar_width(ty: Type) -> ScalarWidth {
+    match ty {
+        Type::I8 => ScalarWidth::B1,
+        Type::I16 => ScalarWidth::B2,
+        Type::I32 | Type::F32 => ScalarWidth::B4,
+        _ => ScalarWidth::B8,
+    }
+}
+
+fn asm_load_mode(ty: Type) -> LoadMode {
+    match ty {
+        Type::I8 => LoadMode::from_width(ScalarWidth::B1, Extend::Zero),
+        Type::I16 => LoadMode::from_width(ScalarWidth::B2, Extend::Zero),
+        Type::I32 | Type::F32 => LoadMode::from_width(ScalarWidth::B4, Extend::Zero),
+        _ => LoadMode::Qword,
+    }
+}
+
 // Register-passed parameter slots that are never stored to or have their
 // address taken: their incoming argument register can serve loads of the
 // slot directly (I7d), so the scan precolors it until the last load.
@@ -3106,6 +3157,408 @@ impl VFuncSel<'_> {
 
     // psABI SS3.5.7 `va_start` (legacy template): offsets past the named
     // register arguments, the overflow area, and the register save area.
+    fn resolve_asm_origin(&self, op: &VOperand, depth: u8) -> Option<AsmOrigin> {
+        if depth > 4 {
+            return None;
+        }
+        let VOperand::Reg(vr) = *op else {
+            return None;
+        };
+        for inst in self.vfunc.blocks.iter().flat_map(|b| &b.insts) {
+            if inst.dst() != Some(vr) {
+                continue;
+            }
+            return match &inst.kind {
+                VInstKind::SlotAddr { slot, .. } => Some(AsmOrigin::Slot(*slot)),
+                VInstKind::GlobalAddr { global, .. } => Some(AsmOrigin::Global(*global, 0)),
+                VInstKind::FuncAddr { func, .. } => Some(AsmOrigin::Func(*func, 0)),
+                VInstKind::Convert { val, .. } => self.resolve_asm_origin(val, depth + 1),
+                VInstKind::IBin {
+                    op: IBinOp::Add, lhs: base, rhs: VOperand::Const(off), ..
+                }
+                | VInstKind::IBin {
+                    op: IBinOp::Add, lhs: VOperand::Const(off), rhs: base, ..
+                } => match self.resolve_asm_origin(base, depth + 1)? {
+                    AsmOrigin::Global(g, a) => Some(AsmOrigin::Global(g, a.wrapping_add(*off))),
+                    AsmOrigin::Func(f, a) => Some(AsmOrigin::Func(f, a.wrapping_add(*off))),
+                    AsmOrigin::Slot(_) => None,
+                },
+                _ => None,
+            };
+        }
+        None
+    }
+
+    fn asm_direct_mem(&self, arg: &VOperand) -> Option<(String, Option<FrameOffset>)> {
+        match self.resolve_asm_origin(arg, 0)? {
+            AsmOrigin::Slot(slot) => match self.frame.try_local(slot) {
+                Some(LocalLoc::Rbp(off)) => Some((format!("{}(%rbp)", off.disp()), Some(off))),
+                _ => None,
+            },
+            AsmOrigin::Global(gid, off) => {
+                let g = self.globals.get(gid)?;
+                if !g.thread_local
+                    && (g.init.is_some() || (!g.weak && g.visibility.is_local_to_dso()))
+                {
+                    let text = if off == 0 {
+                        format!("{}(%rip)", g.name)
+                    } else if off > 0 {
+                        format!("{}+{off}(%rip)", g.name)
+                    } else {
+                        format!("{}{off}(%rip)", g.name)
+                    };
+                    Some((text, None))
+                } else {
+                    None
+                }
+            }
+            AsmOrigin::Func(..) => None,
+        }
+    }
+
+    fn prepare_inline_asm(
+        &self,
+        asm: &crate::types::InlineAsmMeta,
+        args: &[VOperand],
+        goto_targets: &[(Option<String>, String, LabelId)],
+        span: &Span,
+        code: &mut Vec<MInst>,
+    ) -> Result<(Vec<AsmWriteback>, RegSet)> {
+        use super::asm::BoundOperand;
+        use super::regalloc::{AllocLoc, asm_reserved_regs};
+        use crate::types::{AsmDir, AsmRegClass};
+
+        let (reserved_gprs, _reserved_xmms) = asm_reserved_regs(asm);
+        if !asm.extended {
+            let assembled = super::asm::assemble_inline(&asm.template, span)?;
+            code.push(MInst::RawAsm(Box::new(super::machine::RawAsm {
+                text: assembled.text,
+                bytes: assembled.bytes,
+                relocs: assembled.relocs,
+                fixups: assembled.fixups,
+            })));
+            return Ok((Vec::new(), reserved_gprs));
+        }
+
+        let mut avail_gprs: u16 = 0;
+        for r in reserved_gprs.iter() {
+            avail_gprs |= 1u16 << r.code();
+        }
+        avail_gprs &= !asm.clobbers.gpr_mask;
+
+        let mut used_out_gprs = 0u16;
+        let mut used_in_gprs = 0u16;
+        let mut early_gprs = 0u16;
+
+        // Pre-mark fixed GPRs so general allocation never steals them.
+        for op in &asm.outputs {
+            if let Some(AsmRegClass::Fixed(c)) = op.constraint.allow_reg {
+                used_out_gprs |= 1u16 << c;
+                if op.constraint.earlyclobber {
+                    early_gprs |= 1u16 << c;
+                }
+            }
+        }
+        for op in &asm.inputs {
+            if op.constraint.tied_to.is_none()
+                && let Some(AsmRegClass::Fixed(c)) = op.constraint.allow_reg
+            {
+                used_in_gprs |= 1u16 << c;
+            }
+        }
+
+        let pick_gpr = |rc: AsmRegClass, forbidden: u16| -> Result<u8> {
+            let cands: &[u8] = match rc {
+                AsmRegClass::Fixed(c) => return Ok(c),
+                AsmRegClass::ByteGpr => &[0, 1, 2, 3],
+                AsmRegClass::LegacyGpr => &[0, 1, 2, 6, 7, 3],
+                AsmRegClass::AnyGpr => &[0, 1, 2, 6, 7, 8, 9, 10, 11, 3, 12, 13, 14, 15],
+                AsmRegClass::Xmm => unreachable!(),
+            };
+            let pool = avail_gprs & !forbidden;
+            for &c in cands {
+                if pool & (1u16 << c) != 0 {
+                    return Ok(c);
+                }
+            }
+            Err(diag(span, "impossible register constraints in `asm`"))
+        };
+        let n_out = asm.outputs.len();
+        let total = n_out + asm.inputs.len();
+        let mut bound: Vec<BoundOperand> = Vec::with_capacity(total);
+        let mut names: Vec<Option<String>> = Vec::with_capacity(total);
+        let mut writebacks: Vec<AsmWriteback> = Vec::new();
+        let mut mem_base_loads: Vec<(Reg, VOperand)> = Vec::new();
+        let mut gpr_loads: Vec<AsmInputLoad> = Vec::new();
+        let mut extra_inout_count = 0usize;
+
+        // 1. Bind outputs.
+        for (i, op) in asm.outputs.iter().enumerate() {
+            names.push(op.name.clone());
+            if op.constraint.dir == AsmDir::InOut {
+                extra_inout_count += 1;
+            }
+            let arg = args[i];
+            if let Some(rc) = op.constraint.allow_reg {
+                if rc == AsmRegClass::Xmm {
+                    return Err(diag(span, "XMM `asm` operands are not yet implemented"));
+                }
+                let forbidden_g = used_out_gprs | used_in_gprs;
+                let c = match rc {
+                    AsmRegClass::Fixed(c) => c,
+                    _ => pick_gpr(rc, forbidden_g).or_else(|_| {
+                        if !op.constraint.earlyclobber && op.constraint.dir == AsmDir::Out {
+                            pick_gpr(rc, used_out_gprs)
+                        } else {
+                            Err(diag(span, "impossible register constraints in `asm`"))
+                        }
+                    })?,
+                };
+                used_out_gprs |= 1u16 << c;
+                if op.constraint.earlyclobber {
+                    early_gprs |= 1u16 << c;
+                }
+                let r = reg_of_code(c).ok_or_else(|| diag(span, "internal: bad GPR"))?;
+                let slot_off = self.asm_direct_mem(&arg).and_then(|(_, o)| o);
+                if op.constraint.dir == AsmDir::InOut {
+                    gpr_loads.push(AsmInputLoad::InOutGpr {
+                        dst: r,
+                        addr: arg,
+                        slot_off,
+                        ty: op.ty,
+                    });
+                }
+                writebacks.push(AsmWriteback::Gpr { src: r, addr: arg, slot_off, ty: op.ty });
+                bound.push(BoundOperand::Gpr { code: c, ty: op.ty });
+            } else {
+                // Memory-only output (`=m` / `+m`).
+                let text = if let Some((direct, _)) = self.asm_direct_mem(&arg) {
+                    direct
+                } else if let VOperand::Reg(vr) = arg
+                    && let AllocLoc::Gpr(g) = self.loc_of(vr)
+                    && !reserved_gprs.contains(g)
+                {
+                    format!("(%{})", g.name64())
+                } else {
+                    let c = pick_gpr(AsmRegClass::AnyGpr, used_out_gprs | used_in_gprs)?;
+                    used_in_gprs |= 1u16 << c;
+                    early_gprs |= 1u16 << c;
+                    let r = reg_of_code(c).ok_or_else(|| diag(span, "internal: bad GPR"))?;
+                    mem_base_loads.push((r, arg));
+                    format!("(%{})", r.name64())
+                };
+                bound.push(BoundOperand::Mem { text, ty: op.ty });
+            }
+        }
+
+        // 2. Bind inputs.
+        for (j, op) in asm.inputs.iter().enumerate() {
+            names.push(op.name.clone());
+            let arg = args[n_out + j];
+            if let Some(out_i) = op.constraint.tied_to {
+                match &bound[out_i] {
+                    BoundOperand::Gpr { code, .. } => {
+                        let r =
+                            reg_of_code(*code).ok_or_else(|| diag(span, "internal: bad GPR"))?;
+                        gpr_loads.push(AsmInputLoad::ValGpr { dst: r, val: arg, ty: op.ty });
+                        bound.push(BoundOperand::Gpr { code: *code, ty: op.ty });
+                    }
+                    BoundOperand::Mem { text, .. } => {
+                        bound.push(BoundOperand::Mem { text: text.clone(), ty: op.ty });
+                    }
+                    BoundOperand::Xmm { .. } | BoundOperand::Imm { .. } => unreachable!(),
+                }
+                continue;
+            }
+
+            // Try immediate binding when allowed and value is constant/symbol.
+            if op.constraint.allow_imm {
+                let imm_only = op.constraint.allow_reg.is_none() && !op.constraint.allow_mem;
+                if let VOperand::Const(v) = arg
+                    && (imm_only || i32::try_from(v).is_ok())
+                {
+                    bound.push(BoundOperand::Imm { sym: None, addend: v, ty: op.ty });
+                    continue;
+                }
+                if !op.constraint.imm_int_only {
+                    match self.resolve_asm_origin(&arg, 0) {
+                        Some(AsmOrigin::Global(gid, off)) => {
+                            let g = self.globals.get(gid).ok_or_else(|| {
+                                diag(span, "internal: nonexistent global in `asm`")
+                            })?;
+                            if !g.thread_local {
+                                bound.push(BoundOperand::Imm {
+                                    sym: Some(g.name.clone()),
+                                    addend: off,
+                                    ty: op.ty,
+                                });
+                                continue;
+                            }
+                        }
+                        Some(AsmOrigin::Func(fid, off)) => {
+                            let f = self
+                                .decls
+                                .get(fid)
+                                .ok_or_else(|| diag(span, "internal: nonexistent func in `asm`"))?;
+                            bound.push(BoundOperand::Imm {
+                                sym: Some(f.name.clone()),
+                                addend: off,
+                                ty: op.ty,
+                            });
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                if imm_only {
+                    return Err(diag(
+                        span,
+                        "impossible constraint in `asm` (expected constant)",
+                    ));
+                }
+            }
+
+            if let Some(rc) = op.constraint.allow_reg {
+                if rc == AsmRegClass::Xmm {
+                    return Err(diag(span, "XMM `asm` operands are not yet implemented"));
+                }
+                let c = match rc {
+                    AsmRegClass::Fixed(c) => c,
+                    _ => pick_gpr(rc, used_in_gprs | used_out_gprs)
+                        .or_else(|_| pick_gpr(rc, used_in_gprs | early_gprs))?,
+                };
+                used_in_gprs |= 1u16 << c;
+                let r = reg_of_code(c).ok_or_else(|| diag(span, "internal: bad GPR"))?;
+                gpr_loads.push(AsmInputLoad::ValGpr { dst: r, val: arg, ty: op.ty });
+                bound.push(BoundOperand::Gpr { code: c, ty: op.ty });
+            } else {
+                // Memory-only input (`m`).
+                let text = if let Some((direct, _)) = self.asm_direct_mem(&arg) {
+                    direct
+                } else if let VOperand::Reg(vr) = arg
+                    && let AllocLoc::Gpr(g) = self.loc_of(vr)
+                    && !reserved_gprs.contains(g)
+                {
+                    format!("(%{})", g.name64())
+                } else {
+                    let c = pick_gpr(AsmRegClass::AnyGpr, used_in_gprs | used_out_gprs)
+                        .or_else(|_| pick_gpr(AsmRegClass::AnyGpr, used_in_gprs | early_gprs))?;
+                    used_in_gprs |= 1u16 << c;
+                    let r = reg_of_code(c).ok_or_else(|| diag(span, "internal: bad GPR"))?;
+                    mem_base_loads.push((r, arg));
+                    format!("(%{})", r.name64())
+                };
+                bound.push(BoundOperand::Mem { text, ty: op.ty });
+            }
+        }
+
+        // 3. Emit GPR input/inout loads and memory base pointers.
+        for load in gpr_loads {
+            match load {
+                AsmInputLoad::ValGpr { dst, val, ty } => {
+                    self.load_bits_operand(&val, ty, dst, span, code)?;
+                }
+                AsmInputLoad::InOutGpr { dst, addr, slot_off, ty } => {
+                    let mode = asm_load_mode(ty);
+                    let mem = self.asm_addr_mem(addr, slot_off, reserved_gprs, || Ok(dst), code)?;
+                    code.push(MInst::Load { dst, addr: mem, mode });
+                }
+            }
+        }
+        for (dst, addr) in mem_base_loads {
+            self.load_operand(&addr, dst, code)?;
+        }
+
+        // 4. Expand template and assemble into RawAsm.
+        let goto_names: Vec<(Option<String>, String)> = goto_targets
+            .iter()
+            .map(|(n, lbl, _)| (n.clone(), lbl.clone()))
+            .collect();
+        let goto_ids: Vec<(String, LabelId)> = goto_targets
+            .iter()
+            .map(|(_, lbl, id)| (lbl.clone(), *id))
+            .collect();
+        let expanded = super::asm::expand_template(
+            &asm.template,
+            &bound,
+            &names,
+            &goto_names,
+            extra_inout_count,
+            span,
+        )?;
+        let assembled = super::asm::assemble_inline_with_gotos(&expanded, &goto_ids, span)?;
+        code.push(MInst::RawAsm(Box::new(super::machine::RawAsm {
+            text: assembled.text,
+            bytes: assembled.bytes,
+            relocs: assembled.relocs,
+            fixups: assembled.fixups,
+        })));
+        Ok((writebacks, reserved_gprs))
+    }
+
+    fn asm_addr_mem(
+        &self,
+        addr: VOperand,
+        slot_off: Option<FrameOffset>,
+        reserved_gprs: RegSet,
+        scratch: impl FnOnce() -> Result<Reg>,
+        code: &mut Vec<MInst>,
+    ) -> Result<Mem> {
+        if let Some(off) = slot_off {
+            Ok(Mem::Frame(off))
+        } else if let VOperand::Reg(vr) = addr
+            && let super::regalloc::AllocLoc::Gpr(g) = self.loc_of(vr)
+            && !reserved_gprs.contains(g)
+        {
+            Ok(Mem::Indirect(g))
+        } else {
+            let s = scratch()?;
+            self.load_operand(&addr, s, code)?;
+            Ok(Mem::Indirect(s))
+        }
+    }
+
+    fn emit_asm_writebacks(
+        &self,
+        writebacks: &[AsmWriteback],
+        reserved_gprs: RegSet,
+        code: &mut Vec<MInst>,
+    ) -> Result<()> {
+        let mut live_outs: u16 = 0;
+        for wb in writebacks {
+            let AsmWriteback::Gpr { src, .. } = *wb;
+            live_outs |= 1u16 << src.code();
+        }
+        let pick_scratch = |live_outs: u16| -> Result<Reg> {
+            for r in reserved_gprs
+                .iter()
+                .chain([Reg::Rax, Reg::Rcx, Reg::Rdx, Reg::Rsi, Reg::Rdi])
+            {
+                if live_outs & (1u16 << r.code()) == 0 {
+                    return Ok(r);
+                }
+            }
+            Err(diag(
+                &self.func.span,
+                "no scratch register available for `asm` output writeback",
+            ))
+        };
+
+        for wb in writebacks {
+            let AsmWriteback::Gpr { src, addr, slot_off, ty } = *wb;
+            let mem = self.asm_addr_mem(
+                addr,
+                slot_off,
+                reserved_gprs,
+                || pick_scratch(live_outs),
+                code,
+            )?;
+            code.push(MInst::Store { addr: mem, src, width: asm_scalar_width(ty) });
+            live_outs &= !(1u16 << src.code());
+        }
+        Ok(())
+    }
+
     fn vva_start(&self, ap: &VOperand, span: &Span, code: &mut Vec<MInst>) -> Result<()> {
         let save = self
             .frame
@@ -4611,25 +5064,10 @@ impl VFuncSel<'_> {
                 code.push(MInst::Ud2);
                 Ok(())
             }
-            VInstKind::InlineAsm { asm, .. } => {
-                if !asm.outputs.is_empty() || !asm.inputs.is_empty() {
-                    return Err(span
-                        .clone()
-                        .into_error(anyhow!("extended `asm` operands are not yet implemented")));
-                }
-                let text = if asm.extended {
-                    super::asm::expand_template(&asm.template, &[], &[], &[], 0, span)?
-                } else {
-                    asm.template.clone()
-                };
-                let assembled = super::asm::assemble_inline(&text, span)?;
-                code.push(MInst::RawAsm(Box::new(super::machine::RawAsm {
-                    text: assembled.text,
-                    bytes: assembled.bytes,
-                    relocs: assembled.relocs,
-                    fixups: assembled.fixups,
-                })));
-                Ok(())
+            VInstKind::InlineAsm { asm, args } => {
+                let (writebacks, reserved_gprs) =
+                    self.prepare_inline_asm(asm, args, &[], span, code)?;
+                self.emit_asm_writebacks(&writebacks, reserved_gprs, code)
             }
             VInstKind::AtomicLoad { dst, addr, ty, signed, .. } => {
                 use super::regalloc::AllocLoc;

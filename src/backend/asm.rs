@@ -208,20 +208,28 @@ fn expand_template_with_uid(
     let mut out = String::with_capacity(template.len());
     let b = template.as_bytes();
     let mut i = 0;
-    // 0 = normal, 1 = inside `%{` keeping AT&T branch, 2 = skipping Intel branch until `%}`
+    // 0 = normal, 1 = inside `{` keeping AT&T branch, 2 = skipping Intel branch until `}`
     let mut dialect = 0u8;
     while i < b.len() {
         if dialect == 2 {
-            if b[i] == b'%' && i + 1 < b.len() && b[i + 1] == b'}' {
+            if b[i] == b'}' {
                 dialect = 0;
-                i += 2;
-            } else {
-                i += 1;
             }
+            i += 1;
+            continue;
+        }
+        if dialect == 0 && b[i] == b'{' {
+            dialect = 1;
+            i += 1;
             continue;
         }
         if dialect == 1 && b[i] == b'|' {
             dialect = 2;
+            i += 1;
+            continue;
+        }
+        if dialect == 1 && b[i] == b'}' {
+            dialect = 0;
             i += 1;
             continue;
         }
@@ -243,20 +251,8 @@ fn expand_template_with_uid(
                 out.push_str(&uid.to_string());
                 i += 1;
             }
-            b'{' => {
-                dialect = 1;
-                i += 1;
-            }
-            b'}' => {
-                dialect = 0;
-                i += 1;
-            }
-            b'|' => {
-                if dialect == 1 {
-                    dialect = 2;
-                } else {
-                    out.push('|');
-                }
+            b'{' | b'}' | b'|' => {
+                out.push(b[i] as char);
                 i += 1;
             }
             _ => {
@@ -2958,7 +2954,7 @@ mod tests {
         let names = vec![Some("dst".into()), None, Some("imm".into()), None];
         let gotos = vec![(Some("hit".into()), ".L__asm_goto_0".into())];
         let got = expand_template_with_uid(
-            "add%z0 %[imm], %k0; mov%z1 %q0, %1; movb %h0, %b0; jmp .L%=; %{movl $1, %%eax|mov eax, 1%}; addl $%c2, %k0; subl $%n2, %k0; call %P3; jz %l[hit]; jnz %l5",
+            "add%z0 %[imm], %k0; mov%z1 %q0, %1; movb %h0, %b0; jmp .L%=; {movl $1, %%eax|mov eax, 1}; addl $%c2, %k0; subl $%n2, %k0; call %P3; jz %l[hit]; jnz %l5",
             &ops,
             &names,
             &gotos,
