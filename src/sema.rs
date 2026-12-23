@@ -39,8 +39,9 @@ enum ScopeEntry {
     // A typedef name and the (already resolved) type it denotes (6.7.2).
     Typedef(CType),
     // An enumerator constant (6.7.2.2): its mathematical value and the
-    // integer type it has in this scope.
-    Enum { value: i128, ty: IntTy },
+    // integer type it has in this scope; `deprecated` carries an
+    // `__attribute__((deprecated))` (with its message, if any).
+    Enum { value: i128, ty: IntTy, deprecated: Option<Option<String>> },
     // an object of static storage duration, with the type visible here
     Static { id: GlobalId, ty: CType },
     // Underspecified `auto` object while checking its own initializer (6.7.10).
@@ -187,6 +188,10 @@ impl QFuncTy {
 // function-body, block, and `for`-clause scopes nest above it (6.2.1).
 struct OrdinaryScopes {
     scopes: Vec<FxHashMap<String, ScopeEntry>>,
+    // Parallel stack: `deprecated` messages for typedef names bound in
+    // each scope (a typedef binding's `ScopeEntry::Typedef` carries only
+    // the type). Presence of the name means deprecated.
+    deprecated_typedefs: Vec<FxHashMap<String, Option<String>>>,
 }
 
 impl Default for OrdinaryScopes {
@@ -197,18 +202,37 @@ impl Default for OrdinaryScopes {
             (VA_LIST.to_owned(), ScopeEntry::Typedef(va_list)),
             (NULLPTR_T.to_owned(), ScopeEntry::Typedef(CType::Nullptr)),
         ]);
-        Self { scopes: vec![builtins] }
+        Self {
+            scopes: vec![builtins],
+            deprecated_typedefs: vec![FxHashMap::default()],
+        }
     }
 }
 
 impl OrdinaryScopes {
     fn push(&mut self) {
         self.scopes.push(FxHashMap::default());
+        self.deprecated_typedefs.push(FxHashMap::default());
     }
 
     fn pop(&mut self) {
         debug_assert!(self.scopes.len() > 1, "cannot pop file scope");
         self.scopes.pop();
+        self.deprecated_typedefs.pop();
+    }
+
+    fn bind_deprecated_typedef(&mut self, name: &str, msg: Option<String>) {
+        self.deprecated_typedefs
+            .last_mut()
+            .unwrap()
+            .insert(name.to_owned(), msg);
+    }
+
+    fn deprecated_typedef(&self, name: &str) -> Option<&Option<String>> {
+        self.deprecated_typedefs
+            .iter()
+            .rev()
+            .find_map(|s| s.get(name))
     }
 
     fn lookup(&self, name: &str) -> Option<&ScopeEntry> {
@@ -1199,6 +1223,15 @@ pub struct Sema {
     // are recorded here when promoted to objects (6.9.2p6).
     register_objs: FxHashSet<ObjId>,
     register_decls: FxHashSet<DeclId>,
+    // `deprecated` messages for objects (locals, promoted parameters)
+    // and statics, and for prototype parameters by declaration (copied
+    // to the promoted object); presence means deprecated.
+    deprecated_objs: FxHashMap<ObjId, Option<String>>,
+    deprecated_statics: FxHashMap<GlobalId, Option<String>>,
+    deprecated_decls: FxHashMap<DeclId, Option<String>>,
+    // Typedef-name uses already warned about, by (source, span start,
+    // name): one syntactic use resolves a type several times over.
+    deprecated_typedef_warned: FxHashSet<(usize, usize, String)>,
     tags: TagScopes,
     // each struct/union specifier's type, by `RecordSpec::id`: the
     // declarators of one declaration share (and define) it once
@@ -1712,6 +1745,28 @@ impl Sema {
         attr.name == name
             && (attr.style == ast::AttrStyle::Gnu
                 || matches!(attr.prefix.as_deref(), Some("gnu" | "__gnu__")))
+    }
+
+    // The `deprecated` attribute over a specifier run and declarator
+    // suffixes (either spelling, `[[deprecated]]` included): `Some(None)`
+    // with no message, `Some(Some(msg))` with one, `None` if absent.
+    fn deprecated_attr(attrs: &[ast::Attr], suffix: &[ast::Attr]) -> Option<Option<String>> {
+        attrs.iter().chain(suffix).find_map(|attr| {
+            let is =
+                Self::is_gnu_attr(attr, "deprecated") || attr.standard_name() == Some("deprecated");
+            is.then(|| match &attr.args {
+                ast::AttrArgs::StringLit(msg) => Some(msg.clone()),
+                _ => None,
+            })
+        })
+    }
+
+    fn warn_deprecated(&mut self, span: Span, name: &str, msg: &Option<String>) {
+        let suffix = match msg {
+            Some(msg) => format!(": {msg}"),
+            None => String::new(),
+        };
+        self.warn(span, format!("`{name}` is deprecated{suffix}"));
     }
 
     fn string_attr(
@@ -2340,6 +2395,9 @@ impl Sema {
             || Self::has_gnu_attr(&header.func_attrs, "always_inline");
         func.no_inline |= Self::has_gnu_attr(&header.attrs, "noinline")
             || Self::has_gnu_attr(&header.func_attrs, "noinline");
+        if func.deprecated.is_none() {
+            func.deprecated = Self::deprecated_attr(&header.attrs, &header.func_attrs);
+        }
         let alias = func.emission.alias.clone();
         let alias = if file_scope {
             self.string_attr(&header.attrs, &header.func_attrs, "alias", alias)?
@@ -2415,6 +2473,9 @@ impl Sema {
         for (index, p) in proto_params.iter().enumerate() {
             let obj = self.info.promote_param(p.decl, func, index);
             self.qual_objs.insert(obj, self.qual_decls[&p.decl].clone());
+            if let Some(msg) = self.deprecated_decls.get(&p.decl).cloned() {
+                self.deprecated_objs.insert(obj, msg);
+            }
             if let Some(kr) = &p.kr {
                 if kr.record {
                     self.qual_objs.insert(obj, kr.declared.clone());
@@ -2434,6 +2495,9 @@ impl Sema {
                         kr.span.clone(),
                     );
                     self.qual_objs.insert(declared_obj, kr.declared.clone());
+                    if let Some(msg) = self.deprecated_decls.get(&p.decl).cloned() {
+                        self.deprecated_objs.insert(declared_obj, msg);
+                    }
                     if kr.register {
                         self.register_objs.insert(declared_obj);
                     }
@@ -2791,6 +2855,13 @@ impl Sema {
         match base {
             ParsedBase::Type(ty) => Ok(ty),
             ParsedBase::Typedef(name, quals) => {
+                if let Some(msg) = self.scopes.deprecated_typedef(&name).cloned()
+                    && self
+                        .deprecated_typedef_warned
+                        .insert((span.src, span.start, name.clone()))
+                {
+                    self.warn_deprecated(span.clone(), &name, &msg);
+                }
                 let resolved = match self.scopes.lookup(&name) {
                     Some(ScopeEntry::Typedef(ty)) => ty.clone(),
                     _ => {
@@ -3103,9 +3174,13 @@ impl Sema {
             }
         };
         for e in &evaluated {
+            let deprecated = match self.scopes.lookup_current(&e.name) {
+                Some(ScopeEntry::Enum { deprecated, .. }) => deprecated.clone(),
+                _ => None,
+            };
             self.scopes.replace(
                 e.name.clone(),
-                ScopeEntry::Enum { value: e.value, ty: outside },
+                ScopeEntry::Enum { value: e.value, ty: outside, deprecated },
             );
         }
         en.0.complete(EnumDef {
@@ -3243,8 +3318,9 @@ impl Sema {
             }
             if bind {
                 let ty = enum_inside_ty(fixed, value, expr_ty);
+                let deprecated = Self::deprecated_attr(&attrs, &[]);
                 self.scopes
-                    .bind(name.clone(), ScopeEntry::Enum { value, ty });
+                    .bind(name.clone(), ScopeEntry::Enum { value, ty, deprecated });
             }
             prev = Some(value);
             evaluated.push(EvalEnum { name, value });
@@ -3640,6 +3716,7 @@ impl Sema {
                 }
                 this.reject_aligned_attrs(&p.ty.attrs)?;
                 this.reject_aligned_attrs(&p.attrs)?;
+                let deprecated = Self::deprecated_attr(&p.ty.attrs, &p.attrs);
                 let raw_ty = this.resolve_type_in(VlaCtx::Proto, p.ty, &p.span)?;
                 let raw_ty = this.apply_mode_attrs(raw_ty, &p.attrs)?;
                 // Parameter adjustment (N3220 6.7.6.3p7–p8).
@@ -3717,6 +3794,9 @@ impl Sema {
                     let decl = this
                         .info
                         .insert_proto_param(None, arrival_ty, p.span.clone());
+                    if let Some(msg) = &deprecated {
+                        this.deprecated_decls.insert(decl, msg.clone());
+                    }
                     this.qual_decls.insert(decl, promoted_quals.clone());
                     let arrival = if record || incomplete_enum {
                         scalar
@@ -3739,6 +3819,9 @@ impl Sema {
                     let decl = this
                         .info
                         .insert_proto_param(p.name.clone(), obj_ty, p.span.clone());
+                    if let Some(msg) = &deprecated {
+                        this.deprecated_decls.insert(decl, msg.clone());
+                    }
                     if register {
                         this.register_decls.insert(decl);
                     }
@@ -4184,6 +4267,7 @@ impl Sema {
         } else {
             VlaCtx::Constant
         };
+        let deprecated = Self::deprecated_attr(&item.ty.attrs, &item.attrs);
         let ty = self.resolve_type_in(ctx, item.ty, &item.span)?;
         let mut ty = self.apply_mode_attrs(ty, &item.attrs)?;
         if transparent {
@@ -4231,6 +4315,9 @@ impl Sema {
             ))),
             Prev::Ordinary => Err(item.span.into_error(anyhow!("redeclaration of `{name}`"))),
             Prev::Free => {
+                if let Some(msg) = deprecated {
+                    self.scopes.bind_deprecated_typedef(&name, msg);
+                }
                 self.scopes.bind(name, ScopeEntry::Typedef(ty));
                 Ok(())
             }
@@ -4473,6 +4560,7 @@ impl Sema {
             )));
         }
         let name = item.name;
+        let deprecated = Self::deprecated_attr(&item.ty.attrs, &item.attrs);
         let cleanup_attrs: Vec<ast::Attr> = item
             .ty
             .attrs
@@ -4494,7 +4582,7 @@ impl Sema {
                 )));
             }
             let (init, span) = (item.init, item.span);
-            return self.declare_vla(
+            let decl = self.declare_vla(
                 func,
                 name,
                 ty,
@@ -4503,7 +4591,11 @@ impl Sema {
                 explicit_align,
                 &cleanup_attrs,
                 span,
-            );
+            )?;
+            if let Some(msg) = deprecated {
+                self.deprecated_objs.insert(decl.obj(), msg);
+            }
+            return Ok(decl);
         }
         if ty.is_vm() {
             self.enter_vm(None);
@@ -4675,6 +4767,9 @@ impl Sema {
         if cleanup.is_some() {
             self.cleanup_live.push(obj);
         }
+        if let Some(msg) = deprecated {
+            self.deprecated_objs.insert(obj, msg);
+        }
         Ok(decl.with_cleanup(cleanup))
     }
 
@@ -4776,6 +4871,7 @@ impl Sema {
                 .into_error(anyhow!("`auto` declarator must be a plain identifier")));
         }
         let init_expr = auto_initializer(item.init, specifier, &item.span)?;
+        let deprecated = Self::deprecated_attr(&item.ty.attrs, &item.attrs);
         let name = item.name;
         if self.scopes.lookup_current(&name).is_some() {
             return Err(item.span.into_error(anyhow!("redeclaration of `{name}`")));
@@ -4812,6 +4908,9 @@ impl Sema {
                 let volatile = is_volatile_object(&qual_ty);
                 self.qual_objs.insert(obj, qual_ty.clone());
                 self.bind_auto(name.clone(), obj, gnu_atomic.is_some());
+                if let Some(msg) = &deprecated {
+                    self.deprecated_objs.insert(obj, msg.clone());
+                }
                 let cleanup =
                     self.resolve_cleanup_attrs(obj, &name, &qual_ty, register, &cleanup_attrs)?;
                 if cleanup.is_some() {
@@ -4871,6 +4970,9 @@ impl Sema {
         }
         self.qual_objs.insert(obj, qual_ty.clone());
         self.bind_auto(name.clone(), obj, gnu_atomic.is_some());
+        if let Some(msg) = deprecated {
+            self.deprecated_objs.insert(obj, msg);
+        }
         let cleanup = self.resolve_cleanup_attrs(obj, &name, &qual_ty, register, &cleanup_attrs)?;
         if cleanup.is_some() {
             self.cleanup_live.push(obj);
@@ -5677,6 +5779,7 @@ impl Sema {
             pragma_visibility,
         } = item;
         let StorageSpecs { class: storage, thread_local } = storage;
+        let deprecated = Self::deprecated_attr(&parsed.attrs, &attrs);
         let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
         self.check_attrs(&attrs)?;
         check_func_specs(func_specs, "variable", Some(&name), &span)?;
@@ -5804,6 +5907,9 @@ impl Sema {
             }
             // in scope from its declarator on, initializer included (6.2.1p7)
             self.scopes.bind_static(name.clone(), id, ty.clone());
+            if let Some(msg) = &deprecated {
+                self.deprecated_statics.insert(id, msg.clone());
+            }
             self.info.static_mut(id).emission.section =
                 self.string_attr(&emission_attrs, &attrs, "section", None)?;
             self.info.static_mut(id).emission.retain = retain;
@@ -5927,6 +6033,9 @@ impl Sema {
             }
         };
         self.note_static_align(id, &explicit_align, &attr_align);
+        if let Some(msg) = &deprecated {
+            self.deprecated_statics.insert(id, msg.clone());
+        }
         let section = self.info.statics()[id].emission.section.clone();
         self.info.static_mut(id).emission.section =
             self.string_attr(&emission_attrs, &attrs, "section", section)?;
@@ -7640,10 +7749,19 @@ impl Sema {
         if let Some(place) = self.func_name_place(ident, span.clone())? {
             return Ok(place);
         }
-        let Some(entry) = self.scopes.lookup(ident) else {
+        let Some(entry) = self.scopes.lookup(ident).cloned() else {
             return Err(span.into_error(anyhow!("use of undeclared identifier `{ident}`")));
         };
-        match *entry {
+        let deprecated = match &entry {
+            ScopeEntry::Func { id, .. } => self.info.funcs()[*id].deprecated().cloned(),
+            ScopeEntry::Obj(obj) => self.deprecated_objs.get(obj).cloned(),
+            ScopeEntry::Static { id, .. } => self.deprecated_statics.get(id).cloned(),
+            _ => None,
+        };
+        if let Some(msg) = &deprecated {
+            self.warn_deprecated(span.clone(), ident, msg);
+        }
+        match entry {
             ScopeEntry::Typedef(_) => {
                 Err(span.into_error(anyhow!("`{ident}` is a typedef name, not an object")))
             }
@@ -7656,15 +7774,17 @@ impl Sema {
 
             // A designator's place is the dereferenced address of the
             // function, so `&f`, `*f`, and decay need no case of their own.
-            ScopeEntry::Func { id, ref ty } => Ok(CheckedPlace {
-                place: Place::deref(ValExpr::func_addr(id, span.clone())),
-                ty: PlaceTy::Func(ty.func_ty()),
-                span,
-                prelude: Vec::new(),
-                register: false,
-                // a function designator is not an lvalue (6.3.2.1p1)
-                lvalue: false,
-            }),
+            ScopeEntry::Func { id, ref ty } => {
+                Ok(CheckedPlace {
+                    place: Place::deref(ValExpr::func_addr(id, span.clone())),
+                    ty: PlaceTy::Func(ty.func_ty()),
+                    span,
+                    prelude: Vec::new(),
+                    register: false,
+                    // a function designator is not an lvalue (6.3.2.1p1)
+                    lvalue: false,
+                })
+            }
             ScopeEntry::Obj(obj_id) => {
                 let ty = PlaceTy::from_object(&self.qual_objs[&obj_id]);
                 let register = self.register_objs.contains(&obj_id);
@@ -8049,10 +8169,17 @@ impl Sema {
                     };
                     return rvalue_conversion(place);
                 }
+                let enum_deprecated = match self.scopes.lookup(&name) {
+                    Some(ScopeEntry::Enum { deprecated, .. }) => deprecated.clone(),
+                    _ => None,
+                };
+                if let Some(msg) = &enum_deprecated {
+                    self.warn_deprecated(span.clone(), &name, msg);
+                }
                 match self.scopes.lookup(&name) {
                     // An enumerator designates a constant, never storage: its
                     // value is a literal of its (settled) integer type.
-                    Some(ScopeEntry::Enum { value, ty }) => {
+                    Some(ScopeEntry::Enum { value, ty, deprecated: _ }) => {
                         let (value, ty) = (*value, *ty);
                         let v = ty.wrap().apply(value as i64);
                         Ok(CheckedOptVal::Val(CheckedVal::int(
@@ -10997,6 +11124,13 @@ impl Sema {
             return self.check_atomic_builtin(name, args, &span);
         }
         if let Some(name) = &name {
+            let deprecated = match self.scopes.lookup(name) {
+                Some(ScopeEntry::Func { id, .. }) => self.info.funcs()[*id].deprecated().cloned(),
+                _ => None,
+            };
+            if let Some(msg) = &deprecated {
+                self.warn_deprecated(span.clone(), name, msg);
+            }
             match self.scopes.lookup(name) {
                 Some(ScopeEntry::Func { id, ty }) => {
                     let (id, mut sig) = (*id, ty.func_ty());

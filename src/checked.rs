@@ -317,6 +317,9 @@ pub struct FuncSig {
     // `weak`); the inliner reads them through HIR's FuncDecl
     pub(crate) always_inline: bool,
     pub(crate) no_inline: bool,
+    // `deprecated` from any declaration: `Some(None)` with no message,
+    // `Some(Some(msg))` with one; uses warn (sema).
+    pub(crate) deprecated: Option<Option<String>>,
     span: Span,
 }
 
@@ -347,6 +350,10 @@ impl FuncSig {
 
     pub fn defined(&self) -> bool {
         self.defined
+    }
+
+    pub fn deprecated(&self) -> Option<&Option<String>> {
+        self.deprecated.as_ref()
     }
 
     pub(crate) fn set_ty(&mut self, ty: CheckedFuncTy) {
@@ -653,6 +660,7 @@ impl ProgramInfo {
             returns_twice: false,
             always_inline: false,
             no_inline: false,
+            deprecated: None,
             span,
         });
         debug_assert_eq!(pushed, func_id);

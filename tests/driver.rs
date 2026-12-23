@@ -1014,6 +1014,50 @@ fn warning_flags_control_preprocessor_warnings() {
 }
 
 #[test]
+fn deprecated_attribute_warns_on_use_not_declaration() {
+    let s = Scratch::new("deprecated");
+    s.write(
+        "d.c",
+        "__attribute__((deprecated)) int oldfn(void);\n\
+         __attribute__((deprecated(\"use newfn\"))) int oldvar;\n\
+         typedef __attribute__((deprecated(\"old type\"))) int OldInt;\n\
+         enum E { EA __attribute__((deprecated(\"old enum\"))), EB };\n\
+         int main(void) {\n\
+         \tint r = oldfn() + oldvar + EA + EB;\n\
+         \tOldInt x = r;\n\
+         \treturn x == 0;\n\
+         }\n",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .current_dir(&s.0)
+        .args(["-c", "d.c", "-o", "d.o"])
+        .output()
+        .expect("execute compiler");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    for expected in [
+        "`oldfn` is deprecated",
+        "`oldvar` is deprecated: use newfn",
+        "`OldInt` is deprecated: old type",
+        "`EA` is deprecated: old enum",
+    ] {
+        assert!(err.contains(expected), "missing {expected:?} in {err}");
+    }
+    assert!(!err.contains("`EB` is deprecated"), "{err}");
+    // Warnings, not errors: still produced an object, and -Werror bites.
+    let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .current_dir(&s.0)
+        .args(["-Werror", "-c", "d.c", "-o", "d2.o"])
+        .output()
+        .expect("execute compiler");
+    assert!(!out.status.success());
+}
+
+#[test]
 fn pedantic_diagnostics_and_warning_flags() {
     let s = Scratch::new("pedantic");
     let run_raw = |args: &[&str]| {
