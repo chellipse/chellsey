@@ -1021,6 +1021,33 @@ stmtDoc = \case
       , indent 4 (vsep (map stmtDoc body))
       , "}"
       ]
+  SSwitch c cases def ->
+    vsep
+      [ "switch (" <> prettyExpr c <> ") {"
+      , indent 4 (vsep (map caseDoc cases ++ [defaultDoc]))
+      , "}"
+      ]
+    where
+      caseDoc (lab, body) =
+        vsep ["case " <> prettyExpr lab <> ": {", indent 4 (vsep (map stmtDoc body)), "}"]
+      defaultDoc =
+        vsep ["default: {", indent 4 (vsep (map stmtDoc def)), "}"]
+  SWhile c body ->
+    vsep
+      [ "while (" <> prettyExpr c <> ") {"
+      , indent 4 (vsep (map stmtDoc body))
+      , "}"
+      ]
+  SDoWhile body c ->
+    vsep
+      [ "do {"
+      , indent 4 (vsep (map stmtDoc body))
+      , "} while (" <> prettyExpr c <> ");"
+      ]
+  SBreak -> "break;"
+  SContinue -> "continue;"
+  SGoto lab -> "goto " <> pretty lab <> ";"
+  SLabel lab s -> pretty lab <> ": " <> stmtDoc s
 
 renderProgram :: Program -> String
 renderProgram (Program fs gs vs ss) =

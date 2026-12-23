@@ -130,6 +130,13 @@ data Stmt
   | SPtrAssign String Expr
   | SIf Expr [Stmt] [Stmt]
   | SFor String Int [Stmt]
+  | SSwitch Expr [(Expr, [Stmt])] [Stmt]
+  | SWhile Expr [Stmt]
+  | SDoWhile [Stmt] Expr
+  | SBreak
+  | SContinue
+  | SGoto String
+  | SLabel String Stmt
   deriving (Eq, Show)
 
 data FuncSig = FuncSig
@@ -158,6 +165,9 @@ data StmtSub
   | SubThen StmtPath
   | SubElse StmtPath
   | SubLoop StmtPath
+  | SubCase Int StmtPath
+  | SubDefault StmtPath
+  | SubLabel StmtPath
   deriving (Eq, Show)
 
 data FuncLoc
@@ -274,6 +284,11 @@ stmtExprs = \case
   SPtrAssign _ e -> [e]
   SIf c ts es -> c : concatMap stmtExprs ts ++ concatMap stmtExprs es
   SFor _ _ body -> concatMap stmtExprs body
+  SSwitch c cases def -> c : concatMap (concatMap stmtExprs . snd) cases ++ concatMap stmtExprs def
+  SWhile c body -> c : concatMap stmtExprs body
+  SDoWhile body c -> concatMap stmtExprs body ++ [c]
+  SLabel _ s -> stmtExprs s
+  _ -> []
 
 stmtVars :: Stmt -> [String]
 stmtVars = nub . go
@@ -286,6 +301,11 @@ stmtVars = nub . go
       SPtrAssign p e -> p : varsOf e
       SIf c ts es -> varsOf c ++ concatMap go ts ++ concatMap go es
       SFor iv _ body -> concatMap (filter (/= iv) . go) body
+      SSwitch c cases def -> varsOf c ++ concatMap (concatMap go . snd) cases ++ concatMap go def
+      SWhile c body -> varsOf c ++ concatMap go body
+      SDoWhile body c -> concatMap go body ++ varsOf c
+      SLabel _ s -> go s
+      _ -> []
 
 stmtWrites :: Stmt -> [String]
 stmtWrites = nub . go
@@ -298,11 +318,20 @@ stmtWrites = nub . go
       SPtrAssign p e -> p : writesOf e
       SIf c ts es -> writesOf c ++ concatMap go ts ++ concatMap go es
       SFor iv _ body -> concatMap (filter (/= iv) . go) body
+      SSwitch c cases def -> writesOf c ++ concatMap (concatMap go . snd) cases ++ concatMap go def
+      SWhile c body -> writesOf c ++ concatMap go body
+      SDoWhile body c -> concatMap go body ++ writesOf c
+      SLabel _ s -> go s
+      _ -> []
 
 stmtLoopVars :: Stmt -> [String]
 stmtLoopVars = \case
   SIf _ ts es -> concatMap stmtLoopVars ts ++ concatMap stmtLoopVars es
   SFor iv _ body -> iv : concatMap stmtLoopVars body
+  SSwitch _ cases def -> concatMap (concatMap stmtLoopVars . snd) cases ++ concatMap stmtLoopVars def
+  SWhile _ body -> concatMap stmtLoopVars body
+  SDoWhile body _ -> concatMap stmtLoopVars body
+  SLabel _ s -> stmtLoopVars s
   _ -> []
 
 stmtCalls :: Stmt -> [String]
@@ -323,9 +352,19 @@ subexprAtStmts (AtStmt i sub) ss = case drop i ss of
     (SubExpr, SDerefAssign _ e) -> Just e
     (SubExpr, SPtrAssign _ e) -> Just e
     (SubCond, SIf c _ _) -> Just c
+    (SubCond, SSwitch c _ _) -> Just c
+    (SubCond, SWhile c _) -> Just c
+    (SubCond, SDoWhile _ c) -> Just c
     (SubThen p, SIf _ ts _) -> subexprAtStmts p ts
     (SubElse p, SIf _ _ es) -> subexprAtStmts p es
     (SubLoop p, SFor _ _ body) -> subexprAtStmts p body
+    (SubLoop p, SWhile _ body) -> subexprAtStmts p body
+    (SubLoop p, SDoWhile body _) -> subexprAtStmts p body
+    (SubCase ci p, SSwitch _ cases _) -> case cases `atMay` ci of
+      Just (_, body) -> subexprAtStmts p body
+      Nothing -> Nothing
+    (SubDefault p, SSwitch _ _ def) -> subexprAtStmts p def
+    (SubLabel p, SLabel _ s) -> subexprAtStmts p [s]
     _ -> Nothing
   [] -> Nothing
 
@@ -348,6 +387,20 @@ modifyAtStmts (AtStmt i sub) f ss =
         SubElse p -> SIf c ts (modifyAtStmts p f es)
         _ -> SIf c ts es
       SFor iv n body | SubLoop p <- sub -> SFor iv n (modifyAtStmts p f body)
+      SSwitch c cases def -> case sub of
+        SubCond -> SSwitch (f c) cases def
+        SubCase ci p -> SSwitch c [if j == ci then (lab, modifyAtStmts p f body) else (lab, body) | (j, (lab, body)) <- zip [0 ..] cases] def
+        SubDefault p -> SSwitch c cases (modifyAtStmts p f def)
+        _ -> SSwitch c cases def
+      SWhile c body -> case sub of
+        SubCond -> SWhile (f c) body
+        SubLoop p -> SWhile c (modifyAtStmts p f body)
+        _ -> SWhile c body
+      SDoWhile body c -> case sub of
+        SubCond -> SDoWhile body (f c)
+        SubLoop p -> SDoWhile (modifyAtStmts p f body) c
+        _ -> SDoWhile body c
+      SLabel lab s | SubLabel p <- sub -> SLabel lab (case modifyAtStmts p f [s] of [s'] -> s'; _ -> s)
       s -> s
 
 subexprAtFunc :: FuncLoc -> Path -> FuncDef -> Maybe Expr

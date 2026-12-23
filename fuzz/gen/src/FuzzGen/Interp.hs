@@ -29,6 +29,8 @@ module FuzzGen.Interp
   , evalStateWith
   , evalValStateWith
   , evalStmtsWith
+  , Control (..)
+  , evalStmtsFuel
   )
 where
 
@@ -429,7 +431,8 @@ evalFunc t fuel fenv callerMem fn argVals = do
       memEnvOfWith t (Map.fromList paramEnv) (Map.fromList paramList) (fnVars fn)
   let mem0 = Map.union localMem callerMem
       back mem1 = Map.union (Map.filterWithKey (\k _ -> Map.member k callerMem) mem1) callerMem
-  (mem1, _) <- evalStmtsFuel t fuel fenv tenv' mem0 (Just (fnName fn)) (fnBody fn)
+  (mem1, _, ctrl0) <- evalStmtsFuel t fuel fenv tenv' mem0 (Just (fnName fn)) (fnBody fn)
+  when (ctrl0 /= CNormal) (Left (Unsupported [] ("unresolved control transfer in " ++ fnName fn)))
   (rv, mem2) <-
     first (wrapRet (fnName fn)) $
       evalValFuel t fuel fenv tenv' mem1 (fnReturn fn)
@@ -452,8 +455,15 @@ evalStmtsWith ::
   MemEnv ->
   [Stmt] ->
   Either String (MemEnv, [Integer])
-evalStmtsWith t fenv tenv mem ss =
-  first show (evalStmtsFuel t 64 fenv tenv mem Nothing ss)
+evalStmtsWith t fenv tenv mem ss = case evalStmtsFuel t 64 fenv tenv mem Nothing ss of
+  Right (mem', outs, CNormal) -> Right (mem', outs)
+  Right (_, _, ctrl) -> Left ("unresolved control transfer: " ++ show ctrl)
+  Left f -> Left (show f)
+
+-- | How a statement list finished: normally, or via break/continue/goto
+-- propagating to the enclosing loop, switch or labelled list.
+data Control = CNormal | CBreak | CContinue | CGoto String
+  deriving (Eq, Show)
 
 evalStmtsFuel ::
   Target ->
@@ -463,8 +473,8 @@ evalStmtsFuel ::
   MemEnv ->
   Maybe String ->
   [Stmt] ->
-  Either Fault (MemEnv, [Integer])
-evalStmtsFuel t fuel fenv tenv mem0 mfn ss0 = go [] mem0 (zip [0 ..] ss0)
+  Either Fault (MemEnv, [Integer], Control)
+evalStmtsFuel t fuel fenv tenv mem0 mfn ss0 = runList tenv mem0 ss0
   where
     wrapS f = \case
       UBInFunc fn (LocBody sp) p k | Just fn == mfn -> UBInFunc fn (LocBody (f sp)) p k
@@ -477,24 +487,46 @@ evalStmtsFuel t fuel fenv tenv mem0 mfn ss0 = go [] mem0 (zip [0 ..] ss0)
       case ev of
         EVInt v k -> Right (v, k, me1)
         EVPtr {} -> Left (Unsupported [] "expected integer value in statement")
-    go acc mem [] = Right (mem, reverse acc)
-    go acc mem ((i, s) : ss) = case s of
+    runList tenvL mem ss = go [] mem 0 0
+      where
+        go acc mem pc steps
+          | pc >= length ss = Right (mem, reverse acc, CNormal)
+          | steps > 100000 = Left (Unsupported [] "statement step limit exceeded")
+          | otherwise = do
+              (mem1, outs, ctrl) <- evalStmt tenvL pc mem (ss !! pc)
+              let acc' = reverse outs ++ acc
+              case ctrl of
+                CNormal -> go acc' mem1 (pc + 1) (steps + 1)
+                CGoto lab -> case findLabel lab ss of
+                  Just j -> go acc' mem1 j (steps + 1)
+                  Nothing -> Right (mem1, acc', CGoto lab)
+                other -> Right (mem1, acc', other)
+        findLabel lab ss = goIdx 0
+          where
+            goIdx j
+              | j >= length ss = Nothing
+              | labelOf (ss !! j) == Just lab = Just j
+              | otherwise = goIdx (j + 1)
+            labelOf = \case
+              SLabel l _ -> Just l
+              _ -> Nothing
+    evalStmt tenvL i mem = \case
       SPrint e -> do
-        (v, _, mem1) <- evalE (AtStmt i SubExpr) tenv mem e
-        go (convertTo t KULLong v : acc) mem1 ss
-      SAssign x e -> case Map.lookup x tenv of
+        (v, _, mem1) <- evalE (AtStmt i SubExpr) tenvL mem e
+        Right (mem1, [convertTo t KULLong v], CNormal)
+      SAssign x e -> case Map.lookup x tenvL of
         Just (TInt k) -> do
-          (v, _, mem1) <- evalE (AtStmt i SubExpr) tenv mem e
-          go acc (Map.insert x (MVInt (convertTo t k v)) mem1) ss
+          (v, _, mem1) <- evalE (AtStmt i SubExpr) tenvL mem e
+          Right (Map.insert x (MVInt (convertTo t k v)) mem1, [], CNormal)
         _ -> Left (Unsupported [] ("assignment to non-integer " ++ x))
-      SIndexAssign a dims idxs e -> case (Map.lookup a tenv, Map.lookup a mem) of
+      SIndexAssign a dims idxs e -> case (Map.lookup a tenvL, Map.lookup a mem) of
         (Just ty, Just (MVArr elems total))
           | arrayDims ty == dims && length idxs == length dims && total == arrayTotal ty && not (null dims)
           , Just k <- baseKindOfC ty -> do
               (ivs, mem1) <-
                 foldM
                   ( \(acc, m) (j, idx) -> do
-                      (iv, _, m') <- evalE (AtStmt i (SubIndexAt j)) tenv m idx
+                      (iv, _, m') <- evalE (AtStmt i (SubIndexAt j)) tenvL m idx
                       Right (iv : acc, m')
                   )
                   ([], mem)
@@ -503,37 +535,102 @@ evalStmtsFuel t fuel fenv tenv mem0 mfn ss0 = go [] mem0 (zip [0 ..] ss0)
               case [(j, iv) | (j, (iv, d)) <- zip [0 ..] (zip ivs' dims), iv < 0 || iv >= d] of
                 (j, _) : _ -> Left (wrapE (AtStmt i (SubIndexAt j)) (UB [] IndexOutOfBounds))
                 [] -> do
-                  (v, _, mem2) <- evalE (AtStmt i SubExpr) tenv mem1 e
+                  (v, _, mem2) <- evalE (AtStmt i SubExpr) tenvL mem1 e
                   let flat = sum [iv * product (drop (j + 1) dims) | (j, iv) <- zip [0 ..] ivs']
                       elems' = case Map.lookup a mem2 of
                         Just (MVArr es _) -> es
                         _ -> elems
-                  go acc (Map.insert a (MVArr (Map.insert flat (convertTo t k v) elems') total) mem2) ss
+                  Right (Map.insert a (MVArr (Map.insert flat (convertTo t k v) elems') total) mem2, [], CNormal)
         _ -> Left (Unsupported [] ("indexed assignment to non-array " ++ a))
-      SDerefAssign p e -> case (Map.lookup p tenv, Map.lookup p mem) of
+      SDerefAssign p e -> case (Map.lookup p tenvL, Map.lookup p mem) of
         (Just (TPtr (TInt ek)), Just (MVPtr obj off)) -> do
-          (v, _, mem1) <- evalE (AtStmt i SubExpr) tenv mem e
+          (v, _, mem1) <- evalE (AtStmt i SubExpr) tenvL mem e
           mem2 <- first (wrapE (AtStmt i SubExpr)) (writeMem [] t ek mem1 obj off v)
-          go acc mem2 ss
+          Right (mem2, [], CNormal)
         _ -> Left (Unsupported [] ("dereference assignment through non-pointer " ++ p))
-      SPtrAssign p pe -> case Map.lookup p tenv of
+      SPtrAssign p pe -> case Map.lookup p tenvL of
         Just (TPtr pty) -> do
-          (ev, mem1) <- first (wrapE (AtStmt i SubExpr)) (evalValFuel t fuel fenv tenv mem pe)
+          (ev, mem1) <- first (wrapE (AtStmt i SubExpr)) (evalValFuel t fuel fenv tenvL mem pe)
           case ev of
-            EVPtr obj off ty | ty == pty -> go acc (Map.insert p (MVPtr obj off) mem1) ss
+            EVPtr obj off ty | ty == pty -> Right (Map.insert p (MVPtr obj off) mem1, [], CNormal)
             _ -> Left (Unsupported [] ("pointer assignment type mismatch for " ++ p))
         _ -> Left (Unsupported [] ("pointer assignment to non-pointer " ++ p))
       SIf c ts es -> do
-        (vc, _, mem1) <- evalE (AtStmt i SubCond) tenv mem c
+        (vc, _, mem1) <- evalE (AtStmt i SubCond) tenvL mem c
         let (branch, mkSub) = if vc /= 0 then (ts, SubThen) else (es, SubElse)
-        (mem2, out) <- first (wrapS (AtStmt i . mkSub)) (evalStmtsFuel t fuel fenv tenv mem1 mfn branch)
-        go (reverse out ++ acc) mem2 ss
+        first (wrapS (AtStmt i . mkSub)) (runList tenvL mem1 branch)
       SFor iv n body -> do
-        let tenv' = Map.insert iv (TInt KInt) tenv
-            step (m0, o0) iter = do
-              (m1, o1) <-
-                first (wrapS (AtStmt i . SubLoop)) $
-                  evalStmtsFuel t fuel fenv tenv' (Map.insert iv (MVInt (toInteger iter)) m0) mfn body
-              Right (Map.delete iv m1, reverse o1 ++ o0)
-        (mem', acc') <- foldM step (mem, acc) [0 .. n - 1]
-        go acc' mem' ss
+        let tenv' = Map.insert iv (TInt KInt) tenvL
+            loop m0 acc iter
+              | iter >= n = Right (m0, reverse acc, CNormal)
+              | otherwise = do
+                  (m1, o1, ctrl) <-
+                    first (wrapS (AtStmt i . SubLoop)) $
+                      runList tenv' (Map.insert iv (MVInt (toInteger iter)) m0) body
+                  let m2 = Map.delete iv m1
+                      acc' = reverse o1 ++ acc
+                  case ctrl of
+                    CNormal -> loop m2 acc' (iter + 1)
+                    CContinue -> loop m2 acc' (iter + 1)
+                    CBreak -> Right (m2, reverse acc', CNormal)
+                    CGoto lab -> Right (m2, reverse acc', CGoto lab)
+        loop mem [] 0
+      SWhile c body -> do
+        let loop m0 acc steps
+              | steps > 100000 = Left (Unsupported [] "loop iteration limit exceeded")
+              | otherwise = do
+                  (vc, _, m1) <- evalE (AtStmt i SubCond) tenvL m0 c
+                  if vc == 0
+                    then Right (m1, reverse acc, CNormal)
+                    else do
+                      (m2, o2, ctrl) <- first (wrapS (AtStmt i . SubLoop)) (runList tenvL m1 body)
+                      let acc' = reverse o2 ++ acc
+                      case ctrl of
+                        CNormal -> loop m2 acc' (steps + 1)
+                        CContinue -> loop m2 acc' (steps + 1)
+                        CBreak -> Right (m2, reverse acc', CNormal)
+                        CGoto lab -> Right (m2, reverse acc', CGoto lab)
+        loop mem [] 0
+      SDoWhile body c -> do
+        let loop m0 acc steps
+              | steps > 100000 = Left (Unsupported [] "loop iteration limit exceeded")
+              | otherwise = do
+                  (m1, o1, ctrl) <- first (wrapS (AtStmt i . SubLoop)) (runList tenvL m0 body)
+                  let acc' = reverse o1 ++ acc
+                  case ctrl of
+                    CBreak -> Right (m1, reverse acc', CNormal)
+                    CGoto lab -> Right (m1, reverse acc', CGoto lab)
+                    _ -> do
+                      (vc, _, m2) <- evalE (AtStmt i SubCond) tenvL m1 c
+                      if vc == 0 then Right (m2, reverse acc', CNormal) else loop m2 acc' (steps + 1)
+        loop mem [] 0
+      SSwitch c cases def -> do
+        (vc, kc, mem1) <- evalE (AtStmt i SubCond) tenvL mem c
+        let pk = promote t kc
+            v = convertTo t pk vc
+            matched =
+              [ j
+              | (j, (lab, _)) <- zip [0 ..] cases
+              , Just lv <- [constValueOf t lab]
+              , convertTo t pk lv == v
+              ]
+            execFrom m0 acc j
+              | j < length cases = do
+                  (m1, o1, ctrl) <- first (wrapS (AtStmt i . SubCase j)) (runList tenvL m0 (snd (cases !! j)))
+                  let acc' = reverse o1 ++ acc
+                  case ctrl of
+                    CNormal -> execFrom m1 acc' (j + 1)
+                    CBreak -> Right (m1, reverse acc', CNormal)
+                    other -> Right (m1, reverse acc', other)
+              | otherwise = do
+                  (m1, o1, ctrl) <- first (wrapS (AtStmt i . SubDefault)) (runList tenvL m0 def)
+                  case ctrl of
+                    CBreak -> Right (m1, reverse o1 ++ acc, CNormal)
+                    other -> Right (m1, reverse o1 ++ acc, other)
+        case matched of
+          j : _ -> execFrom mem1 [] j
+          [] -> execFrom mem1 [] (length cases)
+      SBreak -> Right (mem, [], CBreak)
+      SContinue -> Right (mem, [], CContinue)
+      SGoto lab -> Right (mem, [], CGoto lab)
+      SLabel _ s -> first (wrapS (AtStmt i . SubLabel)) (evalStmt tenvL i mem s)

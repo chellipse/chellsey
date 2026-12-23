@@ -13,6 +13,7 @@ module FuzzGen.TypeCheck
   , checkSequencing
   , checkTypeName
   , baseKindOf
+  , constValueOf
   )
 where
 
@@ -154,6 +155,18 @@ infer t fenv env path (Expr _ node) = case node of
         | ta == tb && isComparisonOp op -> Right (TInt KInt)
       _ | isLogicalOp op && isScalar ta && isScalar tb -> Right (TInt KInt)
       _ -> bad ("binary " ++ binOpSymbol op ++ " on " ++ show ta ++ " and " ++ show tb)
+
+-- | The value of a constant expression built only from literals and
+-- unary minus / subtraction of them (the shapes @constExpr@ produces), as
+-- used for @case@ labels. Nothing for anything else.
+constValueOf :: Target -> Expr -> Maybe Integer
+constValueOf t (Expr _ node) = case node of
+  Lit s -> fst <$> literalTypeOf t s
+  Unary Neg a -> negate <$> constValueOf t a
+  Unary Plus a -> constValueOf t a
+  Binary Sub a b -> (-) <$> constValueOf t a <*> constValueOf t b
+  Cast _ a -> constValueOf t a
+  _ -> Nothing
 
 -- | A type name must spell its base kind and be a complete object type.
 checkTypeName :: TypeName -> Either String ()
