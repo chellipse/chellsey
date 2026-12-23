@@ -71,6 +71,7 @@ impl Inst {
             | InstKind::LoadLocal { dst, .. }
             | InstKind::AddrLocal { dst, .. }
             | InstKind::FuncAddr { dst, .. }
+            | InstKind::FrameAddr { dst }
             | InstKind::AddrGlobal { dst, .. }
             | InstKind::LoadPtr { dst, .. }
             | InstKind::AtomicLoad { dst, .. }
@@ -109,6 +110,7 @@ impl InstKind {
             | InstKind::Convert { .. }
             | InstKind::AddrLocal { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::FrameAddr { .. }
             | InstKind::AddrGlobal { .. } => Effect::Pure,
             InstKind::LoadLocal { .. } | InstKind::LoadPtr { .. } => Effect::Read,
             InstKind::StoreLocal { .. } | InstKind::StorePtr { .. } | InstKind::VaStart { .. } => {
@@ -211,6 +213,9 @@ pub enum InstKind {
     },
     // `%dst = addr @func` — the address of a declared or defined function:
     // the value behind a function designator's decay (N3220 6.3.2.1p4).
+    FrameAddr {
+        dst: TempId,
+    },
     FuncAddr {
         dst: TempId,
         func: FuncId,
@@ -665,6 +670,7 @@ fn fmt_inst(
             write!(f, "store {v}{ty} {val}, {local}")
         }
         InstKind::AddrLocal { dst, local } => write!(f, "{dst} = addr {local}"),
+        InstKind::FrameAddr { dst } => write!(f, "{dst} = frame_addr"),
         InstKind::FuncAddr { dst, func } => match decls.get(*func) {
             Some(decl) => write!(f, "{dst} = addr @{}", decl.name),
             None => write!(f, "{dst} = addr {func}"),

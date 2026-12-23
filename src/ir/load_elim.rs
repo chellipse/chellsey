@@ -378,7 +378,8 @@ impl LoadElim {
                 | InstKind::Convert { .. }
                 | InstKind::SlotAddr { .. }
                 | InstKind::GlobalAddr { .. }
-                | InstKind::FuncAddr { .. } => continue,
+                | InstKind::FuncAddr { .. }
+                | InstKind::FrameAddr { .. } => continue,
             };
             summary.writes.push(write);
         }
@@ -485,7 +486,8 @@ impl LoadElim {
             | InstKind::Convert { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::GlobalAddr { .. }
-            | InstKind::FuncAddr { .. } => return false,
+            | InstKind::FuncAddr { .. }
+            | InstKind::FrameAddr { .. } => return false,
         };
         match rewrite {
             (_, Rewrite::Keep) => false,

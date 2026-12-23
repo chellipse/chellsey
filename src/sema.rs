@@ -7724,6 +7724,10 @@ impl Sema {
                     | "__builtin_trap"
                     | "__builtin_constant_p"
                     | "__builtin_choose_expr"
+                    | "__builtin_prefetch"
+                    | "__builtin_frame_address"
+                    | "__builtin_return_address"
+                    | "__builtin_extract_return_addr"
                     | "__builtin_alloca"
                     | "__builtin_inf"
                     | "__builtin_inff"
@@ -8080,6 +8084,79 @@ impl Sema {
             Ok(())
         };
         match name {
+            "__builtin_prefetch" => {
+                let mut args = args.into_iter();
+                let Some(addr) = args.next() else {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("`{name}` requires an address")));
+                };
+                let addr = self.check_val(addr)?;
+                let addr = if addr.scalar_ty() == ScalarTy::Ptr {
+                    addr
+                } else {
+                    self.convert_assign(&CType::Ptr(Box::new(CType::Void)), addr)?
+                };
+                for (idx, hint) in args.enumerate() {
+                    let hint = self.check_unevaluated_val(hint)?;
+                    if idx < 2 {
+                        let (Some(_), Some(value)) =
+                            (hint.scalar_ty().int(), hint.const_val.into_ice()?)
+                        else {
+                            return Err(span.clone().into_error(anyhow!(
+                                "argument {} to `{name}` must be an integer constant",
+                                idx + 2
+                            )));
+                        };
+                        let max = if idx == 0 { 1 } else { 3 };
+                        if !(0..=max).contains(&value) {
+                            self.warn_always(
+                                span.clone(),
+                                format!("argument {} to `{name}` is out of range", idx + 2),
+                            );
+                        }
+                    }
+                }
+                Ok(CheckedOptVal::Void(CheckedVoid {
+                    expr: VoidExpr::discard(addr.val, span.clone()),
+                    const_void: ConstVoid::NotIce,
+                }))
+            }
+            "__builtin_frame_address" | "__builtin_return_address" => {
+                arity(1, &args)?;
+                let depth = self.check_unevaluated_val(args.into_iter().next().unwrap())?;
+                let depth = self.convert_assign(&CType::Int(IntTy::UInt), depth)?;
+                let Some(depth) = depth.const_val.into_ice()? else {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("depth of `{name}` must be an integer constant")));
+                };
+                if depth != 0 {
+                    return Err(span
+                        .clone()
+                        .into_error(anyhow!("only depth zero is supported for `{name}`")));
+                }
+                let mut addr = ValExpr::frame_addr(span.clone());
+                if name == "__builtin_return_address" {
+                    // The SysV x86-64 prologue saves rbp just below the return address.
+                    let offset = ValExpr::int_lit(8, PTRDIFF, span.clone());
+                    let slot =
+                        ValExpr::ptr_step(addr, offset, PtrStepDir::Add, 1, false, span.clone());
+                    addr = ValExpr::load(Place::deref(slot), ScalarTy::Ptr, span.clone());
+                }
+                Ok(CheckedOptVal::Val(CheckedVal::ptr(
+                    addr,
+                    CType::Void,
+                    false,
+                )))
+            }
+            "__builtin_extract_return_addr" => {
+                arity(1, &args)?;
+                let addr = self.check_val(args.into_iter().next().unwrap())?;
+                // On x86-64 the saved program counter needs no decoding.
+                let addr = self.convert_assign(&CType::Ptr(Box::new(CType::Void)), addr)?;
+                Ok(CheckedOptVal::Val(addr))
+            }
             "__builtin_expect" => {
                 arity(2, &args)?;
                 let mut args = args.into_iter();

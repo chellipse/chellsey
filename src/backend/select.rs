@@ -1136,6 +1136,7 @@ fn vcfg_supported_inst(kind: &InstKind) -> bool {
         }
         InstKind::SlotAddr { .. }
         | InstKind::FuncAddr { .. }
+        | InstKind::FrameAddr { .. }
         | InstKind::GlobalAddr { .. }
         | InstKind::Copy { .. }
         | InstKind::Trap => true,
@@ -1229,6 +1230,7 @@ pub(super) fn select_vcfg(func: &ir::Function) -> Option<VFunc> {
                 InstKind::SlotAddr { dst, slot } => {
                     VInstKind::SlotAddr { dst: vdst(*dst, &classes), slot: *slot }
                 }
+                InstKind::FrameAddr { dst } => VInstKind::FrameAddr { dst: vdst(*dst, &classes) },
                 InstKind::FuncAddr { dst, func: callee } => {
                     VInstKind::FuncAddr { dst: vdst(*dst, &classes), func: *callee }
                 }
@@ -3422,6 +3424,14 @@ impl VFuncSel<'_> {
                         return Err(diag(span, "internal: stack slot out of bounds"));
                     }
                 }
+                self.store_result(*dst, rt, code)
+            }
+            VInstKind::FrameAddr { dst } => {
+                let rt = match self.loc_of(*dst) {
+                    super::regalloc::AllocLoc::Gpr(r) => r,
+                    _ => Reg::Rax,
+                };
+                code.push(MInst::ReadRbp(rt));
                 self.store_result(*dst, rt, code)
             }
             VInstKind::FuncAddr { dst, func } => {

@@ -368,6 +368,7 @@ impl Elab {
             hir::InstKind::AddrLocal { dst, local } => {
                 InstKind::SlotAddr { dst: RegId(dst.0), slot: SlotId(local.0) }
             }
+            hir::InstKind::FrameAddr { dst } => InstKind::FrameAddr { dst: RegId(dst.0) },
             hir::InstKind::FuncAddr { dst, func } => {
                 InstKind::FuncAddr { dst: RegId(dst.0), func: *func }
             }

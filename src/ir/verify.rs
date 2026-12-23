@@ -362,7 +362,9 @@ fn verify_inst_contract(
             }
             Ok(None)
         }
-        InstKind::SlotAddr { dst, .. } => Ok(Some((*dst, ValShape::IntPtr))),
+        InstKind::SlotAddr { dst, .. } | InstKind::FrameAddr { dst } => {
+            Ok(Some((*dst, ValShape::IntPtr)))
+        }
         InstKind::FuncAddr { dst, func } => {
             if decls.get(*func).is_none() {
                 return Err(format!("address of nonexistent declaration {func}"));
@@ -499,6 +501,7 @@ fn verify_inst_operands(
         InstKind::Load { .. }
         | InstKind::SlotAddr { .. }
         | InstKind::FuncAddr { .. }
+        | InstKind::FrameAddr { .. }
         | InstKind::GlobalAddr { .. } => Ok(()),
         InstKind::Store { val, ty, .. } => check_store_value(val, *ty, def_shape, "store value"),
         InstKind::LoadPtr { addr, .. } => {

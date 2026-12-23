@@ -339,6 +339,9 @@ pub enum VInstKind {
         dst: VReg,
         slot: SlotId,
     },
+    FrameAddr {
+        dst: VReg,
+    },
     FuncAddr {
         dst: VReg,
         func: FuncId,
@@ -492,6 +495,7 @@ impl VInst {
             | VInstKind::Load { dst, .. }
             | VInstKind::SlotAddr { dst, .. }
             | VInstKind::FuncAddr { dst, .. }
+            | VInstKind::FrameAddr { dst }
             | VInstKind::GlobalAddr { dst, .. }
             | VInstKind::LoadPtr { dst, .. }
             | VInstKind::AtomicLoad { dst, .. }
@@ -548,6 +552,7 @@ impl VInst {
             VInstKind::Load { .. }
             | VInstKind::SlotAddr { .. }
             | VInstKind::FuncAddr { .. }
+            | VInstKind::FrameAddr { .. }
             | VInstKind::GlobalAddr { .. }
             | VInstKind::AtomicFence { .. }
             | VInstKind::StackSave { .. }
@@ -736,6 +741,7 @@ impl fmt::Display for VInstKind {
             }
             Self::Store { slot, val, ty } => write!(f, "store {ty} {val}, ${}", slot.0),
             Self::SlotAddr { dst, slot } => write!(f, "{dst} = addr ${}", slot.0),
+            Self::FrameAddr { dst } => write!(f, "{dst} = frame_addr"),
             Self::FuncAddr { dst, func } => write!(f, "{dst} = addr {func}"),
             Self::GlobalAddr { dst, global } => write!(f, "{dst} = addr {global}"),
             Self::LoadPtr { dst, addr, ty, signed } => {

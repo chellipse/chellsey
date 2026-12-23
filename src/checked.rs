@@ -1518,6 +1518,10 @@ impl ValExpr {
         Self { kind: ValExprKind::FuncAddr(func), ty: ScalarTy::Ptr, span }
     }
 
+    pub(crate) fn frame_addr(span: Span) -> Self {
+        Self { kind: ValExprKind::FrameAddr, ty: ScalarTy::Ptr, span }
+    }
+
     pub(crate) fn convert(expr: ValExpr, to: ScalarTy, span: Span) -> Self {
         Self { kind: ValExprKind::Convert(Box::new(expr)), ty: to, span }
     }
@@ -1900,6 +1904,7 @@ pub enum ValExprKind {
     ArrayDecay(Place),
     // a function designator converted to a pointer to the function (6.3.2.1p4)
     FuncAddr(FuncId),
+    FrameAddr,
     Convert(Box<ValExpr>),
     IntUn {
         op: IntUnOp,

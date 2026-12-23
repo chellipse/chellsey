@@ -2246,6 +2246,11 @@ impl<'a> FnGen<'a> {
                 self.emit(items, InstKind::FuncAddr { dst, func }, span);
                 Value::Temp(dst)
             }
+            ValExprKind::FrameAddr => {
+                let dst = self.new_temp();
+                self.emit(items, InstKind::FrameAddr { dst }, span);
+                Value::Temp(dst)
+            }
             ValExprKind::Convert(expr) => {
                 let v = self.val(items, expr);
                 self.convert(items, v, expr.ty(), ty, span)

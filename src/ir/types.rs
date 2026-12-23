@@ -78,6 +78,7 @@ impl Inst {
             | InstKind::Load { dst, .. }
             | InstKind::SlotAddr { dst, .. }
             | InstKind::FuncAddr { dst, .. }
+            | InstKind::FrameAddr { dst }
             | InstKind::GlobalAddr { dst, .. }
             | InstKind::LoadPtr { dst, .. }
             | InstKind::AtomicLoad { dst, .. }
@@ -131,6 +132,7 @@ impl InstKind {
             InstKind::Load { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::AtomicFence { .. }
             | InstKind::StackSave { .. }
@@ -171,6 +173,7 @@ impl InstKind {
             InstKind::Load { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::AtomicFence { .. }
             | InstKind::StackSave { .. }
@@ -197,6 +200,7 @@ impl InstKind {
             | InstKind::FNeg { .. }
             | InstKind::Convert { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::LoadPtr { .. }
             | InstKind::StorePtr { .. }
@@ -231,6 +235,7 @@ impl InstKind {
             | InstKind::FNeg { .. }
             | InstKind::Convert { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::LoadPtr { .. }
             | InstKind::StorePtr { .. }
@@ -264,6 +269,7 @@ impl InstKind {
             | InstKind::Load { dst, .. }
             | InstKind::SlotAddr { dst, .. }
             | InstKind::FuncAddr { dst, .. }
+            | InstKind::FrameAddr { dst }
             | InstKind::GlobalAddr { dst, .. }
             | InstKind::LoadPtr { dst, .. }
             | InstKind::AtomicLoad { dst, .. }
@@ -316,6 +322,7 @@ impl InstKind {
             }),
             InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. }
             | InstKind::Alloca { .. }
             | InstKind::StackSave { .. } => Some(Type::Ptr),
@@ -354,6 +361,7 @@ impl InstKind {
             | InstKind::Convert { .. }
             | InstKind::SlotAddr { .. }
             | InstKind::FuncAddr { .. }
+            | InstKind::FrameAddr { .. }
             | InstKind::GlobalAddr { .. } => Effect::Pure,
             InstKind::Load { .. } | InstKind::LoadPtr { .. } => Effect::Read,
             // `copy` reads `src` as well, but the write is what orders it
@@ -456,6 +464,9 @@ pub enum InstKind {
     },
     // `%dst = addr @func` — the address of a function in `Program.decls`,
     // defined here or not (the backend's GOT-relative load).
+    FrameAddr {
+        dst: RegId,
+    },
     FuncAddr {
         dst: RegId,
         func: FuncId,
@@ -945,6 +956,7 @@ fn fmt_inst(
         }
         InstKind::Store { slot, val, ty } => write!(f, "store {ty} {val}, {slot}"),
         InstKind::SlotAddr { dst, slot } => write!(f, "{dst} = addr {slot}"),
+        InstKind::FrameAddr { dst } => write!(f, "{dst} = frame_addr"),
         InstKind::FuncAddr { dst, func } => match decls.get(*func) {
             Some(decl) => write!(f, "{dst} = addr @{}", decl.name),
             None => write!(f, "{dst} = addr {func}"),

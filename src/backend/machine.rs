@@ -575,6 +575,7 @@ pub enum MInst {
     // `mov reg, rsp` / `mov rsp, reg`: the dynamic stack (alloca, stack
     // save and restore); the frame stays rbp-addressed
     ReadRsp(Reg),
+    ReadRbp(Reg),
     WriteRsp(Reg),
     Leave,
     Ret,
@@ -1014,6 +1015,11 @@ impl InstSink for Encoder {
                 self.rex_w(RSP_CODE, dst.code());
                 self.b(0x89);
                 self.modrm(0b11, RSP_CODE, dst.code());
+            }
+            MInst::ReadRbp(dst) => {
+                self.rex_w(RBP_CODE, dst.code());
+                self.b(0x89);
+                self.modrm(0b11, RBP_CODE, dst.code());
             }
             MInst::WriteRsp(src) => {
                 self.rex_w(src.code(), RSP_CODE);
@@ -1656,6 +1662,9 @@ impl InstSink for AsmRenderer {
             }
             MInst::ReadRsp(dst) => {
                 let _ = write!(self.out, "mov {}, rsp", dst.name64());
+            }
+            MInst::ReadRbp(dst) => {
+                let _ = write!(self.out, "mov {}, rbp", dst.name64());
             }
             MInst::WriteRsp(src) => {
                 let _ = write!(self.out, "mov rsp, {}", src.name64());

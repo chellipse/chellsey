@@ -412,7 +412,7 @@ impl Checker<'_> {
                 let ty = if ty.is_agg() { Type::Ptr } else { ty };
                 self.define(*dst, ValShape::of_type(ty)?)
             }
-            InstKind::AddrLocal { dst, .. } => {
+            InstKind::AddrLocal { dst, .. } | InstKind::FrameAddr { dst } => {
                 self.define(*dst, ValShape::IntPtr(Type::Ptr.size()))
             }
             InstKind::FuncAddr { dst, func } => {
@@ -598,6 +598,7 @@ fn inst_uses(kind: &InstKind) -> Vec<&Value> {
         InstKind::LoadLocal { .. }
         | InstKind::AddrLocal { .. }
         | InstKind::FuncAddr { .. }
+        | InstKind::FrameAddr { .. }
         | InstKind::Trap
         | InstKind::AtomicFence { .. }
         | InstKind::StackSave { .. }
@@ -623,6 +624,7 @@ fn inst_local(kind: &InstKind) -> Option<LocalId> {
         | InstKind::FNeg { .. }
         | InstKind::Convert { .. }
         | InstKind::FuncAddr { .. }
+        | InstKind::FrameAddr { .. }
         | InstKind::AddrGlobal { .. }
         | InstKind::LoadPtr { .. }
         | InstKind::StorePtr { .. }
