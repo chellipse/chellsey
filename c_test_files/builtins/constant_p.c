@@ -24,6 +24,12 @@ int main(void) {
     if (C("x"[0]) || C(L"wide"[2]) || C("x"[0] + 1)) return 8;
 #else
     if (!C("x"[0]) || !C(L"wide"[2]) || !C("x"[0] + 1)) return 7;
+    /* a never-mutated local with a constant initializer folds when
+       optimizing (gcc); assigned or addressed locals do not here */
+    {
+        int cn = 7;
+        if (!C(cn)) return 9;
+    }
 #endif
     return 0;
 }

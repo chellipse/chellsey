@@ -1758,6 +1758,15 @@ pub struct Sema {
     // their uses in integer constant expressions (C23).
     constexpr_objs: FxHashMap<ObjId, CxConst>,
     constexpr_statics: FxHashMap<GlobalId, CxConst>,
+    // Scalar locals declared with a constant initializer and never
+    // mutated in their function (by a conservative name scan): loads
+    // of them fold in `__builtin_constant_p` probes, as gcc folds
+    // such locals. Statics are not tracked (mutations in other
+    // functions are invisible to the scan).
+    const_obj_vals: FxHashMap<ObjId, StaticConst>,
+    // Names assigned to, incremented, or address-taken in the function
+    // currently being checked: objects of such names are never tracked.
+    mutated_names: FxHashSet<String>,
     // `format` attributes carried by function-pointer objects/statics.
     format_objs: FxHashMap<ObjId, FormatAttr>,
     format_statics: FxHashMap<GlobalId, FormatAttr>,
@@ -2197,9 +2206,12 @@ impl Sema {
         body: Stmt,
         fenv_access: bool,
     ) -> Result<(Vec<checked::Param>, Vec<checked::Stmt>, Span)> {
+        // Names this body mutates or exposes, for constant tracking.
+        let mutated = collect_mutated_names_stmt(&body);
         // Parameters share the body's outermost scope (6.2.1p4), so its items
         // are checked in this scope rather than entering another.
         self.in_scope(|this| {
+            this.mutated_names = mutated;
             this.fenv_access = fenv_access;
             let (params, kr_entry) = this.promote_def_params(func, proto_params);
             for (name, entry) in &proto_enums.enumerators {
@@ -6311,6 +6323,16 @@ impl Sema {
                     }
                     None => None,
                 };
+                // track a never-mutated local with a constant initializer
+                // for `__builtin_constant_p` folding (see const_obj_vals)
+                if !volatile
+                    && !qual_ty.is_atomic()
+                    && !self.mutated_names.contains(&name)
+                    && let Some(value) = &init
+                    && let Some(sc) = static_const(value, self.info.statics())
+                {
+                    self.const_obj_vals.insert(obj, sc);
+                }
                 LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span)
                     .with_align(align)
                     .with_volatile(volatile)
@@ -12689,7 +12711,20 @@ impl Sema {
                 let folds = match checked? {
                     Operand::Real(v) => {
                         let statics = self.info.statics();
-                        let folds = matches!(v.const_val, ConstVal::Known(_))
+                        // a never-mutated local with a constant initializer
+                        // folds in runtime code, as gcc folds it (its value
+                        // is known at every use the scan proved unmutated)
+                        // (optimization only: at -O0 gcc conservatively
+                        // answers 0 for locals in most contexts)
+                        let tracked_load = self.optimize
+                            && !previous
+                            && self.static_init == StaticInit::None
+                            && matches!(v.val.kind(), ValExprKind::Load(place)
+                                if !place.volatile() && !place.atomic()
+                                    && matches!(place.kind(), PlaceKind::Local(obj)
+                                        if self.const_obj_vals.contains_key(obj)));
+                        let folds = tracked_load
+                            || matches!(v.const_val, ConstVal::Known(_))
                             || match fold_const(&v.val, statics, Some(probe)) {
                                 Some(StaticConst::Addr(RelocTarget::Global(id), 0)) => {
                                     statics[id].is_string_literal()
@@ -17224,6 +17259,207 @@ fn init_item_mentions(item: &InitItem, name: &str) -> bool {
     }) || match &item.init {
         Initializer::Expr(e) => expr_mentions(e, name),
         Initializer::List { items, .. } => items.iter().any(|i| init_item_mentions(i, name)),
+    }
+}
+
+/// The object name at the root of a place expression (`x`, `x.f`,
+/// `*p`, `a[i]`), for the conservative mutation scan below.
+fn root_ident_name(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident { name } => Some(name.clone()),
+        ExprKind::Member { expr, .. }
+        | ExprKind::Deref { expr }
+        | ExprKind::AddrOf { expr }
+        | ExprKind::Part { expr, .. } => root_ident_name(expr),
+        ExprKind::Binary { lhs, .. } => root_ident_name(lhs),
+        _ => None,
+    }
+}
+
+fn collect_mutated_names_stmt(stmt: &Stmt) -> FxHashSet<String> {
+    let mut out = FxHashSet::default();
+    collect_mutated_stmt(stmt, &mut out);
+    out
+}
+
+fn collect_mutated_initializer(init: &Initializer, out: &mut FxHashSet<String>) {
+    match init {
+        Initializer::Expr(e) => collect_mutated_expr(e, out),
+        Initializer::List { items, .. } => {
+            for item in items {
+                collect_mutated_initializer(&item.init, out);
+            }
+        }
+    }
+}
+
+fn collect_mutated_stmt(stmt: &Stmt, out: &mut FxHashSet<String>) {
+    match &stmt.kind {
+        StmtKind::Compound(stmts) => {
+            for s in stmts {
+                collect_mutated_stmt(s, out);
+            }
+        }
+        StmtKind::Return(Some(e)) | StmtKind::Expr(e) => collect_mutated_expr(e, out),
+        StmtKind::If { cond, then, els } => {
+            collect_mutated_expr(cond, out);
+            collect_mutated_stmt(then, out);
+            if let Some(s) = els {
+                collect_mutated_stmt(s, out);
+            }
+        }
+        StmtKind::While { cond, body } => {
+            collect_mutated_expr(cond, out);
+            collect_mutated_stmt(body, out);
+        }
+        StmtKind::DoWhile { body, cond } => {
+            collect_mutated_stmt(body, out);
+            collect_mutated_expr(cond, out);
+        }
+        StmtKind::For { init, cond, step, body } => {
+            if let Some(s) = init {
+                collect_mutated_stmt(s, out);
+            }
+            if let Some(e) = cond {
+                collect_mutated_expr(e, out);
+            }
+            if let Some(e) = step {
+                collect_mutated_expr(e, out);
+            }
+            collect_mutated_stmt(body, out);
+        }
+        StmtKind::Switch { disc, body } => {
+            collect_mutated_expr(disc, out);
+            collect_mutated_stmt(body, out);
+        }
+        StmtKind::Label { kind, body } => {
+            if let crate::ast::LabelKind::Case(e) = kind {
+                collect_mutated_expr(e, out);
+            }
+            if let crate::ast::LabelKind::CaseRange(a, b) = kind {
+                collect_mutated_expr(a, out);
+                collect_mutated_expr(b, out);
+            }
+            if let Some(s) = body {
+                collect_mutated_stmt(s, out);
+            }
+        }
+        StmtKind::Decl(decls, _) => {
+            for d in decls {
+                if let Some(i) = &d.init {
+                    collect_mutated_initializer(i, out);
+                }
+            }
+        }
+        StmtKind::StaticAssert { expr, .. } | StmtKind::ComputedGoto(expr) => {
+            collect_mutated_expr(expr, out);
+        }
+        StmtKind::EnumDecl(spec) => {
+            if let Some(cell) = &spec.enumerators {
+                for e in cell.borrow().iter() {
+                    if let Some(v) = &e.value {
+                        collect_mutated_expr(v, out);
+                    }
+                }
+            }
+        }
+        StmtKind::Asm(asm) => {
+            // an asm output writes its operand object
+            for op in &asm.outputs {
+                if let Some(n) = root_ident_name(&op.expr) {
+                    out.insert(n);
+                }
+                collect_mutated_expr(&op.expr, out);
+            }
+            for op in &asm.inputs {
+                collect_mutated_expr(&op.expr, out);
+            }
+        }
+        StmtKind::LocalLabels(_)
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Goto { .. }
+        | StmtKind::TagDecl(_)
+        | StmtKind::AttrDecl
+        | StmtKind::Return(None)
+        | StmtKind::FenvAccess(_)
+        | StmtKind::Empty => {}
+    }
+}
+
+fn collect_mutated_expr(expr: &Expr, out: &mut FxHashSet<String>) {
+    match &expr.kind {
+        // assignments, increments and address-taking mutate or expose
+        // the root object (by name, conservatively across shadowing)
+        ExprKind::Assign { lhs, rhs } | ExprKind::CompoundAssign { lhs, rhs, .. } => {
+            if let Some(n) = root_ident_name(lhs) {
+                out.insert(n);
+            }
+            collect_mutated_expr(lhs, out);
+            collect_mutated_expr(rhs, out);
+        }
+        ExprKind::IncDec { expr, .. } => {
+            if let Some(n) = root_ident_name(expr) {
+                out.insert(n);
+            }
+            collect_mutated_expr(expr, out);
+        }
+        ExprKind::AddrOf { expr } => {
+            if let Some(n) = root_ident_name(expr) {
+                out.insert(n);
+            }
+            collect_mutated_expr(expr, out);
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Part { expr, .. }
+        | ExprKind::Deref { expr }
+        | ExprKind::SizeofExpr { expr }
+        | ExprKind::AlignofExpr { expr }
+        | ExprKind::Imaginary { real: expr, .. } => collect_mutated_expr(expr, out),
+        ExprKind::Member { expr, .. } => collect_mutated_expr(expr, out),
+        ExprKind::Offsetof { path, .. } => {
+            for step in path {
+                if let OffsetofStep::Index(e) = step {
+                    collect_mutated_expr(e, out);
+                }
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Comma { lhs, rhs } => {
+            collect_mutated_expr(lhs, out);
+            collect_mutated_expr(rhs, out);
+        }
+        ExprKind::Cond { cond, then, els } => {
+            collect_mutated_expr(cond, out);
+            if let Some(e) = then {
+                collect_mutated_expr(e, out);
+            }
+            collect_mutated_expr(els, out);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_mutated_expr(callee, out);
+            for a in args {
+                collect_mutated_expr(a, out);
+            }
+        }
+        ExprKind::Cast { expr, .. } | ExprKind::VaArg { ap: expr, .. } => {
+            collect_mutated_expr(expr, out)
+        }
+        ExprKind::CompoundLit(_, _, init) => collect_mutated_initializer(init, out),
+        ExprKind::ConvertVector { expr, .. } => collect_mutated_expr(expr, out),
+        ExprKind::StmtExpr { stmts } => {
+            for s in stmts {
+                collect_mutated_stmt(s, out);
+            }
+        }
+        ExprKind::Generic { ctrl, assocs, .. } => {
+            if let GenericCtrl::Expr(e) = ctrl {
+                collect_mutated_expr(e, out);
+            }
+            for a in assocs {
+                collect_mutated_expr(&a.expr, out);
+            }
+        }
+        _ => {}
     }
 }
 
