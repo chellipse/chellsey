@@ -251,7 +251,8 @@ impl X87Mem {
             FloatWidth::F32 => Self::F32,
             FloatWidth::F64 => Self::F64,
             // `_Float128` never travels the x87 stack; conversions to it
-            // are libgcc calls, so this is unreachable in practice.
+            // are libgcc calls, so this is unreachable in practice. A
+            // 16-byte vector never travels it either.
             FloatWidth::F128 => Self::F80,
             FloatWidth::F16 => Self::F32,
         }
@@ -283,7 +284,7 @@ fn sse_prefix(width: FloatWidth) -> (u8, &'static str) {
     match width {
         FloatWidth::F32 => (0xF3, "ss"),
         FloatWidth::F64 => (0xF2, "sd"),
-        // no prefix: the operand-size prefix is ignored by movups
+        // whole-XMM moves: `_Float128` scalars and 16-byte vectors alike
         FloatWidth::F128 | FloatWidth::F16 => (0x66, "ups"),
     }
 }

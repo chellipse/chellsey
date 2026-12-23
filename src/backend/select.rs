@@ -264,15 +264,17 @@ impl FrameLayout {
         let mut call_align = frame_align;
         let mut needs_stage = matches!(
             callee.ret(),
-            RetLoc::AggReg { .. } | RetLoc::Float128Agg { .. }
+            RetLoc::AggReg { .. } | RetLoc::Float128Agg { .. } | RetLoc::AggVec { .. }
         );
         for call_plan in calls {
             outgoing = outgoing.max(call_plan.stack_arg_bytes());
             call_align = call_align.max(call_plan.stack_arg_align() as usize);
-            needs_stage |= call_plan
-                .args()
-                .iter()
-                .any(|a| matches!(a, ArgLoc::AggReg { .. } | ArgLoc::Float128Agg { .. }));
+            needs_stage |= call_plan.args().iter().any(|a| {
+                matches!(
+                    a,
+                    ArgLoc::AggReg { .. } | ArgLoc::Float128Agg { .. } | ArgLoc::AggVec { .. }
+                )
+            });
         }
         if call_align > MAX_LOCAL_ALIGN {
             return Err(diag(
@@ -2230,6 +2232,12 @@ impl VFuncSel<'_> {
                     store_eightbyte(part, addr, &mut code);
                 }
             }
+            if let ArgLoc::AggVec { reg, .. } = *loc
+                && !self.precolored.contains_key(&SlotId(i as u32))
+            {
+                let addr = self.local_mem(SlotId(i as u32))?;
+                code.push(MInst::FStore { addr, src: reg, width: FloatWidth::F128 });
+            }
         }
         if let (RetLoc::AggMemory { ptr, .. }, Some(save)) = (self.plan.ret(), self.frame.sret_save)
         {
@@ -3182,9 +3190,9 @@ impl VFuncSel<'_> {
         code.push(MInst::JmpCc { cc: Cc::E, target: skip });
         for (k, &reg) in SysV64::SSE_ARG_REGS.iter().enumerate() {
             let disp = SysV64::REG_SAVE_GP_END + SysV64::REG_SAVE_FP_SLOT * k as u32;
-            // Full-register stores: a `_Float128` variadic argument
-            // occupies the whole 16-byte save slot, and narrower floats
-            // read only their low bits back out of it.
+            // Full-register stores: a `_Float128` (or vector) variadic
+            // argument occupies the whole 16-byte save slot, so its upper
+            // half survives; narrower floats read only their low bits.
             code.push(MInst::FStore { addr: at(disp), src: reg, width: FloatWidth::F128 });
         }
         code.push(MInst::Label(skip));
@@ -3787,6 +3795,7 @@ impl VFuncSel<'_> {
                 .flatten()
                 .map(|e| matches!(e, Eightbyte::Int(_)))
                 .collect(),
+            ArgLoc::AggVec { .. } => vec![false],
             ArgLoc::Stack { .. }
             | ArgLoc::Stack128 { .. }
             | ArgLoc::X87 { .. }
@@ -3881,16 +3890,29 @@ impl VFuncSel<'_> {
                     });
                     if let Some(buf) = buf {
                         let part = buf.mem_at(8 * j as i32, self.frame.realigned_base(), code);
-                        code.push(MInst::Load {
-                            dst: Reg::R8,
-                            addr: Mem::Indirect(Reg::Rdx),
-                            mode: LoadMode::Qword,
-                        });
-                        code.push(MInst::Store {
-                            addr: part,
-                            src: Reg::R8,
-                            width: ScalarWidth::B8,
-                        });
+                        if matches!(plan.args()[0], ArgLoc::AggVec { .. }) {
+                            code.push(MInst::FLoad {
+                                dst: Xmm::X0,
+                                addr: Mem::Indirect(Reg::Rdx),
+                                width: FloatWidth::F128,
+                            });
+                            code.push(MInst::FStore {
+                                addr: part,
+                                src: Xmm::X0,
+                                width: FloatWidth::F128,
+                            });
+                        } else {
+                            code.push(MInst::Load {
+                                dst: Reg::R8,
+                                addr: Mem::Indirect(Reg::Rdx),
+                                mode: LoadMode::Qword,
+                            });
+                            code.push(MInst::Store {
+                                addr: part,
+                                src: Reg::R8,
+                                width: ScalarWidth::B8,
+                            });
+                        }
                     }
                 }
                 if let Some(buf) = buf {
@@ -4963,6 +4985,12 @@ impl VFuncSel<'_> {
                             staged += 1 + usize::from(hi.is_some());
                             (dst, size)
                         }
+                        ArgLoc::AggVec { size, .. } => {
+                            stage_at.push((i, staged));
+                            let dst = Mem::Frame(self.frame.stage(staged));
+                            staged += 2;
+                            (dst, size)
+                        }
                         _ => continue,
                     };
                     self.load_operand(&args[i], Reg::Rsi, code)?;
@@ -5118,11 +5146,20 @@ impl VFuncSel<'_> {
                     }
                 }
                 for (i, k) in stage_at {
-                    let ArgLoc::AggReg { lo, hi, .. } = call_plan.args()[i] else {
-                        unreachable!("staged only register aggregates");
-                    };
-                    for (j, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
-                        load_eightbyte(part, Mem::Frame(self.frame.stage(k + j)), code);
+                    match call_plan.args()[i] {
+                        ArgLoc::AggReg { lo, hi, .. } => {
+                            for (j, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
+                                load_eightbyte(part, Mem::Frame(self.frame.stage(k + j)), code);
+                            }
+                        }
+                        ArgLoc::AggVec { reg, .. } => {
+                            code.push(MInst::FLoad {
+                                dst: reg,
+                                addr: Mem::Frame(self.frame.stage(k)),
+                                width: FloatWidth::F128,
+                            });
+                        }
+                        _ => unreachable!("staged only register aggregates"),
                     }
                 }
                 for (i, lo, hi) in call_plan.reg_pair_args() {
@@ -5187,6 +5224,13 @@ impl VFuncSel<'_> {
                             let addr = buf.mem_at(8 * j as i32, self.frame.realigned_base(), code);
                             store_eightbyte(part, addr, code);
                         }
+                        buf.lea(Reg::Rax, self.frame.realigned_base(), code);
+                        self.store_result(dst, Reg::Rax, code)
+                    }
+                    (Some(dst), RetLoc::AggVec { reg, .. }) if ret_buf.is_some() => {
+                        let buf = ret_buf.unwrap();
+                        let addr = buf.mem_at(0, self.frame.realigned_base(), code);
+                        code.push(MInst::FStore { addr, src: reg, width: FloatWidth::F128 });
                         buf.lea(Reg::Rax, self.frame.realigned_base(), code);
                         self.store_result(dst, Reg::Rax, code)
                     }
@@ -5584,6 +5628,19 @@ impl VFuncSel<'_> {
                             for (j, part) in [Some(lo), hi].into_iter().flatten().enumerate() {
                                 load_eightbyte(part, Mem::Frame(self.frame.stage(j)), code);
                             }
+                        }
+                        RetLoc::AggVec { reg, size } => {
+                            self.load_operand(v, Reg::Rsi, code)?;
+                            code.push(MInst::LeaFrame {
+                                dst: Reg::Rdi,
+                                offset: self.frame.stage(0),
+                            });
+                            emit_block_copy(size as usize, code);
+                            code.push(MInst::FLoad {
+                                dst: reg,
+                                addr: Mem::Frame(self.frame.stage(0)),
+                                width: FloatWidth::F128,
+                            });
                         }
                         RetLoc::AggMemory { ret, size, .. } => {
                             let save =

@@ -60,6 +60,8 @@ impl From<NarrowWidth> for ScalarWidth {
 pub enum FloatWidth {
     F32,
     F64,
+    // a whole 16-byte register: a `_Float128` scalar / lone-`_Float128`
+    // aggregate, or a 16-byte GNU vector — travelled whole in one XMM
     F128,
     F16,
 }
@@ -224,6 +226,8 @@ pub enum ArgLoc<R> {
     // an aggregate copied whole into the stack argument area: MEMORY class,
     // or too few registers left for its eightbytes (psABI §3.2.3)
     AggStack { offset: u32, size: u32 },
+    // a 16-byte GNU vector in one SSE register
+    AggVec { reg: Xmm, size: u32 },
     // a zero-size aggregate (GNU empty struct/union): no register, no
     // stack slot, as gcc passes it
     AggEmpty,
@@ -261,6 +265,8 @@ pub enum RetLoc<R> {
     AggX87 { size: u32 },
     // a zero-size aggregate (no registers, no hidden pointer)
     AggEmpty,
+    // a 16-byte GNU vector returned in one SSE register
+    AggVec { reg: Xmm, size: u32 },
     // a `long double _Complex` (class COMPLEX_X87): the real part returns
     // in `st(0)`, the imaginary part in `st(1)`
     ComplexX87,
@@ -287,6 +293,7 @@ pub enum AggClass {
     // Exactly one `_Float128` field: one whole XMM register (SSE+SSEUP).
     Float128,
     Empty,
+    VectorXmm,
 }
 
 /// Structural violation rejected when constructing a `TransportPlan`.
@@ -359,6 +366,7 @@ impl<R: Copy + Eq> TransportPlan<R> {
                     ([None, None], Some((offset, end)))
                 }
                 ArgLoc::AggEmpty => ([None, None], None),
+                ArgLoc::AggVec { reg, .. } => ([Some(Eightbyte::Sse(reg)), None], None),
             };
             for reg in regs.into_iter().flatten() {
                 if used_regs.contains(&reg) {
@@ -420,6 +428,7 @@ impl<R: Copy + Eq> TransportPlan<R> {
             | ArgLoc::Float128Stack { .. }
             | ArgLoc::AggStack { .. }
             | ArgLoc::AggEmpty => [None, None],
+            ArgLoc::AggVec { .. } => [Some(false), None],
         });
         let ints = parts.clone().flatten().filter(|&int| int).count();
         let sses = parts.flatten().filter(|&int| !int).count();
@@ -637,6 +646,9 @@ impl SysV64 {
         if size == 0 {
             return Some(AggClass::Empty);
         }
+        if param.agg_bytes().vector16 {
+            return Some(AggClass::VectorXmm);
+        }
         let bytes = param.agg_bytes();
         if size > 16 || bytes.unaligned {
             return Some(AggClass::Memory);
@@ -746,6 +758,7 @@ impl CallConv for SysV64 {
                     AggClass::X87 => RetLoc::AggX87 { size },
                     AggClass::Float128 => RetLoc::Float128Agg { reg: Xmm::X0 },
                     AggClass::Empty => RetLoc::AggEmpty,
+                    AggClass::VectorXmm => RetLoc::AggVec { reg: Self::SSE_RET_REGS[0], size },
                 }
             }
             Some(ret) if ret.ty() == Type::F80 => RetLoc::X87,
@@ -817,6 +830,13 @@ impl CallConv for SysV64 {
                         stack_align = stack_align.max(16);
                         args.push(ArgLoc::Float128Stack { offset });
                     }
+                    continue;
+                }
+                if matches!(class, AggClass::VectorXmm)
+                    && let Some(&reg) = Self::SSE_ARG_REGS.get(next_sse)
+                {
+                    next_sse += 1;
+                    args.push(ArgLoc::AggVec { reg, size });
                     continue;
                 }
                 // a register aggregate goes whole into registers, or whole

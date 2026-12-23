@@ -458,6 +458,27 @@ fn lone_float128(ty: &CType) -> bool {
 fn record_param(ty: &CType, layout: Layout) -> AbiParam {
     let mut bytes = AggBytes::default();
     agg_bytes(ty, 0, &mut bytes);
+    // a whole 16-byte vector travels in one XMM register (gcc)
+    bytes.vector16 = {
+        // a direct 16-byte vector, or a record whose only member (at
+        // offset 0) is one: both travel in one XMM register in gcc
+        let mut inner = ty;
+        loop {
+            if let Some((_, b)) = inner.vector() {
+                break b == 16;
+            }
+            match inner.record().and_then(|r| r.0.def()) {
+                Some(def)
+                    if def.members.len() == 1
+                        && def.members[0].bits.is_none()
+                        && def.members[0].offset == 0 =>
+                {
+                    inner = &def.members[0].ty;
+                }
+                _ => break false,
+            }
+        }
+    };
     // a `long double _Complex` itself is class COMPLEX_X87 (psABI §3.2.3)
     bytes.complex_x87 = matches!(
         ty.complex_real(),
@@ -530,6 +551,19 @@ fn agg_bytes(ty: &CType, offset: u64, bytes: &mut AggBytes) {
                     break;
                 }
                 agg_bytes(elem, at, bytes);
+            }
+        }
+        // a vector member: its elements classified like an array's
+        CType::Vector(elem, vbytes) => {
+            let size = elem.layout().expect("vector elements are complete").size;
+            let mut i = 0;
+            while i * size < *vbytes {
+                let at = offset + i * size;
+                if at >= 16 {
+                    break;
+                }
+                agg_bytes(elem, at, bytes);
+                i += 1;
             }
         }
         // classified as its two parts (psABI §3.2.3: `struct { T re, im; }`)

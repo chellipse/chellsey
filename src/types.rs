@@ -1934,6 +1934,8 @@ pub struct AggBytes {
     // or inside a 1-element array): psABI passes it whole in one XMM
     // register, not eightbyte by eightbyte.
     pub float128: bool,
+    // the whole aggregate is a 16-byte GNU vector: one XMM register
+    pub vector16: bool,
 }
 
 impl AggBytes {
@@ -1944,6 +1946,7 @@ impl AggBytes {
         complex_x87: false,
         unaligned: false,
         float128: false,
+        vector16: false,
     };
 }
 

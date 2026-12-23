@@ -3464,6 +3464,22 @@ impl Sema {
         if defined {
             check_complete_signature(ret_scalar.as_ref(), &param_tys, span)?;
         }
+        // gcc's -Wpsabi notes for over-16-byte vectors in a signature
+        let over16 = |t: &CType| t.vector().is_some_and(|(_, b)| b > 16);
+        if ret_scalar.as_ref().is_some_and(|r| over16(r)) {
+            self.warn(
+                span.clone(),
+                "AVX vector return without AVX enabled changes the ABI",
+            );
+        }
+        for p in &param_tys {
+            if over16(p) {
+                self.warn(
+                    span.clone(),
+                    "AVX vector argument without AVX enabled changes the ABI",
+                );
+            }
+        }
         let ty = QFuncTy {
             ret: ret_scalar,
             params: param_tys,
