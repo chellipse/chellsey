@@ -1873,6 +1873,17 @@ enum AsmInputLoad {
         slot_off: Option<FrameOffset>,
         ty: Type,
     },
+    ValXmm {
+        dst: Xmm,
+        val: VOperand,
+        ty: Type,
+    },
+    InOutXmm {
+        dst: Xmm,
+        addr: VOperand,
+        slot_off: Option<FrameOffset>,
+        ty: Type,
+    },
 }
 
 enum AsmWriteback {
@@ -1882,10 +1893,20 @@ enum AsmWriteback {
         slot_off: Option<FrameOffset>,
         ty: Type,
     },
+    Xmm {
+        src: Xmm,
+        addr: VOperand,
+        slot_off: Option<FrameOffset>,
+        ty: Type,
+    },
 }
 
 fn reg_of_code(code: u8) -> Option<Reg> {
     Reg::ALL.into_iter().find(|r| r.code() == code)
+}
+
+fn xmm_of_code(code: u8) -> Option<Xmm> {
+    Xmm::ALL.into_iter().find(|x| x.code() == code)
 }
 
 fn asm_scalar_width(ty: Type) -> ScalarWidth {
@@ -1903,6 +1924,13 @@ fn asm_load_mode(ty: Type) -> LoadMode {
         Type::I16 => LoadMode::from_width(ScalarWidth::B2, Extend::Zero),
         Type::I32 | Type::F32 => LoadMode::from_width(ScalarWidth::B4, Extend::Zero),
         _ => LoadMode::Qword,
+    }
+}
+
+fn asm_float_width(ty: Type) -> FloatWidth {
+    match ty {
+        Type::F32 | Type::I32 => FloatWidth::F32,
+        _ => FloatWidth::F64,
     }
 }
 
@@ -3157,6 +3185,44 @@ impl VFuncSel<'_> {
 
     // psABI SS3.5.7 `va_start` (legacy template): offsets past the named
     // register arguments, the overflow area, and the register save area.
+    fn resolve_asm_const(&self, op: &VOperand, depth: u8) -> Option<i64> {
+        if depth > 6 {
+            return None;
+        }
+        match *op {
+            VOperand::Const(v) => Some(v),
+            VOperand::Reg(vr) => {
+                for inst in self.vfunc.blocks.iter().flat_map(|b| &b.insts) {
+                    if inst.dst() != Some(vr) {
+                        continue;
+                    }
+                    return match &inst.kind {
+                        VInstKind::Convert { val, .. } => self.resolve_asm_const(val, depth + 1),
+                        VInstKind::IBin { op, lhs, rhs, .. } => {
+                            let a = self.resolve_asm_const(lhs, depth + 1)?;
+                            let b = self.resolve_asm_const(rhs, depth + 1)?;
+                            Some(match op {
+                                IBinOp::Add => a.wrapping_add(b),
+                                IBinOp::Sub => a.wrapping_sub(b),
+                                IBinOp::Mul => a.wrapping_mul(b),
+                                IBinOp::And => a & b,
+                                IBinOp::Or => a | b,
+                                IBinOp::Xor => a ^ b,
+                                IBinOp::Shl => a.wrapping_shl(b as u32),
+                                IBinOp::LShr => ((a as u64).wrapping_shr(b as u32)) as i64,
+                                IBinOp::AShr => a.wrapping_shr(b as u32),
+                                _ => return None,
+                            })
+                        }
+                        _ => None,
+                    };
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn resolve_asm_origin(&self, op: &VOperand, depth: u8) -> Option<AsmOrigin> {
         if depth > 4 {
             return None;
@@ -3228,7 +3294,7 @@ impl VFuncSel<'_> {
         use super::regalloc::{AllocLoc, asm_reserved_regs};
         use crate::types::{AsmDir, AsmRegClass};
 
-        let (reserved_gprs, _reserved_xmms) = asm_reserved_regs(asm);
+        let (reserved_gprs, reserved_xmms) = asm_reserved_regs(asm);
         if !asm.extended {
             let assembled = super::asm::assemble_inline(&asm.template, span)?;
             code.push(MInst::RawAsm(Box::new(super::machine::RawAsm {
@@ -3245,10 +3311,18 @@ impl VFuncSel<'_> {
             avail_gprs |= 1u16 << r.code();
         }
         avail_gprs &= !asm.clobbers.gpr_mask;
+        let mut avail_xmms: u16 = 0;
+        for x in &reserved_xmms {
+            avail_xmms |= 1u16 << x.code();
+        }
+        avail_xmms &= !asm.clobbers.xmm_mask;
 
         let mut used_out_gprs = 0u16;
         let mut used_in_gprs = 0u16;
         let mut early_gprs = 0u16;
+        let mut used_out_xmms = 0u16;
+        let mut used_in_xmms = 0u16;
+        let mut early_xmms = 0u16;
 
         // Pre-mark fixed GPRs so general allocation never steals them.
         for op in &asm.outputs {
@@ -3283,12 +3357,23 @@ impl VFuncSel<'_> {
             }
             Err(diag(span, "impossible register constraints in `asm`"))
         };
+        let pick_xmm = |forbidden: u16| -> Result<u8> {
+            let pool = avail_xmms & !forbidden;
+            for c in 0u8..8 {
+                if pool & (1u16 << c) != 0 {
+                    return Ok(c);
+                }
+            }
+            Err(diag(span, "impossible XMM constraints in `asm`"))
+        };
+
         let n_out = asm.outputs.len();
         let total = n_out + asm.inputs.len();
         let mut bound: Vec<BoundOperand> = Vec::with_capacity(total);
         let mut names: Vec<Option<String>> = Vec::with_capacity(total);
         let mut writebacks: Vec<AsmWriteback> = Vec::new();
         let mut mem_base_loads: Vec<(Reg, VOperand)> = Vec::new();
+        let mut xmm_loads: Vec<AsmInputLoad> = Vec::new();
         let mut gpr_loads: Vec<AsmInputLoad> = Vec::new();
         let mut extra_inout_count = 0usize;
 
@@ -3301,7 +3386,24 @@ impl VFuncSel<'_> {
             let arg = args[i];
             if let Some(rc) = op.constraint.allow_reg {
                 if rc == AsmRegClass::Xmm {
-                    return Err(diag(span, "XMM `asm` operands are not yet implemented"));
+                    let c = pick_xmm(used_out_xmms | used_in_xmms)?;
+                    used_out_xmms |= 1u16 << c;
+                    if op.constraint.earlyclobber {
+                        early_xmms |= 1u16 << c;
+                    }
+                    let x = xmm_of_code(c).ok_or_else(|| diag(span, "internal: bad XMM"))?;
+                    let slot_off = self.asm_direct_mem(&arg).and_then(|(_, o)| o);
+                    if op.constraint.dir == AsmDir::InOut {
+                        xmm_loads.push(AsmInputLoad::InOutXmm {
+                            dst: x,
+                            addr: arg,
+                            slot_off,
+                            ty: op.ty,
+                        });
+                    }
+                    writebacks.push(AsmWriteback::Xmm { src: x, addr: arg, slot_off, ty: op.ty });
+                    bound.push(BoundOperand::Xmm { code: c, ty: op.ty });
+                    continue;
                 }
                 let forbidden_g = used_out_gprs | used_in_gprs;
                 let c = match rc {
@@ -3363,10 +3465,16 @@ impl VFuncSel<'_> {
                         gpr_loads.push(AsmInputLoad::ValGpr { dst: r, val: arg, ty: op.ty });
                         bound.push(BoundOperand::Gpr { code: *code, ty: op.ty });
                     }
+                    BoundOperand::Xmm { code, .. } => {
+                        let x =
+                            xmm_of_code(*code).ok_or_else(|| diag(span, "internal: bad XMM"))?;
+                        xmm_loads.push(AsmInputLoad::ValXmm { dst: x, val: arg, ty: op.ty });
+                        bound.push(BoundOperand::Xmm { code: *code, ty: op.ty });
+                    }
                     BoundOperand::Mem { text, .. } => {
                         bound.push(BoundOperand::Mem { text: text.clone(), ty: op.ty });
                     }
-                    BoundOperand::Xmm { .. } | BoundOperand::Imm { .. } => unreachable!(),
+                    BoundOperand::Imm { .. } => unreachable!(),
                 }
                 continue;
             }
@@ -3374,7 +3482,7 @@ impl VFuncSel<'_> {
             // Try immediate binding when allowed and value is constant/symbol.
             if op.constraint.allow_imm {
                 let imm_only = op.constraint.allow_reg.is_none() && !op.constraint.allow_mem;
-                if let VOperand::Const(v) = arg
+                if let Some(v) = self.resolve_asm_const(&arg, 0)
                     && (imm_only || i32::try_from(v).is_ok())
                 {
                     bound.push(BoundOperand::Imm { sym: None, addend: v, ty: op.ty });
@@ -3420,7 +3528,13 @@ impl VFuncSel<'_> {
 
             if let Some(rc) = op.constraint.allow_reg {
                 if rc == AsmRegClass::Xmm {
-                    return Err(diag(span, "XMM `asm` operands are not yet implemented"));
+                    let c = pick_xmm(used_in_xmms | used_out_xmms)
+                        .or_else(|_| pick_xmm(used_in_xmms | early_xmms))?;
+                    used_in_xmms |= 1u16 << c;
+                    let x = xmm_of_code(c).ok_or_else(|| diag(span, "internal: bad XMM"))?;
+                    xmm_loads.push(AsmInputLoad::ValXmm { dst: x, val: arg, ty: op.ty });
+                    bound.push(BoundOperand::Xmm { code: c, ty: op.ty });
+                    continue;
                 }
                 let c = match rc {
                     AsmRegClass::Fixed(c) => c,
@@ -3452,7 +3566,28 @@ impl VFuncSel<'_> {
             }
         }
 
-        // 3. Emit GPR input/inout loads and memory base pointers.
+        // 3. Emit input loads: XMM first (since `load_xmm_operand` may use rax),
+        //    then GPR inputs/inouts and memory base pointers.
+        for load in xmm_loads {
+            match load {
+                AsmInputLoad::ValXmm { dst, val, ty } => {
+                    let fw = asm_float_width(ty);
+                    if let VOperand::Const(imm) = val {
+                        code.push(MInst::MovImm { dst: Reg::Rax, imm });
+                        code.push(MInst::MovqToXmm { dst, src: Reg::Rax });
+                    } else {
+                        self.load_xmm_operand(&val, fw, dst, code)?;
+                    }
+                }
+                AsmInputLoad::InOutXmm { dst, addr, slot_off, ty } => {
+                    let fw = asm_float_width(ty);
+                    let mem =
+                        self.asm_addr_mem(addr, slot_off, reserved_gprs, || Ok(Reg::Rax), code)?;
+                    code.push(MInst::FLoad { dst, addr: mem, width: fw });
+                }
+                _ => unreachable!(),
+            }
+        }
         for load in gpr_loads {
             match load {
                 AsmInputLoad::ValGpr { dst, val, ty } => {
@@ -3463,6 +3598,7 @@ impl VFuncSel<'_> {
                     let mem = self.asm_addr_mem(addr, slot_off, reserved_gprs, || Ok(dst), code)?;
                     code.push(MInst::Load { dst, addr: mem, mode });
                 }
+                _ => unreachable!(),
             }
         }
         for (dst, addr) in mem_base_loads {
@@ -3526,8 +3662,9 @@ impl VFuncSel<'_> {
     ) -> Result<()> {
         let mut live_outs: u16 = 0;
         for wb in writebacks {
-            let AsmWriteback::Gpr { src, .. } = *wb;
-            live_outs |= 1u16 << src.code();
+            if let AsmWriteback::Gpr { src, .. } = *wb {
+                live_outs |= 1u16 << src.code();
+            }
         }
         let pick_scratch = |live_outs: u16| -> Result<Reg> {
             for r in reserved_gprs
@@ -3545,16 +3682,29 @@ impl VFuncSel<'_> {
         };
 
         for wb in writebacks {
-            let AsmWriteback::Gpr { src, addr, slot_off, ty } = *wb;
-            let mem = self.asm_addr_mem(
-                addr,
-                slot_off,
-                reserved_gprs,
-                || pick_scratch(live_outs),
-                code,
-            )?;
-            code.push(MInst::Store { addr: mem, src, width: asm_scalar_width(ty) });
-            live_outs &= !(1u16 << src.code());
+            if let AsmWriteback::Xmm { src, addr, slot_off, ty } = *wb {
+                let mem = self.asm_addr_mem(
+                    addr,
+                    slot_off,
+                    reserved_gprs,
+                    || pick_scratch(live_outs),
+                    code,
+                )?;
+                code.push(MInst::FStore { addr: mem, src, width: asm_float_width(ty) });
+            }
+        }
+        for wb in writebacks {
+            if let AsmWriteback::Gpr { src, addr, slot_off, ty } = *wb {
+                let mem = self.asm_addr_mem(
+                    addr,
+                    slot_off,
+                    reserved_gprs,
+                    || pick_scratch(live_outs),
+                    code,
+                )?;
+                code.push(MInst::Store { addr: mem, src, width: asm_scalar_width(ty) });
+                live_outs &= !(1u16 << src.code());
+            }
         }
         Ok(())
     }
