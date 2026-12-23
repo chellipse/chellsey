@@ -1197,6 +1197,77 @@ fn nonnull_attribute_warns_on_literal_null_arguments() {
 }
 
 #[test]
+fn format_attribute_checks_printf_and_scanf_calls() {
+    let s = Scratch::new("formatattr");
+    let run = |file: &str| {
+        Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .current_dir(&s.0)
+            .args(["-c", file, "-o", "x.o"])
+            .output()
+            .expect("execute compiler")
+    };
+    s.write(
+        "f.c",
+        "__attribute__((format(printf, 1, 2))) void myprintf(const char *fmt, ...);\n\
+         __attribute__((format(scanf, 1, 2))) void myscan(const char *fmt, ...);\n\
+         __attribute__((format(printf, 1, 2))) void (*fp)(const char *fmt, ...);\n\
+         __attribute__((format_arg(1))) const char *tr(const char *s);\n\
+         void t(void) {\n\
+         \tmyprintf(\"%d %s\", 1, \"x\");\n\
+         \tmyprintf(\"%d\", \"str\");\n\
+         \tmyprintf(\"%ld\", 1);\n\
+         \tmyprintf(\"%d %d\", 1);\n\
+         \tmyprintf(\"hi\", 1);\n\
+         \tmyprintf(\"%y\", 1);\n\
+         \tfp(\"%s\", 42);\n\
+         \tmyprintf(tr(\"%d\"), \"str\");\n\
+         \tmyprintf(tr(\"%d\"), 3);\n\
+         \tmyscan(\"%d %s\", (int *)0, (char *)0);\n\
+         \tmyscan(\"%d\", (long *)0);\n\
+         \tmyscan(\"%s\", 42);\n\
+         }\n\
+         int main(void) { return 0; }\n",
+    );
+    let out = run("f.c");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    for expected in [
+        "format '%d' expects argument of type 'int', but argument 2 has type 'char *'",
+        "format '%ld' expects argument of type 'long', but argument 2 has type 'int'",
+        "format '%d' expects a matching 'int' argument",
+        "too many arguments for format",
+        "unknown conversion type character 'y' in format",
+        "format '%s' expects argument of type 'char *', but argument 2 has type 'int'",
+        "format '%d' expects argument of type 'int *', but argument 2 has type 'long *'",
+    ] {
+        assert!(err.contains(expected), "missing {expected:?} in {err}");
+    }
+    // Builtin knowledge: a plain declaration of printf is checked too.
+    s.write(
+        "b.c",
+        "int printf(const char *fmt, ...);\n\
+         int main(void) { printf(\"%d\", \"str\"); return 0; }\n",
+    );
+    let out = run("b.c");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(
+        err.contains(
+            "format '%d' expects argument of type 'int', but argument 2 has type 'char *'"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
 fn pedantic_diagnostics_and_warning_flags() {
     let s = Scratch::new("pedantic");
     let run_raw = |args: &[&str]| {

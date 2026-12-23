@@ -14,10 +14,10 @@ use crate::ast::{
 };
 use crate::checked::{
     self, AggExpr, AggExprKind, AtomicDesired, AtomicFetchOp, BitOp, BreakTarget, CallArg, Callee,
-    CheckedFuncTy, ComplexKind, ComplexOperand, ForInit, InitValue, IntUnOp, LabelKind, LocalDecl,
-    LogicOp, ObjectTy, OverflowTarget, ParamTy, Place, PlaceKind, Program, ProgramInfo, PtrStepDir,
-    ScalarCType, ScalarTy, StaticObj, UpdateYield, ValExpr, ValExprKind, ValueTy, VoidExpr,
-    complex_layout,
+    CheckedFuncTy, ComplexKind, ComplexOperand, FmtArchetype, ForInit, FormatAttr, InitValue,
+    IntUnOp, LabelKind, LocalDecl, LogicOp, ObjectTy, OverflowTarget, ParamTy, Place, PlaceKind,
+    Program, ProgramInfo, PtrStepDir, ScalarCType, ScalarTy, StaticObj, UpdateYield, ValExpr,
+    ValExprKind, ValueTy, VoidExpr, complex_layout,
 };
 use crate::diagnostic::{DiagOptions, Error, Span, Warning};
 use crate::types::{
@@ -192,6 +192,9 @@ struct OrdinaryScopes {
     // each scope (a typedef binding's `ScopeEntry::Typedef` carries only
     // the type). Presence of the name means deprecated.
     deprecated_typedefs: Vec<FxHashMap<String, Option<String>>>,
+    // Parallel stack: `format` attributes for function-pointer typedef
+    // names bound in each scope.
+    format_typedefs: Vec<FxHashMap<String, FormatAttr>>,
 }
 
 impl Default for OrdinaryScopes {
@@ -205,6 +208,7 @@ impl Default for OrdinaryScopes {
         Self {
             scopes: vec![builtins],
             deprecated_typedefs: vec![FxHashMap::default()],
+            format_typedefs: vec![FxHashMap::default()],
         }
     }
 }
@@ -213,12 +217,28 @@ impl OrdinaryScopes {
     fn push(&mut self) {
         self.scopes.push(FxHashMap::default());
         self.deprecated_typedefs.push(FxHashMap::default());
+        self.format_typedefs.push(FxHashMap::default());
     }
 
     fn pop(&mut self) {
         debug_assert!(self.scopes.len() > 1, "cannot pop file scope");
         self.scopes.pop();
         self.deprecated_typedefs.pop();
+        self.format_typedefs.pop();
+    }
+
+    fn bind_format_typedef(&mut self, name: &str, attr: FormatAttr) {
+        self.format_typedefs
+            .last_mut()
+            .unwrap()
+            .insert(name.to_owned(), attr);
+    }
+
+    fn format_typedef(&self, name: &str) -> Option<FormatAttr> {
+        self.format_typedefs
+            .iter()
+            .rev()
+            .find_map(|s| s.get(name).copied())
     }
 
     fn bind_deprecated_typedef(&mut self, name: &str, msg: Option<String>) {
@@ -1247,6 +1267,9 @@ pub struct Sema {
     // Typedef-name uses already warned about, by (source, span start,
     // name): one syntactic use resolves a type several times over.
     deprecated_typedef_warned: FxHashSet<(usize, usize, String)>,
+    // `format` attributes carried by function-pointer objects/statics.
+    format_objs: FxHashMap<ObjId, FormatAttr>,
+    format_statics: FxHashMap<GlobalId, FormatAttr>,
     tags: TagScopes,
     // each struct/union specifier's type, by `RecordSpec::id`: the
     // declarators of one declaration share (and define) it once
@@ -1865,6 +1888,370 @@ impl Sema {
             }
         }
         (all, params, zero)
+    }
+
+    // The `format(archetype, fmt, first)` attribute over a specifier run
+    // and declarator suffixes. Only `printf`/`scanf` archetypes are
+    // checked; other known archetypes (`strftime`, `vprintf`, ...) are
+    // accepted and not checked.
+    fn format_attr_of(
+        &mut self,
+        attrs: &[ast::Attr],
+        suffix: &[ast::Attr],
+        params_len: Option<usize>,
+    ) -> Result<Option<FormatAttr>> {
+        for attr in attrs
+            .iter()
+            .chain(suffix)
+            .filter(|a| Self::is_gnu_attr(a, "format"))
+        {
+            let ast::AttrArgs::List(list) = &attr.args else {
+                return Err(attr.span.clone().into_error(anyhow!(
+                    "wrong number of arguments specified for `format` attribute"
+                )));
+            };
+            let (kind_name, fmt, first) = match list.as_slice() {
+                [ast::AttrArg::Ident(kind), ast::AttrArg::Int(fmt)] => {
+                    (kind.as_str(), *fmt, fmt + 1)
+                }
+                [
+                    ast::AttrArg::Ident(kind),
+                    ast::AttrArg::Int(fmt),
+                    ast::AttrArg::Int(first),
+                ] => (kind.as_str(), *fmt, *first),
+                _ => {
+                    return Err(attr.span.clone().into_error(anyhow!(
+                        "wrong number of arguments specified for `format` attribute"
+                    )));
+                }
+            };
+            let norm = kind_name
+                .strip_prefix("__")
+                .and_then(|n| n.strip_suffix("__"))
+                .unwrap_or(kind_name);
+            let kind = match norm {
+                "printf" => FmtArchetype::Printf,
+                "scanf" => FmtArchetype::Scanf,
+                "strftime" | "strfmon" | "vprintf" | "vscanf" | "vsnprintf" | "vfprintf"
+                | "vsscanf" | "vswprintf" | "swprintf" | "fwprintf" | "wprintf" | "fwscanf"
+                | "swscanf" | "vwprintf" => return Ok(None),
+                _ => {
+                    return Err(attr
+                        .span
+                        .clone()
+                        .into_error(anyhow!("unknown format archetype `{kind_name}`")));
+                }
+            };
+            if fmt < 1 || first < 0 || (params_len.is_some() && fmt as usize > params_len.unwrap())
+            {
+                // gcc warns and ignores the index out of range.
+                self.warn(
+                    attr.span.clone(),
+                    format!(
+                        "`format` attribute argument value `{fmt}` exceeds the number of function parameters {}",
+                        params_len.unwrap_or(0)
+                    ),
+                );
+                return Ok(None);
+            }
+            return Ok(Some(FormatAttr {
+                kind,
+                fmt_param: fmt as u32,
+                first_vararg: first as u32,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn format_arg_attrs(attrs: &[ast::Attr], suffix: &[ast::Attr]) -> FxHashSet<u32> {
+        let mut set = FxHashSet::default();
+        for attr in attrs
+            .iter()
+            .chain(suffix)
+            .filter(|a| Self::is_gnu_attr(a, "format_arg"))
+        {
+            if let ast::AttrArgs::List(list) = &attr.args {
+                for arg in list {
+                    if let ast::AttrArg::Int(i) = arg
+                        && *i >= 1
+                    {
+                        set.insert(*i as u32);
+                    }
+                }
+            }
+        }
+        set
+    }
+
+    // The literal format string an argument denotes, if it has one
+    // syntactically: itself a string literal, or (through casts and
+    // commas) a call to a `format_arg` function applied to one.
+    fn resolve_format_source(&self, kind: &ExprKind) -> Option<Vec<u8>> {
+        match kind {
+            ExprKind::StrLit { value, .. } => Some(value.clone()),
+            ExprKind::Cast { expr, .. } => self.resolve_format_source(&expr.kind),
+            ExprKind::Comma { rhs, .. } => self.resolve_format_source(&rhs.kind),
+            ExprKind::Call { callee, args } => {
+                let ExprKind::Ident { name } = &callee.kind else {
+                    return None;
+                };
+                let Some(ScopeEntry::Func { id, .. }) = self.scopes.lookup(name) else {
+                    return None;
+                };
+                let params = self.info.funcs()[*id].format_arg_params.clone();
+                let first = params.iter().min().copied()?;
+                self.resolve_format_source(&args.get((first - 1) as usize)?.kind)
+            }
+            _ => None,
+        }
+    }
+
+    fn fmt_take(
+        &mut self,
+        exp: &FmtExpect,
+        spec: &str,
+        pos: Option<usize>,
+        cursor: &mut usize,
+        arg_tys: &[CType],
+        spans: &[Span],
+        span: &Span,
+        missing: &mut bool,
+        used_max: &mut usize,
+    ) {
+        let idx = match pos {
+            Some(n) => n.saturating_sub(1),
+            None => {
+                let i = *cursor;
+                *cursor += 1;
+                i
+            }
+        };
+        *used_max = (*used_max).max(idx.saturating_add(1));
+        if idx >= arg_tys.len() {
+            if !*missing {
+                *missing = true;
+                self.warn(
+                    span.clone(),
+                    format!(
+                        "format '{spec}' expects a matching '{}' argument",
+                        exp.label()
+                    ),
+                );
+            }
+            return;
+        }
+        if !fmt_expect_matches(exp, &arg_tys[idx]) {
+            self.warn(
+                spans[idx].clone(),
+                format!(
+                    "format '{spec}' expects argument of type '{}', but argument {} has type '{}'",
+                    exp.label(),
+                    idx + 1,
+                    arg_tys[idx]
+                ),
+            );
+        }
+    }
+
+    // `-Wformat` for one call whose format string is known syntactically:
+    // conversions are matched against the (promoted) argument types;
+    // too few, too many, unknown conversions, and type mismatches warn.
+    fn check_format_call(
+        &mut self,
+        fa: FormatAttr,
+        arg_tys: &[CType],
+        sources: &[Option<Vec<u8>>],
+        spans: &[Span],
+        span: &Span,
+    ) {
+        let Some(fmt) = sources
+            .get((fa.fmt_param - 1) as usize)
+            .and_then(|s| s.as_deref())
+        else {
+            return;
+        };
+        let bs: &[u8] = fmt;
+        let mut cursor = if fa.first_vararg == 0 {
+            arg_tys.len()
+        } else {
+            (fa.first_vararg - 1) as usize
+        };
+        let mut used_max = 0usize;
+        let mut positional = false;
+        let mut missing = false;
+        let mut i = 0usize;
+        while i < bs.len() {
+            if bs[i] != b'%' {
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if i >= bs.len() {
+                self.warn(span.clone(), "missing terminating % character in format");
+                break;
+            }
+            if bs[i] == b'%' {
+                i += 1;
+                continue;
+            }
+            // positional `%2$...`
+            let mut pos: Option<usize> = None;
+            {
+                let save = i;
+                let mut n = 0usize;
+                let mut ndig = 0usize;
+                while i < bs.len() && bs[i].is_ascii_digit() {
+                    n = n * 10 + (bs[i] - b'0') as usize;
+                    i += 1;
+                    ndig += 1;
+                }
+                if ndig > 0 && i < bs.len() && bs[i] == b'$' {
+                    pos = Some(n);
+                    positional = true;
+                    i += 1;
+                } else {
+                    i = save;
+                }
+            }
+            if fa.kind == FmtArchetype::Printf {
+                while i < bs.len() && matches!(bs[i], b'-' | b'+' | b' ' | b'#' | b'0' | b'\'') {
+                    i += 1;
+                }
+            }
+            let suppressed = fa.kind == FmtArchetype::Scanf && i < bs.len() && bs[i] == b'*';
+            if suppressed {
+                i += 1;
+            }
+            let mut width_star = false;
+            if fa.kind == FmtArchetype::Printf && i < bs.len() && bs[i] == b'*' {
+                width_star = true;
+                i += 1;
+            } else {
+                while i < bs.len() && bs[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let mut prec_star = false;
+            if fa.kind == FmtArchetype::Printf && i < bs.len() && bs[i] == b'.' {
+                i += 1;
+                if i < bs.len() && bs[i] == b'*' {
+                    prec_star = true;
+                    i += 1;
+                } else {
+                    while i < bs.len() && bs[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            let len = parse_fmt_length(bs, &mut i);
+            if i >= bs.len() {
+                self.warn(span.clone(), "missing terminating % character in format");
+                break;
+            }
+            let conv = bs[i];
+            i += 1;
+            if conv == b'%' {
+                continue;
+            }
+            let spec = format!("%{}{}", len.str(), conv as char);
+            let int_exp = FmtExpect::Ty(CType::Int(IntTy::Int));
+            if width_star && !missing {
+                self.fmt_take(
+                    &int_exp,
+                    "%*",
+                    None,
+                    &mut cursor,
+                    arg_tys,
+                    spans,
+                    span,
+                    &mut missing,
+                    &mut used_max,
+                );
+            }
+            if prec_star && !missing {
+                self.fmt_take(
+                    &int_exp,
+                    "%.*",
+                    None,
+                    &mut cursor,
+                    arg_tys,
+                    spans,
+                    span,
+                    &mut missing,
+                    &mut used_max,
+                );
+            }
+            if fa.kind == FmtArchetype::Scanf && conv == b'[' {
+                if i < bs.len() && bs[i] == b'^' {
+                    i += 1;
+                }
+                if i < bs.len() && bs[i] == b']' {
+                    i += 1;
+                }
+                while i < bs.len() && bs[i] != b']' {
+                    i += 1;
+                }
+                if i >= bs.len() {
+                    self.warn(span.clone(), "missing terminating % character in format");
+                    break;
+                }
+                i += 1;
+                if !suppressed && !missing {
+                    let exp = FmtExpect::Ty(CType::Ptr(Box::new(CType::Int(IntTy::Char))));
+                    self.fmt_take(
+                        &exp,
+                        &spec,
+                        pos,
+                        &mut cursor,
+                        arg_tys,
+                        spans,
+                        span,
+                        &mut missing,
+                        &mut used_max,
+                    );
+                }
+                continue;
+            }
+            if fa.kind == FmtArchetype::Printf && conv == b'm' {
+                continue; // glibc %m prints strerror's string, takes no argument
+            }
+            let expected = match fa.kind {
+                FmtArchetype::Printf => printf_expected(len, conv),
+                FmtArchetype::Scanf => scanf_expected(len, conv),
+            };
+            match expected {
+                Some(exp) => {
+                    if !suppressed && !missing {
+                        self.fmt_take(
+                            &exp,
+                            &spec,
+                            pos,
+                            &mut cursor,
+                            arg_tys,
+                            spans,
+                            span,
+                            &mut missing,
+                            &mut used_max,
+                        );
+                    }
+                }
+                None => {
+                    self.warn(
+                        span.clone(),
+                        format!(
+                            "unknown conversion type character '{}' in format",
+                            conv as char
+                        ),
+                    );
+                }
+            }
+        }
+        if !missing {
+            let used = if positional { used_max } else { cursor };
+            if used < arg_tys.len() {
+                self.warn(span.clone(), "too many arguments for format");
+            }
+        }
     }
 
     fn warn_deprecated(&mut self, span: Span, name: &str, msg: &Option<String>) {
@@ -2510,6 +2897,12 @@ impl Sema {
         )?;
         let (nonnull_all, nonnull_params, nonnull_zero) =
             Self::nonnull_attrs(&header.attrs, &header.func_attrs);
+        let format_attr = self.format_attr_of(
+            &header.attrs,
+            &header.func_attrs,
+            visible_ty.prototyped.then_some(visible_ty.params.len()),
+        )?;
+        let format_arg_params = Self::format_arg_attrs(&header.attrs, &header.func_attrs);
         if nonnull_zero {
             self.warn(
                 span.clone(),
@@ -2541,6 +2934,10 @@ impl Sema {
         func.warning_attr = warning_attr;
         func.nonnull_all |= nonnull_all;
         func.nonnull_params.extend(nonnull_params);
+        if format_attr.is_some() {
+            func.format_attr = format_attr;
+        }
+        func.format_arg_params.extend(format_arg_params);
         let alias = func.emission.alias.clone();
         let alias = if file_scope {
             self.string_attr(&header.attrs, &header.func_attrs, "alias", alias)?
@@ -4411,6 +4808,7 @@ impl Sema {
             VlaCtx::Constant
         };
         let deprecated = Self::deprecated_attr(&item.ty.attrs, &item.attrs);
+        let format_attr = self.format_attr_of(&item.ty.attrs, &item.attrs, None)?;
         let ty = self.resolve_type_in(ctx, item.ty, &item.span)?;
         let mut ty = self.apply_mode_attrs(ty, &item.attrs)?;
         if transparent {
@@ -4460,6 +4858,9 @@ impl Sema {
             Prev::Free => {
                 if let Some(msg) = deprecated {
                     self.scopes.bind_deprecated_typedef(&name, msg);
+                }
+                if let Some(fa) = format_attr {
+                    self.scopes.bind_format_typedef(&name, fa);
                 }
                 self.scopes.bind(name, ScopeEntry::Typedef(ty));
                 Ok(())
@@ -4704,6 +5105,12 @@ impl Sema {
         }
         let name = item.name;
         let deprecated = Self::deprecated_attr(&item.ty.attrs, &item.attrs);
+        let format_attr = self
+            .format_attr_of(&item.ty.attrs, &item.attrs, None)?
+            .or_else(|| match &item.ty.base {
+                ParsedBase::Typedef(td_name, _) => self.scopes.format_typedef(td_name),
+                _ => None,
+            });
         let cleanup_attrs: Vec<ast::Attr> = item
             .ty
             .attrs
@@ -4737,6 +5144,9 @@ impl Sema {
             )?;
             if let Some(msg) = deprecated {
                 self.deprecated_objs.insert(decl.obj(), msg);
+            }
+            if let Some(fa) = format_attr {
+                self.format_objs.insert(decl.obj(), fa);
             }
             return Ok(decl);
         }
@@ -4912,6 +5322,9 @@ impl Sema {
         }
         if let Some(msg) = deprecated {
             self.deprecated_objs.insert(obj, msg);
+        }
+        if let Some(fa) = format_attr {
+            self.format_objs.insert(obj, fa);
         }
         Ok(decl.with_cleanup(cleanup))
     }
@@ -5923,6 +6336,12 @@ impl Sema {
         } = item;
         let StorageSpecs { class: storage, thread_local } = storage;
         let deprecated = Self::deprecated_attr(&parsed.attrs, &attrs);
+        let format_attr =
+            self.format_attr_of(&parsed.attrs, &attrs, None)?
+                .or_else(|| match &parsed.base {
+                    ParsedBase::Typedef(td_name, _) => self.scopes.format_typedef(td_name),
+                    _ => None,
+                });
         let err = |msg: String| span.clone().into_error(anyhow!("{msg}"));
         self.check_attrs(&attrs)?;
         check_func_specs(func_specs, "variable", Some(&name), &span)?;
@@ -6053,6 +6472,9 @@ impl Sema {
             if let Some(msg) = &deprecated {
                 self.deprecated_statics.insert(id, msg.clone());
             }
+            if let Some(fa) = format_attr {
+                self.format_statics.insert(id, fa);
+            }
             self.info.static_mut(id).emission.section =
                 self.string_attr(&emission_attrs, &attrs, "section", None)?;
             self.info.static_mut(id).emission.retain = retain;
@@ -6178,6 +6600,9 @@ impl Sema {
         self.note_static_align(id, &explicit_align, &attr_align);
         if let Some(msg) = &deprecated {
             self.deprecated_statics.insert(id, msg.clone());
+        }
+        if let Some(fa) = format_attr {
+            self.format_statics.insert(id, fa);
         }
         let section = self.info.statics()[id].emission.section.clone();
         self.info.static_mut(id).emission.section =
@@ -9337,6 +9762,7 @@ impl Sema {
             &what,
             args,
             span.clone(),
+            None,
         )
     }
 
@@ -10160,8 +10586,14 @@ impl Sema {
                 let sig = visible.func_ty();
                 let what = format!("`{name}`");
                 let call_ty = erase_func_ty(&visible);
-                let called =
-                    self.finish_call(Callee::Direct(id, call_ty), &sig, &what, args, span.clone())?;
+                let called = self.finish_call(
+                    Callee::Direct(id, call_ty),
+                    &sig,
+                    &what,
+                    args,
+                    span.clone(),
+                    None,
+                )?;
                 let CheckedOptVal::Val(v) = called else {
                     unreachable!("signbit returns int");
                 };
@@ -10216,7 +10648,14 @@ impl Sema {
                 }
                 let what = format!("`{name}`");
                 let call_ty = erase_func_ty(&visible);
-                self.finish_call(Callee::Direct(id, call_ty), &sig, &what, args, span.clone())
+                self.finish_call(
+                    Callee::Direct(id, call_ty),
+                    &sig,
+                    &what,
+                    args,
+                    span.clone(),
+                    None,
+                )
             }
         }
     }
@@ -11375,7 +11814,14 @@ impl Sema {
                     } else {
                         erase_sig(&sig)
                     };
-                    return self.finish_call(Callee::Direct(id, call_ty), &sig, &what, args, span);
+                    return self.finish_call(
+                        Callee::Direct(id, call_ty),
+                        &sig,
+                        &what,
+                        args,
+                        span,
+                        None,
+                    );
                 }
                 None => {
                     // a predefined identifier (`__func__` and friends) is
@@ -11403,6 +11849,16 @@ impl Sema {
                 }
             }
         }
+        // A format attribute on the function-pointer variable being
+        // called through (declared on it or its typedef) governs.
+        let fmt_override = match &callee.kind {
+            ExprKind::Ident { name } => match self.scopes.lookup(name) {
+                Some(ScopeEntry::Obj(id)) => self.format_objs.get(id).copied(),
+                Some(ScopeEntry::Static { id, .. }) => self.format_statics.get(id).copied(),
+                _ => None,
+            },
+            _ => None,
+        };
         let ptr = self.check_val(callee)?;
         let sig = match ptr.val_ty() {
             ValTy::Ptr(pointee) if !ptr.is_nullptr() => match pointee.unqual_top() {
@@ -11429,7 +11885,7 @@ impl Sema {
             _ => Callee::indirect(ptr.val, erase_sig(&sig)),
         };
         let what = name.map_or("the called function".into(), |n| format!("`{n}`"));
-        self.finish_call(target, &sig, &what, args, span)
+        self.finish_call(target, &sig, &what, args, span, fmt_override)
     }
 
     fn finish_call(
@@ -11439,6 +11895,7 @@ impl Sema {
         what: &str,
         args: Vec<Expr>,
         span: Span,
+        fmt_override: Option<FormatAttr>,
     ) -> Result<CheckedOptVal> {
         let params = &sig.params;
         // a record or enum a declaration left incomplete must be complete at
@@ -11486,11 +11943,29 @@ impl Sema {
                 }
             }
         }
+        let fmt_attr = fmt_override.or_else(|| match &target {
+            Callee::Direct(id, _) => {
+                let f = &self.info.funcs()[*id];
+                f.format_attr.or_else(|| builtin_format_attr(f.name()))
+            }
+            _ => None,
+        });
+        let arg_spans: Vec<Span> = args.iter().map(|a| a.span.clone()).collect();
+        let fmt_sources: Vec<Option<Vec<u8>>> = if fmt_attr.is_some() {
+            args.iter()
+                .map(|a| self.resolve_format_source(&a.kind))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut checked_args = Vec::with_capacity(args.len());
+        let mut arg_tys: Vec<CType> = Vec::with_capacity(args.len());
         for (i, arg) in args.into_iter().enumerate() {
             let Some(pty) = params.get(i) else {
                 // past the `...`, the default argument promotions (6.5.2.2p7)
-                checked_args.push(self.check_variadic_arg(arg)?);
+                let (call_arg, ty) = self.check_variadic_arg_typed(arg)?;
+                arg_tys.push(ty);
+                checked_args.push(call_arg);
                 continue;
             };
             // each argument converts to its parameter's type as if by assignment (6.5.2.2p4)
@@ -11499,11 +11974,16 @@ impl Sema {
                     Some(def) => self.transparent_arg(arg, pty, def)?,
                     None => self.check_agg(arg, pty)?,
                 };
+                arg_tys.push(pty.clone());
                 checked_args.push(CallArg::Agg(expr, pty.without_top_quals()));
                 continue;
             }
             let v = self.check_val_as(arg, pty)?;
+            arg_tys.push(v.to_ctype());
             checked_args.push(CallArg::Val(self.convert_assign(pty, v)?.val));
+        }
+        if let Some(fa) = fmt_attr {
+            self.check_format_call(fa, &arg_tys, &fmt_sources, &arg_spans, &span);
         }
         match sig.ret.unatomic() {
             CType::Void => Ok(CheckedOptVal::Void(CheckedVoid {
@@ -11588,12 +12068,21 @@ impl Sema {
 
     // An argument matched by the `...`: it undergoes the default argument
     // promotions (6.5.2.2p7) and is passed as its promoted type.
-    fn check_variadic_arg(&mut self, arg: Expr) -> Result<CallArg> {
+    // Variadic argument checking (default promotions), also returning
+    // the promoted argument type (for `format` checking).
+    fn check_variadic_arg_typed(&mut self, arg: Expr) -> Result<(CallArg, CType)> {
         let span = arg.span.clone();
         match self.check_maybe_void(arg)? {
-            CheckedOptVal::Val(v) => Ok(CallArg::Val(default_promote(v).val)),
+            CheckedOptVal::Val(v) => {
+                let promoted = default_promote(v);
+                let ty = promoted.to_ctype();
+                Ok((CallArg::Val(promoted.val), ty))
+            }
             // a structure or union passes as itself, unpromoted
-            CheckedOptVal::Agg(a) => Ok(CallArg::Agg(a.expr, a.ty)),
+            CheckedOptVal::Agg(a) => {
+                let ty = a.ty.clone();
+                Ok((CallArg::Agg(a.expr, a.ty), ty))
+            }
             CheckedOptVal::Void(_) => {
                 Err(span.into_error(anyhow!("void value not ignored as it ought to be")))
             }
@@ -12777,6 +13266,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "fallthrough",
     "flatten",
     "format",
+    "format_arg",
     "hot",
     "malloc",
     "mode",
@@ -12867,6 +13357,236 @@ fn expr_is_null_literal(kind: &ExprKind) -> bool {
         ExprKind::Cast { expr, .. } => expr_is_null_literal(&expr.kind),
         _ => false,
     }
+}
+
+// ---- `format` attribute checking (-Wformat) ----
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FmtLen {
+    None,
+    Hh,
+    H,
+    L,
+    Ll,
+    J,
+    Z,
+    T,
+    LongDouble,
+}
+
+impl FmtLen {
+    fn str(self) -> &'static str {
+        match self {
+            FmtLen::None => "",
+            FmtLen::Hh => "hh",
+            FmtLen::H => "h",
+            FmtLen::L => "l",
+            FmtLen::Ll => "ll",
+            FmtLen::J => "j",
+            FmtLen::Z => "z",
+            FmtLen::T => "t",
+            FmtLen::LongDouble => "L",
+        }
+    }
+}
+
+fn parse_fmt_length(bs: &[u8], i: &mut usize) -> FmtLen {
+    if *i + 1 < bs.len() && bs[*i] == b'h' && bs[*i + 1] == b'h' {
+        *i += 2;
+        return FmtLen::Hh;
+    }
+    if *i + 1 < bs.len() && bs[*i] == b'l' && bs[*i + 1] == b'l' {
+        *i += 2;
+        return FmtLen::Ll;
+    }
+    if *i >= bs.len() {
+        return FmtLen::None;
+    }
+    let len = match bs[*i] {
+        b'h' => FmtLen::H,
+        b'l' => FmtLen::L,
+        b'j' => FmtLen::J,
+        b'z' => FmtLen::Z,
+        b't' => FmtLen::T,
+        b'L' => FmtLen::LongDouble,
+        b'q' => FmtLen::Ll,
+        _ => return FmtLen::None,
+    };
+    *i += 1;
+    len
+}
+
+#[derive(Clone)]
+enum FmtExpect {
+    Ty(CType),
+    // `intmax_t`/`uintmax_t` (LP64: `long` or `long long` both occur).
+    Intmax(bool),
+    IntmaxPtr(bool),
+}
+
+impl FmtExpect {
+    fn label(&self) -> String {
+        match self {
+            FmtExpect::Ty(t) => format!("{t}"),
+            FmtExpect::Intmax(u) => {
+                if *u {
+                    "uintmax_t".into()
+                } else {
+                    "intmax_t".into()
+                }
+            }
+            FmtExpect::IntmaxPtr(u) => {
+                if *u {
+                    "uintmax_t *".into()
+                } else {
+                    "intmax_t *".into()
+                }
+            }
+        }
+    }
+    fn ptr(self) -> FmtExpect {
+        match self {
+            FmtExpect::Ty(t) => FmtExpect::Ty(CType::Ptr(Box::new(t))),
+            FmtExpect::Intmax(u) => FmtExpect::IntmaxPtr(u),
+            FmtExpect::IntmaxPtr(u) => FmtExpect::IntmaxPtr(u),
+        }
+    }
+}
+
+fn fmt_signed(len: FmtLen) -> FmtExpect {
+    match len {
+        FmtLen::L => FmtExpect::Ty(CType::Int(IntTy::Long)),
+        FmtLen::Ll | FmtLen::LongDouble => FmtExpect::Ty(CType::Int(IntTy::LongLong)),
+        FmtLen::J => FmtExpect::Intmax(false),
+        FmtLen::Z | FmtLen::T => FmtExpect::Ty(CType::Int(IntTy::Long)),
+        _ => FmtExpect::Ty(CType::Int(IntTy::Int)),
+    }
+}
+
+fn fmt_unsigned(len: FmtLen) -> FmtExpect {
+    match len {
+        FmtLen::L => FmtExpect::Ty(CType::Int(IntTy::ULong)),
+        FmtLen::Ll | FmtLen::LongDouble => FmtExpect::Ty(CType::Int(IntTy::ULongLong)),
+        FmtLen::J => FmtExpect::Intmax(true),
+        FmtLen::Z | FmtLen::T => FmtExpect::Ty(CType::Int(IntTy::ULong)),
+        _ => FmtExpect::Ty(CType::Int(IntTy::UInt)),
+    }
+}
+
+fn fmt_char_ptr(len: FmtLen) -> FmtExpect {
+    // `%ls`/`%S` wide strings are `wchar_t *` (`int *` on this target).
+    let elem = if len == FmtLen::L {
+        CType::Int(IntTy::Int)
+    } else {
+        CType::Int(IntTy::Char)
+    };
+    FmtExpect::Ty(CType::Ptr(Box::new(elem)))
+}
+
+fn printf_expected(len: FmtLen, conv: u8) -> Option<FmtExpect> {
+    use FmtExpect::Ty;
+    Some(match conv {
+        b'd' | b'i' => fmt_signed(len),
+        b'u' | b'o' | b'x' | b'X' => fmt_unsigned(len),
+        b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => Ty(if len == FmtLen::LongDouble {
+            CType::LongDouble
+        } else {
+            CType::Double
+        }),
+        b'c' => Ty(CType::Int(if len == FmtLen::L {
+            IntTy::UInt
+        } else {
+            IntTy::Int
+        })),
+        b'C' => Ty(CType::Int(IntTy::UInt)),
+        b's' => fmt_char_ptr(len),
+        b'S' => fmt_char_ptr(FmtLen::L),
+        b'p' => Ty(CType::Ptr(Box::new(CType::Void))),
+        b'n' => fmt_signed(len).ptr(),
+        _ => return None,
+    })
+}
+
+fn scanf_expected(len: FmtLen, conv: u8) -> Option<FmtExpect> {
+    use FmtExpect::Ty;
+    Some(match conv {
+        b'd' | b'i' => fmt_signed(len).ptr(),
+        b'u' | b'o' | b'x' | b'X' => fmt_unsigned(len).ptr(),
+        b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
+            Ty(CType::Ptr(Box::new(match len {
+                FmtLen::L => CType::Double,
+                FmtLen::LongDouble => CType::LongDouble,
+                _ => CType::Float,
+            })))
+        }
+        b'c' | b's' => fmt_char_ptr(len),
+        b'p' => Ty(CType::Ptr(Box::new(CType::Ptr(Box::new(CType::Void))))),
+        b'n' => fmt_signed(len).ptr(),
+        _ => return None,
+    })
+}
+
+fn fmt_normalize_actual(t: &CType) -> CType {
+    match t.unqual_top() {
+        CType::Enum(r) => CType::Int(r.0.underlying().unwrap_or(IntTy::Int)),
+        CType::Array(elem, _) => CType::Ptr(elem.clone()),
+        other => other.clone(),
+    }
+}
+
+fn format_ty_matches(expected: &CType, actual: &CType) -> bool {
+    let actual = fmt_normalize_actual(actual);
+    match (expected.unqual_top(), actual.unqual_top()) {
+        (CType::Ptr(e), CType::Ptr(a)) => e.unqual_top() == &CType::Void || format_ty_matches(e, a),
+        (e, a) => e == a,
+    }
+}
+
+fn fmt_expect_matches(exp: &FmtExpect, actual: &CType) -> bool {
+    match exp {
+        FmtExpect::Ty(e) => format_ty_matches(e, actual),
+        FmtExpect::Intmax(unsigned) => {
+            let a = fmt_normalize_actual(actual);
+            matches!(
+                a.unqual_top(),
+                CType::Int(IntTy::Long) if !*unsigned
+            ) || matches!(a.unqual_top(), CType::Int(IntTy::LongLong) if !*unsigned)
+                || matches!(a.unqual_top(), CType::Int(IntTy::ULong) if *unsigned)
+                || matches!(a.unqual_top(), CType::Int(IntTy::ULongLong) if *unsigned)
+        }
+        FmtExpect::IntmaxPtr(unsigned) => {
+            let a = fmt_normalize_actual(actual);
+            match a.unqual_top() {
+                CType::Ptr(inner) => fmt_expect_matches(&FmtExpect::Intmax(*unsigned), inner),
+                _ => false,
+            }
+        }
+    }
+}
+
+// gcc's builtin format knowledge for the common libc entry points,
+// applied when the declaration carries no `format` attribute of its own
+// (headers that declare them with the attribute win).
+fn builtin_format_attr(name: &str) -> Option<FormatAttr> {
+    let pf = |fmt_param, first_vararg| FormatAttr {
+        kind: FmtArchetype::Printf,
+        fmt_param,
+        first_vararg,
+    };
+    let sf =
+        |fmt_param, first_vararg| FormatAttr { kind: FmtArchetype::Scanf, fmt_param, first_vararg };
+    Some(match name {
+        "printf" | "popen" => pf(1, 2),
+        "fprintf" => pf(2, 3),
+        "sprintf" => pf(1, 2),
+        "snprintf" => pf(2, 3),
+        "dprintf" => pf(2, 3),
+        "syslog" => pf(2, 3),
+        "scanf" => sf(1, 2),
+        "fscanf" => sf(2, 3),
+        "sscanf" => sf(2, 3),
+        _ => return None,
+    })
 }
 
 fn is_returns_twice_symbol(name: &str) -> bool {

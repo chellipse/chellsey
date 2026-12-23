@@ -292,6 +292,22 @@ impl CheckedFuncTy {
 /// A function entity with linkage (N3220 6.2.2p5, 6.2.7p4), indexed by `FuncId`.
 /// Compatible redeclarations across the translation unit denote one entity
 /// whose `ty` is the composite of the declarations seen so far.
+// A `format(archetype, fmt_param, first_vararg)` attribute (1-based
+// parameter numbers; `first_vararg == 0` for a non-variadic format
+// function whose conversions consume no `...` arguments).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FmtArchetype {
+    Printf,
+    Scanf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormatAttr {
+    pub kind: FmtArchetype,
+    pub fmt_param: u32,
+    pub first_vararg: u32,
+}
+
 #[derive(Debug)]
 pub struct FuncSig {
     decl: DeclId,
@@ -328,6 +344,9 @@ pub struct FuncSig {
     // parameter (`nonnull_all`) or the listed 1-based parameters.
     pub(crate) nonnull_all: bool,
     pub(crate) nonnull_params: crate::types::FxHashSet<u32>,
+    // `format(kind, fmt, first)` / `format_arg(n)` from any declaration.
+    pub(crate) format_attr: Option<FormatAttr>,
+    pub(crate) format_arg_params: crate::types::FxHashSet<u32>,
     span: Span,
 }
 
@@ -681,6 +700,8 @@ impl ProgramInfo {
             warning_attr: None,
             nonnull_all: false,
             nonnull_params: Default::default(),
+            format_attr: None,
+            format_arg_params: Default::default(),
             span,
         });
         debug_assert_eq!(pushed, func_id);
