@@ -66,31 +66,6 @@ int main(void) { return F(1); }
 #define F(a, b, ...) (a)
 int main(void) { return F(1); }
 // ---
-// error: redefined
-#define X 1
-#define X 2
-int main(void) { return X; }
-// ---
-// error: redefined
-#define X 1+2
-#define X 1 + 2
-int main(void) { return X; }
-// ---
-// error: redefined
-#define X 1
-#define X() 1
-int main(void) { return 0; }
-// ---
-// error: redefined
-#define F(a) (a)
-#define F(b) (b)
-int main(void) { return F(1); }
-// ---
-// error: redefined
-#define F(a) (a)
-#define F(a, ...) (a)
-int main(void) { return F(1); }
-// ---
 // error: defined
 #define defined 1
 int main(void) { return 0; }

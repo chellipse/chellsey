@@ -1555,7 +1555,15 @@ impl<'a> Preprocessor<'a> {
                 })?;
             }
             Directive::Define { name, rest } => {
-                directive::define(&mut self.macros, name, rest)?;
+                if directive::define(&mut self.macros, name, rest)?
+                    && let Some(macro_name) = rest.first()
+                {
+                    let msg = format!("\"{}\" redefined", macro_name.text);
+                    if self.diag.pedantic_errors && !self.diag.inhibit_warnings {
+                        return Err(macro_name.span.clone().into_error(anyhow!("{msg}")).into());
+                    }
+                    self.warn(&macro_name.span, msg)?;
+                }
             }
             Directive::Undef { name, rest } => {
                 directive::undef(&mut self.macros, name, rest)?;

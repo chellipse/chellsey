@@ -479,7 +479,7 @@ fn parse_macro_name<'a>(cur: &mut Cursor<'a>, dir_tok: &PPToken) -> Result<&'a P
 
 /// Process a `#define` line: `directive` is the `define` token, `operands`
 /// the rest of the line.
-pub fn define(macros: &mut Macros, directive: &PPToken, operands: &[PPToken]) -> Result<()> {
+pub fn define(macros: &mut Macros, directive: &PPToken, operands: &[PPToken]) -> Result<bool> {
     let mut cur = Cursor::new(operands);
     let name_tok = parse_macro_name(&mut cur, directive)?;
     // 6.10.10.1p4: predefined macro names shall not be defined or undefined.
@@ -496,18 +496,19 @@ pub fn define(macros: &mut Macros, directive: &PPToken, operands: &[PPToken]) ->
     // gcc lets `__COUNTER__` be redefined (with a warning we do not emit)
     if macros.get(&name_tok.text).is_some_and(MacroDef::is_counter) {
         macros.insert(name_tok.text.clone(), def);
-        return Ok(());
+        return Ok(false);
     }
-    if let Some(prev) = macros.get(&name_tok.text) {
-        if !prev.is_identical_to(&def) {
-            return Err(name_tok
-                .err(format!("macro `{}` redefined", name_tok.text))
-                .into());
-        }
-    } else {
-        macros.insert(name_tok.text.clone(), def);
-    }
-    Ok(())
+    // A non-identical redefinition replaces the previous definition and
+    // reports `true` so the caller can warn, as gcc does ("X" redefined,
+    // an error only under -pedantic-errors). An identical redefinition
+    // (6.10.5p2: same token sequence and spelling, whitespace included)
+    // is silently accepted.
+    let redefined = match macros.get(&name_tok.text) {
+        Some(prev) => !prev.is_identical_to(&def),
+        None => false,
+    };
+    macros.insert(name_tok.text.clone(), def);
+    Ok(redefined)
 }
 
 /// Process a `#undef` line: `directive` is the `undef` token, `operands`
@@ -2220,13 +2221,30 @@ mod tests {
 
     #[test]
     fn redefinition_equivalence() {
-        // identical definitions succeed
-        assert!(parse_def("define A 1\ndefine A   1").is_ok());
-        assert!(parse_def("define F(a,b) a + b\ndefine F( a , b )   a + b").is_ok());
-        assert!(parse_def("define EMPTY\ndefine EMPTY").is_ok());
+        // `define` reports whether a differing definition replaced the
+        // previous one (the caller warns \"X\" redefined, as gcc does);
+        // identical definitions are accepted silently.
+        let redefined = |src: &str| -> Vec<bool> {
+            let mut macros = Macros::default();
+            let mut flags = Vec::new();
+            for line_src in src.lines().filter(|l| !l.trim().is_empty()) {
+                let toks = tokenize(line_src);
+                let (directive, operands) = toks.split_first().expect("a `define` line");
+                flags.push(define(&mut macros, directive, operands).expect("define"));
+            }
+            flags
+        };
 
-        // differing definitions fail
-        for bad in [
+        // identical definitions succeed silently
+        assert_eq!(redefined("define A 1\ndefine A   1"), [false, false]);
+        assert_eq!(
+            redefined("define F(a,b) a + b\ndefine F( a , b )   a + b"),
+            [false, false]
+        );
+        assert_eq!(redefined("define EMPTY\ndefine EMPTY"), [false, false]);
+
+        // differing definitions replace the old one, reported to the caller
+        for src in [
             "define A 1\ndefine A 2",
             "define A 1+2\ndefine A 1 + 2",
             "define A 1\ndefine A() 1",
@@ -2234,7 +2252,7 @@ mod tests {
             "define F(a) a\ndefine F(a, ...) a",
             "define F(a) #a\ndefine F(a) %:a",
         ] {
-            assert!(parse_def(bad).is_err(), "`{bad}` should be rejected");
+            assert_eq!(redefined(src), [false, true], "`{src}`");
         }
     }
 

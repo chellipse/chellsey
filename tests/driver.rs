@@ -2326,6 +2326,39 @@ fn discarded_qualifiers_warn_and_error_under_pedantic_errors() {
 }
 
 #[test]
+fn macro_redefinition_warns_and_errors_under_pedantic_errors() {
+    let s = Scratch::new("macro_redefined");
+    s.write(
+        "redef.c",
+        "#define X 1\n#define X 2\nint main(void) { return X != 2; }\n",
+    );
+    let out = chellsey(&s.0, &["-std=gnu23", "redef.c", "-o", "prog"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("\"X\" redefined"), "{stderr}");
+    assert_eq!(exit_code(&s.0.join("prog")), 0, "the later definition wins");
+    let err = Command::new(env!("CARGO_BIN_EXE_chellsey"))
+        .current_dir(&s.0)
+        .args(["-std=gnu23", "-pedantic-errors", "-c", "redef.c"])
+        .output()
+        .expect("execute compiler");
+    assert!(!err.status.success(), "-pedantic-errors should fail");
+    assert!(
+        String::from_utf8_lossy(&err.stderr).contains("\"X\" redefined"),
+        "{}",
+        String::from_utf8_lossy(&err.stderr)
+    );
+    // An identical redefinition is silent.
+    s.write(
+        "same.c",
+        "#define X 1\n#define X 1\nint main(void) { return X != 1; }\n",
+    );
+    let out = chellsey(&s.0, &["-std=gnu23", "same.c", "-o", "prog"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("redefined"), "{stderr}");
+    assert_eq!(exit_code(&s.0.join("prog")), 0);
+}
+
+#[test]
 fn freestanding_hosted_and_no_builtin_flags_match_gcc() {
     let s = Scratch::new("freestanding");
     s.write("empty.c", "");
