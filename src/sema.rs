@@ -3015,6 +3015,47 @@ impl Sema {
         Ok(priority)
     }
 
+    fn sentinel_attr(&mut self, attr: &ast::Attr, variadic: bool) -> Result<Option<u64>> {
+        if matches!(attr.args, ast::AttrArgs::Other) {
+            return Err(attr.span.clone().into_error(anyhow!(
+                "wrong number of arguments specified for `sentinel` attribute"
+            )));
+        }
+        if !variadic {
+            self.warn(
+                attr.span.clone(),
+                "`sentinel` attribute only applies to variadic functions",
+            );
+            return Ok(None);
+        }
+        let pos = match &attr.args {
+            ast::AttrArgs::None | ast::AttrArgs::Empty => Some(0),
+            ast::AttrArgs::Expr(cell) => {
+                let expr = match &*cell.borrow() {
+                    ast::AttrExpr::Resolved(pos) => return Ok(Some(*pos)),
+                    ast::AttrExpr::Pending(expr) => expr.clone(),
+                };
+                let value = self.check_unevaluated_val(expr)?;
+                match (value.scalar_ty().int(), value.const_val.into_ice()?) {
+                    (Some(ty), Some(raw)) if ty.is_signed() && raw < 0 => {
+                        self.warn(attr.span.clone(), "sentinel position is less than zero");
+                        return Ok(None);
+                    }
+                    (Some(_), Some(raw)) => Some(raw as u64),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if pos.is_none() {
+            self.warn(
+                attr.span.clone(),
+                "sentinel position is not an integer constant",
+            );
+        }
+        Ok(pos)
+    }
+
     // Is this a GNU `mode` attribute (`__attribute__((mode(...)))`,
     // `__attribute__((__mode__(...)))`, or `[[gnu::mode(...))]]`)?
     fn is_mode_attr(attr: &ast::Attr) -> bool {
@@ -3828,6 +3869,12 @@ impl Sema {
             visible_ty.prototyped.then_some(visible_ty.params.len()),
         )?;
         let format_arg_params = Self::format_arg_attrs(&header.attrs, &header.func_attrs);
+        let mut sentinel = self.info.funcs()[func_id].sentinel;
+        for attr in header.attrs.iter().chain(&header.func_attrs) {
+            if Self::is_gnu_attr(attr, "sentinel") {
+                sentinel = self.sentinel_attr(attr, visible_ty.varargs)?.or(sentinel);
+            }
+        }
         if nonnull_zero {
             self.warn(
                 span.clone(),
@@ -3890,6 +3937,7 @@ impl Sema {
         }
         func.nonnull_all |= nonnull_all;
         func.nonnull_params.extend(nonnull_params);
+        func.sentinel = sentinel;
         if format_attr.is_some() {
             func.format_attr = format_attr;
         }
@@ -14517,6 +14565,10 @@ impl Sema {
         } else {
             None
         };
+        let sentinel = match &target {
+            Callee::Direct(id, _) => self.info.funcs()[*id].sentinel,
+            _ => None,
+        };
         let fmt_attr = fmt_override.or_else(|| match &target {
             Callee::Direct(id, _) => {
                 let f = &self.info.funcs()[*id];
@@ -14579,6 +14631,26 @@ impl Sema {
         }
         if forward_varargs {
             checked_args.push(CallArg::Pack);
+        } else if let Some(pos) = sentinel {
+            let index = usize::try_from(pos)
+                .ok()
+                .and_then(|pos| checked_args.len().checked_sub(1)?.checked_sub(pos))
+                .filter(|&i| i >= params.len());
+            match index {
+                None => self.warn(
+                    span.clone(),
+                    "not enough variable arguments to fit a sentinel",
+                ),
+                Some(i) => {
+                    let pointer = arg_tys[i].pointee().is_some()
+                        || *arg_tys[i].unqual_top() == CType::Nullptr;
+                    let null = matches!(&checked_args[i], CallArg::Val(v)
+                        if matches!(static_const(v, self.info.statics()), Some(StaticConst::Int(0))));
+                    if !pointer || !null {
+                        self.warn(arg_spans[i].clone(), "missing sentinel in function call");
+                    }
+                }
+            }
         }
         match sig.ret.unatomic() {
             CType::Void => Ok(CheckedOptVal::Void(CheckedVoid {
@@ -17050,6 +17122,7 @@ pub(crate) const KNOWN_GNU_ATTRIBUTES: &[&str] = &[
     "reproducible",
     "retain",
     "returns_twice",
+    "sentinel",
     "section",
     "transparent_union",
     "unsequenced",
