@@ -43,7 +43,11 @@ inferTypeWith t fenv env = infer t fenv env []
 
 infer :: Target -> FuncEnv -> TypeEnv -> Path -> Expr -> Either TypeError CType
 infer t fenv env path (Expr ty node) = case node of
-  Var x -> maybe (bad ("unbound variable " ++ x)) Right (Map.lookup x env)
+  Var x -> case Map.lookup x env of
+    Just ty -> Right ty
+    Nothing -> case Map.lookup x fenv of
+      Just (FuncSig ret ps _) -> Right (TFunPtr ret ps)
+      Nothing -> bad ("unbound variable " ++ x)
   Lit s -> case literalTypeOf t s of
     Just (_, k) -> Right (TInt k)
     Nothing -> bad ("not an integer constant with a standard type: " ++ s)
@@ -65,6 +69,7 @@ infer t fenv env path (Expr ty node) = case node of
     case (ta, tb) of
       (TInt ka, TInt kb) -> Right (TInt (usualArith t ka kb))
       (TPtr _, TPtr _) | ta == tb -> Right ta
+      (TFunPtr _ _, TFunPtr _ _) | ta == tb -> Right ta
       _ -> bad ("?: arms " ++ show ta ++ " and " ++ show tb)
   Cast tn a -> do
     ta <- operand 0 a
@@ -99,6 +104,23 @@ infer t fenv env path (Expr ty node) = case node of
             (TPtr ek, TPtr pk) | ek == pk -> Right ()
             _ | ta == pty && isStructUnion ta -> Right ()
             _ -> bad ("call to " ++ f ++ " arg " ++ show i ++ ": cannot pass " ++ show ta ++ " to " ++ show pty)
+  IndirectCall f args -> do
+    tf <- operand 0 f
+    case tf of
+      TFunPtr ret ps -> do
+        when (length args /= length ps) $
+          bad ("indirect call: expected " ++ show (length ps) ++ " args, got " ++ show (length args))
+        zipWithM_ checkArg [1 ..] (zip args ps)
+        Right ret
+      _ -> bad ("indirect call of non-function-pointer " ++ show tf)
+    where
+      checkArg i (a, pty) = do
+        ta <- operand i a
+        case (ta, pty) of
+          (TInt _, TInt _) -> Right ()
+          (TPtr ek, TPtr pk) | ek == pk -> Right ()
+          _ | ta == pty && isStructUnion ta -> Right ()
+          _ -> bad ("indirect call arg " ++ show i ++ ": cannot pass " ++ show ta ++ " to " ++ show pty)
   IncDec _ _ x -> case Map.lookup x env of
     Just (TInt k) -> Right (TInt k)
     Just ty -> bad ("++/-- on non-integer " ++ x ++ " of type " ++ show ty)
@@ -125,6 +147,8 @@ infer t fenv env path (Expr ty node) = case node of
   AddrOf a -> do
     ta <- infer t fenv env (path ++ [0]) a
     case exprNode a of
+      Var x
+        | Just (FuncSig ret ps _) <- Map.lookup x fenv, not (Map.member x env) -> Right (TFunPtr ret ps)
       Var _ -> Right (TPtr ta)
       Index _ _ _ -> Right (TPtr ta)
       Member base field
@@ -219,6 +243,7 @@ checkTypeName (TypeName ws ty) = do
       sty@(TUnion _) -> Just sty
       TPtr e -> structBaseOf e
       TArray e _ -> structBaseOf e
+      TFunPtr r _ -> structBaseOf r
       _ -> Nothing
     checkStruct ws' sty =
       if ws' == [spellStructType sty]
@@ -229,6 +254,7 @@ checkTypeName (TypeName ws ty) = do
       TPtr e -> complete e
       TBitField (TInt _) w -> when (w < 0) (Left "negative bit-field width")
       TBitField _ _ -> Left "bit-field of non-integer type"
+      TFunPtr r ps -> complete r >> mapM_ complete ps
       TStruct fs -> checkFields fs
       TUnion fs -> checkFields fs
       _ -> Right ()
@@ -245,6 +271,7 @@ baseKindOf = \case
   TInt k -> k
   TPtr ty -> baseKindOf ty
   TArray ty _ -> baseKindOf ty
+  TFunPtr r _ -> baseKindOf r
 
 -- | Check every node's annotation against the inferred type.
 checkAnnotations :: Target -> TypeEnv -> Expr -> Either TypeError ()
@@ -308,6 +335,10 @@ checkSequencing (Expr _ node) = case node of
     (rb, wb, rmb) <- checkSequencing b
     Right (Set.unions [rc, ra, rb], Set.unions [wc, wa, wb], rmc || rma || rmb)
   Binary _ a b -> checkUnseq [a, b]
+  IndirectCall f args -> do
+    (r, w, rm) <- checkUnseq (f : args)
+    let ptrVars = Set.fromList (concat [varsOf a | a <- args, isPointer (decay (exprType a))])
+    Right (r, Set.union w ptrVars, rm)
   Call _ args -> do
     (r, w, rm) <- checkUnseq args
     -- A call may store through any pointer/array argument: model those

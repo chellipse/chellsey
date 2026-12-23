@@ -390,6 +390,7 @@ nodeLabel (Expr _ n) = case n of
   SizeofType _ -> "sizeof(type)"
   SizeofExpr _ -> "sizeof-expr"
   Call _ _ -> "call"
+  IndirectCall {} -> "indirect-call"
   IncDec Pre op _ -> "pre" ++ incOpSymbol op
   IncDec Post op _ -> "post" ++ incOpSymbol op
   Assign _ _ -> "="

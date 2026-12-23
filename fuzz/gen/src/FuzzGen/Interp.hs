@@ -37,6 +37,7 @@ where
 import Control.Monad (foldM, unless, when)
 import Data.Bifunctor (first)
 import Data.Bits (shiftR, xor, (.&.), (.|.))
+import Data.List (findIndex, sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import FuzzGen.CType
@@ -111,6 +112,10 @@ memEnvOfWith t te0 mem0 vs = foldM step (te0, mem0) vs
         Right (Map.insert x ty te, Map.insert x (MVBytes Map.empty (sizeOf t ty)) mem)
       (TUnion _, Nothing) ->
         Right (Map.insert x ty te, Map.insert x (MVBytes Map.empty (sizeOf t ty)) mem)
+      (TFunPtr _ _, Just (Expr _ (AddrOf (Expr _ (Var f))))) ->
+        Right (Map.insert x ty te, Map.insert x (MVPtr f 0) mem)
+      (TFunPtr _ _, Just (Expr _ (Var f))) ->
+        Right (Map.insert x ty te, Map.insert x (MVPtr f 0) mem)
       (TPtr _, Just e) -> case evalValFuel t 64 Map.empty te mem e of
         Right (EVPtr obj off _, mem') -> Right (Map.insert x ty te, Map.insert x (MVPtr obj off) mem')
         Right _ -> Left ("non-pointer initializer for " ++ x)
@@ -344,6 +349,17 @@ writeBitfield t fenv tenv path mem obj off lhs k w v = case exprNode lhs of
     Left err -> Left (Unsupported path (teMessage err))
   _ -> Left (Unsupported path "bit-field write lhs is not a member")
 
+-- | Function pointers stored inside byte objects are encoded as a
+-- 1-based index into the sorted function-name registry (0 = none), so
+-- struct/array copies preserve them; decoding uses the same registry.
+funPtrIndex :: FuncMap -> String -> Integer
+funPtrIndex fenv fname = 1 + toInteger (maybe 0 id (findIndex (== fname) (sort (Map.keys fenv))))
+
+funNameAt :: FuncMap -> Integer -> String
+funNameAt fenv iv = case drop (fromIntegral (iv - 1)) (sort (Map.keys fenv)) of
+  (n : _) -> n
+  [] -> ""
+
 -- | Copy @sz@ bytes (0-based source map) into a byte object at @off@,
 -- preserving sparseness (unwritten source bytes clear the target).
 copyBytes :: MemEnv -> String -> Integer -> Map Integer Integer -> Integer -> MemEnv
@@ -376,9 +392,14 @@ evalValFuel t fuel fenv tenv = ev []
       Var x -> case (Map.lookup x tenv, Map.lookup x mem) of
         (Just (TInt k), Just (MVInt v)) -> Right (EVInt v k, mem)
         (Just (TPtr pty), Just (MVPtr obj off)) -> Right (EVPtr obj off pty, mem)
+        (Just ty@(TFunPtr _ _), Just (MVPtr obj off)) -> Right (EVPtr obj off ty, mem)
         (Just (TArray ety _), Just (MVArr _ _)) -> Right (EVPtr x 0 ety, mem)
+        (Just (TArray ety _), Just (MVBytes _ _)) -> Right (EVPtr x 0 ety, mem)
         (Just ty@(TStruct _), Just (MVBytes bytes _)) -> Right (EVBytes bytes ty, mem)
         (Just ty@(TUnion _), Just (MVBytes bytes _)) -> Right (EVBytes bytes ty, mem)
+        (Nothing, _) -> case Map.lookup x fsigs of
+          Just (FuncSig ret ps _) -> Right (EVPtr x 0 (TFunPtr ret ps), mem)
+          Nothing -> unsupported ("no value for " ++ x)
         _ -> unsupported ("no value for " ++ x)
       Lit s -> case literalTypeOf t s of
         Just (v, k) -> Right (EVInt v k, mem)
@@ -452,6 +473,24 @@ evalValFuel t fuel fenv tenv = ev []
             (zip [0 ..] args)
         (rv, mem2) <- evalFunc t (fuel - 1) fenv tenv mem1 fn (reverse revVals)
         Right (rv, mem2)
+      IndirectCall f args -> do
+        when (fuel <= 0) (unsupported "call depth limit exceeded at indirect call")
+        (fv, mem1) <- ev (path ++ [0]) mem f
+        case fv of
+          EVPtr fname 0 (TFunPtr _ _) -> do
+            fn <- maybe (unsupported ("unbound function " ++ fname)) Right (Map.lookup fname fenv)
+            when (length args /= length (fnParams fn)) (unsupported ("arity mismatch in indirect call to " ++ fname))
+            (mem2, revVals) <-
+              foldM
+                ( \(m, vs) (i, a) -> do
+                    (v, m') <- ev (path ++ [i + 1]) m a
+                    Right (m', v : vs)
+                )
+                (mem1, [])
+                (zip [0 ..] args)
+            (rv, mem3) <- evalFunc t (fuel - 1) fenv tenv mem2 fn (reverse revVals)
+            Right (rv, mem3)
+          _ -> unsupported "indirect call of a non-function-pointer value"
       IncDec fix op x -> case (Map.lookup x tenv, Map.lookup x mem) of
         (Just (TInt kx), Just (MVInt vx)) -> do
           let bop = if op == Inc then Add else Sub
@@ -476,9 +515,12 @@ evalValFuel t fuel fenv tenv = ev []
             let newV = convertTo t kx res
             Right (EVInt newV kx, Map.insert x (MVInt newV) mem1)
           _ -> unsupported ("compound assignment to non-integer " ++ x)
-      AddrOf a -> do
-        ((obj, off), ty, mem1) <- evalAddrTop t fuel fenv tenv (path ++ [0]) mem a
-        Right (EVPtr obj off ty, mem1)
+      AddrOf a -> case exprNode a of
+        Var f
+          | Just sig <- Map.lookup f fsigs, not (Map.member f tenv) -> Right (EVPtr f 0 (TFunPtr (fsRet sig) (fsParams sig)), mem)
+        _ -> do
+          ((obj, off), ty, mem1) <- evalAddrTop t fuel fenv tenv (path ++ [0]) mem a
+          Right (EVPtr obj off ty, mem1)
       Deref a -> do
         (vp, mem1) <- ev (path ++ [0]) mem a
         case vp of
@@ -512,6 +554,9 @@ evalValFuel t fuel fenv tenv = ev []
                     Right (EVInt iv (bfPromotedKind t k w), mem1)
                   (Just fty@(TStruct _), Just (foff, _, _, _)) -> Right (EVBytes (subBytes bytes foff (sizeOf t fty)) fty, mem1)
                   (Just fty@(TUnion _), Just (foff, _, _, _)) -> Right (EVBytes (subBytes bytes foff (sizeOf t fty)) fty, mem1)
+                  (Just (TFunPtr ret ps), Just (foff, _, _, _)) -> do
+                    iv <- decodeInt t path "temporary" foff KULLong bytes
+                    Right (EVPtr (funNameAt fenv iv) 0 (TFunPtr ret ps), mem1)
                   _ -> unsupported "member of a struct temporary"
               _ -> unsupported "member of a non-struct value"
       Index base dims idxs -> do
@@ -539,6 +584,10 @@ evalValFuel t fuel fenv tenv = ev []
           TArray e _ -> Right (EVPtr obj off e)
           sty@(TStruct _) -> (\b -> EVBytes b sty) <$> sliceBytes dpath mem obj off (sizeOf t sty)
           sty@(TUnion _) -> (\b -> EVBytes b sty) <$> sliceBytes dpath mem obj off (sizeOf t sty)
+          TFunPtr ret ps -> do
+            bs <- sliceBytes dpath mem obj off (sizeOf t (TFunPtr ret ps))
+            let iv = sum [(b * 256 ^ i) | (i, b) <- zip [0 ..] (map snd (Map.toList bs))]
+            Right (EVPtr (funNameAt fenv iv) 0 (TFunPtr ret ps))
           TPtr _ -> Left (Unsupported dpath "pointer stored inside an object is not modeled")
           TBitField _ _ -> Left (Unsupported dpath "bit-field read needs field layout (handled by Member)")
         subBytes bytes off sz = Map.fromList [(i - off, b) | (i, b) <- Map.toList bytes, i >= off, i < off + sz]
@@ -835,6 +884,13 @@ evalStmtsFuel t fuel fenv tenv mem0 mfn ss0 = runList tenv mem0 ss0
             (v, _, mem2) <- evalE (AtStmt i SubExpr) tenvL mem1 rhs
             mem3 <- first (wrapE (AtStmt i SubExpr)) (writeBitfield t fenv tenvL [] mem2 obj off lhs k w v)
             Right (mem3, [], CNormal)
+          TFunPtr _ _ -> do
+            (rv, mem2) <- first (wrapE (AtStmt i SubExpr)) (evalValFuel t fuel fenv tenvL mem1 rhs)
+            case rv of
+              EVPtr fname 0 _ -> do
+                mem3 <- first (wrapE (AtStmt i SubExpr)) (writeMem [] t KULLong mem2 obj off (funPtrIndex fenv fname))
+                Right (mem3, [], CNormal)
+              _ -> Left (Unsupported [] "function-pointer assignment from a non-function value")
           _ -> do
             (rv, mem2) <- first (wrapE (AtStmt i SubExpr)) (evalValFuel t fuel fenv tenvL mem1 rhs)
             case rv of

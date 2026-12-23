@@ -78,6 +78,7 @@ data CType
   | TStruct [(String, CType)]
   | TUnion [(String, CType)]
   | TBitField CType Integer
+  | TFunPtr CType [CType]
   deriving (Eq, Ord, Show)
 
 -- | The implementation-defined parameters of the integer model.
@@ -220,6 +221,7 @@ sizeOf :: Target -> CType -> Integer
 sizeOf t = \case
   TInt k -> max 1 (toInteger (intBits t k) `div` 8)
   TPtr _ -> targetPtrBytes t
+  TFunPtr _ _ -> targetPtrBytes t
   TArray e n -> n * sizeOf t e
   ty@(TStruct _) -> layoutSize t ty
   ty@(TUnion _) -> layoutSize t ty
@@ -338,6 +340,7 @@ structTag ty = "S" ++ show hex
     structural = \case
       TInt k -> "i:" ++ show k ++ ";"
       TBitField e w -> "b" ++ show w ++ ":" ++ structural e
+      TFunPtr r ps -> "f:" ++ structural r ++ "(" ++ intercalate "," (map structural ps) ++ ")"
       TPtr e -> "p:" ++ structural e
       TArray e n -> "a" ++ show n ++ ":" ++ structural e
       TStruct fs -> "s{" ++ concatMap (\(fn, fty) -> fn ++ ":" ++ structural fty ++ ",") fs ++ "}"
@@ -351,6 +354,7 @@ structDepth = \case
   TPtr e -> structDepth e
   TArray e _ -> structDepth e
   TBitField e _ -> structDepth e
+  TFunPtr r ps -> maximum (0 : structDepth r : map structDepth ps)
   TInt _ -> 0
 
 -- | The reference spelling of a struct/union type, e.g. @struct S123@.
@@ -363,6 +367,7 @@ spellStructType ty = case ty of
     spellBaseKind = \case
       TInt k -> unwords (canonicalSpelling k)
       TPtr e -> spellBaseKind e
+      TFunPtr e _ -> spellBaseKind e
       TArray e _ -> spellBaseKind e
       sty@(TStruct _) -> spellStructType sty
       sty@(TUnion _) -> spellStructType sty
@@ -382,6 +387,7 @@ structDefOf ty = spellStructType ty ++ " { " ++ fieldsOf ty ++ " };"
     spellBaseKind = \case
       TInt k -> unwords (canonicalSpelling k)
       TPtr e -> spellBaseKind e
+      TFunPtr e _ -> spellBaseKind e
       TArray e _ -> spellBaseKind e
       TBitField e _ -> spellBaseKind e
       sty@(TStruct _) -> spellStructType sty
@@ -389,9 +395,20 @@ structDefOf ty = spellStructType ty ++ " { " ++ fieldsOf ty ++ " };"
     spellDeclarator ty' inner = case ty' of
       TInt _ -> inner
       TPtr e -> spellDeclarator e ('*' : inner)
+      TFunPtr ret ps -> spellDeclarator ret ("(*" ++ inner ++ ")(" ++ spellParams ps ++ ")")
       TArray e n -> spellDeclarator e (wrap inner ++ "[" ++ show n ++ "]")
       _ -> inner
       where
+        spellParams [] = "void"
+        spellParams ps = intercalate ", " (map spellParamTy ps)
+        spellParamTy = \case
+          TInt k -> unwords (canonicalSpelling k)
+          TPtr e -> spellParamTy e ++ " *"
+          TFunPtr r ps -> spellBaseKind r ++ " (* )(" ++ spellParams ps ++ ")"
+          TArray e _ -> spellParamTy e ++ "[]"
+          TBitField e _ -> spellParamTy e
+          sty@(TStruct _) -> spellStructType sty
+          sty@(TUnion _) -> spellStructType sty
         wrap s@('*' : _) = "(" ++ s ++ ")"
         wrap s = s
 

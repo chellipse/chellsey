@@ -107,6 +107,7 @@ data Node
   | SizeofType TypeName
   | SizeofExpr Expr
   | Call String [Expr]
+  | IndirectCall Expr [Expr]
   | IncDec Fixity IncOp String
   | Assign String Expr
   | CompoundAssign String BinOp Expr
@@ -219,6 +220,7 @@ children (Expr _ n) = case n of
   SizeofType _ -> []
   SizeofExpr a -> [a]
   Call _ args -> args
+  IndirectCall f args -> f : args
   IncDec {} -> []
   Assign _ a -> [a]
   CompoundAssign _ _ a -> [a]
@@ -238,6 +240,7 @@ withChildren e@(Expr ty n) cs = case (n, cs) of
   (Comma _ _, [a, b]) -> Expr ty (Comma a b)
   (SizeofExpr _, [a]) -> Expr ty (SizeofExpr a)
   (Call f old, args) | length old == length args -> Expr ty (Call f args)
+  (IndirectCall _ old, f : args) | length old == length args -> Expr ty (IndirectCall f args)
   (Assign x _, [a]) -> Expr ty (Assign x a)
   (CompoundAssign x op _, [a]) -> Expr ty (CompoundAssign x op a)
   (Deref _, [a]) -> Expr ty (Deref a)
@@ -506,9 +509,11 @@ typeName ty = TypeName ws ty
       sty@(TUnion _) -> Just sty
       TPtr t -> structBase t
       TArray t _ -> structBase t
+      TFunPtr r _ -> structBase r
       _ -> Nothing
     baseKind = \case
       TInt k -> k
       TPtr t -> baseKind t
       TArray t _ -> baseKind t
+      TFunPtr r _ -> baseKind r
       _ -> error "typeName: struct/union base kind"

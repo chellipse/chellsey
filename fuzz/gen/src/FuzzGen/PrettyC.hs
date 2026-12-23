@@ -13,6 +13,7 @@ module FuzzGen.PrettyC
   )
 where
 
+import Data.List (intercalate)
 import FuzzGen.CType
 import FuzzGen.Expr
 import Prettyprinter
@@ -45,6 +46,7 @@ precedence (Expr _ n) = case n of
   Member {} -> 15
   Index {} -> 15
   Call _ _ -> 15
+  IndirectCall _ _ -> 15
   InitList _ -> 15
   Var _ -> 15
   Lit _ -> 15
@@ -96,6 +98,7 @@ raw (Expr _ node) = case node of
     | precedence a >= 14 -> "sizeof" <+> prettyExprAt 14 a
     | otherwise -> "sizeof" <> parens (prettyExpr a)
   Call f args -> pretty f <> parens (hsep (punctuate "," (map (prettyExprAt 1) args)))
+  IndirectCall f args -> prettyExprAt 15 f <> parens (hsep (punctuate "," (map (prettyExprAt 1) args)))
   IncDec Pre op x -> pretty (incOpSymbol op) <> pretty x
   IncDec Post op x -> pretty x <> pretty (incOpSymbol op)
   Assign x a -> pretty x <+> "=" <+> prettyExprAt 1 a
@@ -131,9 +134,21 @@ declarator :: CType -> String -> String
 declarator ty inner = case ty of
   TInt _ -> inner
   TPtr t -> declarator t ('*' : inner)
+  TFunPtr ret ps -> declarator ret ("(*" ++ wrap inner ++ ")(" ++ paramList ps ++ ")")
   TArray t n -> declarator t (wrap inner ++ "[" ++ show n ++ "]")
   TStruct _ -> inner
   TUnion _ -> inner
+  TBitField e _ -> declarator e inner
   where
     wrap s@('*' : _) = "(" ++ s ++ ")"
     wrap s = s
+    paramList [] = "void"
+    paramList ps = intercalate ", " (map paramTy ps)
+    paramTy = \case
+      TInt k -> intercalate " " (canonicalSpelling k)
+      TPtr e -> paramTy e ++ " *"
+      TFunPtr r ps2 -> paramTy r ++ " (* )(" ++ paramList ps2 ++ ")"
+      TArray e _ -> paramTy e ++ "[]"
+      TBitField e _ -> paramTy e
+      sty@(TStruct _) -> spellStructType sty
+      sty@(TUnion _) -> spellStructType sty

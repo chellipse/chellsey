@@ -18,6 +18,7 @@ module FuzzGen.Gen
   , genTypeName
   , pointerTypes
   , genStructType
+  , genStructTypeWithFp
   , genStructValue
   , fieldsOf
   , memberBases
@@ -89,7 +90,8 @@ withoutPtrCalls env = env {envFuncs = [(f, s) | (f, s) <- envFuncs env, all isIn
       _ -> False
 
 -- | Does the expression call a function with a pointer parameter (hence
--- possibly storing through it into a caller object)?
+-- possibly storing through it into a caller object)? Indirect calls count
+-- (their target is unknown, so any pointer argument qualifies).
 containsPtrCall :: Env -> Expr -> Bool
 containsPtrCall env e =
   any
@@ -98,6 +100,7 @@ containsPtrCall env e =
         Nothing -> False
     )
     (callsOf e)
+    || any (\(_, Expr _ n) -> case n of IndirectCall _ args -> any (isPtrTy . decay . exprType) args; _ -> False) (universe e)
   where
     isPtrTy = \case
       TPtr _ -> True
@@ -107,7 +110,9 @@ containsPtrCall env e =
 -- via 'fsWrites'): the unsequenced other side must not use them at all.
 callGlobalWriteVars :: Env -> Expr -> [String]
 callGlobalWriteVars env e =
-  nub [w | (_, Expr _ (Call f _)) <- universe e, Just sig <- [lookup f (envFuncs env)], w <- fsWrites sig]
+  nub
+    ([w | (_, Expr _ (Call f _)) <- universe e, Just sig <- [lookup f (envFuncs env)], w <- fsWrites sig]
+       ++ [w | (_, Expr _ (IndirectCall _ _)) <- universe e, (_, sig) <- envFuncs env, w <- fsWrites sig])
 
 -- | Variables occurring in pointer arguments of pointer-parameter calls
 -- inside the expression: the callee may write the objects they denote
@@ -115,14 +120,15 @@ callGlobalWriteVars env e =
 ptrCallArgVars :: Env -> Expr -> [String]
 ptrCallArgVars env e =
   nub
-    [ v
-    | (_, Expr _ (Call f args)) <- universe e
-    , Just sig <- [lookup f (envFuncs env)]
-    , any isPtrTy (fsParams sig)
-    , arg <- args
-    , isPtrTy (decay (exprType arg))
-    , v <- varsOf arg
-    ]
+    ([ v
+     | (_, Expr _ (Call f args)) <- universe e
+     , Just sig <- [lookup f (envFuncs env)]
+     , any isPtrTy (fsParams sig)
+     , arg <- args
+     , isPtrTy (decay (exprType arg))
+     , v <- varsOf arg
+     ]
+       ++ [v | (_, Expr _ (IndirectCall _ args)) <- universe e, arg <- args, isPtrTy (decay (exprType arg)), v <- varsOf arg])
   where
     isPtrTy = \case
       TPtr _ -> True
@@ -196,6 +202,7 @@ genInt env k
     paramSat (TInt _) = True
     paramSat sty = isStructUnion sty && hasStructTarget env sty
     matchingFuncs = [(f, sig) | (f, sig) <- satCallable, fsRet sig == ty]
+    fpCands = [(c, r, ps) | (c, r, ps) <- fpCalleeCandidates env k, all (paramSatFor env) ps]
     castableFuncs = [(f, sig) | (f, sig) <- satCallable, case fsRet sig of TInt _ -> True; _ -> False]
     canCall = envCallBudget env > 0 && not (null satCallable)
     eff = envAllowEffects env
@@ -215,6 +222,7 @@ genInt env k
       , (if null memberReads then 0 else 3, genMember memberReads)
       , (if canDeref then 4 else 0, genDeref sub ptrsK arrsK mutK k)
       , (if canCall && not (null matchingFuncs) then 5 else 0, genCall sub matchingFuncs)
+      , (if eff && envCallBudget env > 0 && not (null fpCands) then 3 else 0, genIndirectCall sub fpCands)
       , (if canCall && null matchingFuncs && not (null castableFuncs) then 2 else 0, genCastCall sub k castableFuncs)
       , (if promoted then 2 else 0, genUnary sub k)
       , (if promoted then 2 else 0, genShift sub k)
@@ -431,10 +439,16 @@ genPtrTargetPure env k = do
 -- | A random struct/union type: 2-4 fields of integer, small array, nested
 -- struct/union types (depth-limited). Field names are a, b, c, d.
 genStructType :: Int -> Gen CType
-genStructType depth = genStructTypeD False depth
+genStructType depth = genStructTypeD [] False depth
 
-genStructTypeD :: Bool -> Int -> Gen CType
-genStructTypeD denyBool0 depth = do
+-- | Like 'genStructType', but fields may also be function pointers to
+-- the given signatures (used for main's struct types, whose function
+-- pointer fields are initialized from those very functions).
+genStructTypeWithFp :: [FuncSig] -> Int -> Gen CType
+genStructTypeWithFp sigs depth = genStructTypeD sigs False depth
+
+genStructTypeD :: [FuncSig] -> Bool -> Int -> Gen CType
+genStructTypeD fpSigs denyBool0 depth = do
   isUnion <- frequency [(3, pure False), (1, pure True)]
   let denyBool = denyBool0 || isUnion
   n <- choose (2, 4 :: Int)
@@ -455,15 +469,26 @@ genStructTypeD denyBool0 depth = do
       k <- elements [k | k <- [KBool, KChar, KSChar, KUChar, KShort, KUShort, KInt, KUInt, KLong, KLLong], not denyBool || k /= KBool]
       w <- if k == KBool then pure 1 else choose (1, min 63 (toInteger (intBits x86_64 k)))
       pure (TBitField (TInt k) w)
+    genFpField = do
+      sig <- elements fpSigs
+      pure (TFunPtr (fsRet sig) (fsParams sig))
     genFieldType denyBool d
-      | d <= 0 = frequency [(5, TInt <$> genKindFor denyBool), (2, genBitField denyBool)]
+      | d <= 0 = frequency ([(5, TInt <$> genKindFor denyBool), (2, genBitField denyBool)] ++ fpChoices)
       | otherwise =
           frequency
-            [ (5, TInt <$> genKindFor denyBool)
-            , (2, genBitField denyBool)
-            , (1, do ek <- genKindFor denyBool; n <- choose (2, 4); pure (TArray (TInt ek) n))
-            , (1, genStructTypeD denyBool d)
-            ]
+            ( [ (5, TInt <$> genKindFor denyBool)
+              , (2, genBitField denyBool)
+              , (1, do ek <- genKindFor denyBool; n <- choose (2, 4); pure (TArray (TInt ek) n))
+              , (1, genStructTypeD fpSigs denyBool d)
+              ]
+                ++ fpChoices
+            )
+      where
+        -- No function-pointer members in unions (denyBool is set there):
+        -- later member writes would overwrite the encoded pointer bytes
+        -- with unrelated data, and reading the pointer back would decode
+        -- garbage (the same reason _Bool members are excluded).
+        fpChoices = [(1, genFpField) | not (null fpSigs), not denyBool]
 
 fieldsOf :: CType -> [(String, CType)]
 fieldsOf = \case
@@ -624,74 +649,120 @@ castFrom env k = do
   tn <- genSpelling k
   pure (Expr (TInt k) (Cast (TypeName tn (TInt k)) a))
 
+-- | Can an argument of this type be generated in this environment?
+paramSatFor :: Env -> CType -> Bool
+paramSatFor env (TPtr (TInt pk)) = hasPtrTarget env pk
+paramSatFor env (TPtr sty) = hasStructTarget env sty
+paramSatFor env (TInt _) = True
+paramSatFor env sty = isStructUnion sty && hasStructTarget env sty
+
 genCall :: Env -> [(String, FuncSig)] -> Gen Expr
 genCall env fs0 = do
-  let fs = [(f, sig) | (f, sig) <- fs0, all paramSat (fsParams sig)]
+  let fs = [(f, sig) | (f, sig) <- fs0, all (paramSatFor env) (fsParams sig)]
   (f, FuncSig ret ps _) <- elements fs
   let argDepth = if length ps > 4 then min (envDepth env) 1 else min (envDepth env) 2
       argEnv = env {envDepth = argDepth, envCallBudget = envCallBudget env - 1}
-  args <- genArgs argEnv ps
+  args <- genCallArgs argEnv ps
   pure (Expr ret (Call f args))
-  where
-    paramSat (TPtr (TInt pk)) = hasPtrTarget env pk
-    paramSat (TPtr sty) = hasStructTarget env sty
-    paramSat (TInt _) = True
-    paramSat sty = isStructUnion sty && hasStructTarget env sty
-    genArg aenv (TInt pk) = do
-      ak <- frequency [(1, pure pk), (1, genKind)]
-      genInt aenv ak
-    genArg aenv (TPtr (TInt pk)) = genPtrTargetPure aenv pk
-    genArg aenv (TPtr sty) = genStructPtrArg aenv sty
-    genArg aenv sty = genStructValue aenv sty
-    genStructPtrArg aenv sty = do
-      let t = envTarget aenv
-          cands =
-            [Expr (TPtr sty) (Var x) | (x, ty) <- envVars aenv, ty == TPtr sty]
-              ++ [Expr (TPtr sty) (AddrOf (Expr sty (Var x))) | (x, ty) <- envVars aenv, ty == sty]
-              ++ [ Expr sty (Var a) | (a, TArray ety _) <- envVars aenv, ety == sty ]
-      elements cands
-    genArgs _ [] = pure []
-    genArgs aenv ps
-      | not (envAllowEffects aenv) = mapM (genArg (noEffects aenv)) ps
-      | otherwise = do
-          effIdx <- frequency [(2, pure (-1)), (1, choose (0, length ps - 1))]
-          if effIdx < 0
-            then mapM (genArg (noEffects aenv)) ps
-            else do
-              effArg <- genArg aenv (ps !! effIdx)
-              let otherEnv = otherSideEnv aenv effArg
-                  -- Pointer/struct arguments are read-free formations; generate
-                  -- them from the full environment (pure choices only), but
-                  -- still excluding variables the effectful arg may write.
-                  excluded = writesOf effArg ++ ptrCallArgVars aenv effArg ++ callGlobalWriteVars aenv effArg
-                  ptrEnv =
-                    aenv
-                      { envAllowEffects = False
-                      , envMutable = []
-                      , envAllowDeref = False
-                      , envVars = [(v, ty) | (v, ty) <- envVars aenv, v `notElem` excluded]
-                      }
-                  -- The narrowed environments may have excluded the only
-                  -- target of some other argument (e.g. the effectful arg
-                  -- writes the sole scalar a pointer argument could point
-                  -- at): fall back to all-pure arguments, which the
-                  -- caller's feasibility predicate covers, instead of
-                  -- generating from an empty choice list.
-                  envFor pty = if isPtrOrStruct pty then ptrEnv else otherEnv
-                  satOther =
-                    all
-                      (\(i, pty) -> i == effIdx || argSatIn (envFor pty) pty)
-                      (zip [0 ..] ps)
-              if satOther
-                then
-                  mapM
-                    ( \(i, pty) ->
-                        if i == effIdx
-                          then pure effArg
-                          else genArg (envFor pty) pty
-                    )
-                    (zip [0 ..] ps)
-                else mapM (genArg (noEffects aenv)) ps
+
+genCallArg :: Env -> CType -> Gen Expr
+genCallArg aenv (TInt pk) = do
+  ak <- frequency [(1, pure pk), (1, genKind)]
+  genInt aenv ak
+genCallArg aenv (TPtr (TInt pk)) = genPtrTargetPure aenv pk
+genCallArg aenv (TPtr sty) = genStructPtrArg aenv sty
+genCallArg aenv sty = genStructValue aenv sty
+
+genStructPtrArg :: Env -> CType -> Gen Expr
+genStructPtrArg aenv sty = do
+  let cands =
+        [Expr (TPtr sty) (Var x) | (x, ty) <- envVars aenv, ty == TPtr sty]
+          ++ [Expr (TPtr sty) (AddrOf (Expr sty (Var x))) | (x, ty) <- envVars aenv, ty == sty]
+          ++ [Expr sty (Var a) | (a, TArray ety _) <- envVars aenv, ety == sty]
+  elements cands
+
+genCallArgs :: Env -> [CType] -> Gen [Expr]
+genCallArgs _ [] = pure []
+genCallArgs aenv ps
+  | not (envAllowEffects aenv) = mapM (genCallArg (noEffects aenv)) ps
+  | otherwise = do
+      effIdx <- frequency [(2, pure (-1)), (1, choose (0, length ps - 1))]
+      if effIdx < 0
+        then mapM (genCallArg (noEffects aenv)) ps
+        else do
+          effArg <- genCallArg aenv (ps !! effIdx)
+          let otherEnv = otherSideEnv aenv effArg
+              -- Pointer/struct arguments are read-free formations; generate
+              -- them from the full environment (pure choices only), but
+              -- still excluding variables the effectful arg may write.
+              excluded = writesOf effArg ++ ptrCallArgVars aenv effArg ++ callGlobalWriteVars aenv effArg
+              ptrEnv =
+                aenv
+                  { envAllowEffects = False
+                  , envMutable = []
+                  , envAllowDeref = False
+                  , envVars = [(v, ty) | (v, ty) <- envVars aenv, v `notElem` excluded]
+                  }
+              -- The narrowed environments may have excluded the only
+              -- target of some other argument (e.g. the effectful arg
+              -- writes the sole scalar a pointer argument could point
+              -- at): fall back to all-pure arguments, which the
+              -- caller's feasibility predicate covers, instead of
+              -- generating from an empty choice list.
+              envFor pty = if isPtrOrStruct pty then ptrEnv else otherEnv
+              satOther =
+                all
+                  (\(i, pty) -> i == effIdx || argSatIn (envFor pty) pty)
+                  (zip [0 ..] ps)
+          if satOther
+            then
+              mapM
+                ( \(i, pty) ->
+                    if i == effIdx
+                      then pure effArg
+                      else genCallArg (envFor pty) pty
+                )
+                (zip [0 ..] ps)
+            else mapM (genCallArg (noEffects aenv)) ps
+
+-- | Function-pointer callees of return kind @k@ in this environment:
+-- function-pointer variables, function-pointer struct/union members,
+-- and elements of function-pointer arrays. Arrow bases are dereferences
+-- and are only offered where dereference is allowed.
+fpCalleeCandidates :: Env -> IntKind -> [(Expr, CType, [CType])]
+fpCalleeCandidates env k =
+  [ (Expr ty (Var x), ret, ps)
+  | (x, ty@(TFunPtr ret ps)) <- envVars env
+  , ret == TInt k
+  ]
+    ++ [ (Expr (TFunPtr ret ps) (Member base f), ret, ps)
+       | (base, bty) <- memberBases env
+       , (f, TFunPtr ret ps) <- fieldsOf (pointeeOf bty)
+       , ret == TInt k
+       , case bty of TPtr _ -> envAllowDeref env; _ -> True
+       ]
+    ++ [ (Expr (TFunPtr ret ps) (Index (Expr (TArray (TFunPtr ret ps) n) (Var a)) [n] [lit (envTarget env) KInt j]), ret, ps)
+       | (a, TArray (TFunPtr ret ps) n) <- envVars env
+       , ret == TInt k
+       , j <- [0 .. n - 1]
+       ]
+
+-- | A call through a function-pointer callee: arguments are generated
+-- exactly as for a direct call.
+genIndirectCall :: Env -> [(Expr, CType, [CType])] -> Gen Expr
+genIndirectCall env cands0 = do
+  let cands = [(c, r, ps) | (c, r, ps) <- cands0, all (paramSatFor env) ps]
+  (callee, ret, ps) <- elements cands
+  let argDepth = if length ps > 4 then min (envDepth env) 1 else min (envDepth env) 2
+      argEnv0 = env {envDepth = argDepth, envCallBudget = envCallBudget env - 1}
+      -- An arrow callee reads the pointer field through a dereference
+      -- unsequenced with the arguments: keep the arguments pure then.
+      isArrow = case exprNode callee of
+        Member base _ -> case decay (exprType base) of TPtr _ -> True; _ -> False
+        _ -> False
+      argEnv = if isArrow then noEffects argEnv0 else argEnv0
+  args <- genCallArgs argEnv ps
+  pure (Expr ret (IndirectCall callee args))
 
 genCastCall :: Env -> IntKind -> [(String, FuncSig)] -> Gen Expr
 genCastCall env k fs = do
@@ -724,6 +795,7 @@ withoutStructVars env =
       TPtr e -> memberFree e
       TArray e _ -> memberFree e
       TInt _ -> True
+      TFunPtr _ _ -> False
       TBitField _ _ -> False
 
 -- | Shifts yield the promoted left type; the count is independent. Counts
