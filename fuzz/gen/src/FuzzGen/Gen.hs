@@ -7,6 +7,7 @@ module FuzzGen.Gen
   , defaultConfig
   , Env (..)
   , genExpr
+  , genPtrTarget
   , genKind
   , genValueIn
   , genValue
@@ -16,10 +17,14 @@ module FuzzGen.Gen
   , genObjectType
   , genTypeName
   , pointerTypes
+  , withoutPtrCalls
+  , containsPtrCall
+  , genDimIndex
   )
 where
 
-import Data.List (nub)
+import Data.List (isInfixOf, nub)
+import FuzzGen.Build (binary, castExpr, constExpr)
 import FuzzGen.CType
 import FuzzGen.Expr
 import FuzzGen.Literal
@@ -54,6 +59,7 @@ data Env = Env
   , envVars :: [(String, CType)]
   , envMutable :: [(String, IntKind)]
   , envAllowEffects :: Bool
+  , envAllowDeref :: Bool
   , envFuncs :: [(String, FuncSig)]
   , envDepth :: Int
   , envCallBudget :: Int
@@ -65,11 +71,84 @@ deeper env = env {envDepth = envDepth env - 1}
 noEffects :: Env -> Env
 noEffects env = env {envAllowEffects = False}
 
+-- | Only callees with all-integer parameters: such calls cannot store
+-- through a pointer into the caller, so they are effect-free observations.
+withoutPtrCalls :: Env -> Env
+withoutPtrCalls env = env {envFuncs = [(f, s) | (f, s) <- envFuncs env, all isIntTy (fsParams s)]}
+  where
+    isIntTy = \case
+      TInt _ -> True
+      _ -> False
+
+-- | Does the expression call a function with a pointer parameter (hence
+-- possibly storing through it into a caller object)?
+containsPtrCall :: Env -> Expr -> Bool
+containsPtrCall env e =
+  any
+    ( \f -> case lookup f (envFuncs env) of
+        Just sig -> any isPtrTy (fsParams sig)
+        Nothing -> False
+    )
+    (callsOf e)
+  where
+    isPtrTy = \case
+      TPtr _ -> True
+      _ -> False
+
+-- | Variables occurring in pointer arguments of pointer-parameter calls
+-- inside the expression: the callee may write the objects they denote
+-- (for @&x@, @x@ itself), so the unsequenced other side must not use them.
+ptrCallArgVars :: Env -> Expr -> [String]
+ptrCallArgVars env e =
+  nub
+    [ v
+    | (_, Expr _ (Call f args)) <- universe e
+    , Just sig <- [lookup f (envFuncs env)]
+    , any isPtrTy (fsParams sig)
+    , arg <- args
+    , isPtrTy (decay (exprType arg))
+    , v <- varsOf arg
+    ]
+  where
+    isPtrTy = \case
+      TPtr _ -> True
+      _ -> False
+
+-- | The environment for the unsequenced other operand of @a@ (see
+-- 'genUnseqPair'): no effects, none of @a@'s written variables, and if @a@
+-- may store through a pointer then no array/pointer variable at all (its
+-- pointee is unknown here), and no dereference.
+otherSideEnv :: Env -> Expr -> Env
+otherSideEnv env a =
+  let e1 = noEffects (excludeVars (writesOf a ++ ptrCallArgVars env a) env)
+      dropObjVars e =
+        e
+          { envVars = [(x, ty) | (x, ty) <- envVars e, not (isObjVar ty)]
+          , envMutable = [(x, k) | (x, k) <- envMutable e, x `elem` map fst (envVars e)]
+          }
+      isObjVar = \case
+        TInt _ -> False
+        _ -> True
+   in if containsPtrCall env a
+        then (dropObjVars e1) {envAllowDeref = False}
+        else e1
+
+-- | Arrays (any depth) in the environment whose element kind is the given one,
+-- with their dimension lengths.
+arraysOfKind :: Env -> IntKind -> [(String, [Integer])]
+arraysOfKind env k =
+  [(a, arrayDims ty) | (a, ty) <- envVars env, not (null (arrayDims ty)), baseKindOfC ty == Just k]
+
+-- | @(unsigned long long)e % d@: always in [0, d), whatever e's value.
+wrapIndexExpr :: Target -> Integer -> Expr -> Expr
+wrapIndexExpr t d e = binary t Mod (castExpr KULLong e) (constExpr t KULLong d)
+
 excludeVars :: [String] -> Env -> Env
 excludeVars ws env =
   env
     { envVars = filter ((`notElem` ws) . fst) (envVars env)
     , envMutable = filter ((`notElem` ws) . fst) (envMutable env)
+    , envAllowDeref = null ws && envAllowDeref env
     }
 
 -- | An expression whose value type (after array decay) is the given type.
@@ -96,18 +175,28 @@ genInt env k
     promoted = promote t k == k
     pairs = [(a, b) | a <- allKinds, b <- allKinds, usualArith t a b == k]
     ptrs = if cfgPointers (envConfig env) then pointerTypes env else []
-    matchingFuncs = [(f, sig) | (f, sig) <- envFuncs env, fsRet sig == ty]
-    canCall = envCallBudget env > 0 && not (null (envFuncs env))
+    callable = if envAllowEffects env then envFuncs env else envFuncs (withoutPtrCalls env)
+    satCallable = [(f, sig) | (f, sig) <- callable, all paramSat (fsParams sig)]
+    paramSat (TPtr (TInt pk)) = hasPtrTarget env pk
+    paramSat (TInt _) = True
+    paramSat _ = False
+    matchingFuncs = [(f, sig) | (f, sig) <- satCallable, fsRet sig == ty]
+    canCall = envCallBudget env > 0 && not (null satCallable)
     eff = envAllowEffects env
     mutK = [x | (x, k') <- envMutable env, k' == k]
+    arrsK = arraysOfKind env k
+    ptrsK = [p | (p, TPtr (TInt k')) <- envVars env, k' == k]
+    canDeref = envAllowDeref env && (not (null ptrsK) || not (null arrsK) || not (null mutK))
     productions =
       [ (3, leafInt env k)
       , (2, castFrom sub k)
       , (if eff then 3 else 1, Expr ty <$> (Comma <$> (genKind >>= genInt sub) <*> genInt sub k))
       , (if eff && not (null mutK) then 3 else 0, genIncDec mutK k)
       , (if eff && not (null mutK) then 4 else 0, genCompound sub mutK k)
+      , (if not (null arrsK) then 4 else 0, genIndex sub arrsK k)
+      , (if canDeref then 4 else 0, genDeref sub ptrsK arrsK mutK k)
       , (if canCall && not (null matchingFuncs) then 5 else 0, genCall sub matchingFuncs)
-      , (if canCall && null matchingFuncs then 2 else 0, genCastCall sub k (envFuncs env))
+      , (if canCall && null matchingFuncs then 2 else 0, genCastCall sub k satCallable)
       , (if promoted then 2 else 0, genUnary sub k)
       , (if promoted then 2 else 0, genShift sub k)
       , (if null pairs then 0 else 6, genArith sub k pairs)
@@ -128,12 +217,23 @@ leafInt env k = frequency (filter ((> 0) . fst) choices)
     t = envTarget env
     vars = [Expr ty (Var x) | (x, ty@(TInt k')) <- envVars env, k' == k]
     mutK = [x | (x, k') <- envMutable env, k' == k]
+    arrsK = arraysOfKind env k
+    ptrsK = [p | (p, TPtr (TInt k')) <- envVars env, k' == k]
     choices =
       [ (if null vars then 0 else 3, elements vars)
       , (if envAllowEffects env && not (null mutK) then 1 else 0, genIncDec mutK k)
+      , (if not (null arrsK) then 1 else 0, leafIndex arrsK)
+      , (if envAllowDeref env && not (null ptrsK) then 1 else 0, leafDeref ptrsK)
       , (if isLiteralKind k then 2 else 0, genLiteral env k)
       , (if isLiteralKind k then 0 else 1, castLiteral)
       ]
+    leafIndex as = do
+      (a, dims) <- elements as
+      idxs <- mapM (\d -> choose (0, d - 1) >>= genLiteralOfValue env KInt) dims
+      pure (Expr (TInt k) (Index a dims idxs))
+    leafDeref ps = do
+      p <- elements ps
+      pure (Expr (TInt k) (Deref (Expr (TPtr (TInt k)) (Var p))))
     -- No constant has a type below int: spell one as a cast, sometimes of
     -- a value outside the target's range (an implementation-defined but
     -- well-defined conversion).
@@ -142,6 +242,104 @@ leafInt env k = frequency (filter ((> 0) . fst) choices)
       e <- genLiteralOfValue env KInt v
       tn <- genSpelling k
       pure (Expr (TInt k) (Cast (TypeName tn (TInt k)) e))
+
+-- | A random index expression for a dimension of length @d@: often a
+-- literal in range, sometimes a loop variable or arbitrary small
+-- expression (the repair pass wraps those into range when needed).
+genDimIndex :: Env -> Integer -> Gen Expr
+genDimIndex env d = do
+  let pureEnv = noEffects env
+      loopVars = [Expr (TInt KInt) (Var v) | (v, TInt KInt) <- envVars env, "k" `isInfixOf` v]
+  frequency $
+    filter
+      ((> 0) . fst)
+      [ (3, choose (0, d - 1) >>= genLiteralOfValue pureEnv KInt)
+      , (if null loopVars then 0 else 3, elements loopVars)
+      , (2, genKind >>= genInt pureEnv {envDepth = min (envDepth pureEnv) 1})
+      ]
+
+genIndex :: Env -> [(String, [Integer])] -> IntKind -> Gen Expr
+genIndex env arrsK k = do
+  (a, dims) <- elements arrsK
+  idxs <- mapM (genDimIndex env) dims
+  pure (Expr (TInt k) (Index a dims idxs))
+
+-- | A wrapped index into a dimension: in [0, d) for every value of the
+-- raw expression, so pointer arithmetic built on it stays in the object.
+genWrappedIndex :: Env -> Integer -> Gen Expr
+genWrappedIndex env d = do
+  let t = envTarget env
+      pureEnv = noEffects env
+  raw <-
+    frequency
+      [ (2, choose (0, d - 1) >>= genLiteralOfValue pureEnv KInt)
+      , (2, genKind >>= genInt pureEnv {envDepth = min (envDepth pureEnv) 1})
+      ]
+  pure (wrapIndexExpr t d raw)
+
+-- | A pointer to an element of the named array: @a + (raw % n)@ for a
+-- one-dimensional array, @(a + (raw % n1)) + (raw % n2)@ (via the row)
+-- for a two-dimensional one. Always within the object.
+arrayElemPtr :: Env -> IntKind -> (String, [Integer]) -> Gen Expr
+arrayElemPtr env k (a, dims) = case dims of
+  [n] -> do
+    idx <- genWrappedIndex env n
+    pure (Expr (TPtr (TInt k)) (Binary Add (Expr (TArray (TInt k) n) (Var a)) idx))
+  [n1, n2] -> do
+    i <- genWrappedIndex env n1
+    j <- genWrappedIndex env n2
+    pure (Expr (TPtr (TInt k)) (Binary Add (Expr (TArray (TInt k) n2) (Index a [n1, n2] [i])) j))
+  _ -> error ("arrayElemPtr: unsupported dims " ++ show dims)
+
+genDeref :: Env -> [String] -> [(String, [Integer])] -> [String] -> IntKind -> Gen Expr
+genDeref env ptrsK arrsK mutK k = do
+  let ty = TInt k
+      pty = TPtr ty
+      pureEnv = noEffects env
+      condPtr = do
+        c <- genKind >>= genInt pureEnv {envDepth = min (envDepth pureEnv) 1}
+        p1 <- elements ptrsK
+        p2 <- elements ptrsK
+        pure (Expr pty (Cond c (Expr pty (Var p1)) (Expr pty (Var p2))))
+      choices =
+        filter
+          ((> 0) . fst)
+          [ (if null ptrsK then 0 else 5, Expr pty . Var <$> elements ptrsK)
+          , (if length ptrsK < 2 then 0 else 2, condPtr)
+          , (if null arrsK then 0 else 3, arrayElemPtr env k =<< elements arrsK)
+          , (if null mutK then 0 else 1, Expr pty . AddrOf <$> elements mutK)
+          ]
+  pe <- frequency choices
+  pure (Expr ty (Deref pe))
+
+-- | Is there any object of element kind @k@ a pointer could be formed to?
+hasPtrTarget :: Env -> IntKind -> Bool
+hasPtrTarget env k =
+  any (\(_, k') -> k' == k) (envMutable env)
+    || any (\(_, ty) -> baseKindOfC ty == Just k && not (null (arrayDims ty))) (envVars env)
+    || any (\(_, ty) -> ty == TPtr (TInt k)) (envVars env)
+
+-- | Generate a guaranteed-dereferenceable pure pointer expression of type
+-- @TInt k *@: address of a mutable scalar, decay of a one-dimensional
+-- array, a wrapped offset into any array, or an existing pointer variable
+-- (all pointer variables always hold a valid in-object pointer here).
+genPtrTarget :: Env -> IntKind -> Gen Expr
+genPtrTarget env k = do
+  let ty = TInt k
+      pty = TPtr ty
+      scalars = [x | (x, k') <- envMutable env, k' == k]
+      arrs = arraysOfKind env k
+      arrs1 = [(a, n) | (a, [n]) <- arrs]
+      ptrs = [p | (p, TPtr (TInt k')) <- envVars env, k' == k]
+      choices =
+        filter
+          ((> 0) . fst)
+          [ (if null scalars then 0 else 4, Expr pty . AddrOf <$> elements scalars)
+          , (if null arrs1 then 0 else 3, do (a, n) <- elements arrs1; pure (Expr (TArray ty n) (Var a)))
+          , (if null arrs then 0 else 3, arrayElemPtr env k =<< elements arrs)
+          , (if null ptrs then 0 else 2, Expr pty . Var <$> elements ptrs)
+          ]
+  frequency choices
 
 genIncDec :: [String] -> IntKind -> Gen Expr
 genIncDec mutK k =
@@ -175,13 +373,15 @@ genUnseqPair env gA gB
       case side of
         1 -> do
           a <- gA env
-          b <- gB (noEffects (excludeVars (writesOf a) env))
+          b <- gB (otherEnv a)
           pure (a, b)
         2 -> do
           b <- gB env
-          a <- gA (noEffects (excludeVars (writesOf b) env))
+          a <- gA (otherEnv b)
           pure (a, b)
         _ -> (,) <$> gA (noEffects env) <*> gB (noEffects env)
+  where
+    otherEnv = otherSideEnv env
 
 castFrom :: Env -> IntKind -> Gen Expr
 castFrom env k = do
@@ -190,17 +390,22 @@ castFrom env k = do
   pure (Expr (TInt k) (Cast (TypeName tn (TInt k)) a))
 
 genCall :: Env -> [(String, FuncSig)] -> Gen Expr
-genCall env fs = do
+genCall env fs0 = do
+  let fs = [(f, sig) | (f, sig) <- fs0, all paramSat (fsParams sig)]
   (f, FuncSig ret ps) <- elements fs
   let argDepth = if length ps > 4 then min (envDepth env) 1 else min (envDepth env) 2
       argEnv = env {envDepth = argDepth, envCallBudget = envCallBudget env - 1}
   args <- genArgs argEnv ps
   pure (Expr ret (Call f args))
   where
+    paramSat (TPtr (TInt pk)) = hasPtrTarget env pk
+    paramSat (TInt _) = True
+    paramSat _ = False
     genArg aenv (TInt pk) = do
       ak <- frequency [(1, pure pk), (1, genKind)]
       genInt aenv ak
-    genArg _ ty = error ("genCall: non-integer param " ++ show ty)
+    genArg aenv (TPtr (TInt pk)) = genPtrTarget aenv pk
+    genArg _ ty = error ("genCall: unsupported param " ++ show ty)
     genArgs _ [] = pure []
     genArgs aenv ps
       | not (envAllowEffects aenv) = mapM (genArg (noEffects aenv)) ps
@@ -210,7 +415,7 @@ genCall env fs = do
             then mapM (genArg (noEffects aenv)) ps
             else do
               effArg <- genArg aenv (ps !! effIdx)
-              let otherEnv = noEffects (excludeVars (writesOf effArg) aenv)
+              let otherEnv = otherSideEnv aenv effArg
               mapM
                 (\(i, pty) -> if i == effIdx then pure effArg else genArg otherEnv pty)
                 (zip [0 ..] ps)
@@ -276,39 +481,107 @@ genLogical env = do
 -- Pointers (type probes only: their variables are never evaluated).
 
 pointerTypes :: Env -> [CType]
-pointerTypes env = nub [decay ty | (_, ty) <- envVars env, isPointer (decay ty)]
+pointerTypes env = nub [decay ty | (_, ty) <- envVars env, isScalarPtr (decay ty)]
+  where
+    isScalarPtr = \case
+      TPtr (TInt _) -> True
+      _ -> False
 
+-- | A pair of pointers into the *same* object (same array with two wrapped
+-- offsets, same row of a 2-D array, address of the same scalar twice, or
+-- the same pointer variable twice): subtraction and relational comparison
+-- between them are defined. Pointer variables always hold a valid
+-- in-object pointer in generated programs, and the same variable compared
+-- with itself is trivially in-bounds.
+sameBasePair :: Env -> IntKind -> Gen (Expr, Expr)
+sameBasePair env k = do
+  let ty = TInt k
+      pty = TPtr ty
+      arrs = arraysOfKind env k
+      scalars = [x | (x, k') <- envVarsFrom env, k' == k]
+      ptrVars = [p | (p, TPtr (TInt k')) <- envVars env, k' == k]
+      opts :: [(Int, Gen (Expr, Expr))]
+      opts =
+        filter
+          ((> 0) . fst)
+          [ (if null arrs then 0 else 3, do (a, dims) <- elements arrs; pairForArray a dims)
+          , (if null scalars then 0 else 1, do x <- elements scalars; pure (addr x, addr x))
+          , (if null ptrVars then 0 else 1, do p <- elements ptrVars; pure (Expr pty (Var p), Expr pty (Var p)))
+          ]
+  (gen, _) <- elements [(g, w) | (w, g) <- opts]
+  gen
+  where
+    envVarsFrom e = [(x, k') | (x, TInt k') <- envVars e]
+    addr x = Expr (TPtr (TInt k)) (AddrOf x)
+    pairForArray a [n] = do
+      l <- arrayElemPtr env k (a, [n])
+      r <- arrayElemPtr env k (a, [n])
+      pure (l, r)
+    pairForArray a [n1, n2] = do
+      i <- genWrappedIndex env n1
+      let row = Expr (TArray (TInt k) n2) (Index a [n1, n2] [i])
+      j1 <- genWrappedIndex env n2
+      j2 <- genWrappedIndex env n2
+      pure (Expr (TPtr (TInt k)) (Binary Add row j1), Expr (TPtr (TInt k)) (Binary Add row j2))
+    pairForArray _ _ = error "sameBasePair: unsupported dims"
+
+-- | A pointer expression that is guaranteed to point into (or one past the
+-- end of) its object: a pointer variable, address of a scalar, decay/.offset
+-- into an array with a wrapped index, a conditional/comma of such, or such
+-- a pointer plus a literal 0. (Arbitrary pointer-plus-integer is *not*
+-- generated: the offset's remaining room depends on runtime state.)
 genPtr :: Env -> CType -> Gen Expr
-genPtr env ty
+genPtr env ty@(TPtr (TInt k))
   | envDepth env <= 0 = leaf
   | otherwise =
-      frequency
-        [ (3, leaf)
-        , (2, node <$> (Binary Add <$> genPtr sub ty <*> anyInt))
-        , (1, node <$> (Binary Add <$> anyInt <*> genPtr sub ty))
-        , (1, node <$> (Binary Sub <$> genPtr sub ty <*> anyInt))
-        , (1, node <$> (Cond <$> anyInt <*> genPtr sub ty <*> genPtr sub ty))
-        , (1, node <$> (Comma <$> anyInt <*> genPtr sub ty))
-        ]
+      frequency $
+        filter
+          ((> 0) . fst)
+          [ (3, leaf)
+          , (if null arrs then 0 else 2, arrayElemPtr env k =<< elements arrs)
+          , (1, node <$> (Binary Add <$> leaf <*> genLiteralOfValue sub KInt 0))
+          , (1, node <$> (Cond <$> anyInt <*> genPtr sub ty <*> genPtr sub ty))
+          , (1, node <$> (Comma <$> anyInt <*> genPtr sub ty))
+          ]
   where
     sub = deeper env
     node = Expr ty
-    anyInt = genKind >>= genInt sub
-    leaf = elements [Expr vty (Var x) | (x, vty) <- envVars env, decay vty == ty]
+    arrs = arraysOfKind env k
+    anyInt = genKind >>= genInt (noEffects sub)
+    leaf =
+      elements
+        ( [Expr vty (Var x) | (x, vty) <- envVars env, decay vty == ty]
+            ++ [Expr ty (AddrOf x) | (x, TInt k') <- envVars env, k' == k]
+        )
+genPtr _ ty = error ("genPtr: unsupported pointer type " ++ show ty)
+
+ptrElemKind :: CType -> IntKind
+ptrElemKind (TPtr (TInt k)) = k
+ptrElemKind ty = error ("ptrElemKind: not a scalar pointer: " ++ show ty)
 
 genPtrDiff :: Env -> [CType] -> Gen Expr
 genPtrDiff env ptrs = do
   ty <- elements ptrs
-  Expr (TInt KLong) <$> (Binary Sub <$> genPtr env ty <*> genPtr env ty)
+  let k = ptrElemKind ty
+  (l, r) <- sameBasePair env k
+  pure (Expr (TInt KLong) (Binary Sub l r))
 
 genPtrTest :: Env -> [CType] -> Gen Expr
 genPtrTest env ptrs = do
-  ty <- elements ptrs
-  let node = Expr (TInt KInt)
+  pty0 <- elements ptrs
+  let k = ptrElemKind pty0
+      node = Expr (TInt KInt)
   oneof
-    [ node <$> (Binary <$> elements [Lt, Gt, Le, Ge, Eq, Ne] <*> genPtr env ty <*> genPtr env ty)
-    , node . Unary LogNot <$> genPtr env ty
-    , node <$> (Binary <$> elements [LogAnd, LogOr] <*> genPtr env ty <*> (genKind >>= genInt env))
+    [ do
+        (l, r) <- sameBasePair env k
+        op <- elements [Lt, Gt, Le, Ge, Eq, Ne]
+        pure (node (Binary op l r))
+    , -- Equality between pointers to different objects is defined.
+      do
+        op <- elements [Eq, Ne]
+        node <$> (Binary op <$> genPtr env (TPtr (TInt k)) <*> genPtr env (TPtr (TInt k)))
+    , node . Unary LogNot <$> genPtr env (TPtr (TInt k))
+    , node <$> (Binary <$> elements [LogAnd, LogOr] <*> genPtr env (TPtr (TInt k)) <*> (genKind >>= genInt env))
     ]
 
 -- | @sizeof@ of a pointer expression or of an undecayed array variable.
