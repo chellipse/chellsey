@@ -1153,7 +1153,7 @@ fn error_and_warning_attributes_diagnose_surviving_calls() {
 #[test]
 fn valid_attribute_calls_are_warning_free() {
     let s = Scratch::new("validattrs");
-    for fixture in ["nonnull_zero", "format_positions"] {
+    for fixture in ["nonnull_zero", "format_positions", "format_integers"] {
         let src = format!("c_test_files/attributes/{fixture}.c");
         let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
             .args(["-std=gnu17", "-c", &src, "-o"])

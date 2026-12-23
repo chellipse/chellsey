@@ -13534,7 +13534,7 @@ fn parse_fmt_length(bs: &[u8], i: &mut usize) -> FmtLen {
 #[derive(Clone)]
 enum FmtExpect {
     Ty(CType),
-    // `intmax_t`/`uintmax_t` (LP64: `long` or `long long` both occur).
+    // Keep the typedef spelling for diagnostics.
     Intmax(bool),
     IntmaxPtr(bool),
 }
@@ -13588,6 +13588,22 @@ fn fmt_unsigned(len: FmtLen) -> FmtExpect {
     }
 }
 
+// scanf and %n write the unpromoted type through a pointer.
+fn fmt_integer_ptr(len: FmtLen, unsigned: bool) -> FmtExpect {
+    match len {
+        FmtLen::Hh | FmtLen::H => {
+            let ty = if len == FmtLen::Hh {
+                IntTy::SChar
+            } else {
+                IntTy::Short
+            };
+            FmtExpect::Ty(CType::Int(if unsigned { ty.to_unsigned() } else { ty })).ptr()
+        }
+        _ if unsigned => fmt_unsigned(len).ptr(),
+        _ => fmt_signed(len).ptr(),
+    }
+}
+
 fn fmt_char_ptr(len: FmtLen) -> FmtExpect {
     // `%ls`/`%S` wide strings are `wchar_t *` (`int *` on this target).
     let elem = if len == FmtLen::L {
@@ -13617,41 +13633,16 @@ fn printf_expected(len: FmtLen, conv: u8) -> Option<FmtExpect> {
         b's' => fmt_char_ptr(len),
         b'S' => fmt_char_ptr(FmtLen::L),
         b'p' => Ty(CType::Ptr(Box::new(CType::Void))),
-        b'n' => fmt_signed(len).ptr(),
+        b'n' => fmt_integer_ptr(len, false),
         _ => return None,
     })
-}
-
-fn scanf_signed(len: FmtLen) -> FmtExpect {
-    // Scanf lengths name the exact pointed-to type (no promotion).
-    match len {
-        FmtLen::Hh => FmtExpect::Ty(CType::Int(IntTy::SChar)),
-        FmtLen::H => FmtExpect::Ty(CType::Int(IntTy::Short)),
-        FmtLen::L => FmtExpect::Ty(CType::Int(IntTy::Long)),
-        FmtLen::Ll | FmtLen::LongDouble => FmtExpect::Ty(CType::Int(IntTy::LongLong)),
-        FmtLen::J => FmtExpect::Intmax(false),
-        FmtLen::Z | FmtLen::T => FmtExpect::Ty(CType::Int(IntTy::Long)),
-        FmtLen::None => FmtExpect::Ty(CType::Int(IntTy::Int)),
-    }
-}
-
-fn scanf_unsigned(len: FmtLen) -> FmtExpect {
-    match len {
-        FmtLen::Hh => FmtExpect::Ty(CType::Int(IntTy::UChar)),
-        FmtLen::H => FmtExpect::Ty(CType::Int(IntTy::UShort)),
-        FmtLen::L => FmtExpect::Ty(CType::Int(IntTy::ULong)),
-        FmtLen::Ll | FmtLen::LongDouble => FmtExpect::Ty(CType::Int(IntTy::ULongLong)),
-        FmtLen::J => FmtExpect::Intmax(true),
-        FmtLen::Z | FmtLen::T => FmtExpect::Ty(CType::Int(IntTy::ULong)),
-        FmtLen::None => FmtExpect::Ty(CType::Int(IntTy::UInt)),
-    }
 }
 
 fn scanf_expected(len: FmtLen, conv: u8) -> Option<FmtExpect> {
     use FmtExpect::Ty;
     Some(match conv {
-        b'd' | b'i' => scanf_signed(len).ptr(),
-        b'u' | b'o' | b'x' | b'X' => scanf_unsigned(len).ptr(),
+        b'd' | b'i' | b'n' => fmt_integer_ptr(len, false),
+        b'u' | b'o' | b'x' | b'X' => fmt_integer_ptr(len, true),
         b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
             Ty(CType::Ptr(Box::new(match len {
                 FmtLen::L => CType::Double,
@@ -13661,7 +13652,6 @@ fn scanf_expected(len: FmtLen, conv: u8) -> Option<FmtExpect> {
         }
         b'c' | b's' => fmt_char_ptr(len),
         b'p' => Ty(CType::Ptr(Box::new(CType::Ptr(Box::new(CType::Void))))),
-        b'n' => scanf_signed(len).ptr(),
         _ => return None,
     })
 }
@@ -13677,42 +13667,17 @@ fn fmt_normalize_actual(t: &CType) -> CType {
 fn format_ty_matches(expected: &CType, actual: &CType) -> bool {
     let actual = fmt_normalize_actual(actual);
     match (expected.unqual_top(), actual.unqual_top()) {
+        // GCC's -Wall leaves signedness differences to -Wformat-signedness.
+        (CType::Int(e), CType::Int(a)) => e.rank() == a.rank(),
         (CType::Ptr(e), CType::Ptr(a)) => e.unqual_top() == &CType::Void || format_ty_matches(e, a),
-        // Signedness alone never warns under gcc's default -Wformat
-        // (that is -Wformat-signedness, off by default): the signed and
-        // unsigned spellings of each integer rank are compatible.
-        (CType::Int(e), CType::Int(a)) => e == a || int_signedness_pair(*e, *a),
         (e, a) => e == a,
     }
-}
-
-fn int_signedness_pair(a: IntTy, b: IntTy) -> bool {
-    use IntTy::*;
-    matches!(
-        (a, b),
-        (Char | SChar | UChar, Char | SChar | UChar)
-            | (Short, UShort)
-            | (UShort, Short)
-            | (Int, UInt)
-            | (UInt, Int)
-            | (Long, ULong)
-            | (ULong, Long)
-            | (LongLong, ULongLong)
-            | (ULongLong, LongLong)
-    )
 }
 
 fn fmt_expect_matches(exp: &FmtExpect, actual: &CType) -> bool {
     match exp {
         FmtExpect::Ty(e) => format_ty_matches(e, actual),
-        FmtExpect::Intmax(_unsigned) => {
-            // Signedness-insensitive, like the sized spellings above.
-            let a = fmt_normalize_actual(actual);
-            matches!(
-                a.unqual_top(),
-                CType::Int(IntTy::Long | IntTy::LongLong | IntTy::ULong | IntTy::ULongLong)
-            )
-        }
+        FmtExpect::Intmax(_) => format_ty_matches(&CType::Int(IntTy::Long), actual),
         FmtExpect::IntmaxPtr(unsigned) => {
             let a = fmt_normalize_actual(actual);
             match a.unqual_top() {
