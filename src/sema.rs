@@ -905,9 +905,16 @@ fn generic_bit_expr(
     span: &Span,
 ) -> ValExpr {
     use GenericBitBuiltin::*;
+    let wide128 = width > 64;
     let wide = width > 32;
-    let unsigned = if wide { IntTy::ULong } else { IntTy::UInt };
-    let mask = i128::from(u64::MAX >> (64 - width));
+    let unsigned = if wide128 {
+        IntTy::UInt128
+    } else if wide {
+        IntTy::ULong
+    } else {
+        IntTy::UInt
+    };
+    let mask = (u128::MAX >> (128 - width)) as i128;
     let u = |n| ValExpr::int_lit(n, unsigned, span.clone());
     let i = |n| ValExpr::int_lit(n, IntTy::Int, span.clone());
     let bin = |op, a, b| ValExpr::int_bin(op, a, b, span.clone());
@@ -921,22 +928,65 @@ fn generic_bit_expr(
     let choose = |test, yes, no| ValExpr::cond(test, yes, no, span.clone());
     let nonzero = |a| cmp(IPred::Ne, a, u(0));
     let complement = |a| bin(IBinOp::Xor, a, u(mask));
-    let clz = |a| {
-        let op = if wide { BitOp::Clz64 } else { BitOp::Clz32 };
-        let count = ValExpr::bit_op(op, a, IntTy::Int, span.clone());
+    let split128 = |a: ValExpr| {
+        let hi = ValExpr::convert(
+            bin(IBinOp::LShr, a.clone(), i(64)),
+            ScalarTy::Int(IntTy::ULong),
+            span.clone(),
+        );
+        let lo = ValExpr::convert(a, ScalarTy::Int(IntTy::ULong), span.clone());
+        (hi, lo)
+    };
+    let u64_zero = || ValExpr::int_lit(0, IntTy::ULong, span.clone());
+    let clz = |a: ValExpr| {
+        let count = if wide128 {
+            let (hi, lo) = split128(a);
+            let hi_nz = cmp(IPred::Ne, hi.clone(), u64_zero());
+            let hi_c = ValExpr::bit_op(BitOp::Clz64, hi, IntTy::Int, span.clone());
+            let lo_c = bin(
+                IBinOp::Add,
+                i(64),
+                ValExpr::bit_op(BitOp::Clz64, lo, IntTy::Int, span.clone()),
+            );
+            choose(hi_nz, hi_c, lo_c)
+        } else {
+            let op = if wide { BitOp::Clz64 } else { BitOp::Clz32 };
+            ValExpr::bit_op(op, a, IntTy::Int, span.clone())
+        };
         bin(IBinOp::Sub, count, i(i128::from(unsigned.bits() - width)))
     };
-    let ctz = |a| {
-        let op = if wide { BitOp::Ctz64 } else { BitOp::Ctz32 };
-        ValExpr::bit_op(op, a, IntTy::Int, span.clone())
-    };
-    let pop = |a| {
-        let op = if wide {
-            BitOp::Popcount64
+    let ctz = |a: ValExpr| {
+        if wide128 {
+            let (hi, lo) = split128(a);
+            let lo_nz = cmp(IPred::Ne, lo.clone(), u64_zero());
+            let lo_c = ValExpr::bit_op(BitOp::Ctz64, lo, IntTy::Int, span.clone());
+            let hi_c = bin(
+                IBinOp::Add,
+                i(64),
+                ValExpr::bit_op(BitOp::Ctz64, hi, IntTy::Int, span.clone()),
+            );
+            choose(lo_nz, lo_c, hi_c)
         } else {
-            BitOp::Popcount32
-        };
-        ValExpr::bit_op(op, a, IntTy::Int, span.clone())
+            let op = if wide { BitOp::Ctz64 } else { BitOp::Ctz32 };
+            ValExpr::bit_op(op, a, IntTy::Int, span.clone())
+        }
+    };
+    let pop = |a: ValExpr| {
+        if wide128 {
+            let (hi, lo) = split128(a);
+            bin(
+                IBinOp::Add,
+                ValExpr::bit_op(BitOp::Popcount64, hi, IntTy::Int, span.clone()),
+                ValExpr::bit_op(BitOp::Popcount64, lo, IntTy::Int, span.clone()),
+            )
+        } else {
+            let op = if wide {
+                BitOp::Popcount64
+            } else {
+                BitOp::Popcount32
+            };
+            ValExpr::bit_op(op, a, IntTy::Int, span.clone())
+        }
     };
     let count = |a: ValExpr, leading: bool, fallback| {
         let found = if leading {

@@ -422,11 +422,18 @@ impl Checker<'_> {
                     (crate::types::InlineOp::VaArgPackLen(_), None) if self.decl.sig.variadic => {}
                     (
                         crate::types::InlineOp::ObjectSize { .. }
-                        | crate::types::InlineOp::Member(_)
-                        | crate::types::InlineOp::ConstantP,
+                        | crate::types::InlineOp::Member(_),
                         Some(v),
                     ) => {
                         self.check_value_shape(v, Type::Ptr, "inline builtin operand")?;
+                    }
+                    (crate::types::InlineOp::ConstantP, Some(v)) => {
+                        if self
+                            .check_value_shape(v, Type::Ptr, "inline builtin operand")
+                            .is_err()
+                        {
+                            self.check_value_shape(v, Type::I128, "inline builtin operand")?;
+                        }
                     }
                     _ => return Err("invalid inline builtin operand".into()),
                 }

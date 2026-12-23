@@ -201,7 +201,10 @@ pub fn resolve_object_sizes(prog: &mut Program) {
                     if let InstKind::Inline { dst, op: InlineOp::ConstantP, arg } = inst.kind {
                         subst.replace(
                             dst,
-                            Value::Const(i64::from(matches!(arg, Some(Value::Const(_))))),
+                            Value::Const(i64::from(matches!(
+                                arg,
+                                Some(Value::Const(_) | Value::I128Const(_))
+                            ))),
                         );
                         false
                     } else {

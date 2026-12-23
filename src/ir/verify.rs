@@ -599,6 +599,13 @@ fn verify_inst_operands(
         InstKind::VaStart { ap } | InstKind::VaArg { ap, .. } => {
             check_int_ptr_value(ap, def_shape, "va_list operand")
         }
+        InstKind::Inline { op: crate::types::InlineOp::ConstantP, arg: Some(v), .. } => {
+            if check_int_ptr_value(v, def_shape, "inline builtin operand").is_err() {
+                check_i128_value(v, def_shape, "inline builtin operand")
+            } else {
+                Ok(())
+            }
+        }
         InstKind::Inline { arg, .. } => arg.as_ref().map_or(Ok(()), |v| {
             check_int_ptr_value(v, def_shape, "inline builtin operand")
         }),
