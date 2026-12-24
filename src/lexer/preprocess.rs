@@ -6,7 +6,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
@@ -2133,7 +2133,7 @@ impl<'a> Preprocessor<'a> {
     ) -> Result<Vec<PPToken>> {
         let (path, param_tokens) = self.resource_operand(current_src, name, rest, presumed)?;
         let params = EmbedParams::parse_directive(&param_tokens, name, self, current_src)?;
-        let bytes = read_embed_resource(&path, params.limit, name)?;
+        let bytes = read_embed_resource(&path, &params, name)?;
         Ok(emit_embed_tokens(&bytes, params, name))
     }
 
@@ -2424,10 +2424,11 @@ fn open_readable_file(path: &Path) -> std::io::Result<fs::File> {
 }
 
 /// Validated `#embed` parameters (N3220 6.10.4.2–6.10.4.5): each standard
-/// parameter appears at most once with balanced delimiters and `limit`, when
-/// present, has been evaluated as a non-negative integer constant expression.
+/// parameter appears at most once with balanced delimiters; `limit` and
+/// `gnu::offset` are evaluated as non-negative integer constant expressions.
 struct EmbedParams {
     limit: Option<usize>,
+    offset: u64,
     prefix: Option<Vec<PPToken>>,
     suffix: Option<Vec<PPToken>>,
     if_empty: Option<Vec<PPToken>>,
@@ -2476,6 +2477,7 @@ impl EmbedParams {
         allow_unsupported: bool,
     ) -> Result<(Self, bool)> {
         let mut limit_tokens = None;
+        let mut offset_tokens = None;
         let mut prefix = None;
         let mut suffix = None;
         let mut if_empty = None;
@@ -2487,7 +2489,7 @@ impl EmbedParams {
                 return Err(parameter.err("unsupported embed parameter").into());
             }
             // N3220 6.10.4.1p1: embed-prefixed-parameter (`ident :: ident`).
-            if parameters
+            let (namespace, parameter_name, name_len) = if parameters
                 .get(at + 1)
                 .is_some_and(|t| t.is_punct(Punct::ColonColon))
             {
@@ -2501,28 +2503,19 @@ impl EmbedParams {
                         .err("expected embed parameter name after `::`")
                         .into());
                 }
-                if !allow_unsupported {
-                    return Err(parameter.err("unsupported embed parameter").into());
-                }
-                unsupported = true;
-                at += 3;
-                if parameters
-                    .get(at)
-                    .is_some_and(|t| t.is_punct(Punct::LParen))
-                {
-                    let end = scan_balanced_embed_clause(parameters, at + 1, parameter)?;
-                    at = end + 1;
-                }
-                continue;
-            }
-            let slot = match parameter.text.as_str() {
-                "limit" | "__limit__" => &mut limit_tokens,
-                "prefix" | "__prefix__" => &mut prefix,
-                "suffix" | "__suffix__" => &mut suffix,
-                "if_empty" | "__if_empty__" => &mut if_empty,
+                (parameter.text.as_str(), second.text.as_str(), 3)
+            } else {
+                ("", parameter.text.as_str(), 1)
+            };
+            let slot = match (namespace, parameter_name) {
+                ("", "limit" | "__limit__") => &mut limit_tokens,
+                ("", "prefix" | "__prefix__") => &mut prefix,
+                ("", "suffix" | "__suffix__") => &mut suffix,
+                ("", "if_empty" | "__if_empty__") => &mut if_empty,
+                ("gnu" | "__gnu__", "offset" | "__offset__") => &mut offset_tokens,
                 _ if allow_unsupported => {
                     unsupported = true;
-                    at += 1;
+                    at += name_len;
                     if parameters
                         .get(at)
                         .is_some_and(|t| t.is_punct(Punct::LParen))
@@ -2537,32 +2530,41 @@ impl EmbedParams {
             if slot.is_some() {
                 return Err(parameter.err("duplicate embed parameter").into());
             }
+            at += name_len;
             if parameters
-                .get(at + 1)
+                .get(at)
                 .is_none_or(|t| !t.is_punct(Punct::LParen))
             {
                 return Err(parameter
                     .err("expected parenthesized embed parameter")
                     .into());
             }
-            let start = at + 2;
+            let start = at + 1;
             let end = scan_balanced_embed_clause(parameters, start, parameter)?;
             *slot = Some(parameters[start..end].to_vec());
             at = end + 1;
         }
 
-        let limit = match limit_tokens {
-            Some(tokens) => Some(eval_embed_limit(
-                &tokens,
-                anchor,
-                pp,
-                current_src,
-                depth,
+        let evaluate = |tokens: &[PPToken], name| {
+            eval_embed_count(
+                Eval::new(pp, current_src, tokens, anchor, depth),
+                name,
                 live,
-            )?),
-            None => None,
+            )
         };
-        Ok((Self { limit, prefix, suffix, if_empty }, unsupported))
+        let limit = limit_tokens
+            .map(|tokens| {
+                evaluate(&tokens, "limit").map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            })
+            .transpose()?;
+        let offset = offset_tokens
+            .map(|tokens| evaluate(&tokens, "gnu::offset"))
+            .transpose()?
+            .unwrap_or(0);
+        Ok((
+            Self { limit, offset, prefix, suffix, if_empty },
+            unsupported,
+        ))
     }
 }
 
@@ -2593,29 +2595,25 @@ fn scan_balanced_embed_clause(
     Err(parameter.err("unterminated embed parameter").into())
 }
 
-fn eval_embed_limit(
-    tokens: &[PPToken],
-    anchor: &PPToken,
-    pp: &Preprocessor<'_>,
-    current_src: SourceId,
-    depth: usize,
-    live: bool,
-) -> Result<usize> {
-    if let Some(t) = tokens
+fn eval_embed_count(eval: Eval<'_, '_>, name: &str, live: bool) -> Result<u64> {
+    let anchor = eval.tokens.first().unwrap_or(eval.anchor);
+    if let Some(t) = eval
+        .tokens
         .iter()
         .find(|t| t.kind == PPKind::Ident && t.text == "defined")
     {
-        return Err(t.err("`defined` is not permitted in embed limit").into());
-    }
-    let value = Eval::new(pp, current_src, tokens, anchor, depth).parse(live)?;
-    if live && !value.is_unsigned() && (value.bits() as i64) < 0 {
-        return Err(tokens
-            .first()
-            .unwrap_or(anchor)
-            .err("negative embed limit")
+        return Err(t
+            .err(format!("`defined` is not permitted in embed {name}"))
             .into());
     }
-    Ok(usize::try_from(value.bits()).unwrap_or(usize::MAX))
+    let value = eval.parse(live)?;
+    if live && !value.is_unsigned() && (value.bits() as i64) < 0 {
+        return Err(anchor.err(format!("negative embed {name}")).into());
+    }
+    if live && name == "gnu::offset" && value.bits() > i64::MAX as u64 {
+        return Err(anchor.err("embed gnu::offset argument is too large").into());
+    }
+    Ok(value.bits())
 }
 
 #[derive(Clone, Copy)]
@@ -2625,13 +2623,27 @@ enum EmbedAvailability {
     Empty = 2,
 }
 
-fn probe_embed_resource(path: &Path, limit: Option<usize>) -> EmbedAvailability {
-    let Ok(mut file) = open_readable_file(path) else {
-        return EmbedAvailability::NotFound;
-    };
-    if limit == Some(0) {
-        return EmbedAvailability::Empty;
+fn open_embed_slice(path: &Path, params: &EmbedParams) -> std::io::Result<Option<fs::File>> {
+    let mut file = open_readable_file(path)?;
+    if params.limit == Some(0) {
+        return Ok(None);
     }
+    if params.offset != 0 {
+        let metadata = file.metadata()?;
+        if metadata.is_file() && params.offset >= metadata.len() {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(params.offset))?;
+    }
+    Ok(Some(file))
+}
+
+fn probe_embed_resource(path: &Path, params: &EmbedParams) -> EmbedAvailability {
+    let mut file = match open_embed_slice(path, params) {
+        Ok(Some(file)) => file,
+        Ok(None) => return EmbedAvailability::Empty,
+        Err(_) => return EmbedAvailability::NotFound,
+    };
     let mut byte = [0u8; 1];
     loop {
         match file.read(&mut byte) {
@@ -2644,11 +2656,14 @@ fn probe_embed_resource(path: &Path, limit: Option<usize>) -> EmbedAvailability 
 }
 
 // N3220 6.10.4: one resource byte maps to one unsigned-char value.
-fn read_embed_resource(path: &Path, limit: Option<usize>, anchor: &PPToken) -> Result<Vec<u8>> {
-    let max = limit.unwrap_or(usize::MAX);
+fn read_embed_resource(path: &Path, params: &EmbedParams, anchor: &PPToken) -> Result<Vec<u8>> {
+    let max = params.limit.unwrap_or(usize::MAX);
     let mut bytes = Vec::new();
-    open_readable_file(path)
-        .and_then(|file| file.take(max as u64).read_to_end(&mut bytes))
+    open_embed_slice(path, params)
+        .and_then(|file| match file {
+            Some(file) => file.take(max as u64).read_to_end(&mut bytes),
+            None => Ok(0),
+        })
         .map_err(|e| anchor.err(format!("cannot read embed resource: {e}")))?;
     Ok(bytes)
 }
@@ -3009,9 +3024,7 @@ impl<'t, 'p> Eval<'t, 'p> {
         )?;
         let avail = match parsed {
             EmbedQueryParams::Unsupported => EmbedAvailability::NotFound,
-            EmbedQueryParams::Supported(params) if live => {
-                probe_embed_resource(&path, params.limit)
-            }
+            EmbedQueryParams::Supported(params) if live => probe_embed_resource(&path, &params),
             EmbedQueryParams::Supported(_) => EmbedAvailability::NotFound,
         };
         Ok(PPInt::Signed(avail as i64))
