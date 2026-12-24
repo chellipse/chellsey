@@ -1913,6 +1913,9 @@ pub struct AbiParam {
     sign: Option<Signedness>,
     agg: AggBytes,
     static_chain: bool,
+    // an `i128` that is a `_BitInt(65..=128)`: two 8-byte limbs, so its
+    // stack and `va_arg` slots are 8-aligned, not 16 (psABI §3.2.3)
+    limbs: bool,
 }
 
 /// Which bytes of an aggregate's first two eightbytes hold integer or
@@ -1958,7 +1961,7 @@ impl AbiParam {
             NarrowInt::I16 => Type::I16,
             NarrowInt::I32 => Type::I32,
         };
-        Self { ty, sign: Some(sign), agg: AggBytes::NONE, static_chain: false }
+        Self { ty, sign: Some(sign), ..Self::ptr() }
     }
 
     pub const fn signed(width: NarrowInt) -> Self {
@@ -1979,7 +1982,19 @@ impl AbiParam {
             sign: None,
             agg: AggBytes::NONE,
             static_chain: false,
+            limbs: false,
         }
+    }
+
+    /// A `_BitInt(65..=128)` slot: an `i128` in registers, 8-aligned in
+    /// memory.
+    pub const fn bitint128() -> Self {
+        Self { ty: Type::I128, limbs: true, ..Self::ptr() }
+    }
+
+    /// The alignment of the slot when passed in memory.
+    pub fn stack_align(self) -> usize {
+        if self.limbs { 8 } else { self.ty.align() }
     }
 
     pub const fn static_chain() -> Self {

@@ -4003,8 +4003,8 @@ impl VFuncSel<'_> {
             addr: Mem::Indirect(Reg::Rsi),
             mode: LoadMode::Qword,
         });
-        if ty.align() > 8 {
-            let align = ty.align() as i64;
+        if param.stack_align() > 8 {
+            let align = param.stack_align() as i64;
             code.push(MInst::MovImm { dst: Reg::Rdi, imm: align - 1 });
             code.push(MInst::Alu { op: AluOp::Add, dst: Reg::Rdx, src: Reg::Rdi });
             code.push(MInst::MovImm { dst: Reg::Rdi, imm: -align });

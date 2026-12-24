@@ -3929,6 +3929,141 @@ int main(void) {
     );
 }
 
+#[test]
+fn wide_bitint_abi_matches_gcc_in_both_directions() {
+    // psABI: `_BitInt(65..=128)` travels like `__int128` in a register
+    // pair, but in memory (structs, stack arguments, va_arg) it is two
+    // 8-byte limbs aligned to 8, and the bits above N are unspecified.
+    let common = r#"
+#include <stdarg.h>
+#include <stddef.h>
+typedef _BitInt(100) s100;
+typedef unsigned _BitInt(65) u65;
+struct L { char c; s100 x; u65 y; };
+struct R { s100 x; };
+static long mix(long r, unsigned __int128 v) {
+    return r * 31 + (long)v + (long)(v >> 64);
+}
+"#;
+    let var_body = r#"(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    long r = 0;
+    for (; *fmt; fmt++) {
+        if (*fmt == 'l') r = mix(r, (unsigned __int128)va_arg(ap, long));
+        else if (*fmt == 'b') r = mix(r, (unsigned __int128)va_arg(ap, s100));
+        else r = mix(r, va_arg(ap, u65));
+    }
+    va_end(ap);
+    return r;
+}
+"#;
+    let unit = format!(
+        r#"{common}
+long chellsey_var{var_body}
+long gcc_var(const char *fmt, ...);
+long gcc_stack(long a, long b, long c, long d, long e, long f, long g, s100 x, u65 y);
+s100 dirty_s100(void);
+struct R gcc_pass_r(struct R r, s100 v);
+
+int check_stack(long a, long b, long c, long d, long e, long f, long g, s100 x, u65 y) {{
+    if (a != 1 || b != 2 || c != 3 || d != 4 || e != 5 || f != 6 || g != 7) return 1;
+    if (x != -3 || x >> 64 != -1 || x >= 0) return 2;
+    if (y != ((u65)1 << 64) + 5 || y >> 64 != 1) return 3;
+    return 0;
+}}
+
+int check_dirty_return(void) {{
+    s100 v = dirty_s100();
+    if (v != -3 || v >> 64 != -1 || (long)(v >> 32) != -1) return 1;
+    return 0;
+}}
+
+long call_gcc(void) {{
+    long r = gcc_stack(1, 2, 3, 4, 5, 6, 7, -((s100)1 << 90), ((u65)1 << 64) | 9);
+    r = mix(r, (unsigned __int128)gcc_var("lllllllbub", 1L, 2L, 3L, 4L, 5L, 6L, 7L,
+                                         (s100)-77 << 70, ((u65)3 << 63), (s100)12345));
+    struct R p = gcc_pass_r((struct R){{ (s100)-1 << 80 }}, (s100)1 << 99);
+    return mix(r, (unsigned __int128)p.x);
+}}
+
+struct R chellsey_pass_r(struct R r, s100 v) {{ r.x ^= v; return r; }}
+struct L chellsey_pass_l(struct L l) {{ l.c++; l.x = -l.x; l.y >>= 1; return l; }}
+long layout(void) {{
+    return (long)offsetof(struct L, x) * 10000 + (long)offsetof(struct L, y) * 100
+        + (long)sizeof(struct L) + (long)_Alignof(struct L) * 1000000;
+}}
+"#
+    );
+    let driver = format!(
+        r#"{common}
+#include <stdio.h>
+#define CHECK(cond) do {{ if (!(cond)) {{ \
+    fprintf(stderr, "line %d: %s\n", __LINE__, #cond); return 1; \
+}} }} while (0)
+
+long chellsey_var(const char *fmt, ...);
+int check_stack(long a, long b, long c, long d, long e, long f, long g, s100 x, u65 y);
+int check_dirty_return(void);
+int call_dirty_stack(void);
+long call_gcc(void);
+struct R chellsey_pass_r(struct R r, s100 v);
+struct L chellsey_pass_l(struct L l);
+long layout(void);
+
+long gcc_var{var_body}
+long gcc_stack(long a, long b, long c, long d, long e, long f, long g, s100 x, u65 y) {{
+    return mix(mix(a + b + c + d + e + f + g, (unsigned __int128)x), y);
+}}
+struct R gcc_pass_r(struct R r, s100 v) {{ r.x += v; return r; }}
+
+__asm__(
+    ".globl dirty_s100\n"
+    "dirty_s100:\n"
+    "    movq $-3, %rax\n"
+    "    movabsq $0x5a5a5a5fffffffff, %rdx\n"
+    "    ret\n"
+    ".globl call_dirty_stack\n"
+    "call_dirty_stack:\n"
+    "    subq $40, %rsp\n"
+    "    movq $7, 0(%rsp)\n"
+    "    movq $-3, 8(%rsp)\n"
+    "    movabsq $0x5a5a5a5fffffffff, %rax\n"
+    "    movq %rax, 16(%rsp)\n"
+    "    movq $5, 24(%rsp)\n"
+    "    movabsq $0xdeadbeefdeadbeef, %rax\n"
+    "    movq %rax, 32(%rsp)\n"
+    "    movl $1, %edi\n"
+    "    movl $2, %esi\n"
+    "    movl $3, %edx\n"
+    "    movl $4, %ecx\n"
+    "    movl $5, %r8d\n"
+    "    movl $6, %r9d\n"
+    "    call check_stack\n"
+    "    addq $40, %rsp\n"
+    "    ret\n"
+);
+
+int main(void) {{
+    CHECK(check_dirty_return() == 0);
+    CHECK(call_dirty_stack() == 0);
+    CHECK(check_stack(1, 2, 3, 4, 5, 6, 7, -3, ((u65)1 << 64) + 5) == 0);
+    printf("%ld\n", chellsey_var("lllllllbublb", 1L, 2L, 3L, 4L, 5L, 6L, 7L,
+                                 (s100)-77 << 70, ((u65)3 << 63), (s100)12345, 8L, (s100)-9));
+    printf("%ld\n", chellsey_var("bbbbl", (s100)1, (s100)-2, (s100)3 << 80, (s100)4, 5L));
+    printf("%ld\n", call_gcc());
+    struct R r = chellsey_pass_r((struct R){{ (s100)5 << 70 }}, (s100)-1);
+    printf("%lld\n", (long long)(r.x >> 40));
+    struct L l = chellsey_pass_l((struct L){{ 'a', (s100)7 << 90, ((u65)1 << 64) | 6 }});
+    printf("%c %lld %llu\n", l.c, (long long)(l.x >> 80), (unsigned long long)l.y);
+    printf("%ld\n", layout());
+    return 0;
+}}
+"#
+    );
+    gcc_boundary(&unit, &driver);
+}
+
 // Compile `unit` with chellsey (at -O0 and -O2) and with gcc, link each
 // against the gcc-compiled `driver`, and require the programs to behave
 // the same.

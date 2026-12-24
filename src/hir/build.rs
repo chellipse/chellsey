@@ -442,6 +442,7 @@ fn abi_param(ty: ScalarTy) -> AbiParam {
                 16 => AbiParam::narrow(NarrowInt::I16, sign),
                 32 => AbiParam::narrow(NarrowInt::I32, sign),
                 64 => AbiParam::i64(),
+                _ if i.is_bitint() => AbiParam::bitint128(),
                 _ => AbiParam::wide(Type::I128).expect("i128 is a wide ABI slot"),
             }
         }

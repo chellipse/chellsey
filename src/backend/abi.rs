@@ -350,9 +350,15 @@ impl<R: Copy + Eq> TransportPlan<R> {
                     }
                     ([None, None], Some((slot.offset(), slot.end())))
                 }
-                ArgLoc::Stack128 { offset }
-                | ArgLoc::X87 { offset }
-                | ArgLoc::Float128Stack { offset } => {
+                // (a `_BitInt(65..=128)` slot is only 8-aligned)
+                ArgLoc::Stack128 { offset } => {
+                    if offset % 8 != 0 {
+                        return Err(PlanError::MisalignedX87Slot);
+                    }
+                    let end = offset.checked_add(16).ok_or(PlanError::StackAreaTooLarge)?;
+                    ([None, None], Some((offset, end)))
+                }
+                ArgLoc::X87 { offset } | ArgLoc::Float128Stack { offset } => {
                     if offset % 16 != 0 {
                         return Err(PlanError::MisalignedX87Slot);
                     }
@@ -793,7 +799,7 @@ impl CallConv for SysV64 {
             }
             // psABI §3.2.3: `__int128` is two INTEGER eightbytes — either a
             // pair of GPRs, or a 16-aligned stack slot (without consuming a
-            // lone remaining GPR).
+            // lone remaining GPR); a `_BitInt(65..=128)`'s slot is 8-aligned.
             if param.ty() == Type::I128 {
                 if next_int + 2 <= Self::INT_ARG_REGS.len() {
                     let lo = Self::INT_ARG_REGS[next_int];
@@ -801,12 +807,13 @@ impl CallConv for SysV64 {
                     next_int += 2;
                     args.push(ArgLoc::RegPair { lo, hi });
                 } else {
+                    let align = param.stack_align() as u32;
                     let offset = stack_bytes
-                        .checked_next_multiple_of(16)
+                        .checked_next_multiple_of(align)
                         .filter(|o| o.checked_add(16).is_some_and(|e| i32::try_from(e).is_ok()))
                         .ok_or(AbiError::StackArgsTooLarge)?;
                     stack_bytes = offset + 16;
-                    stack_align = stack_align.max(16);
+                    stack_align = stack_align.max(align);
                     args.push(ArgLoc::Stack128 { offset });
                 }
                 continue;
