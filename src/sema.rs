@@ -1866,6 +1866,14 @@ pub struct Sema {
     // Inside a `(void)` cast: a discarded `nodiscard` call there is
     // explicitly silenced, as gcc does.
     nodiscard_suppress: usize,
+    // Inside a `constexpr` object or `constexpr` compound-literal initializer
+    // (N3220 6.7.1p6–p8): every scalar/aggregate element must be constant and
+    // representable in the target type.
+    constexpr_init: bool,
+    // Static IDs of `constexpr` compound literals, so a `constexpr` aggregate
+    // initialized from `(constexpr struct S){ ... }` is distinguished from a
+    // plain `static const` object.
+    constexpr_cls: FxHashSet<GlobalId>,
     scopes: OrdinaryScopes,
     // Function entities across the translation unit by C identifier
     // (N3220 6.2.2p5, 6.2.7p2): every declaration of a name denotes one
@@ -3340,6 +3348,109 @@ impl Sema {
                 None
             }
         })
+    }
+
+    fn with_constexpr_init<T>(&mut self, active: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = std::mem::replace(&mut self.constexpr_init, active);
+        let res = f(self);
+        self.constexpr_init = prev;
+        res
+    }
+
+    /// Enforce N3220 6.7.1p6–p8 on a scalar (or bit-field) initializer of a
+    /// `constexpr` object or `constexpr` compound literal, before conversion.
+    fn check_constexpr_scalar(
+        &self,
+        dst_ty: &CType,
+        bits: Option<BitField>,
+        src: &CheckedVal,
+    ) -> Result<()> {
+        let span = src.span();
+        let err = |msg: &str| Err(span.clone().into_error(anyhow!("{msg}")));
+        if matches!(dst_ty.unqual_top(), CType::Ptr(_) | CType::Nullptr) {
+            if src.is_npc() {
+                return Ok(());
+            }
+            return if static_const(&src.val, self.info.statics()).is_none() {
+                err("initializer element is not constant")
+            } else {
+                err("'constexpr' pointer initializer is not null")
+            };
+        }
+        let target_int = if let Some(bf) = bits {
+            Some(IntTy::BitPrecise { width: bf.width as u16, signed: bf.signed })
+        } else {
+            match dst_ty.unqual_top() {
+                CType::Int(i) => Some(*i),
+                CType::Enum(e) => Some(e.0.underlying().unwrap_or(IntTy::Int)),
+                _ => None,
+            }
+        };
+        if let Some(target_ity) = target_int {
+            return match src.val_ty() {
+                ValTy::Int(src_ity) => {
+                    let iv = match &src.const_val {
+                        ConstVal::Known(iv) => *iv,
+                        _ => match static_const(&src.val, self.info.statics()) {
+                            Some(StaticConst::Int(iv)) => iv,
+                            _ => return err("initializer element is not constant"),
+                        },
+                    };
+                    let fits = if src_ity.is_signed() {
+                        target_ity.fits_signed(iv)
+                    } else {
+                        target_ity.fits_unsigned(iv as u128)
+                    };
+                    if !fits {
+                        return err("'constexpr' initializer not representable in type of object");
+                    }
+                    Ok(())
+                }
+                ValTy::Float(_) => {
+                    if static_const(&src.val, self.info.statics()).is_none() {
+                        err("initializer element is not constant")
+                    } else {
+                        err("'constexpr' integer initializer is not an integer constant expression")
+                    }
+                }
+                ValTy::Ptr(_) => {
+                    if !src.is_npc() && static_const(&src.val, self.info.statics()).is_none() {
+                        err("initializer element is not constant")
+                    } else {
+                        err("'constexpr' integer initializer is not an integer constant expression")
+                    }
+                }
+            };
+        }
+        let dst_sty = scalar_ty_of(dst_ty);
+        if dst_sty.is_float() {
+            let Some(sc) = static_const(&src.val, self.info.statics()) else {
+                return err("initializer element is not constant");
+            };
+            if !constexpr_float_representable(dst_sty, src.scalar_ty(), sc) {
+                return err("'constexpr' initializer not representable in type of object");
+            }
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    fn check_constexpr_agg(&self, expr: &AggExpr) -> Result<()> {
+        let is_const = match expr.kind() {
+            AggExprKind::Place(p) => matches!(
+                p.kind(),
+                PlaceKind::Static(id) if self.constexpr_cls.contains(id)
+            ),
+            AggExprKind::Complex(_) => static_complex(expr, self.info.statics()).is_some(),
+            _ => false,
+        };
+        if !is_const {
+            return Err(expr
+                .span
+                .clone()
+                .into_error(anyhow!("initializer element is not constant")));
+        }
+        Ok(())
     }
 
     // The constant value of a `constexpr` object's initializer, for
@@ -6986,6 +7097,9 @@ impl Sema {
         let ty = self.apply_mode_attrs(ty, &item.attrs)?;
         let ty = self.apply_vector_attrs(ty, &item.attrs)?;
         let is_constexpr = item.storage.constexpr;
+        if is_constexpr {
+            check_constexpr_type(&ty, false, &item.span)?;
+        }
         let cx_const = if is_constexpr {
             self.constexpr_value(&ty, item.init.as_ref(), &item.span)?
         } else {
@@ -7077,7 +7191,9 @@ impl Sema {
                     early_obj = Some(obj);
                 }
                 let mut stores = Vec::new();
-                let len = self.init_braced(&ty, 0, items, &span, &mut stores)?;
+                let len = self.with_constexpr_init(is_constexpr, |this| {
+                    this.init_braced(&ty, 0, items, &span, &mut stores)
+                })?;
                 if len == 0 {
                     // `{}` completes the bound at zero (GNU extension)
                     self.warn_pedantic(
@@ -7124,91 +7240,107 @@ impl Sema {
         self.qual_objs.insert(obj, qual_ty.clone());
 
         let volatile = is_volatile_object(&qual_ty);
-        let decl = match obj_ty {
-            ObjectTy::Vector { layout, .. } => {
-                let stores = match init {
-                    // a value of the vector's own type (6.7.10p13)
-                    Some(Initializer::Expr(e)) => {
-                        Some(vec![(0, InitValue::Agg(self.check_agg(e, &qual_ty)?))])
-                    }
-                    Some(Initializer::List { items, span }) => {
-                        let mut stores = Vec::new();
-                        self.init_braced(&qual_ty, 0, items, &span, &mut stores)?;
-                        Some(stores)
-                    }
-                    None => None,
-                };
-                LocalDecl::array(obj, layout, stores, item.span)
-                    .with_align(align)
-                    .with_volatile(volatile)
-            }
-            ObjectTy::Array { layout, .. } => {
-                let stores = match (early_stores, init) {
-                    (Some(stores), _) => Some(stores),
-                    (None, Some(Initializer::List { items, span })) => {
-                        let mut stores = Vec::new();
-                        self.init_braced(&qual_ty, 0, items, &span, &mut stores)?;
-                        Some(stores)
-                    }
-                    (None, Some(Initializer::Expr(e)))
-                        if matches!(
-                            &e.kind,
-                            ExprKind::StrLit { enc, .. }
-                                if can_init_array_from_string(&qual_ty, *enc)
-                        ) =>
-                    {
-                        let mut stores = Vec::new();
-                        let mut rest = Vec::new().into_iter().peekable();
-                        self.init_sub(&qual_ty, 0, Initializer::Expr(e), &mut rest, &mut stores)?;
-                        Some(stores)
-                    }
-                    (None, Some(Initializer::Expr(e))) => {
-                        return Err(e.span.into_error(anyhow!(
-                            "invalid initializer: an array needs a braced list"
-                        )));
-                    }
-                    (None, None) => None,
-                };
-                LocalDecl::array(obj, layout, stores, item.span)
-                    .with_align(align)
-                    .with_volatile(volatile)
-            }
-            ObjectTy::Record { layout, .. } => {
-                let stores = match init {
-                    // a value of the structure's own type (6.7.10p13)
-                    Some(Initializer::Expr(e)) => {
-                        Some(vec![(0, InitValue::Agg(self.check_agg(e, &qual_ty)?))])
-                    }
-                    Some(Initializer::List { items, span }) => {
-                        let mut stores = Vec::new();
-                        self.init_braced(&qual_ty, 0, items, &span, &mut stores)?;
-                        Some(stores)
-                    }
-                    None => None,
-                };
-                LocalDecl::record(obj, layout, stores, item.span)
-                    .with_align(align)
-                    .with_volatile(volatile)
-            }
-            ObjectTy::RuntimeArray(_) => unreachable!("`declare_vla` declares runtime arrays"),
-            ObjectTy::Scalar(scalar) => {
-                let init = match init {
-                    Some(init) => {
-                        let mut stores = Vec::new();
-                        let mut rest = Vec::new().into_iter().peekable();
-                        self.init_sub(&qual_ty, 0, init, &mut rest, &mut stores)?;
-                        let Some((_, InitValue::Scalar(value))) = stores.pop() else {
-                            unreachable!("a scalar takes one scalar store");
-                        };
-                        Some(value)
-                    }
-                    None => None,
-                };
-                LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span)
-                    .with_align(align)
-                    .with_volatile(volatile)
-            }
-        };
+        let decl = self.with_constexpr_init(is_constexpr, |this| -> Result<LocalDecl> {
+            Ok(match obj_ty {
+                ObjectTy::Vector { layout, .. } => {
+                    let stores = match init {
+                        // a value of the vector's own type (6.7.10p13)
+                        Some(Initializer::Expr(e)) => {
+                            let agg = this.check_agg(e, &qual_ty)?;
+                            if is_constexpr {
+                                this.check_constexpr_agg(&agg)?;
+                            }
+                            Some(vec![(0, InitValue::Agg(agg))])
+                        }
+                        Some(Initializer::List { items, span }) => {
+                            let mut stores = Vec::new();
+                            this.init_braced(&qual_ty, 0, items, &span, &mut stores)?;
+                            Some(stores)
+                        }
+                        None => None,
+                    };
+                    LocalDecl::array(obj, layout, stores, item.span)
+                        .with_align(align)
+                        .with_volatile(volatile)
+                }
+                ObjectTy::Array { layout, .. } => {
+                    let stores = match (early_stores, init) {
+                        (Some(stores), _) => Some(stores),
+                        (None, Some(Initializer::List { items, span })) => {
+                            let mut stores = Vec::new();
+                            this.init_braced(&qual_ty, 0, items, &span, &mut stores)?;
+                            Some(stores)
+                        }
+                        (None, Some(Initializer::Expr(e)))
+                            if matches!(
+                                &e.kind,
+                                ExprKind::StrLit { enc, .. }
+                                    if can_init_array_from_string(&qual_ty, *enc)
+                            ) =>
+                        {
+                            let mut stores = Vec::new();
+                            let mut rest = Vec::new().into_iter().peekable();
+                            this.init_sub(
+                                &qual_ty,
+                                0,
+                                Initializer::Expr(e),
+                                &mut rest,
+                                &mut stores,
+                            )?;
+                            Some(stores)
+                        }
+                        (None, Some(Initializer::Expr(e))) => {
+                            return Err(e.span.into_error(anyhow!(
+                                "invalid initializer: an array needs a braced list"
+                            )));
+                        }
+                        (None, None) => None,
+                    };
+                    LocalDecl::array(obj, layout, stores, item.span)
+                        .with_align(align)
+                        .with_volatile(volatile)
+                }
+                ObjectTy::Record { layout, .. } => {
+                    let stores = match init {
+                        // a value of the structure's own type (6.7.10p13)
+                        Some(Initializer::Expr(e)) => {
+                            let agg = this.check_agg(e, &qual_ty)?;
+                            if is_constexpr {
+                                this.check_constexpr_agg(&agg)?;
+                            }
+                            Some(vec![(0, InitValue::Agg(agg))])
+                        }
+                        Some(Initializer::List { items, span }) => {
+                            let mut stores = Vec::new();
+                            this.init_braced(&qual_ty, 0, items, &span, &mut stores)?;
+                            Some(stores)
+                        }
+                        None => None,
+                    };
+                    LocalDecl::record(obj, layout, stores, item.span)
+                        .with_align(align)
+                        .with_volatile(volatile)
+                }
+                ObjectTy::RuntimeArray(_) => unreachable!("`declare_vla` declares runtime arrays"),
+                ObjectTy::Scalar(scalar) => {
+                    let init = match init {
+                        Some(init) => {
+                            let mut stores = Vec::new();
+                            let mut rest = Vec::new().into_iter().peekable();
+                            this.init_sub(&qual_ty, 0, init, &mut rest, &mut stores)?;
+                            let Some((_, InitValue::Scalar(value))) = stores.pop() else {
+                                unreachable!("a scalar takes one scalar store");
+                            };
+                            Some(value)
+                        }
+                        None => None,
+                    };
+                    LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span)
+                        .with_align(align)
+                        .with_volatile(volatile)
+                }
+            })
+        })?;
         let cleanup = self.resolve_cleanup_attrs(obj, &name, &qual_ty, register, &cleanup_attrs)?;
         if cleanup.is_some() {
             self.cleanup_live.push(obj);
@@ -7343,6 +7475,10 @@ impl Sema {
             CheckedOptVal::Void(_) => unreachable!("inference rejects void"),
             CheckedOptVal::Agg(a) => {
                 let qual_ty = self.apply_mode_attrs(inferred, &item.attrs)?;
+                if is_constexpr_auto {
+                    check_constexpr_type(&qual_ty, false, &item.span)?;
+                    self.check_constexpr_agg(&a.expr)?;
+                }
                 let qual_ty = if is_constexpr_auto {
                     CType::qualified(Quals::CONST, qual_ty)
                 } else {
@@ -7387,6 +7523,10 @@ impl Sema {
             }
         };
         let qual_ty = self.apply_mode_attrs(inferred, &item.attrs)?;
+        if is_constexpr_auto {
+            check_constexpr_type(&qual_ty, false, &item.span)?;
+            self.check_constexpr_scalar(&qual_ty, None, &v)?;
+        }
         let qual_ty = if is_constexpr_auto {
             CType::qualified(Quals::CONST, qual_ty)
         } else {
@@ -7870,6 +8010,15 @@ impl Sema {
                 return self.init_value(ty, offset, value, false, &span, rest, out);
             }
         }
+        if self.constexpr_init
+            && storage.constexpr
+            && (into_supported_scalar(cty.clone()).is_ok() || cty.is_complex())
+        {
+            check_constexpr_type(&cty, false, &span)?;
+            let value = self
+                .with_constexpr_init(true, |this| this.eval_static_cl_value(&cty, *init, &span))?;
+            return self.init_value(ty, offset, value, false, &span, rest, out);
+        }
         let mut place = self.compound_place(cty, storage, *init, &span)?;
         if !bounds.is_empty() {
             let mut prelude = vec![checked::Stmt::decls(bounds, span.clone())];
@@ -7960,10 +8109,16 @@ impl Sema {
                             a.ty.vector().is_some_and(|(_, ab)| ab == b)
                         })) =>
             {
+                if self.constexpr_init {
+                    self.check_constexpr_agg(&a.expr)?;
+                }
                 out.clear_subobject(ty, offset);
                 out.stores.push((offset, InitValue::Agg(a.expr)));
             }
             (CType::Record(_), CheckedOptVal::Agg(a)) if a.ty.compatible(ty.unatomic()) => {
+                if self.constexpr_init {
+                    self.check_constexpr_agg(&a.expr)?;
+                }
                 out.clear_subobject(ty, offset);
                 out.stores.push((offset, InitValue::Agg(a.expr)));
             }
@@ -7986,11 +8141,21 @@ impl Sema {
                 self.fill_elided(elem, *len, offset, 1, rest, out)?;
             }
             // a complex object takes an arithmetic value, converted
-            (CType::Complex(real), value) => {
-                let real = scalar_ty_of(real);
+            (CType::Complex(real_ty), value) => {
+                let real = scalar_ty_of(real_ty);
                 let operand = match value {
-                    CheckedOptVal::Val(v) if v.is_arithmetic() => Operand::Real(v),
-                    CheckedOptVal::Agg(a) if a.ty.is_complex() => Operand::Complex(a),
+                    CheckedOptVal::Val(v) if v.is_arithmetic() => {
+                        if self.constexpr_init {
+                            self.check_constexpr_scalar(real_ty, None, &v)?;
+                        }
+                        Operand::Real(v)
+                    }
+                    CheckedOptVal::Agg(a) if a.ty.is_complex() => {
+                        if self.constexpr_init {
+                            self.check_constexpr_agg(&a.expr)?;
+                        }
+                        Operand::Complex(a)
+                    }
                     other => {
                         return Err(span
                             .clone()
@@ -8001,6 +8166,9 @@ impl Sema {
                     .push((offset, InitValue::Agg(to_complex(operand, real))));
             }
             (_, CheckedOptVal::Val(v)) => {
+                if self.constexpr_init {
+                    self.check_constexpr_scalar(ty, None, &v)?;
+                }
                 out.stores.push((
                     offset,
                     InitValue::Scalar(self.convert_assign_ctx(ty, v, DiscardCtx::Init)?.val),
@@ -8008,6 +8176,9 @@ impl Sema {
             }
             (_, CheckedOptVal::Agg(a)) if a.ty.is_complex() && ty.is_arithmetic() => {
                 let v = complex_to_real(a, ty);
+                if self.constexpr_init {
+                    self.check_constexpr_scalar(ty, None, &v)?;
+                }
                 out.stores.push((
                     offset,
                     InitValue::Scalar(self.convert_assign_ctx(ty, v, DiscardCtx::Init)?.val),
@@ -8245,11 +8416,18 @@ impl Sema {
                     return Err(span.into_error(incompatible_assign(&opt_ctype(&other), ty)));
                 }
             };
+            if self.constexpr_init {
+                self.check_constexpr_scalar(ty, Some(bits), &v)?;
+            }
             let value = self.convert_assign_ctx(ty, v, DiscardCtx::Init)?.val;
             out.push((offset, InitValue::Bits(value, bits)));
             return Ok(());
         }
-        let value = self.init_scalar(ty, expr)?;
+        let v = self.check_val_as(expr, ty)?;
+        if self.constexpr_init {
+            self.check_constexpr_scalar(ty, Some(bits), &v)?;
+        }
+        let value = self.convert_assign_ctx(ty, v, DiscardCtx::Init)?.val;
         out.push((offset, InitValue::Bits(value, bits)));
         Ok(())
     }
@@ -8275,6 +8453,9 @@ impl Sema {
         };
         match (bits, value) {
             (Some(bits), CheckedOptVal::Val(v)) => {
+                if self.constexpr_init {
+                    self.check_constexpr_scalar(&mty, Some(bits), &v)?;
+                }
                 let value = self.convert_assign_ctx(&mty, v, DiscardCtx::Init)?.val;
                 out.stores.push((moffset, InitValue::Bits(value, bits)));
                 Ok(())
@@ -8454,6 +8635,9 @@ impl Sema {
         };
         let ty = self.apply_mode_attrs(ty, &attrs)?;
         let ty = self.apply_vector_attrs(ty, &attrs)?;
+        if is_constexpr_static {
+            check_constexpr_type(&ty, false, &span)?;
+        }
         let cx_const = if is_constexpr_static {
             self.constexpr_value(&ty, init.as_ref(), &span)?
         } else {
@@ -8489,7 +8673,9 @@ impl Sema {
         }
         let init = match init {
             Some(init) if inferred => {
-                let (_, image) = self.static_initializer(ty.clone(), init, &name)?;
+                let (_, image) = self.with_constexpr_init(is_constexpr_static, |this| {
+                    this.static_initializer(ty.clone(), init, &name)
+                })?;
                 Some(StaticObjectInit::Inferred(image))
             }
             init => init.map(StaticObjectInit::Parsed),
@@ -8634,7 +8820,9 @@ impl Sema {
                     obj.set_visibility(self.default_visibility, false);
                 }
             }
-            let ty = self.define_static_obj(id, ty, init, &name, &span)?;
+            let ty = self.with_constexpr_init(is_constexpr_static, |this| {
+                this.define_static_obj(id, ty, init, &name, &span)
+            })?;
             self.scopes.bind_static(name, id, ty);
             return Ok(());
         }
@@ -8834,7 +9022,9 @@ impl Sema {
                 self.scopes
                     .bind_static(name.clone(), id, visible_ty.clone());
                 let entity_ty = self.qual_statics[&id].clone();
-                let full = self.define_static_obj(id, entity_ty, Some(init), &name, &span)?;
+                let full = self.with_constexpr_init(is_constexpr_static, |this| {
+                    this.define_static_obj(id, entity_ty, Some(init), &name, &span)
+                })?;
                 self.qual_statics.insert(id, full.clone());
                 let visible_ty = visible_ty.composite(&full).unwrap_or(full);
                 self.scopes.bind_static(name, id, visible_ty);
@@ -9151,6 +9341,9 @@ impl Sema {
     /// A scalar initializer expression, converted as by assignment (6.7.10p12).
     fn init_scalar(&mut self, ty: &CType, expr: Expr) -> Result<ValExpr> {
         let v = self.check_val_as(expr, ty)?;
+        if self.constexpr_init {
+            self.check_constexpr_scalar(ty, None, &v)?;
+        }
         Ok(self.convert_assign_ctx(ty, v, DiscardCtx::Init)?.val)
     }
 
@@ -9338,6 +9531,9 @@ impl Sema {
         }
         // initialization converts as assignment does (6.7.10p12)
         let init_val = self.check_val_as(init, &ty)?;
+        if self.constexpr_init {
+            self.check_constexpr_scalar(&ty, None, &init_val)?;
+        }
         let v = self.convert_assign_ctx(&ty, init_val, DiscardCtx::Init)?;
         let sty = v.scalar_ty();
         let value = match sty {
@@ -11245,6 +11441,9 @@ impl Sema {
     ) -> Result<CheckedPlace> {
         let (static_storage, thread_local, register) =
             self.compound_literal_storage(storage, span)?;
+        if storage.constexpr {
+            check_constexpr_type(&ty, false, span)?;
+        }
         let ty = if storage.constexpr {
             CType::qualified(Quals::CONST, ty)
         } else {
@@ -11290,12 +11489,12 @@ impl Sema {
             StaticInit::None
         };
         let previous = std::mem::replace(&mut self.static_init, next_static);
-        let ty = (|| -> Result<CType> {
+        let ty = self.with_constexpr_init(storage.constexpr, |this| -> Result<CType> {
             match ty.unqual_top().clone() {
                 CType::Array(elem, None) => {
-                    let count = self.init_braced(&ty, 0, items, &init_span, &mut stores)?;
+                    let count = this.init_braced(&ty, 0, items, &init_span, &mut stores)?;
                     if count == 0 {
-                        self.warn_pedantic(
+                        this.warn_pedantic(
                             span.clone(),
                             "zero or negative size array `compound literal`",
                         );
@@ -11306,11 +11505,11 @@ impl Sema {
                     ))
                 }
                 _ => {
-                    self.init_braced(&ty, 0, items, &init_span, &mut stores)?;
+                    this.init_braced(&ty, 0, items, &init_span, &mut stores)?;
                     Ok(ty)
                 }
             }
-        })();
+        });
         self.static_init = previous;
         let ty = ty?;
         if static_storage {
@@ -11331,6 +11530,9 @@ impl Sema {
             let statics = self.info.statics();
             let image = static_image(layout.size, stores, statics, span)?;
             self.info.define_static(id, image);
+            if storage.constexpr {
+                self.constexpr_cls.insert(id);
+            }
             return Ok(CheckedPlace {
                 place: Place::static_(id),
                 ty: PlaceTy::from_object(&ty),
@@ -18073,6 +18275,129 @@ fn check_func_specs(specs: FuncSpecs, kind: &str, name: Option<&str>, span: &Spa
         None => format!("{kind} declared `{spec}`"),
     };
     Err(span.clone().into_error(anyhow!("{msg}")))
+}
+
+fn check_constexpr_type(ty: &CType, is_member: bool, span: &Span) -> Result<()> {
+    let err = |msg: &str| Err(span.clone().into_error(anyhow!("{msg}")));
+    if ty.is_vm() {
+        return err("'constexpr' object cannot have a variably modified type");
+    }
+    let bad_qual = ty.is_atomic()
+        || ty.quals().contains(Quals::VOLATILE)
+        || ty.quals().contains(Quals::RESTRICT);
+    if bad_qual {
+        return err(if is_member {
+            "invalid qualifiers for field of 'constexpr' object"
+        } else {
+            "invalid qualifiers for 'constexpr' object"
+        });
+    }
+    match ty.unqual_top() {
+        CType::Array(elem, _) | CType::Vector(elem, _) => {
+            check_constexpr_type(elem, is_member, span)
+        }
+        CType::Record(r) => {
+            if let Some(def) = r.0.def() {
+                for m in &def.members {
+                    check_constexpr_type(&m.ty, true, span)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn constexpr_float_representable(dst: ScalarTy, src: ScalarTy, sc: StaticConst) -> bool {
+    use crate::types::{F16, F128};
+    match sc {
+        StaticConst::Int(v) => {
+            let mag = if src.is_signed() && v < 0 {
+                v.unsigned_abs()
+            } else {
+                v as u128
+            };
+            if mag == 0 {
+                return true;
+            }
+            let sig_bits = 128 - mag.leading_zeros() - mag.trailing_zeros();
+            let exp = 127 - mag.leading_zeros();
+            match dst {
+                ScalarTy::Float16 => sig_bits <= 11 && exp <= 15,
+                ScalarTy::Float | ScalarTy::Float32 => sig_bits <= 24 && exp <= 127,
+                ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => sig_bits <= 53,
+                ScalarTy::LongDouble | ScalarTy::Float64x => sig_bits <= 64,
+                ScalarTy::Float128 => sig_bits <= 113,
+                _ => false,
+            }
+        }
+        StaticConst::Float(x) => {
+            if x.is_nan() || x.is_infinite() {
+                return true;
+            }
+            match dst {
+                ScalarTy::Float16 => {
+                    let h = F16::from_f64(x);
+                    !h.is_nan() && h.to_f64().is_finite() && h.to_f64() == x
+                }
+                ScalarTy::Float | ScalarTy::Float32 => {
+                    let f = x as f32;
+                    f.is_finite() && f64::from(f) == x
+                }
+                _ => true,
+            }
+        }
+        StaticConst::LongDouble(x) => {
+            if !x.to_float(false).is_finite() {
+                return true;
+            }
+            match dst {
+                ScalarTy::Float16 => {
+                    let h = F16::from_f80(x);
+                    !h.is_nan() && h.to_f64().is_finite() && F80::from_f64(h.to_f64()) == x
+                }
+                ScalarTy::Float | ScalarTy::Float32 => {
+                    let f = x.to_float(true);
+                    f.is_finite() && F80::from_f64(f) == x
+                }
+                ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => {
+                    let d = x.to_float(false);
+                    d.is_finite() && F80::from_f64(d) == x
+                }
+                _ => true,
+            }
+        }
+        StaticConst::Float128(b) => {
+            let q = F128(b);
+            if q.is_nan() || ((b >> 112) & 0x7FFF == 0x7FFF) {
+                return true;
+            }
+            match dst {
+                ScalarTy::Float16 => {
+                    let d = q.to_f64();
+                    if !d.is_finite() {
+                        return false;
+                    }
+                    let h = F16::from_f64(d);
+                    !h.is_nan() && h.to_f64().is_finite() && F128::from_f64(h.to_f64()).0 == b
+                }
+                ScalarTy::Float | ScalarTy::Float32 => {
+                    let f = q.to_f32();
+                    f.is_finite() && F128::from_f64(f64::from(f)).0 == b
+                }
+                ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => {
+                    let d = q.to_f64();
+                    d.is_finite() && F128::from_f64(d).0 == b
+                }
+                ScalarTy::LongDouble | ScalarTy::Float64x => {
+                    let l = q.to_f80();
+                    l.to_float(false).is_finite() && F128::from_f80(l).0 == b
+                }
+                _ => true,
+            }
+        }
+        StaticConst::Addr(..) | StaticConst::LabelDiff { .. } => false,
+    }
 }
 
 fn check_storage_class(
