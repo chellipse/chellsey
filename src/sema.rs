@@ -2301,6 +2301,17 @@ impl Sema {
         }
     }
 
+    // An object whose unknown bound `{}` completes at zero (a GNU
+    // extension): gcc diagnoses it as an error once `-pedantic` is given.
+    fn zero_size_array(&mut self, span: Span, name: &str) -> Result<()> {
+        let msg = format!("zero or negative size array `{name}`");
+        if self.diag.pedantic {
+            return Err(span.into_error(anyhow!("{msg}")));
+        }
+        self.warn_pedantic(span, msg);
+        Ok(())
+    }
+
     pub fn warn_always(&mut self, span: Span, message: impl Into<String>) {
         self.warnings.push(Warning {
             span,
@@ -4662,14 +4673,16 @@ impl Sema {
         // An identifier list is only ever an old-style definition head
         // (6.9.1p2): in a declaration it is an error in every mode.
         // C23 removed the definition form, but its grammar removal carries
-        // no constraint forbidding it and gcc accepts the form in C23 modes
-        // with a warning, so accept it silently here too: C23 requires a
-        // diagnostic (a warning) once chellsey has a warning mechanism.
+        // no constraint forbidding it: gcc accepts it in C23 modes with a
+        // warning, an error under `-pedantic-errors`, and so does chellsey.
         let kr = !header.kr_names.is_empty();
         if kr && !defined {
             return Err(span.clone().into_error(anyhow!(
                 "parameter names without types in a function declaration"
             )));
+        }
+        if kr && self.mode.std >= Std::C23 {
+            self.warn_always(span.clone(), "old-style function definition");
         }
         let header_params = if kr {
             merge_kr_params(
@@ -7650,10 +7663,7 @@ impl Sema {
                 })?;
                 if len == 0 {
                     // `{}` completes the bound at zero (GNU extension)
-                    self.warn_pedantic(
-                        item.span.clone(),
-                        format!("zero or negative size array `{name}`"),
-                    );
+                    self.zero_size_array(item.span.clone(), &name)?;
                 }
                 early_stores = Some(stores);
                 CType::qualified(ty.quals(), CType::Array(elem.clone(), Some(len)))
@@ -10014,10 +10024,7 @@ impl Sema {
                                 Initializer::Expr(_) => unreachable!("only a string flattens"),
                             };
                             if len == 0 {
-                                self.warn_pedantic(
-                                    span.clone(),
-                                    format!("zero or negative size array `{name}`"),
-                                );
+                                self.zero_size_array(span.clone(), name)?;
                             }
                             Ok(CType::qualified(
                                 ty.quals(),
@@ -10167,10 +10174,7 @@ impl Sema {
         let count = self.init_braced(&cty, 0, items, &list_span, out)?;
         let len = clen.unwrap_or(count);
         if len == 0 {
-            self.warn_pedantic(
-                span.clone(),
-                format!("zero or negative size array `{name}`"),
-            );
+            self.zero_size_array(span.clone(), name)?;
         }
         Ok(len)
     }
@@ -16083,7 +16087,14 @@ impl Sema {
         span: &Span,
     ) -> Result<Expr> {
         let ctrl_ty = match ctrl {
-            GenericCtrl::Type(parsed) => Ok(self.resolve_type(parsed, &ctrl_span)?),
+            GenericCtrl::Type(parsed) => {
+                // a C2Y feature gcc accepts earlier (N3260)
+                self.warn_pedantic(
+                    ctrl_span.clone(),
+                    "ISO C does not support use of type name as `_Generic` controlling operand before C2Y",
+                );
+                Ok(self.resolve_type(parsed, &ctrl_span)?)
+            }
             GenericCtrl::Expr(expr) => {
                 let previous = std::mem::replace(&mut self.unevaluated, true);
                 let res = self.generic_ctrl_ty(*expr);
