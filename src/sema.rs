@@ -1900,6 +1900,7 @@ pub struct Sema {
     // enumeration definition it is about to complete.
     enum_packed_pending: bool,
     local_label_scopes: Vec<(u32, FxHashSet<String>)>,
+    visible_local_labels: Vec<String>,
     next_label_scope: u32,
     local_labels: FxHashMap<(u32, String), LabelId>,
     local_label_se_paths: FxHashMap<(u32, String), Vec<u32>>,
@@ -2275,6 +2276,14 @@ impl Sema {
             }
         }
         funcs.append(&mut self.nested_funcs);
+        for sig in self.info.funcs().values() {
+            if sig.nested_parent.is_some() && !sig.defined() {
+                return Err(sig.span().clone().into_error(anyhow!(
+                    "nested function `{}` declared but never defined",
+                    sig.name()
+                )));
+            }
+        }
         self.finish_tentative()?;
         self.check_ifunc_resolvers()?;
         for f in self.info.funcs().values() {
@@ -2448,7 +2457,9 @@ impl Sema {
         self.scopes.push();
         self.tags.scopes.push(FxHashMap::default());
         let fenv_access = self.fenv_access;
+        let label_depth = self.visible_local_labels.len();
         let res = f(self);
+        self.visible_local_labels.truncate(label_depth);
         self.fenv_access = fenv_access;
         self.tags.scopes.pop();
         self.scopes.pop();
@@ -2586,7 +2597,6 @@ impl Sema {
     }
 
     fn check_nested_body(&mut self, header: FuncHeader, body: Stmt, span: &Span) -> Result<()> {
-        self.warn_pedantic(span.clone(), "ISO C forbids nested functions");
         let declared = header.params.clone();
         let (id, ty, params, enums) = self.declare_func(header, true, false, span)?;
         // The lexical scopes stay visible. Control flow, labels and
@@ -4290,8 +4300,9 @@ impl Sema {
         file_scope: bool,
         span: &Span,
     ) -> Result<(FuncId, QFuncTy, Vec<ProtoParam>, ProtoEnums)> {
-        let nested = !file_scope && defined;
-        if nested && header.storage.class.is_some() {
+        let auto = header.storage.class == Some(StorageClass::Auto);
+        let nested = !file_scope && (defined || auto);
+        if nested && header.storage.class.is_some() && !auto {
             return Err(span.clone().into_error(anyhow!(
                 "invalid storage class for nested function `{}`",
                 header.name
@@ -4305,8 +4316,15 @@ impl Sema {
             self.resolve_aligned_attrs(&header.attrs)?,
             self.resolve_aligned_attrs(&header.func_attrs)?,
         );
+        let mut storage = header.storage;
+        if nested && auto {
+            if !defined {
+                self.warn_pedantic(span.clone(), "invalid storage class for function");
+            }
+            storage.class = None;
+        }
         check_storage_class(
-            header.storage,
+            storage,
             if file_scope {
                 StorageCtx::File
             } else {
@@ -4454,25 +4472,38 @@ impl Sema {
         // even a later plain definition weak); it needs external linkage.
         let weak = Self::has_gnu_attr(&header.attrs, "weak")
             || Self::has_gnu_attr(&header.func_attrs, "weak");
-        if weak && is_static {
+        if weak && (is_static || nested) {
             return Err(span
                 .clone()
                 .into_error(anyhow!("weak declaration of `{name}` must be public")));
         }
 
-        let (func_id, visible_ty) = match (nested, self.extern_funcs.get(&name).copied()) {
-            (true, _) => {
-                if self.scopes.lookup_current(&name).is_some() {
-                    return Err(span
-                        .clone()
-                        .into_error(anyhow!("conflicting declaration of `{name}`")));
-                }
+        let current = match self.scopes.lookup_current(&name) {
+            Some(ScopeEntry::Func { id, .. }) => Some(*id),
+            _ => None,
+        };
+        let current_nested = current.filter(|&id| self.info.funcs()[id].nested_parent.is_some());
+        if current.is_some() && nested != current_nested.is_some() {
+            let message = if nested {
+                "static declaration follows non-static declaration"
+            } else {
+                "non-static declaration follows static declaration"
+            };
+            return Err(span.clone().into_error(anyhow!("{message} of `{name}`")));
+        }
+        let prior = if nested {
+            current_nested
+        } else {
+            self.extern_funcs.get(&name).copied()
+        };
+        let (func_id, visible_ty) = match (nested, prior) {
+            (true, None) => {
                 let (_, id) = self.info.insert_func(
                     name.clone(),
                     erase_func_ty(&ty),
                     Linkage::Internal,
-                    true,
-                    inline,
+                    defined,
+                    defined && inline,
                     false,
                     false,
                     span.clone(),
@@ -4503,7 +4534,7 @@ impl Sema {
                 self.qual_funcs.insert(func_id, ty.clone());
                 (func_id, ty)
             }
-            (false, Some(func_id)) => {
+            (_, Some(func_id)) => {
                 if is_static && self.info.funcs()[func_id].linkage() == Linkage::External {
                     return Err(span.clone().into_error(anyhow!(
                         "static declaration of `{name}` follows non-static declaration"
@@ -4547,7 +4578,8 @@ impl Sema {
                 }
                 prev.set_ty(erase_func_ty(&entity_comp));
                 if defined {
-                    let replaces = prev.inline_kind() == crate::types::InlineKind::InlineOnly
+                    let replaces = !nested
+                        && prev.inline_kind() == crate::types::InlineKind::InlineOnly
                         && prev.inline_decl.is_some_and(|d| d.gnu_semantics)
                         && (!inline || (gnu_semantics && !is_extern));
                     if prev.defined() && !replaces {
@@ -5299,11 +5331,12 @@ impl Sema {
     // its hidden bound objects (a `size_t`). Inside an unevaluated operand
     // (e.g. `sizeof(sizeof(int[n++]))`, `sizeof((int (*)[n++])p + 1)`), an
     // unspecified bound is never evaluated and stands in as a dummy `1`.
-    fn runtime_size(&self, ty: &CType, span: &Span) -> Result<ValExpr> {
+    fn runtime_size(&mut self, ty: &CType, span: &Span) -> Result<ValExpr> {
         let ulong = ScalarTy::Int(IntTy::ULong);
         let lit = |n: u64| ValExpr::int_lit(i128::from(n), IntTy::ULong, span.clone());
         let (count, elem) = match ty.unqual_top() {
             CType::Vla(elem, Some(bound)) => {
+                self.note_capture(*bound);
                 let count = ValExpr::load(Place::local(*bound), ulong, span.clone());
                 (count, elem)
             }
@@ -9597,7 +9630,7 @@ impl Sema {
                     .max()
                     .unwrap_or(0);
                 let size = layout_of(&ty).size.max(store_end);
-                return Ok((ty, static_image(size, stores, self.info.statics(), &span)?));
+                return Ok((ty, static_image(size, stores, &self.info, &span)?));
             }
         };
         if let CType::Array(elem, _) = ty.unqual_top() {
@@ -9636,7 +9669,7 @@ impl Sema {
             | ScalarTy::Float128
             | ScalarTy::Float16 => static_const(&v.val, self.info.statics()),
         };
-        let Some(value) = value else {
+        let Some(value) = value.filter(|v| v.has_static_address(&self.info)) else {
             return Err(span.into_error(anyhow!("initializer element is not constant")));
         };
         Ok((ty, scalar_image(sty, value)))
@@ -9824,7 +9857,10 @@ impl Sema {
         let span = stmt.span;
         self.check_attrs(&stmt.attrs)?;
         match stmt.kind {
-            StmtKind::NestedFunc { header, body } => {
+            StmtKind::NestedFunc { header, body, extension } => {
+                if !extension {
+                    self.warn_pedantic(span.clone(), "ISO C forbids nested functions");
+                }
                 self.check_nested_body(*header, *body, &span)?;
                 Ok(checked::Stmt::empty(span))
             }
@@ -10002,13 +10038,22 @@ impl Sema {
                     .label_resolution(occ)
                     .or_else(|| self.labels.get(&label).copied())
                 else {
+                    if self.visible_local_labels.contains(&label) {
+                        return Err(span.into_error(anyhow!(
+                            "non-local goto to enclosing label `{label}` is unsupported"
+                        )));
+                    }
                     return Err(span.into_error(anyhow!("use of undeclared label `{label}`")));
                 };
                 let ids = self.vm_live.iter().map(|&(id, _)| id).collect();
                 self.pending_vm_gotos.push((id, ids, span.clone()));
                 Ok(checked::Stmt::goto(id, span))
             }
-            StmtKind::LocalLabels(_) => Ok(checked::Stmt::empty(span)),
+            StmtKind::LocalLabels(names) => {
+                self.visible_local_labels
+                    .extend(names.into_iter().map(|(name, _)| name));
+                Ok(checked::Stmt::empty(span))
+            }
             StmtKind::ComputedGoto(expr) => {
                 let is_addr_of = matches!(expr.kind, ExprKind::AddrOf { .. });
                 let v = match self.check_maybe_void(expr)? {
@@ -11296,6 +11341,16 @@ impl Sema {
         }))
     }
 
+    fn note_capture(&mut self, obj: ObjId) {
+        if self
+            .current_func
+            .as_ref()
+            .is_some_and(|(func, _)| *func != self.info.objs()[obj].owner())
+        {
+            self.info.capture(obj);
+        }
+    }
+
     fn check_ident(&mut self, ident: &str, span: Span) -> Result<CheckedPlace> {
         if let Some(place) = self.func_name_place(ident, span.clone())? {
             return Ok(place);
@@ -11326,10 +11381,10 @@ impl Sema {
             // A designator's place is the dereferenced address of the
             // function, so `&f`, `*f`, and decay need no case of their own.
             ScopeEntry::Func { id, ref ty } => {
-                if !self.unevaluated && self.info.funcs()[id].nested_parent.is_some() {
-                    if self.in_static_initializer {
-                        return Err(span.into_error(anyhow!("initializer element is not constant")));
-                    }
+                if !self.unevaluated
+                    && !self.in_static_initializer
+                    && self.info.funcs()[id].nested_parent.is_some()
+                {
                     self.info.func_mut(id).nested_addr_taken = true;
                 }
                 Ok(CheckedPlace {
@@ -11343,13 +11398,7 @@ impl Sema {
                 })
             }
             ScopeEntry::Obj(obj_id) => {
-                if self
-                    .current_func
-                    .as_ref()
-                    .is_some_and(|(func, _)| *func != self.info.objs()[obj_id].owner())
-                {
-                    self.info.capture(obj_id);
-                }
+                self.note_capture(obj_id);
                 let ty = PlaceTy::from_object(&self.qual_objs[&obj_id]);
                 let register = self.register_objs.contains(&obj_id);
                 Ok(CheckedPlace {
@@ -11628,8 +11677,7 @@ impl Sema {
             self.deferred_symbols.push((id, ".Lcl".to_owned()));
             let array = matches!(ty.unqual_top(), CType::Array(..));
             self.info.set_static_layout(id, Some(layout), array);
-            let statics = self.info.statics();
-            let image = static_image(layout.size, stores, statics, span)?;
+            let image = static_image(layout.size, stores, &self.info, span)?;
             self.info.define_static(id, image);
             if storage.constexpr {
                 self.constexpr_cls.insert(id);
@@ -13158,6 +13206,7 @@ impl Sema {
         let ulong = ScalarTy::Int(IntTy::ULong);
         let remaining =
             |this: &mut Self, elem: &CType, bound: ObjId, index: i128| -> Option<ValExpr> {
+                this.note_capture(bound);
                 let count = ValExpr::load(Place::local(bound), ulong, span.clone());
                 let elem_size = if elem.is_runtime_array() {
                     this.runtime_size(elem, span).ok()?
@@ -21179,6 +21228,13 @@ enum StaticConst {
 }
 
 impl StaticConst {
+    fn has_static_address(&self, info: &ProgramInfo) -> bool {
+        match self {
+            Self::Addr(RelocTarget::Func(id), _) => info.funcs()[*id].nested_parent.is_none(),
+            _ => true,
+        }
+    }
+
     fn truth(self) -> Option<bool> {
         match self {
             Self::Int(v) => Some(v != 0),
@@ -22087,9 +22143,10 @@ fn scalar_image(ty: ScalarTy, value: StaticConst) -> GlobalInit {
 fn static_image(
     size: u64,
     stores: Vec<(u64, InitValue)>,
-    statics: &IdTable<GlobalId, StaticObj>,
+    info: &ProgramInfo,
     span: &Span,
 ) -> Result<GlobalInit> {
+    let statics = info.statics();
     // Cap the PROGBITS image size of a nonzero-initialized object so a
     // pathological array cannot blow up the output object file on disk;
     // an all-zero mutable object lands in `.bss` as `Zero`.
@@ -22158,7 +22215,9 @@ fn static_image(
         // its two parts
         let parts = match value {
             InitValue::Scalar(v) => {
-                let value = static_const(&v, statics).ok_or_else(|| not_constant(v.span()))?;
+                let value = static_const(&v, statics)
+                    .filter(|value| value.has_static_address(info))
+                    .ok_or_else(|| not_constant(v.span()))?;
                 vec![(offset, v.ty(), value)]
             }
             InitValue::Agg(a) => match static_complex(&a, statics) {

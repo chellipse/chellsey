@@ -34,8 +34,19 @@ static void sort_and_print(int direction) {
     printf("%d %d %d %d %d\n", called, values[0], values[1], values[2], values[3]);
 }
 
+static int recurse(int depth, int (*parent)(int)) {
+    int add(int value) {
+        return depth + value;
+    }
+
+    if (depth == 0)
+        return parent(10) + add(20);
+    return recurse(depth - 1, add);
+}
+
 int main(void) {
     sort_and_print(1);
     sort_and_print(-1);
+    printf("%d\n", recurse(3, NULL));
     return 0;
 }

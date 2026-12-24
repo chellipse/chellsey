@@ -2503,7 +2503,12 @@ impl Parser {
             ExtDeclKind::EnumDecl(spec, attrs) => (StmtKind::EnumDecl(spec), attrs),
             ExtDeclKind::Decl(decls, aligns) => (StmtKind::Decl(decls, aligns), Vec::new()),
             ExtDeclKind::FuncDef { header, body, .. } => (
-                StmtKind::NestedFunc { header: Box::new(header), body: Box::new(body) },
+                StmtKind::NestedFunc {
+                    header: Box::new(header),
+                    body: Box::new(body),
+                    extension: self.extension > 0
+                        || self.tokens[lo].kind == TokenKind::Kw(Kw::extension),
+                },
                 Vec::new(),
             ),
             _ => unreachable!("declaration or function definition"),

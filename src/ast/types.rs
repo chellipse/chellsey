@@ -1952,6 +1952,7 @@ pub enum StmtKind {
     NestedFunc {
         header: Box<FuncHeader>,
         body: Box<Stmt>,
+        extension: bool,
     },
     ComputedGoto(Expr),
     // N3220 6.8.1–6.8.2: block labels stand alone; a labeled statement

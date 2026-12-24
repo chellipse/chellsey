@@ -452,12 +452,13 @@ def check_diagnostics(
             case = Path(tmp) / f"case{i}.c"
             case.write_text(program)
             std = std_flags(program)
+            extra = program_flags(program)
             hdr(f"case {i} ({kind}: {want})" + (f" [{std[0]}]" if std else ""))
             print(f"  {first_code_line(program)}")
             problems = []
 
             ours = run_bounded(
-                [*our_cmd, *std, str(case), "-o", str(Path(tmp) / "case.o")],
+                [*our_cmd, *std, *extra, str(case), "-o", str(Path(tmp) / "case.o")],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             )
             # A rejection is exactly exit status 1 — what the driver returns
@@ -484,7 +485,7 @@ def check_diagnostics(
             else:
                 flags = [*(std or ["-std=c23"]), "-pedantic-errors"] if kind == "error" else std
                 ref = run_ref_bounded(
-                    [refcc, *refcc_flags, *flags, "-fsyntax-only", str(case)],
+                    [refcc, *refcc_flags, *flags, *extra, "-fsyntax-only", str(case)],
                     desc=f"gcc cross-check case {i}",
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 )
@@ -676,15 +677,16 @@ class Matrix:
         `error:` case under -pedantic-errors, a `tbd:` case plain."""
         std = f"-std={mode}"
         pedantic = ["-pedantic-errors"] if kind == "error" else []
+        extra = program_flags(path.read_text())
         cells = {}
         for name, (cc, flags) in self.refs.items():
             p = self.compile(
-                [cc, *flags, std, *pedantic, "-fsyntax-only", str(path)], retry_ref=True
+                [cc, *flags, std, *pedantic, *extra, "-fsyntax-only", str(path)], retry_ref=True
             )
             outcome, diag = compile_outcome(p)
             cells[name] = {"verdict": outcome, "diag": diag}
         obj = self.fresh(CRATE_NAME) / "case.o"
-        p = self.compile([*self.our_cmd, std, str(path), "-o", str(obj)])
+        p = self.compile([*self.our_cmd, std, *extra, str(path), "-o", str(obj)])
         outcome, diag = compile_outcome(p)
         expected = want in ANSI.sub("", p.stderr.decode(errors="replace"))
         cells[CRATE_NAME] = {"verdict": outcome, "diag": diag, "expected_text": expected}

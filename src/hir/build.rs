@@ -927,7 +927,7 @@ impl<'a> FnGen<'a> {
             } else {
                 self.place_addr(items, &HirPlace::Slot(self.local_slots[obj]), span)
             };
-            let sig = lower_sig(&cleanup.sig);
+            let mut sig = lower_sig(&cleanup.sig);
             let dst = sig.ret.map(|_| self.new_temp());
             let arg = match sig.params.first() {
                 Some(p) if p.ty().is_agg() => {
@@ -952,10 +952,15 @@ impl<'a> FnGen<'a> {
             } else {
                 Vec::new()
             };
+            let mut args = vec![arg];
+            if let Some(parent) = self.checked_funcs[cleanup.func].nested_parent {
+                sig.params.insert(0, AbiParam::static_chain());
+                args.insert(0, self.lexical_frame(items, parent, span));
+            }
             let callee = Callee::Direct(self.func_symbols[cleanup.func], sig);
             self.emit(
                 items,
-                InstKind::Call { dst, callee, args: vec![arg], varargs, forward_varargs: false },
+                InstKind::Call { dst, callee, args, varargs, forward_varargs: false },
                 span,
             );
         }
