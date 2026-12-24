@@ -114,7 +114,7 @@
 #ifndef BOOL_WIDTH
 #define BOOL_WIDTH 1
 #endif
-/* BITINT_MAXWIDTH stays undefined until _BitInt(N) is implemented. */
+/* 128 for now; gcc's is 65535. */
 #ifdef __BITINT_MAXWIDTH__
 #ifndef BITINT_MAXWIDTH
 #define BITINT_MAXWIDTH __BITINT_MAXWIDTH__

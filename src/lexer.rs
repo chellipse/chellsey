@@ -1070,12 +1070,15 @@ mod tests {
                     );
                 }
             }
-            // wb in every valid order/case: still rejected (TBD), not junk
+            // wb in every valid order/case
             for wb in ["wb", "WB"] {
                 for s in [format!("1{u}{wb}"), format!("1{wb}{u}")] {
                     assert!(
-                        tokenize(&s)[0].promote(LangMode::default()).is_err(),
-                        "`{s}` is TBD"
+                        matches!(
+                            lex_str(&s)[0].kind,
+                            TokenKind::BitIntConst { value: 1, unsigned: true, overflow: false }
+                        ),
+                        "`{s}` should be an unsigned `wb` constant"
                     );
                 }
             }
@@ -1086,9 +1089,7 @@ mod tests {
     fn promote_rejects_invalid() {
         for src in [
             "09", "0128", "0x", "0b", "0b2", "1e", "1e+", "123abc", "1ULLULL", "1lL", "1.0.0f",
-            "1.2.3", "0x1.8", "0x1p", "1wb2", "1uwbu", r"'\777'",
-            // valid C23, but `_BitInt` is TBD — must error, not demote to int
-            "1wb", "1uwb", "0x1Fwb",
+            "1.2.3", "0x1.8", "0x1p", "1wb2", "1uwbu", r"'\777'", "1wbi", "1iwb",
         ] {
             let pp = tokenize(src);
             assert_eq!(pp.len(), 1, "{src} should be one pp-token");

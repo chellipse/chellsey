@@ -725,11 +725,15 @@ pub enum IntTy {
     ULongLong,
     Int128,
     UInt128,
-    // Minimal bit-precise integer type (width in 1..=127): used for C23
-    // `auto` inferred from a non-standard-width bit-field (matching GCC)
-    // and designed to be reused by `_BitInt(N)` (N <= 128).
-    BitPrecise { width: u16, signed: bool },
+    // An N-bit integer type: `_BitInt(N)` / `unsigned _BitInt(N)` when
+    // `bitint` (N3220 6.2.5p6, N <= 128 so far), else gcc's type of a
+    // non-standard-width bit-field (what C23 `auto` infers from one, width
+    // 1..=127), which unlike `_BitInt` undergoes the integer promotions
+    BitPrecise { width: u16, signed: bool, bitint: bool },
 }
+
+/// `BITINT_MAXWIDTH` (N3220 5.2.4.2.1): the widest `_BitInt(N)` supported.
+pub const BITINT_MAXWIDTH: u16 = 128;
 
 // The target's data model, x86-64 System V (LP64): every target-dependent
 // fact about the C types derives from these, `IntTy::bits`, and
@@ -751,24 +755,27 @@ pub const UINT128_T: &str = "__uint128_t";
 pub const MAX_OBJECT_SIZE: u64 = i64::MAX as u64;
 
 impl IntTy {
-    /// The integer conversion rank (6.3.1.1p1), independent of width.
-    pub fn rank(self) -> u8 {
-        match self {
-            IntTy::Bool => 0,
-            IntTy::Char | IntTy::SChar | IntTy::UChar => 1,
-            IntTy::Short | IntTy::UShort => 2,
-            IntTy::Int | IntTy::UInt => 3,
-            IntTy::Long | IntTy::ULong => 4,
-            IntTy::LongLong | IntTy::ULongLong => 5,
-            IntTy::Int128 | IntTy::UInt128 => 6,
-            IntTy::BitPrecise { width, .. } => match width {
-                1..=8 => 1,
-                9..=31 => 2,
-                32 => 3,
-                33..=64 => 4,
-                _ => 6,
-            },
-        }
+    /// The integer conversion rank (6.3.1.1p1), as an ordering key: wider
+    /// precision ranks higher, and a standard type outranks a bit-precise
+    /// one of the same width (`long long` outranks `long`, `__int128` any
+    /// `_BitInt(128)`, as in gcc).
+    pub fn rank(self) -> u32 {
+        let sub = match self {
+            IntTy::BitPrecise { .. } => 1,
+            IntTy::LongLong | IntTy::ULongLong => 3,
+            _ => 2,
+        };
+        4 * self.precision() + sub
+    }
+
+    /// Whether this is `_BitInt(N)` or `unsigned _BitInt(N)`.
+    pub fn is_bitint(self) -> bool {
+        matches!(self, IntTy::BitPrecise { bitint: true, .. })
+    }
+
+    /// `_BitInt(width)` (`signed`) or `unsigned _BitInt(width)`.
+    pub fn bitint(width: u16, signed: bool) -> IntTy {
+        IntTy::BitPrecise { width, signed, bitint: true }
     }
 
     pub fn is_signed(self) -> bool {
@@ -806,13 +813,11 @@ impl IntTy {
                 33..=64 => 64,
                 _ => 128,
             },
-            _ => match self.rank() {
-                0 | 1 => 8,
-                2 => 16,
-                3 => 32,
-                4 | 5 => 64,
-                _ => 128,
-            },
+            IntTy::Bool | IntTy::Char | IntTy::SChar | IntTy::UChar => 8,
+            IntTy::Short | IntTy::UShort => 16,
+            IntTy::Int | IntTy::UInt => 32,
+            IntTy::Long | IntTy::ULong | IntTy::LongLong | IntTy::ULongLong => 64,
+            IntTy::Int128 | IntTy::UInt128 => 128,
         }
     }
 
@@ -825,7 +830,9 @@ impl IntTy {
             IntTy::Long => IntTy::ULong,
             IntTy::LongLong => IntTy::ULongLong,
             IntTy::Int128 => IntTy::UInt128,
-            IntTy::BitPrecise { width, .. } => IntTy::BitPrecise { width, signed: false },
+            IntTy::BitPrecise { width, bitint, .. } => {
+                IntTy::BitPrecise { width, signed: false, bitint }
+            }
             unsigned => unsigned,
         }
     }
@@ -916,7 +923,7 @@ impl IntTy {
     /// 128-bit form (sign-extended for signed types, zero-extended for
     /// unsigned types).
     pub fn wrap_const(self, v: i128) -> i128 {
-        if let IntTy::BitPrecise { width, signed } = self {
+        if let IntTy::BitPrecise { width, signed, .. } = self {
             let shift = 128 - u32::from(width);
             return if signed {
                 (v << shift) >> shift
@@ -939,8 +946,10 @@ impl IntTy {
 
     /// The integer promotions (6.3.1.1p2): a type of rank below `int`
     /// becomes `int` if that holds all its values, else `unsigned int`.
+    /// `_BitInt` types are exempt.
     pub fn promote(self) -> IntTy {
         match self {
+            IntTy::BitPrecise { bitint: true, .. } => self,
             IntTy::BitPrecise { width, .. } if width < 32 => IntTy::Int,
             IntTy::BitPrecise { .. } => self,
             _ if self.rank() >= IntTy::Int.rank() => self,
@@ -957,27 +966,6 @@ impl IntTy {
     /// is `unsigned long long`).
     pub fn usual_arith(a: IntTy, b: IntTy) -> IntTy {
         let (a, b) = (a.promote(), b.promote());
-        match (a, b) {
-            (
-                IntTy::BitPrecise { width: wa, signed: sa },
-                IntTy::BitPrecise { width: wb, signed: sb },
-            ) => {
-                if sa == sb {
-                    return if wa >= wb { a } else { b };
-                }
-                let (s, u) = if sa { (a, b) } else { (b, a) };
-                return if u.precision() >= s.precision() { u } else { s };
-            }
-            (bp @ IntTy::BitPrecise { width, .. }, std)
-            | (std, bp @ IntTy::BitPrecise { width, .. }) => {
-                return if u32::from(width) > std.bits() {
-                    bp
-                } else {
-                    std
-                };
-            }
-            _ => {}
-        }
         if a.is_signed() == b.is_signed() {
             return if a.rank() >= b.rank() { a } else { b };
         }
@@ -997,7 +985,9 @@ impl IntTy {
     /// byte must already be 0 or 1 — an ABI guarantee — as nothing computes
     /// in `bool`.)
     pub fn wrap(self) -> Conv {
-        if let IntTy::BitPrecise { width, signed } = self {
+        if let IntTy::BitPrecise { width, signed, .. } = self
+            && u32::from(width) != self.bits()
+        {
             return Conv::BitMask { width, signed };
         }
         match (self.bits(), self.is_signed()) {
@@ -1078,6 +1068,8 @@ impl CType {
         let mut layout = match self.unqual_top() {
             CType::Void | CType::Func(_) | CType::Array(_, None) | CType::Vla(..) => return None,
             CType::Nullptr => scalar(8)?,
+            // psABI: a `_BitInt(N)` past 64 bits is an array of 8-byte limbs
+            CType::Int(i) if i.is_bitint() && i.bits() > 64 => Layout { size: 16, align: 8 },
             CType::Int(i) => scalar(u64::from(i.bits() / 8))?,
             CType::Float | CType::Float32 => scalar(4)?,
             CType::Double | CType::Float64 | CType::Float32x | CType::Ptr(_) => scalar(8)?,
@@ -1527,7 +1519,13 @@ impl fmt::Display for IntTy {
             IntTy::ULongLong => "unsigned long long",
             IntTy::Int128 => "__int128",
             IntTy::UInt128 => "unsigned __int128",
-            IntTy::BitPrecise { width, signed } => {
+            IntTy::BitPrecise { width, signed: true, bitint: true } => {
+                return write!(f, "_BitInt({width})");
+            }
+            IntTy::BitPrecise { width, signed: false, bitint: true } => {
+                return write!(f, "unsigned _BitInt({width})");
+            }
+            IntTy::BitPrecise { width, signed, bitint: false } => {
                 return write!(f, "{}:{width}", if *signed { "signed" } else { "unsigned" });
             }
         })
@@ -1779,6 +1777,7 @@ pub enum ParsedBase {
     Record { quals: Quals, spec: Rc<RecordSpec> },
     Enum { quals: Quals, spec: Rc<EnumSpec> },
     Typeof { quals: Quals, spec: Rc<TypeofSpec> },
+    BitInt { quals: Quals, spec: Rc<BitIntSpec> },
     AtomicSpec { quals: Quals, spec: Rc<AtomicSpec> },
     AtomicQual { quals: Quals, base: Box<ParsedBase> },
     Auto(Quals),
@@ -1796,6 +1795,15 @@ pub struct TypeofSpec {
 pub enum TypeofOperand {
     Type(ParsedType),
     Expr(Expr),
+}
+
+/// `_BitInt ( width )` (6.7.3.1), `signed` unless `unsigned` joined it;
+/// sema evaluates and checks the width.
+#[derive(Debug)]
+pub struct BitIntSpec {
+    pub width: Expr,
+    pub signed: bool,
+    pub span: Span,
 }
 
 #[derive(Debug)]
@@ -2223,7 +2231,7 @@ pub enum ExprKind {
     // GNU `&&label`; `id` is a parser-assigned occurrence id (see
     // `LabelKind::Named`)
     LabelAddr { name: String, id: u32 },
-    IntLit { value: u64, ty: IntTy },
+    IntLit { value: u128, ty: IntTy },
     // a floating constant: `ty` is `Float` or `Double`, `value` exact in it
     FloatLit { value: f64, ty: CType },
     // a plain string literal's decoded bytes, adjacent literals already
@@ -2495,12 +2503,23 @@ pub fn int_lit(value: u64, suf: IntSuf, decimal: bool) -> (ExprKind, bool) {
         });
     // `value` is a `u64`, so every 128-bit candidate can represent it
     // (and `range()` does not cover those types).
-    if let Some(ty) = cands.find(|t| t.bits() > 64 || value as i128 <= t.range().1) {
-        let warned = decimal && !suf.unsigned && ty == IntTy::Int128;
-        (ExprKind::IntLit { value, ty }, warned)
+    let ty = cands.find(|t| t.bits() > 64 || value as i128 <= t.range().1);
+    let warned = ty.is_none_or(|ty| decimal && !suf.unsigned && ty == IntTy::Int128);
+    let ty = ty.unwrap_or(IntTy::ULongLong);
+    (ExprKind::IntLit { value: u128::from(value), ty }, warned)
+}
+
+/// The type of a `wb`/`uwb` constant (6.4.4.1p6): the narrowest
+/// `_BitInt(N)` (`N >= 2`) or `unsigned _BitInt(N)` (`N >= 1`) holding
+/// `value`, `None` past `BITINT_MAXWIDTH`.
+pub fn bitint_lit_ty(value: u128, unsigned: bool) -> Option<IntTy> {
+    let bits = 128 - value.leading_zeros() as u16;
+    let width = if unsigned {
+        bits.max(1)
     } else {
-        (ExprKind::IntLit { value, ty: IntTy::ULongLong }, true)
-    }
+        (bits + 1).max(2)
+    };
+    (width <= BITINT_MAXWIDTH).then(|| IntTy::bitint(width, !unsigned))
 }
 
 #[cfg(test)]

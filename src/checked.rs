@@ -169,7 +169,7 @@ impl ScalarTy {
             (false, true) => {
                 // On x86-64 GCC, casting a 64-bit pointer to 128-bit integer sign-extends it.
                 let signed = matches!(self, Self::Ptr) || self.is_signed();
-                if let Self::Int(t @ IntTy::BitPrecise { width, signed: to_signed }) = to
+                if let Self::Int(t @ IntTy::BitPrecise { width, signed: to_signed, .. }) = to
                     && !matches!(self, Self::Int(f) if t.holds(f))
                 {
                     return Conv::Widen128Mask { src_signed: signed, width, signed: to_signed };

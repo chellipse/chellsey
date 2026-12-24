@@ -1859,6 +1859,43 @@ fn nodiscard_warns_on_discarded_calls() {
 }
 
 #[test]
+fn bitint_before_c23_is_pedantic_only() {
+    let s = Scratch::new("bitintpedantic");
+    s.write(
+        "a.c",
+        "_BitInt(8) x = 1wb;\nint main(void) { return (int)x - 1; }\n",
+    );
+    let run = |std: &str, pedantic: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chellsey"));
+        cmd.current_dir(&s.0).args([std, "-c", "a.c", "-o", "a.o"]);
+        if pedantic {
+            cmd.arg("-pedantic-errors");
+        }
+        cmd.output().expect("execute compiler")
+    };
+    for std in ["-std=gnu17", "-std=c17"] {
+        assert!(run(std, false).status.success(), "{std}");
+        let out = run(std, true);
+        assert!(!out.status.success(), "{std}");
+        let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        assert!(
+            err.contains("ISO C does not support `_BitInt(8)` before C23"),
+            "{err}"
+        );
+        assert!(
+            err.contains("ISO C does not support literal `wb` suffixes before C23"),
+            "{err}"
+        );
+    }
+    let out = run("-std=c23", true);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn alignof_expression_is_pedantic_only() {
     let s = Scratch::new("alignofexpr");
     s.write("a.c", "int main(void) { return (int)_Alignof(1); }\n");

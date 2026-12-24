@@ -2338,13 +2338,13 @@ impl<'a> FnGen<'a> {
                 } else {
                     i128::from(c as u64)
                 };
-                return Value::I128Const(IntTy::BitPrecise { width, signed }.wrap_const(wide));
+                return Value::I128Const(IntTy::bitint(width, signed).wrap_const(wide));
             }
             (Value::Const(c), _) => return Value::Const(conv.apply(c)),
             (Value::I128Const(c), Conv::Keep) => return Value::I128Const(c),
             (Value::I128Const(c), Conv::Test) => return Value::Const(i64::from(c != 0)),
             (Value::I128Const(c), Conv::BitMask { width, signed }) => {
-                return Value::I128Const(IntTy::BitPrecise { width, signed }.wrap_const(c));
+                return Value::I128Const(IntTy::bitint(width, signed).wrap_const(c));
             }
             (Value::I128Const(c), Conv::Trunc64(None)) => return Value::Const(c as i64),
             (Value::I128Const(c), Conv::Trunc64(Some(kind))) => {

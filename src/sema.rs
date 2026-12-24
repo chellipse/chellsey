@@ -3641,7 +3641,7 @@ impl Sema {
             };
         }
         let target_int = if let Some(bf) = bits {
-            Some(IntTy::BitPrecise { width: bf.width as u16, signed: bf.signed })
+            Some(IntTy::BitPrecise { width: bf.width as u16, signed: bf.signed, bitint: false })
         } else {
             match dst_ty.unqual_top() {
                 CType::Int(i) => Some(*i),
@@ -5748,6 +5748,10 @@ impl Sema {
                 let ty = self.resolve_typeof(&spec)?;
                 Ok(qualify_typedef(quals, ty))
             }
+            ParsedBase::BitInt { quals, spec } => {
+                let ty = self.resolve_bitint(&spec)?;
+                Ok(CType::qualified(quals, CType::Int(ty)))
+            }
             ParsedBase::AtomicSpec { quals, spec } => {
                 let atomic_ty = if let Some(cached) = self.atomic_specs.get(&spec.id) {
                     cached.clone()
@@ -5779,6 +5783,43 @@ impl Sema {
                 .clone()
                 .into_error(anyhow!("`__auto_type` type inference is not allowed here"))),
         }
+    }
+
+    // `_BitInt(N)`: N is an integer constant expression of at least 1
+    // (unsigned) or 2 (signed) and at most `BITINT_MAXWIDTH` (6.7.3.1p2).
+    fn resolve_bitint(&mut self, spec: &ast::BitIntSpec) -> Result<IntTy> {
+        let checked = self.check_unevaluated_val(spec.width.clone())?;
+        let err = |msg: String| Err(spec.span.clone().into_error(anyhow!("{msg}")));
+        let (Some(_), Some(n)) = (checked.scalar_ty().int(), checked.const_val.into_ice()?) else {
+            return err("`_BitInt` argument is not an integer constant expression".into());
+        };
+        if n < 1 {
+            return err(format!(
+                "`_BitInt` argument `{n}` is not a positive integer constant expression"
+            ));
+        }
+        if n < 2 && spec.signed {
+            return err("`signed _BitInt` argument must be at least 2".into());
+        }
+        if n > 65535 {
+            return err(format!(
+                "`_BitInt` argument `{n}` is larger than `BITINT_MAXWIDTH`"
+            ));
+        }
+        if n > i128::from(ast::BITINT_MAXWIDTH) {
+            return err(format!(
+                "`_BitInt({n})` wider than {} bits is not yet supported (TBD)",
+                ast::BITINT_MAXWIDTH
+            ));
+        }
+        let ty = IntTy::bitint(n as u16, spec.signed);
+        if self.mode.std < Std::C23 {
+            self.warn_pedantic(
+                spec.span.clone(),
+                format!("ISO C does not support `{ty}` before C23"),
+            );
+        }
+        Ok(ty)
     }
 
     fn resolve_typeof(&mut self, spec: &ast::TypeofSpec) -> Result<CType> {
@@ -12248,7 +12289,13 @@ impl Sema {
                 Ok(CheckedOptVal::Val(CheckedVal::ptr(val, CType::Void, false)))
             }
             ExprKind::IntLit { value, ty } => {
-                let v = i128::from(value);
+                if ty.is_bitint() && self.mode.std < Std::C23 {
+                    self.warn_pedantic(
+                        span.clone(),
+                        "ISO C does not support literal `wb` suffixes before C23",
+                    );
+                }
+                let v = value as i128;
                 Ok(CheckedOptVal::Val(CheckedVal::int(
                     ValExpr::int_lit(v, ty, span),
                     ConstVal::Known(v),
@@ -18463,8 +18510,8 @@ impl Sema {
                     IntTy::LongLong | IntTy::ULongLong => IntTy::LongLong,
                     IntTy::Int128 | IntTy::UInt128 => IntTy::Int128,
                     IntTy::Bool => IntTy::SChar,
-                    IntTy::BitPrecise { width, .. } => {
-                        IntTy::BitPrecise { width: *width, signed: true }
+                    IntTy::BitPrecise { width, bitint, .. } => {
+                        IntTy::BitPrecise { width: *width, signed: true, bitint: *bitint }
                     }
                 }),
                 _ => return Err(invalid()),
@@ -20054,6 +20101,7 @@ fn type_mentions(ty: &ParsedType, name: &str) -> bool {
             ast::TypeofOperand::Type(ty) => type_mentions(ty, name),
             ast::TypeofOperand::Expr(expr) => expr_mentions(expr, name),
         },
+        ParsedBase::BitInt { spec, .. } => expr_mentions(&spec.width, name),
         _ => false,
     };
     base_mentions
@@ -21328,7 +21376,11 @@ fn inferred_auto_type(
     } else if let CheckedOptVal::Val(v) = init
         && let Some(narrow) = v.bit_field
     {
-        ty = CType::Int(IntTy::BitPrecise { width: narrow.width as u16, signed: narrow.signed });
+        ty = CType::Int(IntTy::BitPrecise {
+            width: narrow.width as u16,
+            signed: narrow.signed,
+            bitint: false,
+        });
     }
     Ok(CType::qualified(quals, ty))
 }

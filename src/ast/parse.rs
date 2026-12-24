@@ -1215,7 +1215,7 @@ impl Parser {
     /// Fold a specifier run (`unsigned long int`, `long long`, ...) into one
     /// canonical `CType` (FE-13). Order is free (6.7.2p2: `int long unsigned`
     /// is legal), so the run is gathered into counts first and validated as a
-    /// combination. `_BitInt` and complex integer types are TBD.
+    /// combination.
     #[allow(clippy::type_complexity)]
     fn parse_type_specifiers(
         &mut self,
@@ -1229,8 +1229,11 @@ impl Parser {
         Vec<Attr>,
         Vec<AlignSpec>,
     )> {
-        // the base-type keyword, at most one of: void bool char int float double
+        // the base-type keyword, at most one of: void bool char int float
+        // double _BitInt
         let mut base: Option<Kw> = None;
+        // `_BitInt`'s width expression and the specifier's span
+        let mut bitint: Option<(Expr, Span)> = None;
         // an IEC 60559 `_FloatN` type name: recognised contextually (only
         // when it does not currently name a typedef, as glibc's headers
         // typedef these names for older compilers)
@@ -1344,6 +1347,21 @@ impl Parser {
                         return Err(self.error("two base types in one specifier run"));
                     }
                     base = Some(kw.clone());
+                }
+                // `_BitInt ( constant-expression )`, which `signed` or
+                // `unsigned` may join
+                Kw::_BitInt => {
+                    if base.is_some() {
+                        return Err(self.error("two base types in one specifier run"));
+                    }
+                    let lo = self.cursor;
+                    self.consume(1);
+                    self.consume_expect(TokenKind::Punct(Punct::LParen))?;
+                    let width = self.nested("expression", Self::parse_cond)?;
+                    self.consume_expect(TokenKind::Punct(Punct::RParen))?;
+                    base = Some(Kw::_BitInt);
+                    bitint = Some((width, self.spanned(lo)));
+                    continue;
                 }
                 Kw::signed | Kw::unsigned => {
                     if signed.is_some() {
@@ -1683,6 +1701,20 @@ impl Parser {
                 pedantic: true,
                 always: false,
             });
+        }
+        if let Some((width, span)) = bitint
+            && floatn.is_none()
+        {
+            for (other, present) in [("short", short), ("long", longs > 0), ("_Complex", complex)] {
+                if present {
+                    return Err(self.error(&format!(
+                        "both `{other}` and `_BitInt` in one specifier run"
+                    )));
+                }
+            }
+            let spec = Rc::new(BitIntSpec { width, signed: signed.unwrap_or(true), span });
+            let base = wrap_atomic(ParsedBase::BitInt { quals: Quals::NONE, spec });
+            return Ok((storage, func_specs, base, quals, attrs, aligns));
         }
         let ty = if let Some(f) = floatn {
             if base.is_some() || modified || has_auto || gnu_auto {
@@ -3185,6 +3217,17 @@ impl Parser {
                 }
                 Ok(Expr { kind, span })
             }
+            TokenKind::BitIntConst { value, unsigned, overflow } => {
+                self.consume(1);
+                let span = self.spanned(lo);
+                let ty = bitint_lit_ty(value, unsigned).filter(|_| !overflow);
+                let Some(ty) = ty else {
+                    return Err(span.into_error(anyhow!(
+                        "`wb` constant wider than {BITINT_MAXWIDTH} bits is not yet supported (TBD)"
+                    )));
+                };
+                Ok(Expr { kind: ExprKind::IntLit { value, ty }, span })
+            }
             // parentheses don't create a node — the inner expression's own span
             // stands in for the group.
             TokenKind::Punct(Punct::LParen) => {
@@ -3386,6 +3429,7 @@ impl Parser {
                     CharEnc::Utf32 => (u64::from(value as u32), IntTy::UInt),
                 };
                 self.consume(1);
+                let value = u128::from(value);
                 Ok(Expr { kind: ExprKind::IntLit { value, ty }, span: self.spanned(lo) })
             }
             // phase 6 already joined adjacent literals into this one token
@@ -3397,7 +3441,7 @@ impl Parser {
             TokenKind::Kw(kw @ (Kw::_true | Kw::_false)) => {
                 self.consume(1);
                 Ok(Expr {
-                    kind: ExprKind::IntLit { value: (kw == Kw::_true) as u64, ty: IntTy::Bool },
+                    kind: ExprKind::IntLit { value: (kw == Kw::_true) as u128, ty: IntTy::Bool },
                     span: self.spanned(lo),
                 })
             }
@@ -3626,6 +3670,7 @@ fn qualified_base(quals: Quals, base: ParsedBase) -> ParsedBase {
         ParsedBase::Record { spec, .. } => ParsedBase::Record { quals, spec },
         ParsedBase::Enum { spec, .. } => ParsedBase::Enum { quals, spec },
         ParsedBase::Typeof { spec, .. } => ParsedBase::Typeof { quals, spec },
+        ParsedBase::BitInt { spec, .. } => ParsedBase::BitInt { quals, spec },
         ParsedBase::AtomicSpec { spec, .. } => ParsedBase::AtomicSpec { quals, spec },
         ParsedBase::AtomicQual { base, .. } => ParsedBase::AtomicQual { quals, base },
         ParsedBase::Auto(_) => ParsedBase::Auto(quals),

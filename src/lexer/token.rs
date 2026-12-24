@@ -157,8 +157,7 @@ pub struct IntSuf {
 
 /// The length part of an integer-suffix (6.4.4.1) — the *minimum* type the
 /// constant gets; typing may still escalate by magnitude. Ordered so rank
-/// comparisons work. A `BitPrecise(u16)` variant slots in when `_BitInt`
-/// becomes real.
+/// comparisons work. (`wb` constants lex as `TokenKind::BitIntConst`.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IntLen {
     /// no length suffix
@@ -310,6 +309,13 @@ pub enum TokenKind {
         // value, so `value` here is the wrapped one.
         overflow: bool,
     },
+    // a `wb`/`uwb`-suffixed constant (6.4.4.1); `overflow`: its value does
+    // not fit in 128 bits
+    BitIntConst {
+        value: u128,
+        unsigned: bool,
+        overflow: bool,
+    },
     FloatConst {
         value: f64,
         suf: FloatSuf,
@@ -356,7 +362,7 @@ impl fmt::Display for TokenKind {
             Self::Kw(kw) => write!(f, "'{}'", kw.as_ref()),
             Self::Punct(punct) => write!(f, "'{}'", punct.as_ref()),
             Self::Ident { .. } => f.write_str("an identifier"),
-            Self::IntConst { .. } => f.write_str("an integer constant"),
+            Self::IntConst { .. } | Self::BitIntConst { .. } => f.write_str("an integer constant"),
             Self::FloatConst { .. }
             | Self::Float128Const { .. }
             | Self::Float16Const { .. }
@@ -569,8 +575,7 @@ impl PPToken {
     }
 
     /// Phase 7 (6.4.4.1 / 6.4.4.2): promote a pp-number into an integer or
-    /// floating constant token. `_BitInt` (`wb`) constants are rejected here
-    /// until downstream types model them.
+    /// floating constant token.
     fn convert_pp_number(&self) -> Result<TokenKind, Error> {
         match self.parse_pp_number()? {
             ParsedPPNumber::Int {
@@ -583,7 +588,10 @@ impl PPToken {
                 Ok(TokenKind::IntConst { value, suf: IntSuf { unsigned, len }, decimal, overflow })
             }
             ParsedPPNumber::Int { len: ParsedIntLen::BitInt, .. } => {
-                Err(self.err("`wb` (`_BitInt`) integer constants are TBD"))
+                unreachable!("`wb` constants parse as `ParsedPPNumber::BitInt`")
+            }
+            ParsedPPNumber::BitInt { value, unsigned, overflow } => {
+                Ok(TokenKind::BitIntConst { value, unsigned, overflow })
             }
             ParsedPPNumber::Float { value, suf } => Ok(TokenKind::FloatConst { value, suf }),
             ParsedPPNumber::Float128(bits) => Ok(TokenKind::Float128Const { bits }),
@@ -605,8 +613,9 @@ impl PPToken {
                         decimal,
                         overflow,
                     },
-                    ParsedPPNumber::Int { len: ParsedIntLen::BitInt, .. } => {
-                        return Err(self.err("`wb` (`_BitInt`) integer constants are TBD"));
+                    ParsedPPNumber::Int { len: ParsedIntLen::BitInt, .. }
+                    | ParsedPPNumber::BitInt { .. } => {
+                        unreachable!("`wb` constants have no imaginary form")
                     }
                     ParsedPPNumber::Float { value, suf } => TokenKind::FloatConst { value, suf },
                     ParsedPPNumber::Float128(bits) => TokenKind::Float128Const { bits },
@@ -627,6 +636,7 @@ impl PPToken {
     pub(crate) fn convert_pp_int(&self) -> Result<(u64, bool), Error> {
         match self.parse_pp_number()? {
             ParsedPPNumber::Int { value, unsigned, .. } => Ok((value, unsigned)),
+            ParsedPPNumber::BitInt { value, unsigned, .. } => Ok((value as u64, unsigned)),
             ParsedPPNumber::Float { .. }
             | ParsedPPNumber::Float128(_)
             | ParsedPPNumber::Float16(_)
@@ -691,17 +701,20 @@ impl PPToken {
 
     /// `s` is digits-then-suffix, radix prefix already stripped.
     fn convert_int(&self, s: &str, radix: u32) -> Result<ParsedPPNumber, Error> {
-        let mut value: u64 = 0;
-        let mut overflow = false;
+        // accumulated to 128 bits for `wb` constants; others wrap to 64
+        let mut wide: u128 = 0;
+        let mut wide_overflow = false;
         let mut end = 0;
         for (i, c) in s.char_indices() {
             let Some(d) = c.to_digit(radix) else { break };
-            let (v, mul_overflow) = value.overflowing_mul(radix as u64);
-            let (v, add_overflow) = v.overflowing_add(d as u64);
-            overflow |= mul_overflow || add_overflow;
-            value = v;
+            let (v, mul_overflow) = wide.overflowing_mul(u128::from(radix));
+            let (v, add_overflow) = v.overflowing_add(u128::from(d));
+            wide_overflow |= mul_overflow || add_overflow;
+            wide = v;
             end = i + c.len_utf8();
         }
+        let value = wide as u64;
+        let overflow = wide_overflow || wide > u128::from(u64::MAX);
         // an empty digit run is only valid for octal: `0` and e.g. `0U`
         // arrive here as "" after their leading `0` was taken as the prefix
         if end == 0 && radix != 8 {
@@ -720,7 +733,8 @@ impl PPToken {
                 );
             if !splits_pair {
                 let real = format!("{}{}", &suffix[..at], &suffix[at + 1..]);
-                if let Ok((unsigned, len)) = self.parse_int_suf(&real) {
+                // (gcc has no imaginary `wb` constant)
+                if let Ok((unsigned, len @ ParsedIntLen::Std(_))) = self.parse_int_suf(&real) {
                     let inner = ParsedPPNumber::Int {
                         value,
                         unsigned,
@@ -732,8 +746,14 @@ impl PPToken {
                 }
             }
         }
-        let (unsigned, len) = self.parse_int_suf(suffix)?;
-        Ok(ParsedPPNumber::Int { value, unsigned, len, decimal: radix == 10, overflow })
+        match self.parse_int_suf(suffix)? {
+            (unsigned, ParsedIntLen::BitInt) => {
+                Ok(ParsedPPNumber::BitInt { value: wide, unsigned, overflow: wide_overflow })
+            }
+            (unsigned, len) => {
+                Ok(ParsedPPNumber::Int { value, unsigned, len, decimal: radix == 10, overflow })
+            }
+        }
     }
 
     fn convert_float(&self, t: &str, hex: bool) -> Result<ParsedPPNumber, Error> {
@@ -1544,6 +1564,11 @@ enum ParsedPPNumber {
         unsigned: bool,
         len: ParsedIntLen,
         decimal: bool,
+        overflow: bool,
+    },
+    BitInt {
+        value: u128,
+        unsigned: bool,
         overflow: bool,
     },
     Float {
