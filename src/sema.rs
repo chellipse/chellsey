@@ -4418,22 +4418,31 @@ impl Sema {
 
     fn check_attrs_at(&mut self, attrs: &[ast::Attr], target: AttrTarget) -> Result<()> {
         for attr in attrs {
+            // gcc's `-pedantic-errors` rejects the constraint violations
+            // of `nodiscard` and `noreturn`, not an ignored `fallthrough`
             let misplaced = match attr.standard_name() {
                 Some("nodiscard") if !matches!(target, AttrTarget::Function | AttrTarget::Tag) => {
-                    Some(
+                    Some((
                         "`nodiscard` attribute can only be applied to functions or to structure, union or enumeration types",
-                    )
+                        true,
+                    ))
                 }
                 Some("noreturn" | "_Noreturn") if !matches!(target, AttrTarget::Function) => {
-                    Some("standard `noreturn` attribute can only be applied to functions")
+                    Some((
+                        "standard `noreturn` attribute can only be applied to functions",
+                        true,
+                    ))
                 }
-                Some("fallthrough") if !matches!(target, AttrTarget::NullStatement) => {
-                    Some("`fallthrough` attribute ignored outside a null statement")
-                }
+                Some("fallthrough") if !matches!(target, AttrTarget::NullStatement) => Some((
+                    "`fallthrough` attribute ignored outside a null statement",
+                    false,
+                )),
                 _ => None,
             };
-            if let Some(message) = misplaced {
-                self.warn(attr.span.clone(), message);
+            match misplaced {
+                Some((message, true)) => self.warn_always(attr.span.clone(), message),
+                Some((message, false)) => self.warn(attr.span.clone(), message),
+                None => {}
             }
             // `[[gnu::packed]]` is the GNU attribute too
             let gnu = attr.style == ast::AttrStyle::Gnu
@@ -10934,8 +10943,9 @@ impl Sema {
     }
 
     fn warn_pending_fallthrough(&mut self) {
+        // an error under `-pedantic-errors`, as gcc has it
         if let Some(span) = self.fallthrough_pending.take() {
-            self.warn(
+            self.warn_always(
                 span,
                 "`fallthrough` attribute must directly precede a `case` or `default` label",
             );

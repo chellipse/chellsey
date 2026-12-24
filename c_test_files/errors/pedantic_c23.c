@@ -50,3 +50,15 @@ int main(void) { return x != 1; }
 // flags: -pedantic-errors
 int x = _Generic(const int, int: 1, default: 0);
 int main(void) { return x; }
+// ---
+// error: `nodiscard` attribute can only be applied to functions
+// std: c23
+// flags: -pedantic-errors
+[[nodiscard]] int x;
+int main(void) { return x; }
+// ---
+// error: standard `noreturn` attribute can only be applied to functions
+// std: gnu23
+// flags: -pedantic-errors
+[[noreturn]] int x;
+int main(void) { return x; }
