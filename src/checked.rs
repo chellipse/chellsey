@@ -503,8 +503,9 @@ pub struct FuncSig {
     pub(crate) access: Vec<AccessAttr>,
     pub(crate) deallocators: Vec<(String, usize)>,
     // `nodiscard` / `warn_unused_result` from any declaration: the
-    // attribute name, for the discarded-call warning (sema).
-    pub(crate) nodiscard: Option<&'static str>,
+    // attribute name and optional `[[nodiscard("reason")]]` message,
+    // for the discarded-call warning (sema).
+    pub(crate) nodiscard: Option<(&'static str, Option<String>)>,
     pub(crate) format_arg_params: crate::types::FxHashSet<u32>,
     span: Span,
 }

@@ -3316,9 +3316,12 @@ impl Sema {
         }
     }
 
-    // `nodiscard` (either spelling) or `warn_unused_result` over a
-    // specifier run and declarator suffixes.
-    fn nodiscard_attr(attrs: &[ast::Attr], suffix: &[ast::Attr]) -> Option<&'static str> {
+    // `nodiscard` (either spelling, with optional reason string) or
+    // `warn_unused_result` over a specifier run and declarator suffixes.
+    fn nodiscard_attr(
+        attrs: &[ast::Attr],
+        suffix: &[ast::Attr],
+    ) -> Option<(&'static str, Option<String>)> {
         attrs.iter().chain(suffix).find_map(|attr| {
             // gcc ignores the `__attribute__((nodiscard))` spelling;
             // the standard and `gnu::` scoped forms are the ones that warn.
@@ -3326,9 +3329,13 @@ impl Sema {
                 && (attr.standard_name().is_some()
                     || matches!(attr.prefix.as_deref(), Some("gnu" | "__gnu__")))
             {
-                Some("nodiscard")
+                let msg = match &attr.args {
+                    ast::AttrArgs::StringLit(msg) => Some(msg.clone()),
+                    _ => None,
+                };
+                Some(("nodiscard", msg))
             } else if Self::is_gnu_attr(attr, "warn_unused_result") {
-                Some("warn_unused_result")
+                Some(("warn_unused_result", None))
             } else {
                 None
             }
@@ -4467,7 +4474,9 @@ impl Sema {
                     access.push(next);
                 }
             }
-            if Self::is_gnu_attr(attr, "noreturn") || attr.standard_name() == Some("noreturn") {
+            if Self::is_gnu_attr(attr, "noreturn")
+                || matches!(attr.standard_name(), Some("noreturn" | "_Noreturn"))
+            {
                 if readonly {
                     self.warn(
                         attr.span.clone(),
@@ -10578,16 +10587,21 @@ impl Sema {
                     _ => None,
                 };
                 let hit = name_id.and_then(|(owned, name)| match self.scopes.lookup(name) {
-                    Some(ScopeEntry::Func { id, .. }) => {
-                        self.info.funcs()[*id].nodiscard.map(|a| (owned, a))
-                    }
+                    Some(ScopeEntry::Func { id, .. }) => self.info.funcs()[*id]
+                        .nodiscard
+                        .as_ref()
+                        .map(|(a, msg)| (owned, *a, msg.clone())),
                     _ => None,
                 });
-                if let Some((name, attr)) = hit {
+                if let Some((name, attr, msg)) = hit {
+                    let suffix = match msg {
+                        Some(msg) => format!(": {msg}"),
+                        None => String::new(),
+                    };
                     self.warn(
                         expr.span.clone(),
                         format!(
-                            "ignoring return value of `{name}`, declared with attribute `{attr}`"
+                            "ignoring return value of `{name}`, declared with attribute `{attr}`{suffix}"
                         ),
                     );
                 }

@@ -1,6 +1,18 @@
-// error: `nodiscard` attribute does not take any arguments
+// error: expected string literal in `nodiscard` attribute
 [[nodiscard(1)]] int f(void) { return 0; }
 int main(void) { return f(); }
+// ---
+// error: expected string literal in `nodiscard` attribute
+[[nodiscard("a", "b")]] int f(void) { return 0; }
+int main(void) { return f(); }
+// ---
+// error: `_Noreturn` attribute does not take any arguments
+[[_Noreturn(1)]] void f(void);
+int main(void) { return 0; }
+// ---
+// error: `_Noreturn` attribute does not take any arguments
+[[___Noreturn__(1)]] void f(void);
+int main(void) { return 0; }
 // ---
 // error: `maybe_unused` attribute does not take any arguments
 int main(void) { [[maybe_unused(1)]] int x = 0; return x; }

@@ -1433,6 +1433,7 @@ pub fn is_standard_attr(name: &str) -> bool {
             | "maybe_unused"
             | "nodiscard"
             | "noreturn"
+            | "_Noreturn"
             | "unsequenced"
             | "reproducible"
     )

@@ -3916,6 +3916,8 @@ emb0
     && __has_c_attribute(fallthrough) == 202311L \
     && __has_c_attribute(maybe_unused) == 202311L \
     && __has_c_attribute(noreturn) == 202311L \
+    && __has_c_attribute(_Noreturn) == 202311L \
+    && __has_c_attribute(___Noreturn__) == 202311L \
     && __has_c_attribute(unsequenced) == 202311L \
     && __has_c_attribute(reproducible) == 202311L \
     && __has_c_attribute(gnu::unused) == 1 \

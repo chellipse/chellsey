@@ -375,10 +375,12 @@ impl Parser {
 
     fn parse_attr_name(&mut self) -> Result<String> {
         let tok = self.peek()?;
-        let TokenKind::Ident { value } = &tok.kind else {
-            return Err(self.error("expected an attribute name"));
+        let value = match &tok.kind {
+            TokenKind::Ident { value } => value.clone(),
+            // N3220 6.7.12.6: `_Noreturn` is both a keyword and a standard attribute name.
+            TokenKind::Kw(Kw::_Noreturn) => "_Noreturn".to_owned(),
+            _ => return Err(self.error("expected an attribute name")),
         };
-        let value = value.clone();
         self.consume(1);
         Ok(value)
     }
@@ -3505,8 +3507,8 @@ fn normalize_attr_name(name: String) -> String {
 
 /// The argument-clause constraints gcc enforces as errors (6.7.13.3): an
 /// empty clause must be omitted, the no-argument standard attributes take
-/// none, and `deprecated` takes at most one string literal. Unknown and
-/// vendor-scoped attributes take any balanced clause.
+/// none, and `deprecated`/`nodiscard` take at most one string literal.
+/// Unknown and vendor-scoped attributes take any balanced clause.
 fn check_attr_args(attr: &Attr) -> Result<()> {
     let err = |msg: String| attr.span.clone().into_error(anyhow!("{msg}"));
     if attr.style == AttrStyle::C23 && matches!(attr.args, AttrArgs::Empty) {
@@ -3516,10 +3518,10 @@ fn check_attr_args(attr: &Attr) -> Result<()> {
     }
     if let Some(name) = attr.standard_name() {
         return match (name, &attr.args) {
-            ("deprecated", AttrArgs::None | AttrArgs::StringLit(_)) => Ok(()),
-            ("deprecated", _) => Err(err(
-                "expected string literal in `deprecated` attribute".into()
-            )),
+            ("deprecated" | "nodiscard", AttrArgs::None | AttrArgs::StringLit(_)) => Ok(()),
+            ("deprecated" | "nodiscard", _) => Err(err(format!(
+                "expected string literal in `{name}` attribute"
+            ))),
             (_, AttrArgs::None) => Ok(()),
             (_, _) => Err(err(format!(
                 "`{name}` attribute does not take any arguments"

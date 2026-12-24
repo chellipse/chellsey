@@ -1802,17 +1802,22 @@ fn nodiscard_warns_on_discarded_calls() {
     s.write(
         "n.c",
         "[[nodiscard]] int f(void);\n\
+         [[nodiscard(\"check error\")]] int h(void);\n\
+         [[_Noreturn]] void bad_nr(void) { return; }\n\
          __attribute__((warn_unused_result)) int g(void);\n\
          void t(void) {\n\
          \tf();\n\
+         \th();\n\
          \tg();\n\
          \t(void)f();\n\
+         \t(void)h();\n\
          \tint x = g();\n\
          \t(void)x;\n\
          }\n\
          int f(void) { return 0; }\n\
+         int h(void) { return 0; }\n\
          int g(void) { return 0; }\n\
-         int main(void) { t(); return f() + g(); }\n",
+         int main(void) { t(); return f() + g() + h(); }\n",
     );
     let out = Command::new(env!("CARGO_BIN_EXE_chellsey"))
         .current_dir(&s.0)
@@ -1832,7 +1837,21 @@ fn nodiscard_warns_on_discarded_calls() {
         "{err}"
     );
     assert_eq!(
+        err.matches(
+            "ignoring return value of `h`, declared with attribute `nodiscard`: check error"
+        )
+        .count(),
+        1,
+        "{err}"
+    );
+    assert_eq!(
         err.matches("ignoring return value of `g`, declared with attribute `warn_unused_result`")
+            .count(),
+        1,
+        "{err}"
+    );
+    assert_eq!(
+        err.matches("function declared `noreturn` has a return statement")
             .count(),
         1,
         "{err}"
