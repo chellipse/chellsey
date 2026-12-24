@@ -16147,7 +16147,11 @@ impl Sema {
                         float_ctype(float_common(t.scalar_ty(), v.scalar_ty()))
                     }
                     (ValTy::Ptr(lp), ValTy::Ptr(rp)) => {
-                        if let Some(common) = lp.common(rp) {
+                        if t.is_nullptr() && v.is_nullptr() {
+                            // N3220 6.5.16p6: if both operands have type `nullptr_t`,
+                            // the result has type `nullptr_t`.
+                            CType::Nullptr
+                        } else if let Some(common) = lp.common(rp) {
                             CType::Ptr(Box::new(common))
                         } else if matches!(lp.unqual_top(), CType::Void)
                             || matches!(rp.unqual_top(), CType::Void)

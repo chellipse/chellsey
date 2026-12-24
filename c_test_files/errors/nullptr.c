@@ -39,3 +39,9 @@ int main(void) { int a[nullptr]; return 0; }
 // ---
 // error: case label is not an integer constant expression
 int main(void) { switch (1) { case nullptr: return 1; } return 0; }
+// ---
+// error: invalid type argument of unary `*` (have `nullptr_t`)
+int main(void) { return *(1 ? nullptr : nullptr); }
+// ---
+// error: comparison of incompatible types `nullptr_t` and `nullptr_t`
+int main(void) { return (1 ? nullptr : nullptr) < (0 ? nullptr : nullptr); }
