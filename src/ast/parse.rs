@@ -1306,7 +1306,6 @@ impl Parser {
                     && signed.is_none()
                     && !short
                     && longs == 0
-                    && !complex
                     && !has_auto
                     && let Some(fty) = floatn_base(value)
                 {
@@ -1686,7 +1685,7 @@ impl Parser {
             });
         }
         let ty = if let Some(f) = floatn {
-            if modified || has_auto || gnu_auto {
+            if base.is_some() || modified || has_auto || gnu_auto {
                 return Err(self.error("invalid type specifier combination"));
             }
             f
