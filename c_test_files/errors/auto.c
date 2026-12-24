@@ -76,4 +76,19 @@ int main(void) { auto auto x = 1; return x; }
 // error: multiple storage classes in one declaration
 // std: c23
 int main(void) { typedef auto x = 1; return 0; }
-
+// ---
+// error: tag defined in `auto` initializer
+// std: c23
+void f(void) { auto s = (struct S { int x; }){1}; }
+// ---
+// error: tag defined in `auto` initializer
+// std: c23
+void f(void) { auto u = (union { int x; }){1}; }
+// ---
+// error: tag defined in `auto` initializer
+// std: c23
+auto e = (enum E { ZERO })ZERO;
+// ---
+// error: tag declared in `auto` initializer
+// std: c23
+void f(void) { auto p = (struct S *)0; }

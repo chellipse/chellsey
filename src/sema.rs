@@ -372,6 +372,14 @@ enum CfEntry {
     StmtExpr,
 }
 
+#[derive(Clone, Copy)]
+enum AttrTarget {
+    Function,
+    Tag,
+    NullStatement,
+    Other,
+}
+
 // Per-switch accumulator: its id, promoted controlling type, converted case
 // values seen so far (for duplicate detection), and whether `default` appeared.
 struct SwitchAcc {
@@ -1852,6 +1860,7 @@ pub struct Sema {
     mode: LangMode,
     info: ProgramInfo,
     unevaluated: bool,
+    in_auto_initializer: bool,
     // Depth of provably dead code being checked (constant-folded branch
     // arms, code after a terminator with no intervening label, ...):
     // gcc diagnoses `error`/`warning` attributes only in code that
@@ -2140,7 +2149,7 @@ impl Sema {
                 ExtDeclKind::AttrDecl(attrs) => {
                     self.check_attrs(&attrs)?;
                     self.reject_aligned_attrs(&attrs)?;
-                    check_no_fallthrough(&attrs)?;
+                    check_no_gnu_fallthrough(&attrs)?;
                 }
                 ExtDeclKind::TagDecl(spec, attrs) => {
                     self.check_attrs(&attrs)?;
@@ -4110,7 +4119,28 @@ impl Sema {
     }
 
     fn check_attrs(&mut self, attrs: &[ast::Attr]) -> Result<()> {
+        self.check_attrs_at(attrs, AttrTarget::Other)
+    }
+
+    fn check_attrs_at(&mut self, attrs: &[ast::Attr], target: AttrTarget) -> Result<()> {
         for attr in attrs {
+            let misplaced = match attr.standard_name() {
+                Some("nodiscard") if !matches!(target, AttrTarget::Function | AttrTarget::Tag) => {
+                    Some(
+                        "`nodiscard` attribute can only be applied to functions or to structure, union or enumeration types",
+                    )
+                }
+                Some("noreturn" | "_Noreturn") if !matches!(target, AttrTarget::Function) => {
+                    Some("standard `noreturn` attribute can only be applied to functions")
+                }
+                Some("fallthrough") if !matches!(target, AttrTarget::NullStatement) => {
+                    Some("`fallthrough` attribute ignored outside a null statement")
+                }
+                _ => None,
+            };
+            if let Some(message) = misplaced {
+                self.warn(attr.span.clone(), message);
+            }
             // `[[gnu::packed]]` is the GNU attribute too
             let gnu = attr.style == ast::AttrStyle::Gnu
                 || matches!(attr.prefix.as_deref(), Some("gnu" | "__gnu__"));
@@ -4308,8 +4338,8 @@ impl Sema {
                 header.name
             )));
         }
-        self.check_attrs(&header.attrs)?;
-        self.check_attrs(&header.func_attrs)?;
+        self.check_attrs_at(&header.attrs, AttrTarget::Function)?;
+        self.check_attrs_at(&header.func_attrs, AttrTarget::Function)?;
         self.reject_mode_attrs(&header.attrs)?;
         self.reject_mode_attrs(&header.func_attrs)?;
         let alignment = merge_opt_align(
@@ -5504,7 +5534,13 @@ impl Sema {
         if let Some(r) = self.record_specs.get(&spec.id) {
             return Ok(r.clone());
         }
-        self.check_attrs(&spec.attrs)?;
+        self.check_auto_tag(
+            spec.tag.as_deref(),
+            spec.members.is_some(),
+            standalone,
+            &spec.span,
+        )?;
+        self.check_attrs_at(&spec.attrs, AttrTarget::Tag)?;
         // `vector_size` on the record definition itself is invalid in gcc
         // (it applies to a scalar base type, not a record)
         if let Some(attr) = spec.attrs.iter().find(|a| Self::is_vector_size_attr(a)) {
@@ -5596,7 +5632,13 @@ impl Sema {
         if let Some(e) = self.enum_specs.get(&spec.id) {
             return Ok(e.clone());
         }
-        self.check_attrs(&spec.attrs)?;
+        self.check_auto_tag(
+            spec.tag.as_deref(),
+            spec.enumerators.is_some(),
+            standalone,
+            &spec.span,
+        )?;
+        self.check_attrs_at(&spec.attrs, AttrTarget::Tag)?;
         if Self::has_gnu_attr(&spec.attrs, "visibility") {
             self.warn(spec.span.clone(), "`visibility` attribute ignored on types");
         }
@@ -7594,7 +7636,7 @@ impl Sema {
         if gnu_atomic.is_none() {
             self.scopes.bind(name.clone(), ScopeEntry::AutoSelf);
         }
-        let init = self.check_maybe_void(init_expr)?;
+        let init = self.check_auto_initializer(init_expr, gnu_atomic.is_none())?;
         let inferred = inferred_auto_type(&init, quals, gnu_atomic, &item.span)?;
         let inferred = self.apply_mode_attrs(inferred, &item.ty.attrs)?;
         let v = match init {
@@ -7721,6 +7763,42 @@ impl Sema {
         } else {
             self.scopes.replace(name, ScopeEntry::Obj(obj));
         }
+    }
+
+    fn check_auto_initializer(&mut self, expr: Expr, standard: bool) -> Result<CheckedOptVal> {
+        let previous = self.in_auto_initializer;
+        self.in_auto_initializer |= standard;
+        let result = self.check_maybe_void(expr);
+        self.in_auto_initializer = previous;
+        result
+    }
+
+    fn check_auto_tag(
+        &self,
+        tag: Option<&str>,
+        definition: bool,
+        standalone: bool,
+        span: &Span,
+    ) -> Result<()> {
+        if self.in_auto_initializer {
+            if definition {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("tag defined in `auto` initializer")));
+            }
+            if tag.is_some_and(|tag| {
+                if standalone {
+                    self.tags.lookup_current(tag).is_none()
+                } else {
+                    self.tags.lookup(tag).is_none()
+                }
+            }) {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("tag declared in `auto` initializer")));
+            }
+        }
+        Ok(())
     }
 
     fn in_switch(&self) -> bool {
@@ -8752,7 +8830,7 @@ impl Sema {
             self.check_attrs(&parsed.attrs)?;
             let expr = auto_initializer(init, specifier, &span)?;
             let previous = std::mem::replace(&mut self.unevaluated, true);
-            let checked = self.check_maybe_void(expr.clone());
+            let checked = self.check_auto_initializer(expr.clone(), atomic.is_none());
             self.unevaluated = previous;
             let ty = inferred_auto_type(&checked?, quals, atomic, &span)?;
             let ty = self.apply_mode_attrs(ty, &parsed.attrs)?;
@@ -9865,7 +9943,25 @@ impl Sema {
         ret: Option<&CType>,
     ) -> Result<checked::Stmt> {
         let span = stmt.span;
-        self.check_attrs(&stmt.attrs)?;
+        if matches!(
+            stmt.kind,
+            StmtKind::Label {
+                kind: ast::LabelKind::Case(_)
+                    | ast::LabelKind::CaseRange(_, _)
+                    | ast::LabelKind::Default,
+                ..
+            }
+        ) {
+            self.fallthrough_pending = None;
+        } else {
+            self.warn_pending_fallthrough();
+        }
+        let target = if matches!(stmt.kind, StmtKind::AttrDecl) {
+            AttrTarget::NullStatement
+        } else {
+            AttrTarget::Other
+        };
+        self.check_attrs_at(&stmt.attrs, target)?;
         match stmt.kind {
             StmtKind::NestedFunc { header, body, extension } => {
                 if !extension {
@@ -9884,27 +9980,8 @@ impl Sema {
                 let cleanup_depth = self.cleanup_live.len();
                 let checked = self.in_scope(|this| {
                     let mut out = Vec::with_capacity(stmts.len());
-                    let mut iter = stmts.into_iter().peekable();
                     let mut flow_dead = false;
-                    while let Some(stmt) = iter.next() {
-                        if this.fallthrough_pending.is_some() {
-                            if matches!(
-                                stmt.kind,
-                                StmtKind::Label {
-                                    kind: ast::LabelKind::Case(_)
-                                        | ast::LabelKind::CaseRange(_, _)
-                                        | ast::LabelKind::Default,
-                                    ..
-                                }
-                            ) {
-                                this.fallthrough_pending = None;
-                            } else {
-                                let pend = this.fallthrough_pending.take().unwrap();
-                                return Err(pend.into_error(anyhow!(
-                                    "`fallthrough` attribute must directly precede a `case` or `default` label"
-                                )));
-                            }
-                        }
+                    for stmt in stmts {
                         if matches!(stmt.kind, StmtKind::Label { .. }) {
                             flow_dead = false;
                         }
@@ -9916,35 +9993,6 @@ impl Sema {
                                 | StmtKind::Goto { .. }
                                 | StmtKind::ComputedGoto(_)
                         );
-                        if matches!(stmt.kind, StmtKind::AttrDecl)
-                            && stmt.attrs.iter().any(|a| a.is_fallthrough())
-                        {
-                            // A fallthrough declaration is only in place
-                            // directly before a switch label in this block.
-                            let next_is_label = matches!(
-                                iter.peek().map(|s| &s.kind),
-                                Some(StmtKind::Label {
-                                    kind: ast::LabelKind::Case(_)
-                                        | ast::LabelKind::CaseRange(_, _)
-                                        | ast::LabelKind::Default,
-                                    ..
-                                })
-                            );
-                            if next_is_label && this.in_switch() {
-                                this.check_attrs(&stmt.attrs)?;
-                                out.push(checked::Stmt::empty(stmt.span));
-                                continue;
-                            }
-                            if iter.peek().is_none() && this.in_switch() {
-                                // Last in this block: defer to the
-                                // enclosing block's next sibling.
-                                this.fallthrough_pending = Some(stmt.span.clone());
-                                this.check_attrs(&stmt.attrs)?;
-                                out.push(checked::Stmt::empty(stmt.span));
-                                continue;
-                            }
-                            check_no_fallthrough(&stmt.attrs)?;
-                        }
                         out.push(
                             this.with_dead(flow_dead, |this| this.check_stmt(stmt, func, ret))?,
                         );
@@ -9959,10 +10007,14 @@ impl Sema {
                 Ok(checked::Stmt::compound(checked, span))
             }
             StmtKind::AttrDecl => {
-                // `stmt.attrs` carries the declaration's attributes; a
-                // fallthrough seen here was not directly before a switch
-                // label (the compound arm above handles the valid place).
-                check_no_fallthrough(&stmt.attrs)?;
+                if let Some(attr) = stmt.attrs.iter().find(|a| a.is_fallthrough()) {
+                    if !self.in_switch() {
+                        return Err(attr.span.clone().into_error(anyhow!(
+                            "`fallthrough` attribute must directly precede a `case` or `default` label"
+                        )));
+                    }
+                    self.fallthrough_pending = Some(attr.span.clone());
+                }
                 Ok(checked::Stmt::empty(span))
             }
             StmtKind::StaticAssert { expr, message } => {
@@ -10361,6 +10413,7 @@ impl Sema {
         self.cf.push(CfEntry::Loop(id));
         let res = self.check_stmt(body, func, ret);
         self.cf.pop();
+        self.warn_pending_fallthrough();
         res
     }
 
@@ -10443,7 +10496,7 @@ impl Sema {
                     }
                     StmtKind::Expr(expr) => Some(ForInit::Expr(this.check_void(expr)?.expr)),
                     StmtKind::AttrDecl => {
-                        check_no_fallthrough(&init.attrs)?;
+                        check_no_gnu_fallthrough(&init.attrs)?;
                         None
                     }
                     _ => unreachable!(
@@ -10508,10 +10561,17 @@ impl Sema {
         }));
         let body = self.check_stmt(body, func, ret);
         self.cf.pop();
-        // A fallthrough as the switch body's last statement has no
-        // following label; gcc accepts it silently.
-        self.fallthrough_pending = None;
+        self.warn_pending_fallthrough();
         Ok(checked::Stmt::switch(id, disc, body?, span))
+    }
+
+    fn warn_pending_fallthrough(&mut self) {
+        if let Some(span) = self.fallthrough_pending.take() {
+            self.warn(
+                span,
+                "`fallthrough` attribute must directly precede a `case` or `default` label",
+            );
+        }
     }
 
     fn check_return(
@@ -19139,8 +19199,11 @@ fn is_returns_twice_symbol(name: &str) -> bool {
     )
 }
 
-fn check_no_fallthrough(attrs: &[ast::Attr]) -> Result<()> {
-    if let Some(attr) = attrs.iter().find(|a| a.is_fallthrough()) {
+fn check_no_gnu_fallthrough(attrs: &[ast::Attr]) -> Result<()> {
+    if let Some(attr) = attrs
+        .iter()
+        .find(|a| a.is_fallthrough() && a.standard_name().is_none())
+    {
         return Err(attr.span.clone().into_error(anyhow!(
             "`fallthrough` attribute must directly precede a `case` or `default` label"
         )));
@@ -22814,6 +22877,10 @@ mod tests {
     }
 
     fn analyze(source: &str) -> Result<Program> {
+        analyze_with(source, &mut Sema::new(LangMode::default()))
+    }
+
+    fn analyze_with(source: &str, sema: &mut Sema) -> Result<Program> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
@@ -22828,7 +22895,7 @@ mod tests {
             .unwrap();
         std::fs::remove_file(path).unwrap();
         let unit = Parser::new(tokens).parse().unwrap();
-        Sema::new(LangMode::default()).analyze(unit)
+        sema.analyze(unit)
     }
 
     // The memory accesses of the source's IR, one per line, in order.
@@ -22934,18 +23001,27 @@ mod tests {
         let msg = "`fallthrough` attribute must directly precede a `case` or `default` label";
         for source in [
             "int main(void) { [[fallthrough]]; return 0; }",
-            "int main(void) { switch (0) { case 0: [[fallthrough]]; return 1; default: return 0; } }",
             "int main(void) { __attribute__((fallthrough)); return 0; }",
-            "[[fallthrough]]; int main(void) { return 0; }",
         ] {
             let error = analyze(source).unwrap_err();
             assert!(error.to_string().contains(msg), "{source}: {error}");
         }
         for source in [
+            "int main(void) { switch (0) { case 0: [[fallthrough]]; } return 0; }",
+            "int main(void) { switch (0) { case 0: [[fallthrough]]; return 1; default: return 0; } }",
+            "int main(void) { switch (0) { case 0: while (1) { [[fallthrough]]; } default: return 0; } }",
+        ] {
+            let mut sema = Sema::new(LangMode::default());
+            analyze_with(source, &mut sema).unwrap();
+            assert!(sema.warnings().iter().any(|w| w.message == msg), "{source}");
+        }
+        for source in [
             "int main(void) { switch (0) { case 0: [[fallthrough]]; default: return 0; } }",
             "int main(void) { switch (1) { case 1: __attribute__((fallthrough)); case 2: return 0; } }",
         ] {
-            analyze(source).unwrap();
+            let mut sema = Sema::new(LangMode::default());
+            analyze_with(source, &mut sema).unwrap();
+            assert!(sema.warnings().iter().all(|w| w.message != msg), "{source}");
         }
     }
 
