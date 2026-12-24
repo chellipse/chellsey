@@ -132,3 +132,55 @@ int main(void) { return (constexpr volatile int){ 1 }; }
 // std: c23
 int f(int n) { constexpr int (*p)[n] = nullptr; return p != 0; }
 int main(void) { return f(3); }
+// ---
+// error: initializer element is not constant
+// std: c23
+union U { int i; float f; };
+constexpr union U u = { .f = 1.5f };
+constexpr int bad = u.i;
+int main(void) { return bad; }
+// ---
+// error: expression in static assertion is not an integer constant expression
+// std: c23
+union U { int i; struct { short lo, hi; } s; };
+constexpr union U u = { .i = 0x10002 };
+static_assert(u.s.lo == 2);
+int main(void) { return 0; }
+// ---
+// error: expression in static assertion is not an integer constant expression
+// std: c23
+union U { int i; struct { short lo, hi; } s; };
+constexpr union U u = {};
+static_assert(u.s.hi == 0);
+int main(void) { return 0; }
+// ---
+// error: initializer element is not constant
+// std: c23
+union U { int i; float f; };
+struct W { int k; union U u; };
+int main(void) {
+  constexpr struct W w = { 1, { .i = 3 } };
+  constexpr int y = w.u.f;
+  return y;
+}
+// ---
+// error: initializer element is not constant
+// std: c23
+union U { int i; float f; };
+constexpr union U u = { .f = 1.5f };
+constexpr union U u2 = u;
+constexpr int h = u2.i;
+int main(void) { return h; }
+// ---
+// error: expression in static assertion is not an integer constant expression
+// std: c23
+constexpr int arr[3] = { 1, 2, 3 };
+static_assert(arr[1] == 2);
+int main(void) { return 0; }
+// ---
+// error: initializer element is not constant
+// std: c23
+struct S { int a, b; };
+struct S s1 = { 1, 2 };
+constexpr struct S s2 = s1;
+int main(void) { return s2.a; }

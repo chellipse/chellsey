@@ -37,6 +37,183 @@ enum CxConst {
     Null,
 }
 
+// The value of a `constexpr` object or compound literal: its type, its
+// image, and the union members its initializer selected
+// (`(offset, size, union, member index)`, as `InitBuf` records them).
+struct CxImage {
+    ty: CType,
+    init: GlobalInit,
+    unions: Vec<(u64, u64, usize, usize)>,
+}
+
+#[derive(Default)]
+struct CxImages {
+    statics: FxHashMap<GlobalId, CxImage>,
+    locals: FxHashMap<ObjId, CxImage>,
+}
+
+// A read that a named constant or compound literal constant answers
+// (6.6p7): a scalar (or bit-field) or a whole aggregate of a type.
+enum CxRead<'a> {
+    Scalar(ScalarTy, Option<BitField>),
+    Agg(&'a CType),
+}
+
+impl CxImages {
+    // The image a place reads from and the read's byte offset in it, when
+    // the place is a `constexpr` object or a `.` member chain of one.
+    fn resolve(&self, place: &Place) -> Option<(&CxImage, u64)> {
+        match place.kind() {
+            PlaceKind::Static(id) => self.statics.get(id).map(|img| (img, 0)),
+            PlaceKind::Local(obj) => self.locals.get(obj).map(|img| (img, 0)),
+            PlaceKind::Member { base, offset, .. } | PlaceKind::BitField { base, offset, .. } => {
+                let (img, off) = self.resolve(base)?;
+                Some((img, off.checked_add(*offset)?))
+            }
+            PlaceKind::Deref(_) | PlaceKind::Agg(_) => None,
+        }
+    }
+
+    // The image bytes of a constant read of `place`, if it is a named
+    // constant (or a subobject of one through active union members).
+    fn read(&self, place: &Place, want: CxRead<'_>, size: u64) -> Option<Vec<u8>> {
+        let (img, off) = self.resolve(place)?;
+        if !cx_reaches(&img.ty, 0, off, &want, &img.unions) {
+            return None;
+        }
+        image_bytes(&img.init, off, size)
+    }
+}
+
+// Whether the subobject of type `ty` at `base` holds the read `want` at
+// `target`, going only through the member each union has active: the one
+// its initializer selected, else its first named member (6.7.10p11).
+fn cx_reaches(
+    ty: &CType,
+    base: u64,
+    target: u64,
+    want: &CxRead<'_>,
+    unions: &[(u64, u64, usize, usize)],
+) -> bool {
+    if base == target {
+        let hit = match want {
+            CxRead::Scalar(sty, None) => {
+                into_supported_scalar(ty.clone()).is_ok() && scalar_ty_of(ty) == *sty
+            }
+            CxRead::Scalar(_, Some(_)) => false,
+            CxRead::Agg(want) => ty.unqual_top().compatible(want.unqual_top()),
+        };
+        if hit {
+            return true;
+        }
+    }
+    let Some(record) = ty.record() else {
+        return false;
+    };
+    let Some(def) = record.0.def() else {
+        return false;
+    };
+    let reaches = |m: &Member| match m.bits {
+        Some(bits) => {
+            base + m.offset == target
+                && matches!(want, CxRead::Scalar(sty, Some(b))
+                    if *b == bits && *sty == scalar_ty_of(&m.ty))
+        }
+        None => cx_reaches(&m.ty, base + m.offset, target, want, unions),
+    };
+    if record.0.kind == RecordKind::Union {
+        let id = std::rc::Rc::as_ptr(&record.0) as usize;
+        let selected = unions
+            .iter()
+            .rev()
+            .find(|&&(off, _, u, _)| off == base && u == id)
+            .map(|&(_, _, _, index)| index);
+        let active =
+            selected.or_else(|| def.members.iter().position(|m| !m.is_unnamed_bit_field()));
+        return active.is_some_and(|i| reaches(&def.members[i]));
+    }
+    def.members.iter().any(reaches)
+}
+
+// `size` bytes of a static image at `offset`, unless a relocation covers
+// any of them (an address is no named-constant value).
+fn image_bytes(init: &GlobalInit, offset: u64, size: u64) -> Option<Vec<u8>> {
+    let end = offset.checked_add(size)?;
+    match init {
+        GlobalInit::Zero | GlobalInit::Common => Some(vec![0; size as usize]),
+        GlobalInit::Data { chunks, relocs } => {
+            if relocs.iter().any(|r| {
+                let at = r.offset as u64;
+                at < end && at + r.target.width() as u64 > offset
+            }) {
+                return None;
+            }
+            let mut out = vec![0u8; size as usize];
+            let mut at = 0u64;
+            for chunk in chunks {
+                let len = chunk.len() as u64;
+                if let DataChunk::Bytes(bytes) = chunk {
+                    let (lo, hi) = (at.max(offset), (at + len).min(end));
+                    for i in lo..hi {
+                        out[(i - offset) as usize] = bytes[(i - at) as usize];
+                    }
+                }
+                at += len;
+            }
+            Some(out)
+        }
+    }
+}
+
+// One byte image's scalar as the literal of the type it is read at: an
+// integer's (or bit-field's) value, or a floating or null pointer value.
+fn image_scalar(
+    bytes: &[u8],
+    sty: ScalarTy,
+    bits: Option<BitField>,
+    span: Span,
+) -> Option<ValExpr> {
+    let mut word = [0u8; 16];
+    word[..bytes.len().min(16)].copy_from_slice(&bytes[..bytes.len().min(16)]);
+    let raw = u128::from_le_bytes(word);
+    if let Some(bits) = bits {
+        let ity = sty.int()?;
+        let v = (raw >> bits.shift) & bits.mask_128();
+        let v = if bits.signed && bits.width < 128 && v >> (bits.width - 1) & 1 == 1 {
+            (v | !bits.mask_128()) as i128
+        } else {
+            v as i128
+        };
+        return Some(ValExpr::int_lit(ity.wrap_const(v), ity, span));
+    }
+    Some(match sty {
+        ScalarTy::Int(IntTy::Bool) => ValExpr::int_lit(i128::from(raw != 0), IntTy::Bool, span),
+        ScalarTy::Int(ity) => ValExpr::int_lit(ity.wrap_const(raw as i128), ity, span),
+        ScalarTy::Float | ScalarTy::Float32 => {
+            ValExpr::float_lit(f64::from(f32::from_bits(raw as u32)), sty, span)
+        }
+        ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => {
+            ValExpr::float_lit(f64::from_bits(raw as u64), sty, span)
+        }
+        ScalarTy::Float16 => ValExpr::float16_lit(raw as u16, span),
+        ScalarTy::LongDouble | ScalarTy::Float64x => {
+            let x = F80 { mant: raw as u64, sign_exp: (raw >> 64) as u16 };
+            if sty == ScalarTy::LongDouble {
+                ValExpr::long_double_lit(x, span)
+            } else {
+                ValExpr::f64x_lit(x, span)
+            }
+        }
+        ScalarTy::Float128 => ValExpr::float128_lit(raw, span),
+        ScalarTy::Ptr if raw == 0 => ValExpr::convert(
+            ValExpr::int_lit(0, IntTy::Long, span.clone()),
+            ScalarTy::Ptr,
+            span,
+        ),
+        ScalarTy::Ptr => return None,
+    })
+}
+
 // One binding in a lexical ordinary-identifier scope (N3220 6.2.3). Functions
 // carry the composite type visible in that scope (6.2.7p4), keeping block-scope
 // refinements from leaking past their block while sharing one `FuncId`.
@@ -1879,10 +2056,11 @@ pub struct Sema {
     // (N3220 6.7.1p6–p8): every scalar/aggregate element must be constant and
     // representable in the target type.
     constexpr_init: bool,
-    // Static IDs of `constexpr` compound literals, so a `constexpr` aggregate
-    // initialized from `(constexpr struct S){ ... }` is distinguished from a
-    // plain `static const` object.
-    constexpr_cls: FxHashSet<GlobalId>,
+    // The constant values of `constexpr` objects and compound literals
+    // (named constants and compound literal constants, 6.6p7), and the
+    // union members selected while one's initializer runs.
+    cx_images: CxImages,
+    cx_unions: Vec<(u64, u64, usize, usize)>,
     scopes: OrdinaryScopes,
     // Function entities across the translation unit by C identifier
     // (N3220 6.2.2p5, 6.2.7p2): every declaration of a name denotes one
@@ -3509,12 +3687,12 @@ impl Sema {
         Ok(())
     }
 
-    fn check_constexpr_agg(&self, expr: &AggExpr) -> Result<()> {
+    fn check_constexpr_agg(&self, expr: &AggExpr, ty: &CType) -> Result<()> {
         let is_const = match expr.kind() {
-            AggExprKind::Place(p) => matches!(
-                p.kind(),
-                PlaceKind::Static(id) if self.constexpr_cls.contains(id)
-            ),
+            AggExprKind::Place(p) => self
+                .cx_images
+                .read(p, CxRead::Agg(ty), expr.layout().size)
+                .is_some(),
             AggExprKind::Complex(_) => static_complex(expr, self.info.statics()).is_some(),
             _ => false,
         };
@@ -3525,6 +3703,111 @@ impl Sema {
                 .into_error(anyhow!("initializer element is not constant")));
         }
         Ok(())
+    }
+
+    // A place's value, folded when it is a named constant or compound
+    // literal constant (6.6p7): an integer one is then an integer
+    // constant expression (p8), a floating one an arithmetic constant.
+    // Any other read keeps the place's load.
+    fn cx_rvalue(&self, place: CheckedPlace) -> Result<CheckedOptVal> {
+        let lit = match &place.ty {
+            PlaceTy::Scalar(ty)
+                if place.prelude.is_empty() && self.cx_images.resolve(&place.place).is_some() =>
+            {
+                let sty = scalar_ty_of(ty);
+                let bits = place.place.bits();
+                let size = match bits {
+                    Some(b) => Some(u64::from(b.size)),
+                    None => ty.layout().map(|l| l.size),
+                };
+                size.and_then(|size| {
+                    self.cx_images
+                        .read(&place.place, CxRead::Scalar(sty, bits), size)
+                })
+                .and_then(|bytes| image_scalar(&bytes, sty, bits, place.span.clone()))
+            }
+            _ => None,
+        };
+        let v = rvalue_conversion(place)?;
+        let Some(lit) = lit else {
+            return Ok(v);
+        };
+        let CheckedOptVal::Val(v) = v else {
+            unreachable!("a scalar place reads as a value");
+        };
+        let span = v.val.span().clone();
+        let (val, const_val) = match (lit.kind(), v.val.ty()) {
+            (ValExprKind::IntLit(x), ScalarTy::Int(ity)) => {
+                let x = if ity == IntTy::Bool {
+                    i128::from(*x != 0)
+                } else {
+                    ity.wrap_const(*x)
+                };
+                (ValExpr::int_lit(x, ity, span), ConstVal::Known(x))
+            }
+            (_, ty) if ty == lit.ty() => (ValExpr::with_span(lit, span), ConstVal::NotIce),
+            _ => return Ok(CheckedOptVal::Val(v)),
+        };
+        Ok(CheckedOptVal::Val(CheckedVal { val, const_val, ..v }))
+    }
+
+    // The union members a `constexpr` initializer selects inside the
+    // aggregates it copies whole from other named constants.
+    fn cx_copied_unions(&mut self, stores: &[(u64, InitValue)]) {
+        for (dst, value) in stores {
+            let InitValue::Agg(a) = value else {
+                continue;
+            };
+            let AggExprKind::Place(p) = a.kind() else {
+                continue;
+            };
+            let Some((img, src)) = self.cx_images.resolve(p) else {
+                continue;
+            };
+            let end = src + a.layout().size;
+            let copied: Vec<_> = img
+                .unions
+                .iter()
+                .filter(|u| u.0 >= src && u.0 + u.1 <= end)
+                .map(|&(off, size, id, index)| (off - src + dst, size, id, index))
+                .collect();
+            self.cx_unions.extend(copied);
+        }
+    }
+
+    // The value of a `constexpr` object just initialized with `init`,
+    // taking the union selections its initializer recorded.
+    fn cx_image(
+        &mut self,
+        ty: &CType,
+        init: GlobalInit,
+        saved: Vec<(u64, u64, usize, usize)>,
+    ) -> CxImage {
+        let unions = std::mem::replace(&mut self.cx_unions, saved);
+        CxImage { ty: ty.clone(), init, unions }
+    }
+
+    // Record a `constexpr` local's value from its (constant) initializer
+    // stores and the union members its initializer selected.
+    fn cx_local_image(
+        &mut self,
+        obj: ObjId,
+        ty: &CType,
+        stores: Vec<(u64, InitValue)>,
+        selected: Vec<(u64, u64, usize, usize)>,
+        span: &Span,
+    ) {
+        if matches!(ty.unqual_top(), CType::Array(..)) {
+            return;
+        }
+        let saved = std::mem::replace(&mut self.cx_unions, selected);
+        self.cx_copied_unions(&stores);
+        let size = ty.layout().map_or(0, |l| l.size);
+        let image = static_image(size, stores, &self.info, &self.cx_images, span);
+        let img = self.cx_image(ty, GlobalInit::Zero, saved);
+        if let Ok(init) = image {
+            self.cx_images.locals.insert(obj, CxImage { init, ..img });
+        }
     }
 
     // The constant value of a `constexpr` object's initializer, for
@@ -7411,6 +7694,10 @@ impl Sema {
         self.qual_objs.insert(obj, qual_ty.clone());
 
         let volatile = is_volatile_object(&qual_ty);
+        // a `constexpr` object's value, as a named constant (6.6p7)
+        let mut cx_stores: Option<Vec<(u64, InitValue)>> = None;
+        let saved_unions = std::mem::take(&mut self.cx_unions);
+        let decl_span = item.span.clone();
         let decl = self.with_constexpr_init(is_constexpr, |this| -> Result<LocalDecl> {
             Ok(match obj_ty {
                 ObjectTy::Vector { layout, .. } => {
@@ -7419,7 +7706,7 @@ impl Sema {
                         Some(Initializer::Expr(e)) => {
                             let agg = this.check_agg(e, &qual_ty)?;
                             if is_constexpr {
-                                this.check_constexpr_agg(&agg)?;
+                                this.check_constexpr_agg(&agg, &qual_ty)?;
                             }
                             Some(vec![(0, InitValue::Agg(agg))])
                         }
@@ -7430,6 +7717,9 @@ impl Sema {
                         }
                         None => None,
                     };
+                    if is_constexpr {
+                        cx_stores = Some(stores.clone().unwrap_or_default());
+                    }
                     LocalDecl::array(obj, layout, stores, item.span)
                         .with_align(align)
                         .with_volatile(volatile)
@@ -7477,7 +7767,7 @@ impl Sema {
                         Some(Initializer::Expr(e)) => {
                             let agg = this.check_agg(e, &qual_ty)?;
                             if is_constexpr {
-                                this.check_constexpr_agg(&agg)?;
+                                this.check_constexpr_agg(&agg, &qual_ty)?;
                             }
                             Some(vec![(0, InitValue::Agg(agg))])
                         }
@@ -7488,6 +7778,9 @@ impl Sema {
                         }
                         None => None,
                     };
+                    if is_constexpr {
+                        cx_stores = Some(stores.clone().unwrap_or_default());
+                    }
                     LocalDecl::record(obj, layout, stores, item.span)
                         .with_align(align)
                         .with_volatile(volatile)
@@ -7506,12 +7799,20 @@ impl Sema {
                         }
                         None => None,
                     };
+                    if is_constexpr && let Some(value) = &init {
+                        cx_stores = Some(vec![(0, InitValue::Scalar(value.clone()))]);
+                    }
                     LocalDecl::scalar(obj, scalar.scalar_ty(), init, item.span)
                         .with_align(align)
                         .with_volatile(volatile)
                 }
             })
-        })?;
+        });
+        let selected = std::mem::replace(&mut self.cx_unions, saved_unions);
+        let decl = decl?;
+        if let Some(stores) = cx_stores {
+            self.cx_local_image(obj, &qual_ty, stores, selected, &decl_span);
+        }
         let cleanup = self.resolve_cleanup_attrs(obj, &name, &qual_ty, register, &cleanup_attrs)?;
         if cleanup.is_some() {
             self.cleanup_live.push(obj);
@@ -7657,7 +7958,7 @@ impl Sema {
                 let qual_ty = self.apply_mode_attrs(inferred, &item.attrs)?;
                 if is_constexpr_auto {
                     check_constexpr_type(&qual_ty, false, &item.span)?;
-                    self.check_constexpr_agg(&a.expr)?;
+                    self.check_constexpr_agg(&a.expr, &a.ty)?;
                 }
                 let qual_ty = if is_constexpr_auto {
                     CType::qualified(Quals::CONST, qual_ty)
@@ -7690,6 +7991,10 @@ impl Sema {
                     self.resolve_cleanup_attrs(obj, &name, &qual_ty, register, &cleanup_attrs)?;
                 if cleanup.is_some() {
                     self.cleanup_live.push(obj);
+                }
+                if is_constexpr_auto {
+                    let stores = vec![(0, InitValue::Agg(a.expr.clone()))];
+                    self.cx_local_image(obj, &qual_ty, stores, Vec::new(), &item.span);
                 }
                 return Ok(LocalDecl::record(
                     obj,
@@ -7757,6 +8062,10 @@ impl Sema {
             && let CType::Int(ity) = qual_ty.unqual_top()
         {
             self.constexpr_objs.insert(obj, CxConst::Int(*iv, *ity));
+        }
+        if is_constexpr_auto {
+            let stores = vec![(0, InitValue::Scalar(v.val.clone()))];
+            self.cx_local_image(obj, &qual_ty, stores, Vec::new(), &item.span);
         }
         let cleanup = self.resolve_cleanup_attrs(obj, &name, &qual_ty, register, &cleanup_attrs)?;
         if cleanup.is_some() {
@@ -7844,6 +8153,9 @@ impl Sema {
     ) -> Result<u64> {
         let mut buf = InitBuf::default();
         let count = self.init_braced_buf(ty, offset, items, span, &mut buf)?;
+        if self.constexpr_init {
+            self.cx_unions.extend(buf.unions);
+        }
         out.extend(buf.stores);
         Ok(count)
     }
@@ -8000,6 +8312,9 @@ impl Sema {
     ) -> Result<()> {
         let mut buf = InitBuf::default();
         self.init_sub_buf(ty, offset, init, rest, &mut buf)?;
+        if self.constexpr_init {
+            self.cx_unions.extend(buf.unions);
+        }
         out.extend(buf.stores);
         Ok(())
     }
@@ -8326,14 +8641,16 @@ impl Sema {
                         })) =>
             {
                 if self.constexpr_init {
-                    self.check_constexpr_agg(&a.expr)?;
+                    self.check_constexpr_agg(&a.expr, &a.ty)?;
                 }
                 out.clear_subobject(ty, offset);
                 out.stores.push((offset, InitValue::Agg(a.expr)));
             }
             (CType::Record(_), CheckedOptVal::Agg(a)) if a.ty.compatible(ty.unatomic()) => {
-                if self.constexpr_init {
-                    self.check_constexpr_agg(&a.expr)?;
+                // a static object's member takes only a structure or union
+                // constant (6.6p7)
+                if self.constexpr_init || self.static_init != StaticInit::None {
+                    self.check_constexpr_agg(&a.expr, &a.ty)?;
                 }
                 out.clear_subobject(ty, offset);
                 out.stores.push((offset, InitValue::Agg(a.expr)));
@@ -8368,7 +8685,7 @@ impl Sema {
                     }
                     CheckedOptVal::Agg(a) if a.ty.is_complex() => {
                         if self.constexpr_init {
-                            self.check_constexpr_agg(&a.expr)?;
+                            self.check_constexpr_agg(&a.expr, &a.ty)?;
                         }
                         Operand::Complex(a)
                     }
@@ -9593,11 +9910,30 @@ impl Sema {
                 _ => {}
             }
         }
+        // an inferred (`auto`) initializer already ran, recording its
+        // union selections
+        let saved_unions = match init {
+            Some(StaticObjectInit::Inferred(_)) => Vec::new(),
+            _ => std::mem::take(&mut self.cx_unions),
+        };
         let (ty, image) = match init {
             None => (ty, GlobalInit::Zero),
-            Some(StaticObjectInit::Parsed(init)) => self.static_initializer(ty, init, name)?,
+            Some(StaticObjectInit::Parsed(init)) => match self.static_initializer(ty, init, name) {
+                Ok(done) => done,
+                Err(e) => {
+                    self.cx_unions = saved_unions;
+                    return Err(e);
+                }
+            },
             Some(StaticObjectInit::Inferred(image)) => (ty, image),
         };
+        // a `constexpr` object is a named constant (6.6p7)
+        if self.constexpr_init && !matches!(ty.unqual_top(), CType::Array(..)) {
+            let img = self.cx_image(&ty, image.clone(), saved_unions);
+            self.cx_images.statics.insert(id, img);
+        } else {
+            self.cx_unions = saved_unions;
+        }
         let Some(layout) = ty.layout() else {
             return Err(incomplete_static_error(&ty, name, span));
         };
@@ -9729,7 +10065,11 @@ impl Sema {
                     .max()
                     .unwrap_or(0);
                 let size = layout_of(&ty).size.max(store_end);
-                return Ok((ty, static_image(size, stores, &self.info, &span)?));
+                if self.constexpr_init {
+                    self.cx_copied_unions(&stores);
+                }
+                let image = static_image(size, stores, &self.info, &self.cx_images, &span)?;
+                return Ok((ty, image));
             }
         };
         if let CType::Array(elem, _) = ty.unqual_top() {
@@ -9740,10 +10080,23 @@ impl Sema {
             }
             return Err(span.into_error(anyhow!("invalid initializer for array `{name}`")));
         }
-        // a structure's value is never an arithmetic or address constant
+        // a structure's value is a constant only as a structure or union
+        // constant: a named constant or compound literal constant (6.6p7)
         if ty.record().is_some() {
-            self.check_agg(init, &ty)?;
-            return Err(span.into_error(anyhow!("initializer element is not constant")));
+            let agg = self.check_agg(init, &ty)?;
+            self.check_constexpr_agg(&agg, &ty)?;
+            let stores = vec![(0, InitValue::Agg(agg))];
+            if self.constexpr_init {
+                self.cx_copied_unions(&stores);
+            }
+            let image = static_image(
+                layout_of(&ty).size,
+                stores,
+                &self.info,
+                &self.cx_images,
+                &span,
+            )?;
+            return Ok((ty, image));
         }
         // initialization converts as assignment does (6.7.10p12)
         let init_val = self.check_val_as(init, &ty)?;
@@ -11720,6 +12073,7 @@ impl Sema {
             StaticInit::None
         };
         let previous = std::mem::replace(&mut self.static_init, next_static);
+        let saved_unions = std::mem::take(&mut self.cx_unions);
         let ty = self.with_constexpr_init(storage.constexpr, |this| -> Result<CType> {
             match ty.unqual_top().clone() {
                 CType::Array(elem, None) => {
@@ -11742,6 +12096,10 @@ impl Sema {
             }
         });
         self.static_init = previous;
+        if storage.constexpr {
+            self.cx_copied_unions(&stores);
+        }
+        let unions = std::mem::replace(&mut self.cx_unions, saved_unions);
         let ty = ty?;
         if static_storage {
             let layout = ty.layout().expect("compound literal type is complete");
@@ -11758,11 +12116,12 @@ impl Sema {
             self.deferred_symbols.push((id, ".Lcl".to_owned()));
             let array = matches!(ty.unqual_top(), CType::Array(..));
             self.info.set_static_layout(id, Some(layout), array);
-            let image = static_image(layout.size, stores, &self.info, span)?;
-            self.info.define_static(id, image);
+            let image = static_image(layout.size, stores, &self.info, &self.cx_images, span)?;
             if storage.constexpr {
-                self.constexpr_cls.insert(id);
+                let img = CxImage { ty: ty.clone(), init: image.clone(), unions };
+                self.cx_images.statics.insert(id, img);
             }
+            self.info.define_static(id, image);
             return Ok(CheckedPlace {
                 place: Place::static_(id),
                 ty: PlaceTy::from_object(&ty),
@@ -11967,7 +12326,10 @@ impl Sema {
                             ConstVal::Known(v),
                         )))
                     }
-                    _ => Ok(rvalue_conversion(self.check_ident(&name, span)?)?),
+                    _ => {
+                        let place = self.check_ident(&name, span)?;
+                        Ok(self.cx_rvalue(place)?)
+                    }
                 }
             }
             ExprKind::StrLit { value, enc } => {
@@ -12076,9 +12438,10 @@ impl Sema {
                     })),
                 }
             }
-            ExprKind::Member { expr: inner, name, arrow } => Ok(rvalue_conversion(
-                self.check_member(*inner, &name, arrow, span)?,
-            )?),
+            ExprKind::Member { expr: inner, name, arrow } => {
+                let place = self.check_member(*inner, &name, arrow, span)?;
+                Ok(self.cx_rvalue(place)?)
+            }
             ExprKind::Offsetof { ty, path } => self.check_offsetof(ty, path, span),
             ExprKind::TypesCompatible { lhs, rhs } => {
                 // gcc: 1 iff the types are compatible, ignoring top-level
@@ -12150,9 +12513,10 @@ impl Sema {
             }
             ExprKind::Unary { op, expr: inner } => self.check_unary(op, *inner, span),
             ExprKind::Cast { ty, expr: inner } => self.check_cast(ty, *inner, span),
-            ExprKind::CompoundLit(ty, storage, init) => Ok(rvalue_conversion(
-                self.check_compound_place(ty, storage, *init, span)?,
-            )?),
+            ExprKind::CompoundLit(ty, storage, init) => {
+                let place = self.check_compound_place(ty, storage, *init, span)?;
+                Ok(self.cx_rvalue(place)?)
+            }
             ExprKind::Binary { op, lhs, rhs } => self.check_binary(op, *lhs, *rhs, span),
             ExprKind::SizeofExpr { expr: inner } => self.check_sizeof_expr(*inner, span, false),
             ExprKind::AlignofExpr { expr: inner } => self.check_sizeof_expr(*inner, span, true),
@@ -17049,12 +17413,31 @@ impl Sema {
             };
         }
         // a floating constant as the immediate operand of a cast (6.6p6)
-        let (float_lit, long_double_lit) = match inner.kind {
+        let (mut float_lit, mut long_double_lit) = match inner.kind {
             ExprKind::FloatLit { value, .. } => (Some(value), None),
             ExprKind::LongDoubleLit { value, .. } => (None, Some(value)),
             _ => (None, None),
         };
+        // or a floating named constant or compound literal constant (6.6p8),
+        // which reads as its folded literal
+        let named = matches!(
+            inner.kind,
+            ExprKind::Ident { .. }
+                | ExprKind::Member { arrow: false, .. }
+                | ExprKind::CompoundLit(..)
+        );
         let operand = match self.check_operand(inner)? {
+            Operand::Real(v) if named => {
+                match v.val.kind() {
+                    ValExprKind::FloatLit(x) => float_lit = Some(*x),
+                    ValExprKind::LongDoubleLit(x) => long_double_lit = Some(*x),
+                    _ => {}
+                }
+                Operand::Real(v)
+            }
+            operand => operand,
+        };
+        let operand = match operand {
             Operand::Real(v) => v,
             // from a complex type to a real or integer one (6.3.1.7p2)
             Operand::Complex(c) => {
@@ -22190,6 +22573,7 @@ fn static_image(
     size: u64,
     stores: Vec<(u64, InitValue)>,
     info: &ProgramInfo,
+    cx: &CxImages,
     span: &Span,
 ) -> Result<GlobalInit> {
     let statics = info.statics();
@@ -22274,7 +22658,30 @@ fn static_image(
                 None if matches!(a.kind(), AggExprKind::Complex(_)) => {
                     return Err(not_constant(&a.span));
                 }
-                None => return Err(not_constant(span)),
+                // a structure, union, or complex constant (6.6p7) copies
+                // its image's bytes
+                None => {
+                    let bytes = match a.kind() {
+                        AggExprKind::Place(p) => cx
+                            .resolve(p)
+                            .and_then(|(img, off)| image_bytes(&img.init, off, a.layout().size)),
+                        _ => None,
+                    };
+                    let Some(bytes) = bytes else {
+                        return Err(not_constant(span));
+                    };
+                    let end = offset + bytes.len() as u64;
+                    relocs.retain(|&r, rel| r >= end || r + rel.target.width() as u64 <= offset);
+                    for (i, b) in bytes.into_iter().enumerate() {
+                        let at = offset + i as u64;
+                        if b == 0 {
+                            sparse.remove(&at);
+                        } else {
+                            sparse.insert(at, b);
+                        }
+                    }
+                    continue;
+                }
             },
             InitValue::Bits(..) => unreachable!("bit-field stores are folded above"),
         };
