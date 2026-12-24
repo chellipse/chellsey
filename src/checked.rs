@@ -1190,9 +1190,9 @@ pub enum LocalKind {
     Array { layout: Layout, init: Option<ArrayInit> },
     Record { layout: Layout, init: Option<ArrayInit> },
     // a variable length array object (6.7.6.2p4): `size` (a `size_t`) is
-    // its byte size, computed from bounds already evaluated; never
-    // initialized (6.7.10p4). Its storage lives until its scope is left.
-    Vla { size: ValExpr, align: u64 },
+    // its byte size, computed from bounds already evaluated. An empty
+    // initializer zeroes that storage (6.7.10p4).
+    Vla { size: ValExpr, align: u64, zero_init: bool },
 }
 
 /// A brace initializer of an array or structure/union flattened to stores
@@ -1331,11 +1331,11 @@ impl LocalDecl {
         }
     }
 
-    pub(crate) fn vla(obj: ObjId, size: ValExpr, align: u64, span: Span) -> Self {
+    pub(crate) fn vla(obj: ObjId, size: ValExpr, align: u64, zero_init: bool, span: Span) -> Self {
         assert_eq!(size.ty(), ScalarTy::Int(IntTy::ULong), "VLA size type");
         Self {
             obj,
-            kind: LocalKind::Vla { size, align },
+            kind: LocalKind::Vla { size, align, zero_init },
             align: None,
             cleanup: None,
             volatile: false,

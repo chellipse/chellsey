@@ -7474,9 +7474,8 @@ impl Sema {
         Ok(decl.with_cleanup(cleanup))
     }
 
-    // A variable length array object (6.7.6.2p4): no initializer (6.7.10p4),
-    // its storage allocated when the declaration is reached and released
-    // when its scope is left.
+    // A variable length array is allocated at its declaration and may
+    // only have an empty initializer (6.7.10p4).
     #[allow(clippy::too_many_arguments)]
     fn declare_vla(
         &mut self,
@@ -7489,10 +7488,20 @@ impl Sema {
         cleanup_attrs: &[ast::Attr],
         span: Span,
     ) -> Result<LocalDecl> {
-        if init.is_some() {
-            let msg = format!("variable-sized object `{name}` may not be initialized");
-            return Err(span.into_error(anyhow!("{msg}")));
-        }
+        let zero_init = match init {
+            Some(Initializer::List { items, span }) if items.is_empty() => {
+                if self.mode.std < Std::C23 {
+                    self.warn_pedantic(span, "ISO C forbids empty initializer braces before C23");
+                }
+                true
+            }
+            Some(init) => {
+                return Err(init.span().clone().into_error(anyhow!(
+                    "variable-sized object `{name}` may not be initialized except with an empty initializer"
+                )));
+            }
+            None => false,
+        };
         let (qual_ty, obj_ty) = self.resolve_complete_object(ty, &name, &span)?;
         let nat_align = runtime_elem_layout(&qual_ty).align;
         let align = match explicit_align {
@@ -7522,7 +7531,7 @@ impl Sema {
         if cleanup.is_some() {
             self.cleanup_live.push(obj);
         }
-        Ok(LocalDecl::vla(obj, size, align, span)
+        Ok(LocalDecl::vla(obj, size, align, zero_init, span)
             .with_volatile(volatile)
             .with_cleanup(cleanup))
     }

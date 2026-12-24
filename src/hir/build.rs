@@ -1486,23 +1486,7 @@ impl<'a> FnGen<'a> {
         offset: u64,
         span: &Span,
     ) -> Value {
-        if offset == 0 {
-            return addr;
-        }
-        let dst = self.new_temp();
-        self.emit(
-            items,
-            InstKind::IBin {
-                dst,
-                op: IBinOp::Add,
-                lhs: addr,
-                rhs: Value::Const(offset as i64),
-                ty: Type::Ptr,
-                flags: UbFlags::default(),
-            },
-            span,
-        );
-        Value::Temp(dst)
+        self.offset_addr_value(items, addr, Value::Const(offset as i64), span)
     }
 
     /// Evaluate an aggregate expression to the address of storage holding
@@ -3181,7 +3165,7 @@ impl<'a> FnGen<'a> {
             match decl.kind() {
                 // save the stack pointer the scope's exit restores, then
                 // allocate below it
-                LocalKind::Vla { size, align } => {
+                LocalKind::Vla { size, align, zero_init } => {
                     let span = &decl.span;
                     let save = self.new_local(Type::Ptr, false);
                     let sp = self.new_temp();
@@ -3192,6 +3176,16 @@ impl<'a> FnGen<'a> {
                     let align = *align as u32;
                     self.emit(items, InstKind::Alloca { dst: addr, size, align }, span);
                     self.store(items, local, Value::Temp(addr), Type::Ptr, span);
+                    if *zero_init {
+                        self.zero_fill_loop(
+                            items,
+                            Value::Temp(addr),
+                            size,
+                            Type::I8,
+                            decl.volatile,
+                            span,
+                        );
+                    }
                     self.vla_saves.insert(decl.obj(), save);
                     self.vla_live.push(decl.obj());
                 }
@@ -3273,37 +3267,16 @@ impl<'a> FnGen<'a> {
         let volatile = self.locals[local.0 as usize].volatile;
         let mut done = 0;
         if size > UNROLL_LIMIT {
-            // `$i = 0; loop { if !(i < words) break; [&local + i] = 0; $i = i + 8 }`
             done = size / 8 * 8;
-            let counter = self.new_local(Type::I64, false);
-            self.store(items, counter, Value::Const(0), Type::I64, span);
-            let loop_id = self.new_region_id();
-            let mut body = Vec::new();
-            let i = Value::Temp(self.load(&mut body, counter, ScalarTy::Int(IntTy::Long), span));
-            let more = self.new_temp();
-            let (lhs, rhs) = (i, Value::Const(done as i64));
-            let cmp = InstKind::ICmp { dst: more, pred: IPred::ULt, lhs, rhs, ty: Type::I64 };
-            self.emit(&mut body, cmp, span);
-            self.break_unless(&mut body, Value::Temp(more), loop_id, span);
-            let addr = self.local_offset_addr(&mut body, local, i, span);
-            let store = InstKind::StorePtr { addr, val: Value::Const(0), ty: Type::I64, volatile };
-            self.emit(&mut body, store, span);
-            let next = self.new_temp();
-            let step = InstKind::IBin {
-                dst: next,
-                op: IBinOp::Add,
-                lhs: i,
-                rhs: Value::Const(8),
-                ty: Type::I64,
-                flags: UbFlags::default(),
-            };
-            self.emit(&mut body, step, span);
-            self.store(&mut body, counter, Value::Temp(next), Type::I64, span);
-            items.push(Item::Region(Region {
-                id: loop_id,
-                kind: RegionKind::Loop { body },
-                span: span.clone(),
-            }));
+            let addr = self.local_offset_addr(items, local, Value::Const(0), span);
+            self.zero_fill_loop(
+                items,
+                addr,
+                Value::Const(done as i64),
+                Type::I64,
+                volatile,
+                span,
+            );
         }
         while done < size {
             let (width, ty) = [
@@ -3322,6 +3295,45 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    fn zero_fill_loop(
+        &mut self,
+        items: &mut Vec<Item>,
+        base: Value,
+        size: Value,
+        ty: Type,
+        volatile: bool,
+        span: &Span,
+    ) {
+        let counter = self.new_local(Type::I64, false);
+        self.store(items, counter, Value::Const(0), Type::I64, span);
+        let loop_id = self.new_region_id();
+        let mut body = Vec::new();
+        let i = Value::Temp(self.load(&mut body, counter, ScalarTy::Int(IntTy::Long), span));
+        let more = self.new_temp();
+        let cmp = InstKind::ICmp { dst: more, pred: IPred::ULt, lhs: i, rhs: size, ty: Type::I64 };
+        self.emit(&mut body, cmp, span);
+        self.break_unless(&mut body, Value::Temp(more), loop_id, span);
+        let addr = self.offset_addr_value(&mut body, base, i, span);
+        let store = InstKind::StorePtr { addr, val: Value::Const(0), ty, volatile };
+        self.emit(&mut body, store, span);
+        let next = self.new_temp();
+        let step = InstKind::IBin {
+            dst: next,
+            op: IBinOp::Add,
+            lhs: i,
+            rhs: Value::Const(ty.size() as i64),
+            ty: Type::I64,
+            flags: UbFlags::default(),
+        };
+        self.emit(&mut body, step, span);
+        self.store(&mut body, counter, Value::Temp(next), Type::I64, span);
+        items.push(Item::Region(Region {
+            id: loop_id,
+            kind: RegionKind::Loop { body },
+            span: span.clone(),
+        }));
+    }
+
     /// The address `offset` bytes into a local's storage.
     fn local_offset_addr(
         &mut self,
@@ -3331,6 +3343,16 @@ impl<'a> FnGen<'a> {
         span: &Span,
     ) -> Value {
         let base = self.place_addr(items, &HirPlace::Slot(local), span);
+        self.offset_addr_value(items, base, offset, span)
+    }
+
+    fn offset_addr_value(
+        &mut self,
+        items: &mut Vec<Item>,
+        base: Value,
+        offset: Value,
+        span: &Span,
+    ) -> Value {
         if offset == Value::Const(0) {
             return base;
         }
