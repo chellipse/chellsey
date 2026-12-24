@@ -9,6 +9,12 @@
 #ifndef _CHELLSEY_TGMATH_H
 #define _CHELLSEY_TGMATH_H
 
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#ifndef __STDC_VERSION_TGMATH_H__
+#define __STDC_VERSION_TGMATH_H__ 202311L
+#endif
+#endif
+
 #include <math.h>
 #include <complex.h>
 

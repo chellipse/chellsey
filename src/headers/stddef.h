@@ -29,6 +29,9 @@ typedef struct {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ > 202202L
 typedef __builtin_nullptr_t nullptr_t;
 #define unreachable() __builtin_unreachable()
+#ifndef __STDC_VERSION_STDDEF_H__
+#define __STDC_VERSION_STDDEF_H__ 202311L
+#endif
 #endif
 
 #undef __need_size_t

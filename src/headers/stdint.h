@@ -180,4 +180,116 @@ typedef __UINTMAX_TYPE__ uintmax_t;
 #define INTMAX_C(c) __INTMAX_C(c)
 #define UINTMAX_C(c) __UINTMAX_C(c)
 
+#if defined(__STDC_WANT_IEC_60559_BFP_EXT__) \
+    || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L)
+#ifndef INT8_WIDTH
+#define INT8_WIDTH 8
+#endif
+#ifndef UINT8_WIDTH
+#define UINT8_WIDTH 8
+#endif
+#ifndef INT16_WIDTH
+#define INT16_WIDTH 16
+#endif
+#ifndef UINT16_WIDTH
+#define UINT16_WIDTH 16
+#endif
+#ifndef INT32_WIDTH
+#define INT32_WIDTH 32
+#endif
+#ifndef UINT32_WIDTH
+#define UINT32_WIDTH 32
+#endif
+#ifndef INT64_WIDTH
+#define INT64_WIDTH 64
+#endif
+#ifndef UINT64_WIDTH
+#define UINT64_WIDTH 64
+#endif
+
+#ifndef INT_LEAST8_WIDTH
+#define INT_LEAST8_WIDTH __INT_LEAST8_WIDTH__
+#endif
+#ifndef UINT_LEAST8_WIDTH
+#define UINT_LEAST8_WIDTH __INT_LEAST8_WIDTH__
+#endif
+#ifndef INT_LEAST16_WIDTH
+#define INT_LEAST16_WIDTH __INT_LEAST16_WIDTH__
+#endif
+#ifndef UINT_LEAST16_WIDTH
+#define UINT_LEAST16_WIDTH __INT_LEAST16_WIDTH__
+#endif
+#ifndef INT_LEAST32_WIDTH
+#define INT_LEAST32_WIDTH __INT_LEAST32_WIDTH__
+#endif
+#ifndef UINT_LEAST32_WIDTH
+#define UINT_LEAST32_WIDTH __INT_LEAST32_WIDTH__
+#endif
+#ifndef INT_LEAST64_WIDTH
+#define INT_LEAST64_WIDTH __INT_LEAST64_WIDTH__
+#endif
+#ifndef UINT_LEAST64_WIDTH
+#define UINT_LEAST64_WIDTH __INT_LEAST64_WIDTH__
+#endif
+
+#ifndef INT_FAST8_WIDTH
+#define INT_FAST8_WIDTH __INT_FAST8_WIDTH__
+#endif
+#ifndef UINT_FAST8_WIDTH
+#define UINT_FAST8_WIDTH __INT_FAST8_WIDTH__
+#endif
+#ifndef INT_FAST16_WIDTH
+#define INT_FAST16_WIDTH __INT_FAST16_WIDTH__
+#endif
+#ifndef UINT_FAST16_WIDTH
+#define UINT_FAST16_WIDTH __INT_FAST16_WIDTH__
+#endif
+#ifndef INT_FAST32_WIDTH
+#define INT_FAST32_WIDTH __INT_FAST32_WIDTH__
+#endif
+#ifndef UINT_FAST32_WIDTH
+#define UINT_FAST32_WIDTH __INT_FAST32_WIDTH__
+#endif
+#ifndef INT_FAST64_WIDTH
+#define INT_FAST64_WIDTH __INT_FAST64_WIDTH__
+#endif
+#ifndef UINT_FAST64_WIDTH
+#define UINT_FAST64_WIDTH __INT_FAST64_WIDTH__
+#endif
+
+#ifndef INTPTR_WIDTH
+#define INTPTR_WIDTH __INTPTR_WIDTH__
+#endif
+#ifndef UINTPTR_WIDTH
+#define UINTPTR_WIDTH __INTPTR_WIDTH__
+#endif
+#ifndef INTMAX_WIDTH
+#define INTMAX_WIDTH __INTMAX_WIDTH__
+#endif
+#ifndef UINTMAX_WIDTH
+#define UINTMAX_WIDTH __INTMAX_WIDTH__
+#endif
+#ifndef PTRDIFF_WIDTH
+#define PTRDIFF_WIDTH __PTRDIFF_WIDTH__
+#endif
+#ifndef SIG_ATOMIC_WIDTH
+#define SIG_ATOMIC_WIDTH __SIG_ATOMIC_WIDTH__
+#endif
+#ifndef SIZE_WIDTH
+#define SIZE_WIDTH __SIZE_WIDTH__
+#endif
+#ifndef WCHAR_WIDTH
+#define WCHAR_WIDTH __WCHAR_WIDTH__
+#endif
+#ifndef WINT_WIDTH
+#define WINT_WIDTH __WINT_WIDTH__
+#endif
+#endif
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#ifndef __STDC_VERSION_STDINT_H__
+#define __STDC_VERSION_STDINT_H__ 202311L
+#endif
+#endif
+
 #endif

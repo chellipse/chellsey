@@ -10,7 +10,11 @@
 #define FLT_ROUNDS 1
 #endif
 #ifndef FLT_EVAL_METHOD
+#ifdef __STDC_WANT_IEC_60559_TYPES_EXT__
+#define FLT_EVAL_METHOD __FLT_EVAL_METHOD_TS_18661_3__
+#else
 #define FLT_EVAL_METHOD __FLT_EVAL_METHOD__
+#endif
 #endif
 
 #ifndef FLT_MAX
@@ -177,6 +181,37 @@
 #ifndef LDBL_IS_IEC_60559
 #define LDBL_IS_IEC_60559 __LDBL_IS_IEC_60559__
 #endif
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#if __FLT_HAS_INFINITY__
+#ifndef INFINITY
+#define INFINITY (__builtin_inff())
+#endif
+#endif
+#if __FLT_HAS_QUIET_NAN__
+#ifndef NAN
+#define NAN (__builtin_nanf(""))
+#endif
+#ifndef FLT_SNAN
+#define FLT_SNAN (__builtin_nansf(""))
+#endif
+#endif
+#if __DBL_HAS_QUIET_NAN__
+#ifndef DBL_SNAN
+#define DBL_SNAN (__builtin_nans(""))
+#endif
+#endif
+#if __LDBL_HAS_QUIET_NAN__
+#ifndef LDBL_SNAN
+#define LDBL_SNAN (__builtin_nansl(""))
+#endif
+#endif
+#ifndef __STDC_VERSION_FLOAT_H__
+#define __STDC_VERSION_FLOAT_H__ 202311L
+#endif
+#endif
+
+#ifdef __STDC_WANT_IEC_60559_TYPES_EXT__
 
 #ifndef FLT32_MAX
 #define FLT32_MAX __FLT32_MAX__
@@ -507,6 +542,8 @@
 #ifndef FLT16_IS_IEC_60559
 #define FLT16_IS_IEC_60559 __FLT16_IS_IEC_60559__
 #endif
+
+#endif /* __STDC_WANT_IEC_60559_TYPES_EXT__ */
 
 #ifndef DECIMAL_DIG
 #define DECIMAL_DIG __DECIMAL_DIG__

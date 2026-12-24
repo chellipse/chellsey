@@ -10,6 +10,9 @@ typedef __builtin_va_list __gnuc_va_list;
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ > 202202L
 /* C23: va_start takes just the va_list */
 #define va_start(ap, ...) __builtin_c23_va_start(ap)
+#ifndef __STDC_VERSION_STDARG_H__
+#define __STDC_VERSION_STDARG_H__ 202311L
+#endif
 #else
 #define va_start(ap, last) __builtin_va_start(ap, last)
 #endif

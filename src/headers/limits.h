@@ -70,4 +70,59 @@
 #define LONG_BIT 64
 #endif
 
+#if defined(__STDC_WANT_IEC_60559_BFP_EXT__) \
+    || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L)
+#ifndef CHAR_WIDTH
+#define CHAR_WIDTH __SCHAR_WIDTH__
+#endif
+#ifndef SCHAR_WIDTH
+#define SCHAR_WIDTH __SCHAR_WIDTH__
+#endif
+#ifndef UCHAR_WIDTH
+#define UCHAR_WIDTH __SCHAR_WIDTH__
+#endif
+#ifndef SHRT_WIDTH
+#define SHRT_WIDTH __SHRT_WIDTH__
+#endif
+#ifndef USHRT_WIDTH
+#define USHRT_WIDTH __SHRT_WIDTH__
+#endif
+#ifndef INT_WIDTH
+#define INT_WIDTH __INT_WIDTH__
+#endif
+#ifndef UINT_WIDTH
+#define UINT_WIDTH __INT_WIDTH__
+#endif
+#ifndef LONG_WIDTH
+#define LONG_WIDTH __LONG_WIDTH__
+#endif
+#ifndef ULONG_WIDTH
+#define ULONG_WIDTH __LONG_WIDTH__
+#endif
+#ifndef LLONG_WIDTH
+#define LLONG_WIDTH __LONG_LONG_WIDTH__
+#endif
+#ifndef ULLONG_WIDTH
+#define ULLONG_WIDTH __LONG_LONG_WIDTH__
+#endif
+#endif
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#ifndef BOOL_MAX
+#define BOOL_MAX 1
+#endif
+#ifndef BOOL_WIDTH
+#define BOOL_WIDTH 1
+#endif
+/* BITINT_MAXWIDTH stays undefined until _BitInt(N) is implemented. */
+#ifdef __BITINT_MAXWIDTH__
+#ifndef BITINT_MAXWIDTH
+#define BITINT_MAXWIDTH __BITINT_MAXWIDTH__
+#endif
+#endif
+#ifndef __STDC_VERSION_LIMITS_H__
+#define __STDC_VERSION_LIMITS_H__ 202311L
+#endif
+#endif
+
 #endif
