@@ -5731,7 +5731,7 @@ impl Sema {
             underlying,
             enumerators: evaluated
                 .iter()
-                .map(|e| (e.name.clone(), e.value))
+                .map(|e| (e.name.clone(), (e.value, e.u128_high)))
                 .collect(),
         });
         Ok(())
@@ -5740,7 +5740,7 @@ impl Sema {
     // A second definition of a tag already complete in this scope: an error
     // before C23, and from C23 on identical content may redeclare it
     // (6.7.2.2). The enumerator expressions see the first definition's
-    // bindings; only the values are compared.
+    // bindings. Names and values must match regardless of declaration order.
     fn enum_redeclare(
         &mut self,
         en: &EnumRef,
@@ -5753,11 +5753,12 @@ impl Sema {
         }
         self.check_enum_fixed(en, fixed, span)?;
         let evaluated = self.eval_enumerators(list, fixed, false)?;
-        let again: Vec<(String, i128)> = evaluated
-            .iter()
-            .map(|e| (e.name.clone(), e.value))
-            .collect();
-        if again == en.0.def().expect("completed enum").enumerators {
+        let original = &en.0.def().expect("completed enum").enumerators;
+        if evaluated.len() == original.len()
+            && evaluated
+                .iter()
+                .all(|e| original.get(&e.name) == Some(&(e.value, e.u128_high)))
+        {
             Ok(())
         } else {
             Err(span

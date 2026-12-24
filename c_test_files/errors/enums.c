@@ -76,6 +76,16 @@ enum E { A = 1 };
 enum E { A = 2 };
 int main(void) { return A; }
 // ---
+// error: conflicting redefinition of `enum E`
+// std: c23
+enum E { A = 1, B = 2 };
+enum E { B = 1, A = 2 };
+// ---
+// error: conflicting redefinition of `enum E`
+// std: c23
+enum E { A = 1, B = 2 };
+enum E { C = 2, A = 1 };
+// ---
 // error: declared both with and without a fixed underlying type
 // std: c23
 enum E : int { A = 1 };

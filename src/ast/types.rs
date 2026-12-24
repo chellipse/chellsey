@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::diagnostic::Span;
 use crate::lexer::{IntLen, IntSuf};
-use crate::types::{BitField, CastKind, F80, ObjId, StrEnc};
+use crate::types::{BitField, CastKind, F80, FxHashMap, ObjId, StrEnc};
 
 /// Type qualifiers (N3220 6.7.4) as a bitset: a type carries one `Quals` at
 /// each derivation level instead of a bool per qualifier, so adding
@@ -355,11 +355,12 @@ pub struct Enum {
 }
 
 /// A completed enumeration: its underlying integer type and enumerator
-/// values (mathematical, so a 64-bit unsigned maximum stays positive).
+/// values keyed by name. Each value carries a flag for unsigned 128-bit
+/// values above `i128::MAX`, whose bits otherwise look like a negative value.
 #[derive(Debug)]
 pub struct EnumDef {
     pub underlying: IntTy,
-    pub enumerators: Vec<(String, i128)>,
+    pub enumerators: FxHashMap<String, (i128, bool)>,
 }
 
 impl Enum {
