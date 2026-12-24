@@ -98,3 +98,18 @@ int main(void) { return 0x100000000000000000000000000000000uwb == 0; }
 // tbd: `wb` constant wider than 128 bits is not yet supported (TBD)
 // std: c23
 int main(void) { return 0x80000000000000000000000000000000wb == 0; }
+// ---
+// error: width of `b` exceeds its type
+// std: c23
+struct S { _BitInt(8) b : 9; };
+int main(void) { return 0; }
+// ---
+// error: width of `b` exceeds its type
+// std: c23
+struct S { unsigned _BitInt(100) b : 101; };
+int main(void) { return 0; }
+// ---
+// error: `__auto_type` used with a bit-field initializer
+// std: gnu23
+struct S { unsigned _BitInt(40) b : 35; } s;
+int main(void) { __auto_type x = s.b; return (int)x; }

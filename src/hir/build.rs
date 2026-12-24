@@ -4323,6 +4323,16 @@ impl<'a> FnGen<'a> {
             ValExprKind::VaArg(ap) => {
                 let ap = self.val(items, ap);
                 let dst = self.new_temp();
+                // a narrow `_BitInt` is passed unpromoted (6.5.2.2p6), but
+                // still in a whole eightbyte, reduced here to its width
+                if let ScalarTy::Int(i) = ty
+                    && i.is_bitint()
+                    && i.bits() < 64
+                {
+                    let param = AbiParam::i64();
+                    self.emit(items, InstKind::VaArg { dst, ap, param }, span);
+                    return self.apply_conv(items, Value::Temp(dst), ty, ty.wrap(), span);
+                }
                 let param = abi_param(ty);
                 self.emit(items, InstKind::VaArg { dst, ap, param }, span);
                 self.normalize_bit_precise(items, Value::Temp(dst), ty, span)
@@ -6210,15 +6220,19 @@ impl<'a> FnGen<'a> {
         let place = self.place(items, lhs, span);
         let addr = self.place_addr(items, &place, span);
         // Direct RMW fast path for lock-free integer add/sub/and/or/xor
-        // (excluding `_Bool`) and pointer `+=`/`-=`/`++`/`--`.
+        // (excluding `_Bool`) and pointer `+=`/`-=`/`++`/`--`. A bit-precise
+        // type narrower than its container adds and subtracts in the CAS
+        // loop, which wraps the sum to its width.
+        let partial = matches!(ty, ScalarTy::Int(i @ IntTy::BitPrecise { width, .. })
+            if u32::from(width) != i.bits());
         if !ty.is_float()
             && ty != ScalarTy::Int(IntTy::Bool)
             && lock_free_size(ty.machine_ty().size())
         {
             let direct = match op {
                 UpdateOp::Int { op: ibin, .. } => match ibin {
-                    IBinOp::Add => Some((AtomicRmwOp::Add, operand)),
-                    IBinOp::Sub => Some((AtomicRmwOp::Sub, operand)),
+                    IBinOp::Add if !partial => Some((AtomicRmwOp::Add, operand)),
+                    IBinOp::Sub if !partial => Some((AtomicRmwOp::Sub, operand)),
                     IBinOp::And => Some((AtomicRmwOp::And, operand)),
                     IBinOp::Or => Some((AtomicRmwOp::Or, operand)),
                     IBinOp::Xor => Some((AtomicRmwOp::Xor, operand)),

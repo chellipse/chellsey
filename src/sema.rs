@@ -10965,7 +10965,7 @@ impl Sema {
         };
         // it undergoes the integer promotions (6.8.4.2p5); a wide
         // narrow type is unpromoted, so labels convert to it instead
-        let narrow = checked.bit_field.filter(|n| n.width > 32);
+        let narrow = checked.bit_field.filter(|n| n.width > 32 && !n.bitint);
         let promoted = ity.promote();
         let disc = convert_val(checked, CType::Int(promoted)).val;
         let id = self.next_switch_id();
@@ -16093,7 +16093,7 @@ impl Sema {
             }
             kind => match self.check_maybe_void(Expr { kind, span: expr_span })? {
                 CheckedOptVal::Val(CheckedVal { bit_field: Some(narrow), .. }) => {
-                    return Ok(Err(narrow));
+                    return Ok(narrow.bitint_ty().ok_or(narrow));
                 }
                 other => opt_ctype(&other),
             },
@@ -21363,8 +21363,12 @@ fn inferred_auto_type(
         )));
     }
     let mut ty = opt_ctype(init);
+    let narrow = match init {
+        CheckedOptVal::Val(v) => v.bit_field,
+        _ => None,
+    };
     if let Some(atomic) = gnu_atomic {
-        if matches!(init, CheckedOptVal::Val(v) if v.bit_field.is_some()) {
+        if narrow.is_some() {
             return Err(span
                 .clone()
                 .into_error(anyhow!("`__auto_type` used with a bit-field initializer")));
@@ -21373,9 +21377,10 @@ fn inferred_auto_type(
         if atomic {
             ty = CType::atomic(ty);
         }
-    } else if let CheckedOptVal::Val(v) = init
-        && let Some(narrow) = v.bit_field
-    {
+    } else if let Some(bitint) = narrow.and_then(NarrowBits::bitint_ty) {
+        // a `_BitInt` bit-field's own `_BitInt(width)` type
+        ty = bitint;
+    } else if let Some(narrow) = narrow {
         ty = CType::Int(IntTy::BitPrecise {
             width: narrow.width as u16,
             signed: narrow.signed,
@@ -21616,16 +21621,28 @@ fn bit_precision(ity: IntTy) -> u32 {
 // without being one of the standard types (N3220 6.7.3.2p11: "a signed or
 // unsigned integer type consisting of the specified number of bits"): it
 // promotes to `int`, matches no `_Generic` association, and its `sizeof`
-// is the smallest power-of-two number of bytes holding it.
+// is the smallest power-of-two number of bytes holding it. With `bitint`,
+// a `_BitInt` bit-field's `_BitInt(width)` instead, a real type, whose
+// value promotes to the declared `_BitInt` type (N3220 6.3.1.1p2).
 #[derive(Debug, Clone, Copy)]
 struct NarrowBits {
     width: u32,
     signed: bool,
+    bitint: bool,
 }
 
 impl NarrowBits {
+    // the `_BitInt(width)` type of a `_BitInt` bit-field
+    fn bitint_ty(self) -> Option<CType> {
+        self.bitint
+            .then(|| CType::Int(IntTy::bitint(self.width as u16, self.signed)))
+    }
+
     // a standard type of the same size, for `sizeof`
     fn sized_like(self) -> CType {
+        if let Some(ty) = self.bitint_ty() {
+            return ty;
+        }
         CType::Int(match self.width {
             0..=8 => IntTy::UChar,
             9..=16 => IntTy::UShort,
@@ -21638,6 +21655,9 @@ impl NarrowBits {
 
 impl std::fmt::Display for NarrowBits {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(ty) = self.bitint_ty() {
+            return write!(f, "{ty}");
+        }
         let sign = if self.signed { "" } else { "unsigned " };
         write!(f, "{sign}int:{}", self.width)
     }
@@ -21645,7 +21665,8 @@ impl std::fmt::Display for NarrowBits {
 
 // The type a bit-field of declared type `declared` reads as (gcc): the
 // declared type when the width is its precision, else the standard type
-// of exactly that width and signedness, else the narrow N-bit type.
+// of exactly that width and signedness, else the narrow N-bit type; a
+// `_BitInt` one, `_BitInt(width)` of its signedness.
 fn bit_field_ty(declared: &CType, width: u32) -> std::result::Result<CType, NarrowBits> {
     let declared = declared.without_top_quals();
     let ity = declared.int().expect("bit-fields have integer types");
@@ -21653,6 +21674,9 @@ fn bit_field_ty(declared: &CType, width: u32) -> std::result::Result<CType, Narr
         return Ok(declared);
     }
     let signed = ity.is_signed();
+    if ity.is_bitint() {
+        return Ok(CType::Int(IntTy::bitint(width as u16, signed)));
+    }
     let std = match width {
         8 if signed => IntTy::SChar,
         8 => IntTy::UChar,
@@ -21662,7 +21686,7 @@ fn bit_field_ty(declared: &CType, width: u32) -> std::result::Result<CType, Narr
         32 => IntTy::UInt,
         64 if signed => IntTy::Long,
         64 => IntTy::ULong,
-        _ => return Err(NarrowBits { width, signed }),
+        _ => return Err(NarrowBits { width, signed, bitint: false }),
     };
     Ok(CType::Int(std))
 }
@@ -21674,9 +21698,19 @@ fn bit_field_ty(declared: &CType, width: u32) -> std::result::Result<CType, Narr
 // rides in its declared type (loads, assignments and updates already
 // yield the field's sign- or zero-extended value there), tagged with its
 // N-bit type so arithmetic can wrap at `width` where gcc's typing of the
-// N-bit type is observable.
+// N-bit type is observable. A `_BitInt` bit-field's value promotes to its
+// declared type (N3220 6.3.1.1p2), which already holds it, tagged with its
+// `_BitInt(width)` type for the contexts that see the unpromoted type.
 fn bit_field_value(val: ValExpr, declared: &CType, bits: BitField) -> CheckedVal {
     let v = CheckedVal::from_scalar(val, declared.without_top_quals(), ConstVal::NotIce);
+    if let Some(ity) = declared.int().filter(|i| i.is_bitint()) {
+        let narrow = (bits.width != ity.precision()).then_some(NarrowBits {
+            width: bits.width,
+            signed: ity.is_signed(),
+            bitint: true,
+        });
+        return CheckedVal { bit_field: narrow, ..v };
+    }
     match bit_field_ty(declared, bits.width) {
         Ok(ty) => convert_val(v, ty),
         Err(narrow) if narrow.width > 32 => CheckedVal { bit_field: Some(narrow), ..v },
@@ -21693,7 +21727,7 @@ struct WideBits {
 }
 
 fn wide_bits(v: &CheckedVal) -> Option<WideBits> {
-    let narrow = v.bit_field.filter(|n| n.width > 32)?;
+    let narrow = v.bit_field.filter(|n| n.width > 32 && !n.bitint)?;
     Some(WideBits {
         narrow,
         rep: v.scalar_ty().int().expect("wide bit-fields are integers"),
