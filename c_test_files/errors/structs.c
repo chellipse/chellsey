@@ -161,13 +161,25 @@ int main(void) { return 0; }
 struct p { int x; };
 int main(void) { return __builtin_offsetof(struct p, z); }
 // ---
-// tbd: C23 compatibility of same-tag records from different scopes
+// error: incompatible types assigning `struct p *` to `struct p *`
+// std: c23
+struct p { struct p *next; int x; };
+void f(struct p *q) { struct p { struct p *next; unsigned x; } *r = q; }
+// ---
+// error: incompatible types assigning `struct p *` to `struct p *`
+// std: c23
+struct p { int x; unsigned : 0; int y; };
+void f(struct p *q) { struct p { int x; int y; } *r = q; }
+// ---
+// error: incompatible types assigning `union p *` to `union p *`
+// std: c23
+union p { int x; unsigned y; };
+void f(union p *q) { union p { unsigned y; int x; } *r = q; }
+// ---
+// error: incompatible types assigning `struct p *` to `struct p *`
+// std: c23
 struct p { int x; };
-int f(struct p *q) {
-    struct p { int x; } *r = q;
-    return r->x;
-}
-int main(void) { struct p a; a.x = 0; return f(&a); }
+void f(struct p *q) { struct p; struct p *r = q; }
 // ---
 // error: incompatible types assigning `struct p *` to `struct p *`
 // std: c17

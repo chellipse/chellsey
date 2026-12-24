@@ -5599,7 +5599,7 @@ impl Sema {
                         // which denotes the same type (6.7.3.4p1, 6.2.7p1)
                         let again = new(Some(tag.clone()));
                         self.define_record(&again, members.take(), &req, span)?;
-                        if self.mode.std < Std::C23 || !same_content(&record, &again) {
+                        if self.mode.std < Std::C23 || !record.same_definition(&again) {
                             return Err(span
                                 .clone()
                                 .into_error(anyhow!("redefinition of `{record}`")));
@@ -5967,6 +5967,7 @@ impl Sema {
     ) -> Result<()> {
         let union = record.0.kind == RecordKind::Union;
         let mut members: Vec<Member> = Vec::new();
+        let mut zero_width_fields = Vec::new();
         // each bit-field's member index and first bit: its access unit is
         // settled once the record's size is known
         let mut bit_fields: Vec<(usize, u128)> = Vec::new();
@@ -6059,6 +6060,7 @@ impl Sema {
                     (u128::from(unit.size * 8), u128::from(unit.align * 8));
                 let user_bits = attr_align.as_ref().map(|(a, _)| u128::from(*a) * 8);
                 if width == 0 {
+                    zero_width_fields.push((members.len(), ty));
                     // the next member starts at a boundary of the type,
                     // packed or not; the record's alignment is unaffected
                     // (psABI §3.1.2)
@@ -6100,7 +6102,14 @@ impl Sema {
                 bit_fields.push((members.len(), start));
                 let signed = ty.int().is_some_and(IntTy::is_signed);
                 let bits = BitField { size: 0, shift: 0, width, signed };
-                members.push(Member { name, ty, offset: 0, bits: Some(bits), align: None });
+                members.push(Member {
+                    name,
+                    ty,
+                    offset: 0,
+                    bits: Some(bits),
+                    align: None,
+                    align_spec: None,
+                });
                 continue;
             }
             if name.is_none() && !anonymous {
@@ -6213,6 +6222,7 @@ impl Sema {
                 offset: offset as u64,
                 bits: None,
                 align: (layout.align != natural_align).then_some(layout.align),
+                align_spec: member_align.map(|(align, _)| align),
             });
         }
         // A GNU empty struct/union (or one with only unnamed bit-fields)
@@ -6235,6 +6245,7 @@ impl Sema {
         let layout = Layout { size: padded, align };
         let mut def = RecordDef {
             members,
+            zero_width_fields,
             layout,
             member_align: align.max(member_pad_align),
             flexible: flexible.is_some(),
@@ -19907,7 +19918,7 @@ fn pointee_assignable(dst: &CType, src: &CType, add_quals: bool, allow_func_void
             pointee_assignable(a, b, add_quals, allow_func_void)
         }
         (CType::Int(a), CType::Int(b)) => a == b,
-        (CType::Enum(a), CType::Enum(b)) => a == b,
+        (a @ CType::Enum(_), b @ CType::Enum(_)) => a.compatible(b),
         (CType::Enum(e), CType::Int(i)) | (CType::Int(i), CType::Enum(e)) => {
             e.0.underlying() == Some(*i)
         }
@@ -20041,33 +20052,8 @@ fn convert_assign(dst: &CType, src: CheckedVal) -> Result<CheckedVal> {
     Ok(convert_val(src, dst.clone()))
 }
 
-// The diagnostic for assigning `src` to `dst` without a compatible type.
-// C23 also makes two complete records with one tag and the same members
-// compatible across scopes (6.2.7p1); that rule is TBD.
 fn incompatible_assign(src: &CType, dst: &CType) -> anyhow::Error {
-    fn same_tag(a: &CType, b: &CType) -> bool {
-        match (a.unqual_top(), b.unqual_top()) {
-            (CType::Ptr(x), CType::Ptr(y)) | (CType::Array(x, _), CType::Array(y, _)) => {
-                same_tag(x, y)
-            }
-            (CType::Record(x), CType::Record(y)) => {
-                x != y
-                    && x.0.c23
-                    && y.0.c23
-                    && x.0.kind == y.0.kind
-                    && x.0.tag.is_some()
-                    && x.0.tag == y.0.tag
-            }
-            _ => false,
-        }
-    }
-    if same_tag(src, dst) {
-        anyhow!(
-            "C23 compatibility of same-tag records from different scopes (`{src}` and `{dst}`) is not yet supported (TBD)"
-        )
-    } else {
-        anyhow!("incompatible types assigning `{src}` to `{dst}`")
-    }
+    anyhow!("incompatible types assigning `{src}` to `{dst}`")
 }
 
 /// Resolve an integer arithmetic, bitwise, or shift operator once for both
@@ -20982,19 +20968,6 @@ fn supported_pointee(ty: &CType) -> bool {
         }
         _ => supported_object(ty),
     }
-}
-
-// Two definitions of one tag with the same members in the same order: same
-// names, compatible types (C23 6.2.7p1), hence the same layout.
-fn same_content(a: &RecordRef, b: &RecordRef) -> bool {
-    let (Some(a), Some(b)) = (a.0.def(), b.0.def()) else {
-        return false;
-    };
-    a.layout == b.layout
-        && a.members.len() == b.members.len()
-        && a.members.iter().zip(&b.members).all(|(x, y)| {
-            x.name == y.name && x.offset == y.offset && x.bits == y.bits && x.ty.compatible(&y.ty)
-        })
 }
 
 // The access unit of a bit-field of declared type `ty` occupying `width`

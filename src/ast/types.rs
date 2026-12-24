@@ -149,6 +149,8 @@ pub struct Record {
 #[derive(Debug)]
 pub struct RecordDef {
     pub members: Vec<Member>,
+    // Unnamed zero-width bit-fields affect compatibility, but carry no storage.
+    pub zero_width_fields: Vec<(usize, CType)>,
     pub layout: Layout,
     // The alignment this record demands as a member of another
     // aggregate: gcc places a >16-byte vector member (or an aggregate
@@ -208,9 +210,18 @@ pub struct Member {
     pub offset: u64,
     pub bits: Option<BitField>,
     pub align: Option<u64>,
+    pub align_spec: Option<u64>,
 }
 
 impl Member {
+    fn same_layout(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.offset == other.offset
+            && self.bits == other.bits
+            && self.align == other.align
+            && self.align_spec == other.align_spec
+    }
+
     // an unnamed bit-field: padding as far as the program can tell
     pub fn is_unnamed_bit_field(&self) -> bool {
         self.name.is_none() && self.bits.is_some()
@@ -298,6 +309,24 @@ impl RecordRef {
         Self(Rc::new(record), false)
     }
 
+    pub fn same_definition(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (self.0.def(), other.0.def()) else {
+            return false;
+        };
+        self.0.kind == other.0.kind
+            && a.layout == b.layout
+            && a.zero_width_fields == b.zero_width_fields
+            && a.members.len() == b.members.len()
+            && a.members.iter().zip(&b.members).all(|(x, y)| {
+                x.same_layout(y)
+                    && (x.ty == y.ty
+                        || (x.name.is_none()
+                            && x.bits.is_none()
+                            && matches!((x.ty.record(), y.ty.record()), (Some(a), Some(b))
+                                if a.0.tag.is_none() && b.0.tag.is_none() && a.same_definition(b))))
+            })
+    }
+
     pub fn make_transparent(&mut self) -> bool {
         if self.0.kind != RecordKind::Union
             || !self.0.def().is_some_and(RecordDef::can_be_transparent)
@@ -322,6 +351,128 @@ impl PartialEq for RecordRef {
 }
 
 impl Eq for RecordRef {}
+
+// Comparing recursive members can revisit the same pair through a pointer.
+// A composite record is completed only after the whole comparison succeeds.
+struct CompositeRecords {
+    active: Vec<(RecordRef, RecordRef, RecordRef)>,
+    pending: Vec<(RecordRef, RecordDef)>,
+    build: bool,
+}
+
+impl CompositeRecords {
+    fn new(build: bool) -> Self {
+        Self { active: Vec::new(), pending: Vec::new(), build }
+    }
+
+    fn finish(self) {
+        for (record, def) in self.pending {
+            record.0.complete(def);
+        }
+    }
+
+    fn compose(&mut self, a: &RecordRef, b: &RecordRef, anonymous: bool) -> Option<RecordRef> {
+        if a == b {
+            return Some(a.clone());
+        }
+        if !a.0.c23
+            || !b.0.c23
+            || a.0.kind != b.0.kind
+            || a.0.tag != b.0.tag
+            || (a.0.tag.is_none() && !anonymous)
+        {
+            return None;
+        }
+        if let Some((_, _, result)) = self
+            .active
+            .iter()
+            .find(|(x, y, _)| (x == a && y == b) || (x == b && y == a))
+        {
+            return Some(result.clone());
+        }
+        let (x, y) = (a.0.def()?, b.0.def()?);
+        // N3220 6.2.7p1 requires lockstep members for records in this
+        // translation unit. Their layouts also have to agree for the ABI.
+        if x.layout != y.layout
+            || x.member_align != y.member_align
+            || x.flexible != y.flexible
+            || x.members.len() != y.members.len()
+            || x.zero_width_fields.len() != y.zero_width_fields.len()
+        {
+            return None;
+        }
+        let zero_width_fields = x
+            .zero_width_fields
+            .iter()
+            .zip(&y.zero_width_fields)
+            .map(|((i, a), (j, b))| {
+                if i != j {
+                    return None;
+                }
+                Some((*i, a.composite_with(b, self)?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let result = if self.build {
+            let mut r = RecordRef::new(Record::new(a.0.kind, a.0.tag.clone(), true));
+            r.1 = a.1 || b.1;
+            r
+        } else {
+            a.clone()
+        };
+        self.active.push((a.clone(), b.clone(), result.clone()));
+        let members = x
+            .members
+            .iter()
+            .zip(&y.members)
+            .map(|(x, y)| self.compose_member(x, y))
+            .collect::<Option<Vec<_>>>();
+        self.active.pop();
+        let members = members?;
+        if self.build {
+            self.pending.push((
+                result.clone(),
+                RecordDef {
+                    members,
+                    zero_width_fields,
+                    layout: x.layout,
+                    member_align: x.member_align,
+                    flexible: x.flexible,
+                    transparent: x.transparent || y.transparent,
+                    may_alias: x.may_alias || y.may_alias,
+                },
+            ));
+        }
+        Some(result)
+    }
+
+    fn compose_member(&mut self, a: &Member, b: &Member) -> Option<Member> {
+        if !a.same_layout(b) {
+            return None;
+        }
+        let ty = match (a.ty.unqual_top(), b.ty.unqual_top()) {
+            (CType::Record(a_record), CType::Record(b_record))
+                if a.name.is_none() && a.bits.is_none() =>
+            {
+                if a.ty.quals() != b.ty.quals() {
+                    return None;
+                }
+                CType::qualified(
+                    a.ty.quals(),
+                    CType::Record(self.compose(a_record, b_record, true)?),
+                )
+            }
+            _ => a.ty.composite_with(&b.ty, self)?,
+        };
+        Some(Member {
+            name: a.name.clone(),
+            ty,
+            offset: a.offset,
+            bits: a.bits,
+            align: a.align,
+            align_spec: a.align_spec,
+        })
+    }
+}
 
 impl fmt::Display for RecordRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -404,6 +555,24 @@ impl PartialEq for EnumRef {
 
 impl Eq for EnumRef {}
 
+impl EnumRef {
+    fn compatible(&self, other: &Self) -> bool {
+        self == other
+            || (self.0.c23
+                && other.0.c23
+                && self.0.tag.is_some()
+                && self.0.tag == other.0.tag
+                && self.0.fixed == other.0.fixed
+                && match (self.0.def(), other.0.def()) {
+                    (Some(a), Some(b)) => {
+                        a.underlying == b.underlying && a.enumerators == b.enumerators
+                    }
+                    (None, None) => self.0.fixed.is_some(),
+                    _ => false,
+                })
+    }
+}
+
 impl fmt::Display for EnumRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0.tag {
@@ -445,8 +614,16 @@ fn promotion_unchanged(ty: &CType) -> bool {
 }
 
 impl FuncTy {
-    pub fn composite(&self, other: &Self) -> Option<Self> {
-        let ret = self.ret.composite(&other.ret)?;
+    #[cfg(test)]
+    fn composite(&self, other: &Self) -> Option<Self> {
+        let mut records = CompositeRecords::new(true);
+        let result = self.composite_with(other, &mut records)?;
+        records.finish();
+        Some(result)
+    }
+
+    fn composite_with(&self, other: &Self, records: &mut CompositeRecords) -> Option<Self> {
+        let ret = self.ret.composite_with(&other.ret, records)?;
         match (self.prototyped, other.prototyped) {
             (true, true) => {
                 if self.varargs != other.varargs || self.params.len() != other.params.len() {
@@ -456,7 +633,7 @@ impl FuncTy {
                     .params
                     .iter()
                     .zip(&other.params)
-                    .map(|(a, b)| a.composite(b))
+                    .map(|(a, b)| a.composite_with(b, records))
                     .collect::<Option<_>>()?;
                 Some(Self { ret, params, varargs: self.varargs, prototyped: true })
             }
@@ -480,7 +657,7 @@ impl FuncTy {
                     .params
                     .iter()
                     .zip(&other.params)
-                    .map(|(a, b)| a.composite(b))
+                    .map(|(a, b)| a.composite_with(b, records))
                     .collect::<Option<_>>()?;
                 Some(Self { ret, params, varargs: false, prototyped: false })
             }
@@ -503,7 +680,8 @@ impl FuncTy {
                 } else {
                     proto.params.len() == unproto.params.len()
                         && proto.params.iter().zip(&unproto.params).all(|(p, d)| {
-                            promoted_param_ty(d).composite(p).is_some() || d.composite(p).is_some()
+                            promoted_param_ty(d).composite_with(p, records).is_some()
+                                || d.composite_with(p, records).is_some()
                         })
                 };
                 ok.then(|| Self {
@@ -1176,57 +1354,86 @@ impl CType {
     // composite retains a known bound. Compatibility requires equal
     // qualifiers at every derivation level.
     pub fn compatible(&self, other: &Self) -> bool {
-        self.composite(other).is_some()
+        self.composite_with(other, &mut CompositeRecords::new(false))
+            .is_some()
     }
 
     pub fn composite(&self, other: &Self) -> Option<Self> {
+        let mut records = CompositeRecords::new(true);
+        let result = self.composite_with(other, &mut records)?;
+        records.finish();
+        Some(result)
+    }
+
+    fn composite_with(&self, other: &Self, records: &mut CompositeRecords) -> Option<Self> {
         match (self, other) {
             (Self::Aligned(x, a), Self::Aligned(y, b)) => {
-                Some(Self::aligned((*x).max(*y), a.composite(b)?))
+                Some(Self::aligned((*x).max(*y), a.composite_with(b, records)?))
             }
             (Self::Aligned(x, a), b) => {
-                let inner = a.composite(b)?;
-                Some(if inner.layout().is_some_and(|l| *x <= l.align) {
-                    inner
-                } else {
-                    Self::aligned(*x, inner)
-                })
+                let inner = a.composite_with(b, records)?;
+                Some(
+                    if inner
+                        .layout()
+                        .or_else(|| b.layout())
+                        .is_some_and(|l| *x <= l.align)
+                    {
+                        inner
+                    } else {
+                        Self::aligned(*x, inner)
+                    },
+                )
             }
             (a, Self::Aligned(y, b)) => {
-                let inner = a.composite(b)?;
-                Some(if inner.layout().is_some_and(|l| *y <= l.align) {
-                    inner
-                } else {
-                    Self::aligned(*y, inner)
-                })
+                let inner = a.composite_with(b, records)?;
+                Some(
+                    if inner
+                        .layout()
+                        .or_else(|| a.layout())
+                        .is_some_and(|l| *y <= l.align)
+                    {
+                        inner
+                    } else {
+                        Self::aligned(*y, inner)
+                    },
+                )
             }
             (Self::Qual(q, a), Self::Qual(r, b)) if q == r => {
-                Some(Self::qualified(*q, a.composite(b)?))
+                Some(Self::qualified(*q, a.composite_with(b, records)?))
             }
             (Self::Qual(..), _) | (_, Self::Qual(..)) => None,
-            (Self::Atomic(a), Self::Atomic(b)) => Some(Self::Atomic(Box::new(a.composite(b)?))),
-            (Self::Atomic(_), _) | (_, Self::Atomic(_)) => None,
-            (Self::Ptr(a), Self::Ptr(b)) => Some(Self::Ptr(Box::new(a.composite(b)?))),
-            (Self::Array(a, n), Self::Array(b, m)) if n.is_none() || m.is_none() || n == m => {
-                Some(Self::Array(Box::new(a.composite(b)?), n.or(*m)))
+            (Self::Atomic(a), Self::Atomic(b)) => {
+                Some(Self::Atomic(Box::new(a.composite_with(b, records)?)))
             }
+            (Self::Atomic(_), _) | (_, Self::Atomic(_)) => None,
+            (Self::Ptr(a), Self::Ptr(b)) => {
+                Some(Self::Ptr(Box::new(a.composite_with(b, records)?)))
+            }
+            (Self::Array(a, n), Self::Array(b, m)) if n.is_none() || m.is_none() || n == m => Some(
+                Self::Array(Box::new(a.composite_with(b, records)?), n.or(*m)),
+            ),
             // a variable length array is compatible with any array of a
             // compatible element type; a constant size wins the composite,
             // then a specified variable one (6.2.7p3)
             (Self::Vla(a, n), Self::Vla(b, m)) => {
-                Some(Self::Vla(Box::new(a.composite(b)?), n.or(*m)))
+                Some(Self::Vla(Box::new(a.composite_with(b, records)?), n.or(*m)))
             }
             (Self::Vla(a, _), Self::Array(b, Some(m)))
-            | (Self::Array(b, Some(m)), Self::Vla(a, _)) => {
-                Some(Self::Array(Box::new(a.composite(b)?), Some(*m)))
-            }
+            | (Self::Array(b, Some(m)), Self::Vla(a, _)) => Some(Self::Array(
+                Box::new(a.composite_with(b, records)?),
+                Some(*m),
+            )),
             (Self::Vla(a, n), Self::Array(b, None)) | (Self::Array(b, None), Self::Vla(a, n)) => {
-                Some(Self::Vla(Box::new(a.composite(b)?), *n))
+                Some(Self::Vla(Box::new(a.composite_with(b, records)?), *n))
             }
-            (Self::Func(a), Self::Func(b)) => Some(Self::Func(Box::new(a.composite(b)?))),
+            (Self::Func(a), Self::Func(b)) => {
+                Some(Self::Func(Box::new(a.composite_with(b, records)?)))
+            }
+            (Self::Record(a), Self::Record(b)) => Some(Self::Record(records.compose(a, b, false)?)),
+            (Self::Enum(a), Self::Enum(b)) if a.compatible(b) => Some(self.clone()),
             // C17 6.7.2.2p4 / C23 6.7.2.3p12: each enumerated type is
             // compatible with its chosen (or fixed) underlying integer type,
-            // but two distinct enumerated types remain incompatible.
+            // independently of the C23 rule for enumerations sharing a tag.
             (Self::Enum(e), Self::Int(i)) | (Self::Int(i), Self::Enum(e))
                 if e.0.underlying() == Some(*i) =>
             {

@@ -81,6 +81,11 @@ int main(void) { return A; }
 enum E { A = 1, B = 2 };
 enum E { B = 1, A = 2 };
 // ---
+// error: incompatible types assigning `enum E *` to `enum E *`
+// std: c23
+enum E : unsigned { A = 1, B = 2 };
+void f(enum E *p) { enum E : int { B = 2, A = 1 } *q = p; }
+// ---
 // error: conflicting redefinition of `enum E`
 // std: c23
 enum E { A = 1, B = 2 };
