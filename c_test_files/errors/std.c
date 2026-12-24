@@ -73,4 +73,33 @@ int main(void) { cx = 2; return cx; }
 // std: c23
 constexpr int noinit;
 int main(void) { return 0; }
+// ---
+// error: multiple storage classes in one declaration
+// std: c23
+extern constexpr int x = 1;
+int main(void) { return x; }
+// ---
+// error: multiple storage classes in one declaration
+// std: c23
+typedef constexpr int T;
+int main(void) { return 0; }
+// ---
+// error: multiple storage classes in one declaration
+// std: c23
+static thread_local constexpr int x = 1;
+int main(void) { return x; }
+// ---
+// error: duplicate `constexpr`
+// std: c23
+constexpr constexpr int x = 1;
+int main(void) { return x; }
+// ---
+// error: `register` storage class is not allowed at file scope
+// std: c23
+register constexpr int x = 1;
+int main(void) { return x; }
+// ---
+// error: address of a `register` object requested
+// std: c23
+int main(void) { register constexpr int x = 1; return &x != 0; }
 

@@ -25,6 +25,14 @@ int *next_tls(void) {
     return p;
 }
 
+const int *get_static_ce(void) {
+    return &(static constexpr int){21};
+}
+
+const int *get_ce_static(void) {
+    return &(constexpr static int){22};
+}
+
 int main(void) {
     int fails = 0;
 
@@ -47,6 +55,12 @@ int main(void) {
     int *ta = next_tls();
     int *tb = next_tls();
     if (ta != tb || ta[0] != 12 || ta[1] != 20) fails += 64;
+
+    if (*get_static_ce() != 21 || *get_ce_static() != 22) fails += 128;
+    if (get_static_ce() != get_static_ce()) fails += 256;
+    if ((register int){7} != 7) fails += 512;
+    if ((register constexpr int){8} != 8) fails += 1024;
+    if ((constexpr register int){9} != 9) fails += 2048;
 
     return fails == 0 ? 0 : 1;
 }

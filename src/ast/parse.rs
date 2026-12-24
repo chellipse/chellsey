@@ -1249,6 +1249,7 @@ impl Parser {
         let mut has_auto = false;
         let mut gnu_auto = false;
         let mut thread_local = false;
+        let mut constexpr_spec = false;
         // a typedef name (6.7.2p2), at most one, and never together with any
         // other type specifier — qualifiers, a storage class, and function
         // specifiers may join it
@@ -1435,13 +1436,21 @@ impl Parser {
                     }
                     thread_local = true;
                 }
-                Kw::register | Kw::_static | Kw::_extern | Kw::typedef | Kw::constexpr => {
+                Kw::constexpr => {
+                    if !allow_storage {
+                        return Err(self.error("storage class specifier in a type name"));
+                    }
+                    if constexpr_spec {
+                        return Err(self.error("duplicate `constexpr`"));
+                    }
+                    constexpr_spec = true;
+                }
+                Kw::register | Kw::_static | Kw::_extern | Kw::typedef => {
                     let class = match kw {
                         Kw::register => StorageClass::Register,
                         Kw::_static => StorageClass::Static,
                         Kw::_extern => StorageClass::Extern,
-                        Kw::typedef => StorageClass::Typedef,
-                        _ => StorageClass::Constexpr,
+                        _ => StorageClass::Typedef,
                     };
                     if !allow_storage {
                         return Err(self.error("storage class specifier in a type name"));
@@ -1506,14 +1515,23 @@ impl Parser {
         self.reject_tbd_syntax()?;
         let check_tl = |class: Option<StorageClass>| -> Result<StorageSpecs> {
             if thread_local
+                && (constexpr_spec
+                    || !matches!(
+                        class,
+                        None | Some(StorageClass::Static | StorageClass::Extern)
+                    ))
+            {
+                return Err(self.error("multiple storage classes in one declaration"));
+            }
+            if constexpr_spec
                 && !matches!(
                     class,
-                    None | Some(StorageClass::Static | StorageClass::Extern)
+                    None | Some(StorageClass::Static | StorageClass::Register | StorageClass::Auto)
                 )
             {
                 return Err(self.error("multiple storage classes in one declaration"));
             }
-            Ok(StorageSpecs { class, thread_local })
+            Ok(StorageSpecs { class, thread_local, constexpr: constexpr_spec })
         };
         let wrap_atomic = |b: ParsedBase| {
             if atomic_qual {
@@ -2267,8 +2285,11 @@ impl Parser {
     fn type_name_ahead(&self) -> bool {
         match self.peek2().map(|t| &t.kind) {
             Some(TokenKind::Kw(Kw::attribute)) => true,
-            // C23 compound literals may carry `static` or `constexpr`
-            Some(TokenKind::Kw(Kw::_static | Kw::constexpr | Kw::thread_local)) => true,
+            // C23 compound literals may carry `static`, `constexpr`, `register`,
+            // or `thread_local`
+            Some(TokenKind::Kw(Kw::_static | Kw::constexpr | Kw::thread_local | Kw::register)) => {
+                true
+            }
             Some(kind) => self.is_type_start(kind),
             None => false,
         }
@@ -2300,7 +2321,7 @@ impl Parser {
             }
             let invalid = match storage.class {
                 None => matches!(base_ty, ParsedBase::Auto(_) | ParsedBase::GnuAuto { .. }),
-                Some(StorageClass::Static | StorageClass::Constexpr) => false,
+                Some(StorageClass::Static | StorageClass::Register) => false,
                 Some(_) => true,
             };
             if invalid {

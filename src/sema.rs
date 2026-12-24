@@ -6985,7 +6985,7 @@ impl Sema {
         let ty = self.resolve_type_in(VlaCtx::Block, item.ty, &item.span)?;
         let ty = self.apply_mode_attrs(ty, &item.attrs)?;
         let ty = self.apply_vector_attrs(ty, &item.attrs)?;
-        let is_constexpr = item.storage.class == Some(StorageClass::Constexpr);
+        let is_constexpr = item.storage.constexpr;
         let cx_const = if is_constexpr {
             self.constexpr_value(&ty, item.init.as_ref(), &item.span)?
         } else {
@@ -7313,7 +7313,7 @@ impl Sema {
         );
         check_storage_class(item.storage, StorageCtx::Block, false, &item.span)?;
         let register = item.storage.class == Some(StorageClass::Register);
-        let is_constexpr_auto = item.storage.class == Some(StorageClass::Constexpr);
+        let is_constexpr_auto = item.storage.constexpr;
         if register && has_alignas {
             return Err(item.span.into_error(anyhow!(
                 "alignment specifier is not allowed on a `register` declaration"
@@ -7793,7 +7793,7 @@ impl Sema {
                 "compound literal has variable length array type `{cty}`"
             )));
         }
-        let (cl_static, _) = self.compound_literal_storage(storage, &span)?;
+        let (cl_static, _, _) = self.compound_literal_storage(storage, &span)?;
         let static_storage = cl_static
             || (storage == StorageSpecs::default() && self.static_init != StaticInit::None);
         if self.static_init != StaticInit::None && static_storage && bounds.is_empty() {
@@ -8222,7 +8222,7 @@ impl Sema {
                     "compound literal has variable length array type `{cty}`"
                 )));
             }
-            let (cl_static, _) = self.compound_literal_storage(storage, &span)?;
+            let (cl_static, _, _) = self.compound_literal_storage(storage, &span)?;
             let static_storage = cl_static || storage == StorageSpecs::default();
             let value = if static_storage
                 && bounds.is_empty()
@@ -8372,7 +8372,7 @@ impl Sema {
             asm_label,
             pragma_visibility,
         } = item;
-        let StorageSpecs { class: storage, thread_local } = storage;
+        let StorageSpecs { class: storage, thread_local, constexpr: is_constexpr_static } = storage;
         let deprecated = Self::deprecated_attr(&parsed.attrs, &attrs);
         let format_attr =
             self.format_attr_of(&parsed.attrs, &attrs, None)?
@@ -8454,7 +8454,6 @@ impl Sema {
         };
         let ty = self.apply_mode_attrs(ty, &attrs)?;
         let ty = self.apply_vector_attrs(ty, &attrs)?;
-        let is_constexpr_static = storage == Some(StorageClass::Constexpr);
         let cx_const = if is_constexpr_static {
             self.constexpr_value(&ty, init.as_ref(), &span)?
         } else {
@@ -8663,9 +8662,9 @@ impl Sema {
             Some(ScopeEntry::Static { id, .. }) if Some(*id) == entity => {}
             Some(_) => return Err(err(format!("redeclaration of `{name}`"))),
         }
-        let linkage = match (storage, entity) {
-            (Some(StorageClass::Static | StorageClass::Constexpr), _) => Linkage::Internal,
-            (Some(StorageClass::Extern), Some(id)) if visible.is_some() => {
+        let linkage = match (storage, is_constexpr_static, entity) {
+            (Some(StorageClass::Static), _, _) | (_, true, _) => Linkage::Internal,
+            (Some(StorageClass::Extern), false, Some(id)) if visible.is_some() => {
                 self.info.statics()[id].linkage()
             }
             _ => Linkage::External,
@@ -9380,7 +9379,7 @@ impl Sema {
                 "compound literal has variable length array type `{cty}`"
             )));
         }
-        let (cl_static, _) = self.compound_literal_storage(storage, span)?;
+        let (cl_static, _, _) = self.compound_literal_storage(storage, span)?;
         let static_storage = cl_static || storage == StorageSpecs::default();
         let CType::Array(celem, clen) = cty.unqual_top() else {
             return Err(span
@@ -10075,6 +10074,7 @@ impl Sema {
                         if this.mode.std < Std::C23 {
                             for item in &decls {
                                 let bad_storage = item.storage.thread_local
+                                    || item.storage.constexpr
                                     || matches!(
                                         item.storage.class,
                                         Some(
@@ -11166,18 +11166,43 @@ impl Sema {
     }
 
     /// Validate a compound literal's storage-class specifiers (C23 6.5.2.5)
-    /// and return `(static_storage, thread_local)` for the literal object itself.
-    fn compound_literal_storage(&self, storage: StorageSpecs, span: &Span) -> Result<(bool, bool)> {
+    /// and return `(static_storage, thread_local, register)` for the literal
+    /// object itself.
+    fn compound_literal_storage(
+        &self,
+        storage: StorageSpecs,
+        span: &Span,
+    ) -> Result<(bool, bool, bool)> {
         if storage == StorageSpecs::default() {
-            Ok((self.current_func.is_none(), false))
-        } else if storage.class == Some(StorageClass::Constexpr) {
+            return Ok((self.current_func.is_none(), false, false));
+        }
+        if storage.constexpr && storage.thread_local {
+            return Err(span.clone().into_error(anyhow!(
+                "`constexpr` cannot be combined with `_Thread_local`"
+            )));
+        }
+        if storage.class == Some(StorageClass::Register) {
+            if self.mode.std < Std::C23 {
+                return Err(span
+                    .clone()
+                    .into_error(anyhow!("`register` compound literal requires C23")));
+            }
+            if self.current_func.is_none() {
+                return Err(span.clone().into_error(anyhow!(
+                    "`register` storage class is not allowed at file scope"
+                )));
+            }
+            return Ok((false, false, true));
+        }
+        if storage.constexpr {
             if self.mode.std < Std::C23 {
                 return Err(span
                     .clone()
                     .into_error(anyhow!("`constexpr` compound literals require C23")));
             }
-            Ok((true, storage.thread_local))
-        } else if storage.class.is_none() && storage.thread_local && self.current_func.is_some() {
+            return Ok((true, false, false));
+        }
+        if storage.class.is_none() && storage.thread_local && self.current_func.is_some() {
             // `_Thread_local` alone cannot override the implicit `auto` of
             // a block-scope literal, as gcc diagnoses it
             Err(span.clone().into_error(anyhow!(
@@ -11197,7 +11222,7 @@ impl Sema {
                 .into_error(anyhow!("`{what}` compound literal requires C23")))
         } else {
             match storage.class {
-                Some(StorageClass::Static) | None => Ok((true, storage.thread_local)),
+                Some(StorageClass::Static) | None => Ok((true, storage.thread_local, false)),
                 Some(class) => Err(span.clone().into_error(anyhow!(
                     "storage class `{}` is not allowed on a compound literal",
                     class.name()
@@ -11218,7 +11243,13 @@ impl Sema {
         init: Initializer,
         span: &Span,
     ) -> Result<CheckedPlace> {
-        let (static_storage, thread_local) = self.compound_literal_storage(storage, span)?;
+        let (static_storage, thread_local, register) =
+            self.compound_literal_storage(storage, span)?;
+        let ty = if storage.constexpr {
+            CType::qualified(Quals::CONST, ty)
+        } else {
+            ty
+        };
         match ty.unatomic() {
             CType::Void => {
                 return Err(span
@@ -11347,7 +11378,7 @@ impl Sema {
             ty: PlaceTy::from_object(&qual_ty),
             span: span.clone(),
             prelude: vec![checked::Stmt::decls(vec![decl], span.clone())],
-            register: false,
+            register,
             lvalue: true,
         })
     }
@@ -18071,6 +18102,17 @@ fn check_storage_class(
             );
         }
     }
+    if storage.constexpr {
+        if ctx == StorageCtx::Param {
+            return err("storage class `constexpr` is not allowed on a parameter".into());
+        }
+        if is_function {
+            return err("`constexpr` is not allowed on a function declaration".into());
+        }
+        if storage.thread_local {
+            return err("`constexpr` cannot be combined with `_Thread_local`".into());
+        }
+    }
     let Some(class) = storage.class else {
         return Ok(());
     };
@@ -18110,13 +18152,6 @@ fn check_storage_class(
         // this is consulted; one reaching here (a parameter, say, is caught
         // above) names no object this context can declare.
         StorageClass::Typedef => err("`typedef` is not allowed in this declaration".into()),
-        StorageClass::Constexpr => {
-            if is_function {
-                err("`constexpr` is not allowed on a function declaration".into())
-            } else {
-                Ok(())
-            }
-        }
     }
 }
 

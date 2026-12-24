@@ -1669,8 +1669,9 @@ pub enum OffsetofStep {
 }
 
 /// A mutually-exclusive storage-class specifier (N3220 6.7.2). `_Thread_local`
-/// may combine with `static` or `extern` (6.7.1p2) and travels beside this
-/// inside `StorageSpecs`.
+/// may combine with `static` or `extern`, and `constexpr` may combine with
+/// `auto`, `register`, or `static` (6.7.1p2); both travel beside this inside
+/// `StorageSpecs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageClass {
     Auto,
@@ -1678,7 +1679,6 @@ pub enum StorageClass {
     Static,
     Extern,
     Typedef,
-    Constexpr,
 }
 
 impl StorageClass {
@@ -1689,17 +1689,18 @@ impl StorageClass {
             StorageClass::Static => "static",
             StorageClass::Extern => "extern",
             StorageClass::Typedef => "typedef",
-            StorageClass::Constexpr => "constexpr",
         }
     }
 }
 
 // Storage-class specifiers in a declaration-specifier run: at most one
-// primary class plus an optional `_Thread_local` (`thread_local` / `__thread`).
+// primary class plus optional `_Thread_local` (`thread_local` / `__thread`)
+// and `constexpr`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StorageSpecs {
     pub class: Option<StorageClass>,
     pub thread_local: bool,
+    pub constexpr: bool,
 }
 
 // Function specifiers (6.7.4) in a declaration-specifier run: `inline`

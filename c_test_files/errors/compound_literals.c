@@ -100,4 +100,25 @@ int main(void) { f(); return 0; }
 // std: c17
 void f(void) { static int x = (static int){1}; (void)x; }
 int main(void) { f(); return 0; }
+// ---
+// error: address of a `register` object requested
+// std: c23
+int main(void) { int *p = &(register int){1}; return *p; }
+// ---
+// error: address of a `register` object requested
+// std: c23
+int main(void) { const int *p = &(register constexpr int){1}; return *p; }
+// ---
+// error: `register` storage class is not allowed at file scope
+// std: c23
+int g = (register int){1};
+int main(void) { return g; }
+// ---
+// error: multiple storage classes in one declaration
+// std: c23
+int main(void) { return (static thread_local constexpr int){1}; }
+// ---
+// error: assignment of read-only lvalue of type `const int`
+// std: c23
+int main(void) { (constexpr int){1} = 2; return 0; }
 
