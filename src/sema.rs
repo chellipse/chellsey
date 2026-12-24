@@ -446,7 +446,7 @@ fn convert_int_const(v: i128, from: ScalarTy, to: IntTy) -> i128 {
     }
     // GCC x86-64 sign-extends 64-bit pointers when casting to 128-bit integers.
     if from == ScalarTy::Ptr && to.bits() == 128 {
-        return i128::from(v as i64);
+        return to.wrap_const(i128::from(v as i64));
     }
     to.wrap_const(v)
 }
@@ -532,7 +532,7 @@ impl ConstVal {
         let ub = |msg: String| Self::Ub(span.clone().into_error(anyhow!("{msg}")));
         match op {
             IBinOp::Shl | IBinOp::AShr | IBinOp::LShr => {
-                if (rhs_ty.is_signed() && b < 0) || (b as u128) >= u128::from(ty.bits()) {
+                if (rhs_ty.is_signed() && b < 0) || (b as u128) >= u128::from(ty.precision()) {
                     return ub(format!("shift count `{b}` is out of range for `{ty}`"));
                 }
                 let shift = b as u32;
@@ -7393,14 +7393,9 @@ impl Sema {
             qual_ty
         };
         check_restrict(&qual_ty, &item.span)?;
-        // A `mode` may narrow the inferred type; the initializer value
-        // converts to it as by assignment.
-        let v = if item
-            .attrs
-            .iter()
-            .chain(&item.ty.attrs)
-            .any(Self::is_mode_attr)
-        {
+        // A `mode` attribute or bit-field `auto` inference may differ from the
+        // initializer expression's value type; convert as by assignment.
+        let v = if v.to_ctype().without_top_quals() != qual_ty.without_top_quals() {
             self.convert_assign_ctx(&qual_ty, v, DiscardCtx::Init)?
         } else {
             v
@@ -12526,7 +12521,7 @@ impl Sema {
                     if ty.enumeration().is_some() {
                         return Err(bad_third());
                     }
-                    (int.bits(), int.is_signed())
+                    (int.precision(), int.is_signed())
                 }
             };
             let effect = self.check_val(third)?.val;
@@ -13337,7 +13332,7 @@ impl Sema {
             _ if stdc => IntTy::UInt,
             _ => IntTy::Int,
         };
-        let width = x.bit_field.map_or(ty.bits(), |bits| bits.width);
+        let width = x.bit_field.map_or(ty.precision(), |bits| bits.width);
         let x = convert_val(x, CType::Int(ty.to_unsigned()));
         let is_known = |arg: &CheckedVal| matches!(arg.const_val, ConstVal::Known(_));
         let mut declarations = Vec::new();
@@ -13850,7 +13845,7 @@ impl Sema {
                 let mut args = args.into_iter();
                 let mut value = self.check_val(args.next().unwrap())?;
                 let mode = |v: &CheckedVal| match v.val_ty() {
-                    ValTy::Int(i) if i != IntTy::Bool => Some((i.bits(), i.is_signed())),
+                    ValTy::Int(i) if i != IntTy::Bool => Some((i.precision(), i.is_signed())),
                     _ => None,
                 };
                 let pointer = |v: &CheckedVal| matches!(v.to_ctype(), CType::Ptr(_));
@@ -17439,6 +17434,9 @@ impl Sema {
                     IntTy::LongLong | IntTy::ULongLong => IntTy::LongLong,
                     IntTy::Int128 | IntTy::UInt128 => IntTy::Int128,
                     IntTy::Bool => IntTy::SChar,
+                    IntTy::BitPrecise { width, .. } => {
+                        IntTy::BitPrecise { width: *width, signed: true }
+                    }
                 }),
                 _ => return Err(invalid()),
             };
@@ -20192,6 +20190,10 @@ fn inferred_auto_type(
         if atomic {
             ty = CType::atomic(ty);
         }
+    } else if let CheckedOptVal::Val(v) = init
+        && let Some(narrow) = v.bit_field
+    {
+        ty = CType::Int(IntTy::BitPrecise { width: narrow.width as u16, signed: narrow.signed });
     }
     Ok(CType::qualified(quals, ty))
 }
@@ -20433,7 +20435,7 @@ fn place_bit_field(start: u128, width: u32, ty: &CType, size: u64) -> (u64, BitF
 // The precision of a bit-field's declared integer type: its width, or one
 // value bit for `bool`.
 fn bit_precision(ity: IntTy) -> u32 {
-    if ity == IntTy::Bool { 1 } else { ity.bits() }
+    ity.precision()
 }
 
 // gcc's type for a bit-field of `width` bits whose values fit in `int`

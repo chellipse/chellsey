@@ -2200,12 +2200,26 @@ impl<'a> FnGen<'a> {
             (Value::Const(c), Conv::Wrap(CastKind::Zext64To128)) => {
                 return Value::I128Const(i128::from(c as u64));
             }
+            (Value::Const(c), Conv::Widen128Mask { src_signed, width, signed }) => {
+                let wide = if src_signed {
+                    i128::from(c)
+                } else {
+                    i128::from(c as u64)
+                };
+                return Value::I128Const(IntTy::BitPrecise { width, signed }.wrap_const(wide));
+            }
             (Value::Const(c), _) => return Value::Const(conv.apply(c)),
             (Value::I128Const(c), Conv::Keep) => return Value::I128Const(c),
             (Value::I128Const(c), Conv::Test) => return Value::Const(i64::from(c != 0)),
+            (Value::I128Const(c), Conv::BitMask { width, signed }) => {
+                return Value::I128Const(IntTy::BitPrecise { width, signed }.wrap_const(c));
+            }
             (Value::I128Const(c), Conv::Trunc64(None)) => return Value::Const(c as i64),
             (Value::I128Const(c), Conv::Trunc64(Some(kind))) => {
                 return Value::Const(kind.apply(c as i64));
+            }
+            (Value::I128Const(c), Conv::Trunc64Mask { .. }) => {
+                return Value::Const(conv.apply(c as i64));
             }
             _ => {}
         }
@@ -2231,6 +2245,14 @@ impl<'a> FnGen<'a> {
                 self.emit(items, InstKind::Convert { dst, kind, val }, span);
                 Value::Temp(dst)
             }
+            Conv::BitMask { width, signed } => self.emit_bit_mask(
+                items,
+                val,
+                src_ty.machine_ty() == Type::I128,
+                width,
+                signed,
+                span,
+            ),
             Conv::Trunc64(narrow) => {
                 let dst = self.new_temp();
                 self.emit(
@@ -2250,6 +2272,104 @@ impl<'a> FnGen<'a> {
                     Value::Temp(dst)
                 }
             }
+            Conv::Trunc64Mask { width, signed } => {
+                let dst = self.new_temp();
+                self.emit(
+                    items,
+                    InstKind::Convert { dst, kind: CastKind::Trunc128To64, val },
+                    span,
+                );
+                self.emit_bit_mask(items, Value::Temp(dst), false, width, signed, span)
+            }
+            Conv::Widen128Mask { src_signed, width, signed } => {
+                let dst = self.new_temp();
+                let kind = if src_signed {
+                    CastKind::Sext64To128
+                } else {
+                    CastKind::Zext64To128
+                };
+                self.emit(items, InstKind::Convert { dst, kind, val }, span);
+                self.emit_bit_mask(items, Value::Temp(dst), true, width, signed, span)
+            }
+        }
+    }
+
+    fn emit_bit_mask(
+        &mut self,
+        items: &mut Vec<Item>,
+        val: Value,
+        is_128: bool,
+        width: u16,
+        signed: bool,
+        span: &Span,
+    ) -> Value {
+        let mty = if is_128 { Type::I128 } else { Type::I64 };
+        let res = if signed {
+            let shift = i64::from(if is_128 { 128 } else { 64 } - u32::from(width));
+            let s1 = self.new_temp();
+            self.emit(
+                items,
+                InstKind::IBin {
+                    dst: s1,
+                    op: IBinOp::Shl,
+                    lhs: val,
+                    rhs: Value::Const(shift),
+                    ty: mty,
+                    flags: UbFlags::default(),
+                },
+                span,
+            );
+            let s2 = self.new_temp();
+            self.emit(
+                items,
+                InstKind::IBin {
+                    dst: s2,
+                    op: IBinOp::AShr,
+                    lhs: Value::Temp(s1),
+                    rhs: Value::Const(shift),
+                    ty: mty,
+                    flags: UbFlags::default(),
+                },
+                span,
+            );
+            Value::Temp(s2)
+        } else {
+            let mask = if is_128 {
+                Value::I128Const((u128::MAX >> (128 - u32::from(width))) as i128)
+            } else {
+                Value::Const((u64::MAX >> (64 - u32::from(width))) as i64)
+            };
+            let dst = self.new_temp();
+            self.emit(
+                items,
+                InstKind::IBin {
+                    dst,
+                    op: IBinOp::And,
+                    lhs: val,
+                    rhs: mask,
+                    ty: mty,
+                    flags: UbFlags::default(),
+                },
+                span,
+            );
+            Value::Temp(dst)
+        };
+        let container = match (is_128, width, signed) {
+            (false, 1..=8, true) => Some(CastKind::Sext8),
+            (false, 1..=8, false) => Some(CastKind::Zext8),
+            (false, 9..=16, true) => Some(CastKind::Sext16),
+            (false, 9..=16, false) => Some(CastKind::Zext16),
+            (false, 17..=32, true) => Some(CastKind::Sext32),
+            (false, 17..=32, false) => Some(CastKind::Zext32),
+            _ => None,
+        };
+        match container {
+            Some(kind) => {
+                let dst = self.new_temp();
+                self.emit(items, InstKind::Convert { dst, kind, val: res }, span);
+                Value::Temp(dst)
+            }
+            None => res,
         }
     }
 
@@ -2332,7 +2452,7 @@ impl<'a> FnGen<'a> {
                 },
                 span,
             );
-            return Value::Temp(dst);
+            return self.apply_conv(items, Value::Temp(dst), to, to.wrap(), span);
         }
         let u64_ty = |ty: ScalarTy| matches!(ty.int(), Some(i) if i.bits() == 64 && !i.is_signed());
         let kind = match (from.is_float(), to) {
@@ -2503,7 +2623,7 @@ impl<'a> FnGen<'a> {
                 },
                 span,
             );
-            return Value::Temp(dst);
+            return self.apply_conv(items, Value::Temp(dst), ty, ty.wrap(), span);
         }
         let dst = self.new_temp();
         self.emit(
@@ -2595,7 +2715,7 @@ impl<'a> FnGen<'a> {
             OverflowTarget::Store { place, ty } => {
                 let dest = self.place(items, place, span);
                 (
-                    ty.bits(),
+                    ty.precision(),
                     ty.is_signed(),
                     Some((dest, place.volatile(), *ty)),
                 )

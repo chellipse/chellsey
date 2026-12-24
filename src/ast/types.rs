@@ -546,6 +546,10 @@ pub enum IntTy {
     ULongLong,
     Int128,
     UInt128,
+    // Minimal bit-precise integer type (width in 1..=127): used for C23
+    // `auto` inferred from a non-standard-width bit-field (matching GCC)
+    // and designed to be reused by `_BitInt(N)` (N <= 128).
+    BitPrecise { width: u16, signed: bool },
 }
 
 // The target's data model, x86-64 System V (LP64): every target-dependent
@@ -578,6 +582,13 @@ impl IntTy {
             IntTy::Long | IntTy::ULong => 4,
             IntTy::LongLong | IntTy::ULongLong => 5,
             IntTy::Int128 | IntTy::UInt128 => 6,
+            IntTy::BitPrecise { width, .. } => match width {
+                1..=8 => 1,
+                9..=31 => 2,
+                32 => 3,
+                33..=64 => 4,
+                _ => 6,
+            },
         }
     }
 
@@ -590,19 +601,39 @@ impl IntTy {
             | IntTy::Long
             | IntTy::LongLong
             | IntTy::Int128 => true,
+            IntTy::BitPrecise { signed, .. } => signed,
             _ => false,
         }
     }
 
+    /// Value precision in bits (`bool` has 1; `BitPrecise` has `width`).
+    pub fn precision(self) -> u32 {
+        match self {
+            IntTy::Bool => 1,
+            IntTy::BitPrecise { width, .. } => u32::from(width),
+            other => other.bits(),
+        }
+    }
+
     /// The width of the type's representation in bits (`bool` stores its one
-    /// value bit in a byte).
+    /// value bit in a byte; `BitPrecise` uses the smallest power-of-two byte
+    /// container holding `width` bits, matching GCC's bit-field types).
     pub fn bits(self) -> u32 {
-        match self.rank() {
-            0 | 1 => 8,
-            2 => 16,
-            3 => 32,
-            4 | 5 => 64,
-            _ => 128,
+        match self {
+            IntTy::BitPrecise { width, .. } => match width {
+                1..=8 => 8,
+                9..=16 => 16,
+                17..=32 => 32,
+                33..=64 => 64,
+                _ => 128,
+            },
+            _ => match self.rank() {
+                0 | 1 => 8,
+                2 => 16,
+                3 => 32,
+                4 | 5 => 64,
+                _ => 128,
+            },
         }
     }
 
@@ -615,26 +646,38 @@ impl IntTy {
             IntTy::Long => IntTy::ULong,
             IntTy::LongLong => IntTy::ULongLong,
             IntTy::Int128 => IntTy::UInt128,
+            IntTy::BitPrecise { width, .. } => IntTy::BitPrecise { width, signed: false },
             unsigned => unsigned,
         }
     }
 
     /// The smallest and largest values of a `<= 64`-bit integer type.
     pub fn range(self) -> (i128, i128) {
-        debug_assert!(self.bits() <= 64, "range() overflows i128 for {self}");
+        let p = self.precision();
+        debug_assert!(p <= 64, "range() overflows i128 for {self}");
         match (self, self.is_signed()) {
             (IntTy::Bool, _) => (0, 1),
-            (_, true) => (-(1 << (self.bits() - 1)), (1 << (self.bits() - 1)) - 1),
-            (_, false) => (0, (1 << self.bits()) - 1),
+            (_, true) => (-(1i128 << (p - 1)), (1i128 << (p - 1)) - 1),
+            (_, false) => (0, (1i128 << p) - 1),
         }
     }
 
     /// Whether the signed mathematical value `v` fits in this type.
     pub fn fits_signed(self, v: i128) -> bool {
+        let p = self.precision();
         match self {
             IntTy::Bool => v == 0 || v == 1,
             IntTy::Int128 => true,
             IntTy::UInt128 => v >= 0,
+            _ if p > 64 => {
+                if self.is_signed() {
+                    let lo = -(1i128 << (p - 1));
+                    let hi = (1i128 << (p - 1)) - 1;
+                    lo <= v && v <= hi
+                } else {
+                    v >= 0 && (v as u128) <= (u128::MAX >> (128 - p))
+                }
+            }
             _ => {
                 let (lo, hi) = self.range();
                 lo <= v && v <= hi
@@ -644,10 +687,19 @@ impl IntTy {
 
     /// Whether the unsigned mathematical value `v` fits in this type.
     pub fn fits_unsigned(self, v: u128) -> bool {
+        let p = self.precision();
         match self {
             IntTy::Bool => v <= 1,
             IntTy::UInt128 => true,
             IntTy::Int128 => v <= i128::MAX as u128,
+            _ if p > 64 => {
+                let hi = if self.is_signed() {
+                    (1u128 << (p - 1)) - 1
+                } else {
+                    u128::MAX >> (128 - p)
+                };
+                v <= hi
+            }
             _ => v <= self.range().1 as u128,
         }
     }
@@ -661,7 +713,7 @@ impl IntTy {
             if !self.is_signed() {
                 return None;
             }
-            let min_mag = 1u128 << (self.bits() - 1);
+            let min_mag = 1u128 << (self.precision() - 1);
             (mag <= min_mag).then_some(mag.wrapping_neg() as i128)
         }
     }
@@ -669,14 +721,14 @@ impl IntTy {
     /// Can this type represent every value of `other`?
     pub fn holds(self, other: IntTy) -> bool {
         if other == IntTy::Bool {
-            return true;
+            return !self.is_signed() || self.precision() > 1;
         }
         if self == IntTy::Bool {
             return false;
         }
         match (self.is_signed(), other.is_signed()) {
-            (true, true) | (false, false) => self.bits() >= other.bits(),
-            (true, false) => self.bits() > other.bits(),
+            (true, true) | (false, false) => self.precision() >= other.precision(),
+            (true, false) => self.precision() > other.precision(),
             (false, true) => false,
         }
     }
@@ -685,6 +737,14 @@ impl IntTy {
     /// 128-bit form (sign-extended for signed types, zero-extended for
     /// unsigned types).
     pub fn wrap_const(self, v: i128) -> i128 {
+        if let IntTy::BitPrecise { width, signed } = self {
+            let shift = 128 - u32::from(width);
+            return if signed {
+                (v << shift) >> shift
+            } else {
+                (((v as u128) << shift) >> shift) as i128
+            };
+        }
         match (self.bits(), self.is_signed()) {
             (8, true) => i128::from(v as i8),
             (8, false) => i128::from(v as u8),
@@ -702,6 +762,8 @@ impl IntTy {
     /// becomes `int` if that holds all its values, else `unsigned int`.
     pub fn promote(self) -> IntTy {
         match self {
+            IntTy::BitPrecise { width, .. } if width < 32 => IntTy::Int,
+            IntTy::BitPrecise { .. } => self,
             _ if self.rank() >= IntTy::Int.rank() => self,
             _ if IntTy::Int.holds(self) => IntTy::Int,
             _ => IntTy::UInt,
@@ -716,6 +778,27 @@ impl IntTy {
     /// is `unsigned long long`).
     pub fn usual_arith(a: IntTy, b: IntTy) -> IntTy {
         let (a, b) = (a.promote(), b.promote());
+        match (a, b) {
+            (
+                IntTy::BitPrecise { width: wa, signed: sa },
+                IntTy::BitPrecise { width: wb, signed: sb },
+            ) => {
+                if sa == sb {
+                    return if wa >= wb { a } else { b };
+                }
+                let (s, u) = if sa { (a, b) } else { (b, a) };
+                return if u.precision() >= s.precision() { u } else { s };
+            }
+            (bp @ IntTy::BitPrecise { width, .. }, std)
+            | (std, bp @ IntTy::BitPrecise { width, .. }) => {
+                return if u32::from(width) > std.bits() {
+                    bp
+                } else {
+                    std
+                };
+            }
+            _ => {}
+        }
         if a.is_signed() == b.is_signed() {
             return if a.rank() >= b.rank() { a } else { b };
         }
@@ -735,6 +818,9 @@ impl IntTy {
     /// byte must already be 0 or 1 — an ABI guarantee — as nothing computes
     /// in `bool`.)
     pub fn wrap(self) -> Conv {
+        if let IntTy::BitPrecise { width, signed } = self {
+            return Conv::BitMask { width, signed };
+        }
         match (self.bits(), self.is_signed()) {
             (8, true) => Conv::Wrap(CastKind::Sext8),
             (8, false) => Conv::Wrap(CastKind::Zext8),
@@ -761,8 +847,14 @@ pub enum Conv {
     // unsigned target and, as GCC defines it, for a signed one; also used for
     // 64 -> 128 widening (`Sext64To128` / `Zext64To128`)
     Wrap(CastKind),
+    // reduce to `width` bits (sign- or zero-extended at the value's machine width)
+    BitMask { width: u16, signed: bool },
     // 128 -> <=64 narrowing: take the low 64 bits, then optional sub-64 re-extension
     Trunc64(Option<CastKind>),
+    // 128 -> <=64 narrowing followed by bit-precise reduction to `width` bits
+    Trunc64Mask { width: u16, signed: bool },
+    // <=64 -> 128 widening followed by bit-precise reduction to `width` bits (65..=127)
+    Widen128Mask { src_signed: bool, width: u16, signed: bool },
 }
 
 impl Conv {
@@ -771,8 +863,17 @@ impl Conv {
             Conv::Keep => v,
             Conv::Test => (v != 0) as i64,
             Conv::Wrap(kind) => kind.apply(v),
+            Conv::BitMask { width, signed } | Conv::Trunc64Mask { width, signed } => {
+                let shift = 64 - u32::from(width);
+                if signed {
+                    (v << shift) >> shift
+                } else {
+                    (((v as u64) << shift) >> shift) as i64
+                }
+            }
             Conv::Trunc64(Some(kind)) => kind.apply(v),
             Conv::Trunc64(None) => v,
+            Conv::Widen128Mask { .. } => unreachable!("128-bit widen cannot fold to i64"),
         }
     }
 }
@@ -1218,6 +1319,9 @@ impl fmt::Display for IntTy {
             IntTy::ULongLong => "unsigned long long",
             IntTy::Int128 => "__int128",
             IntTy::UInt128 => "unsigned __int128",
+            IntTy::BitPrecise { width, signed } => {
+                return write!(f, "{}:{width}", if *signed { "signed" } else { "unsigned" });
+            }
         })
     }
 }

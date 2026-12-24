@@ -159,10 +159,21 @@ impl ScalarTy {
         let from_128 = matches!(self, Self::Int(i) if i.bits() == 128);
         let to_128 = matches!(to, Self::Int(i) if i.bits() == 128);
         match (from_128, to_128) {
-            (true, true) => return Conv::Keep,
+            (true, true) => {
+                return match (self, to) {
+                    (Self::Int(f), Self::Int(t)) if t.holds(f) => Conv::Keep,
+                    (_, Self::Int(t)) => t.wrap(),
+                    _ => Conv::Keep,
+                };
+            }
             (false, true) => {
                 // On x86-64 GCC, casting a 64-bit pointer to 128-bit integer sign-extends it.
                 let signed = matches!(self, Self::Ptr) || self.is_signed();
+                if let Self::Int(t @ IntTy::BitPrecise { width, signed: to_signed }) = to
+                    && !matches!(self, Self::Int(f) if t.holds(f))
+                {
+                    return Conv::Widen128Mask { src_signed: signed, width, signed: to_signed };
+                }
                 return Conv::Wrap(if signed {
                     crate::types::CastKind::Sext64To128
                 } else {
@@ -170,15 +181,15 @@ impl ScalarTy {
                 });
             }
             (true, false) => {
-                let narrow = match to {
-                    Self::Ptr => None,
+                return match to {
+                    Self::Ptr => Conv::Trunc64(None),
                     Self::Int(i) => match i.wrap() {
-                        Conv::Wrap(k) => Some(k),
-                        _ => None,
+                        Conv::Wrap(k) => Conv::Trunc64(Some(k)),
+                        Conv::BitMask { width, signed } => Conv::Trunc64Mask { width, signed },
+                        _ => Conv::Trunc64(None),
                     },
                     _ => unreachable!("float conversions have no `Conv`"),
                 };
-                return Conv::Trunc64(narrow);
             }
             (false, false) => {}
         }
