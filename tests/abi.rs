@@ -3807,3 +3807,162 @@ int main(void) {
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
 }
+
+#[test]
+fn narrow_bitint_unspecified_bits_match_gcc_in_both_directions() {
+    // psABI: the bits of a `_BitInt(N)` above N are unspecified in
+    // registers and memory, so values from gcc-side code arrive dirty.
+    gcc_boundary(
+        r#"
+typedef _BitInt(5) s5;
+typedef unsigned _BitInt(5) u5;
+typedef _BitInt(12) s12;
+typedef _BitInt(37) s37;
+typedef unsigned _BitInt(37) u37;
+
+s5 dirty_s5(void);
+u5 dirty_u5(void);
+s37 dirty_s37(void);
+u37 dirty_u37(void);
+
+int check_dirty_returns(void) {
+    s5 a = dirty_s5();
+    if (a != -3 || a >= 0 || (long)a != -3 || a >> 1 != -2 || a / 3 != -1) return 1;
+    u5 b = dirty_u5();
+    if (b != 29 || (long)b != 29 || b % 8 != 5 || (double)b != 29.0) return 2;
+    s37 c = dirty_s37();
+    if (c != -5 || (long)c != -5 || c >> 1 != -3) return 3;
+    u37 d = dirty_u37();
+    if (d != 0x123456789 || d >> 32 != 1 || (unsigned long)d != 0x123456789) return 4;
+    switch (dirty_s5()) {
+    case -3: break;
+    default: return 5;
+    }
+    return 0;
+}
+
+int chellsey_check_args(s5 a, u5 b, s37 c, u37 d, s12 e, u5 f, s5 g, u37 h) {
+    if (a != -3 || (long)a != -3) return 1;
+    if (b != 29 || b < 20) return 2;
+    if (c != -5 || c > 0) return 3;
+    if (d != 0x123456789) return 4;
+    if (e != -2047 || (long)e != -2047) return 5;
+    if (f != 29) return 6;
+    if (g != -3 || g >= 0) return 7;
+    if (h != 0x1ffffffff9 || (unsigned long)h != 0x1ffffffff9) return 8;
+    return 0;
+}
+
+long sum_s12(const s12 *p, int n) {
+    long sum = 0;
+    for (int i = 0; i < n; i++)
+        sum += p[i];
+    return sum;
+}
+
+int eq_u37(u37 *p, u37 v) { return *p == v; }
+"#,
+        r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "line %d: %s\n", __LINE__, #cond); return 1; \
+} } while (0)
+
+int check_dirty_returns(void);
+int call_dirty_args(void);
+long sum_s12(const _BitInt(12) *p, int n);
+int eq_u37(unsigned _BitInt(37) *p, unsigned _BitInt(37) v);
+
+__asm__(
+    ".globl dirty_s5\n"
+    "dirty_s5:\n"
+    "    movabsq $0x55aa55aa55aa55fd, %rax\n"
+    "    ret\n"
+    ".globl dirty_u5\n"
+    "dirty_u5:\n"
+    "    movabsq $0xdeadbeefdeadbefd, %rax\n"
+    "    ret\n"
+    ".globl dirty_s37\n"
+    "dirty_s37:\n"
+    "    movabsq $0xb4b4b4bffffffffb, %rax\n"
+    "    ret\n"
+    ".globl dirty_u37\n"
+    "dirty_u37:\n"
+    "    movabsq $0xb4b4b4a123456789, %rax\n"
+    "    ret\n"
+    ".globl call_dirty_args\n"
+    "call_dirty_args:\n"
+    "    subq $24, %rsp\n"
+    "    movabsq $0x55aa55aa55aa55fd, %rax\n"
+    "    movq %rax, 0(%rsp)\n"
+    "    movabsq $0x7878787ffffffff9, %rax\n"
+    "    movq %rax, 8(%rsp)\n"
+    "    movabsq $0x55aa55aa55aa55fd, %rdi\n"
+    "    movabsq $0xdeadbeefdeadbefd, %rsi\n"
+    "    movabsq $0xb4b4b4bffffffffb, %rdx\n"
+    "    movabsq $0xb4b4b4a123456789, %rcx\n"
+    "    movabsq $0x123456789abc5801, %r8\n"
+    "    movabsq $0x00000000000000fd, %r9\n"
+    "    call chellsey_check_args\n"
+    "    addq $24, %rsp\n"
+    "    ret\n"
+);
+
+int main(void) {
+    CHECK(check_dirty_returns() == 0);
+    CHECK(call_dirty_args() == 0);
+    uint16_t raw[3] = { 0x5801, 0xafff, 0x07ff };
+    _BitInt(12) arr[3];
+    memcpy(arr, raw, sizeof raw);
+    CHECK(sum_s12(arr, 3) == -2047 - 1 + 2047);
+    uint64_t raw37 = 0xb4b4b4a123456789;
+    unsigned _BitInt(37) v;
+    memcpy(&v, &raw37, sizeof v);
+    CHECK(eq_u37(&v, 0x123456789uwb));
+    puts("abi narrow bitint OK");
+    return 0;
+}
+"#,
+    );
+}
+
+// Compile `unit` with chellsey (at -O0 and -O2) and with gcc, link each
+// against the gcc-compiled `driver`, and require the programs to behave
+// the same.
+fn gcc_boundary(unit: &str, driver: &str) {
+    let scratch = Scratch::new();
+    let chellsey_src = scratch.0.join("unit.c");
+    let driver_src = scratch.0.join("driver.c");
+    let reference = scratch.0.join("reference");
+    fs::write(&chellsey_src, unit).unwrap();
+    fs::write(&driver_src, driver).unwrap();
+    let cc = std::env::var("REFCC").expect("run this test with nix develop --command cargo test");
+    let flags = std::env::var("REFCC_FLAGS").expect("REFCC_FLAGS from the dev shell");
+    let link = |input: &PathBuf, output: &PathBuf| {
+        run(Command::new(&cc)
+            .args(flags.split_whitespace())
+            .args(["-fuse-ld=mold", "-O2", "-std=c23", "-Wl,-z,noexecstack"])
+            .arg(&driver_src)
+            .arg(input)
+            .arg("-o")
+            .arg(output));
+    };
+    link(&chellsey_src, &reference);
+    let expected = run(&mut Command::new(&reference));
+    for opt in ["-O0", "-O2"] {
+        let object = scratch.0.join(format!("unit{opt}.o"));
+        let ours = scratch.0.join(format!("ours{opt}"));
+        run(Command::new(env!("CARGO_BIN_EXE_chellsey"))
+            .args(["-std=c23", opt, "-c"])
+            .arg(&chellsey_src)
+            .arg("-o")
+            .arg(&object));
+        link(&object, &ours);
+        let actual = run(&mut Command::new(&ours));
+        assert_eq!(actual.stdout, expected.stdout, "{opt}");
+        assert_eq!(actual.stderr, expected.stderr, "{opt}");
+    }
+}

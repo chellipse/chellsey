@@ -2228,7 +2228,8 @@ impl<'a> FnGen<'a> {
             HirPlace::Slot(local)
                 if !matches!(self.locals[local.0 as usize].ty, Type::Agg { .. }) =>
             {
-                Value::Temp(self.load(items, *local, ty, span))
+                let v = Value::Temp(self.load(items, *local, ty, span));
+                self.normalize_bit_precise(items, v, ty, span)
             }
             HirPlace::Bits(addr, bits) => {
                 if ty.machine_ty() == Type::I128 || bits.width > 64 || bits.size > 9 {
@@ -2259,8 +2260,26 @@ impl<'a> FnGen<'a> {
                     },
                     span,
                 );
-                Value::Temp(dst)
+                self.normalize_bit_precise(items, Value::Temp(dst), ty, span)
             }
+        }
+    }
+
+    /// A bit-precise value arriving from memory, a parameter, or a call
+    /// leaves the bits above its width unspecified (x86-64 psABI): extend
+    /// it from its width to restore the canonical form.
+    fn normalize_bit_precise(
+        &mut self,
+        items: &mut Vec<Item>,
+        val: Value,
+        ty: ScalarTy,
+        span: &Span,
+    ) -> Value {
+        match ty {
+            ScalarTy::Int(i @ IntTy::BitPrecise { width, .. }) if u32::from(width) != i.bits() => {
+                self.apply_conv(items, val, ty, ty.wrap(), span)
+            }
+            _ => val,
         }
     }
 
@@ -4279,7 +4298,7 @@ impl<'a> FnGen<'a> {
             ValExprKind::Call { callee, args } => {
                 let dst = self.new_temp();
                 self.call(items, Some(dst), callee, args, span);
-                Value::Temp(dst)
+                self.normalize_bit_precise(items, Value::Temp(dst), ty, span)
             }
             ValExprKind::StmtExpr { stmts, tail } => {
                 let live = self.vla_live.len();
@@ -4305,7 +4324,7 @@ impl<'a> FnGen<'a> {
                 let dst = self.new_temp();
                 let param = abi_param(ty);
                 self.emit(items, InstKind::VaArg { dst, ap, param }, span);
-                Value::Temp(dst)
+                self.normalize_bit_precise(items, Value::Temp(dst), ty, span)
             }
             ValExprKind::SpeculationSafe { value, fallback } => {
                 let value = self.val(items, value);
@@ -4323,7 +4342,8 @@ impl<'a> FnGen<'a> {
             }
             ValExprKind::AtomicLoad { ptr, order } => {
                 let addr = self.val(items, ptr);
-                self.atomic_load_scalar(items, addr, ty, *order, span)
+                let v = self.atomic_load_scalar(items, addr, ty, *order, span);
+                self.normalize_bit_precise(items, v, ty, span)
             }
             ValExprKind::AtomicXchg { ptr, val, order } => {
                 let addr = self.val(items, ptr);
