@@ -27,8 +27,9 @@ const MAX_INCLUDE_DEPTH: usize = 200;
 const MAX_IF_EXPR_DEPTH: usize = 256;
 
 // The built-in system include directory holding this compiler's own
-// headers (src/headers/: the freestanding set, plus <tgmath.h> and a
-// <complex.h> completing the system one), searched after `-I`/`-isystem` and
+// headers (src/headers/: the freestanding set, plus a <complex.h>
+// completing the system one; the system <tgmath.h> runs on
+// `__builtin_tgmath`, as gcc's does), searched after `-I`/`-isystem` and
 // before the system directories, like gcc's internal include dir. It is a
 // sentinel path: no such directory exists on disk.
 const BUILTIN_INCLUDE_DIR: &str = "<chellsey-builtin>";
@@ -44,7 +45,6 @@ fn builtin_header(name: &str) -> Option<&'static str> {
         "stdalign.h" => include_str!("../headers/stdalign.h"),
         "stdnoreturn.h" => include_str!("../headers/stdnoreturn.h"),
         "iso646.h" => include_str!("../headers/iso646.h"),
-        "tgmath.h" => include_str!("../headers/tgmath.h"),
         "complex.h" => include_str!("../headers/complex.h"),
         "stdatomic.h" => include_str!("../headers/stdatomic.h"),
         "stdckdint.h" => include_str!("../headers/stdckdint.h"),

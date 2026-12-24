@@ -13240,6 +13240,7 @@ impl Sema {
                     | "__builtin_islessgreater"
                     | "__builtin_isunordered"
                     | "__builtin_complex"
+                    | "__builtin_tgmath"
                     | "__builtin_shuffle"
                     | "__builtin_shufflevector"
                     | "__builtin_object_size"
@@ -15117,6 +15118,7 @@ impl Sema {
                     ty: complex_of(real),
                 }))
             }
+            "__builtin_tgmath" => self.check_builtin_tgmath(args, span),
             _ if Self::int_builtin_spec(name).is_some() => self.check_int_builtin(name, args, span),
             _ => {
                 let (plain, qsig) =
@@ -16428,6 +16430,165 @@ impl Sema {
         };
         let what = name.map_or("the called function".into(), |n| format!("`{n}`"));
         self.finish_call(target, &sig, &what, args, span, fmt_override)
+    }
+
+    // `__builtin_tgmath(f1, ..., fn, a1, ..., ak)` (gcc, behind glibc's
+    // <tgmath.h>): a call of the one of the prototyped functions `f…`
+    // (each taking k parameters) that the <tgmath.h> rules (N3220 7.27)
+    // select for the arguments. A parameter whose type varies among the
+    // functions is generic; each function's type t is its generic
+    // parameters' (complex if any is). The arguments of generic parameters
+    // select t by the usual arithmetic conversions, an integer counting
+    // as `double`, or `_Float32x` beside a `_FloatNx` argument; complex if
+    // any is (or if every t is). That t must be some function's; a
+    // narrowing family (one floating return type) otherwise takes the first
+    // function whose t holds every value of the selected type. Each
+    // argument is evaluated once, in the selected call.
+    fn check_builtin_tgmath(&mut self, mut args: Vec<Expr>, span: &Span) -> Result<CheckedOptVal> {
+        let err = |msg: String| Err(span.clone().into_error(anyhow!("{msg}")));
+        let sig_of = |this: &mut Self, i: usize, e: &Expr| -> Result<FuncTy> {
+            let previous = std::mem::replace(&mut this.unevaluated, true);
+            let ty = this.generic_ctrl_ty(e.clone());
+            this.unevaluated = previous;
+            match ty? {
+                Ok(CType::Ptr(p)) => match p.unqual_top() {
+                    CType::Func(f) if f.prototyped && !f.varargs => Ok((**f).clone()),
+                    _ => Err(span.clone().into_error(anyhow!(
+                        "argument {i} of `__builtin_tgmath` is not a prototyped, non-variadic function"
+                    ))),
+                },
+                _ => Err(span.clone().into_error(anyhow!(
+                    "argument {i} of `__builtin_tgmath` is not a function pointer"
+                ))),
+            }
+        };
+        if args.len() < 3 {
+            return err("too few arguments to `__builtin_tgmath`".into());
+        }
+        let nargs = sig_of(self, 1, &args[0])?.params.len();
+        if args.len() < nargs + 2 {
+            return err("too few arguments to `__builtin_tgmath`".into());
+        }
+        let num_fns = args.len() - nargs;
+        let mut sigs = Vec::with_capacity(num_fns);
+        for (i, f) in args[..num_fns].iter().enumerate() {
+            let sig = sig_of(self, i + 1, f)?;
+            if sig.params.len() != nargs {
+                return err(format!(
+                    "argument {} of `__builtin_tgmath` has wrong number of arguments",
+                    i + 1
+                ));
+            }
+            sigs.push(sig);
+        }
+        let generic: Vec<bool> = (0..nargs)
+            .map(|k| {
+                let first = sigs[0].params[k].unqual_top();
+                sigs.iter()
+                    .any(|s| !s.params[k].unqual_top().compatible(first))
+            })
+            .collect();
+        // each function's t: its generic parameters' type, complex if any is
+        let t_of = |sig: &FuncTy| -> Option<(ScalarTy, bool)> {
+            let mut found = None;
+            for (_, p) in sig.params.iter().enumerate().filter(|&(k, _)| generic[k]) {
+                let t = match p.complex_real() {
+                    Some(real) => (scalar_ty_of(real), true),
+                    None if into_supported_scalar(p.clone()).is_ok() => (scalar_ty_of(p), false),
+                    None => return None,
+                };
+                if !t.0.is_float() {
+                    return None;
+                }
+                if found.is_none_or(|(_, c)| t.1 && !c) {
+                    found = Some(t);
+                }
+            }
+            found
+        };
+        let mut ts = Vec::with_capacity(num_fns);
+        for (i, sig) in sigs.iter().enumerate() {
+            let Some(t) = t_of(sig) else {
+                return err(format!(
+                    "argument {} of `__builtin_tgmath` has no floating generic parameter",
+                    i + 1
+                ));
+            };
+            if ts.contains(&t) {
+                return err(format!(
+                    "duplicate type-generic parameter type for function argument {} of `__builtin_tgmath`",
+                    i + 1
+                ));
+            }
+            ts.push(t);
+        }
+        let call_args = args.split_off(num_fns);
+        let mut reals = Vec::new();
+        let mut complex = ts.iter().all(|t| t.1);
+        for (k, a) in call_args.iter().enumerate().filter(|&(k, _)| generic[k]) {
+            let previous = std::mem::replace(&mut self.unevaluated, true);
+            let ty = self.generic_ctrl_ty(a.clone());
+            self.unevaluated = previous;
+            let ty = match ty? {
+                Ok(ty) => ty,
+                Err(_) => CType::Int(IntTy::Int),
+            };
+            let real = match ty.complex_real() {
+                Some(real) => {
+                    complex = true;
+                    real.clone()
+                }
+                None => ty,
+            };
+            if !real.is_arithmetic() || real.is_complex() {
+                return err(format!(
+                    "invalid type of argument {} of type-generic function",
+                    k + 1
+                ));
+            }
+            reals.push(scalar_ty_of(&real));
+        }
+        let floatnx = reals
+            .iter()
+            .any(|t| matches!(t, ScalarTy::Float32x | ScalarTy::Float64x));
+        let as_float = |t: ScalarTy| match t {
+            ScalarTy::Int(_) if floatnx => ScalarTy::Float32x,
+            ScalarTy::Int(_) => ScalarTy::Double,
+            t => t,
+        };
+        let real = reals
+            .into_iter()
+            .map(as_float)
+            .reduce(float_common)
+            .unwrap_or(ScalarTy::Double);
+        let exact = ts.iter().position(|&t| t == (real, complex));
+        // a narrowing family: one real floating return type for all
+        let narrowing = sigs
+            .iter()
+            .all(|s| s.ret.unqual_top().compatible(sigs[0].ret.unqual_top()))
+            && into_supported_scalar(sigs[0].ret.clone()).is_ok()
+            && scalar_ty_of(&sigs[0].ret).is_float();
+        let holds = |t: ScalarTy| match t {
+            ScalarTy::Float16 => 0,
+            ScalarTy::Float | ScalarTy::Float32 => 1,
+            ScalarTy::Double | ScalarTy::Float64 | ScalarTy::Float32x => 2,
+            ScalarTy::LongDouble | ScalarTy::Float64x => 3,
+            _ => 4,
+        };
+        let pick = exact.or_else(|| {
+            narrowing.then(|| {
+                ts.iter()
+                    .position(|&(t, c)| c == complex && holds(t) >= holds(real))
+            })?
+        });
+        let Some(pick) = pick else {
+            return err("no matching function for type-generic call".into());
+        };
+        let callee = args.swap_remove(pick);
+        self.check_maybe_void(Expr {
+            kind: ExprKind::Call { callee: Box::new(callee), args: call_args },
+            span: span.clone(),
+        })
     }
 
     fn finish_call(
@@ -23797,7 +23958,7 @@ mod tests {
              float nt(float x) { return nexttoward(x, 2.0L); }\n\
              int h(long double x) { return ilogb(x); }\n\
              double i(double x, double *p) { return modf(x, p); }\n\
-             float j(float x, float *p) { return modf(x, p); }\n\
+             float j(float x, float *p) { return modff(x, p); }\n\
              double _Complex cs(double _Complex z) { return sqrt(z); }\n\
              float ca(float _Complex z) { return fabs(z); }\n\
              double _Complex cp(float _Complex z, int n) { return pow(z, n); }\n\
