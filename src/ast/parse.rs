@@ -844,10 +844,10 @@ impl Parser {
             }
             self.cursor = save;
         }
-        self.parse_decl_or_def(lo, true)
+        self.parse_decl_or_def(lo, DeclContext::File)
     }
 
-    fn parse_decl_or_def(&mut self, lo: usize, allow_definition: bool) -> Result<ExtDecl> {
+    fn parse_decl_or_def(&mut self, lo: usize, context: DeclContext) -> Result<ExtDecl> {
         let (
             storage,
             func_specs,
@@ -881,7 +881,9 @@ impl Parser {
         let kr_definition = kr_head
             && (self.at(TokenKind::Punct(Punct::LBrace))
                 || self.peek().is_ok_and(|t| self.is_type_start(&t.kind)));
-        if allow_definition && (self.at(TokenKind::Punct(Punct::LBrace)) || kr_definition) {
+        if context != DeclContext::ForInit
+            && (self.at(TokenKind::Punct(Punct::LBrace)) || kr_definition)
+        {
             if !matches!(derived.first(), Some(Derived::Func { .. })) {
                 return Err(self.error("expected ';'"));
             }
@@ -1001,7 +1003,11 @@ impl Parser {
                 asm_label: self.pending_asm.take(),
                 pragma_visibility: self.visibility_at(lo),
             };
-            let body = self.nested("function definition", Self::parse_comp_stmt)?;
+            let body = if context == DeclContext::Block {
+                self.nested("function definition", Self::parse_comp_stmt)?
+            } else {
+                self.parse_comp_stmt()?
+            };
             self.pop_scope();
             return Ok(ExtDecl {
                 kind: ExtDeclKind::FuncDef { header, body, fenv_access: self.file_fenv_access },
@@ -2484,20 +2490,20 @@ impl Parser {
             let is_decl = !self.at_named_label() && self.at_decl_start();
             self.cursor = save;
             if is_decl {
-                return self.parse_decl(true);
+                return self.parse_decl(DeclContext::Block);
             }
         }
         // a label may share a typedef name's spelling — labels live in
         // their own namespace, so `T:` is a label even while `T` names a type
         if !self.at_named_label() && self.at_decl_start() {
-            return self.parse_decl(true);
+            return self.parse_decl(DeclContext::Block);
         }
         self.nested("statement", |p| p.parse_stmt_context(true))
     }
 
-    fn parse_decl(&mut self, allow_definition: bool) -> Result<Stmt> {
+    fn parse_decl(&mut self, context: DeclContext) -> Result<Stmt> {
         let lo = self.cursor;
-        let decl = self.parse_decl_or_def(lo, allow_definition)?;
+        let decl = self.parse_decl_or_def(lo, context)?;
         let (kind, attrs) = match decl.kind {
             ExtDeclKind::TagDecl(spec, attrs) => (StmtKind::TagDecl(spec), attrs),
             ExtDeclKind::EnumDecl(spec, attrs) => (StmtKind::EnumDecl(spec), attrs),
@@ -2740,7 +2746,7 @@ impl Parser {
                 }))
             } else if self.at_decl_start() {
                 self.cursor = save;
-                Some(Box::new(self.parse_decl(false)?))
+                Some(Box::new(self.parse_decl(DeclContext::ForInit)?))
             } else {
                 let expr = self.parse_expr()?;
                 self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
@@ -2749,7 +2755,7 @@ impl Parser {
             }
         } else if self.at_decl_start() {
             // a declaration consumes its own `;`
-            Some(Box::new(self.parse_decl(false)?))
+            Some(Box::new(self.parse_decl(DeclContext::ForInit)?))
         } else {
             let expr = self.parse_expr()?;
             self.consume_expect(TokenKind::Punct(Punct::SemiColon))?;
@@ -3626,6 +3632,13 @@ fn qualified_base(quals: Quals, base: ParsedBase) -> ParsedBase {
         ParsedBase::Auto(_) => ParsedBase::Auto(quals),
         ParsedBase::GnuAuto { atomic, .. } => ParsedBase::GnuAuto { quals, atomic },
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclContext {
+    File,
+    Block,
+    ForInit,
 }
 
 /// A declaration's specifiers and first declarator, or a declaration of a
