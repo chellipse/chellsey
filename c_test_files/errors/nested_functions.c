@@ -14,6 +14,15 @@ int f(int x) {
     return g();
 }
 // ---
+// error: invalid storage class for function
+// std: c17
+// flags: -pedantic-errors
+int f(void) {
+    auto int g(void);
+    __extension__ int g(void) { return 0; }
+    return g();
+}
+// ---
 // error: declared but never defined
 // std: gnu17
 int f(void) {

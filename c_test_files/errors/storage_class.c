@@ -15,8 +15,9 @@ int main(void) { return 0; }
 // error: storage class `register` is not allowed on a function declaration
 int main(void) { register int f(void); return 0; }
 // ---
-// error: storage class `auto` is not allowed on a function declaration
-int main(void) { auto int f(void); return 0; }
+// error: `auto` storage class is not allowed at file scope
+auto int f(void);
+int main(void) { return 0; }
 // ---
 // error: storage class `auto` is not allowed on a parameter
 int f(auto int x) { return x; }
