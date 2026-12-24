@@ -54,7 +54,10 @@ fn function_symbols(
             linkage: sig.linkage(),
             weak: sig.weak(),
             visibility: sig.visibility(),
-            emission: sig.emission.clone(),
+            emission: crate::types::EmissionAttrs {
+                needs_exec_stack: sig.nested_addr_taken,
+                ..sig.emission.clone()
+            },
             returns_twice: sig.returns_twice,
             always_inline: sig.always_inline,
             no_inline: sig.no_inline,
@@ -649,6 +652,7 @@ fn lower_func_sig(ty: &CheckedFuncTy, nested: bool) -> Signature {
 struct NestedFrames {
     sizes: FxHashMap<FuncId, u64>,
     captures: FxHashMap<ObjId, (FuncId, u64, bool)>,
+    trampolines: FxHashMap<FuncId, (FuncId, u64)>,
 }
 
 impl NestedFrames {
@@ -668,6 +672,13 @@ impl NestedFrames {
             let vla = matches!(storage.ty(), checked::ObjectTy::RuntimeArray(_));
             frames.captures.insert(obj, (owner, *size, vla));
             *size += 8;
+        }
+        for (id, sig) in info.funcs().iter() {
+            if let Some(parent) = sig.nested_parent.filter(|_| sig.nested_addr_taken) {
+                let size = frames.sizes.get_mut(&parent).unwrap();
+                frames.trampolines.insert(id, (parent, *size));
+                *size += 24;
+            }
         }
         frames
     }
@@ -989,6 +1000,24 @@ impl<'a> FnGen<'a> {
                 let addr = self.offset_addr(&mut items, base, offset, span);
                 let val = self.place_addr(&mut items, &HirPlace::Slot(slot), span);
                 self.store_ptr_raw(&mut items, addr, val, Type::Ptr, span);
+            }
+        }
+        for (&func, &(owner, offset)) in &self.frames.trampolines {
+            if owner == self.owner {
+                let dst = self.new_temp();
+                let func = self.func_symbols[func];
+                self.emit(&mut items, InstKind::FuncAddr { dst, func }, span);
+                // movabs entry, %r11; movabs chain, %r10; jmp *%r11; nop
+                for (disp, val, ty) in [
+                    (0, Value::Const(0xbb49), Type::I16),
+                    (2, Value::Temp(dst), Type::Ptr),
+                    (10, Value::Const(0xba49), Type::I16),
+                    (12, base, Type::Ptr),
+                    (20, Value::Const(0x90e3_ff49), Type::I32),
+                ] {
+                    let addr = self.offset_addr(&mut items, base, offset + disp, span);
+                    self.store_ptr_raw(&mut items, addr, val, ty, span);
+                }
             }
         }
         items
@@ -4046,6 +4075,10 @@ impl<'a> FnGen<'a> {
                 Value::Temp(dst)
             }
             ValExprKind::FuncAddr(func) => {
+                if let Some(&(parent, offset)) = self.frames.trampolines.get(func) {
+                    let frame = self.lexical_frame(items, parent, span);
+                    return self.offset_addr(items, frame, offset, span);
+                }
                 let dst = self.new_temp();
                 let func = self.func_symbols[*func];
                 self.emit(items, InstKind::FuncAddr { dst, func }, span);

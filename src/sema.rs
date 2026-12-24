@@ -11326,6 +11326,12 @@ impl Sema {
             // A designator's place is the dereferenced address of the
             // function, so `&f`, `*f`, and decay need no case of their own.
             ScopeEntry::Func { id, ref ty } => {
+                if !self.unevaluated && self.info.funcs()[id].nested_parent.is_some() {
+                    if self.in_static_initializer {
+                        return Err(span.into_error(anyhow!("initializer element is not constant")));
+                    }
+                    self.info.func_mut(id).nested_addr_taken = true;
+                }
                 Ok(CheckedPlace {
                     place: Place::deref(ValExpr::func_addr(id, span.clone())),
                     ty: PlaceTy::Func(ty.func_ty()),

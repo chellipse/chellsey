@@ -2439,6 +2439,13 @@ pub fn render_asm(program: &MProgram) -> String {
             let _ = writeln!(out, "{dir} {name}");
         }
     }
+    if program
+        .funcs
+        .iter()
+        .any(|func| func.emission.needs_exec_stack)
+    {
+        out.push_str(".section .note.GNU-stack,\"x\",@progbits\n");
+    }
     out
 }
 

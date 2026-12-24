@@ -375,6 +375,10 @@ fn write_object_buf<'a>(
     encoded: &'a EncodedProgram,
     buffer: &mut dyn WritableBuffer,
 ) -> anyhow::Result<()> {
+    let exec_stack = encoded
+        .funcs
+        .iter()
+        .any(|func| func.emission.needs_exec_stack);
     let mut sections: Vec<PendingSection> = vec![
         PendingSection::new(
             ".text",
@@ -383,13 +387,15 @@ fn write_object_buf<'a>(
             1,
             SectionBody::Content(Vec::new()),
         ),
-        // Mark the object as not requiring an executable stack (empty
-        // SHT_PROGBITS section with zero flags, matching
-        // `.section .note.GNU-stack,"",@progbits`).
+        // The linker uses SHF_EXECINSTR here to set PT_GNU_STACK permissions.
         PendingSection::new(
             ".note.GNU-stack",
             elf::SHT_PROGBITS,
-            0,
+            if exec_stack {
+                u64::from(elf::SHF_EXECINSTR)
+            } else {
+                0
+            },
             1,
             SectionBody::Content(Vec::new()),
         ),

@@ -2104,6 +2104,7 @@ pub struct EmissionAttrs {
     pub returns_nonnull: bool,
     pub function_align: Option<u64>,
     pub temperature: Option<FunctionTemperature>,
+    pub needs_exec_stack: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -371,6 +371,7 @@ def exit_desc(code: int) -> str:
 CASE_HEADER = re.compile(r"// (error|tbd): (.+)")
 STD_HEADER = re.compile(r"// std: (\S+)[ \t]*$")
 FLAGS_HEADER = re.compile(r"// flags: (.+)")
+LINKER_HEADER = re.compile(r"// linker: (bfd|mold)")
 # A UBSan report line, or an ASan (and kin) error banner.
 SANITIZER_REPORT = re.compile(r"^\S+:\d+:\d+: runtime error: |^==\d+==ERROR: \w+Sanitizer", re.M)
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -395,6 +396,15 @@ def program_flags(text: str) -> list[str]:
         if m := FLAGS_HEADER.fullmatch(line):
             return shlex.split(m[1])
     return []
+
+
+def program_linker(text: str) -> str:
+    for line in text.lstrip("\n").splitlines():
+        if not line.startswith("//"):
+            break
+        if m := LINKER_HEADER.fullmatch(line):
+            return f"-fuse-ld={m[1]}"
+    return "-fuse-ld=mold"
 
 
 def diagnostic_cases(text: str):
@@ -578,7 +588,7 @@ class Matrix:
         }
         self.runs = {}  # (binary digest, sanitized?) -> (status, stdout, stderr)
         self.screens = {}  # (compiler, -O0 binary digest) -> screen verdict
-        self.linked = {}  # our object's digest -> its cell
+        self.linked = {}  # our object's digest and linker -> its cell
         self.dirs = 0
 
     def fresh(self, name: str) -> Path:
@@ -607,11 +617,13 @@ class Matrix:
         """Compile and run `src` in `mode` with every compiler. The references
         build and run as in the default run, minus -g; ours links as there."""
         std = f"-std={mode}"
-        extra = program_flags(src.read_text(errors="replace"))
+        text = src.read_text(errors="replace")
+        extra = program_flags(text)
+        linker = program_linker(text)
         cells = {}
         for name, (cc, flags) in self.refs.items():
             d = self.fresh(name)
-            built = [cc, *flags, std, "-fuse-ld=mold", str(src), *LIBATOMIC, *LIBM]
+            built = [cc, *flags, std, linker, str(src), *LIBATOMIC, *LIBM]
             outcome, diag = compile_outcome(
                 self.compile([*built, "-O0", *extra, "-o", str(d / "prog")], retry_ref=True)
             )
@@ -632,10 +644,10 @@ class Matrix:
         elif not obj.is_file():
             cells[CRATE_NAME] = {"verdict": "no object", "diag": None}
         else:
-            key = digest(obj)
+            key = (digest(obj), linker)
             if key not in self.linked:
                 refcc, flags = self.refs["gcc"]
-                link = [refcc, *flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj), *LIBATOMIC, *LIBM]
+                link = [refcc, *flags, linker, str(obj), *LIBATOMIC, *LIBM]
                 p = self.compile([*link, "-o", str(d / "prog")])
                 self.linked[key] = (
                     run_cell(self.run(d / "prog", limit_memory=True)) if p.returncode == 0
@@ -798,9 +810,10 @@ def main() -> int:
 
     std = std_flags(text)
     extra = program_flags(text)
-    ref_flags = [*refcc_flags, *std, "-fuse-ld=mold", "-O0", *extra, "-g", *LIBATOMIC, *LIBM]
+    linker = program_linker(text)
+    ref_flags = [*refcc_flags, *std, linker, "-O0", *extra, "-g", *LIBATOMIC, *LIBM]
     screen_flags = [
-        *refcc_flags, *std, "-fuse-ld=mold", "-O2", *extra, "-g",
+        *refcc_flags, *std, linker, "-O2", *extra, "-g",
         "-fsanitize=undefined,address", "-fno-sanitize-recover=all", *LIBATOMIC, *LIBM,
     ]
     san_opts = {k: v for k, v in screen_env().items() if k.endswith("SAN_OPTIONS")}
@@ -841,7 +854,7 @@ def main() -> int:
             bad(f"{CRATE_NAME} compile succeeded but produced no object")
             return 3
         stage(4, f"link {obj}", [
-            refcc, *refcc_flags, "-fuse-ld=mold", "-z", "noexecstack", str(obj), *LIBATOMIC, *LIBM,
+            refcc, *refcc_flags, linker, str(obj), *LIBATOMIC, *LIBM,
             "-o", str(our_bin),
         ])
 

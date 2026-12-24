@@ -467,6 +467,7 @@ pub(crate) struct AccessAttr {
 pub struct FuncSig {
     decl: DeclId,
     pub(crate) nested_parent: Option<FuncId>,
+    pub(crate) nested_addr_taken: bool,
     name: String,
     pub(crate) asm_label: Option<String>,
     ty: CheckedFuncTy,
@@ -883,6 +884,7 @@ impl ProgramInfo {
         let pushed = self.funcs.push(FuncSig {
             decl: decl_id,
             nested_parent: None,
+            nested_addr_taken: false,
             name,
             asm_label: None,
             ty,
